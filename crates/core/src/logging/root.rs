@@ -80,6 +80,8 @@ pub fn choose_root(
             Some(format!(
                 "it holds characters that cannot be seen ({hidden})"
             ))
+        } else if let Some(problem) = network_problem(&path) {
+            Some(problem.to_owned())
         } else if !Path::new(&path).is_absolute() {
             Some("it is not a full path".to_owned())
         } else if id.is_none() {
@@ -116,6 +118,22 @@ pub fn choose_root(
     }
 }
 
+/// Why a folder a workspace suggests is never used, from its text alone: a
+/// network share or a device path (`\\server\share`, `//server/share`,
+/// `\\?\UNC\...`, `\\.\...`), which even looking at would send this user's
+/// Windows login to whatever server the workspace's writer named, or a
+/// Windows device name (`NUL`, `COM1`, ...). The user's own folder may be
+/// on a share; a workspace's suggestion may not.
+fn network_problem(path: &str) -> Option<&'static str> {
+    if crate::session::is_network_path(path) {
+        Some("it is on a network share or a device path, which a workspace may not suggest: choose a folder on a share in the preferences instead")
+    } else if crate::session::device_name(path).is_some() {
+        Some("it names a Windows device")
+    } else {
+        None
+    }
+}
+
 /// The code points of the characters in `path` that show as nothing or turn
 /// the text around (control and format characters), as `U+202E`, or `None`.
 fn hidden_characters(path: &str) -> Option<String> {
@@ -148,6 +166,9 @@ pub fn approve_suggestion(
         return Err(format!(
             "the suggested log folder holds characters that cannot be seen ({hidden})"
         ));
+    }
+    if let Some(problem) = network_problem(&path) {
+        return Err(format!("the suggested log folder: {problem}"));
     }
     if !Path::new(&path).is_absolute() {
         return Err("the suggested log folder is not a full path".into());

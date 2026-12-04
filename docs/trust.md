@@ -692,6 +692,7 @@ with other text, at most 1024 bytes at once).
 | An SSH or telnet session (telnet over TLS too) | You                                                           | The host's address and port                                    |
 | A jump host                            | You, by opening a session through it                                  | Each jump host in turn; the device through the last one        |
 | A proxy (a host's `proxy` setting)     | You, by opening a session, a Files tab, a job or a tunnel to a host that sets it | The proxy, which connects onwards to the host (or its first jump host) |
+| A proxy command (`proxy_command`)      | You, by opening a session, a Files tab, a job or a tunnel to a host that sets it, once you approved the command on this computer | Wherever the program you approved connects (it runs as you) |
 | Back up on login                       | You, by logging in to a host that has it                              | The same device (a second channel or connection)               |
 | A Files tab, a file job                | You                                                                   | The host over SSH (SFTP, or SCP)                               |
 | A job (snippet, config backup)         | You, with **Start**                                                   | Each host of the job                                           |
@@ -746,6 +747,137 @@ whose stored password (or a telnet login answered from its profile) went
 there directly, or through another proxy, waits for your yes before it goes
 through a new one. Nothing is sent to the proxy before that. The first use
 of a secret or a host is not asked about, as for a credential profile.
+
+### Proxy commands
+
+A host or folder's `proxy_command` names a program on this computer that
+carries the first connection over its standard input and output (as
+OpenSSH's `ProxyCommand`). It runs as you, with your files, your keys and
+your network, so a workspace's writer who could choose it could run
+anything. So:
+
+- **It runs only once you approved it on this computer.** The first time,
+  the session's pane (or the Files tab's) shows the program as the full
+  path that would run, the SHA-256 of that file, each argument as it would
+  run, and the setting as written, with **Cancel** focused. **Always run**
+  keeps the approval in the app's data folder (`approvals.json`), never in
+  the workspace, and covers the command as written for every host that
+  uses it; **Run once** and **Cancel** hold for the tab only (a refusal,
+  like agent forwarding's, is not asked again in that tab). The approval
+  covers the resolved program, the hash of its bytes and the arguments as
+  written (`%h`, `%p`, `%r` and all), and every existing file an argument
+  names (a script an interpreter runs, such as `node C:\x\relay.mjs`;
+  also a path glued to an option or a prefix: `-F/x/config`, `@/x/args`,
+  `--config:/x`, after a `=`, `:`, `@` or `,`, or from a drive letter or
+  `/` on), each with the hash of its bytes: a change to any of them
+  (another file put at the same path, an edited script, a renewed CA
+  file), or the same name found elsewhere on the `PATH`, asks again, and
+  where nobody is asked the command is refused until you approve it again.
+  The program and those files are hashed again just before it starts, and
+  a command one of whose files changed meanwhile is not run. Nothing is
+  started before the answer. A file the command itself writes each time
+  (a log named in its arguments) therefore asks each time: name its
+  folder instead. Only regular files are read (never a device or a pipe),
+  and only up to 16 MiB for a file an argument names and 512 MiB for the
+  program: a larger one is refused, saying so, so opening a host never
+  stalls on reading it.
+- **Only absolute paths.** An argument holding a relative path (text with
+  a `/` or `\` that is not an absolute path, or starting with `~`, glued
+  to an option or after a `=`, `:`, `@` or `,` too, such as
+  `-FDocuments/ws/ssh_config` or `-F~/ws/ssh_config`) is refused, asking
+  for the absolute path: the command would read it against a folder the
+  app does not check. A URL (`https://host/x`, `ssh://host`) is not a path
+  and is never opened; a `file:` URL is refused (write the file's path).
+  Words such as `user@bastion`, `%h:%p`, `[%h]:%p`, `a,b`, `proxy:1080`,
+  `TCP:%h:%p` or `portNumber=%p` are not paths. Some text that is not
+  meant as a path is refused too (`pod/%h`, `10.0.0.0/8`, `host:x/y`): the
+  user guide gives the way around it, a script at an absolute path.
+- **Never a network share or a device path.** A program or an argument
+  given as `\\server\share\...`, `//server/...`, `\\?\UNC\...` or
+  `\\.\...` (anywhere in an argument, glued or not) is refused from its
+  text alone, approved or not, without ever being opened: on Windows,
+  merely looking at a file on a share sends the server your Windows login
+  (its hash), which the workspace's writer could collect. Install the
+  program and its files on this computer. A workspace folder the checks
+  compare against (its suggested log folder) that is on a share is
+  compared as text and never looked at either, and the log settings refuse
+  such a suggestion outright. On Windows, a path naming a device (`COM1`
+  to `COM9`, `LPT1` to `LPT9`, `CON`, `PRN`, `AUX`, `NUL`, with or without
+  an extension) is refused the same way, before anything opens it: it
+  would open the device, a serial port say. A bare `NUL` argument is not a
+  path and stays allowed.
+- **Never a file the workspace could replace.** A program inside the
+  workspace's folder, or the log folder it suggests, is refused, approved
+  or not (symbolic links followed): whoever writes the workspace could
+  swap it. So is an argument in which the path of one of those folders
+  appears as a whole folder (glued to an option or not, either slash, any
+  case on Windows; `C:\wsx` is not inside `C:\ws`), or that names a path
+  inside one, whether the file or the folder exists yet or not (an
+  interpreter's script, a configuration): the approved interpreter would
+  run whatever the workspace puts there. So is a batch file (`.bat`,
+  `.cmd`, by its path or found through `PATHEXT`): Windows runs it through
+  `cmd.exe`, a shell. A plain word such as `bastion` is never a path,
+  whatever exists by that name, so the app and `enodix-cli` key the same
+  command the same way.
+- **It starts in a folder of its own.** The program starts in your home
+  folder, never the app's current folder, which may be the workspace. If
+  the home folder is inside the workspace, it starts in the system's
+  temporary folder on Windows (which is yours alone there); on Linux and
+  macOS, where `/tmp` is shared with every user, it is refused instead
+  (open the workspace from elsewhere). So `python -m relay`, `node relay`,
+  a default configuration file or a library looked up in the current
+  folder is never the workspace's.
+- **What it cannot cover.** There is a short window between the last
+  check of the program and its files and the start, in which a program
+  running as you could still swap them; and an interpreter that reads its
+  script, or any file not named in its arguments, after it started reads
+  whatever is there then. The checks keep the workspace's writer out;
+  they do not protect against a program already running as you (see
+  [What it does not protect against](#what-it-does-not-protect-against)).
+- **Nobody is asked where nobody watches.** A job, a config backup, a
+  script's tunnel and `enodix-cli` (`run`, `tunnel`) use this computer's
+  **Always run** approvals: they run only a command approved so, and
+  refuse any other. Agent forwarding is different: it is never used where
+  nobody watches, approved or not. A quick connection never runs a proxy
+  command (a quick connection's jump host with one is refused).
+- **It never runs in a shell.** The app splits the setting into a program
+  and its arguments itself, quotes kept whole, no escapes, and refuses
+  `| & ; < > ( ) $` `` ` `` `^ !`, line breaks and control characters, a
+  `%` sequence other than `%h`, `%p`, `%r` and `%%`, and a program written
+  as a relative path (a drive-relative `C:relay` included: a `:` in a
+  program that is not a full path is refused). The host, port and user put in for `%h`, `%p` and
+  `%r` stay one argument each and must be plain ASCII from a short list
+  (a host: letters, digits and `. _ : [ ] -`; a port: digits; a user:
+  letters, digits and `. _ @ -`), so that nothing turns into a quote, a
+  dash or a space on the way (Windows' best-fit conversion makes `＂` a
+  `"` for some programs); one that does not, or that would start an
+  argument with `-` (an option), is refused before anything runs. A bare
+  program name is looked up on the `PATH`'s absolute folders only, never
+  the current folder.
+- **It sees what the app sees.** The program inherits the app's
+  environment, as OpenSSH's `ProxyCommand` does: `SSH_AUTH_SOCK` (your SSH
+  agent) and the rest of your environment variables included.
+- **The system ssh tab never gets one.** OpenSSH runs `ProxyCommand`
+  through your shell, which would undo the point above, so a host with a
+  proxy command and no jump host is refused to the system ssh tab. Behind
+  a jump host, the app reaches the first jump host through the command
+  itself (after the same approval) and the system ssh client only through
+  the app's tunnel.
+- **It ends with what it carries.** The program runs with no console
+  window, and it and everything it started are ended when the session, the
+  Files tab or the tunnel ends, when the connect timeout passes, or when it
+  fails; it is never left running. The first 4 KiB of what it writes to
+  its error output are kept for the session's error, and the rest is read
+  and dropped.
+- **A stored login is still checked.** A stored password that went to the
+  host directly, or another way, waits for your yes before it first goes
+  through a new command, as through a new proxy.
+
+The command sees the host's address, port and (with `%r`) the username,
+and carries the session's bytes: for SSH those are encrypted end to end
+and the host key is checked as always, so the command cannot read or
+change the session unnoticed. Telnet and raw TCP through it stay in the
+clear.
 
 ### The update check
 
@@ -1137,7 +1269,10 @@ check imports nothing before it has taken that folder off Python's path.
   them. Its jump hosts are machines your sessions pass through, and they
   get the jump host's login. Its proxies see where your sessions go, and
   are sent the proxy login its `proxy_login` names (a secret of yours for
-  that workspace), unencrypted (see [Proxies](#proxies)). Its port forwards open ports on this computer
+  that workspace), unencrypted (see [Proxies](#proxies)). Its proxy
+  commands are programs that would run as you: none runs until you have
+  approved that exact program and arguments on this computer (see
+  [Proxy commands](#proxy-commands)). Its port forwards open ports on this computer
   while a session to the host is open. Its remote forwards only ask: one
   would let the device reach a service through this computer, and it opens
   only once you say so on this computer. Its **Agent forwarding** setting
@@ -1171,7 +1306,11 @@ check imports nothing before it has taken that folder off Python's path.
   the workspace suggests (`log_folder` in `_workspace.yaml`) is approved the
   same way, for that workspace and that exact path: session logs can hold
   secrets, so they are never written where a workspace says without your yes,
-  and your own folder in Preferences always wins. What a
+  and your own folder in Preferences always wins. A suggested folder on a
+  network share or a device path (`\\server\share`, `//server/share`,
+  `\\?\UNC\...`, `\\.\...`) is refused from its text and never looked at,
+  approved or not: looking would send your Windows login to whatever server
+  the workspace named. What a
   workspace can still cause: the snippets you choose to run send what
   they say, and a built-in definition's commands are sent to a host whose
   backup on login you approved. Its platforms' file folders, approved or

@@ -145,6 +145,7 @@ impl Trust {
                     authorities,
                 })),
                 tls: None,
+                proxy_command: None,
             };
             let decision = asker.lock().await.ask(question).await;
             match decision {
@@ -568,6 +569,7 @@ fn judge(refused: Refused, host: &str, port: u16, trust: &Trust) -> Failure {
         cannot_remember: crate::known_hosts::not_rememberable(host).map(Into::into),
         ca_file: None,
         tls: Some(why.into_boxed_str()),
+        proxy_command: None,
     }))
 }
 

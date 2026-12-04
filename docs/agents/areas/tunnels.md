@@ -17,7 +17,13 @@ long) })
   login, `chain_key`). A host with a proxy and no jump host is tunnelled
   too: `jump_hosts` empty, nothing connected beforehand, each connection
   through `connect_through_proxy` to the device (`sessions.md`
-  "Proxies"); a telnet or raw one is refused ("through a proxy").
+  "Proxies"); a telnet or raw one is refused ("through a proxy"). A
+  proxy command (part 2) is routed the same way (`proxy_route()`, each
+  connection through `open_first_hop_unattended`): it runs only if
+  already approved (`Profiles::with_approvals`; the CLI's `tunnel` sets
+  it), never asked, and `%r` is unknown there with no jump host
+  (`sessions.md` "Proxy commands"). A chain's `JumpConnections` holds the
+  guard that ends the command with the chain.
   Refused: telnet ("only SSH is tunnelled"), broken chain,
   a hop with `SshAuth::Prompt` (no stored profile), profile errors, and
   **a device whose key the app has not trusted** (`KnownHosts::trusted(

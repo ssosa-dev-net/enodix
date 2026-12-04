@@ -48,7 +48,9 @@ jump_chain_error, behind_jump_host, withheld, custom`; `behind_jump_host`
   failed tunnel, `tunnels=False`) gets `hostname` and `port` `None`, no
   login and no connection options, `login_withheld` saying why, and is
   left out of the host-key warning; `test_tunnels.py` `ProxyTunnels`
-  covers the three cases); `tags`/`enodix`
+  covers the three cases; a proxy command, part 2, exports as `proxy`
+  "command <spec>", so the same code tunnels or withholds it with no
+  change to the bridge); `tags`/`enodix`
   are reserved (and since #60 `tunnel`, `tunnel_error`, since #93 `ports` in `enodix`). Logins asked once per profile name (lower-cased) through
   `credentials` of its first host; any failure raises naming the host and
   profile (no partial inventory). Password → `username`/`password`; key →

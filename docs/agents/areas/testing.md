@@ -441,7 +441,13 @@ The core's integration tests and their support, the interface tests, the contain
   a SOCKS5 or HTTP CONNECT proxy that resolves the names it was told
   about (`name(name, port)`) and records what it was asked
   (`sessions.md` "Proxies"); not the same as `support/proxy.rs`, the
-  link below. `support/proxy.rs`: `LinkProxy::to_ssh(&server)`
+  link below. `support/relay_command.rs` (#127 part 2) is a binary, not a
+  module: `[[bin]] enodix-test-relay` in the core's `Cargo.toml`, the
+  stand-in proxy command `tests/proxy_command.rs` runs through
+  `env!("CARGO_BIN_EXE_enodix-test-relay")` (stdin/stdout to TCP;
+  `--pid-file`, `--args-file`, `--cwd-file`, `--note`, `--fail CODE`,
+  `--linger`); never
+  shipped (`sessions.md` "Proxy commands"). `support/proxy.rs`: `LinkProxy::to_ssh(&server)`
   (trusts the key at its port; `target()`), `stall()` (nothing crosses,
   nothing closes), `resume()`, `cut()` (every connection so far),
   `writes_to_server()` / `writes_to_client()` (writes passed each way so

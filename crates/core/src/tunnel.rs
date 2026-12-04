@@ -59,7 +59,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::credentials::Profiles;
 use crate::known_hosts::KnownHosts;
 use crate::session::{
-    connect_through_proxy, open_jump_chain_unattended, JumpConnections, JumpHost, Proxy, SshAuth,
+    open_first_hop_unattended, open_jump_chain_unattended, JumpConnections, JumpHost, Proxy,
+    SshAuth,
 };
 use crate::workspace::{HostId, Protocol, ResolvedHost, Workspace};
 
@@ -159,7 +160,7 @@ pub fn plan(
             host: id.clone(),
             reason,
         };
-        let proxied = host.proxy_address().is_some();
+        let proxied = host.proxy_route().is_some();
         let planned = match workspace.jump_chain(&host) {
             Ok(chain) if chain.is_empty() && !proxied => continue,
             Ok(chain)
@@ -200,7 +201,7 @@ pub fn behind_jump_hosts(workspace: &Workspace, ids: &[HostId]) -> Vec<HostId> {
         .filter(|id| {
             workspace.resolve_host(id).is_some_and(|host| {
                 host.settings.protocol.value != Protocol::Serial
-                    && (host.proxy_address().is_some()
+                    && (host.proxy_route().is_some()
                         || workspace
                             .jump_chain(&host)
                             .map_or(true, |chain| !chain.is_empty()))
@@ -339,7 +340,7 @@ fn chain_key(request: &TunnelRequest) -> Vec<String> {
     let mut key = names(&request.jump_hosts);
     if let Some(proxy) = &request.proxy {
         key.push(format!("proxy {proxy}"));
-        if let Some(login) = &proxy.login {
+        if let Some(login) = proxy.login() {
             key.push(format!("proxy login {}", login.secret));
         }
     }
@@ -577,7 +578,8 @@ async fn carry(
         let Some(proxy) = chain.proxy.as_ref() else {
             return Err("it has neither a jump host nor a proxy to go through".into());
         };
-        let device = connect_through_proxy(
+        // A proxy command runs only if approved: nobody is asked here.
+        let device = open_first_hop_unattended(
             proxy,
             &request.address,
             device_port,
@@ -602,10 +604,12 @@ async fn carry(
 }
 
 /// Moves bytes both ways between `socket` and the device's connection
-/// `device` (through a proxy) until both sides end.
-async fn pump_socket(mut socket: TcpStream, mut device: TcpStream) -> Result<(), String> {
+/// `device` (through a proxy, or a proxy command's) until both sides end.
+async fn pump_socket<D>(mut socket: TcpStream, mut device: D) -> Result<(), String>
+where
+    D: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let _ = socket.set_nodelay(true);
-    let _ = device.set_nodelay(true);
     match tokio::io::copy_bidirectional(&mut socket, &mut device).await {
         Ok(_) => Ok(()),
         // The program going away is nothing to report.

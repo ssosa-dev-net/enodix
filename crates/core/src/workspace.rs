@@ -42,9 +42,9 @@ use crate::highlight::{HighlightRule, HighlightSource, Highlighter, ListedRule};
 use crate::names;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformName, PlatformSource};
 use crate::session::{
-    AntiIdle, Keepalive, Proxy, ProxyAddress, ProxySetting, SerialParameters, SerialTarget,
-    SshAuth, SshTarget, TelnetTarget, TelnetTls, DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT,
-    DEFAULT_TELNET_TLS_PORT,
+    AntiIdle, Keepalive, ProxyAddress, ProxyCommandSpec, ProxyRoute, ProxySetting,
+    SerialParameters, SerialTarget, SshAuth, SshTarget, TelnetTarget, TelnetTls, DEFAULT_SSH_PORT,
+    DEFAULT_TELNET_PORT, DEFAULT_TELNET_TLS_PORT,
 };
 use crate::template::{MissingVariables, Variables};
 
@@ -96,7 +96,8 @@ use settings::{
     JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX, LEGACY_CRYPTO, LOCAL_ECHO, LOGGING, LOG_ACTIONS,
     LOG_HEADER, LOG_KEEP_DAYS, LOG_MAX_SIZE, LOG_RAW, LOG_ROTATE_DAILY, LOG_TIMESTAMPS,
     LOG_TIME_ZONE, PASTE_LINE_DELAY, PASTE_WAIT_PROMPT, PLATFORM, PORT, PROTOCOL, PROXY,
-    PROXY_LOGIN, SERIAL, TELNET_TLS, TERMINAL_TYPE, TLS_CA_FILE, VERIFY_UPLOADS, WEB_LINKS,
+    PROXY_COMMAND, PROXY_LOGIN, SERIAL, TELNET_TLS, TERMINAL_TYPE, TLS_CA_FILE, VERIFY_UPLOADS,
+    WEB_LINKS,
 };
 pub use settings::{
     BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings, Encoding, EnterSends,
@@ -132,7 +133,7 @@ const CUSTOM: &str = "custom";
 /// Where the app puts a built-in key that a host file does not have yet:
 /// right after the nearest key before it in this list that the file has.
 /// Keys the app does not know stay where they are.
-pub const HOST_KEY_ORDER: [&str; 57] = [
+pub const HOST_KEY_ORDER: [&str; 58] = [
     NAME,
     ADDRESS,
     PROTOCOL,
@@ -141,6 +142,7 @@ pub const HOST_KEY_ORDER: [&str; 57] = [
     JUMP_HOST,
     PROXY,
     PROXY_LOGIN,
+    PROXY_COMMAND,
     LEGACY_CRYPTO,
     AGENT_FORWARDING,
     ANSWER_LOGIN,
@@ -193,7 +195,7 @@ pub const HOST_KEY_ORDER: [&str; 57] = [
 ];
 
 /// The same for a folder's settings file.
-pub const FOLDER_KEY_ORDER: [&str; 45] = [
+pub const FOLDER_KEY_ORDER: [&str; 46] = [
     DESCRIPTION,
     TAGS,
     PLATFORM,
@@ -203,6 +205,7 @@ pub const FOLDER_KEY_ORDER: [&str; 45] = [
     JUMP_HOST,
     PROXY,
     PROXY_LOGIN,
+    PROXY_COMMAND,
     LEGACY_CRYPTO,
     AGENT_FORWARDING,
     ANSWER_LOGIN,
@@ -528,20 +531,37 @@ impl ResolvedHost {
             keepalive_max: self.settings.keepalive_max.value,
             anti_idle: self.anti_idle(),
             terminal_type: self.settings.terminal_type.value,
-            proxy: self.proxy_address().map(Proxy::new),
+            proxy: self.proxy_route().as_ref().map(ProxyRoute::proxy),
         }
     }
 
     /// The proxy its first hop goes through (#127), as its `proxy` setting
     /// says, without a login (a named secret: connect through
     /// [`crate::credentials::Profiles`], which adds it). `None`: unset or
-    /// `off`, connected directly. The setting was checked when the
-    /// workspace was read.
+    /// `off`, connected directly, or through a proxy command
+    /// ([`Self::proxy_route`]). The setting was checked when the workspace
+    /// was read.
     pub fn proxy_address(&self) -> Option<ProxyAddress> {
         match ProxySetting::parse(&self.settings.proxy.as_ref()?.value) {
             Ok(ProxySetting::Through(address)) => Some(address),
             Ok(ProxySetting::Off) | Err(_) => None,
         }
+    }
+
+    /// The proxy command its first hop goes through (#127, part 2), as its
+    /// `proxy_command` setting says; `None` when unset, or when a nearer
+    /// `proxy` (`off` included) overrides it.
+    pub fn proxy_command(&self) -> Option<ProxyCommandSpec> {
+        ProxyCommandSpec::parse(&self.settings.proxy_command.as_ref()?.value).ok()
+    }
+
+    /// What its first hop goes through, as its settings say: a SOCKS5 or
+    /// HTTP proxy, a proxy command, or nothing. Whichever of `proxy` and
+    /// `proxy_command` is set nearest counts (one file never sets both).
+    pub fn proxy_route(&self) -> Option<ProxyRoute> {
+        self.proxy_address()
+            .map(ProxyRoute::Server)
+            .or_else(|| self.proxy_command().map(ProxyRoute::Command))
     }
 
     /// The port forwards its SSH sessions open (#21), as its settings
@@ -581,7 +601,7 @@ impl ResolvedHost {
                 enter_sends: self.settings.enter_sends.value,
                 local_echo: self.settings.local_echo.value,
             },
-            proxy: self.proxy_address().map(Proxy::new),
+            proxy: self.proxy_route().as_ref().map(ProxyRoute::proxy),
         }
     }
 
@@ -818,6 +838,17 @@ impl Workspace {
     /// The folder this workspace was opened from.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The folders whoever writes this workspace may write to: its own,
+    /// and the log folder it suggests (relative to its own when written
+    /// so). A proxy command's program is refused there (#127).
+    pub(crate) fn folders_it_controls(&self) -> Vec<PathBuf> {
+        let mut folders = vec![self.root.clone()];
+        if let Some(log_folder) = self.suggested_log_folder() {
+            folders.push(self.root.join(log_folder));
+        }
+        folders
     }
 
     /// What a credential store keeps this workspace's profiles under: its

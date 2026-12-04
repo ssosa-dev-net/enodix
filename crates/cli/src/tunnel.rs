@@ -17,6 +17,7 @@
 
 use std::io::Read;
 
+use enodix_core::approvals::Approvals;
 use enodix_core::credentials::{LoginPlaces, Profiles};
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::tunnel::{self, TunnelOptions, TunnelPlan, Tunnels};
@@ -40,10 +41,14 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
         (TunnelPlan::default(), None)
     } else {
         let store = open_store()?;
+        let settings = data_folder()?;
+        // A proxy command runs only if this user approved it in the app
+        // (#127): never asked here.
         let plan = tunnel::plan(
             &workspace,
             &Profiles::new(store.store(), &workspace)
-                .with_places(LoginPlaces::in_data_folder(&data_folder()?)),
+                .with_places(LoginPlaces::in_data_folder(&settings))
+                .with_approvals(Approvals::in_data_folder(&settings)),
             &known_hosts,
             &behind,
             &ports,

@@ -748,7 +748,10 @@ async fn the_first_jump_hosts_own_proxy_carries_the_way() {
     for id in ["router.yaml", "router2.yaml"] {
         let target = profile_target(&store, &workspace, id);
         assert_eq!(
-            target.proxy.as_ref().map(|p| p.address.to_string()),
+            target
+                .proxy
+                .as_ref()
+                .and_then(|p| p.address().map(ToString::to_string)),
             Some(proxy.url()),
             "{id}"
         );

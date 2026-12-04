@@ -13,6 +13,10 @@
 //! session itself is not exposed by that (SSH encrypts it end to end), but
 //! the proxy login can be read by anyone on the way to the proxy
 //! (`docs/trust.md`). It goes only to the proxy: the device never sees it.
+//!
+//! A host's `proxy_command` setting (#127, part 2) has a local program
+//! carry the first hop instead ([`super::proxy_command`]); [`open`] makes
+//! the first hop's connection whichever way it goes.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -21,6 +25,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use super::proxy_command::{CommandStream, CommandWatch, ProxyCommand, ProxyCommandSpec};
 use super::{tcp, ConnectStage, OpenError};
 
 /// The kinds of proxy a host can be reached through.
@@ -208,27 +213,223 @@ impl fmt::Debug for ProxyLogin {
     }
 }
 
-/// The proxy a session's first hop goes through, with its login if it
-/// has one. `Debug` and `Display` leave the password out.
+/// What a session's first hop goes through: a SOCKS5 or HTTP proxy, with
+/// its login if it has one, or a proxy command (#127, part 2). `Debug` and
+/// `Display` leave the password out.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Proxy {
-    pub address: ProxyAddress,
-    pub login: Option<ProxyLogin>,
+pub enum Proxy {
+    Server {
+        address: ProxyAddress,
+        login: Option<ProxyLogin>,
+    },
+    /// A local program carrying the connection ([`super::proxy_command`]).
+    Command(ProxyCommand),
 }
 
 impl Proxy {
     /// A proxy that is sent no login.
     pub fn new(address: ProxyAddress) -> Self {
-        Self {
+        Self::Server {
             address,
             login: None,
+        }
+    }
+
+    /// The proxy command `spec`, approved nowhere yet.
+    pub fn command(spec: ProxyCommandSpec) -> Self {
+        Self::Command(ProxyCommand::new(spec))
+    }
+
+    /// Where a SOCKS5 or HTTP proxy listens; `None` for a command.
+    pub fn address(&self) -> Option<&ProxyAddress> {
+        match self {
+            Self::Server { address, .. } => Some(address),
+            Self::Command(_) => None,
+        }
+    }
+
+    /// The login a SOCKS5 or HTTP proxy is sent, if any.
+    pub fn login(&self) -> Option<&ProxyLogin> {
+        match self {
+            Self::Server { login, .. } => login.as_ref(),
+            Self::Command(_) => None,
+        }
+    }
+
+    pub(crate) fn login_mut(&mut self) -> Option<&mut ProxyLogin> {
+        match self {
+            Self::Server { login, .. } => login.as_mut(),
+            Self::Command(_) => None,
+        }
+    }
+
+    /// The proxy command, if it is one.
+    pub fn as_command(&self) -> Option<&ProxyCommand> {
+        match self {
+            Self::Command(command) => Some(command),
+            Self::Server { .. } => None,
+        }
+    }
+
+    pub(crate) fn command_mut(&mut self) -> Option<&mut ProxyCommand> {
+        match self {
+            Self::Command(command) => Some(command),
+            Self::Server { .. } => None,
         }
     }
 }
 
 impl fmt::Display for Proxy {
+    /// The proxy as its setting writes it; a command as `command` and the
+    /// command.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.address.fmt(f)
+        match self {
+            Self::Server { address, .. } => address.fmt(f),
+            Self::Command(command) => write!(f, "command {}", command.spec),
+        }
+    }
+}
+
+/// What a `proxy` or `proxy_command` setting has the first hop go
+/// through, without a login: what the workspace says, before
+/// [`crate::credentials::Profiles`] adds the login or the approvals.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ProxyRoute {
+    Server(ProxyAddress),
+    Command(ProxyCommandSpec),
+}
+
+impl ProxyRoute {
+    /// The proxy it names, with no login, a command approved nowhere yet.
+    pub fn proxy(&self) -> Proxy {
+        match self {
+            Self::Server(address) => Proxy::new(address.clone()),
+            Self::Command(spec) => Proxy::command(spec.clone()),
+        }
+    }
+}
+
+impl fmt::Display for ProxyRoute {
+    /// As [`Proxy`]'s: what the header, the details and the #93 check say.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Server(address) => address.fmt(f),
+            Self::Command(spec) => write!(f, "command {spec}"),
+        }
+    }
+}
+
+/// The first hop's connection, as [`open`] made it.
+pub(crate) enum Carried {
+    /// A TCP connection: to the hop, or to a proxy that carries it on.
+    Tcp(TcpStream),
+    /// A proxy command's standard input and output.
+    Command(CommandStream),
+}
+
+impl Carried {
+    /// What says, if the connection then fails, whether a proxy command's
+    /// own failure explains it.
+    pub(super) fn watch(&self) -> Option<CommandWatch> {
+        match self {
+            Self::Command(stream) => Some(stream.watch()),
+            Self::Tcp(_) => None,
+        }
+    }
+
+    /// What ends a proxy command with the session it carries, held by
+    /// that session: none for a socket.
+    pub(super) fn guard(&self) -> Option<super::proxy_command::CommandGuard> {
+        match self {
+            Self::Command(stream) => Some(stream.guard()),
+            Self::Tcp(_) => None,
+        }
+    }
+
+    pub(super) fn boxed(self) -> super::tls::BoxedStream {
+        match self {
+            Self::Tcp(socket) => Box::new(socket),
+            Self::Command(stream) => Box::new(stream),
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for Carried {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => std::pin::Pin::new(socket).poll_read(cx, buf),
+            Self::Command(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for Carried {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => std::pin::Pin::new(socket).poll_write(cx, buf),
+            Self::Command(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => std::pin::Pin::new(socket).poll_flush(cx),
+            Self::Command(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => std::pin::Pin::new(socket).poll_shutdown(cx),
+            Self::Command(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+/// [`open`] with nobody to ask (a script's tunnel, #127): a proxy command
+/// runs only if approved on this computer; `%r` is not known.
+pub(crate) async fn open_unattended(
+    proxy: &Proxy,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<Carried, OpenError> {
+    open(Some(proxy), host, port, None, timeout, None).await
+}
+
+/// The first hop's connection to `host` on `port` (`user` logs in there,
+/// `%r`): directly, through the SOCKS5 or HTTP proxy, or through the proxy
+/// command, once approved (asked through `asker`, if anyone can be).
+pub(super) async fn open(
+    proxy: Option<&Proxy>,
+    host: &str,
+    port: u16,
+    user: Option<&str>,
+    timeout: Duration,
+    asker: Option<&std::sync::Arc<tokio::sync::Mutex<super::HostKeyAsker>>>,
+) -> Result<Carried, OpenError> {
+    match proxy {
+        None => Ok(Carried::Tcp(tcp::connect(host, port, timeout).await?)),
+        Some(Proxy::Server { address, login }) => Ok(Carried::Tcp(
+            connect(address, login.as_ref(), host, port, timeout).await?,
+        )),
+        Some(Proxy::Command(command)) => Ok(Carried::Command(
+            super::proxy_command::open(command, host, port, user, asker).await?,
+        )),
     }
 }
 
@@ -266,11 +467,43 @@ pub enum ProxyFailure {
     BadReply { kind: &'static str, reason: String },
     #[error("closed the connection ({0})")]
     Closed(String),
+    /// A proxy command (#127) that is not approved on this computer, and
+    /// nobody could be asked (a script's tunnel, a headless job), or the
+    /// question went unanswered. Nothing was run.
+    #[error(
+        "is not approved on this computer, so it was not run: open the host in the app once and choose Always run"
+    )]
+    CommandNotApproved,
+    /// The user chose not to run the proxy command, for this tab.
+    #[error("was not run: you chose not to run it for this tab; open the host again to be asked")]
+    CommandDenied,
+    /// The proxy command could not be started (the program not found, its
+    /// approval not kept), and why.
+    #[error("could not be started: {0}")]
+    CommandNotStarted(String),
+    /// The proxy command was refused before running: what would replace
+    /// `%h`, `%p` or `%r` could be read as something else.
+    #[error("was not run: {0}")]
+    CommandRefused(String),
+    /// The proxy command ended before the connection was made: how, and
+    /// what it wrote to its standard error (at most
+    /// [`super::proxy_command::MAX_STDERR`] bytes, lines joined by ` / `).
+    #[error("ended ({status}) before the connection was made{}", stderr_said(.stderr))]
+    CommandFailed { status: String, stderr: String },
+}
+
+fn stderr_said(stderr: &str) -> String {
+    if stderr.is_empty() {
+        String::new()
+    } else {
+        format!(": {stderr}")
+    }
 }
 
 impl ProxyFailure {
     /// Whether trying again by itself may help: the proxy or the device
-    /// was not reached. Never a refused or missing login.
+    /// was not reached. Never a refused or missing login, nor a proxy
+    /// command not run.
     pub(super) fn allows_auto_reconnect(&self) -> bool {
         matches!(
             self,
@@ -279,6 +512,7 @@ impl ProxyFailure {
                 | Self::Refused
                 | Self::TargetFailed { .. }
                 | Self::Closed(_)
+                | Self::CommandFailed { .. }
         )
     }
 }
@@ -286,30 +520,31 @@ impl ProxyFailure {
 /// The longest HTTP response head a proxy may send before the tunnel.
 const MAX_RESPONSE_HEAD: usize = 16 * 1024;
 
-/// The TCP connection to `host` on `port` through `proxy`: connected to
-/// the proxy, then the proxy asked to connect onwards, all within
-/// `timeout` (the hop's connect timeout).
-pub(crate) async fn connect(
-    proxy: &Proxy,
+/// The TCP connection to `host` on `port` through the proxy at `address`
+/// (sent `login`, if any): connected to the proxy, then the proxy asked to
+/// connect onwards, all within `timeout` (the hop's connect timeout).
+async fn connect(
+    address: &ProxyAddress,
+    login: Option<&ProxyLogin>,
     host: &str,
     port: u16,
     timeout: Duration,
 ) -> Result<TcpStream, OpenError> {
     let started = std::time::Instant::now();
     let failed = |failure| OpenError::Proxy {
-        proxy: proxy.to_string(),
+        proxy: address.to_string(),
         failure,
     };
     let timed_out = || OpenError::TimedOut {
         after: Duration::from_secs(started.elapsed().as_secs_f64().round() as u64),
         stage: ConnectStage::Proxy {
-            proxy: proxy.to_string(),
+            proxy: address.to_string(),
             host: host.to_owned(),
             port,
         },
     };
     // Checked before anything is sent.
-    if let Some(login) = &proxy.login {
+    if let Some(login) = login {
         if !login.holds_password() {
             return Err(failed(ProxyFailure::LoginDropped {
                 secret: login.secret.clone(),
@@ -317,7 +552,7 @@ pub(crate) async fn connect(
         }
     }
     let work = async {
-        let mut socket = tcp::connect(&proxy.address.host, proxy.address.port, timeout)
+        let mut socket = tcp::connect(&address.host, address.port, timeout)
             .await
             .map_err(|error| match error {
                 OpenError::NameNotResolved { .. } => failed(ProxyFailure::NameNotResolved),
@@ -327,11 +562,9 @@ pub(crate) async fn connect(
                 OpenError::Connect(reason) => failed(ProxyFailure::Unreachable(reason)),
                 other => other,
             })?;
-        let handshake = match proxy.address.kind {
-            ProxyKind::Socks5 => socks5(&mut socket, proxy.login.as_ref(), host, port).await,
-            ProxyKind::HttpConnect => {
-                http_connect(&mut socket, proxy.login.as_ref(), host, port).await
-            }
+        let handshake = match address.kind {
+            ProxyKind::Socks5 => socks5(&mut socket, login, host, port).await,
+            ProxyKind::HttpConnect => http_connect(&mut socket, login, host, port).await,
         };
         handshake.map_err(failed)?;
         Ok(socket)

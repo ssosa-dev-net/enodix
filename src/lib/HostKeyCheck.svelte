@@ -17,6 +17,8 @@
   const certificate = $derived(question.tls ?? null);
   /** A workspace's CA file for telnet over TLS, before its first use (#133). */
   const caFile = $derived(question.caFile ?? null);
+  /** A host's proxy command, before it first runs (#127). */
+  const command = $derived(question.proxyCommand ?? null);
   const rememberable = $derived(!question.cannotRemember);
   const where = $derived(`${question.host}:${question.port}`);
   let card: HTMLElement;
@@ -29,7 +31,7 @@
     if (!ready || focused) return;
     focused = true;
     const selector =
-      changed || question.unvouched || caFile
+      changed || question.unvouched || caFile || command
         ? "[data-decision=cancel]"
         : rememberable
           ? "[data-decision=trustAndRemember]"
@@ -47,16 +49,52 @@
     role={changed ? "alert" : "dialog"}
     aria-label={changed
       ? "Host key changed"
-      : caFile
-        ? "Workspace CA file"
-        : certificate
-          ? "Untrusted TLS certificate"
-          : "Unknown host key"}
+      : command
+        ? "Proxy command"
+        : caFile
+          ? "Workspace CA file"
+          : certificate
+            ? "Untrusted TLS certificate"
+            : "Unknown host key"}
     data-host-key={changed ? "changed" : "first-use"}
     data-tls-certificate={certificate ? "" : undefined}
     data-ca-file={caFile ? "" : undefined}
+    data-proxy-command={command ? "" : undefined}
   >
-    {#if caFile}
+    {#if command}
+      <h2>Run a program to reach {where}?</h2>
+      <p>
+        The workspace says to reach this host through a proxy command: a program
+        on this computer that carries the connection. It runs as you, with your
+        files and your network, so whoever wrote the workspace chooses what it
+        does. Run it only if you know this program and these arguments. A change
+        to either, or to the program file, asks again.
+      </p>
+      <p data-proxy-command-scope>
+        Always run approves this command as written, for every host it is used
+        on, also where nobody is asked (jobs, script tunnels, enodix-cli).
+      </p>
+      <dl>
+        <dt>Program</dt>
+        <dd><code data-proxy-command-program>{command.program}</code></dd>
+        <dt>Program SHA-256</dt>
+        <dd><code data-proxy-command-sha256>{command.sha256}</code></dd>
+        <dt>Arguments</dt>
+        <dd>
+          {#if command.argv.length === 0}
+            <span data-proxy-command-args>none</span>
+          {:else}
+            <ol class="args" data-proxy-command-args>
+              {#each command.argv as arg, index (index)}
+                <li><code data-proxy-command-arg>{arg}</code></li>
+              {/each}
+            </ol>
+          {/if}
+        </dd>
+        <dt>As written</dt>
+        <dd><code data-proxy-command-setting>{command.command}</code></dd>
+      </dl>
+    {:else if caFile}
       <h2>Use the workspace's CA file for {where}?</h2>
       <p>
         The workspace names a CA file for this host's telnet over TLS. The
@@ -169,7 +207,13 @@
         disabled={!ready}
         onclick={() => ondecide("trustOnce")}
       >
-        {caFile ? "Use once" : changed ? "Connect once" : "Trust once"}
+        {command
+          ? "Run once"
+          : caFile
+            ? "Use once"
+            : changed
+              ? "Connect once"
+              : "Trust once"}
       </button>
       {#if rememberable}
         <button
@@ -178,11 +222,13 @@
           disabled={!ready}
           onclick={() => ondecide("trustAndRemember")}
         >
-          {caFile
-            ? "Approve and remember"
-            : changed
-              ? "Replace the stored key"
-              : "Trust and remember"}
+          {command
+            ? "Always run"
+            : caFile
+              ? "Approve and remember"
+              : changed
+                ? "Replace the stored key"
+                : "Trust and remember"}
         </button>
       {/if}
     </div>
@@ -263,6 +309,13 @@
   code {
     font-family: var(--font-mono);
     overflow-wrap: anywhere;
+  }
+
+  .args {
+    margin: 0;
+    padding-left: var(--space-4);
+    display: grid;
+    gap: var(--space-1);
   }
 
   .actions {

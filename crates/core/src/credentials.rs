@@ -29,8 +29,8 @@ use std::sync::{Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::session::{
-    AgentKeyChoice, JumpHost, KeyOwner, Proxy, ProxyLogin, SerialTarget, SshAgent, SshAuth,
-    SshTarget, SystemSshHost, SystemSshJumps, TelnetTarget, DEFAULT_SSH_PORT,
+    AgentKeyChoice, JumpHost, KeyOwner, Proxy, ProxyLogin, ProxyRoute, SerialTarget, SshAgent,
+    SshAuth, SshTarget, SystemSshHost, SystemSshJumps, TelnetTarget, DEFAULT_SSH_PORT,
 };
 use crate::workspace::{Folder, HostId, JumpChainError, Protocol, ResolvedHost, Workspace};
 
@@ -978,12 +978,24 @@ impl<'a> Profiles<'a> {
     /// ([`ProfileError::AddressChanged`], #93).
     pub(crate) fn proxy_of(&self, host: &ResolvedHost) -> Result<Option<Proxy>, ProfileError> {
         let first = self.workspace.first_hop(host);
-        let Some(address) = first.proxy_address() else {
-            return Ok(None);
+        let address = match first.proxy_route() {
+            None => return Ok(None),
+            // A proxy command (#127, part 2): run once approved on this
+            // computer, in these approvals (a terminal session uses its
+            // manager's). It has no login.
+            Some(ProxyRoute::Command(spec)) => {
+                // Never a program the workspace's writer could replace.
+                let command = crate::session::ProxyCommand::new(spec)
+                    .refusing_folders(self.workspace.folders_it_controls());
+                return Ok(Some(Proxy::Command(match &self.approvals {
+                    Some(approvals) => command.with_approvals(approvals.clone()),
+                    None => command,
+                })));
+            }
+            Some(ProxyRoute::Server(address)) => address,
         };
-        let mut proxy = Proxy::new(address);
         let Some(secret) = first.settings.proxy_login.as_ref() else {
-            return Ok(Some(proxy));
+            return Ok(Some(Proxy::new(address)));
         };
         let name = &secret.value;
         self.refuse_unapproved()?;
@@ -999,11 +1011,12 @@ impl<'a> Profiles<'a> {
         })?;
         let login = ProxyLogin::from_secret(name, value.expose());
         value.wipe();
-        proxy.login =
-            Some(login.map_err(|problem| {
-                ProfileError::Invalid(format!("{}: {problem}", host.host.id))
-            })?);
-        Ok(Some(proxy))
+        let login = login
+            .map_err(|problem| ProfileError::Invalid(format!("{}: {problem}", host.host.id)))?;
+        Ok(Some(Proxy::Server {
+            address,
+            login: Some(login),
+        }))
     }
 
     /// The target for reaching the host `id` by telnet, whatever protocol
@@ -1260,11 +1273,12 @@ impl<'a> Profiles<'a> {
             return Ok(legs);
         }
         // The first hop's place is through its proxy (#127): a proxy put
-        // in front of a login that sends a secret waits for a yes too.
+        // in front of a login that sends a secret waits for a yes too, and
+        // so does a proxy command added or changed (part 2).
         let first = self.workspace.first_hop(host);
         let via = |hop: &ResolvedHost| {
             (hop.host.id == first.host.id)
-                .then(|| first.proxy_address().map(|proxy| proxy.to_string()))
+                .then(|| first.proxy_route().map(|proxy| proxy.to_string()))
                 .flatten()
         };
         if let Some(way) = own {

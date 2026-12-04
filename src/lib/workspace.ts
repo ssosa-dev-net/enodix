@@ -172,6 +172,9 @@ export interface Settings {
   proxy: string | null;
   /** The named secret holding the proxy's login (#127). */
   proxy_login: string | null;
+  /** A program that carries the first hop over its input and output
+   * (#127), with `%h`, `%p` and `%r`; never set with `proxy`. */
+  proxy_command: string | null;
   /** The kind of device (`eos`, `srlinux`, ...); any text. */
   platform: string | null;
   web_links: WebLink[];
@@ -272,6 +275,8 @@ export interface EffectiveSettings {
   proxy: Effective<string> | null;
   /** `null`: the proxy is sent no login. */
   proxy_login: Effective<string> | null;
+  /** `null`: none, or a nearer `proxy` counts. */
+  proxy_command: Effective<string> | null;
   platform: Effective<string> | null;
   web_links: Effective<WebLink>[];
   forwards: Effective<ForwardSetting>[];

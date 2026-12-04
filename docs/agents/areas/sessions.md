@@ -1349,7 +1349,10 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
     workspace's `log_folder` from `_workspace.yaml` only if approved
     (`Approvals::log_folder_approved(LogFolderKey { workspace id, path })`,
     `approve_suggestion(ws, shown, approvals)` refuses a path other than
-    the one shown, a relative one or a workspace with no id); else the
+    the one shown, a relative one, one on a network share or a device path
+    or naming a Windows device (`network_problem`, from the text, via
+    `session::is_network_path` / `device_name`; the user's own folder may
+    be on a share) or a workspace with no id); else the
     default. Never a silent write to a workspace-chosen path. The shell's
     `Shell::log_folder(Option<&Workspace>)` builds the `LogFolder` for each
     open (`LogFolder::with_root` + `with_name_template`; no workspace lock
@@ -2973,9 +2976,9 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   no TLS to the proxy is offered). The RFC 1929 reply's version byte must
   be 1. The password is a `Zeroizing<String>`, so every copy is wiped when
   dropped.
-- **Not done (part 2 and later).** `proxy_command` and its approval;
-  HTTPS proxies; CSV import does not read `proxy`; the SSH config import
-  still leaves `ProxyCommand` out.
+- **Not done (later).** HTTPS proxies; CSV import does not read `proxy`
+  or `proxy_command`; the SSH config import still leaves `ProxyCommand`
+  out (its value is shell syntax). `proxy_command` is part 2, below.
 - **Tests.** `tests/proxies.rs`: SSH through SOCKS5 and HTTP with the
   device's name resolvable only at the proxy (and the record's proxy),
   telnet through SOCKS5, the login from a named secret through each kind
@@ -3008,3 +3011,173 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   `[name=setting-proxy]`, `[data-session-proxy]` "via proxy <url>", and the
   proxy asked for that name; the editor's `[data-setting=proxy]` and
   `[data-setting=proxy_login]` are in the list of connection settings.
+
+## Proxy commands (#127, part 2)
+
+- **Where.** `src/session/proxy_command.rs`. `ProxyCommandSpec::parse`
+  (words split on whitespace, `"…"` / `'…'` kept whole with no escapes;
+  refused: empty, control characters, `REFUSED` = ``| & ; < > ( ) $ ` ^ !``
+  anywhere, an unclosed quote, `%` in the program, a relative path with a
+  separator, a `%` other than `%h %p %r %%`; `PROXY_COMMAND_RULE`).
+  `substitute(host, port, user)` keeps each `%x` inside its own argument
+  and allows only plain ASCII from a list (`allowed_in`: a host
+  `[A-Za-z0-9._:\[\]-]`, a port digits, a user `[A-Za-z0-9._@-]`), so no
+  fullwidth quote or dash reaches a program that Windows' best-fit
+  conversion would turn into `"` or `-` ("WorstFit"; unit test with
+  U+FF02, U+FF0D, U+2212); an empty value and one that starts an argument
+  with `-` are refused. `%r` is `None` in a tunnel with no jump host
+  (refused there if used). `resolve_program`: an absolute path as is,
+  else the `PATH`'s absolute folders (with `PATHEXT` on Windows), never
+  the current folder. `refuse_program` (after resolving, symbolic links
+  followed): a `.bat` or `.cmd` (run through `cmd.exe`), and a program
+  under `ProxyCommand.refused_folders`, which `Profiles::proxy_of` sets to
+  `Workspace::folders_it_controls()` (the root and the suggested
+  `log_folder`).
+- **Types.** `Proxy` is an enum: `Server { address, login }` or
+  `Command(ProxyCommand { spec, approvals, answers })` (`PartialEq` on the
+  spec only); `Proxy::address()`, `login()`, `login_mut()`, `as_command()`,
+  `command_mut()`. `ProxyRoute { Server(ProxyAddress), Command(spec) }`
+  (`ResolvedHost::proxy_route()`, `Display` "command <spec>", what the
+  record, the export, #93's `via` and the header show). `proxy::open`
+  gives `Carried { Tcp, Command(CommandStream) }`; `open_unattended`
+  (tunnels, re-exported as `open_first_hop_unattended`) asks nobody.
+- **Setting.** `proxy_command` on hosts and folders (`settings.rs`
+  `read_proxy_command`, `checked`, `apply_settings`; in both key orders).
+  One file with `proxy` and `proxy_command` is refused (`both_proxies`),
+  at read and at write. Between levels the nearer of the two counts
+  (`resolve`): a host's `proxy: off` clears a folder's command, and a
+  host's command hides a folder's proxy. `EffectiveSettings.proxy_command`.
+- **Approval.** `Approvals::proxy_command_approved` / `approve_proxy_command`
+  (`proxyCommands` in `approvals.json`), keyed by `ProxyCommandKey {
+  program: resolved full path, sha256: "SHA256:" + the file's hash
+  (upper-case hex, colon separated, as `CaFileKey`; an older entry without
+  one reads as `""` and asks again), args: as written, files:
+  `Vec<ArgumentFile { path, sha256 }>` }`. Text checks first, with no
+  file I/O (round 4 of the review: a UNC lookup sends the NTLM hash):
+  `is_network_path` (`\\`, `//`, `\/`, `/\` at the start: also `\\?\UNC`
+  and `\\.\`) refuses the program in `parse`, `resolve_program` and
+  `open`; `arg_paths(arg)` (also in `parse`, so such a setting is a
+  workspace problem and the host is not loaded) splits an argument into
+  pieces at `=`, `@`, `,` and a `:` that is not a drive colon, skips a
+  `scheme://` URL to the next `,` (`url_scheme`; a `file:` URL is
+  refused), strips leading `-` and one glued option letter, and refuses a
+  piece that is a network path, starts with `~`, or holds a separator
+  without being absolute ("write it as an absolute path", naming `~` and,
+  on Windows, `NUL` for `/dev/null`), or an absolute one naming a Windows
+  device (`device_name`: `CON PRN AUX NUL COM0-9 LPT0-9 CONIN$ CONOUT$`,
+  superscript digits too, any extension; Windows only); it returns the
+  absolute pieces. `refuse_program_text` does the network, device and
+  drive-relative (`:` in a program that is not absolute: `C:relay`,
+  `C:COM1`) checks for the program. The smoke's changed-command step waits
+  for live reload to show `--again` in the details before opening (it once
+  opened the still-approved command, a race), and `askedToRun` fails at
+  once if the relay starts before the card. Refused folders that are network or device
+  paths (a workspace `log_folder` of `\\server\s`) are kept as text by
+  `app_folder` (`text_only`), never canonicalized; `inside` compares
+  `comparable` text a whole folder at a time (`\\?\UNC\x` read as
+  `\\x`). `file_hash(path, limit)` refuses a file over `MAX_NAMED_FILE`
+  (16 MiB, argument files) or `MAX_PROGRAM` (512 MiB), by its length and
+  again while reading; only `is_file()` paths are hashed (no devices,
+  pipes). Known false refusals (documented in the user guide, with the
+  wrap-in-a-script workaround): `pod/%h`, a CIDR, `host:x/y` (`host:/x`
+  on Windows), `~/...`. A drive colon (Windows only) is one letter alone
+  at the piece's start or after `-X`; elsewhere every `:` cuts, so
+  `--config:/etc/x` names `/etc/x` on Unix. The drive-relative program
+  check is Windows only too. Words (`user@bastion`, `%h:%p`, `[%h]:%p`, `a,b`,
+  `proxy:1080`, `TCP:%h:%p`, `portNumber=%p`) give nothing. `fingerprint`
+  (blocking thread) then hashes the program, refuses an argument in which
+  a refused folder appears as a whole folder (`holds_folder`: the match
+  must be followed by `/` or the end; `comparable`: `/` for `\`, no
+  `\\?\`, lower case on Windows; as written and as its real path), and
+  for each absolute piece: one under the refused folders (`real_path`:
+  symbolic links followed, a missing file placed under its deepest
+  existing folder; `inside` uses `app_folder`, so a folder not made yet
+  still counts) is `CommandRefused`, an existing file is hashed into
+  `files`. The child starts in `working_folder` (home; if home is inside
+  the refused folders, the temporary folder on Windows and an error on
+  Unix, where `/tmp` is shared; `Command::current_dir`), never the app's
+  current folder. Run before the lookup and again just
+  before `start`: a mismatch is `CommandRefused` ("changed since it was
+  checked"), nothing run. A file the command rewrites each run asks each
+  time (the smoke relay is given its folder, not its log). `open` checks
+  the
+  kept approvals, then the tab's answers (`TabAnswers`, in the manager's
+  `Entry.proxy_answers`, so they survive reconnects of the tab), then asks
+  through the host-key asker with a `HostKeyQuestion` whose `key` is
+  `{ algorithm: "proxy command", fingerprint: program }` and
+  `proxy_command: Some(ProxyCommandQuestion { command, program, sha256,
+  args, argv })`: `TrustOnce` runs it for the tab, `TrustAndRemember` approves
+  it, `Cancel` is kept as a refusal for the tab (`CommandDenied`). No
+  asker, or no answer: `CommandNotApproved`. The manager's `start` gives
+  the target's command the manager's approvals and the entry's answers;
+  `Profiles::proxy_of` gives it the profiles' approvals (`with_approvals`;
+  the CLI's `tunnel` and `run` set it from the data folder). A job's asker
+  refuses the question (`job/run.rs` `host_key_refused`: "a job never
+  approves one"). `quick::jumps` refuses a jump host with a command.
+  `system_ssh_host` refuses one with no jump host (OpenSSH would run
+  `ProxyCommand` through the shell); behind jump hosts the app's chain
+  carries it.
+- **Process.** `start` spawns through `crate::process::start` (job object
+  with kill-on-close and no window on Windows; `setsid` plus the keeper on
+  Unix), `python::leave_the_bundle`, three pipes. `keep_stderr` reads
+  stderr to its end, keeping `MAX_STDERR` (4 KiB). `open` waits `SETTLE`
+  (1 s) for the first output: EOF means it failed (`CommandFailed {
+  status, stderr }`, after up to `END_GRACE` for stderr), a timeout hands
+  the stream on. `CommandStream` and `CommandGuard` share an `Owner`
+  (the `Tree`); the first of the stream's drop or shutdown and the
+  guard's drop ends the tree on a blocking thread (`Tree::stop`, then
+  wait: no zombies). The guard is what ends it with the session: russh's
+  reader keeps the stream while the command keeps its stdout open, so
+  `ssh.rs` threads `CommandGuard` out of `connect_and_log_in` → `connect`
+  → `connect_jumps` / `connect_device` into `Shell` (held by `run` to its
+  end), `Connected` (files) and `JumpConnections` (tunnels, telnet and the
+  system ssh tab behind jump hosts). Telnet with no jump host owns the
+  stream itself. A connect timeout drops the future and the guard with it.
+  A handshake that ends with `ClosedBeforeLogin` or `Connect(_)` while a
+  command was carrying it asks `CommandWatch::failure()`, and reports
+  `OpenError::Proxy { proxy: "command …", failure: CommandFailed }` with
+  the stderr when the command ended or wrote to stderr.
+- **#93.** `LoginPlace.via` is `command <spec>` for a command route, so a
+  stored password first going through a new command waits like a new
+  proxy. The text: "… through the proxy command <spec>".
+- **Tests.** `tests/proxy_command.rs` with the relay binary
+  `tests/support/relay_command.rs` (`[[bin]] enodix-test-relay`, run via
+  `CARGO_BIN_EXE_enodix-test-relay`; `--pid-file`, `--args-file`,
+  `--cwd-file` (the folder it started in, outside the app's),
+  `--note`, `--fail CODE`, `--linger`): refused never runs (no pid file),
+  unattended (file connection, tunnel) never runs, approved carries SSH,
+  Run once for the tab and Always run kept, a changed command asks again,
+  stderr in the error, ended with the session (`--linger`) and at the
+  connect timeout, a tunnel through it, a changed command before a saved
+  password asks first, quick connections refuse it, metacharacters and
+  the nearer-setting rule, a program replaced at its approved path asking
+  again (and refused unattended, nothing started), a program inside the
+  workspace refused though approved, an argument naming a workspace file
+  (existing, after `=`, or not yet made) refused, a script outside the
+  workspace changed after Always run asking again (refused unattended),
+  UNC programs and arguments and relative paths refused when the workspace
+  is read (fast, on a `.invalid` host). Unit tests in `proxy_command.rs`
+  for parsing, substitution (the ASCII allowlist), batch files, the
+  workspace's folders (component boundary), `arg_paths` (allowed words,
+  relative and network paths, URLs) and the working folder. Interface: `HostKeyCheck.test.ts` (the card),
+  `SettingsPanel.test.ts` (the field, `proxyCommandProblem`, `proxyOf`,
+  `addressChangeText`).
+- **Markers.** The card: `[data-proxy-command]` on the host-key card
+  (aria-label "Proxy command"), `[data-proxy-command-scope]` (Always run
+  covers the command for every host, unattended uses included),
+  `[data-proxy-command-program]`, `[data-proxy-command-sha256]`,
+  `[data-proxy-command-args]` (an `ol`, or "none"),
+  `[data-proxy-command-arg]` each argument as it will run,
+  `[data-proxy-command-setting]` the setting as written; buttons
+  `[data-decision=cancel]` (focused), `trustOnce` "Run once",
+  `trustAndRemember` "Always run". The editor row
+  `[data-setting=proxy_command]`, `[name=setting-proxy_command]`,
+  `[data-setting-error=proxy_command]`. `[data-details-proxy]` and
+  `[data-session-proxy]` show "command <spec>".
+- **Smoke.** In `telnet`, after the SOCKS5 step: a Node relay script
+  (`process.execPath` plus a script in a temp folder that logs its
+  starts) as `Lab/console-sw.yaml`'s `proxy_command`; the details and the
+  editor show it; the card shows the program and arguments with Cancel
+  focused; Cancel ends with "was not run" and nothing started; Always run
+  reaches the login prompt and lands in `approvals.json`; no card next
+  time; a changed command asks again.

@@ -431,8 +431,9 @@ ws, replace)`. Resolution as Nornir: host, then its groups depth first
   address, port, profile name) or `jump_chain_error` (the `JumpChainError`
   text; the host is still exported). Only SSH hosts get a chain (telnet and
   serial are not tunnelled). `proxy` (#127): the first hop's proxy as
-  written (never a login), `None` without one and for serial; scripts must
-  tunnel such a host (`sessions.md` "Proxies"). `folders` at the top level lists the exported
+  written (never a login), or `command <spec>` for a proxy command, `None`
+  without one and for serial; scripts must tunnel such a host
+  (`sessions.md` "Proxies", "Proxy commands"). `folders` at the top level lists the exported
   hosts' folders with ancestors, root excluded (path, name, description,
   own tags). Hosts are ordered by id, except for `Hosts`. It never reads a
   credential store (profile names only) and never writes (no `ensure_id`).

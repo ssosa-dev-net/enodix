@@ -3703,6 +3703,7 @@ async function main() {
     "log_actions",
     "proxy",
     "proxy_login",
+    "proxy_command",
   ]) {
     if (
       !(await evaluate(
@@ -20307,6 +20308,171 @@ async function telnet({
   socksProxy.close();
   step(
     "a telnet session went through a SOCKS5 proxy that resolved the device's name, and the details, the host editor and the header said so",
+  );
+
+  // Through a proxy command (#127): a relay run by this Node, asked about
+  // first with its exact program and arguments, Cancel focused. Cancel
+  // runs nothing; Always run carries the session and is kept; a changed
+  // command asks again. The relay is given its folder, not its log: a
+  // file an argument names is part of the approval, and the log changes
+  // with each run.
+  const relayFolder = mkdtempSync(join(osTmpdir(), "enodix-smoke-relay-"));
+  const relayScript = join(relayFolder, "relay.mjs");
+  const relayLog = join(relayFolder, "started.log");
+  writeFileSync(
+    relayScript,
+    [
+      'import { connect } from "node:net";',
+      'import { appendFileSync } from "node:fs";',
+      'import { join } from "node:path";',
+      "const [folder, host, port] = process.argv.slice(2);",
+      'appendFileSync(join(folder, "started.log"), `${process.pid} ${host}:${port}\\n`);',
+      "const socket = connect(Number(port), host, () => {",
+      "  process.stdin.pipe(socket);",
+      "  socket.pipe(process.stdout);",
+      "});",
+      'socket.on("error", (error) => {',
+      "  process.stderr.write(`relay: ${error.message}\\n`);",
+      "  process.exit(1);",
+      "});",
+      'socket.on("close", () => process.exit(0));',
+      "",
+    ].join("\n"),
+  );
+  const relayCommand = (extra) =>
+    `"${process.execPath}" "${relayScript}" "${relayFolder}"${extra} %h %p`;
+  const relayHost = (extra) =>
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\nproxy_command: '${relayCommand(extra)}'\n`;
+  const relayStarts = () =>
+    existsSync(relayLog)
+      ? readFileSync(relayLog, "utf8").split("\n").filter(Boolean)
+      : [];
+  const commandCard = `${SHOWN_SESSION} [data-proxy-command]`;
+  // Asked about before anything runs: a relay start while waiting for the
+  // card is a command run without asking.
+  const askedToRun = async () => {
+    const startedBefore = relayStarts().length;
+    await doubleClick(hostRow);
+    await until(
+      "the proxy command card, its buttons ready",
+      async () =>
+        relayStarts().length !== startedBefore ||
+        exists(`${commandCard} [data-decision=cancel]:not(:disabled)`),
+    );
+    if (relayStarts().length !== startedBefore) {
+      fail(
+        `the proxy command ran without asking: ${relayStarts().slice(startedBefore)}`,
+      );
+    }
+    const program = (
+      await text(`${commandCard} [data-proxy-command-program]`)
+    ).trim();
+    if (program !== process.execPath) {
+      fail(`the proxy command card shows the program "${program}"`);
+    }
+    const args = await evaluate(
+      `[...document.querySelectorAll(${JSON.stringify(`${commandCard} [data-proxy-command-arg]`)})].map((arg) => arg.textContent)`,
+    );
+    const expected = [
+      relayScript,
+      relayFolder,
+      "127.0.0.1",
+      String(TELNET_PORT),
+    ];
+    if (
+      JSON.stringify(args.filter((arg) => arg !== "--again")) !==
+      JSON.stringify(expected)
+    ) {
+      fail(
+        `the proxy command card shows the arguments ${JSON.stringify(args)}`,
+      );
+    }
+    await until("Cancel focused on the proxy command card", () =>
+      evaluate(
+        `document.activeElement?.matches(${JSON.stringify(`${commandCard} [data-decision=cancel]`)}) === true`,
+      ),
+    );
+  };
+  writeFileSync(hostFile, relayHost(""));
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await until("the proxy command in the host's details", async () =>
+    (await text(".side [data-details-proxy]")).includes("command "),
+  );
+  await openHostEditor(evaluate);
+  await until("the proxy_command setting in the host editor", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-proxy_command]`)})?.value === ${JSON.stringify(relayCommand(""))}`,
+    ),
+  );
+  await closeHostEditor(evaluate);
+  await askedToRun();
+  await screenshot("proxy-command-card");
+  await mouseClick(evaluate, `${commandCard} [data-decision=cancel]`);
+  await until("the session refused for the proxy command not run", async () =>
+    (await text(`${SHOWN_SESSION} [data-session-ended]`)).includes(
+      "was not run",
+    ),
+  );
+  if (relayStarts().length !== 0) {
+    fail(`the proxy command ran although refused: ${relayStarts()}`);
+  }
+  await newConnection();
+  await askedToRun();
+  await mouseClick(evaluate, `${commandCard} [data-decision=trustAndRemember]`);
+  await loginPrompt();
+  if (relayStarts().length !== 1) {
+    fail(`the proxy command started ${relayStarts().length} times`);
+  }
+  const keptCommands =
+    JSON.parse(readFileSync(join(appData, "approvals.json"), "utf8"))
+      .proxyCommands ?? [];
+  if (!keptCommands.some((kept) => kept.program === process.execPath)) {
+    fail(
+      `the proxy command's approval is not kept: ${JSON.stringify(keptCommands)}`,
+    );
+  }
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  await doubleClick(hostRow);
+  await loginPrompt();
+  if (await exists(commandCard)) {
+    fail("an approved proxy command was asked about again");
+  }
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  // Changed (another argument): asked again, and Cancel runs nothing.
+  const startedBefore = relayStarts().length;
+  writeFileSync(hostFile, relayHost(" --again"));
+  // Opened only once live reload has read the changed file: before that,
+  // the host is still the approved command, which rightly runs.
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await until("the changed proxy command in the host's details", async () =>
+    (await text(".side [data-details-proxy]")).includes("--again"),
+  );
+  await askedToRun();
+  const changedArgs = await evaluate(
+    `[...document.querySelectorAll(${JSON.stringify(`${commandCard} [data-proxy-command-arg]`)})].map((arg) => arg.textContent)`,
+  );
+  if (!changedArgs.includes("--again")) {
+    fail(
+      `the card for the changed command shows ${JSON.stringify(changedArgs)}`,
+    );
+  }
+  await mouseClick(evaluate, `${commandCard} [data-decision=cancel]`);
+  await until("the session refused for the changed proxy command", async () =>
+    (await text(`${SHOWN_SESSION} [data-session-ended]`)).includes(
+      "was not run",
+    ),
+  );
+  if (relayStarts().length !== startedBefore) {
+    fail("the changed proxy command ran although refused");
+  }
+  await newConnection();
+  rmSync(relayFolder, { recursive: true, force: true });
+  step(
+    "a proxy command was asked about with its program and arguments, ran nothing on Cancel, carried a telnet session once always run, and was asked about again once changed",
   );
 
   // Answered from the credential profile (#131): with `answer_login` on,

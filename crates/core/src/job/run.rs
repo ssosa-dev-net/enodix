@@ -2220,6 +2220,12 @@ fn span(duration: Duration) -> String {
 /// Why a host whose key was not trusted failed.
 pub(crate) fn host_key_refused(question: &HostKeyQuestion) -> String {
     let at = format!("{} port {}", question.host, question.port);
+    if let Some(command) = &question.proxy_command {
+        return format!(
+            "the proxy command {} for {at} is not approved on this computer; a job never approves one: open the host once in a terminal and choose Always run",
+            command.command
+        );
+    }
     if let Some(file) = &question.ca_file {
         return format!(
             "the workspace's TLS CA file {} for {at} is not approved on this computer; a job never approves one: connect once in a terminal to check and approve it",

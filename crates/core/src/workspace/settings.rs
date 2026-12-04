@@ -62,6 +62,7 @@ pub(super) const TELNET_TLS: &str = "telnet_tls";
 pub(super) const TLS_CA_FILE: &str = "tls_ca_file";
 pub(super) const PROXY: &str = "proxy";
 pub(super) const PROXY_LOGIN: &str = "proxy_login";
+pub(super) const PROXY_COMMAND: &str = "proxy_command";
 pub(super) const PLATFORM: &str = "platform";
 pub(super) const SERIAL: &str = "serial";
 pub(super) const WEB_LINKS: &str = "web_links";
@@ -273,6 +274,11 @@ pub struct Settings {
     /// The name of the secret holding the proxy's login
     /// (`username:password`); never the login itself (#127).
     pub proxy_login: Option<String>,
+    /// A local program that carries the connection to the host (or its
+    /// first jump host) on its standard input and output, as written
+    /// (#127; checked by [`crate::session::ProxyCommandSpec::parse`]).
+    /// Never set in the same file as `proxy`; the nearer of the two counts.
+    pub proxy_command: Option<String>,
     /// The kind of device (`eos`, `srlinux`, ...), as written; any text.
     pub platform: Option<String>,
     /// Links set here, in file order; names are unique.
@@ -694,6 +700,9 @@ pub struct EffectiveSettings {
     pub proxy: Option<Effective<String>>,
     /// `None`: the proxy is sent no login.
     pub proxy_login: Option<Effective<String>>,
+    /// `None`: no proxy command; also when a nearer `proxy` is set (and
+    /// then `proxy` is `None` when a nearer `proxy_command` is).
+    pub proxy_command: Option<Effective<String>>,
     pub platform: Option<Effective<String>>,
     /// Merged by name: the order a name first appears, from the root down.
     pub web_links: Vec<Effective<WebLink>>,
@@ -846,8 +855,32 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         local_echo: or_default(nearest(levels, |s| s.local_echo), LocalEcho::default()),
         telnet_tls: or_default(nearest(levels, |s| s.telnet_tls), false),
         tls_ca_file: nearest(levels, |s| s.tls_ca_file.clone()),
-        proxy: nearest(levels, |s| s.proxy.clone()),
+        // The nearer of `proxy` and `proxy_command` counts (#127).
+        proxy: nearest(levels, |s| {
+            s.proxy
+                .clone()
+                .map(Some)
+                .or_else(|| s.proxy_command.as_ref().map(|_| None))
+        })
+        .and_then(|found| {
+            found.value.map(|value| Effective {
+                value,
+                origin: found.origin,
+            })
+        }),
         proxy_login: nearest(levels, |s| s.proxy_login.clone()),
+        proxy_command: nearest(levels, |s| {
+            s.proxy_command
+                .clone()
+                .map(Some)
+                .or_else(|| s.proxy.as_ref().map(|_| None))
+        })
+        .and_then(|found| {
+            found.value.map(|value| Effective {
+                value,
+                origin: found.origin,
+            })
+        }),
         platform: nearest(levels, |s| s.platform.clone()),
         web_links,
         forwards,
@@ -876,6 +909,11 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
         Some(Value::Mapping(serial)) => serial_from_mapping(serial)?,
         Some(_) => return Err(format!("`{SERIAL}` must map serial parameters to values")),
     };
+    let proxy = read_proxy(document)?;
+    let proxy_command = read_proxy_command(document)?;
+    if proxy.is_some() && proxy_command.is_some() {
+        return Err(both_proxies());
+    }
     Ok(Settings {
         protocol: read_choice(document, PROTOCOL, Protocol::parse, Protocol::expected)?,
         port: read_port(document)?,
@@ -946,8 +984,9 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
         // Read as host files always did: a number is its text, blank unset.
         telnet_tls: read_flag(document, TELNET_TLS)?,
         tls_ca_file: detail_text(document, TLS_CA_FILE)?,
-        proxy: read_proxy(document)?,
+        proxy,
         proxy_login: read_proxy_login(document)?,
+        proxy_command,
         platform: detail_text(document, PLATFORM)?,
         web_links: read_web_links(document)?,
         forwards: read_forwards(document)?,
@@ -974,6 +1013,23 @@ fn checked_proxy(text: &str) -> Result<String, String> {
         crate::session::ProxySetting::Off => "off".to_owned(),
         crate::session::ProxySetting::Through(address) => address.to_string(),
     })
+}
+
+/// A `proxy_command` setting (#127), checked, kept as written (trimmed).
+fn read_proxy_command(document: &Mapping) -> Result<Option<String>, String> {
+    let text = detail_text(document, PROXY_COMMAND)?;
+    if let Some(text) = &text {
+        crate::session::ProxyCommandSpec::parse(text)
+            .map_err(|problem| format!("`{PROXY_COMMAND}`: {problem}"))?;
+    }
+    Ok(text.map(|text| text.trim().to_owned()))
+}
+
+/// Why `proxy` and `proxy_command` are not set together.
+fn both_proxies() -> String {
+    format!(
+        "`{PROXY}` and `{PROXY_COMMAND}` are not set together: the first hop goes through one or the other"
+    )
 }
 
 /// A `proxy_login` setting (#127): the name of a secret.
@@ -1391,6 +1447,14 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
             EditError::Invalid(format!("the proxy login names no secret: {problem}"))
         })?;
     }
+    let proxy_command = normalize(edit.proxy_command.as_deref());
+    if let Some(text) = &proxy_command {
+        crate::session::ProxyCommandSpec::parse(text)
+            .map_err(|problem| EditError::Invalid(format!("the proxy command: {problem}")))?;
+    }
+    if proxy.is_some() && proxy_command.is_some() {
+        return Err(EditError::Invalid(both_proxies()));
+    }
     let serial = &edit.serial;
     if serial.baud_rate == Some(0) {
         return invalid("the baud rate must be a positive whole number");
@@ -1464,6 +1528,7 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
         tls_ca_file: normalize(edit.tls_ca_file.as_deref()),
         proxy,
         proxy_login,
+        proxy_command,
         anti_idle_send: edit.anti_idle_send.clone().filter(|text| !text.is_empty()),
         web_links,
         forwards,
@@ -1549,6 +1614,7 @@ pub(super) fn apply_settings(
         (TLS_CA_FILE, &current.tls_ca_file, &edit.tls_ca_file),
         (PROXY, &current.proxy, &edit.proxy),
         (PROXY_LOGIN, &current.proxy_login, &edit.proxy_login),
+        (PROXY_COMMAND, &current.proxy_command, &edit.proxy_command),
     ] {
         update(
             key,

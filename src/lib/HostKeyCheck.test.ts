@@ -148,3 +148,70 @@ test("a workspace's CA file is asked about with its path, hash and authorities, 
   decision("trustAndRemember")!.click();
   expect(ondecide).toHaveBeenCalledWith("trustAndRemember");
 });
+
+const proxyCommand: HostKeyQuestion = {
+  ...question,
+  key: { algorithm: "proxy command", fingerprint: "/usr/bin/ssh" },
+  proxyCommand: {
+    command: "ssh -W %h:%p bastion",
+    program: "/usr/bin/ssh",
+    sha256: "SHA256:AB:CD",
+    args: ["-W", "%h:%p", "bastion"],
+    argv: ["-W", "10.0.0.7:22", "bastion"],
+  },
+};
+
+test("a proxy command is asked about with its exact program and arguments, and Cancel has the keys (#127)", async () => {
+  const ondecide = await show(proxyCommand);
+  const card = target.querySelector("[data-proxy-command]");
+  expect(card?.getAttribute("aria-label")).toBe("Proxy command");
+  expect(target.querySelector("h2")?.textContent).toBe(
+    "Run a program to reach 10.0.0.7:22?",
+  );
+  expect(
+    target.querySelector("[data-proxy-command-program]")?.textContent,
+  ).toBe("/usr/bin/ssh");
+  const args = [...target.querySelectorAll("[data-proxy-command-arg]")].map(
+    (arg) => arg.textContent,
+  );
+  expect(args).toEqual(["-W", "10.0.0.7:22", "bastion"]);
+  expect(
+    target.querySelector("[data-proxy-command-setting]")?.textContent,
+  ).toBe("ssh -W %h:%p bastion");
+  expect(target.querySelector("[data-proxy-command-sha256]")?.textContent).toBe(
+    "SHA256:AB:CD",
+  );
+  // What Always run covers is said before it is chosen.
+  expect(
+    target
+      .querySelector("[data-proxy-command-scope]")
+      ?.textContent?.replace(/\s+/g, " "),
+  ).toContain("for every host it is used on");
+  // Not a host key's or a certificate's wording.
+  expect(target.querySelector("[data-fingerprint]")).toBeNull();
+  expect(target.querySelector("[data-ca-file]")).toBeNull();
+  expect(decision("trustOnce")?.textContent?.trim()).toBe("Run once");
+  expect(decision("trustAndRemember")?.textContent?.trim()).toBe("Always run");
+  // Running a program is never one Enter away.
+  expect(document.activeElement).toBe(decision("cancel"));
+  decision("trustOnce")!.click();
+  expect(ondecide).toHaveBeenCalledWith("trustOnce");
+});
+
+test("a proxy command with no arguments says so, and Cancel runs nothing (#127)", async () => {
+  const ondecide = await show({
+    ...proxyCommand,
+    proxyCommand: {
+      command: "/opt/relay",
+      program: "/opt/relay",
+      sha256: "SHA256:01:02",
+      args: [],
+      argv: [],
+    },
+  });
+  expect(target.querySelector("[data-proxy-command-args]")?.textContent).toBe(
+    "none",
+  );
+  decision("cancel")!.click();
+  expect(ondecide).toHaveBeenCalledWith("cancel");
+});

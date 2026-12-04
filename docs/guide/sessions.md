@@ -635,7 +635,10 @@ Both are in **Preferences → Session logs**, and are per computer.
   app's own folder (`logs` in its local data folder). Logs are kept below it,
   in a folder per workspace.
 - A workspace can **suggest** a log folder with a `log_folder` line in its
-  `_workspace.yaml` (a full path). Logs can hold secrets, so a folder a
+  `_workspace.yaml` (a full path on this computer: a network share such as
+  `\\server\logs` is refused, as merely looking at it would send your
+  Windows login to that server; set a share as your own folder in
+  Preferences instead). Logs can hold secrets, so a folder a
   workspace chose is not used until you say yes: Preferences shows the
   suggestion with **Use this folder**, and your yes is for that workspace and
   that exact path (a changed path asks again). Your own folder always wins.
@@ -824,7 +827,82 @@ refused the connection, refused the login, asked for a login and none is
 set, could not reach the device (with the proxy's reason), or answered as
 no SOCKS5 or HTTP proxy does. A proxy that does not answer waits the
 host's **Connect timeout**, as a device would. HTTPS proxies (TLS to the
-proxy) and a proxy command (`ProxyCommand`) are not supported yet.
+proxy) are not supported yet.
+
+### Proxy commands
+
+Instead of a proxy, a host or folder can name a program on this computer
+that carries the first connection over its input and output, as OpenSSH's
+`ProxyCommand` does: set **Proxy command** (`proxy_command`), for example
+`ssh -W %h:%p bastion`, `nc %h %p` or a vendor's connector. `%h` is
+replaced by the host's address, `%p` by its port and `%r` by the username,
+`%%` by a `%`. It carries the same connection a proxy would (to the host, or
+to its first jump host), for the same sessions, Files tabs, jobs and script
+tunnels. A file sets `proxy` or `proxy_command`, never both; between levels
+the nearer one counts, so a host's `proxy: off` also turns off a folder's
+command.
+
+The command never runs in a shell: the app splits it into a program and its
+arguments itself, so `|`, `&`, `;`, `<`, `>`, `(`, `)`, `$`, a backquote,
+`^` and `!` are refused. Put an argument with spaces in double or single
+quotes (`"C:\Program Files\relay\relay.exe" %h %p`); there are no escapes,
+so a Windows path's backslashes stay as written. The program is a full path
+or a bare name found on the `PATH` (never the current folder); a program
+inside the workspace's folder (or its suggested log folder), an argument
+naming a path there (a script for an interpreter), and a batch file
+(`.bat`, `.cmd`, which run through `cmd.exe`) are refused. A path in an
+argument must be absolute (`-F C:\Users\me\.ssh\relay_config`, not
+`-F .ssh\relay_config` or `-F ~/.ssh/relay_config`: `~` is not expanded, so
+write `C:\Users\me\.ssh\id_ed25519`; on Windows write `NUL`, not
+`/dev/null`). A program or path on a network share (`\\server\share\...`)
+is refused without being opened: install it on this computer. So is a path
+naming a Windows device (`COM1`, `LPT1`, `CON`, `PRN`, `AUX`, `NUL`, with
+or without an extension), which would open the device; a bare `NUL`
+argument is fine. A file an argument names (a script, a CA file, a key) is
+hashed into the approval, so when that file changes the app asks again,
+and jobs, config backups and script tunnels fail on that host until you
+approve the command again. Such a file may be up to 16 MiB. A value put in
+for `%h`, `%p` or `%r` must be plain ASCII (a host: letters, digits and
+`. _ : [ ] -`; a port: digits; a user: letters, digits and `. _ @ -`) and
+must not start an argument with `-`; any other is refused rather than
+passed on.
+
+The app reads a path from an argument's text alone, so a few arguments that
+are not meant as paths are refused as relative ones:
+
+- `kubectl exec pod/%h` (a resource name with a `/`);
+- a network in CIDR form, such as `10.0.0.0/8`;
+- an scp-style `host:x/y` (and, on Windows, `host:/x`);
+- `~/.ssh/...` and any other path starting with `~`.
+
+For these, put the call in a script at an absolute path outside the
+workspace and name that script in the proxy command, such as
+`powershell -NoProfile -File C:\Users\me\bin\relay.ps1 %h %p` (or, on
+Linux and macOS, an executable script as the program itself). The script
+is hashed into the approval like any file an argument names, so editing it
+asks again.
+
+A workspace's writer chooses the command, and it runs as you, so it runs
+only once you approve it on this computer. The first time, the session's
+pane shows the program, as its full path with the SHA-256 of the file, and
+each argument as it will run, with **Cancel** focused: **Run once** runs it
+for this tab, **Always run** remembers it on this computer (outside the
+workspace) for every host that uses this command, and **Cancel** runs
+nothing for this tab. Approval covers the program file's path and contents
+and the arguments as written: a change to any of them (a program replaced
+at the same path included) asks again. The program inherits the app's
+environment, as with OpenSSH (your SSH agent's `SSH_AUTH_SOCK` included). A stored login waits for your yes
+before it first goes through a new command, as through a new proxy. A
+quick connection never runs one, and a job or a script's tunnel never asks:
+they run only a command already approved with **Always run**. The system
+ssh tab is refused for a host with a proxy command and no jump host
+(`ssh` would run it through your shell); behind a jump host, the app runs
+it to reach the first jump host.
+
+The command runs with no window, and ends with the session (or the Files
+tab, or the tunnel), when the connect timeout passes, and with everything it
+started. If it fails, the session says so with the start of what it wrote
+to its error output.
 
 ## Port forwards
 

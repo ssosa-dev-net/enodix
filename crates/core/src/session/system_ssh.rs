@@ -850,6 +850,7 @@ async fn prepare(
                         .map(Into::into),
                     ca_file: None,
                     tls: None,
+                    proxy_command: None,
                 };
                 let decision = tokio::select! {
                     decision = asker.ask(question) => decision,

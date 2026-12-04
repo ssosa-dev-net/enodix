@@ -261,6 +261,26 @@ export interface HostKeyQuestion {
    * key is then the file and the SHA-256 of its contents; "trustAndRemember"
    * approves it with these contents. */
   caFile?: CaFileQuestion | null;
+  /** The question is about the proxy command a host's settings name
+   * (#127), before it runs: the program and its arguments. The key is then
+   * the program; "trustOnce" runs it for this tab, "trustAndRemember"
+   * approves it on this computer, "cancel" runs nothing for this tab. */
+  proxyCommand?: ProxyCommandQuestion | null;
+}
+
+/** A proxy command, as the user is asked about it before it first runs. */
+export interface ProxyCommandQuestion {
+  /** The setting as written. */
+  command: string;
+  /** The program that would run: its full path. */
+  program: string;
+  /** `SHA256:` and the hash of the program's bytes (an approval covers
+   * them with the path). */
+  sha256: string;
+  /** Its arguments as written (what an approval covers). */
+  args: string[];
+  /** Its arguments as they would run now (`%h`, `%p`, `%r` replaced). */
+  argv: string[];
 }
 
 /** A workspace's CA file for telnet over TLS, as the user is asked about it. */

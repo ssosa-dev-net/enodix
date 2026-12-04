@@ -363,7 +363,10 @@ fn unattended(
     let preferences = Preferences::load(&settings);
     let store = open_store()?;
     let profiles = Profiles::new(store.store(), &workspace)
-        .with_places(LoginPlaces::in_data_folder(&settings));
+        .with_places(LoginPlaces::in_data_folder(&settings))
+        // A proxy command runs only if this user approved it in the app
+        // (#127): never asked here.
+        .with_approvals(Approvals::in_data_folder(&settings));
     let allowed = Unattended {
         production: switches.production,
         guarded: switches.guarded,
