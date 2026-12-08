@@ -3,6 +3,9 @@
 /src-tauri/gen/
 /src-tauri/icons/
 /docs/
+# Local agent environment and session worktrees (not in the repository)
+/.claude/
+/.agents/
 package-lock.json
 /crates/core/tests/fixtures/
 /src/test/paste-plans.json
