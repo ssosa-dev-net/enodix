@@ -222,26 +222,27 @@ describe("Ctrl+Shift+6 (Ctrl-^)", () => {
 // core found no problem with the entry.
 describe("the keymap", () => {
   const keymap: Record<string, KeyAction> = {
-    F5: { kind: "send", text: "show version\\r" },
+    F5: { kind: "send", text: "show version" },
     "Ctrl+Alt+B": { kind: "break" },
     "Ctrl+V": { kind: "send", text: "^V" },
     "Ctrl+K": { kind: "send", text: "^K" },
   };
   const resolved: Record<string, ResolvedKey> = {
-    F5: { chunks: ["show version", "\r"], paste: null, problem: null },
-    "Ctrl+Alt+B": { chunks: [], paste: null, problem: null },
+    F5: { chunks: ["show version"], paste: null, bytes: 12, problem: null },
+    "Ctrl+Alt+B": { chunks: [], paste: null, bytes: 0, problem: null },
     "Ctrl+V": {
       chunks: [],
       paste: null,
+      bytes: 2,
       problem: "Ctrl+V is kept by the app: it pastes",
     },
-    "Ctrl+K": { chunks: ["\x0b"], paste: null, problem: null },
+    "Ctrl+K": { chunks: ["\x0b"], paste: null, bytes: 1, problem: null },
   };
 
   test("a function key stands alone", () => {
     const found = mappedKey(press("F5", "F5"), keymap, resolved);
     expect(found?.chord).toBe("F5");
-    expect(found?.chunks).toEqual(["show version", "\r"]);
+    expect(found?.chunks).toEqual(["show version"]);
   });
 
   test("a chord with Ctrl or Alt finds its mapping", () => {

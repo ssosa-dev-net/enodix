@@ -437,11 +437,13 @@ connection, so it reconnects by itself; one the device closes does not.
   press: holding it sends nothing more. Tooltips and the palette still name
   the default keys, and a separate session window keeps its own.
 - **Keymap**: under **Key bindings**, the **Keymap** maps any key to what you
-  choose: **text** typed into the session, a **snippet**, **Break** (serial and
-  telnet sessions; on others the terminal says there is none), or one of the
-  app's actions (a second key for it). Click the key field, press the keys,
-  choose what it does and press **Add**. It is yours alone, kept with your
-  other preferences on this computer; a workspace cannot remap keys.
+  choose: **text** sent to the session (typed, or pasted when it holds a line
+  break: see below), a **snippet**, **Break** (serial and telnet sessions; on
+  others the terminal says there is none), or one of the app's actions (a
+  second key for it). Click the key field, press the keys, choose what it
+  does and press **Add**. It is yours alone, kept with your other
+  preferences on this computer; a workspace cannot remap keys. A held key
+  sends once.
   - **Which keys.** A key with Ctrl or Alt, or a function key (F1 to F24) on
     its own. Plain letters, digits and Shift alone are never mapped, so a
     mapping cannot take over typing.
@@ -449,9 +451,9 @@ connection, so it reconnects by itself; one the device closes does not.
     `\a`, `\b`, `\f`, `\v`, `\0`, `\\` (a backslash), `\^` (a caret) and
     `\xNN` (a byte; the bytes together must be UTF-8). `^C` style writes a
     control character (`^V` is 0x16, `^[` Escape, `^?` DEL); a caret before
-    anything else is a caret. At most 256 bytes. `show version\r` types the
-    command and presses Enter. A slip (`\q`) is shown on the entry, which is
-    not in force until it is fixed.
+    anything else is a caret. At most 256 bytes. `show version\r` sends the
+    command and its Enter, as a paste. A slip (`\q`) is shown on the entry,
+    which is not in force until it is fixed.
   - **Text left on the line is typing.** A text with no line break
     (`show version`, `^C`) goes to the session as keys you pressed, in one
     go: it reaches every member of the multi-send group, stops a paste or a
@@ -466,9 +468,15 @@ connection, so it reconnects by itself; one the device closes does not.
     the command guard names a line such as `reload`, it reaches the
     multi-send group only as the group's paste (one question, naming the
     members), and a key you type meanwhile stops it. When it stops a
-    snippet's steps, none of it is sent, its Enter included. Like any paste,
-    a shell that turned bracketed paste on puts the line on its command line
-    without running it.
+    snippet's steps, none of it is sent, its Enter included.
+    - Every line break of a mapped line is sent as Enter (CR), as a paste's
+      are: `\n` and `\r\n` reach the device as CR too.
+    - A mapped line that also holds a control character (`^U` before the
+      command, an Escape) asks before it is sent on every host, lab ones
+      included, as a paste with control characters does.
+    - Like any paste, a command line that turned bracketed paste on (bash,
+      vtysh, SR Linux) puts the line on its command line without running
+      it.
   - **A snippet** goes the way the snippet key does (a snippet with steps runs
     its steps, with their checks).
   - **Where it works.** In a connected terminal. A key pressed in a text field

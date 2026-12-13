@@ -1120,6 +1120,7 @@ async fn a_mapped_line_that_stops_the_run_sends_nothing_not_even_its_enter() {
         &ResolvedKey {
             chunks: vec!["\r".into()],
             paste: None,
+            bytes: 1,
             problem: None,
         },
         10,

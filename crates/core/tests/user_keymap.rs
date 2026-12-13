@@ -453,8 +453,9 @@ fn a_mapped_line_in_the_group_asks_once_for_every_member() {
 
 // A mapping writes Enter as `\r`; pasted, a lone CR would ask on every host
 // (drawn, it hides what came before it). The text to paste has its line
-// breaks as LF: the terminal sends CR for each, so the device gets the same
-// bytes, and a lab host asks no more than for the same line pasted.
+// breaks as LF: the terminal pastes every line break as CR (Enter), so the
+// device gets Enter for each, and a lab host asks no more than for the same
+// line pasted.
 #[test]
 fn a_mapped_line_on_a_lab_host_with_the_default_rules_is_not_asked() {
     let preferences = with_keymap(&[
@@ -498,4 +499,25 @@ fn a_mapped_line_on_a_lab_host_with_the_default_rules_is_not_asked() {
             .plan
             .confirm
     );
+}
+
+// The size shown beside a mapping is of the text as written, once its
+// escapes are read (what the limit counts), not of the text to paste.
+#[test]
+fn a_mapping_counts_the_bytes_of_its_text_as_written() {
+    let preferences = with_keymap(&[
+        ("F5", send("a\\r\\n")),
+        ("F6", send("show")),
+        ("F7", send("x\\q")),
+        ("F8", KeyAction::Break),
+    ]);
+    let bytes = |chord: &str| preferences.keymap_resolved[chord].bytes;
+    assert_eq!(
+        preferences.keymap_resolved["F5"].paste.as_deref(),
+        Some("a\n")
+    );
+    assert_eq!(bytes("F5"), 3);
+    assert_eq!(bytes("F6"), 4);
+    assert_eq!(bytes("F7"), 0);
+    assert_eq!(bytes("F8"), 0);
 }

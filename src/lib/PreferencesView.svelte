@@ -199,13 +199,10 @@
       : null;
   }
 
+  /** The core's count of the text as written, escapes read (#341: not the
+   * text to paste, whose line breaks the core rewrites). */
   function bytesOf(chord: string): number {
-    const resolved = current.keymapResolved[chord];
-    if (resolved?.paste) return new TextEncoder().encode(resolved.paste).length;
-    return (resolved?.chunks ?? []).reduce(
-      (total, chunk) => total + new TextEncoder().encode(chunk).length,
-      0,
-    );
+    return current.keymapResolved[chord]?.bytes ?? 0;
   }
 
   const SHORTCUTS: [string, string][] = [

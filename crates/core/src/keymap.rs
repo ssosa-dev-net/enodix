@@ -67,8 +67,13 @@ pub struct ResolvedKey {
     /// and its Enter, two commands), the whole text: it is sent as a paste,
     /// through the paste gates (the plan, the group's plan, the question on
     /// a production host, the command guard), never as typing. Its line
-    /// breaks are LF, which the terminal pastes as CR.
+    /// breaks are LF; the terminal pastes every line break as CR (Enter),
+    /// so a mapping's `\n` or `\r\n` reaches the device as CR.
     pub paste: Option<String>,
+    /// For a string mapping, how many bytes its text is once its escapes
+    /// are read (what [`MAX_SEND_BYTES`] limits), as the user wrote it; 0
+    /// for the other kinds and when the text cannot be read.
+    pub bytes: usize,
     /// Why the mapping is not in force, in words for the user; `None`: it
     /// is. A mapping with a problem is kept as it is, never dropped.
     pub problem: Option<String>,
@@ -162,8 +167,9 @@ pub fn needs_paste(text: &str) -> bool {
 
 /// A mapped text to paste with its line breaks (CR LF, a lone CR) as LF.
 /// A mapping writes Enter as `\r`, but a lone CR in a paste asks on every
-/// host, as drawn it can hide what came before it; the terminal sends CR
-/// for each LF it pastes, so the device gets the same bytes.
+/// host, as drawn it can hide what came before it. Nothing is lost by it:
+/// the terminal pastes every line break (CR, LF, CR LF) as one CR, so the
+/// device gets Enter for each, whichever the mapping wrote.
 fn as_pasted(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
@@ -232,6 +238,7 @@ pub fn resolve(
         .map(|(chord, action)| {
             let mut chunks = Vec::new();
             let mut paste = None;
+            let mut bytes = 0;
             let mut problem = None;
             if let Some(what) = reserved_key(chord) {
                 problem = Some(format!("{chord} is kept by the app: it {what}"));
@@ -245,8 +252,14 @@ pub fn resolve(
             if problem.is_none() {
                 match action {
                     KeyAction::Send { text } => match decode_escapes(text) {
-                        Ok(decoded) if needs_paste(&decoded) => paste = Some(as_pasted(&decoded)),
-                        Ok(decoded) => chunks = typed_chunks(&decoded),
+                        Ok(decoded) => {
+                            bytes = decoded.len();
+                            if needs_paste(&decoded) {
+                                paste = Some(as_pasted(&decoded));
+                            } else {
+                                chunks = typed_chunks(&decoded);
+                            }
+                        }
                         Err(why) => problem = Some(why),
                     },
                     KeyAction::Action { id } if !SHORTCUT_ACTIONS.iter().any(|(a, _)| a == id) => {
@@ -260,6 +273,7 @@ pub fn resolve(
                 ResolvedKey {
                     chunks,
                     paste,
+                    bytes,
                     problem,
                 },
             )
