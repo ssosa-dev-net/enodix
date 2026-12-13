@@ -266,6 +266,23 @@ export interface HostKeyQuestion {
    * the program; "trustOnce" runs it for this tab, "trustAndRemember"
    * approves it on this computer, "cancel" runs nothing for this tab. */
   proxyCommand?: ProxyCommandQuestion | null;
+  /** The question is about the anti-idle text a host's settings name
+   * (#340), before a session first types it. The key is then the text and
+   * its SHA-256; "trustAndRemember" approves it on this computer,
+   * "trustOnce" sends it in this tab, "cancel" connects without it. */
+  antiIdle?: AntiIdleQuestion | null;
+}
+
+/** An anti-idle text, as the user is asked about it before it is typed. */
+export interface AntiIdleQuestion {
+  /** The text, control characters written out (`\r`, `\n`, ...). */
+  shown: string;
+  /** Its length in bytes. */
+  bytes: number;
+  /** How often it would be typed, in seconds. */
+  everySecs: number;
+  /** The host is production. */
+  production: boolean;
 }
 
 /** A proxy command, as the user is asked about it before it first runs. */

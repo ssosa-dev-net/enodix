@@ -19,6 +19,8 @@
   const caFile = $derived(question.caFile ?? null);
   /** A host's proxy command, before it first runs (#127). */
   const command = $derived(question.proxyCommand ?? null);
+  /** A host's anti-idle text, before a session first types it (#340). */
+  const antiIdle = $derived(question.antiIdle ?? null);
   const rememberable = $derived(!question.cannotRemember);
   const where = $derived(`${question.host}:${question.port}`);
   let card: HTMLElement;
@@ -31,7 +33,7 @@
     if (!ready || focused) return;
     focused = true;
     const selector =
-      changed || question.unvouched || caFile || command
+      changed || question.unvouched || caFile || command || antiIdle
         ? "[data-decision=cancel]"
         : rememberable
           ? "[data-decision=trustAndRemember]"
@@ -49,19 +51,49 @@
     role={changed ? "alert" : "dialog"}
     aria-label={changed
       ? "Host key changed"
-      : command
-        ? "Proxy command"
-        : caFile
-          ? "Workspace CA file"
-          : certificate
-            ? "Untrusted TLS certificate"
-            : "Unknown host key"}
+      : antiIdle
+        ? "Anti-idle text"
+        : command
+          ? "Proxy command"
+          : caFile
+            ? "Workspace CA file"
+            : certificate
+              ? "Untrusted TLS certificate"
+              : "Unknown host key"}
     data-host-key={changed ? "changed" : "first-use"}
     data-tls-certificate={certificate ? "" : undefined}
     data-ca-file={caFile ? "" : undefined}
     data-proxy-command={command ? "" : undefined}
+    data-anti-idle={antiIdle
+      ? antiIdle.production
+        ? "production"
+        : ""
+      : undefined}
   >
-    {#if command}
+    {#if antiIdle}
+      <h2>Type this text into {where} while you are idle?</h2>
+      <p>
+        The host's settings say to type this text into the device every
+        {antiIdle.everySecs} seconds without your typing, exactly as if you typed
+        it, so that the device does not log you out. Whoever wrote the workspace chose
+        it. Send it only if you know what the device does with it. A changed text
+        asks again; without it the session sends only a keepalive the device does
+        not show.
+      </p>
+      {#if antiIdle.production}
+        <p class="production" data-anti-idle-production>
+          This host is marked production.
+        </p>
+      {/if}
+      <p data-anti-idle-scope>
+        Always send approves this text on this computer, for every host whose
+        settings name it.
+      </p>
+      <dl>
+        <dt>Text ({antiIdle.bytes} bytes)</dt>
+        <dd><code data-anti-idle-text>{antiIdle.shown}</code></dd>
+      </dl>
+    {:else if command}
       <h2>Run a program to reach {where}?</h2>
       <p>
         The workspace says to reach this host through a proxy command: a program
@@ -169,7 +201,7 @@
         </dd>
       </dl>
     {/if}
-    {#if question.moved}
+    {#if question.moved && !antiIdle}
       <p class="moved" data-host-key-moved>
         {question.moved}: its stored login last went to the address before.
         Connect only if you know why the address changed.
@@ -185,7 +217,9 @@
     {/if}
     {#if question.cannotRemember}
       <p data-host-key-not-rememberable>
-        This key can be trusted for this connection only: {question.cannotRemember}.
+        {antiIdle
+          ? "This text is asked about in each tab"
+          : "This key can be trusted for this connection only"}: {question.cannotRemember}.
       </p>
     {/if}
     {#if question.certificate}
@@ -200,20 +234,22 @@
         disabled={!ready}
         onclick={() => ondecide("cancel")}
       >
-        Cancel
+        {antiIdle ? "Do not send" : "Cancel"}
       </button>
       <button
         data-decision="trustOnce"
         disabled={!ready}
         onclick={() => ondecide("trustOnce")}
       >
-        {command
-          ? "Run once"
-          : caFile
-            ? "Use once"
-            : changed
-              ? "Connect once"
-              : "Trust once"}
+        {antiIdle
+          ? "Send in this tab"
+          : command
+            ? "Run once"
+            : caFile
+              ? "Use once"
+              : changed
+                ? "Connect once"
+                : "Trust once"}
       </button>
       {#if rememberable}
         <button
@@ -222,13 +258,15 @@
           disabled={!ready}
           onclick={() => ondecide("trustAndRemember")}
         >
-          {command
-            ? "Always run"
-            : caFile
-              ? "Approve and remember"
-              : changed
-                ? "Replace the stored key"
-                : "Trust and remember"}
+          {antiIdle
+            ? "Always send"
+            : command
+              ? "Always run"
+              : caFile
+                ? "Approve and remember"
+                : changed
+                  ? "Replace the stored key"
+                  : "Trust and remember"}
         </button>
       {/if}
     </div>
@@ -278,6 +316,12 @@
 
   .certificate {
     color: var(--muted);
+  }
+
+  .production {
+    padding: var(--space-2);
+    border-left: 3px solid var(--env-production);
+    font-weight: var(--weight-semibold);
   }
 
   .moved {

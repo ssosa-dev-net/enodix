@@ -32,6 +32,11 @@
 //! program replaced at the same path, a changed argument, or the same name
 //! found elsewhere on the `PATH` asks again).
 //!
+//! A sixth: the anti-idle text a host's settings name (`anti_idle_send`,
+//! #340), because it is typed into the device as if the user typed it
+//! ([`ApprovedAntiIdleText`]: by the SHA-256 of the text, so a changed
+//! text asks again, on every host that names it).
+//!
 //! Neither is used until the user has said so on this computer. A
 //! definition is approved by its [digest](PlatformDefinition::digest), so
 //! any change to it (a command, a pattern, a name) asks again; the same
@@ -160,9 +165,20 @@ pub struct ArgumentFile {
     pub sha256: String,
 }
 
+/// An anti-idle text the user approved (#340): its SHA-256 (lower-case
+/// hexadecimal, of its UTF-8 bytes), and the text then (for the user
+/// reading the file).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedAntiIdleText {
+    pub sha256: String,
+    pub text: String,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Kept {
+    #[serde(default)]
+    anti_idle_texts: Vec<ApprovedAntiIdleText>,
     #[serde(default)]
     ca_files: Vec<CaFileKey>,
     #[serde(default)]
@@ -372,6 +388,35 @@ impl Approvals {
         self.update(|kept| {
             if !kept.proxy_commands.contains(&key) {
                 kept.proxy_commands.push(key);
+            }
+        })
+    }
+
+    /// Whether the anti-idle text whose SHA-256 is `sha256` is approved
+    /// (#340).
+    pub fn anti_idle_text_approved(&self, sha256: &str) -> bool {
+        self.kept()
+            .anti_idle_texts
+            .iter()
+            .any(|kept| kept.sha256 == sha256)
+    }
+
+    /// Approves the anti-idle text `text` from now on, on every host that
+    /// names it; a changed text asks again. A text the session asks about
+    /// every time ([`crate::session::AntiIdleText::why_asked_every_time`])
+    /// is never looked up, so approving one changes nothing.
+    pub fn approve_anti_idle_text(&self, text: &str) -> io::Result<()> {
+        let sha256 = crate::session::AntiIdleText::new(text).digest();
+        self.update(|kept| {
+            if !kept
+                .anti_idle_texts
+                .iter()
+                .any(|kept| kept.sha256 == sha256)
+            {
+                kept.anti_idle_texts.push(ApprovedAntiIdleText {
+                    sha256,
+                    text: text.to_owned(),
+                });
             }
         })
     }

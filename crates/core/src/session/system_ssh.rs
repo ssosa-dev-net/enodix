@@ -851,6 +851,7 @@ async fn prepare(
                     ca_file: None,
                     tls: None,
                     proxy_command: None,
+                    anti_idle: None,
                 };
                 let decision = tokio::select! {
                     decision = asker.ask(question) => decision,

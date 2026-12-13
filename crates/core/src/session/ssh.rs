@@ -386,6 +386,7 @@ impl client::Handler for Client {
             ca_file: None,
             tls: None,
             proxy_command: None,
+            anti_idle: None,
         };
         let changed = question.changed();
         let decision = self.asker.lock().await.ask(question).await;
@@ -967,8 +968,8 @@ async fn pump(
                     }
                     // Typed into the device: never into a group member,
                     // nor into a transfer.
-                    Some(bytes) if transfer.is_none() && starting.is_none() => {
-                        idle_text = Some(bytes.clone());
+                    Some(text) if transfer.is_none() && starting.is_none() => {
+                        idle_text = Some(text.bytes().to_vec());
                     }
                     Some(_) => {}
                 }

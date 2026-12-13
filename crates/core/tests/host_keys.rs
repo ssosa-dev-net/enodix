@@ -70,6 +70,7 @@ async fn the_first_connection_shows_the_key_type_and_fingerprint() {
             ca_file: None,
             tls: None,
             proxy_command: None,
+            anti_idle: None,
         }
     );
     assert!(question.key.fingerprint.starts_with("SHA256:"));

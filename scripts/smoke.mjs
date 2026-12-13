@@ -20241,6 +20241,57 @@ async function telnet({
     "a workspace's CA file was asked about with its path, hash and authority, refused on Cancel, approved and remembered, and asked about again once changed",
   );
 
+  // A workspace's anti-idle text (#340) is asked about before a session
+  // first types it, written out, Do not send focused, the production mark
+  // shown; Always send keeps it by its hash, and the next session to the
+  // host is not asked again.
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\nenvironment: production\nanti_idle: 600\nanti_idle_send: "smoke idle"\n`,
+  );
+  const antiIdleCard = `${SHOWN_SESSION} [data-anti-idle=production]`;
+  await doubleClick(hostRow);
+  await until("the anti-idle card, its buttons ready", () =>
+    exists(`${antiIdleCard} [data-decision=cancel]:not(:disabled)`),
+  );
+  const shownText = (
+    await text(`${antiIdleCard} [data-anti-idle-text]`)
+  ).trim();
+  if (shownText !== "smoke idle") {
+    fail(`the anti-idle card shows the text "${shownText}"`);
+  }
+  if (!(await exists(`${antiIdleCard} [data-anti-idle-production]`))) {
+    fail("the anti-idle card does not say the host is production");
+  }
+  await until("Do not send focused on the anti-idle card", () =>
+    evaluate(
+      `document.activeElement?.matches(${JSON.stringify(`${antiIdleCard} [data-decision=cancel]`)}) === true`,
+    ),
+  );
+  await screenshot("anti-idle-text");
+  await mouseClick(
+    evaluate,
+    `${antiIdleCard} [data-decision=trustAndRemember]`,
+  );
+  await loginPrompt();
+  const antiIdleHash = createHash("sha256").update("smoke idle").digest("hex");
+  const keptAntiIdle = readFileSync(join(appData, "approvals.json"), "utf8");
+  if (!keptAntiIdle.includes(antiIdleHash)) {
+    fail(`the anti-idle text's approval is not kept: ${keptAntiIdle}`);
+  }
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  await doubleClick(hostRow);
+  await loginPrompt();
+  if (await exists(`${SHOWN_SESSION} [data-anti-idle]`)) {
+    fail("an approved anti-idle text was asked about again");
+  }
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  step(
+    "a workspace's anti-idle text was asked about, written out and marked production, before it was typed, and approved once for good",
+  );
+
   // Through a proxy (#127): a SOCKS5 proxy here carries the telnet
   // connection, and is sent the device's name to resolve (nothing else
   // resolves it). The host's details, the host editor and the session's
