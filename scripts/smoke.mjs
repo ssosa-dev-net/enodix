@@ -20529,7 +20529,7 @@ async function telnet({
     async () => (await exists(wayCheck)) || (await exists(answered)),
   );
   if (await exists(wayCheck)) {
-    await clickOn(`${wayCheck} [data-address-check=go]`);
+    await mouseClick(evaluate, `${wayCheck} [data-address-check=go]`);
   }
   await until("the Login answered marker", () => exists(answered));
   // The profile's username may be another than the device's by now (the
