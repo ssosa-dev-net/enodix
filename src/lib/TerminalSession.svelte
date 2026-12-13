@@ -1214,8 +1214,9 @@
   }
 
   /**
-   * Types `chunks` into this session as keys (a keymap string, #101), each
-   * as its own write of typed input: it reaches the multi-send group, stops
+   * Types `chunks` into this session as keys (a keymap string with no line
+   * break, or one key's sequence alone, #101; the core gives one chunk),
+   * each as its own write of typed input: it reaches the multi-send group, stops
    * a paste or a snippet's steps, and the core holds it to the rules for
    * typing, exactly like the keys themselves. Only while connected;
    * returns whether it was typed.
@@ -1227,7 +1228,8 @@
   }
 
   /**
-   * Pastes `text` for a mapped key (#101) whose text has more than one line:
+   * Pastes `text` for a mapped key (#101) whose text holds a line break and
+   * other text, one command and its Enter included (#341):
    * the way a snippet's text goes, through `pasteText` and so the paste
    * gates (the plan, the group's plan when the tab is a member, the question
    * on a production host or a multi-line paste). Only while connected;

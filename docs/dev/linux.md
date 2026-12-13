@@ -15,7 +15,7 @@ npm run test:linux
 runs, on Linux:
 
 1. `cargo clippy -p enodix-core -p enodix-cli --all-targets -- -D warnings`
-2. `cargo test -p enodix-core -p enodix-cli`, inside a session bus of its
+2. `cargo nextest run -p enodix-core -p enodix-cli`, inside a session bus of its
    own with a GNOME Keyring of its own (unlocked with a throwaway
    password) when `gnome-keyring-daemon` is installed, so that the
    keychain tests run against a real Secret Service and must find it
@@ -25,7 +25,7 @@ runs, on Linux:
 3. `npm run test:python` (`node scripts/test-python.mjs`)
 
 CI (`ci.yml`, Linux) installs `gnome-keyring` and runs the whole
-`cargo test --workspace` the same way.
+`cargo nextest run --workspace` the same way.
 
 On Linux it runs in the checkout. On Windows it runs in WSL: the working
 tree is copied with rsync (following `.gitignore`, so no `target/`, no
@@ -58,6 +58,7 @@ and as the user:
 
 ```
 curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy
+cargo install cargo-nextest --locked
 ```
 
 `libudev-dev` is for the `serialport` crate. Rust must be 1.90 or newer.

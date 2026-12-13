@@ -255,7 +255,40 @@ fn is_control(character: char) -> bool {
 }
 
 fn has_controls(text: &str) -> bool {
-    text.chars().any(is_control)
+    !control_characters(text, false).is_empty()
+}
+
+/// The characters of `text` a paste asks about ([`is_control`]), and a tab
+/// too when `tab` says (a snippet's steps refuse one, #342: it completes a
+/// word), each once, in the order they appear. A paste and a snippet's
+/// steps share this rule.
+pub(crate) fn control_characters(text: &str, tab: bool) -> String {
+    let mut found = String::new();
+    for character in text.chars() {
+        if (is_control(character) || (tab && character == '\t')) && !found.contains(character) {
+            found.push(character);
+        }
+    }
+    found
+}
+
+/// `characters` (from [`control_characters`]) named for a message, never
+/// drawn: a C0 control or DEL as its mark and code (`^U (U+0015)`,
+/// `^? (U+007F)`), any other by its code alone (`U+200B`), separated by
+/// spaces.
+pub(crate) fn named_controls(characters: &str) -> String {
+    characters
+        .chars()
+        .map(|c| match c as u32 {
+            code @ 0..=0x1f => format!(
+                "^{} (U+{code:04X})",
+                char::from_u32(code + 64).unwrap_or('?')
+            ),
+            0x7f => "^? (U+007F)".to_string(),
+            code => format!("U+{code:04X}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Whether `text` has a carriage return that is not followed by a line

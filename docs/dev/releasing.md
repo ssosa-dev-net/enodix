@@ -314,7 +314,7 @@ comment on the pull request.
   own that tries to break the fix, and says what happened.
 - **Mechanical checks from a clean clone**, after `rustup update stable`:
   `npm run format:check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace`, `npm run lint`, and `npm run test:python` when
+  `cargo nextest run --workspace`, `npm run lint`, and `npm run test:python` when
   `python/` or `crates/cli/` changed. CI must be green on Ubuntu and Windows.
 - **For a bug**, revert the fix and see the new test fail; then restore it.
 - **The device checks the change calls for**: the smoke test
