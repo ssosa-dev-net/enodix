@@ -17795,6 +17795,12 @@ async function credentialProfiles({
   await until("the waiting login in the bottom notice", () =>
     exists('[data-logins-waiting-change="Lab/smoke-r1.yaml"]'),
   );
+  // Not now: it stays out of the way until the list changes.
+  await clickOn("[data-logins-waiting-action=dismiss]");
+  await until(
+    "the bottom notice of waiting logins dismissed",
+    async () => !(await exists("[data-logins-waiting]")),
+  );
   await pressEnter();
   const asked = await until("the address question in the pane", () =>
     text(addressCheck(SHOWN_SESSION)),

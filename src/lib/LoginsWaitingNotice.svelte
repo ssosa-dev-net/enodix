@@ -93,25 +93,26 @@
   <aside class="notice" aria-live="polite" data-logins-waiting>
     <p class="title">Send stored logins where they have not gone before?</p>
     <p class="detail">
-      The workspace's files changed where a stored password would go: hosts this
-      computer has not seen, a new address, another profile, or a login in
-      clear. Until you say yes, connecting asks first and jobs leave these hosts
-      out.
+      Until you say yes, connecting asks first and jobs leave these hosts out.
     </p>
     {#each groups as group (group.profile)}
       <section data-logins-waiting-profile={group.profile}>
-        <p class="profile">
-          The profile <code>{visible(group.profile)}</code>, {hosts(
-            group.changes.length,
-          )}
-        </p>
-        <ul>
-          {#each group.changes as change (key(change))}
-            <li data-logins-waiting-change={change.host}>
-              {visible(addressChangeText(change))}
-            </li>
-          {/each}
-        </ul>
+        <!-- Folded, so the card stays small beside the panes' questions;
+             the yes sends only what the list holds. -->
+        <details>
+          <summary class="profile">
+            The profile <code>{visible(group.profile)}</code>, {hosts(
+              group.changes.length,
+            )}
+          </summary>
+          <ul>
+            {#each group.changes as change (key(change))}
+              <li data-logins-waiting-change={change.host}>
+                {visible(addressChangeText(change))}
+              </li>
+            {/each}
+          </ul>
+        </details>
         <div class="actions">
           <button
             type="button"
@@ -165,6 +166,11 @@
   .title,
   .profile {
     font-weight: var(--weight-semibold);
+  }
+
+  .profile {
+    cursor: pointer;
+    overflow-wrap: anywhere;
   }
 
   .detail {
