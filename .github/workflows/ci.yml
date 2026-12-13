@@ -106,6 +106,7 @@ jobs:
       # password; ENODIX_REQUIRE_KEYCHAIN makes the keychain tests fail
       # rather than skip if it did not start. With its password the locked
       # keyring test (tests/keychain_locked.rs) locks it and unlocks it again.
+      # nextest runs the test binaries side by side, so that test runs alone, after the rest.
       - name: Tests (with a Secret Service)
         if: runner.os == 'Linux'
         env:
@@ -116,7 +117,8 @@ jobs:
           mkdir -p "$XDG_DATA_HOME"
           dbus-run-session -- sh -c '
             printf %s "$ENODIX_TEST_KEYRING_PASSWORD" | gnome-keyring-daemon --unlock --components=secrets >/dev/null &&
-            cargo nextest run --workspace --no-fail-fast'
+            cargo nextest run --workspace --no-fail-fast -E "not binary(keychain_locked)" &&
+            cargo nextest run -p enodix-core --test keychain_locked'
 
       # XMODEM, YMODEM and ZMODEM against the real lrzsz through a relay on a pty: opt
       # in (#[ignore]) as it needs both programs, which this job installs.
