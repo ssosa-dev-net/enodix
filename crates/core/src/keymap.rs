@@ -66,7 +66,8 @@ pub struct ResolvedKey {
     /// For a string mapping with a line break and other text (one command
     /// and its Enter, two commands), the whole text: it is sent as a paste,
     /// through the paste gates (the plan, the group's plan, the question on
-    /// a production host, the command guard), never as typing.
+    /// a production host, the command guard), never as typing. Its line
+    /// breaks are LF, which the terminal pastes as CR.
     pub paste: Option<String>,
     /// Why the mapping is not in force, in words for the user; `None`: it
     /// is. A mapping with a problem is kept as it is, never dropped.
@@ -159,6 +160,14 @@ pub fn needs_paste(text: &str) -> bool {
     typed_chunks(text).len() > 1
 }
 
+/// A mapped text to paste with its line breaks (CR LF, a lone CR) as LF.
+/// A mapping writes Enter as `\r`, but a lone CR in a paste asks on every
+/// host, as drawn it can hide what came before it; the terminal sends CR
+/// for each LF it pastes, so the device gets the same bytes.
+fn as_pasted(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// Cuts `text` into the writes that count as typing
 /// ([`crate::paste::is_typing`]): each line break (CR, LF, CR LF, keypad
 /// Enter `ESC O M`, with an Escape before it) on its own, the text between
@@ -236,7 +245,7 @@ pub fn resolve(
             if problem.is_none() {
                 match action {
                     KeyAction::Send { text } => match decode_escapes(text) {
-                        Ok(decoded) if needs_paste(&decoded) => paste = Some(decoded),
+                        Ok(decoded) if needs_paste(&decoded) => paste = Some(as_pasted(&decoded)),
                         Ok(decoded) => chunks = typed_chunks(&decoded),
                         Err(why) => problem = Some(why),
                     },

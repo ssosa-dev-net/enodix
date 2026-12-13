@@ -25,7 +25,7 @@ const keymap: Record<string, KeyAction> = {
 };
 const resolved: Record<string, ResolvedKey> = {
   F5: { chunks: ["show version"], paste: null, problem: null },
-  F12: { chunks: [], paste: "reload\r", problem: null },
+  F12: { chunks: [], paste: "reload\n", problem: null },
   F6: { chunks: [], paste: "conf t\rreload\r", problem: null },
   F7: { chunks: [], paste: null, problem: null },
   F8: { chunks: [], paste: null, problem: null },
@@ -83,7 +83,7 @@ describe("a mapped key", () => {
   test("one command and its Enter is a paste, never typed", () => {
     expect(dispatch(press(terminal, "F12"))).toEqual({
       kind: "paste",
-      text: "reload\r",
+      text: "reload\n",
     });
   });
 

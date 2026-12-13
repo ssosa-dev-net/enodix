@@ -334,11 +334,11 @@ fn a_mapped_line_resolves_to_a_paste_and_text_left_on_the_line_to_typing() {
 
     let two = &preferences.keymap_resolved["F5"];
     assert_eq!(two.problem, None);
-    assert_eq!(two.paste.as_deref(), Some("conf t\rreload\r"));
+    assert_eq!(two.paste.as_deref(), Some("conf t\nreload\n"));
     assert!(two.chunks.is_empty(), "never typed");
 
     let one = &preferences.keymap_resolved["F6"];
-    assert_eq!(one.paste.as_deref(), Some("reload\r"));
+    assert_eq!(one.paste.as_deref(), Some("reload\n"));
     assert!(one.chunks.is_empty(), "never typed");
 
     assert_eq!(preferences.keymap_resolved["F7"].paste, None);
@@ -395,7 +395,7 @@ fn a_mapped_reload_and_its_enter_asks_on_production() {
     let planned = gate.plan(SessionId(1), &text, production(), PasteRules::OFF);
 
     assert!(planned.plan.confirm);
-    assert_eq!(planned.plan.lines, ["reload\r"]);
+    assert_eq!(planned.plan.lines, ["reload\n"]);
     assert!(!planned.plan.guarded.is_empty(), "{:?}", planned.plan);
     assert_eq!(
         gate.pasted(
@@ -441,7 +441,7 @@ fn a_mapped_line_in_the_group_asks_once_for_every_member() {
     // A plan per member, in the members' order, for the question to name.
     assert_eq!(planned.plan.members.len(), 2);
     for member in &planned.plan.members {
-        assert_eq!(member.lines, ["wr er\r"]);
+        assert_eq!(member.lines, ["wr er\n"]);
     }
     for (member, now) in [(SessionId(1), lab()), (SessionId(2), production())] {
         assert_eq!(
@@ -449,4 +449,53 @@ fn a_mapped_line_in_the_group_asks_once_for_every_member() {
             Err(PasteRefused::NotApproved)
         );
     }
+}
+
+// A mapping writes Enter as `\r`; pasted, a lone CR would ask on every host
+// (drawn, it hides what came before it). The text to paste has its line
+// breaks as LF: the terminal sends CR for each, so the device gets the same
+// bytes, and a lab host asks no more than for the same line pasted.
+#[test]
+fn a_mapped_line_on_a_lab_host_with_the_default_rules_is_not_asked() {
+    let preferences = with_keymap(&[
+        ("F5", send("show version\\r")),
+        ("F6", send("show version\\r\\n")),
+        ("F7", send("conf t\\rend\\r")),
+    ]);
+    let gate = PasteGate::new();
+    for (chord, lines) in [
+        ("F5", vec!["show version\n"]),
+        ("F6", vec!["show version\n"]),
+        ("F7", vec!["conf t\n", "end\n"]),
+    ] {
+        let text = preferences.keymap_resolved[chord].paste.clone().unwrap();
+        let rules = PasteRules {
+            confirm_multi_line: false,
+            ..PasteRules::default()
+        };
+        let planned = gate.plan(SessionId(1), &text, lab(), rules);
+        assert!(!planned.plan.confirm, "{chord}: {:?}", planned.plan);
+        assert!(!planned.plan.controls, "{chord}");
+        assert_eq!(planned.plan.lines, lines, "{chord}");
+        // Sent as the terminal pastes it: CR for each break.
+        for line in &planned.plan.lines {
+            let sent = line.replace('\n', "\r");
+            gate.pasted(
+                Some(&planned.token),
+                SessionId(1),
+                sent.as_bytes(),
+                None,
+                lab(),
+            )
+            .unwrap();
+        }
+    }
+    // A single line asks nothing with the default rules either.
+    let text = preferences.keymap_resolved["F5"].paste.clone().unwrap();
+    assert!(
+        !gate
+            .plan(SessionId(1), &text, lab(), PasteRules::default())
+            .plan
+            .confirm
+    );
 }

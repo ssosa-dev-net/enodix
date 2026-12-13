@@ -2808,16 +2808,17 @@ describe("a mapped text with a line break is pasted (#101, #341)", () => {
   });
 
   // #341: one command and its Enter is a stored line sent by one key, so it
-  // gets the same questions as the line pasted.
+  // gets the same questions as the line pasted. (The core gives its line
+  // breaks as LF; the terminal pastes each as CR.)
   test("one command and its Enter asks on production and names the line", async () => {
     const tab = await openTab({ safety: PRODUCTION });
     await tab.connect();
 
-    expect(tab.terminal.pasteKeys("reload\r")).toBe(true);
+    expect(tab.terminal.pasteKeys("reload\n")).toBe(true);
     await settle();
 
     expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
-      { id: ID, text: "reload\r", safety: PRODUCTION },
+      { id: ID, text: "reload\n", safety: PRODUCTION },
     ]);
     expect(question()).not.toBeNull();
     expect(
@@ -2829,6 +2830,17 @@ describe("a mapped text with a line break is pasted (#101, #341)", () => {
     expect(sent().some((each) => each.origin === "typed")).toBe(false);
   });
 
+  test("one command and its Enter on a lab host goes without a question", async () => {
+    const tab = await openTab();
+    await tab.connect();
+
+    expect(tab.terminal.pasteKeys("show run\n")).toBe(true);
+    await settle();
+
+    expect(question()).toBeNull();
+    expect(pasted().map((each) => each.text)).toEqual(["show run\r"]);
+  });
+
   test("one command and its Enter in the group is the group's paste", async () => {
     const grouped: string[] = [];
     const tab = await openTab({
@@ -2837,9 +2849,9 @@ describe("a mapped text with a line break is pasted (#101, #341)", () => {
     });
     await tab.connect();
 
-    expect(tab.terminal.pasteKeys("reload\r")).toBe(true);
+    expect(tab.terminal.pasteKeys("reload\n")).toBe(true);
 
-    expect(grouped).toEqual(["reload\r"]);
+    expect(grouped).toEqual(["reload\n"]);
     expect(shell.called("paste_plan")).toEqual([]);
     expect(sent()).toEqual([]);
   });

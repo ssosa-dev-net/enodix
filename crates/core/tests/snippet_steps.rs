@@ -1057,7 +1057,8 @@ fn mapped_key_sent(
             let plan = plan_paste(text, &PasteSafety::default(), PasteRules::OFF);
             for line in plan.lines {
                 let targets = runs.user_input_of(vec![id], InputOrigin::Pasted, Some(paste));
-                manager.write_to_each(&targets, line.as_bytes());
+                // As the terminal pastes it: CR for each line break.
+                manager.write_to_each(&targets, line.replace('\n', "\r").as_bytes());
             }
         }
         None => {
