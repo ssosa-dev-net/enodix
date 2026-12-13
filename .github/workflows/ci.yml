@@ -68,6 +68,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: nextest@0.9.152
+
       - name: Install JavaScript dependencies
         run: npm ci
 
@@ -95,13 +99,14 @@ jobs:
 
       - name: Tests
         if: runner.os != 'Linux'
-        run: cargo test --workspace --no-fail-fast
+        run: cargo nextest run --workspace --no-fail-fast
 
       # On Linux the keychain is the Secret Service (#97): a session bus and
       # a GNOME Keyring of the run's own, unlocked with a throwaway
       # password; ENODIX_REQUIRE_KEYCHAIN makes the keychain tests fail
       # rather than skip if it did not start. With its password the locked
       # keyring test (tests/keychain_locked.rs) locks it and unlocks it again.
+      # nextest runs the test binaries side by side, so that test runs alone, after the rest.
       - name: Tests (with a Secret Service)
         if: runner.os == 'Linux'
         env:
@@ -112,7 +117,8 @@ jobs:
           mkdir -p "$XDG_DATA_HOME"
           dbus-run-session -- sh -c '
             printf %s "$ENODIX_TEST_KEYRING_PASSWORD" | gnome-keyring-daemon --unlock --components=secrets >/dev/null &&
-            cargo test --workspace --no-fail-fast'
+            cargo nextest run --workspace --no-fail-fast -E "not binary(keychain_locked)" &&
+            cargo nextest run -p enodix-core --test keychain_locked'
 
       # XMODEM, YMODEM and ZMODEM against the real lrzsz through a relay on a pty: opt
       # in (#[ignore]) as it needs both programs, which this job installs.
