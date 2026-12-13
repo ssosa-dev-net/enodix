@@ -10,7 +10,7 @@
     "tauri": "tauri",
     "app:dev": "tauri dev",
     "app:build": "tauri build --no-bundle",
-    "test": "cargo test --workspace",
+    "test": "cargo nextest run --workspace",
     "test:ui": "vitest run",
     "smoke": "node scripts/smoke.mjs",
     "smoke:hidden": "py scripts/run-on-desktop.py enodix-smoke target/smoke-hidden.log node scripts/smoke.mjs",

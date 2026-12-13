@@ -27,7 +27,7 @@ const CRATES = ["-p", "enodix-core", "-p", "enodix-cli"];
 // throwaway password, and must find it (the locked keyring test locks it
 // and unlocks it again with that password); without it they say they were
 // skipped.
-const TESTS = `cargo test ${CRATES.join(" ")}`;
+const TESTS = `cargo nextest run ${CRATES.join(" ")}`;
 const KEYRING = '"${ENODIX_GNOME_KEYRING:-gnome-keyring-daemon}"';
 const WITH_KEYRING =
   `if command -v ${KEYRING} >/dev/null && command -v dbus-run-session >/dev/null; then ` +

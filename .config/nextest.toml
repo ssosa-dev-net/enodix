@@ -1,0 +1,10 @@
+# cargo-nextest settings (`npm test` runs `cargo nextest run --workspace`).
+# No retries: a flaky test must stay visible (#255).
+
+[profile.default]
+# Report a test that runs long without ever killing it: a few legitimate
+# ones (the keychain, edge_inventory_scale) take about 50 s.
+slow-timeout = { period = "60s" }
+
+[profile.ci]
+fail-fast = false
