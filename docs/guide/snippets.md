@@ -200,6 +200,17 @@ If a line or answer of the steps holds a character the host's `encoding`
 cannot hold (it would be sent as `?`, the help key), the steps do not run
 and nothing is sent; the window names the characters by their Unicode code.
 
+A line or answer of the steps, and every value filled into one (a host's
+variable, a CSV column, what you answer when asked), may not hold a control
+character: Ctrl-U, a backspace, DEL, Escape, a tab, or an invisible or
+text-reordering character. The device acts on these rather than showing
+them (`show clock`, Ctrl-U, `reload` runs `reload`), so the line it runs
+would not be the one you previewed and the guard checked. Steps that hold
+one cannot be saved; a value that holds one keeps the steps from running on
+that host, and the message names the variable and the character (`^U
+(U+0015)`), never the value. A job leaves that host out, `enodix-cli run`
+too, whatever switch it is given.
+
 Steps run on one session at a time. They are not sent to a
 [multi-send](multi-send.md) group (take the tab out of the group to run
 them). A job runs them on each of its hosts, one session per host: see
