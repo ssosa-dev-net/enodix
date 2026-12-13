@@ -20267,7 +20267,7 @@ async function telnet({
   const shownText = (
     await text(`${antiIdleCard} [data-anti-idle-text]`)
   ).trim();
-  if (shownText !== "smoke idle") {
+  if (shownText !== "smoke␠idle") {
     fail(`the anti-idle card shows the text "${shownText}"`);
   }
   if (!(await exists(`${antiIdleCard} [data-anti-idle-production]`))) {

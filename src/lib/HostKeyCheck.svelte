@@ -21,6 +21,8 @@
   const command = $derived(question.proxyCommand ?? null);
   /** A host's anti-idle text, before a session first types it (#340). */
   const antiIdle = $derived(question.antiIdle ?? null);
+  /** The text with each space visible: a text of spaces is not blank. */
+  const visibleSpaces = $derived(antiIdle?.shown.replaceAll(" ", "␠") ?? "");
   const rememberable = $derived(!question.cannotRemember);
   const where = $derived(`${question.host}:${question.port}`);
   let card: HTMLElement;
@@ -73,12 +75,12 @@
     {#if antiIdle}
       <h2>Type this text into {where} while you are idle?</h2>
       <p>
-        The host's settings say to type this text into the device every
-        {antiIdle.everySecs} seconds without your typing, exactly as if you typed
-        it, so that the device does not log you out. Whoever wrote the workspace chose
-        it. Send it only if you know what the device does with it. A changed text
-        asks again; without it the session sends only a keepalive the device does
-        not show.
+        The host's settings say to type this text into the device after every
+        {antiIdle.everySecs === 1 ? "second" : `${antiIdle.everySecs} seconds`} without
+        your typing, exactly as if you typed it, so that the device does not log you
+        out. Whoever wrote the workspace chose it. Send it only if you know what the
+        device does with it. A changed text asks again; without it the session sends
+        only a keepalive the device does not show.
       </p>
       {#if antiIdle.production}
         <p class="production" data-anti-idle-production>
@@ -90,8 +92,13 @@
         settings name it.
       </p>
       <dl>
-        <dt>Text ({antiIdle.bytes} bytes)</dt>
-        <dd><code data-anti-idle-text>{antiIdle.shown}</code></dd>
+        <dt>
+          Text ({antiIdle.bytes === 1 ? "1 byte" : `${antiIdle.bytes} bytes`},
+          each space shown as ␠)
+        </dt>
+        <dd>
+          <code class="text" data-anti-idle-text>{visibleSpaces}</code>
+        </dd>
       </dl>
     {:else if command}
       <h2>Run a program to reach {where}?</h2>
@@ -353,6 +360,10 @@
   code {
     font-family: var(--font-mono);
     overflow-wrap: anywhere;
+  }
+
+  .text {
+    white-space: pre-wrap;
   }
 
   .args {

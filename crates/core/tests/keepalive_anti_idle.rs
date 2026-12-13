@@ -742,6 +742,62 @@ async fn a_text_that_runs_a_guarded_command_is_never_typed_nor_asked_about() {
     assert_eq!(text.guarded(), Some("nuke"));
 }
 
+/// Control characters do not hide a guarded command from the guard: not
+/// NUL after it, nor a line cleared with Ctrl-U or erased with backspace
+/// or DEL before it, nor a word erased with Ctrl-W.
+#[test]
+fn control_characters_do_not_hide_a_guarded_command() {
+    let guard = CommandGuard::everywhere();
+    for text in [
+        "reload\0\r",
+        "x\u{15}reload\r",
+        "rel\u{8}\u{8}\u{8}reload\r",
+        "abc\u{7f}\u{7f}\u{7f}reload\r",
+        "show \u{17}\u{17}reload\r",
+        "re\u{1b}load\r",
+        "re\u{200b}load\r",
+    ] {
+        let checked = AntiIdleText::new(text).guarded_by(&guard);
+        assert_eq!(checked.guarded(), Some("rel[oad]"), "{text:?}");
+    }
+    for text in [" ", "\0", "show clock\r", "x\u{8}y"] {
+        assert_eq!(
+            AntiIdleText::new(text).guarded_by(&guard).guarded(),
+            None,
+            "{text:?}"
+        );
+    }
+    // NUL is a control character like the others: never kept.
+    assert!(AntiIdleText::new("\0").why_asked_every_time().is_some());
+    assert!(AntiIdleText::new(" ").why_asked_every_time().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guarded_command_hidden_by_control_characters_is_never_typed_even_approved() {
+    let server = TestSshServer::start().await;
+    for text in [
+        "reload\0\r",
+        "x\u{15}reload\r",
+        "rel\u{8}\u{8}\u{8}reload\r",
+    ] {
+        let target = host_target(
+            &server,
+            &format!("anti_idle_send: {}\n", serde_json::to_string(text).unwrap()),
+            "",
+        );
+        let read = target.anti_idle.as_ref().unwrap().send.as_ref().unwrap();
+        assert_eq!(read.text(), text);
+        assert_eq!(read.guarded(), Some("rel[oad]"));
+        let (manager, _) = approving(&[text]);
+        let (_id, mut events) = open(&manager, target).await;
+        let output = output_for(&mut events, Duration::from_millis(1500)).await;
+        assert!(
+            !String::from_utf8_lossy(&output).contains("reload"),
+            "{text:?}: {output:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn on_a_production_host_the_question_says_so() {
     let server = TestSshServer::start().await;

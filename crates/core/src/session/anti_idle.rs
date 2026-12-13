@@ -81,8 +81,18 @@ pub struct AntiIdle {
 pub const ANTI_IDLE_TEXT_ALGORITHM: &str = "anti-idle text";
 
 /// The tab's answers about anti-idle texts (#340), by digest: kept across
-/// its reconnects, so that a reconnect does not ask again.
-pub(crate) type TabAnswers = Arc<Mutex<Vec<(String, bool)>>>;
+/// its reconnects, so that a reconnect does not ask again, unless the host
+/// has become production since.
+pub(crate) type TabAnswers = Arc<Mutex<Vec<TabAnswer>>>;
+
+/// One answer of a tab about an anti-idle text.
+#[derive(Debug, Clone)]
+pub(crate) struct TabAnswer {
+    digest: String,
+    /// Whether the host was production when the tab answered.
+    production: bool,
+    send: bool,
+}
 
 /// An anti-idle text (`anti_idle_send`, #111), with what the user is told
 /// before it is first typed into a device (#340).
@@ -93,7 +103,7 @@ pub(crate) type TabAnswers = Arc<Mutex<Vec<(String, bool)>>>;
 /// (`approvals.json`, by [digest](Self::digest), so a changed text asks
 /// again) or for the tab. A text that runs a guarded command
 /// ([`Self::guarded`]) is never sent and never asked about. A text with a
-/// line break or another control character than NUL, or with a character
+/// line break or another control character (NUL included), or with a character
 /// that shows as nothing ([`Self::why_asked_every_time`]), is never
 /// remembered: it is asked about in each tab that would send it. Until
 /// the text is approved, or when it is refused, the session sends what it
@@ -143,13 +153,28 @@ impl AntiIdleText {
     }
 
     /// The same text, checked against the host's command guard (#120):
-    /// each of its lines, as the guard reads a pasted line.
+    /// each of its lines, as the guard reads a pasted line. Control
+    /// characters cannot hide a command: the lines are checked as written,
+    /// with control characters dropped, with them read as spaces, and as a
+    /// device's line editor would leave them (backspace and DEL erase a
+    /// character, Ctrl-W a word, Ctrl-U the line); a hit in any refuses it.
     pub fn guarded_by(mut self, guard: &CommandGuard) -> Self {
-        self.guarded = guard
-            .check(self.text.split(['\r', '\n']))
+        let dropped: String = self.text.chars().filter(|c| !is_hiding(*c)).collect();
+        let spaced: String = self
+            .text
+            .chars()
+            .map(|c| if is_hiding(c) { ' ' } else { c })
+            .collect();
+        let edited = line_edited(&self.text);
+        self.guarded = [self.text.as_str(), &dropped, &spaced, &edited]
             .into_iter()
-            .next()
-            .map(|hit| hit.command);
+            .find_map(|variant| {
+                guard
+                    .check(variant.split(['\r', '\n']))
+                    .into_iter()
+                    .next()
+                    .map(|hit| hit.command)
+            });
         self
     }
 
@@ -187,13 +212,13 @@ impl AntiIdleText {
 
     /// Why the text is asked about in every tab rather than approved for
     /// good, if it is: it holds a line break, another control character
-    /// than NUL, or a character that shows as nothing or turns the text
-    /// around.
+    /// (NUL included), or a character that shows as nothing or turns the
+    /// text around.
     pub fn why_asked_every_time(&self) -> Option<&'static str> {
         let mut chars = self.text.chars();
         if chars.clone().any(|c| c == '\r' || c == '\n') {
             Some("it holds a line break, so it runs what is on the command line")
-        } else if chars.any(|c| (c.is_control() && c != '\0') || crate::platform::invisible(c)) {
+        } else if chars.any(|c| c.is_control() || crate::platform::invisible(c)) {
             Some("it holds a control character or one that shows as nothing")
         } else {
             None
@@ -262,13 +287,14 @@ pub(super) async fn settle(
     if once_only.is_none() && text.approvals.anti_idle_text_approved(&digest) {
         return true;
     }
+    // An answer given before the host became production does not hold.
     let answered = text
         .answers
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .find(|(kept, _)| *kept == digest)
-        .map(|(_, send)| *send);
+        .find(|kept| kept.digest == digest && (kept.production || !text.production))
+        .map(|kept| kept.send);
     if let Some(send) = answered {
         return send;
     }
@@ -303,12 +329,18 @@ pub(super) async fn settle(
         }
         Some(HostKeyDecision::TrustAndRemember | HostKeyDecision::TrustOnce) => true,
         Some(HostKeyDecision::Cancel) => false,
-        // Nobody answered: nothing kept, nothing typed.
+        // The asker is gone (the session's owner stopped listening, so the
+        // question can never be answered): nothing kept, nothing typed.
+        // While the card waits, the session stays connecting.
         None => return false,
     };
     let mut answers = text.answers.lock().unwrap_or_else(PoisonError::into_inner);
-    answers.retain(|(kept, _)| *kept != digest);
-    answers.push((digest, send));
+    answers.retain(|kept| kept.digest != digest);
+    answers.push(TabAnswer {
+        digest,
+        production: text.production,
+        send,
+    });
     send
 }
 
@@ -389,4 +421,39 @@ impl AntiIdleTimer {
             None => std::future::pending().await,
         }
     }
+}
+
+/// A character that could hide a command from the guard: a control
+/// character other than a line break, or one that shows as nothing.
+fn is_hiding(c: char) -> bool {
+    (c.is_control() && c != '\r' && c != '\n') || crate::platform::invisible(c)
+}
+
+/// `text` as a line editor leaves it: backspace and DEL erase the
+/// character before, Ctrl-W the word before, Ctrl-U the line so far; other
+/// hiding characters are dropped.
+fn line_edited(text: &str) -> String {
+    let mut edited = String::new();
+    for c in text.chars() {
+        match c {
+            '\u{8}' | '\u{7f}' => {
+                if !edited.ends_with(['\r', '\n']) {
+                    edited.pop();
+                }
+            }
+            '\u{15}' => {
+                let start = edited.rfind(['\r', '\n']).map_or(0, |at| at + 1);
+                edited.truncate(start);
+            }
+            '\u{17}' => {
+                let kept = edited.trim_end_matches(' ').len();
+                edited.truncate(kept);
+                let start = edited.rfind([' ', '\r', '\n']).map_or(0, |at| at + 1);
+                edited.truncate(start);
+            }
+            c if is_hiding(c) => {}
+            c => edited.push(c),
+        }
+    }
+    edited
 }

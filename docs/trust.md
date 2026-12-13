@@ -1318,11 +1318,14 @@ check imports nothing before it has taken that folder off Python's path.
   its SHA-256 in `approvals.json` (a changed text asks again), **Send in
   this tab** holds for that tab and its reconnects, and **Do not send**
   leaves the session sending only a keepalive the device does not show. A
-  text with a line break or another control character than NUL, or one
-  that shows as nothing, is never kept: it is asked about in each tab. A
-  text that runs a command the command guard holds (`reload`, `write
-  erase`, what the host's platform adds) is never sent and never asked
-  about. That covers SSH, telnet and raw TCP sessions alike, a raw port
+  text with a line break or any other control character (NUL included),
+  or one that shows as nothing, is never kept: it is asked about in each
+  tab. A text that runs a command the command guard holds (`reload`,
+  `write erase`, what the host's platform adds) is never sent and never
+  asked about, also when control characters stand in it (a NUL after it,
+  a line cleared with Ctrl-U or erased with backspace before it). While
+  the card waits, the session waits too; opening many such hosts at once
+  shows one card per tab. That covers SSH, telnet and raw TCP sessions alike, a raw port
   on this computer included. What a
   workspace can still cause: the snippets you choose to run send what
   they say, and a built-in definition's commands are sent to a host whose
