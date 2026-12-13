@@ -27,8 +27,11 @@
   } = $props();
 
   let waiting = $state<AddressChange[]>([]);
-  /** The list the user said "not now" to. */
-  let dismissed = $state<string | null>(null);
+  /** The logins the user said "not now" to, by `key`, per folder: the
+   * card comes back only for one not among them. */
+  let dismissed = $state<Set<string>>(new Set());
+  /** The lists are shown: folded, the card is one line. */
+  let open = $state(false);
   let message = $state("");
   let busy = $state(false);
 
@@ -59,7 +62,7 @@
 
   const key = (change: AddressChange) =>
     `${change.host}\n${change.way ?? "ssh"}\n${change.profile}`;
-  const signature = $derived(`${root}\n${waiting.map(key).join("\n")}`);
+  const kept = (change: AddressChange) => `${root}\n${key(change)}`;
 
   const groups = $derived.by(() => {
     const byProfile = new Map<string, AddressChange[]>();
@@ -71,7 +74,14 @@
     return [...byProfile].map(([profile, changes]) => ({ profile, changes }));
   });
 
-  const asked = $derived(waiting.length > 0 && dismissed !== signature);
+  const asked = $derived(
+    waiting.some((change) => !dismissed.has(kept(change))),
+  );
+
+  function notNow() {
+    dismissed = new Set([...dismissed, ...waiting.map(kept)]);
+    open = false;
+  }
 
   async function accept(changes: AddressChange[]) {
     busy = true;
@@ -91,51 +101,65 @@
 
 {#if asked}
   <aside class="notice" aria-live="polite" data-logins-waiting>
-    <p class="title">Send stored logins where they have not gone before?</p>
-    <p class="detail">
-      Until you say yes, connecting asks first and jobs leave these hosts out.
+    <p class="title">
+      {waiting.length === 1
+        ? "1 stored login waits"
+        : `${waiting.length} stored logins wait`} for your yes
     </p>
-    {#each groups as group (group.profile)}
-      <section data-logins-waiting-profile={group.profile}>
-        <!-- Folded, so the card stays small beside the panes' questions;
-             the yes sends only what the list holds. -->
-        <details>
-          <summary class="profile">
-            The profile <code>{visible(group.profile)}</code>, {hosts(
-              group.changes.length,
-            )}
-          </summary>
-          <ul>
-            {#each group.changes as change (key(change))}
-              <li data-logins-waiting-change={change.host}>
-                {visible(addressChangeText(change))}
-              </li>
-            {/each}
-          </ul>
-        </details>
-        <div class="actions">
-          <button
-            type="button"
-            data-logins-waiting-accept={group.profile}
-            disabled={busy}
-            onmousedown={(event) => event.preventDefault()}
-            onclick={() => accept(group.changes)}
-            >Send it to {hosts(group.changes.length)}</button
-          >
-        </div>
-      </section>
-    {/each}
-    {#if message}<p class="detail" data-logins-waiting-message>
-        {message}
-      </p>{/if}
     <div class="actions">
       <button
         type="button"
         data-logins-waiting-action="dismiss"
         onmousedown={(event) => event.preventDefault()}
-        onclick={() => (dismissed = signature)}>Not now</button
+        onclick={notNow}>Not now</button
+      >
+      <button
+        type="button"
+        data-logins-waiting-action="review"
+        aria-expanded={open}
+        onmousedown={(event) => event.preventDefault()}
+        onclick={() => (open = !open)}>{open ? "Hide" : "Review"}</button
       >
     </div>
+    {#if open}
+      <p class="detail">
+        They would go where they have not gone from this computer. Until you say
+        yes, connecting asks first and jobs leave these hosts out.
+      </p>
+      {#each groups as group (group.profile)}
+        <section data-logins-waiting-profile={group.profile}>
+          <!-- Folded, so the card stays small beside the panes' questions;
+             the yes sends only what the list holds. -->
+          <details>
+            <summary class="profile">
+              The profile <code>{visible(group.profile)}</code>, {hosts(
+                group.changes.length,
+              )}
+            </summary>
+            <ul>
+              {#each group.changes as change (key(change))}
+                <li data-logins-waiting-change={change.host}>
+                  {visible(addressChangeText(change))}
+                </li>
+              {/each}
+            </ul>
+          </details>
+          <div class="actions">
+            <button
+              type="button"
+              data-logins-waiting-accept={group.profile}
+              disabled={busy}
+              onmousedown={(event) => event.preventDefault()}
+              onclick={() => accept(group.changes)}
+              >Send it to {hosts(group.changes.length)}</button
+            >
+          </div>
+        </section>
+      {/each}
+    {/if}
+    {#if message}<p class="detail" data-logins-waiting-message>
+        {message}
+      </p>{/if}
   </aside>
 {/if}
 

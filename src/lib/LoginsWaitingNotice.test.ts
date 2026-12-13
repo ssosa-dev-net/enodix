@@ -81,6 +81,14 @@ async function show(waiting: AddressChange[]) {
   await settle();
 }
 
+/** Unfolds the card's lists. */
+function review() {
+  target
+    .querySelector<HTMLButtonElement>('[data-logins-waiting-action="review"]')!
+    .click();
+  flushSync();
+}
+
 test("nothing waiting shows nothing", async () => {
   await show([]);
   expect(card()).toBeNull();
@@ -88,6 +96,10 @@ test("nothing waiting shows nothing", async () => {
 
 test("the waiting logins are listed by profile, each saying what changed", async () => {
   await show([fresh, otherProfile, toTelnet]);
+  // Folded, the card is one line.
+  expect(card()?.textContent).toContain("3 stored logins wait for your yes");
+  expect(target.querySelector("[data-logins-waiting-profile]")).toBeNull();
+  review();
   const prod = target.querySelector('[data-logins-waiting-profile="prod"]')!;
   expect(prod.textContent).toContain("2 hosts");
   expect(
@@ -115,6 +127,7 @@ test("the waiting logins are listed by profile, each saying what changed", async
 
 test("one yes sends what its profile listed, and only that", async () => {
   await show([fresh, otherProfile, toTelnet]);
+  review();
   target
     .querySelector<HTMLButtonElement>('[data-logins-waiting-accept="prod"]')!
     .click();
@@ -134,7 +147,7 @@ test("one yes sends what its profile listed, and only that", async () => {
 });
 
 test("Not now sends nothing", async () => {
-  await show([fresh]);
+  await show([fresh, otherProfile]);
   target
     .querySelector<HTMLButtonElement>('[data-logins-waiting-action="dismiss"]')!
     .click();

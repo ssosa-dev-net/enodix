@@ -17792,6 +17792,10 @@ async function credentialProfiles({
   );
   await moveHost("127.0.0.1", "127.0.0.2");
   // The bottom notice lists it among the logins waiting (#343).
+  await until("the bottom notice of waiting logins", () =>
+    exists("[data-logins-waiting]"),
+  );
+  await clickOn("[data-logins-waiting-action=review]");
   await until("the waiting login in the bottom notice", () =>
     exists('[data-logins-waiting-change="Lab/smoke-r1.yaml"]'),
   );
