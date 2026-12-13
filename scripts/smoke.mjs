@@ -17791,6 +17791,10 @@ async function credentialProfiles({
     (await status()).startsWith("Closed"),
   );
   await moveHost("127.0.0.1", "127.0.0.2");
+  // The bottom notice lists it among the logins waiting (#343).
+  await until("the waiting login in the bottom notice", () =>
+    exists('[data-logins-waiting-change="Lab/smoke-r1.yaml"]'),
+  );
   await pressEnter();
   const asked = await until("the address question in the pane", () =>
     text(addressCheck(SHOWN_SESSION)),
@@ -17834,6 +17838,10 @@ async function credentialProfiles({
   );
   await clickOn(`${addressCheck(".slot.connect")} [data-address-check=go]`);
   await connected();
+  await until(
+    "the bottom notice of waiting logins gone",
+    async () => !(await exists("[data-logins-waiting]")),
+  );
   await showDetails(evaluate);
   step(
     "a host's changed address was asked about before its stored password went there, in the session and in the connect view",

@@ -67,10 +67,19 @@ if no profile were stored (the profiles and named secrets are neither
 used nor changed from there, and the credential agent answers nothing for
 it). If that file cannot be read, no folder counts as approved. Likewise a
 host's address is written in its file, so the app keeps, per workspace
-and host, the address and port its profile last logged in at: a stored
-password (or the enable secret a job types) is not sent to another address
-until you confirm it ("r1 was 10.0.0.1 and is now 203.0.113.9"), see "A
-workspace from someone else" below. Both are kept in
+and host, where its stored login last went and with what: the address and
+port, the proxy, whether over TLS, the way (SSH, a telnet or serial login
+answered from the profile) and the profile's name. A stored password (or
+the enable secret a job types) is not sent when any of these changed until
+you confirm it ("r1 was 10.0.0.1 and is now 203.0.113.9", "r1 at 10.0.0.1
+logged in with the profile lab and would now be sent the login of the
+profile prod", "r1 was 10.0.0.1 port 992 over TLS and is now 10.0.0.1 port
+992 in clear"), and a host file this computer has not seen (one a pull
+added, or renamed outside the app) gets no stored password before your yes
+either; see "A workspace from someone else" below. The first time a
+workspace is seen here with nothing kept for it, its hosts are taken as
+they are; the hosts the app itself adds or renames are seen too. Both are
+kept in
 `<data folder>\login-places.json`, never in the workspace.
 
 The workspace's YAML files hold only a profile's name

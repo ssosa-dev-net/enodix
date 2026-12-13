@@ -90,15 +90,23 @@ export interface LoginPlace {
   port: number;
   /** The proxy the first hop goes through (#127); absent: none. */
   via?: string | null;
+  /** Over TLS (telnet over TLS, #343); absent: not. */
+  tls?: boolean;
 }
 
-/** A host whose address differs from the one its credential profile last
- * logged in at on this computer (#93). */
+/** The ways a stored login goes. */
+export type LoginWay = "ssh" | "telnet" | "serial" | "proxy";
+
+/** A stored login that would go somewhere, or with something, other than
+ * when it last went on this computer (#93, #343): another address, port,
+ * proxy or way, TLS turned off, another profile, or a host this computer
+ * has not seen before. */
 export interface AddressChange {
   host: string;
   name: string;
   profile: string;
-  was: LoginPlace;
+  /** Where it last went; null: never, a host new on this computer. */
+  was: LoginPlace | null;
   now: LoginPlace;
   /** A stored password (or enable secret) would go there. */
   sendsSecret: boolean;
@@ -106,7 +114,13 @@ export interface AddressChange {
   /** How the login goes: over SSH, or a telnet or serial login answered
    * from the profile (#131; the place of a serial one is its port), or a
    * proxy login (#127: `name` is the secret, the place the proxy). */
-  way?: "ssh" | "telnet" | "serial" | "proxy";
+  way?: LoginWay;
+  /** The way it went before, when another one (#343). */
+  wasWay?: LoginWay | null;
+  /** Another profile than the one that went there (#343). */
+  profileChanged?: boolean;
+  /** That one, when it was recorded. */
+  wasProfile?: string | null;
 }
 
 /** The changes a login to `host` waits on (#93). */
@@ -115,27 +129,62 @@ export interface AddressChanges {
   changes: AddressChange[];
 }
 
+/** How `place` reached `way` reads, as the core says it. */
+function placeText(
+  place: LoginPlace,
+  way: LoginWay,
+  ports: boolean,
+  ways: boolean,
+  tls: boolean,
+): string {
+  if (way === "serial") return `the serial port ${place.address}`;
+  let at = ports ? `${place.address} port ${place.port}` : place.address;
+  if (tls) at += place.tls ? " over TLS" : " in clear";
+  if (ways) at = `over ${way === "telnet" ? "telnet" : "SSH"} at ${at}`;
+  return at;
+}
+
 /** "r1 was 10.0.0.1 and is now 203.0.113.9", as the core says it. */
 export function addressChangeText(change: AddressChange): string {
-  if (change.way === "proxy")
-    return `the proxy login ${change.name} went to the proxy ${change.was.address} and would now go to the proxy ${change.now.address}`;
-  const ports = change.was.port !== change.now.port || change.now.port !== 22;
-  const via = (place: LoginPlace) => place.via?.trim().toLowerCase() ?? null;
-  const proxies = via(change.was) !== via(change.now);
-  const at = (place: LoginPlace) =>
-    change.way === "serial"
-      ? `the serial port ${place.address}`
-      : ports
-        ? `${place.address} port ${place.port}`
-        : place.address;
-  const place = (place: LoginPlace) =>
-    !proxies
-      ? at(place)
-      : place.via
-        ? `${at(place)} through the proxy ${place.via}`
-        : `${at(place)} directly`;
   const kind = change.jumpHost ? "the jump host " : "";
-  return `${kind}${change.name} was ${place(change.was)} and is now ${place(change.now)}`;
+  const way = change.way ?? "ssh";
+  const was = change.was;
+  if (!was)
+    return `${kind}${change.name} at ${placeText(change.now, way, change.now.port !== 22, false, false)} is new on this computer: the login of the profile ${change.profile} has not gone to it from here before`;
+  if (way === "proxy")
+    return `the proxy login ${change.name} went to the proxy ${was.address} and would now go to the proxy ${change.now.address}`;
+  const wasWay = change.wasWay ?? way;
+  const ways = wasWay !== way;
+  const ports = ways || was.port !== change.now.port || change.now.port !== 22;
+  const via = (place: LoginPlace) => place.via?.trim().toLowerCase() ?? null;
+  const proxies = via(was) !== via(change.now);
+  const tls = Boolean(was.tls) !== Boolean(change.now.tls);
+  const place = (place: LoginPlace, way: LoginWay) => {
+    const at = placeText(place, way, ports, ways, tls);
+    return !proxies
+      ? at
+      : place.via
+        ? `${at} through the proxy ${place.via}`
+        : `${at} directly`;
+  };
+  const same =
+    was.port === change.now.port &&
+    !tls &&
+    !proxies &&
+    was.address.trim().toLowerCase() ===
+      change.now.address.trim().toLowerCase();
+  const moved = ways || !same;
+  let text = moved
+    ? `${kind}${change.name} was ${place(was, wasWay)} and is now ${place(change.now, way)}`
+    : "";
+  if (!change.profileChanged) return text;
+  const who = moved
+    ? "; it"
+    : `${kind}${change.name} at ${place(change.now, way)}`;
+  text += change.wasProfile
+    ? `${who} logged in with the profile ${change.wasProfile} and would now be sent the login of the profile ${change.profile}`
+    : `${who} would now be sent the login of the profile ${change.profile}, and the profile it logged in with before was not recorded on this computer`;
+  return text;
 }
 
 /** The user confirmed the new addresses they were shown, of the open
@@ -146,6 +195,19 @@ export function acceptLoginAddress(asked: AddressChanges) {
     id: asked.host,
     changes: asked.changes,
   });
+}
+
+/** Every stored login of the open workspace that waits for the user's
+ * yes (#343): hosts new on this computer, moved ones, another profile,
+ * another way, TLS turned off. */
+export function loginsWaiting() {
+  return invoke<AddressChange[]>("logins_waiting");
+}
+
+/** The user said yes to the waiting logins `changes` they were shown:
+ * each still as shown goes there from now on. Returns those still waiting. */
+export function acceptLogins(changes: AddressChange[]) {
+  return invoke<AddressChange[]>("logins_accept", { changes });
 }
 
 /** Whether the open workspace's folder may use the credential profiles

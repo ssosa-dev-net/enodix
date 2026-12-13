@@ -603,6 +603,17 @@ pub struct Profiles<'a> {
     /// workspace gives the login questions a telnet or serial session
     /// answers (#131) only once approved. `None`: only built-in ones do.
     approvals: Option<crate::approvals::Approvals>,
+    /// The profiles' [`LegProfile`]s by folded name, while
+    /// [`Self::logins_waiting`] runs: each read once from the store.
+    memo: Mutex<Option<BTreeMap<String, Option<LegProfile>>>>,
+}
+
+/// What a leg needs of a profile: no secret.
+#[derive(Clone)]
+struct LegProfile {
+    name: String,
+    password: bool,
+    enable_secret: bool,
 }
 
 /// One login on the way to a host that uses a stored profile: the host, or
@@ -626,6 +637,7 @@ impl<'a> Profiles<'a> {
             places: None,
             approved: true,
             approvals: None,
+            memo: Mutex::new(None),
         }
     }
 
@@ -646,6 +658,11 @@ impl<'a> Profiles<'a> {
     /// as if no profile were stored ([`HostLogin::NotSetUp`]).
     pub fn with_places(mut self, places: LoginPlaces) -> Self {
         self.approved = places.folder_access(self.workspace).approved();
+        if self.approved {
+            // A workspace seen here for the first time is taken as it is
+            // (#343); a host added to it outside the app later asks.
+            let _ = places.note_hosts(self.workspace);
+        }
         self.places = Some(places);
         self
     }
@@ -1234,8 +1251,13 @@ impl<'a> Profiles<'a> {
         now.retain(|change| change.sends_secret);
         let unseen = legs.iter().any(|leg| {
             match shown.iter().find(|change| change.host == leg.host) {
-                // Shown, at another place than the workspace says now.
-                Some(change) => !change.now.same(&leg.now),
+                // Shown, at another place (or with another profile) than
+                // the workspace says now.
+                Some(change) => {
+                    !change.now.same(&leg.now)
+                        || (leg.way != LoginWay::Proxy
+                            && !names::same_name(&change.profile, &leg.profile))
+                }
                 // Not shown, yet waiting.
                 None => now.iter().any(|change| change.host == leg.host),
             }
@@ -1247,16 +1269,112 @@ impl<'a> Profiles<'a> {
             }));
         }
         for leg in legs {
-            places
-                .remember_by(&self.scope, &leg.host, leg.way, &leg.now)
-                .map_err(|error| {
-                    StoreError(format!(
-                        "the new address of {} could not be kept: {error}",
-                        leg.name
-                    ))
-                })?;
+            self.remember(places, &leg).map_err(|error| {
+                StoreError(format!(
+                    "the new address of {} could not be kept: {error}",
+                    leg.name
+                ))
+            })?;
         }
         Ok(())
+    }
+
+    /// Every login with a stored profile in the workspace that waits for
+    /// the user's yes (#343): each host's own (the way its protocol goes)
+    /// and its jump hosts', once each. A workspace whose hosts were added
+    /// outside the app (a pulled change, a new workspace with an existing
+    /// identifier) lists them here, to be answered together
+    /// ([`Self::accept_logins`]) rather than one connection at a time.
+    pub fn logins_waiting(&self) -> Result<Vec<AddressChange>, ProfileError> {
+        if self.places.is_none() || !self.approved {
+            return Ok(Vec::new());
+        }
+        *self.memo.lock().unwrap_or_else(PoisonError::into_inner) = Some(BTreeMap::new());
+        let found = self.every_leg();
+        *self.memo.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let mut changes = self.changes_of(&found?);
+        changes.retain(|change| change.sends_secret);
+        Ok(changes)
+    }
+
+    /// Every leg of every host, once per host and way.
+    fn every_leg(&self) -> Result<Vec<Leg>, ProfileError> {
+        fn walk(folder: &Folder, ids: &mut Vec<HostId>) {
+            ids.extend(folder.hosts.iter().map(|host| host.id.clone()));
+            for child in &folder.folders {
+                walk(child, ids);
+            }
+        }
+        let mut ids = Vec::new();
+        walk(self.workspace.tree(), &mut ids);
+        let mut legs: Vec<Leg> = Vec::new();
+        for id in ids {
+            let Some(host) = self.workspace.resolve_host(&id) else {
+                continue;
+            };
+            let protocol = host.settings.protocol.value;
+            let answers = host.settings.answer_login.value;
+            let own = match protocol {
+                Protocol::Ssh => Some(LoginWay::Ssh),
+                Protocol::Telnet => answers.then_some(LoginWay::Telnet),
+                Protocol::Serial => answers.then_some(LoginWay::Serial),
+                Protocol::Raw => None,
+            };
+            for leg in self.legs(&host, own, protocol != Protocol::Serial)? {
+                let twice = legs
+                    .iter()
+                    .any(|other| other.host == leg.host && other.way == leg.way);
+                if !twice {
+                    legs.push(leg);
+                }
+            }
+        }
+        Ok(legs)
+    }
+
+    /// The user said yes to the logins `shown` (from
+    /// [`Self::logins_waiting`]): each one still waiting as shown (same
+    /// host, way, place and profile) goes there from now on. Returns those
+    /// that still wait: not shown, or changed since.
+    pub fn accept_logins(
+        &self,
+        shown: &[AddressChange],
+    ) -> Result<Vec<AddressChange>, ProfileError> {
+        let Some(places) = &self.places else {
+            return Ok(Vec::new());
+        };
+        if !self.approved {
+            return Err(ProfileError::FolderNotApproved(self.scope.clone()));
+        }
+        *self.memo.lock().unwrap_or_else(PoisonError::into_inner) = Some(BTreeMap::new());
+        let found = self.every_leg();
+        *self.memo.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let mut left = Vec::new();
+        for leg in found? {
+            let Some(change) = self.change_of(places, &leg) else {
+                continue;
+            };
+            if !change.sends_secret {
+                continue;
+            }
+            let seen = shown.iter().any(|yes| {
+                yes.host == change.host
+                    && yes.way == change.way
+                    && yes.now.same(&change.now)
+                    && names::same_name(&yes.profile, &change.profile)
+            });
+            if !seen {
+                left.push(change);
+                continue;
+            }
+            self.remember(places, &leg).map_err(|error| {
+                StoreError(format!(
+                    "where the login of {} goes could not be kept: {error}",
+                    leg.name
+                ))
+            })?;
+        }
+        Ok(left)
     }
 
     /// The logins with a stored profile on the way to `host`: `host`'s own
@@ -1334,7 +1452,7 @@ impl<'a> Profiles<'a> {
         let Some(named) = host.settings.credential_profile.as_ref() else {
             return Ok(None);
         };
-        let Some(mut profile) = self.profile(&named.value)? else {
+        let Some(profile) = self.leg_profile(&named.value)? else {
             return Ok(None);
         };
         // A jump host is never sent the enable secret, nor a telnet or
@@ -1342,36 +1460,66 @@ impl<'a> Profiles<'a> {
         // login is sent it when the host enters enable mode.
         let enable = !jump_host
             && (way == LoginWay::Ssh || host.settings.enter_enable.value)
-            && profile
-                .enable_secret
-                .as_deref()
-                .is_some_and(|secret| !secret.is_empty());
-        let leg = Leg {
+            && profile.enable_secret;
+        let now = match way {
+            LoginWay::Ssh => {
+                LoginPlace::new(host.host.address.trim(), host.port_or(DEFAULT_SSH_PORT))
+            }
+            LoginWay::Telnet => LoginPlace::new(host.host.address.trim(), host.telnet_port())
+                .with_tls(host.settings.telnet_tls.value),
+            // The console is wherever the host's serial port leads.
+            LoginWay::Serial => match &host.settings.serial.port {
+                Some(port) => LoginPlace::new(port.value.trim(), 0),
+                None => return Ok(None),
+            },
+            LoginWay::Proxy => unreachable!("a proxy login has no profile"),
+        };
+        Ok(Some(Leg {
             host: host.host.id.clone(),
             name: host.host.name.clone(),
-            profile: profile.name.clone(),
-            now: match way {
-                LoginWay::Ssh => {
-                    LoginPlace::new(host.host.address.trim(), host.port_or(DEFAULT_SSH_PORT))
-                }
-                LoginWay::Telnet => LoginPlace::new(host.host.address.trim(), host.telnet_port()),
-                // The console is wherever the host's serial port leads.
-                LoginWay::Serial => match &host.settings.serial.port {
-                    Some(port) => LoginPlace::new(port.value.trim(), 0),
-                    None => {
-                        profile.wipe();
-                        return Ok(None);
-                    }
-                },
-                LoginWay::Proxy => unreachable!("a proxy login has no profile"),
-            }
-            .through(via),
-            sends_secret: enable || matches!(profile.auth, ProfileAuth::Password { .. }),
+            profile: profile.name,
+            now: now.through(via),
+            sends_secret: enable || profile.password,
             jump_host,
             way,
-        };
-        profile.wipe();
-        Ok(Some(leg))
+        }))
+    }
+
+    /// What a leg needs of the profile called `name`, no secret in it;
+    /// from [`Self::logins_waiting`]'s memo while it runs.
+    fn leg_profile(&self, name: &str) -> Result<Option<LegProfile>, ProfileError> {
+        let key = names::folded(name.trim());
+        if let Some(memo) = self
+            .memo
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            if let Some(found) = memo.get(&key) {
+                return Ok(found.clone());
+            }
+        }
+        let found = self.profile(name)?.map(|mut profile| {
+            let summary = LegProfile {
+                name: profile.name.clone(),
+                password: matches!(profile.auth, ProfileAuth::Password { .. }),
+                enable_secret: profile
+                    .enable_secret
+                    .as_deref()
+                    .is_some_and(|secret| !secret.is_empty()),
+            };
+            profile.wipe();
+            summary
+        });
+        if let Some(memo) = self
+            .memo
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            memo.insert(key, found.clone());
+        }
+        Ok(found)
     }
 
     fn changes_of(&self, legs: &[Leg]) -> Vec<AddressChange> {
@@ -1379,20 +1527,63 @@ impl<'a> Profiles<'a> {
             return Vec::new();
         };
         legs.iter()
-            .filter_map(|leg| {
-                let was = places.last_by(&self.scope, &leg.host, leg.way)?;
-                (!was.same(&leg.now)).then(|| AddressChange {
-                    host: leg.host.clone(),
-                    name: leg.name.clone(),
-                    profile: leg.profile.clone(),
-                    was,
-                    now: leg.now.clone(),
-                    sends_secret: leg.sends_secret,
-                    jump_host: leg.jump_host,
-                    way: leg.way,
-                })
-            })
+            .filter_map(|leg| self.change_of(places, leg))
             .collect()
+    }
+
+    /// What differs for `leg` from where its login last went (#93, #343):
+    /// the place (address, port, proxy, TLS), the way, the profile; or the
+    /// host was never seen here. `None` when nothing does, or only what
+    /// keeping it now says nothing about: the first login of a host seen
+    /// here, a key or agent login's first one, TLS turned on.
+    fn change_of(&self, places: &LoginPlaces, leg: &Leg) -> Option<AddressChange> {
+        let change = |was: Option<LoginPlace>| AddressChange {
+            host: leg.host.clone(),
+            name: leg.name.clone(),
+            profile: leg.profile.clone(),
+            was,
+            now: leg.now.clone(),
+            sends_secret: leg.sends_secret,
+            jump_host: leg.jump_host,
+            way: leg.way,
+            was_way: None,
+            profile_changed: false,
+            was_profile: None,
+        };
+        if leg.way == LoginWay::Proxy {
+            // Kept by the secret's name, wherever it goes from.
+            let was = places.last_by(&self.scope, &leg.host, leg.way)?;
+            return (!was.same(&leg.now)).then(|| change(Some(was)));
+        }
+        let Some(kept) = places
+            .kept_by(&self.scope, &leg.host, leg.way)
+            .or_else(|| places.kept_otherwise(&self.scope, &leg.host, leg.way))
+        else {
+            // A host this computer has seen logs in the first time without
+            // a word; one it has not waits, if it would send a secret.
+            if !leg.sends_secret || places.seen(&self.scope, &leg.host) {
+                return None;
+            }
+            return Some(change(None));
+        };
+        let same_way = kept.way == leg.way;
+        // Turning TLS on is no reason to ask.
+        let same_place = kept.place.same(&leg.now)
+            || (!kept.place.tls
+                && leg.now.tls
+                && kept.place.same(&leg.now.clone().with_tls(false)));
+        let same_profile = kept
+            .profile
+            .as_deref()
+            .is_some_and(|before| names::same_name(before, &leg.profile));
+        if same_way && same_place && same_profile {
+            return None;
+        }
+        let mut change = change(Some(kept.place));
+        change.was_way = (!same_way).then_some(kept.way);
+        change.profile_changed = !same_profile;
+        change.was_profile = kept.profile;
+        Some(change)
     }
 
     /// The changes of the jump hosts on the way to `host` that wait for the
@@ -1431,6 +1622,26 @@ impl<'a> Profiles<'a> {
         self.settle_legs(&host.host.id, &legs)
     }
 
+    /// Whether `leg` is kept exactly as it goes now: way, place, profile.
+    fn kept_as_now(&self, places: &LoginPlaces, leg: &Leg) -> bool {
+        places
+            .kept_by(&self.scope, &leg.host, leg.way)
+            .is_some_and(|kept| {
+                kept.place.same(&leg.now)
+                    && (leg.way == LoginWay::Proxy
+                        || kept
+                            .profile
+                            .as_deref()
+                            .is_some_and(|before| names::same_name(before, &leg.profile)))
+            })
+    }
+
+    /// Keeps where `leg` goes now, with its profile (#343).
+    fn remember(&self, places: &LoginPlaces, leg: &Leg) -> std::io::Result<()> {
+        let profile = (leg.way != LoginWay::Proxy).then_some(leg.profile.as_str());
+        places.remember_login(&self.scope, &leg.host, leg.way, &leg.now, profile)
+    }
+
     /// [`Self::settle`] for the logins `legs` on the way to the host `id`.
     fn settle_legs(&self, id: &HostId, legs: &[Leg]) -> Result<(), ProfileError> {
         let Some(places) = &self.places else {
@@ -1448,13 +1659,10 @@ impl<'a> Profiles<'a> {
             }));
         }
         for leg in legs {
-            let known = places
-                .last_by(&self.scope, &leg.host, leg.way)
-                .is_some_and(|was| was.same(&leg.now));
-            if !known {
+            if !self.kept_as_now(places, leg) {
                 // A place not kept only makes the next login a first one
                 // again: nothing better to do here.
-                let _ = places.remember_by(&self.scope, &leg.host, leg.way, &leg.now);
+                let _ = self.remember(places, leg);
             }
         }
         Ok(())

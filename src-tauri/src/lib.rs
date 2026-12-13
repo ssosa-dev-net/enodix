@@ -414,6 +414,12 @@ impl Shell {
         if let Err(error) = self.places.note_folder(&workspace) {
             eprintln!("cannot keep the workspace's folder: {error}");
         }
+        // A workspace seen here for the first time is taken as it is; a
+        // host added to it outside the app asks before a stored login
+        // goes to it (#343).
+        if let Err(error) = self.places.note_hosts(&workspace) {
+            eprintln!("cannot keep the workspace's hosts: {error}");
+        }
         answer_for(app, &workspace, &self.places);
         *self.workspace() = Some(workspace);
         {
@@ -554,6 +560,11 @@ impl Shell {
         // here is noted at this folder, one approved elsewhere asks (#93).
         if let Err(error) = self.places.note_folder(workspace) {
             eprintln!("cannot keep the workspace's folder: {error}");
+        }
+        // Only an identifier seen for the first time takes its hosts as
+        // they are; this reload's new hosts are not seen (#343).
+        if let Err(error) = self.places.note_hosts(workspace) {
+            eprintln!("cannot keep the workspace's hosts: {error}");
         }
         answer_for(app, workspace, &self.places);
         let view = (workspace.revision() != revision).then(|| WorkspaceView::from(&*workspace));
@@ -1091,6 +1102,15 @@ fn relocate<T>(
     let mut guard = shell.workspace();
     let workspace = guard.as_mut().ok_or("no workspace is open")?;
     let moved = change(workspace).map_err(|error| error.to_string())?;
+    // Where their logins went stays theirs under their new ids (#343).
+    let carried: Vec<(HostId, HostId)> = moved
+        .hosts
+        .iter()
+        .map(|host| (host.from.clone(), host.to.clone()))
+        .collect();
+    if let Err(error) = shell.places.carry_hosts(workspace, &carried) {
+        eprintln!("cannot carry where the moved hosts' logins went: {error}");
+    }
     let records = app.state::<SessionRecords>();
     let carried = history::carry(
         workspace,
@@ -1142,6 +1162,66 @@ fn edit<T>(
         workspace: WorkspaceView::from(&*workspace),
         result,
     })
+}
+
+/// [`edit`] for an edit the user makes in the app that may choose another
+/// credential profile for the hosts `hosts` gives: a host that names
+/// another one afterwards keeps where its login went, as gone with the
+/// profile chosen (#343). A profile changed outside the app still asks.
+fn edit_choosing_profiles<T>(
+    shell: &Shell,
+    hosts: impl Fn(&Workspace) -> Vec<HostId>,
+    change: impl FnOnce(&mut Workspace) -> Result<T, EditError>,
+) -> Result<Edited<T>, String> {
+    let mut guard = shell.workspace();
+    let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    let ids = hosts(workspace);
+    let before = named_profiles(workspace, &ids);
+    let result = change(workspace).map_err(|error| error.to_string())?;
+    for (id, now) in named_profiles(workspace, &ids) {
+        let then = before
+            .iter()
+            .find(|(was, _)| *was == id)
+            .and_then(|(_, then)| then.clone());
+        if let Some(now) = now.filter(|now| then.as_deref() != Some(now.as_str())) {
+            if let Err(error) = shell
+                .places
+                .profile_chosen(workspace, &id, then.as_deref(), &now)
+            {
+                eprintln!("cannot keep the profile chosen for {id}: {error}");
+            }
+        }
+    }
+    Ok(Edited {
+        workspace: WorkspaceView::from(&*workspace),
+        result,
+    })
+}
+
+/// The credential profile each of the hosts `ids` names now.
+fn named_profiles(workspace: &Workspace, ids: &[HostId]) -> Vec<(HostId, Option<String>)> {
+    ids.iter()
+        .filter_map(|id| {
+            let host = workspace.resolve_host(id)?;
+            let named = host.settings.credential_profile.map(|named| named.value);
+            Some((id.clone(), named))
+        })
+        .collect()
+}
+
+/// The hosts in the folder `path` and every folder below it.
+fn hosts_below(workspace: &Workspace, path: &str) -> Vec<HostId> {
+    fn walk(folder: &enodix_core::workspace::Folder, ids: &mut Vec<HostId>) {
+        ids.extend(folder.hosts.iter().map(|host| host.id.clone()));
+        for child in &folder.folders {
+            walk(child, ids);
+        }
+    }
+    let mut ids = Vec::new();
+    if let Some(folder) = workspace.folder(path) {
+        walk(folder, &mut ids);
+    }
+    ids
 }
 
 #[tauri::command]
@@ -1206,7 +1286,8 @@ fn folder_save_settings(
     path: String,
     settings: Settings,
 ) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| {
+    let below = |workspace: &Workspace| hosts_below(workspace, &path);
+    edit_choosing_profiles(&shell, below, |workspace| {
         workspace.write_folder_settings(&path, &settings)
     })
 }
@@ -1663,7 +1744,10 @@ async fn login_address_accept(
     changes: Vec<AddressChange>,
 ) -> Result<(), String> {
     off_app(app, move |app| {
-        login_address_accept_now(app.state::<Shell>(), id, changes)
+        login_address_accept_now(app.state::<Shell>(), id, changes)?;
+        // The bottom notice of waiting logins asks again (#343).
+        let _ = app.emit(PROFILES_CHANGED_EVENT, ());
+        Ok(())
     })
     .await?
 }
@@ -1674,6 +1758,35 @@ fn login_address_accept_now(
     changes: Vec<AddressChange>,
 ) -> Result<(), String> {
     with_open_profiles(&shell, |profiles| profiles.accept_address(&id, &changes))
+}
+
+/// Every stored login of the open workspace that waits for the user's yes
+/// (#343): hosts this computer has not seen, moved hosts, another profile,
+/// another way, TLS turned off. The bottom notice lists them, by profile.
+#[tauri::command]
+async fn logins_waiting(app: AppHandle) -> Result<Vec<AddressChange>, String> {
+    off_app(app, move |app| {
+        with_open_profiles(&app.state::<Shell>(), |profiles| profiles.logins_waiting())
+    })
+    .await?
+}
+
+/// The user said yes to the waiting logins `changes` they were shown: each
+/// still as shown goes there from now on (#343). Returns those that still
+/// wait. Tells every window.
+#[tauri::command]
+async fn logins_accept(
+    app: AppHandle,
+    changes: Vec<AddressChange>,
+) -> Result<Vec<AddressChange>, String> {
+    off_app(app, move |app| {
+        let left = with_open_profiles(&app.state::<Shell>(), |profiles| {
+            profiles.accept_logins(&changes)
+        })?;
+        let _ = app.emit(PROFILES_CHANGED_EVENT, ());
+        Ok(left)
+    })
+    .await?
 }
 
 /// Whether the open workspace's folder may use the credential profiles
@@ -1993,9 +2106,35 @@ fn host_create(
     name: String,
     address: String,
 ) -> Result<Edited<HostId>, String> {
-    edit(&shell, |workspace| {
+    let edited = edit(&shell, |workspace| {
         workspace.create_host(&folder, &name, &address)
-    })
+    })?;
+    see_hosts(&shell, std::slice::from_ref(&edited.result));
+    Ok(edited)
+}
+
+/// The app itself added the hosts `ids` to the open workspace (#343): their
+/// first login with a stored profile is kept without asking.
+fn see_hosts(shell: &Shell, ids: &[HostId]) {
+    let guard = shell.workspace();
+    let Some(workspace) = guard.as_ref() else {
+        return;
+    };
+    if let Err(error) = shell.places.see_hosts(workspace, ids) {
+        eprintln!("cannot keep the new hosts as seen: {error}");
+    }
+}
+
+/// [`see_hosts`] for the hosts an import created.
+fn see_imported(shell: &Shell, workspace: &Workspace, report: &enodix_core::import::ImportReport) {
+    let created: Vec<HostId> = report
+        .created
+        .iter()
+        .filter_map(|entry| entry.host.clone())
+        .collect();
+    if let Err(error) = shell.places.see_hosts(workspace, &created) {
+        eprintln!("cannot keep the imported hosts as seen: {error}");
+    }
 }
 
 #[tauri::command]
@@ -2041,7 +2180,10 @@ fn hosts_setting_write(
     ids: Vec<HostId>,
     setting: SettingEdit,
 ) -> Result<Edited<SettingWritten>, String> {
-    edit(&shell, |workspace| workspace.write_setting(&ids, &setting))
+    let chosen = |_: &Workspace| ids.clone();
+    edit_choosing_profiles(&shell, chosen, |workspace| {
+        workspace.write_setting(&ids, &setting)
+    })
 }
 
 /// Moves the hosts `ids` into a folder; the answer's result lists the hosts
@@ -2076,7 +2218,7 @@ fn host_save_quick(
     legacy_crypto: bool,
     terminal_type: TerminalType,
 ) -> Result<Edited<HostId>, String> {
-    edit(&shell, |workspace| {
+    let edited = edit(&shell, |workspace| {
         workspace.save_quick_host(
             &folder,
             &name,
@@ -2089,13 +2231,20 @@ fn host_save_quick(
                 terminal_type,
             },
         )
-    })
+    })?;
+    see_hosts(&shell, std::slice::from_ref(&edited.result));
+    Ok(edited)
 }
 
 /// Saves a host's fields, as edited in the side panel.
 #[tauri::command]
 fn host_save(shell: State<'_, Shell>, host: Host) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| workspace.write_host(&host))
+    let id = host.id.clone();
+    edit_choosing_profiles(
+        &shell,
+        |_| vec![id.clone()],
+        |workspace| workspace.write_host(&host),
+    )
 }
 
 /// The CSV file being imported, as read once: the preview and the import
@@ -2258,6 +2407,7 @@ fn csv_import_run_now(
     let report = import
         .run(workspace, &replace)
         .map_err(|error| error.to_string())?;
+    see_imported(&shell, workspace, &report);
     Ok(Edited {
         workspace: WorkspaceView::from(&*workspace),
         result: report,
@@ -2369,6 +2519,7 @@ fn ssh_config_import_run_now(
         .run(workspace, &replace)
         .map_err(|error| error.to_string())?;
     report.create_profiles(&shell.profiles(workspace));
+    see_imported(&shell, workspace, &report);
     Ok(Edited {
         workspace: WorkspaceView::from(&*workspace),
         result: report,
@@ -2510,6 +2661,7 @@ fn session_import_run_now(
     let report = import
         .run(workspace, &replace)
         .map_err(|error| error.to_string())?;
+    see_imported(&shell, workspace, &report);
     Ok(Edited {
         workspace: WorkspaceView::from(&*workspace),
         result: report,
@@ -2594,6 +2746,7 @@ fn nornir_import_run(
     let report = import
         .run(workspace, &replace)
         .map_err(|error| error.to_string())?;
+    see_imported(&shell, workspace, &report);
     Ok(Edited {
         workspace: WorkspaceView::from(&*workspace),
         result: report,
@@ -6517,6 +6670,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             log_file_name_preview,
             log_ticket_needed,
             login_address_accept,
+            logins_waiting,
+            logins_accept,
             session_open,
             session_write,
             session_paste_stop,

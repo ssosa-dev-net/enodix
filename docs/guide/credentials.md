@@ -139,8 +139,11 @@ device before you trust it.
 
 The host file says where a host is, so a pulled change (or an edit by
 anyone who can write the workspace) can point a stored login at another
-machine. The app remembers, on this computer, the address and port each
-host's profile last logged in at:
+machine. The app remembers, on this computer, where each host's stored
+login last went and with what: the address and port, the proxy, whether
+over TLS, the way (SSH, or a telnet or serial login answered from the
+profile) and the profile. A change in any of them is asked about as a
+changed address is:
 
 - **A profile with a password** (or an enable secret) asks before it is
   sent to the new address, in the pane: "r1 was 10.0.0.1 and is now
@@ -155,7 +158,7 @@ host's profile last logged in at:
 - **A password you typed** for a session is asked about the same way when
   you reconnect by hand after the host's address changed.
 - **A job** skips such a host, with the reason: connect to it once from the
-  Hosts view to confirm the address.
+  Hosts view, or confirm it in the card at the bottom of the window.
 - **A telnet or serial login answered from the profile** (the host's
   **Answer the login** setting) is checked the same way, by its own place:
   the telnet address and port, or the serial port ("sw1 was the serial port
@@ -173,8 +176,37 @@ host's profile last logged in at:
   a quarter of a second, looks like a question (see
   [sessions.md](sessions.md)).
 
-A host whose profile has never logged in on this computer has nothing to
-compare with: its first login is remembered without a question.
+- **Another profile** on the same host asks before its password goes: "r1
+  at 10.0.0.1 logged in with the profile lab and would now be sent the
+  login of the profile prod". A profile you choose in the app (the host
+  editor, a folder's settings, a setting written to several hosts) is your
+  choice and asks nothing; the same change in a pulled file asks.
+- **Another way**: a host that only ever logged in over SSH asks before its
+  password is answered over telnet, at the same address or another ("r1 was
+  over SSH at 10.0.0.1 port 22 and is now over telnet at 10.0.0.1 port 23").
+- **TLS turned off** asks whatever the port ("r1 was 10.0.0.1 port 992 over
+  TLS and is now 10.0.0.1 port 992 in clear"), and the automatic reconnect
+  never goes on in clear. TLS turned on asks nothing.
+- **A host this computer has not seen** (a host file a pull added, or one
+  renamed outside the app) asks before its first stored password: "evil at
+  203.0.113.9 is new on this computer: the login of the profile prod has not
+  gone to it from here before". The first time a workspace is opened here,
+  with nothing kept for it, its hosts are taken as they are; the hosts you
+  add in the app (a new host, an import, a quick connection saved) and the
+  ones you rename or move in it are seen already.
+
+A card at the bottom of the window lists every stored login that waits,
+grouped by profile, each saying what changed. **Send it to N hosts** confirms
+what that profile's group lists (and only that: a host changed again since
+still waits); **Not now** leaves them asking. A pull that adds a hundred
+hosts is so answered in one click per profile, rather than one connection at
+a time. Until then a job leaves such hosts out with the reason, and
+`enodix-cli credentials` refuses them.
+
+Places remembered by versions before this check (which did not record the
+profile) ask once, in the same card, saying the profile was not recorded.
+A host this computer has seen whose profile has never logged in here has
+nothing to compare with: its first login is remembered without a question.
 
 ## A copy of a workspace
 

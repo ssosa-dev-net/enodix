@@ -43,6 +43,7 @@
   import CredentialsPrompt from "./lib/CredentialsPrompt.svelte";
   import AddressCheck from "./lib/AddressCheck.svelte";
   import FolderApprovalNotice from "./lib/FolderApprovalNotice.svelte";
+  import LoginsWaitingNotice from "./lib/LoginsWaitingNotice.svelte";
   import CredentialsView from "./lib/CredentialsView.svelte";
   import Dialog from "./lib/Dialog.svelte";
   import DetailsSheet from "./lib/DetailsSheet.svelte";
@@ -3367,6 +3368,10 @@
     root={inventory.workspace?.root ?? null}
     revision={inventory.workspace?.revision ?? null}
     onapproved={() => void refreshProfiles()}
+  />
+  <LoginsWaitingNotice
+    root={inventory.workspace?.root ?? null}
+    revision={inventory.workspace?.revision ?? null}
   />
   <VaultNotice
     unlocks={vaultUnlocks}

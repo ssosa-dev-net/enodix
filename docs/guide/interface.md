@@ -292,13 +292,20 @@ it, and the terminals in tabs and split panes.
   folder on this computer (a copy, or another workspace writing the same
   id). **Use them here** approves this folder; **Not now** leaves its hosts
   asking for the login. It blocks nothing.
+- **Waiting logins card** (bottom right, among the bottom notices): stored
+  logins of the open workspace that would go where they have not gone from
+  this computer (a host new here, a new address, another profile, another
+  way, TLS turned off), grouped by profile. **Send it to N hosts** confirms
+  that group; **Not now** leaves them asking. It blocks nothing
+  ([credentials.md](credentials.md)).
 - **Palette** (Ctrl+K): hosts, snippets (`>`), and every action that has
   no button of its own any more: each side view, fold the side view, new
   host or folder, a new local shell, both imports, switch workspace, Preferences, platform
   definitions, highlight rules, Python setup.
 - **Questions**: those about one terminal (host key, a telnet device's TLS certificate, login questions, the
   ticket for the log file's name,
-  a host whose address changed since its stored password last went there,
+  a host whose address (or profile, way of logging in, TLS) changed since
+  its stored password last went there, or one new on this computer,
   paste confirmation, a snippet's variables, a snippet's steps, closing a
   live tab, joining multi-send) cover only that terminal's pane; the other panes stay usable.
   So do a Files tab's (its login, host key, names, production, upload

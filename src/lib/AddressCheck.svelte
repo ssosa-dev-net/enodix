@@ -1,6 +1,8 @@
 <script lang="ts">
   // A stored password that would go to another address than it last went
-  // to on this computer (#93): asked in the pane, before anything is sent.
+  // to on this computer (#93), or to a host new here, with another profile,
+  // another way or in clear (#343): asked in the pane, before anything is
+  // sent.
   // Stop is the safe answer and has the focus; nothing goes until "Send it
   // there", which keeps the new address for the next logins.
   import { onMount } from "svelte";
@@ -32,6 +34,11 @@
   }
 
   const profiles = $derived([...new Set(changes.map((each) => each.profile))]);
+  const heading = $derived(
+    changes.every((each) => each.was && !each.profileChanged && !each.wasWay)
+      ? "The address changed since the last login"
+      : "Where the stored login goes changed since the last login",
+  );
 </script>
 
 <div class="overlay">
@@ -40,21 +47,22 @@
     bind:this={card}
     role="alertdialog"
     tabindex="-1"
-    aria-label="The host's address changed"
+    aria-label="Where the stored login goes changed"
     data-address-check
     {onkeydown}
   >
-    <h2>The address changed since the last login</h2>
+    <h2>{heading}</h2>
     <ul>
-      {#each changes as change (change.host)}
+      {#each changes as change (`${change.host}\n${change.way ?? "ssh"}`)}
         <li data-address-change={change.host}>{addressChangeText(change)}</li>
       {/each}
     </ul>
     <p>
-      The stored password of the credential profile {profiles.join(", ")} last went
-      to the address before. The workspace's files say where a host is, so a changed
-      file (a pull, another workspace) can send it to another machine. Send it there
-      only if you know why the address changed.
+      The stored password of the credential profile {profiles.join(", ")} would go
+      where it has not gone from this computer before. The workspace's files say where
+      a host is, which profile it logs in with and how, so a changed file (a pull,
+      another workspace) can send a password to another machine, or in clear. Send
+      it there only if you know why this changed.
     </p>
     <div class="actions">
       <button data-address-check="stop" onclick={onstop}>Stop</button>
