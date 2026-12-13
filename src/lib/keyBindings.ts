@@ -67,8 +67,11 @@ export type KeyAction =
  * is not in force (`problem`). */
 export interface ResolvedKey {
   chunks: string[];
-  /** A text with more than one line: sent as a paste, never typed. */
+  /** A text with a line break and other text (one command and its Enter
+   * too, #341): sent as a paste, never typed. Its breaks are LF. */
   paste: string | null;
+  /** The text's bytes once its escapes are read (what the limit counts). */
+  bytes: number;
   problem: string | null;
 }
 

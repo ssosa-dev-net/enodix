@@ -2699,13 +2699,10 @@ describe("keymap strings and the next key as it is (#101)", () => {
     const tab = await openTab();
     await tab.connect();
 
-    expect(tab.terminal.typeKeys(["show version", "\r"])).toBe(true);
+    expect(tab.terminal.typeKeys(["show version"])).toBe(true);
     await settle();
 
-    expect(sent()).toEqual([
-      { id: ID, text: "show version", origin: "typed" },
-      { id: ID, text: "\r", origin: "typed" },
-    ]);
+    expect(sent()).toEqual([{ id: ID, text: "show version", origin: "typed" }]);
   });
 
   test("nothing is typed into a session that is not connected", async () => {
@@ -2759,7 +2756,7 @@ describe("keymap strings and the next key as it is (#101)", () => {
   });
 });
 
-describe("a mapped text with more than one line is pasted (#101)", () => {
+describe("a mapped text with a line break is pasted (#101, #341)", () => {
   const TWO = "conf t\nreload\n";
 
   test("it goes through the paste path and is asked first", async () => {
@@ -2808,6 +2805,55 @@ describe("a mapped text with more than one line is pasted (#101)", () => {
 
     expect(grouped).toEqual([TWO]);
     expect(shell.called("paste_plan")).toEqual([]);
+  });
+
+  // #341: one command and its Enter is a stored line sent by one key, so it
+  // gets the same questions as the line pasted. (The core gives its line
+  // breaks as LF; the terminal pastes each as CR.)
+  test("one command and its Enter asks on production and names the line", async () => {
+    const tab = await openTab({ safety: PRODUCTION });
+    await tab.connect();
+
+    expect(tab.terminal.pasteKeys("reload\n")).toBe(true);
+    await settle();
+
+    expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
+      { id: ID, text: "reload\n", safety: PRODUCTION },
+    ]);
+    expect(question()).not.toBeNull();
+    expect(
+      document.querySelector("[data-guarded-line='1']")?.textContent,
+    ).toContain("reload");
+    expect(sent()).toEqual([]);
+    await answerQuestion("send");
+    expect(pasted().map((each) => each.text)).toEqual(["reload\r"]);
+    expect(sent().some((each) => each.origin === "typed")).toBe(false);
+  });
+
+  test("one command and its Enter on a lab host goes without a question", async () => {
+    const tab = await openTab();
+    await tab.connect();
+
+    expect(tab.terminal.pasteKeys("show run\n")).toBe(true);
+    await settle();
+
+    expect(question()).toBeNull();
+    expect(pasted().map((each) => each.text)).toEqual(["show run\r"]);
+  });
+
+  test("one command and its Enter in the group is the group's paste", async () => {
+    const grouped: string[] = [];
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: (text) => grouped.push(text),
+    });
+    await tab.connect();
+
+    expect(tab.terminal.pasteKeys("reload\n")).toBe(true);
+
+    expect(grouped).toEqual(["reload\n"]);
+    expect(shell.called("paste_plan")).toEqual([]);
+    expect(sent()).toEqual([]);
   });
 
   test("nothing is pasted into a session that is not connected", async () => {

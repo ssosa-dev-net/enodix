@@ -14,7 +14,8 @@ import {
 } from "./keymapDispatch";
 
 const keymap: Record<string, KeyAction> = {
-  F5: { kind: "send", text: "show version\\r" },
+  F5: { kind: "send", text: "show version" },
+  F12: { kind: "send", text: "reload\\r" },
   F6: { kind: "send", text: "conf t\\rreload\\r" },
   F7: { kind: "snippet", name: "backup" },
   F8: { kind: "break" },
@@ -23,13 +24,14 @@ const keymap: Record<string, KeyAction> = {
   F10: { kind: "send", text: "x\\q" },
 };
 const resolved: Record<string, ResolvedKey> = {
-  F5: { chunks: ["show version", "\r"], paste: null, problem: null },
-  F6: { chunks: [], paste: "conf t\rreload\r", problem: null },
-  F7: { chunks: [], paste: null, problem: null },
-  F8: { chunks: [], paste: null, problem: null },
-  F9: { chunks: [], paste: null, problem: null },
-  "Ctrl+Shift+Q": { chunks: [], paste: null, problem: null },
-  F10: { chunks: [], paste: null, problem: "\\q is not an escape" },
+  F5: { chunks: ["show version"], paste: null, bytes: 12, problem: null },
+  F12: { chunks: [], paste: "reload\n", bytes: 7, problem: null },
+  F6: { chunks: [], paste: "conf t\nreload\n", bytes: 14, problem: null },
+  F7: { chunks: [], paste: null, bytes: 0, problem: null },
+  F8: { chunks: [], paste: null, bytes: 0, problem: null },
+  F9: { chunks: [], paste: null, bytes: 0, problem: null },
+  "Ctrl+Shift+Q": { chunks: [], paste: null, bytes: 0, problem: null },
+  F10: { chunks: [], paste: null, bytes: 0, problem: "\\q is not an escape" },
 };
 
 let terminal: HTMLTextAreaElement;
@@ -69,17 +71,26 @@ const dispatch = (event: KeyboardEvent, connected = true) =>
   dispatchMapped(event, keymap, resolved, [], connected);
 
 describe("a mapped key", () => {
-  test("one command is typed", () => {
+  test("text left on the line is typed", () => {
     expect(dispatch(press(terminal, "F5"))).toEqual({
       kind: "type",
-      chunks: ["show version", "\r"],
+      chunks: ["show version"],
+    });
+  });
+
+  // #341: one command and its Enter is a stored line, so it is pasted
+  // through the gates (production, the guard, the group's one question).
+  test("one command and its Enter is a paste, never typed", () => {
+    expect(dispatch(press(terminal, "F12"))).toEqual({
+      kind: "paste",
+      text: "reload\n",
     });
   });
 
   test("two lines are a paste, never typed", () => {
     expect(dispatch(press(terminal, "F6"))).toEqual({
       kind: "paste",
-      text: "conf t\rreload\r",
+      text: "conf t\nreload\n",
     });
   });
 

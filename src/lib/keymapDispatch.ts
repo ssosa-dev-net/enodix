@@ -19,9 +19,11 @@ export type Dispatch =
   | { kind: "pass" }
   /** A held mapped key: taken, nothing sent again. */
   | { kind: "swallow" }
-  /** One command: typed into the session as keys. */
+  /** Text left on the line (no line break), or one key's sequence alone:
+   * typed into the session as a key, in one write. */
   | { kind: "type"; chunks: string[] }
-  /** More than one line: pasted, through the paste gates. */
+  /** A line break and other text, even one command and its Enter (#341):
+   * pasted, through the paste gates. */
   | { kind: "paste"; text: string }
   | { kind: "snippet"; name: string }
   | { kind: "break" }

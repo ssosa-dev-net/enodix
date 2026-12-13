@@ -118,7 +118,12 @@ describe("the keymap editor", () => {
   test("an entry the core does not put in force shows why, and stays", () => {
     preferences.current.keymap = { F5: { kind: "send", text: "x\\q" } };
     preferences.current.keymapResolved = {
-      F5: { chunks: [], paste: null, problem: "\\q is not an escape" },
+      F5: {
+        chunks: [],
+        paste: null,
+        bytes: 0,
+        problem: "\\q is not an escape",
+      },
     };
     flushSync();
 
@@ -129,10 +134,23 @@ describe("the keymap editor", () => {
     expect(row.querySelector<HTMLInputElement>("input")!.value).toBe("x\\q");
   });
 
+  // #341: the size is of the text as written (what the limit counts), not
+  // of the text to paste, whose line breaks the core rewrites.
+  test("an entry shows the bytes the core counted for its text", () => {
+    preferences.current.keymap = { F5: { kind: "send", text: "a\\r\\n" } };
+    preferences.current.keymapResolved = {
+      F5: { chunks: [], paste: "a\n", bytes: 3, problem: null },
+    };
+    flushSync();
+
+    const row = document.querySelector("[data-keymap-row='F5']")!;
+    expect(row.textContent).toContain("3 bytes");
+  });
+
   test("Remove takes the entry out", async () => {
     preferences.current.keymap = { F5: { kind: "send", text: "x" } };
     preferences.current.keymapResolved = {
-      F5: { chunks: ["x"], paste: null, problem: null },
+      F5: { chunks: ["x"], paste: null, bytes: 1, problem: null },
     };
     flushSync();
 

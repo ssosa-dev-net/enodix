@@ -5,17 +5,24 @@
 //! of a string, cutting it into the writes that count as typing, and
 //! settling which entries are in force.
 //!
-//! A string mapping that is one command (no line break, or one at its end)
-//! is typed input of the session: the interface writes each of its
-//! [`ResolvedKey::chunks`] as keys typed, so it reaches the multi-send group,
-//! stops a snippet's steps and a paste in progress, and is held to the core's
-//! rules for typing ([`crate::paste::is_typing`]) like any key. A string that
-//! is exactly one key's sequence is therefore rewritten for the host's
-//! terminal type like that key ([`crate::keys`]); anything longer is sent as
-//! it is. A string with a line break followed by more text ([`needs_paste`])
-//! is not typing: it is sent as a paste ([`ResolvedKey::paste`]), through the
-//! paste gates like a snippet's text (the plan, the group's plan, the
-//! question on a production host).
+//! A string mapping that leaves its text on the line (no line break), or
+//! that is one key's sequence alone (Enter, Escape and Enter, keypad Enter),
+//! is typed input of the session: the interface writes its one
+//! [`ResolvedKey::chunks`] entry as a key typed, so it reaches the multi-send
+//! group, stops a snippet's steps and a paste in progress, and is held to the
+//! core's rules for typing ([`crate::paste::is_typing`]) like any key. A
+//! string that is exactly one key's sequence is therefore rewritten for the
+//! host's terminal type like that key ([`crate::keys`]); anything longer is
+//! sent as it is.
+//!
+//! A string with a line break and any other text ([`needs_paste`]), even one
+//! command and its Enter, is a stored line sent by one key: it is not typing
+//! but a paste ([`ResolvedKey::paste`]), through the paste gates like a
+//! snippet's text (the plan, the group's plan, the question on a production
+//! host, the command guard) (#341). So a mapped line never reaches a
+//! production host or the multi-send group with fewer questions than the
+//! same line pasted, and when it stops a snippet's steps none of it reaches
+//! the device (a paste is refused whole), its Enter included.
 //!
 //! Which keys can be mapped follows [`crate::preferences::normalize_chord`]:
 //! with Ctrl or Alt, or a function key (F1 to F24) on its own. Plain letters
@@ -50,16 +57,23 @@ pub enum KeyAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedKey {
-    /// For a string mapping that is one command (no line break, or one at
-    /// its end), what to type, in the writes typing is made of. Empty when
-    /// there is a problem, for the other kinds, and for a text sent as a
-    /// paste ([`ResolvedKey::paste`]).
+    /// For a string mapping that is typed (no line break, or one key's
+    /// sequence alone), what to type: always one write, so no part of it can
+    /// go on after another part stopped a snippet's steps. Empty when there
+    /// is a problem, for the other kinds, and for a text sent as a paste
+    /// ([`ResolvedKey::paste`]).
     pub chunks: Vec<String>,
-    /// For a string mapping with a line break followed by more text (two
-    /// commands, say), the whole text: it is sent as a paste, through the
-    /// paste gates (the plan, the group's plan, the question on a production
-    /// host), never as typing.
+    /// For a string mapping with a line break and other text (one command
+    /// and its Enter, two commands), the whole text: it is sent as a paste,
+    /// through the paste gates (the plan, the group's plan, the question on
+    /// a production host, the command guard), never as typing. Its line
+    /// breaks are LF; the terminal pastes every line break as CR (Enter),
+    /// so a mapping's `\n` or `\r\n` reaches the device as CR.
     pub paste: Option<String>,
+    /// For a string mapping, how many bytes its text is once its escapes
+    /// are read (what [`MAX_SEND_BYTES`] limits), as the user wrote it; 0
+    /// for the other kinds and when the text cannot be read.
+    pub bytes: usize,
     /// Why the mapping is not in force, in words for the user; `None`: it
     /// is. A mapping with a problem is kept as it is, never dropped.
     pub problem: Option<String>,
@@ -140,17 +154,24 @@ pub fn decode_escapes(text: &str) -> Result<String, String> {
     Ok(text)
 }
 
-/// Whether a decoded text must be sent as a paste: it has a line break (CR,
-/// LF) with more text after it, or a keypad Enter anywhere. One command and
-/// its Enter (no break, or a single CR, LF or CR LF at the very end) is
-/// typing; a keypad Enter always asks, which errs on the safe side.
+/// Whether a decoded text must be sent as a paste: it holds a line break (CR,
+/// LF, CR LF, keypad Enter `ESC O M`) and anything else, so that typing it
+/// would take more than one write ([`typed_chunks`]). One command and its
+/// Enter is a paste (#341): it is a stored line, which is what the paste
+/// gates are for. A text with no line break is typing (it stays on the line
+/// for the user to send), and so is one line break alone (with an Escape
+/// before it or not), which is what the key itself sends.
 pub fn needs_paste(text: &str) -> bool {
-    let body = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\r'))
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text);
-    body.contains(['\r', '\n']) || body.contains("\x1bOM")
+    typed_chunks(text).len() > 1
+}
+
+/// A mapped text to paste with its line breaks (CR LF, a lone CR) as LF.
+/// A mapping writes Enter as `\r`, but a lone CR in a paste asks on every
+/// host, as drawn it can hide what came before it. Nothing is lost by it:
+/// the terminal pastes every line break (CR, LF, CR LF) as one CR, so the
+/// device gets Enter for each, whichever the mapping wrote.
+fn as_pasted(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// Cuts `text` into the writes that count as typing
@@ -217,6 +238,7 @@ pub fn resolve(
         .map(|(chord, action)| {
             let mut chunks = Vec::new();
             let mut paste = None;
+            let mut bytes = 0;
             let mut problem = None;
             if let Some(what) = reserved_key(chord) {
                 problem = Some(format!("{chord} is kept by the app: it {what}"));
@@ -230,8 +252,14 @@ pub fn resolve(
             if problem.is_none() {
                 match action {
                     KeyAction::Send { text } => match decode_escapes(text) {
-                        Ok(decoded) if needs_paste(&decoded) => paste = Some(decoded),
-                        Ok(decoded) => chunks = typed_chunks(&decoded),
+                        Ok(decoded) => {
+                            bytes = decoded.len();
+                            if needs_paste(&decoded) {
+                                paste = Some(as_pasted(&decoded));
+                            } else {
+                                chunks = typed_chunks(&decoded);
+                            }
+                        }
                         Err(why) => problem = Some(why),
                     },
                     KeyAction::Action { id } if !SHORTCUT_ACTIONS.iter().any(|(a, _)| a == id) => {
@@ -245,6 +273,7 @@ pub fn resolve(
                 ResolvedKey {
                     chunks,
                     paste,
+                    bytes,
                     problem,
                 },
             )
