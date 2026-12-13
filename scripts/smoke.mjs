@@ -20529,6 +20529,15 @@ async function telnet({
     async () => (await exists(wayCheck)) || (await exists(answered)),
   );
   if (await exists(wayCheck)) {
+    // The bottom card of waiting logins lists it too: Not now, so it covers
+    // nothing of the small window's question.
+    if (await exists("[data-logins-waiting]")) {
+      await mouseClick(evaluate, "[data-logins-waiting-action=dismiss]");
+      await until(
+        "the bottom notice of waiting logins dismissed",
+        async () => !(await exists("[data-logins-waiting]")),
+      );
+    }
     await mouseClick(evaluate, `${wayCheck} [data-address-check=go]`);
   }
   await until("the Login answered marker", () => exists(answered));
