@@ -20520,6 +20520,17 @@ async function telnet({
   step("the host editor shows answer_login and enter_enable on");
   await doubleClick(hostRow);
   const answered = `${SHOWN_SESSION} [data-login-answered=password]`;
+  // The file was written outside the app: a stored password that last went
+  // another way (over SSH), or with another profile, is asked about before
+  // it is answered over telnet (#343). Confirmed, it goes.
+  const wayCheck = ".slot.connect [data-address-check]";
+  await until(
+    "the login answered, or asked about first",
+    async () => (await exists(wayCheck)) || (await exists(answered)),
+  );
+  if (await exists(wayCheck)) {
+    await clickOn(`${wayCheck} [data-address-check=go]`);
+  }
   await until("the Login answered marker", () => exists(answered));
   // The profile's username may be another than the device's by now (the
   // credential profile steps change it): either the device's prompt, or
