@@ -410,15 +410,15 @@
         <h3>Keymap</h3>
         <p class="hint">
           Any key with Ctrl or Alt, or a function key on its own, can send text,
-          a snippet or Break, or run an action. One command with its Enter is
-          typed as keys are (it reaches the multi-send group); several lines are
-          pasted, with the paste checks. Write a line break as \r; the escapes
-          are \r \n \t \e \a \b \f \v \0 \\ \xNN and ^C style for control keys
-          (\^ for a caret). A key of yours takes the default key of an app
-          action; the key of a shortcut or snippet key above, and the keys the
-          app keeps, stay theirs, and the mapping waits with its reason shown.
-          Use the key for "Send the next key as it is" to send a key such as
-          Ctrl+V as it is.
+          a snippet or Break, or run an action. Text with no line break is typed
+          as keys are and left on the line; text with its Enter (\r) is pasted,
+          with the paste checks, as a snippet is. Write a line break as \r; the
+          escapes are \r \n \t \e \a \b \f \v \0 \\ \xNN and ^C style for
+          control keys (\^ for a caret). A key of yours takes the default key of
+          an app action; the key of a shortcut or snippet key above, and the
+          keys the app keeps, stay theirs, and the mapping waits with its reason
+          shown. Use the key for "Send the next key as it is" to send a key such
+          as Ctrl+V as it is.
         </p>
         <div class="bindings" data-keymap>
           {#each Object.entries(current.keymap) as [chord, action] (chord)}

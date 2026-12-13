@@ -2558,7 +2558,8 @@
         const chunks = mapped.chunks;
         return () => void terminals[tab!]?.typeKeys(chunks);
       }
-      // More than one line is a paste: the paste path and its gates.
+      // A line with its Enter is a paste (#341): the paste path and its
+      // gates (production, the guard, the group's one question).
       if (mapped.kind === "paste") {
         const text = mapped.text;
         return () => void terminals[tab!]?.pasteKeys(text);

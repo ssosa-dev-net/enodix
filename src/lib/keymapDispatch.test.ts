@@ -14,7 +14,8 @@ import {
 } from "./keymapDispatch";
 
 const keymap: Record<string, KeyAction> = {
-  F5: { kind: "send", text: "show version\\r" },
+  F5: { kind: "send", text: "show version" },
+  F12: { kind: "send", text: "reload\\r" },
   F6: { kind: "send", text: "conf t\\rreload\\r" },
   F7: { kind: "snippet", name: "backup" },
   F8: { kind: "break" },
@@ -23,7 +24,8 @@ const keymap: Record<string, KeyAction> = {
   F10: { kind: "send", text: "x\\q" },
 };
 const resolved: Record<string, ResolvedKey> = {
-  F5: { chunks: ["show version", "\r"], paste: null, problem: null },
+  F5: { chunks: ["show version"], paste: null, problem: null },
+  F12: { chunks: [], paste: "reload\r", problem: null },
   F6: { chunks: [], paste: "conf t\rreload\r", problem: null },
   F7: { chunks: [], paste: null, problem: null },
   F8: { chunks: [], paste: null, problem: null },
@@ -69,10 +71,19 @@ const dispatch = (event: KeyboardEvent, connected = true) =>
   dispatchMapped(event, keymap, resolved, [], connected);
 
 describe("a mapped key", () => {
-  test("one command is typed", () => {
+  test("text left on the line is typed", () => {
     expect(dispatch(press(terminal, "F5"))).toEqual({
       kind: "type",
-      chunks: ["show version", "\r"],
+      chunks: ["show version"],
+    });
+  });
+
+  // #341: one command and its Enter is a stored line, so it is pasted
+  // through the gates (production, the guard, the group's one question).
+  test("one command and its Enter is a paste, never typed", () => {
+    expect(dispatch(press(terminal, "F12"))).toEqual({
+      kind: "paste",
+      text: "reload\r",
     });
   });
 

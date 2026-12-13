@@ -19500,7 +19500,9 @@ async function screensOf080({
     "a key bound to a one-line snippet sent it once to the connected session",
   );
 
-  // ---- The keymap (#101): F5 mapped to a string reaches the device once; a
+  // ---- The keymap (#101): F5 mapped to a line with its Enter reaches the
+  // device once (as a paste since #341: a lab host and the default
+  // preferences ask nothing); a
   // key the app keeps is refused in the editor; "send the next key as it
   // is" makes Ctrl+V reach the device as 0x16 instead of pasting.
   await openPreferences(evaluate);
@@ -19554,7 +19556,7 @@ async function screensOf080({
   if (mapped.typed !== 1 || mapped.output !== 1) {
     fail(`F5 sent its string ${JSON.stringify(mapped)}`);
   }
-  step("F5 mapped to a string typed it once into the connected session");
+  step("F5 mapped to a line sent it once to the connected session");
 
   // Send the next key as it is: Ctrl+V is 0x16 (the keys command shows each
   // chunk the device receives in hex).

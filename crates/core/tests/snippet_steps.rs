@@ -13,8 +13,10 @@ use std::time::{Duration, Instant};
 use enodix_core::credentials::Profiles;
 use enodix_core::guard::CommandGuard;
 use enodix_core::job::{self, JobStep, JobTarget, LineKind};
+use enodix_core::keymap::{KeyAction, ResolvedKey};
 use enodix_core::layout::InputOrigin;
-use enodix_core::paste::{confirms_steps, PasteSafety};
+use enodix_core::paste::{confirms_steps, plan_paste, PasteRules, PasteSafety};
+use enodix_core::preferences::Preferences;
 use enodix_core::session::{
     OutputOptions, SerialParameters, SerialTarget, SessionEvent, SessionEvents, SessionId,
     SessionManager, SessionState, SessionTarget, TerminalSize,
@@ -29,7 +31,7 @@ use support::serial::VirtualSerialPorts;
 use support::telnet::{TestTelnetServer, PASSWORD_PROMPT, TELNET_PROMPT, USERNAME_PROMPT};
 use support::{
     device_prompt, known_hosts, next_state, output_ending_with, unprivileged_prompt, TestSshServer,
-    ENABLE_SECRET, INVALID_INPUT, PASSWORD, USERNAME, WAIT,
+    CONFIRM, CONFIRMED, ENABLE_SECRET, INVALID_INPUT, PASSWORD, USERNAME, WAIT,
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -1038,6 +1040,101 @@ async fn a_paste_that_stops_the_run_is_refused_whole() {
     for refused in ["paste-one", "paste-two", "paste-three", "never sent"] {
         assert!(!text.contains(refused), "{refused} was sent: {text:?}");
     }
+}
+
+/// What the window does with a mapped key's text (#101, #341): a text to
+/// paste goes as the lines the core plans, all with one paste id; a text to
+/// type, as its writes of typed input. The core decides who gets each.
+fn mapped_key_sent(
+    runs: &StepRuns,
+    manager: &SessionManager,
+    id: SessionId,
+    key: &ResolvedKey,
+    paste: u64,
+) {
+    match &key.paste {
+        Some(text) => {
+            let plan = plan_paste(text, &PasteSafety::default(), PasteRules::OFF);
+            for line in plan.lines {
+                let targets = runs.user_input_of(vec![id], InputOrigin::Pasted, Some(paste));
+                manager.write_to_each(&targets, line.as_bytes());
+            }
+        }
+        None => {
+            for chunk in &key.chunks {
+                let targets = runs.user_input(vec![id], InputOrigin::Typed);
+                manager.write_to_each(&targets, chunk.as_bytes());
+            }
+        }
+    }
+}
+
+// #341: a mapped text that stops a run is one input: none of it reaches the
+// device. Its Enter used to go on after the text stopped the run, and
+// answered the question the steps were waiting at.
+#[tokio::test]
+async fn a_mapped_line_that_stops_the_run_sends_nothing_not_even_its_enter() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    let mut events = start(
+        &runs,
+        &manager,
+        id,
+        plan(Steps::new(vec![
+            Step::send("ask Proceed with reload?"),
+            Step::send("echo never sent"),
+        ])),
+    );
+    events.recv().await;
+    shows(&shown, CONFIRM).await;
+    let preferences = Preferences {
+        keymap: [(
+            "F5".to_string(),
+            KeyAction::Send {
+                text: "n\\r".into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Preferences::default()
+    }
+    .normalized();
+
+    mapped_key_sent(&runs, &manager, id, &preferences.keymap_resolved["F5"], 9);
+
+    let (_, end) = ended(&mut events).await;
+    assert!(matches!(end, RunEnd::CalledOff { step: 0, .. }), "{end:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let text = shown.text();
+    assert!(
+        !text.contains(CONFIRMED),
+        "the question was answered: {text:?}"
+    );
+    assert!(!text.contains("never sent"), "{text:?}");
+    // The device is still asking: the user's own Enter answers it.
+    mapped_key_sent(
+        &runs,
+        &manager,
+        id,
+        &ResolvedKey {
+            chunks: vec!["\r".into()],
+            paste: None,
+            problem: None,
+        },
+        10,
+    );
+    shows(&shown, CONFIRMED).await;
+}
+
+/// Waits until the session has shown `text`.
+async fn shows(shown: &Shown, text: &str) {
+    tokio::time::timeout(WAIT, async {
+        while !shown.text().contains(text) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{text:?} never showed: {:?}", shown.text()));
 }
 
 #[tokio::test]

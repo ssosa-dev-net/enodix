@@ -6,9 +6,12 @@
 use std::collections::BTreeMap;
 use std::fs;
 
+use enodix_core::guard::CommandGuard;
 use enodix_core::keymap::{decode_escapes, needs_paste, typed_chunks, KeyAction, MAX_SEND_BYTES};
-use enodix_core::paste::is_typing;
+use enodix_core::paste::{is_typing, PasteGate, PasteRefused, PasteRules, PasteSafety, SessionNow};
 use enodix_core::preferences::Preferences;
+use enodix_core::session::SessionId;
+use enodix_core::workspace::{Encoding, Environment};
 use tempfile::TempDir;
 
 fn send(text: &str) -> KeyAction {
@@ -125,12 +128,13 @@ fn a_mapping_is_remembered_across_restarts_in_every_kind() {
 
 #[test]
 fn a_string_mapping_resolves_to_what_is_typed() {
-    let preferences = with_keymap(&[("F5", send("show version\\r"))]);
+    let preferences = with_keymap(&[("F5", send("show version"))]);
 
     let key = &preferences.keymap_resolved["F5"];
 
     assert_eq!(key.problem, None);
-    assert_eq!(key.chunks, ["show version", "\r"]);
+    assert_eq!(key.chunks, ["show version"]);
+    assert_eq!(key.paste, None);
 }
 
 #[test]
@@ -268,7 +272,7 @@ fn a_hand_edited_file_is_read_forgivingly() {
 
 #[test]
 fn what_the_interface_sends_back_is_read_without_its_copy_of_the_derived_part() {
-    let preferences = with_keymap(&[("F5", send("a\\r"))]);
+    let preferences = with_keymap(&[("F5", send("a"))]);
     let mut json = serde_json::to_value(&preferences).unwrap();
     assert!(json["keymapResolved"]["F5"]["chunks"].is_array());
     json["keymapResolved"] = serde_json::json!({"F5": {"chunks": ["tampered"], "problem": null}});
@@ -276,29 +280,43 @@ fn what_the_interface_sends_back_is_read_without_its_copy_of_the_derived_part() 
     let back: Preferences = serde_json::from_value(json).unwrap();
     let back = back.normalized();
 
-    assert_eq!(back.keymap_resolved["F5"].chunks, ["a", "\r"]);
+    assert_eq!(back.keymap_resolved["F5"].chunks, ["a"]);
 }
 
-// One command and its Enter is typing; more than one line is a paste, which
-// goes through the paste gates (CLAUDE.md: every snippet with text).
+// A text left on the line is typing; a line with its Enter is a stored
+// command sent by one key, so it is a paste and goes through the paste gates
+// like a snippet's text (CLAUDE.md: every snippet with text, key-bound ones
+// too). #341: one command and its Enter used to be typing, which skipped the
+// question on production and the command guard.
 #[test]
-fn one_command_and_its_enter_is_typing_and_more_lines_are_a_paste() {
+fn text_left_on_the_line_is_typing_and_a_line_with_its_enter_is_a_paste() {
     for typing in [
         "show version",
-        "show version\r",
-        "show version\n",
+        "^C",
+        "\x03",
+        "\t",
+        // One key's sequence alone, as the key itself sends it.
         "\r",
-        "x\r\n",
+        "\n",
+        "\r\n",
         "\x1b\r",
+        "\x1bOM",
+        "\x1b[15~",
     ] {
         assert!(!needs_paste(typing), "{typing:?}");
     }
     for paste in [
+        "reload\r",
+        "show version\n",
+        "x\r\n",
+        "wr er\r",
         "conf t\rreload\r",
         "a\nb",
         "a\r\nb\r\n",
         "\r\r",
         "a\x1bOMb",
+        "a\x1bOM",
+        "a\x1b\r",
         "a\rb",
     ] {
         assert!(needs_paste(paste), "{paste:?}");
@@ -306,11 +324,12 @@ fn one_command_and_its_enter_is_typing_and_more_lines_are_a_paste() {
 }
 
 #[test]
-fn a_mapping_with_two_lines_resolves_to_a_paste_and_one_command_to_typing() {
+fn a_mapped_line_resolves_to_a_paste_and_text_left_on_the_line_to_typing() {
     let preferences = with_keymap(&[
         ("F5", send("conf t\\rreload\\r")),
-        ("F6", send("show version\\r")),
+        ("F6", send("reload\\r")),
         ("F7", send("^C")),
+        ("F8", send("show version")),
     ]);
 
     let two = &preferences.keymap_resolved["F5"];
@@ -319,9 +338,115 @@ fn a_mapping_with_two_lines_resolves_to_a_paste_and_one_command_to_typing() {
     assert!(two.chunks.is_empty(), "never typed");
 
     let one = &preferences.keymap_resolved["F6"];
-    assert_eq!(one.paste, None);
-    assert_eq!(one.chunks, ["show version", "\r"]);
+    assert_eq!(one.paste.as_deref(), Some("reload\r"));
+    assert!(one.chunks.is_empty(), "never typed");
 
     assert_eq!(preferences.keymap_resolved["F7"].paste, None);
     assert_eq!(preferences.keymap_resolved["F7"].chunks, ["\x03"]);
+    assert_eq!(preferences.keymap_resolved["F8"].paste, None);
+    assert_eq!(preferences.keymap_resolved["F8"].chunks, ["show version"]);
+}
+
+// What is typed is one write, so no part of it can go on after another part
+// stopped a snippet's steps (#341): the core sees the whole text as one input.
+#[test]
+fn what_a_mapping_types_is_one_write() {
+    for text in ["show version", "^C", "\\r", "\\e\\r", "\\e[15~", "a\\tb"] {
+        let preferences = with_keymap(&[("F5", send(text))]);
+        let key = &preferences.keymap_resolved["F5"];
+        assert_eq!(key.problem, None, "{text}");
+        assert_eq!(key.paste, None, "{text}");
+        assert_eq!(key.chunks.len(), 1, "{text}: {:?}", key.chunks);
+        assert!(is_typing(key.chunks[0].as_bytes()), "{text}");
+    }
+}
+
+/// A production host, as the session's record has it.
+fn production() -> SessionNow {
+    SessionNow {
+        safety: PasteSafety {
+            environment: Some(Environment::Production),
+            line_delay_ms: 0,
+            wait_prompt_secs: 0,
+            encoding: Encoding::Utf8,
+        },
+        guard: CommandGuard::everywhere(),
+        connection: Some(1),
+    }
+}
+
+fn lab() -> SessionNow {
+    SessionNow {
+        safety: PasteSafety::default(),
+        guard: CommandGuard::everywhere(),
+        connection: Some(1),
+    }
+}
+
+// #341: a key mapped to `reload` and its Enter asks on a production host,
+// and the command guard names the line, as the same line pasted does; no
+// line goes out before the yes.
+#[test]
+fn a_mapped_reload_and_its_enter_asks_on_production() {
+    let preferences = with_keymap(&[("F5", send("reload\\r"))]);
+    let text = preferences.keymap_resolved["F5"].paste.clone().unwrap();
+    let gate = PasteGate::new();
+
+    let planned = gate.plan(SessionId(1), &text, production(), PasteRules::OFF);
+
+    assert!(planned.plan.confirm);
+    assert_eq!(planned.plan.lines, ["reload\r"]);
+    assert!(!planned.plan.guarded.is_empty(), "{:?}", planned.plan);
+    assert_eq!(
+        gate.pasted(
+            Some(&planned.token),
+            SessionId(1),
+            b"reload\r",
+            None,
+            production()
+        ),
+        Err(PasteRefused::NotApproved)
+    );
+    assert!(gate.approve(&planned.token));
+    gate.pasted(
+        Some(&planned.token),
+        SessionId(1),
+        b"reload\r",
+        None,
+        production(),
+    )
+    .unwrap();
+}
+
+// #341: in the multi-send group the mapped line is the group's paste: one
+// plan for every member, asked once (a member is production), each member
+// in it, and no member gets it before the yes.
+#[test]
+fn a_mapped_line_in_the_group_asks_once_for_every_member() {
+    let preferences = with_keymap(&[("F5", send("wr er\\r"))]);
+    let text = preferences.keymap_resolved["F5"].paste.clone().unwrap();
+    let gate = PasteGate::new();
+
+    let planned = gate.plan_group(
+        &[
+            (SessionId(1), Some(text.as_str()), lab()),
+            (SessionId(2), Some(text.as_str()), production()),
+        ],
+        PasteRules::OFF,
+        3,
+    );
+
+    assert!(planned.plan.confirm);
+    assert_eq!(planned.plan.environment, Some(Environment::Production));
+    // A plan per member, in the members' order, for the question to name.
+    assert_eq!(planned.plan.members.len(), 2);
+    for member in &planned.plan.members {
+        assert_eq!(member.lines, ["wr er\r"]);
+    }
+    for (member, now) in [(SessionId(1), lab()), (SessionId(2), production())] {
+        assert_eq!(
+            gate.pasted(Some(&planned.token), member, b"wr er\r", Some(3), now),
+            Err(PasteRefused::NotApproved)
+        );
+    }
 }
