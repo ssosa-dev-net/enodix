@@ -20249,6 +20249,16 @@ async function telnet({
     hostFile,
     `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\nenvironment: production\nanti_idle: 600\nanti_idle_send: "smoke idle"\n`,
   );
+  // Once the workspace has read the change.
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await openHostEditor(evaluate);
+  await until("the anti_idle_send setting in the host editor", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-anti_idle_send]`)})?.value === "smoke idle"`,
+    ),
+  );
+  await closeHostEditor(evaluate);
   const antiIdleCard = `${SHOWN_SESSION} [data-anti-idle=production]`;
   await doubleClick(hostRow);
   await until("the anti-idle card, its buttons ready", () =>
