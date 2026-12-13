@@ -72,7 +72,9 @@ use crate::activity::ActivityLog;
 use crate::guard::{CommandGuard, GuardHit};
 use crate::layout::InputOrigin;
 use crate::logging::PlainText;
-use crate::paste::{confirms_steps, shown_characters, PasteSafety};
+use crate::paste::{
+    confirms_steps, control_characters, named_controls, shown_characters, PasteSafety,
+};
 use crate::session::{OutputWatch, SessionId, SessionManager};
 use crate::template::{same_variable, Filled, MissingVariables, Template, Variables};
 use crate::workspace::Encoding;
@@ -465,6 +467,12 @@ impl Steps {
                 }
             }
             if let Some(line) = &step.send {
+                if let Some(problem) = holds_controls(line) {
+                    add(
+                        StepField::Send { step: step_at },
+                        format!("its line {problem}"),
+                    );
+                }
                 for name in Template::parse(line).variables() {
                     let keeper = self
                         .steps
@@ -486,6 +494,12 @@ impl Steps {
         for (index, answer) in self.answers.iter().enumerate() {
             if let Err(message) = Pattern::new(&answer.when) {
                 add(StepField::AnswerWhen { index }, message);
+            }
+            if let Some(problem) = holds_controls(&answer.send) {
+                add(
+                    StepField::AnswerSend { index },
+                    format!("its line {problem}"),
+                );
             }
             for name in Template::parse(&answer.send).variables() {
                 if self.keeps(&name) {
@@ -590,6 +604,15 @@ impl Steps {
         if !missing.is_empty() {
             return Err(FillError::Missing(MissingVariables { names: missing }));
         }
+        // A value filled into a line is held to the rule of the line itself
+        // (#342): it is named, never shown (it may be a secret's).
+        for name in self.variables() {
+            if let Some(problem) = values.get(&name).and_then(holds_controls) {
+                return Err(FillError::Invalid(format!(
+                    "the value of {{{{{name}}}}} {problem}"
+                )));
+            }
+        }
         let fill = |template: &str| {
             Template::parse(template)
                 .fill(values)
@@ -667,6 +690,30 @@ pub(crate) fn prompt_end(prompt: Option<&str>) -> Result<(String, Regex), String
     let end = Regex::new(&format!(r"(?:{prompt})[ \t]*\z"))
         .map_err(|error| format!("the prompt pattern {prompt:?} cannot be used: {error}"))?;
     Ok((prompt.to_string(), end))
+}
+
+/// Why `text`, a line sent or a value filled into one, is never sent, if it
+/// holds a control character (#342): the characters a paste asks about
+/// (escape, backspace, Ctrl-U, DEL, zero-width and bidirectional ones) and
+/// a tab. The device acts on them, so it would run another line than the
+/// one previewed, confirmed and checked by the command guard (`show clock`,
+/// Ctrl-U, `reload` runs `reload`). Refused, never shown with marks: a
+/// stepped snippet is a script, and needs none. Line breaks are not counted
+/// here (a line is cut at its first one).
+fn holds_controls(text: &str) -> Option<String> {
+    let found = control_characters(text, true);
+    if found.is_empty() {
+        return None;
+    }
+    let (what, it) = if found.chars().count() == 1 {
+        ("the control character", "it")
+    } else {
+        ("the control characters", "them")
+    };
+    Some(format!(
+        "holds {what} {}: the device would act on {it}, erasing or changing the line, and run another line than the one shown, so it is never sent",
+        named_controls(&found)
+    ))
 }
 
 /// A line to send never holds a line break of its own: a value with one
@@ -1902,10 +1949,6 @@ impl Screen {
         prompt_end.is_match(&line)
     }
 
-    pub(crate) fn current_line(&self) -> String {
-        self.text.current_line()
-    }
-
     /// The whole line of `all` holding the byte at `at`.
     fn line_at(all: &str, at: usize) -> String {
         let start = all[..at].rfind('\n').map_or(0, |found| found + 1);
@@ -2227,9 +2270,11 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
             }
             // At the prompt, once output came since the line: done if it
             // stays quiet a moment.
+            // The echo of the line sent can end like a prompt (`... 100%`):
+            // it is not one (#342, the paste wait's rule).
             let at_prompt = matches!(step.wait, PlannedWait::Prompt)
                 && self.screen.fresh
-                && self.plan.prompt_end.is_match(&self.screen.current_line());
+                && self.screen.at_prompt(&self.plan.prompt_end);
             let until = if at_prompt {
                 (Instant::now() + PROMPT_SETTLE).min(deadline)
             } else {

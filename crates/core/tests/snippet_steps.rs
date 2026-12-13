@@ -21,7 +21,7 @@ use enodix_core::session::{
 };
 use enodix_core::steps::{
     unsafe_value, CalledOff, Capture, Condition, Permission, RunEnd, RunEvent, StartError, Step,
-    StepRuns, Steps, StepsPlan, Wait, DEFAULT_PROMPT, MAX_KEPT_CHARS,
+    StepField, StepRuns, Steps, StepsPlan, Wait, DEFAULT_PROMPT, MAX_KEPT_CHARS,
 };
 use enodix_core::template::Variables;
 use enodix_core::workspace::{Environment, ExpandError, HostId, Snippet, Workspace, SNIPPETS_FILE};
@@ -1099,21 +1099,21 @@ async fn steps_with_a_character_the_encoding_cannot_hold_are_refused_and_nothing
     // The safety says UTF-8 (a host edited meanwhile): the session decides.
     let in_line = plan(Steps::new(vec![
         Step::send("echo fine"),
-        Step::send("echo \u{65e5}\u{200b}\u{65e5}"),
+        Step::send("echo \u{65e5}\u{3b1}\u{65e5}"),
     ]));
     assert_eq!(
         in_line.unencodable(Encoding::Windows1252),
-        "\u{65e5}\u{200b}"
+        "\u{65e5}\u{3b1}"
     );
     assert_eq!(
         in_line.unencodable_shown(Encoding::Windows1252),
-        "\u{65e5} (U+65E5) U+200B"
+        "\u{65e5} (U+65E5) \u{3b1} (U+03B1)"
     );
     assert_eq!(in_line.unencodable(Encoding::Utf8), "");
     let error = start_refused(&runs, &manager, id, in_line).unwrap_err();
     assert_eq!(
         error,
-        StartError::Unencodable("\u{65e5} (U+65E5) U+200B".into())
+        StartError::Unencodable("\u{65e5} (U+65E5) \u{3b1} (U+03B1)".into())
     );
     assert!(error.to_string().contains("nothing was sent"));
 
@@ -1599,4 +1599,209 @@ fn a_kept_value_is_refused_whole_when_it_could_act_on_the_device() {
     assert!(refused("\u{65e5}", Encoding::Windows1252).contains("U+65E5"));
     // Outside ASCII it is refused whatever the encoding.
     assert!(refused("\u{65e5}", utf8).contains("may not"));
+}
+
+// --- Control characters in the lines sent (#342) ---
+
+/// The message of the problem `steps.check()` finds at `field`.
+fn problem_at(steps: &Steps, field: &StepField) -> String {
+    steps
+        .check()
+        .into_iter()
+        .find(|problem| &problem.field == field)
+        .unwrap_or_else(|| panic!("no problem at {field:?}: {:?}", steps.check()))
+        .message
+}
+
+#[test]
+fn a_control_character_in_a_step_s_line_or_an_answer_is_refused_and_named() {
+    let send = StepField::Send { step: 0 };
+    // `show clock`, Ctrl-U, `reload`: the device wipes the line at Ctrl-U
+    // and runs `reload`, which the guard would not see in the text.
+    let wiped = Steps::new(vec![Step::send("show clock\u{15}reload")]);
+    let message = problem_at(&wiped, &send);
+    assert!(
+        message.contains("control character ^U (U+0015)"),
+        "{message}"
+    );
+    assert!(message.contains("never sent"), "{message}");
+    assert_eq!(
+        wiped.problem().unwrap(),
+        format!("step 1: {message}"),
+        "the first problem names the step"
+    );
+    // Backspace and DEL rub out what the guard read; a tab completes a word.
+    for (line, named) in [
+        ("show clock\u{8}\u{8}\u{8}\u{8}\u{8}reload", "^H (U+0008)"),
+        ("show clock\u{7f}", "^? (U+007F)"),
+        ("rel\t in 5", "^I (U+0009)"),
+        ("\u{1b}[2Ashow", "^[ (U+001B)"),
+        ("show\u{200b}clock", "U+200B"),
+    ] {
+        let message = problem_at(&Steps::new(vec![Step::send(line)]), &send);
+        assert!(message.contains(named), "{line:?}: {message}");
+    }
+    // Several, each once.
+    let message = problem_at(&Steps::new(vec![Step::send("a\u{15}b\u{8}c\u{15}")]), &send);
+    assert!(
+        message.contains("control characters ^U (U+0015) ^H (U+0008):"),
+        "{message}"
+    );
+    // An answer is a line sent too.
+    let answer =
+        Steps::new(vec![Step::send("copy run start")]).answering("[confirm]", "y\u{15}reload");
+    let message = problem_at(&answer, &StepField::AnswerSend { index: 0 });
+    assert!(message.contains("^U (U+0015)"), "{message}");
+    assert!(answer.problem().unwrap().starts_with("an answer: "));
+    // A line without one is fine, and so is a tab in a pattern (never sent).
+    assert!(Steps::new(vec![
+        Step::send("show clock").waiting(Wait::For("a\tb".into()))
+    ])
+    .check()
+    .is_empty());
+    // Never filled, never saved, never read from the snippets file.
+    let filled = wiped.fill(&Variables::new(), None).unwrap_err();
+    assert!(filled.to_string().contains("^U (U+0015)"), "{filled}");
+    let (_temp, mut workspace) = workspace_with(
+        "Wiped:\n  steps:\n    - \"show clock\\u0015reload\"\nShow version: show version\n",
+        None,
+    );
+    assert!(workspace.snippet("Wiped").is_none());
+    let problems: Vec<String> = workspace
+        .problems()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("^U (U+0015)")),
+        "{problems:?}"
+    );
+    let error = workspace
+        .save_snippet(None, &Snippet::with_steps("Wiped", wiped))
+        .unwrap_err();
+    assert!(error.to_string().contains("^U (U+0015)"), "{error}");
+}
+
+/// A workspace with the host `r1` whose custom field `x` is `value` (as
+/// YAML), and the snippets `snippets`.
+fn workspace_with_custom(snippets: &str, value: &str) -> (TempDir, Workspace) {
+    let (temp, _) = workspace_with(snippets, None);
+    fs::write(
+        temp.path().join("r1.yaml"),
+        format!("address: 10.0.0.1\ncustom:\n  x: {value}\n"),
+    )
+    .unwrap();
+    let workspace = Workspace::open(temp.path()).unwrap();
+    (temp, workspace)
+}
+
+/// The problem that keeps the steps of `name` from being planned on `r1`.
+fn bad_steps(workspace: &Workspace, name: &str, answers: &Variables) -> String {
+    match workspace.plan_snippet_steps(name, Some(&r1()), answers) {
+        Err(ExpandError::BadSteps { problem, .. }) => problem,
+        other => panic!("expected the steps refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_control_character_in_a_value_filled_in_is_refused_naming_the_variable() {
+    // A host variable that wipes the line: `show clock`, then `reload`.
+    let snippets = "Show: {steps: ['show {{custom.x}}']}\n";
+    let (_temp, workspace) = workspace_with_custom(snippets, "\"clock\\u0015reload\"");
+    let problem = bad_steps(&workspace, "show", &Variables::new());
+    assert!(problem.contains("{{custom.x}}"), "{problem}");
+    assert!(problem.contains("^U (U+0015)"), "{problem}");
+    // Named, never shown (a value may be a secret's).
+    assert!(!problem.contains("reload"), "{problem}");
+    // The same host without it plans.
+    let (_temp, workspace) = workspace_with_custom(snippets, "clock");
+    let plan = workspace
+        .plan_snippet_steps("show", Some(&r1()), &Variables::new())
+        .unwrap();
+    assert_eq!(plan.lines(), ["show clock"]);
+
+    // A value the user typed, for a line and for an answer.
+    let (_temp, workspace) = workspace_with(
+        "Ask: {steps: ['show {{what}}'], answer: {'[confirm]': '{{confirm}}'}}\n",
+        None,
+    );
+    let answers: Variables = [
+        ("what", "clock\u{8}\u{8}\u{8}\u{8}\u{8}reload"),
+        ("confirm", "y"),
+    ]
+    .into_iter()
+    .collect();
+    let problem = bad_steps(&workspace, "ask", &answers);
+    assert!(problem.contains("{{what}}"), "{problem}");
+    assert!(problem.contains("^H (U+0008)"), "{problem}");
+    let answers: Variables = [("what", "clock"), ("confirm", "y\u{15}reload")]
+        .into_iter()
+        .collect();
+    let problem = bad_steps(&workspace, "ask", &answers);
+    assert!(problem.contains("{{confirm}}"), "{problem}");
+    assert!(problem.contains("^U (U+0015)"), "{problem}");
+}
+
+#[test]
+fn a_control_character_from_a_csv_file_is_refused_in_a_step_s_line() {
+    use enodix_core::import::csv::{ColumnTarget, CsvImport, CsvTable, HostField};
+    let (temp, mut workspace) = workspace_with("Show: {steps: ['show {{custom.x}}']}\n", None);
+    let csv = "name,address,x\nr2,10.0.0.2,clock\u{15}reload\n";
+    CsvImport::new(
+        CsvTable::parse(csv.as_bytes()).unwrap(),
+        vec![
+            ColumnTarget::Field {
+                field: HostField::Name,
+            },
+            ColumnTarget::Field {
+                field: HostField::Address,
+            },
+            ColumnTarget::Custom { key: "x".into() },
+        ],
+        "",
+    )
+    .run(&mut workspace, &[])
+    .unwrap();
+    assert!(
+        fs::read_to_string(temp.path().join("r2.yaml"))
+            .unwrap()
+            .contains("x:"),
+        "the value was imported"
+    );
+    let r2 = HostId::new("r2.yaml");
+    let Err(ExpandError::BadSteps { problem, .. }) =
+        workspace.plan_snippet_steps("show", Some(&r2), &Variables::new())
+    else {
+        panic!("expected the steps refused");
+    };
+    assert!(problem.contains("{{custom.x}}"), "{problem}");
+    assert!(problem.contains("^U (U+0015)"), "{problem}");
+}
+
+#[tokio::test]
+async fn the_echo_of_a_line_ending_like_a_prompt_does_not_end_its_wait() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    // `retype` redraws the prompt and its own line, `r1# retype 800 100%`,
+    // ending in `%` as a prompt does, and stays quiet for 800 ms before
+    // the prompt comes back. Taken for the prompt, the next line went
+    // while the device was still busy with this one.
+    let mut events = start(
+        &runs,
+        &manager,
+        id,
+        plan(Steps::new(vec![
+            Step::send("retype 800 100%"),
+            Step::send("echo next"),
+        ])),
+    );
+    let (_, end) = ended(&mut events).await;
+    assert_eq!(end, RunEnd::Finished, "{}", shown.text());
+    let text = shown.text();
+    assert!(
+        text.contains("r1# retype 800 100%\r\nr1# echo next"),
+        "the echo was taken for the prompt: {text:?}"
+    );
 }

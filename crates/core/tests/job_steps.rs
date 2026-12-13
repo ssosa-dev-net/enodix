@@ -569,3 +569,57 @@ fn the_review_digest_covers_the_prompt_the_steps_wait_for() {
     assert_ne!(after.review_digest(), before.review_digest());
     assert_ne!(after.digest(), before.digest());
 }
+
+const SHOW_X: &str = r#"Show x:
+  steps:
+    - send: echo {{custom.x}}
+"#;
+
+#[tokio::test]
+async fn a_host_whose_value_holds_a_control_character_is_skipped_and_never_sent_to() {
+    // r1's value wipes the line at Ctrl-U (or rubs it out with backspaces)
+    // and leaves a guarded command, which the guard would not see in the
+    // line as written (#342). r2's is fine and runs.
+    let r1 = TestSshServer::start_device("r1").await;
+    let r2 = TestSshServer::start_device("r2").await;
+    let r3 = TestSshServer::start_device("r3").await;
+    let lab = Lab::new(&[
+        (
+            "r1.yaml",
+            host(&r1, "frr", "custom:\n  x: \"hi\\u0015clear ip bgp *\"\n"),
+        ),
+        ("r2.yaml", host(&r2, "frr", "custom:\n  x: hello\n")),
+        (
+            "r3.yaml",
+            host(&r3, "frr", "custom:\n  x: \"hi\\b\\bclear ip bgp *\"\n"),
+        ),
+        (SNIPPETS_FILE, SHOW_X.to_string()),
+    ]);
+    let planned = lab.plan(&folder(""), &snippet_with("Show x", &[], false));
+    let skipped: Vec<(&str, &str)> = planned
+        .skipped
+        .iter()
+        .map(|host| (host.id.as_str(), host.message.as_str()))
+        .collect();
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    for ((id, message), named) in skipped.iter().zip(["^U (U+0015)", "^H (U+0008)"]) {
+        assert!(["r1.yaml", "r3.yaml"].contains(id), "{skipped:?}");
+        assert!(message.contains("{{custom.x}}"), "{message}");
+        assert!(message.contains(named), "{message}");
+        assert!(!message.contains("clear ip bgp"), "{message}");
+    }
+    assert_eq!(planned.hosts.len(), 1);
+    // Nothing guarded is left to confirm: the lines were refused instead.
+    assert!(planned.hosts[0].guarded.is_empty());
+    let ran = run(
+        &support::manager(),
+        planned.clone(),
+        approved(&planned),
+        WAIT * 3,
+    )
+    .await;
+    assert!(matches!(ran.state("r2.yaml"), HostState::Done));
+    assert!(ran.result("r2.yaml").output.contains("hello"));
+    assert_eq!(r1.logins(), 0);
+    assert_eq!(r3.logins(), 0);
+}

@@ -734,6 +734,74 @@ fn a_snippet_with_steps_runs_its_steps_through_the_same_engine() {
 }
 
 #[test]
+fn a_step_s_line_with_a_control_character_is_never_sent_even_unattended() {
+    // r1's value wipes the line at Ctrl-U and leaves the guarded `clear ip
+    // bgp *`, which the guard would not see in the line as written (#342):
+    // r1 is left out, with no `--confirm-guarded` that could let it run.
+    let device = Device::start("r1");
+    let fine = Device::start("r2");
+    let setup = Setup::new(&[
+        (
+            "Site/r1.yaml",
+            host(&device, "custom:\n  x: \"hi\\u0015clear ip bgp *\"\n"),
+        ),
+        ("Site/r2.yaml", host(&fine, "custom:\n  x: hello\n")),
+        (
+            "_snippets.yaml",
+            "Say:\n  steps:\n    - send: echo {{custom.x}}\n".into(),
+        ),
+        (
+            "_jobs.yaml",
+            "Say:\n  snippet: Say\n  folder: Site\n".into(),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port, fine.port]);
+    let _app = setup.serve();
+
+    let left_out = |summary: &Value| {
+        let skipped = entry(summary, "skipped", "Site/r1.yaml");
+        assert_eq!(skipped["reason"]["kind"], "steps", "{summary:#}");
+        let error = skipped["reason"]["error"].as_str().unwrap();
+        assert!(error.contains("{{custom.x}}"), "{error}");
+        assert!(error.contains("^U (U+0015)"), "{error}");
+        assert!(!error.contains("clear ip bgp"), "{error}");
+    };
+    // The dry run says so, and has nothing guarded to confirm.
+    let output = setup.run("run", &["Say", "--plan", "--confirm-guarded", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let plan = json(&output);
+    left_out(&plan);
+    assert_eq!(
+        entry(&plan, "hosts", "Site/r2.yaml")["guarded"],
+        Value::Array(Vec::new()),
+        "{plan:#}"
+    );
+    let digest = plan["digest"].as_str().unwrap().to_string();
+    // Even with the yes to guarded lines, r1 is left out; r2 runs.
+    let output = setup.run(
+        "run",
+        &[
+            "Say",
+            "--confirm-guarded",
+            "--expect-digest",
+            &digest,
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let summary = json(&output);
+    left_out(&summary);
+    assert_eq!(
+        entry(&summary, "hosts", "Site/r2.yaml")["state"]["kind"],
+        "done",
+        "{summary:#}"
+    );
+    assert!(fine.received("echo hello") >= 1);
+    assert_eq!(device.logins(), 0);
+    assert_eq!(device.received("clear ip bgp *"), 0);
+}
+
+#[test]
 fn a_vault_nobody_can_unlock_here_is_refused() {
     let device = Device::start("r1");
     let setup = Setup::new(&[("Site/r1.yaml", host(&device, ""))]);
