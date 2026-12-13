@@ -195,8 +195,8 @@ changed address is:
   add in the app (a new host, an import, a quick connection saved) and the
   ones you rename or move in it are seen already.
 
-A card at the bottom of the window lists every stored login that waits,
-grouped by profile, each saying what changed. **Send it to N hosts** confirms
+A card at the bottom of the window says how many stored logins wait;
+**Review** lists them, grouped by profile, each saying what changed. **Send it to N hosts** confirms
 what that profile's group lists (and only that: a host changed again since
 still waits); **Not now** leaves them asking. A pull that adds a hundred
 hosts is so answered in one click per profile, rather than one connection at

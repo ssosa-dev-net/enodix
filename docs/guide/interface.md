@@ -295,8 +295,10 @@ it, and the terminals in tabs and split panes.
 - **Waiting logins card** (bottom right, among the bottom notices): stored
   logins of the open workspace that would go where they have not gone from
   this computer (a host new here, a new address, another profile, another
-  way, TLS turned off), grouped by profile. **Send it to N hosts** confirms
-  that group; **Not now** leaves them asking. It blocks nothing
+  way, TLS turned off). One line until **Review** shows them, grouped by
+  profile; **Send it to N hosts** confirms that group; **Not now** leaves
+  them asking, and the card comes back only for another one. It blocks
+  nothing
   ([credentials.md](credentials.md)).
 - **Palette** (Ctrl+K): hosts, snippets (`>`), and every action that has
   no button of its own any more: each side view, fold the side view, new
