@@ -38,12 +38,23 @@ The app appears in the application menu with its icon.
   profile explains that and offers to turn the vault on (the profile you
   typed is then saved into it), and turning the vault off is refused, since
   there is no other store to move the profiles to. `enodix-cli` finds the
-  keychain the same way, and says why when it finds none.
+  keychain the same way, and says why when it finds none. A keyring that
+  starts after the app (a desktop still logging in) is found without a
+  restart: the app looks again when the Credentials view opens, and when a
+  login is next needed, at most every half minute.
 - **Files only you can read.** The data folder is yours alone (0700), and
   session logs, job results, config versions and the known host keys are
   created readable by you alone (0600), whatever your umask. The first
   start after an upgrade tightens what an older version left, once
-  ([how](../trust.md#files-only-you-can-read)).
+  ([how](../trust.md#files-only-you-can-read)). A data folder you made a
+  link to elsewhere is not changed through the link: if the folder it
+  points to is not yours alone, a notice at start says so (`chmod 700` that
+  folder).
+- **The system ssh tab** keeps the host keys it gives the client in a
+  folder of yours alone, in your runtime folder (`$XDG_RUNTIME_DIR`), else
+  in `~/.cache`; never in the shared `/tmp`. The client is the `ssh` found
+  in a folder of your `PATH` (never one in the current folder): without
+  OpenSSH's client installed, the tab says so.
 - **Updates.** The update check only announces a new version, with a link
   to its page; it never installs. Packages are updated with the package
   manager, and the notice of a copy installed from the .deb or the .rpm

@@ -137,6 +137,59 @@ async fn a_program_that_is_not_there_gives_no_answers() {
     assert_eq!(answers, ClientAlgorithms::default());
 }
 
+/// A program file named `name` in `folder` (executable on Unix).
+fn program_file(folder: &Path, name: &str) -> PathBuf {
+    let path = folder.join(name);
+    std::fs::write(&path, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+/// The client is started by the full path found in an absolute folder of
+/// the `PATH`, never from the current folder (#356): an empty or relative
+/// entry of the `PATH`, which would name it, is passed over.
+#[test]
+fn the_client_is_found_on_the_path_by_its_full_path_never_in_the_current_folder() {
+    use enodix_core::session::find_program_in;
+
+    let installed = tempfile::TempDir::new().unwrap();
+    let name = if cfg!(windows) { "ssh.exe" } else { "ssh" };
+    let program = program_file(installed.path(), name);
+    let path = std::env::join_paths([installed.path()]).unwrap();
+    assert_eq!(find_program_in("ssh", Some(&path)), Some(program.clone()));
+
+    // A planted `ssh` where relative entries of the `PATH` point (the
+    // current folder of the test is the crate's; a relative folder of its
+    // own here) is never taken.
+    let planted = tempfile::TempDir::new_in(".").unwrap();
+    program_file(planted.path(), name);
+    let relative = planted.path().file_name().unwrap().to_owned();
+    let separator = if cfg!(windows) { ";" } else { ":" };
+    let unsafe_path = format!("{separator}.{separator}{}", relative.to_string_lossy());
+    assert_eq!(
+        find_program_in("ssh", Some(std::ffi::OsStr::new(&unsafe_path))),
+        None
+    );
+    let both = format!(
+        "{}{separator}{}",
+        relative.to_string_lossy(),
+        installed.path().display()
+    );
+    assert_eq!(
+        find_program_in("ssh", Some(std::ffi::OsStr::new(&both))),
+        Some(program)
+    );
+    assert_eq!(find_program_in("ssh", None), None);
+
+    // A path the user gave is taken as it is.
+    let given = installed.path().join("other-ssh");
+    assert_eq!(find_program_in(&given.to_string_lossy(), None), Some(given));
+}
+
 #[test]
 fn it_runs_the_systems_ssh_by_default() {
     let target = command(&system_ssh_target(

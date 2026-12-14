@@ -775,8 +775,15 @@ export type FolderKind = "workspace" | "empty" | "other";
  * data folder) that the user should be told.
  */
 export interface DataNotice {
-  what: "configs" | "jobs" | "python";
-  kind: "notMoved" | "bothHold" | "otherCopyRunning" | "leftBehind";
+  /** `data`: a data folder itself (a `notPrivate` notice, #356). */
+  what: "configs" | "jobs" | "python" | "data";
+  kind:
+    | "notMoved"
+    | "bothHold"
+    | "otherCopyRunning"
+    | "leftBehind"
+    | "setUpAgain"
+    | "notPrivate";
   message: string;
 }
 

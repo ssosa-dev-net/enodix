@@ -1262,14 +1262,16 @@ enum State {
 /// The keychain of an [`ActiveStore`], and whether it is a real one.
 enum Keychain {
     Decided(Box<dyn CredentialStore>, bool),
+    /// Asked each time until it gives a keychain, which is then kept: a
+    /// keychain that appears later in the run is used from then on (#356).
     Deciding {
-        decide: Mutex<Option<DecideKeychain>>,
-        decided: OnceLock<(Box<dyn CredentialStore>, bool)>,
+        decide: DecideKeychain,
+        decided: OnceLock<Box<dyn CredentialStore>>,
     },
 }
 
 /// What decides an [`ActiveStore`]'s keychain ([`ActiveStore::deciding`]).
-type DecideKeychain = Box<dyn FnOnce() -> Option<Box<dyn CredentialStore>> + Send>;
+type DecideKeychain = Box<dyn Fn() -> Option<Box<dyn CredentialStore>> + Send + Sync>;
 
 impl Keychain {
     fn decided(store: Box<dyn CredentialStore>, real: bool) -> Self {
@@ -1277,17 +1279,23 @@ impl Keychain {
     }
 
     fn get(&self) -> (&dyn CredentialStore, bool) {
+        static NO_KEYCHAIN: NoKeychain = NoKeychain;
         match self {
             Self::Decided(store, real) => (store.as_ref(), *real),
             Self::Deciding { decide, decided } => {
-                let (store, real) = decided.get_or_init(|| {
-                    let decide = decide.lock().unwrap_or_else(PoisonError::into_inner).take();
-                    match decide.and_then(|decide| decide()) {
-                        Some(store) => (store, true),
-                        None => (Box::new(NoKeychain) as Box<dyn CredentialStore>, false),
+                if let Some(store) = decided.get() {
+                    return (store.as_ref(), true);
+                }
+                match decide() {
+                    Some(store) => {
+                        // Another thread may have kept one first: that one
+                        // is used.
+                        let _ = decided.set(store);
+                        let store = decided.get().expect("a keychain was just kept");
+                        (store.as_ref(), true)
                     }
-                });
-                (store.as_ref(), *real)
+                    None => (&NO_KEYCHAIN, false),
+                }
             }
         }
     }
@@ -1499,29 +1507,38 @@ impl ActiveStore {
     /// [`without_keychain`](Self::without_keychain)) if it gives none.
     /// `decide` runs the first time the keychain is needed, not here: on
     /// Linux it looks for the Secret Service, which may take seconds, and
-    /// the app's window must not wait for that (#97).
+    /// the app's window must not wait for that (#97). Until it gives a
+    /// keychain it is asked again each time one is needed, and the first
+    /// it gives is kept: a keychain that appears later in the run (a
+    /// keyring that started after the app) is used without a restart
+    /// (#356). It should answer quickly when asked often (on Linux the
+    /// reason for no keychain is kept for a while).
     pub fn deciding(
-        decide: impl FnOnce() -> Option<Box<dyn CredentialStore>> + Send + 'static,
+        decide: impl Fn() -> Option<Box<dyn CredentialStore>> + Send + Sync + 'static,
         vault_file: impl Into<PathBuf>,
     ) -> Self {
         Self {
             keychain: Keychain::Deciding {
-                decide: Mutex::new(Some(Box::new(decide))),
+                decide: Box::new(decide),
                 decided: OnceLock::new(),
             },
             ..Self::new(Box::new(NoKeychain), vault_file)
         }
     }
 
-    /// The keychain (a [`NoKeychain`] where there is none).
-    fn keychain(&self) -> &dyn CredentialStore {
-        self.keychain.get().0
+    /// The keychain (a [`NoKeychain`] where there is none) and whether it
+    /// is a real one. Read once per operation, before the state is held
+    /// (#356): deciding may look for the Secret Service, which takes
+    /// seconds, and the answer may change between two readings (a keychain
+    /// that appeared), so an operation passes this one reading along.
+    fn keychain(&self) -> (&dyn CredentialStore, bool) {
+        self.keychain.get()
     }
 
     /// Whether there is a keychain to keep credentials while the vault is
     /// off (and to move them back to when it is turned off).
     pub fn has_keychain(&self) -> bool {
-        self.keychain.get().1
+        self.keychain().1
     }
 
     /// Whether nothing can be stored until the vault is turned on: no
@@ -1657,11 +1674,12 @@ impl ActiveStore {
     /// empties the keychain: all under the lock, so that no other copy
     /// turns the vault off (filling the keychain) in between.
     fn take_back_keychain_copies(&self, vault: &Vault) -> Result<(), StoreError> {
-        if !self.has_keychain() {
+        let (keychain, real) = self.keychain();
+        if !real {
             return Ok(());
         }
         let lock = WriteLock::take(&self.vault_file).map_err(store_error)?;
-        let copies = Wiping(self.keychain().contents()?);
+        let copies = Wiping(keychain.contents()?);
         if copies.0.is_empty() {
             return Ok(());
         }
@@ -1679,12 +1697,12 @@ impl ActiveStore {
         })?;
         *vault.body() = fresh;
         for entry in &copies.0.profiles {
-            self.keychain().delete(&entry.scope, &entry.profile.name)?;
+            keychain.delete(&entry.scope, &entry.profile.name)?;
         }
         for entry in &copies.0.secrets {
-            self.keychain().delete_secret(&entry.scope, &entry.name)?;
+            keychain.delete_secret(&entry.scope, &entry.name)?;
         }
-        super::left_over(&Wiping(self.keychain().contents()?).0)
+        super::left_over(&Wiping(keychain.contents()?).0)
     }
 
     /// Turns the vault on: creates it with `password` (typed twice, the
@@ -1710,6 +1728,7 @@ impl ActiveStore {
     /// refused with [`VaultError::AlreadyExists`] (and is locked).
     pub fn turn_on(&self, password: &str, repeated: &str) -> Result<(), VaultError> {
         check_new_password(password, repeated)?;
+        let (keychain, _) = self.keychain();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         if !matches!(*state, State::Off) {
             return Err(VaultError::AlreadyExists);
@@ -1721,7 +1740,7 @@ impl ActiveStore {
         if present(&self.vault_file) {
             return Err(VaultError::AlreadyExists);
         }
-        let contents = Wiping(self.keychain().contents()?.sorted());
+        let contents = Wiping(keychain.contents()?.sorted());
         *vault.body() = Body::from_contents(contents.0.clone());
         vault.write_new(&lock)?;
         let undo = |error: VaultError| {
@@ -1734,7 +1753,7 @@ impl ActiveStore {
                 "what was read back from the vault differs from what was written".into(),
             )));
         }
-        match self.empty_keychain(&contents.0) {
+        match Self::empty_keychain(keychain, &contents.0) {
             Emptied::All => {}
             Emptied::Restored(error) => {
                 return Err(undo(VaultError::Store(StoreError(format!(
@@ -1752,12 +1771,11 @@ impl ActiveStore {
         Ok(())
     }
 
-    /// Removes `contents` from the keychain and lists it again: it must be
+    /// Removes `contents` from `keychain` and lists it again: it must be
     /// empty (a delete that says done is not taken at its word). On a
     /// failure puts back what was already removed, so that the keychain is
     /// complete again.
-    fn empty_keychain(&self, contents: &StoreContents) -> Emptied {
-        let keychain = self.keychain();
+    fn empty_keychain(keychain: &dyn CredentialStore, contents: &StoreContents) -> Emptied {
         let mut removed = Wiping::default();
         let mut remove = || -> Result<(), StoreError> {
             for entry in &contents.profiles {
@@ -1835,23 +1853,25 @@ impl ActiveStore {
     /// keychain, which the next unlock takes back; after it, the keychain
     /// with everything.
     pub fn turn_off(&self, password: &str) -> Result<(), VaultError> {
+        let (keychain, real) = self.keychain();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         unlocked_vault(&state)?;
-        if !self.has_keychain() {
+        if !real {
             return Err(VaultError::NoKeychain);
         }
         let opened = Vault::unlock(&self.vault_file, password)?;
         let lock = WriteLock::take(&self.vault_file)?;
         let contents = Wiping(opened.reread(&lock)?.contents());
-        self.keychain().check_fits(&contents.0).map_err(|error| {
+        keychain.check_fits(&contents.0).map_err(|error| {
             VaultError::Store(StoreError(format!(
                 "{error}; nothing was moved, and the vault stays on"
             )))
         })?;
-        let before = Wiping(self.keychain().contents()?);
+        let before = Wiping(keychain.contents()?);
         let mut undo = Wiping::default();
         let mut added = Wiping::default();
-        let moved = self.fill_keychain(&contents.0, &before.0, &mut undo.0, &mut added.0);
+        let moved =
+            Self::fill_keychain(keychain, &contents.0, &before.0, &mut undo.0, &mut added.0);
         let result = match moved {
             Ok(()) => match fs::remove_file(&self.vault_file) {
                 Ok(()) => Ok(()),
@@ -1869,7 +1889,7 @@ impl ActiveStore {
                 *state = State::Off;
                 Ok(())
             }
-            Err(error) if self.restore_keychain(&undo.0, &added.0) => Err(VaultError::Store(
+            Err(error) if Self::restore_keychain(keychain, &undo.0, &added.0) => Err(VaultError::Store(
                 StoreError(format!("{error}; the vault stays on and the keychain is as it was")),
             )),
             Err(error) => Err(VaultError::Store(StoreError(format!(
@@ -1883,13 +1903,12 @@ impl ActiveStore {
     /// each entry before putting it, the keychain's own of that name
     /// (from `before`) in `undo`, or the entry in `added` if it had none.
     fn fill_keychain(
-        &self,
+        keychain: &dyn CredentialStore,
         contents: &StoreContents,
         before: &StoreContents,
         undo: &mut StoreContents,
         added: &mut StoreContents,
     ) -> Result<(), StoreError> {
-        let keychain = self.keychain();
         let same_profile = |a: &ScopedProfile, b: &ScopedProfile| {
             key(&a.scope, &a.profile.name) == key(&b.scope, &b.profile.name)
         };
@@ -1928,8 +1947,11 @@ impl ActiveStore {
 
     /// Takes `added` out of the keychain and puts `undo` back; whether
     /// all of it worked.
-    fn restore_keychain(&self, undo: &StoreContents, added: &StoreContents) -> bool {
-        let keychain = self.keychain();
+    fn restore_keychain(
+        keychain: &dyn CredentialStore,
+        undo: &StoreContents,
+        added: &StoreContents,
+    ) -> bool {
         let mut restored = true;
         for entry in &added.profiles {
             restored &= keychain.delete(&entry.scope, &entry.profile.name).is_ok();
@@ -1956,6 +1978,7 @@ impl ActiveStore {
     /// over whose warning calls them all gone; if it cannot all go, the
     /// vault is not deleted either.
     pub fn start_over(&self) -> Result<(), VaultError> {
+        let (keychain, _) = self.keychain();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         match &*state {
             State::Off => return Err(VaultError::NoVault),
@@ -1967,7 +1990,7 @@ impl ActiveStore {
             State::Locked => {}
         }
         let _lock = WriteLock::take(&self.vault_file)?;
-        self.keychain().remove_everything().map_err(|error| {
+        keychain.remove_everything().map_err(|error| {
             VaultError::Store(StoreError(format!(
                 "cannot remove the copies of profiles and secrets the keychain still holds ({error}), so the vault was not deleted"
             )))
@@ -1991,8 +2014,10 @@ impl ActiveStore {
         if self.notice_vault_turned_on() {
             return Err(StoreError(TURNED_ON.into()));
         }
+        // Before the state is held: deciding may take seconds (#356).
+        let (keychain, _) = self.keychain();
         match &*self.state() {
-            State::Off => use_store(self.keychain()),
+            State::Off => use_store(keychain),
             State::Locked => Err(StoreError(VaultError::Locked.to_string())),
             State::Unlocked(vault) => use_store(vault),
             State::Missing => Err(StoreError(self.missing().to_string())),
@@ -2012,15 +2037,19 @@ impl ActiveStore {
         if self.notice_vault_turned_on() {
             return Err(StoreError(TURNED_ON.into()));
         }
+        // Before the state is held, and once: deciding may take seconds,
+        // and a keychain that appeared in between must not be written
+        // without the lock (#356).
+        let (keychain, real) = self.keychain();
         match &*self.state() {
-            State::Off if self.has_keychain() => {
+            State::Off if real => {
                 let _lock = WriteLock::take(&self.vault_file).ok();
                 if present(&self.vault_file) {
                     return Err(StoreError(TURNED_ON.into()));
                 }
-                change(self.keychain())
+                change(keychain)
             }
-            State::Off => change(self.keychain()),
+            State::Off => change(keychain),
             State::Locked => Err(StoreError(VaultError::Locked.to_string())),
             State::Unlocked(vault) => change(vault),
             State::Missing => Err(StoreError(self.missing().to_string())),

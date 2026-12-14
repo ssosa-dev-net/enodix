@@ -1400,13 +1400,25 @@ struct ProfilesView {
     no_keychain: Option<String>,
 }
 
-/// Why the app keeps credentials without a keychain, if it does: the
-/// system's reason, or the smoke's `ENODIX_CREDENTIAL_STORE=none`.
-fn keychain_absence(store: &ActiveStore) -> Option<String> {
-    (!store.has_keychain()).then(|| {
-        KeychainStore::unavailable()
-            .unwrap_or_else(|| format!("{CREDENTIAL_STORE_VARIABLE}=none turns it off"))
-    })
+/// Whether the store has a keychain and, if not, why: the system's
+/// reason, or the smoke's `ENODIX_CREDENTIAL_STORE=none`. One reading
+/// (#356): a keychain that appears between the two questions is taken as
+/// there, never given the wrong reason. May look for the Secret Service
+/// (seconds): never call it while holding the workspace.
+fn keychain_reading(store: &ActiveStore) -> (bool, Option<String>) {
+    if store.has_keychain() {
+        return (true, None);
+    }
+    match KeychainStore::unavailable() {
+        Some(reason) => (false, Some(reason)),
+        // The system has one: it appeared just now, or this store was
+        // made without one.
+        None if store.has_keychain() => (true, None),
+        None => (
+            false,
+            Some(format!("{CREDENTIAL_STORE_VARIABLE}=none turns it off")),
+        ),
+    }
 }
 
 /// Runs `action` on the open workspace's credential profiles and secrets
@@ -1415,6 +1427,11 @@ fn with_profiles<E: std::fmt::Display>(
     shell: &Shell,
     action: impl FnOnce(&Profiles<'_>, &Secrets<'_>) -> Result<(), E>,
 ) -> Result<ProfilesView, String> {
+    // Before the workspace is held: deciding the keychain may look for
+    // the Secret Service, which takes seconds (#356). The calls under the
+    // lock then find its answer kept (a keychain for the run, a failure for
+    // half a minute), so none of them looks again.
+    let (has_keychain, no_keychain) = keychain_reading(&shell.credentials);
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
     let profiles = shell.profiles(workspace);
@@ -1427,8 +1444,8 @@ fn with_profiles<E: std::fmt::Display>(
         missing: profiles.missing().map_err(text)?,
         secrets: secrets.list().map_err(|error| error.to_string())?,
         proxy_logins: secrets.proxy_logins().map_err(|error| error.to_string())?,
-        needs_vault: shell.credentials.needs_vault(),
-        no_keychain: keychain_absence(&shell.credentials),
+        needs_vault: !has_keychain && shell.credentials.status() == VaultStatus::Off,
+        no_keychain,
     })
 }
 
@@ -1690,6 +1707,10 @@ fn app_quit(app: AppHandle) {
 #[tauri::command]
 async fn profiles_list(app: AppHandle) -> Result<ProfilesView, String> {
     off_main(app, |shell| {
+        // The Credentials view is opening: a keychain not found earlier is
+        // looked for again (#356), here, before `with_profiles` holds the
+        // workspace.
+        KeychainStore::look_again();
         with_profiles(shell, |_, _| Ok::<_, ProfileError>(()))
     })
     .await?
@@ -6457,8 +6478,16 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 log_folder.clone(),
             ];
             let own: Vec<&Path> = own_folders.iter().map(PathBuf::as_path).collect();
+            // Said in the data notice too: a data folder that is a link to
+            // a folder others can open is left as it is (#356).
+            let mut not_private = Vec::new();
             for (folder, error) in private::private_folders(&own) {
-                eprintln!("{} cannot be made private: {error}", folder.display());
+                // Printed with the other notices below.
+                not_private.push(data_folders::Notice {
+                    what: data_folders::DATA_FOLDER,
+                    kind: data_folders::NoticeKind::NotPrivate,
+                    message: format!("{} cannot be made private: {error}", folder.display()),
+                });
             }
             // What an older version wrote with the system's default
             // permissions is tightened once, beside the start: a large log
@@ -6480,6 +6509,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             if let Some(taken) = renamed {
                 settled.notices.splice(0..0, taken.notices);
             }
+            settled.notices.extend(not_private);
             for what in &settled.moved {
                 eprintln!("moved {what} to {}", local_folder.display());
             }
@@ -6500,11 +6530,13 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     // former one while the data is still under it), which
                     // stays put if the product is renamed.
                     // Decided the first time it is needed, so that the window
-                    // never waits for the Secret Service (#97).
+                    // never waits for the Secret Service (#97), and asked
+                    // again while there is none: a keyring that starts
+                    // after the app is used without a restart (#356).
                     _ => ActiveStore::deciding(
                         move || {
                             KeychainStore::is_supported().then(|| {
-                                Box::new(KeychainStore::new(keychain_prefix))
+                                Box::new(KeychainStore::new(keychain_prefix.clone()))
                                     as Box<dyn enodix_core::credentials::CredentialStore>
                             })
                         },
