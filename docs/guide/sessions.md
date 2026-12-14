@@ -604,6 +604,11 @@ routing`; on SR Linux `tools platform chassis reboot`. A workspace adds
 more for a platform with `guarded_commands` in its platform definitions
 (see [Inventory](inventory.md#platforms)); it cannot remove the app's.
 
+A host's anti-idle text (`anti_idle_send`) that runs one of these commands
+is never typed, and never asked about: the session sends only a keepalive
+the device does not show. Any other anti-idle text is typed only once you
+approve it on this computer (see [Inventory](inventory.md)).
+
 Short forms count down to the shortest the app knows: `rel`, `wr e`,
 `era start`, `req sys reb`. So does a command run from another mode or
 another command: `do reload` (IOS configuration mode), `run request system

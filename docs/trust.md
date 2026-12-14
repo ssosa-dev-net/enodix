@@ -1310,7 +1310,23 @@ check imports nothing before it has taken that folder off Python's path.
   network share or a device path (`\\server\share`, `//server/share`,
   `\\?\UNC\...`, `\\.\...`) is refused from its text and never looked at,
   approved or not: looking would send your Windows login to whatever server
-  the workspace named. What a
+  the workspace named. Its anti-idle text (`anti_idle_send`) is typed into
+  a device as if you typed it, Enter included, so a session types it only
+  once you agreed to that exact text on this computer: a card in the
+  session's pane asks before it connects, writes control characters out
+  and says when the host is production; **Always send** keeps the text by
+  its SHA-256 in `approvals.json` (a changed text asks again), **Send in
+  this tab** holds for that tab and its reconnects, and **Do not send**
+  leaves the session sending only a keepalive the device does not show. A
+  text with a line break or any other control character (NUL included),
+  or one that shows as nothing, is never kept: it is asked about in each
+  tab. A text that runs a command the command guard holds (`reload`,
+  `write erase`, what the host's platform adds) is never sent and never
+  asked about, also when control characters stand in it (a NUL after it,
+  a line cleared with Ctrl-U or erased with backspace before it). While
+  the card waits, the session waits too; opening many such hosts at once
+  shows one card per tab. That covers SSH, telnet and raw TCP sessions alike, a raw port
+  on this computer included. What a
   workspace can still cause: the snippets you choose to run send what
   they say, and a built-in definition's commands are sent to a host whose
   backup on login you approved. Its platforms' file folders, approved or

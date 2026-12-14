@@ -60,7 +60,10 @@ pub use algorithms::{
     is_legacy, offered_algorithms, AlgorithmKind, AlgorithmLists, NegotiatedAlgorithms,
     NegotiationFailure, LEGACY_ALGORITHMS, UNSUPPORTED_ALGORITHMS,
 };
-pub use anti_idle::{AntiIdle, Keepalive, MultiSendSessions, SessionSet, DEFAULT_KEEPALIVE_MAX};
+pub use anti_idle::{
+    AntiIdle, AntiIdleQuestion, AntiIdleText, Keepalive, MultiSendSessions, SessionSet,
+    ANTI_IDLE_TEXT_ALGORITHM, DEFAULT_KEEPALIVE_MAX,
+};
 pub use auto_reconnect::{
     AutoReconnect, AutoReconnects, Retry, AUTO_RECONNECT_DELAYS, AUTO_RECONNECT_STABLE,
 };
@@ -259,6 +262,15 @@ impl SessionTarget {
             Self::Serial(_) | Self::Local(_) => None,
         };
         proxy.and_then(Proxy::command_mut)
+    }
+
+    fn anti_idle_text_mut(&mut self) -> Option<&mut AntiIdleText> {
+        let anti_idle = match self {
+            Self::Ssh(target) => target.anti_idle.as_mut(),
+            Self::Telnet(target) | Self::Raw(target) => target.anti_idle.as_mut(),
+            Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => None,
+        };
+        anti_idle.and_then(|anti_idle| anti_idle.send.as_mut())
     }
 
     fn logins(&mut self) -> Vec<&mut SshAuth> {
@@ -790,6 +802,15 @@ pub struct HostKeyQuestion {
     /// full path); see [`ProxyCommandQuestion`] for the answers.
     #[serde(rename = "proxyCommand")]
     pub proxy_command: Option<Box<ProxyCommandQuestion>>,
+    /// The question is about the anti-idle text a host's settings name
+    /// (#340), not a key, before the session first types it. The key is
+    /// then the text (algorithm `anti-idle text`, its SHA-256).
+    /// [`HostKeyDecision::TrustAndRemember`] approves the text on this
+    /// computer, `TrustOnce` sends it in this tab, and `Cancel` connects
+    /// without it (what anti-idle sends without a text). Never cancels the
+    /// connection.
+    #[serde(rename = "antiIdle")]
+    pub anti_idle: Option<Box<AntiIdleQuestion>>,
 }
 
 impl HostKeyQuestion {
@@ -1536,6 +1557,9 @@ struct Entry {
     /// What the tab answered about running its proxy command, for its
     /// reconnects (#127).
     proxy_answers: proxy_command::TabAnswers,
+    /// What the tab answered about typing its anti-idle text, for its
+    /// reconnects (#340).
+    anti_idle_answers: anti_idle::TabAnswers,
     /// For a second channel: whether it asks the device to forward the
     /// agent on it (as its session's connection does). A duplicated
     /// terminal does; the channel a backup on login runs on does not.
@@ -1980,6 +2004,7 @@ impl SessionManager {
                 agent_live: Arc::new(AtomicBool::new(false)),
                 remote_answers: remote_approval::TabAnswers::default(),
                 proxy_answers: proxy_command::TabAnswers::default(),
+                anti_idle_answers: anti_idle::TabAnswers::default(),
                 channel_agent,
                 open: None,
                 connection: 0,
@@ -2357,6 +2382,12 @@ impl SessionManager {
             command.approvals = approvals.clone();
             command.answers = entry.proxy_answers.clone();
         }
+        // An anti-idle text is typed once approved in this computer's
+        // approvals, or as the tab answered (#340).
+        if let Some(text) = target.anti_idle_text_mut() {
+            text.approvals = approvals.clone();
+            text.answers = entry.anti_idle_answers.clone();
+        }
         let log = entry.options.log.clone();
         let log_details = log
             .as_ref()
@@ -2478,6 +2509,7 @@ impl SessionManager {
                 login_answers,
             };
             link.state(SessionState::Connecting);
+            let raw = matches!(target, SessionTarget::Raw(_));
             let reason = match target {
                 SessionTarget::Ssh(_) if channel => {
                     ssh::run_channel(parent, channel_agent, &mut link).await
@@ -2510,13 +2542,24 @@ impl SessionManager {
                             }
                         }
                     }
+                    let (host, port) = (target.host.clone(), target.port);
+                    if !link
+                        .settle_anti_idle(&mut target.anti_idle, &host, port)
+                        .await
+                    {
+                        break 'ssh CloseReason::ClosedLocally;
+                    }
                     ssh::run(target, known_hosts, &mut link).await
                 }
-                SessionTarget::Telnet(target) => {
-                    telnet::run(target, false, known_hosts, approvals, &mut link).await
-                }
-                SessionTarget::Raw(target) => {
-                    telnet::run(target, true, known_hosts, approvals, &mut link).await
+                SessionTarget::Telnet(mut target) | SessionTarget::Raw(mut target) => 'telnet: {
+                    let (host, port) = (target.host.clone(), target.port);
+                    if !link
+                        .settle_anti_idle(&mut target.anti_idle, &host, port)
+                        .await
+                    {
+                        break 'telnet CloseReason::ClosedLocally;
+                    }
+                    telnet::run(target, raw, known_hosts, approvals, &mut link).await
                 }
                 SessionTarget::Serial(target) if held_by_job => {
                     CloseReason::Failed(OpenError::SerialPort {
@@ -3391,6 +3434,30 @@ impl Link {
     /// Reports an event that is neither output nor a state change.
     fn report(&mut self, event: SessionEvent) {
         let _ = self.events.send(event);
+    }
+
+    /// Settles whether `anti_idle`'s text may be typed into the device
+    /// (#340), before connecting: approved, answered for the tab, or asked;
+    /// if not, the session sends what it would without a text. `false`:
+    /// the session was closed meanwhile.
+    async fn settle_anti_idle(
+        &mut self,
+        anti_idle: &mut Option<AntiIdle>,
+        host: &str,
+        port: u16,
+    ) -> bool {
+        let Some(plan) = anti_idle.as_mut().filter(|plan| plan.send.is_some()) else {
+            return true;
+        };
+        let (_prompter, mut asker, replies) = self.askers();
+        let send = tokio::select! {
+            send = anti_idle::settle(plan, host, port, &mut asker) => send,
+            () = self.close_requested(&replies) => return false,
+        };
+        if !send {
+            plan.send = None;
+        }
+        true
     }
 
     /// Asks whether to forward the agent and waits for the answer, before

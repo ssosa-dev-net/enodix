@@ -194,8 +194,8 @@ pub(super) async fn run(
                     None => send(vec![IAC, NOP]),
                     // Typed into the device (never echoed on the terminal):
                     // never into a group member.
-                    Some(bytes) => {
-                        if let Some(input) = link.anti_idle_input(bytes) {
+                    Some(text) => {
+                        if let Some(input) = link.anti_idle_input(text.bytes()) {
                             // The device may take it as the answer to a
                             // question the login watch waits on (#131).
                             if let Some(watch) = &mut login {

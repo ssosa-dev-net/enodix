@@ -893,7 +893,10 @@ async fn an_anti_idle_tick_while_a_question_waits_sends_no_secret() {
             &format!("{ANSWER}anti_idle: 1\nanti_idle_send: \" \"\n"),
         ),
     )]);
-    let manager = support::manager();
+    // The space is approved on this computer (#340).
+    let approvals = enodix_core::approvals::Approvals::in_memory();
+    approvals.approve_anti_idle_text(" ").unwrap();
+    let manager = support::manager().with_approvals(approvals);
     let (_id, mut events) = lab.open(&manager, "r1.yaml", HostWay::Telnet);
     connected(&mut events).await;
     let mut shown = Vec::new();

@@ -215,3 +215,68 @@ test("a proxy command with no arguments says so, and Cancel runs nothing (#127)"
   decision("cancel")!.click();
   expect(ondecide).toHaveBeenCalledWith("cancel");
 });
+
+const antiIdle: HostKeyQuestion = {
+  ...question,
+  key: { algorithm: "anti-idle text", fingerprint: "ab12" },
+  antiIdle: {
+    shown: "show clock\\r",
+    bytes: 11,
+    everySecs: 60,
+    production: false,
+  },
+};
+
+test("an anti-idle text is shown written out, and Do not send has the keys (#340)", async () => {
+  const ondecide = await show(antiIdle);
+  const card = target.querySelector("[data-anti-idle]");
+  expect(card?.getAttribute("data-anti-idle")).toBe("");
+  expect(target.querySelector("[data-anti-idle-text]")?.textContent).toBe(
+    "show␠clock\\r",
+  );
+  expect(target.textContent?.replace(/\s+/g, " ")).toContain("11 bytes");
+  expect(target.textContent?.replace(/\s+/g, " ")).toContain(
+    "after every 60 seconds",
+  );
+  expect(target.querySelector("[data-anti-idle-production]")).toBeNull();
+  expect(decision("cancel")?.textContent?.trim()).toBe("Do not send");
+  expect(decision("trustOnce")?.textContent?.trim()).toBe("Send in this tab");
+  expect(decision("trustAndRemember")?.textContent?.trim()).toBe("Always send");
+  expect(document.activeElement).toBe(decision("cancel"));
+  decision("cancel")!.click();
+  expect(ondecide).toHaveBeenCalledWith("cancel");
+});
+
+test("an anti-idle text for a production host says so, and one asked in each tab offers it once only", async () => {
+  await show({
+    ...antiIdle,
+    moved: "r1 was 10.0.0.1 and is now 10.0.0.7",
+    cannotRemember:
+      "it holds a line break, so it runs what is on the command line",
+    antiIdle: { ...antiIdle.antiIdle!, production: true },
+  });
+  expect(
+    target.querySelector("[data-anti-idle]")?.getAttribute("data-anti-idle"),
+  ).toBe("production");
+  expect(
+    target.querySelector("[data-anti-idle-production]")?.textContent,
+  ).toContain("production");
+  expect(decision("trustAndRemember")).toBeNull();
+  expect(
+    target.querySelector("[data-host-key-not-rememberable]")?.textContent,
+  ).toContain("asked about in each tab");
+  // The address note is about logins, not this text.
+  expect(target.querySelector("[data-host-key-moved]")).toBeNull();
+});
+
+test("an anti-idle text of one space is shown as a space, in the singular", async () => {
+  await show({
+    ...antiIdle,
+    antiIdle: { shown: " ", bytes: 1, everySecs: 1, production: false },
+  });
+  expect(target.querySelector("[data-anti-idle-text]")?.textContent).toBe("␠");
+  expect(target.textContent?.replace(/\s+/g, " ")).toContain("1 byte,");
+  expect(target.textContent?.replace(/\s+/g, " ")).toContain(
+    "after every second",
+  );
+});

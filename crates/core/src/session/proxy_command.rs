@@ -1235,6 +1235,7 @@ pub(crate) async fn open(
                     cannot_remember: None,
                     ca_file: None,
                     tls: None,
+                    anti_idle: None,
                     proxy_command: Some(Box::new(ProxyCommandQuestion {
                         command: spec.to_string(),
                         program: key.program.clone(),

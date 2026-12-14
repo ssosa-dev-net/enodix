@@ -38,11 +38,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
+use crate::guard::CommandGuard;
 use crate::highlight::{HighlightRule, HighlightSource, Highlighter, ListedRule};
 use crate::names;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformName, PlatformSource};
 use crate::session::{
-    AntiIdle, Keepalive, ProxyAddress, ProxyCommandSpec, ProxyRoute, ProxySetting,
+    AntiIdle, AntiIdleText, Keepalive, ProxyAddress, ProxyCommandSpec, ProxyRoute, ProxySetting,
     SerialParameters, SerialTarget, SshAuth, SshTarget, TelnetTarget, TelnetTls, DEFAULT_SSH_PORT,
     DEFAULT_TELNET_PORT, DEFAULT_TELNET_TLS_PORT,
 };
@@ -458,6 +459,12 @@ impl Host {
 pub struct ResolvedHost {
     pub host: Host,
     pub settings: EffectiveSettings,
+    /// What is guarded on it (#120), for a host that would type an
+    /// anti-idle text (#340): a text that runs a guarded command is never
+    /// typed. Worked out with the workspace's platform definitions, which
+    /// the settings alone lack.
+    #[serde(skip)]
+    pub(crate) anti_idle_guard: Option<CommandGuard>,
 }
 
 impl ResolvedHost {
@@ -660,11 +667,18 @@ impl ResolvedHost {
         let every = self.settings.anti_idle.value.duration()?;
         Some(AntiIdle {
             every,
-            send: self
-                .settings
-                .anti_idle_send
-                .as_ref()
-                .map(|text| text.value.clone().into_bytes()),
+            send: self.settings.anti_idle_send.as_ref().map(|text| {
+                let production = self
+                    .settings
+                    .environment
+                    .as_ref()
+                    .is_some_and(|environment| environment.value == Environment::Production);
+                let text = AntiIdleText::new(text.value.clone()).on_production(production);
+                match &self.anti_idle_guard {
+                    Some(guard) => text.guarded_by(guard),
+                    None => text.guarded_by(&CommandGuard::everywhere()),
+                }
+            }),
         })
     }
 
@@ -1548,9 +1562,18 @@ impl Workspace {
             settings: &host.settings,
             tags: &host.tags,
         });
+        let settings = settings::resolve(&levels);
+        // Only a host that would type an anti-idle text needs its guard.
+        let anti_idle_guard = (settings.anti_idle.value.duration().is_some()
+            && settings.anti_idle_send.is_some())
+        .then(|| {
+            let platform = settings.platform.as_ref().map(|p| p.value.as_str());
+            CommandGuard::for_platform(platform, &self.platforms)
+        });
         Some(ResolvedHost {
             host: host.clone(),
-            settings: settings::resolve(&levels),
+            settings,
+            anti_idle_guard,
         })
     }
 

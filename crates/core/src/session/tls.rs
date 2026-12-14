@@ -146,6 +146,7 @@ impl Trust {
                 })),
                 tls: None,
                 proxy_command: None,
+                anti_idle: None,
             };
             let decision = asker.lock().await.ask(question).await;
             match decision {
@@ -570,6 +571,7 @@ fn judge(refused: Refused, host: &str, port: u16, trust: &Trust) -> Failure {
         ca_file: None,
         tls: Some(why.into_boxed_str()),
         proxy_command: None,
+        anti_idle: None,
     }))
 }
 

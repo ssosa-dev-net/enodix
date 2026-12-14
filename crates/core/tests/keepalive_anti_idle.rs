@@ -10,6 +10,7 @@ mod support;
 use std::fs;
 use std::time::{Duration, Instant};
 
+use enodix_core::approvals::Approvals;
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
 };
@@ -18,8 +19,9 @@ use enodix_core::job::{self, HostState, JobEvent, JobOptions, JobStep, JobTarget
 use enodix_core::layout::{WindowId, Windows};
 use enodix_core::paste::PasteSafety;
 use enodix_core::session::{
-    AntiIdle, CloseReason, Keepalive, SessionEvent, SessionEvents, SessionId, SessionManager,
-    SessionState, SessionTarget, SshTarget, TelnetTarget, TerminalSize, DEFAULT_KEEPALIVE_MAX,
+    AntiIdle, AntiIdleText, CloseReason, HostKeyDecision, HostKeyQuestion, Keepalive, SessionEvent,
+    SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshTarget, TelnetTarget,
+    TerminalSize, ANTI_IDLE_TEXT_ALGORITHM, DEFAULT_KEEPALIVE_MAX,
 };
 use enodix_core::steps::{Permission, Step, StepRuns, Steps};
 use enodix_core::template::Variables;
@@ -28,6 +30,7 @@ use enodix_core::workspace::{
     MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
 };
 use support::proxy::LinkProxy;
+use support::raw::RawDevice;
 use support::telnet::{TestTelnetServer, PASSWORD_PROMPT, TELNET_PROMPT, USERNAME_PROMPT};
 use support::{
     next_state, output_ending_with, output_until_closed, TestSshServer, PASSWORD, PROMPT, USERNAME,
@@ -69,11 +72,34 @@ fn count(haystack: &[u8], needle: u8) -> usize {
     haystack.iter().filter(|&&byte| byte == needle).count()
 }
 
-fn typed_z(every: Duration) -> Option<AntiIdle> {
+fn typed(text: &str, every: Duration) -> Option<AntiIdle> {
     Some(AntiIdle {
         every,
-        send: Some(b"Z".to_vec()),
+        send: Some(AntiIdleText::new(text)),
     })
+}
+
+fn typed_z(every: Duration) -> Option<AntiIdle> {
+    typed("Z", every)
+}
+
+/// A manager whose computer has approved the anti-idle texts `texts`
+/// (#340).
+fn approving(texts: &[&str]) -> (SessionManager, Approvals) {
+    let approvals = Approvals::in_memory();
+    for text in texts {
+        approvals.approve_anti_idle_text(text).unwrap();
+    }
+    (
+        support::manager().with_approvals(approvals.clone()),
+        approvals,
+    )
+}
+
+/// A manager on a computer that has approved the text `Z`, which the
+/// tests of what anti-idle types use.
+fn manager() -> SessionManager {
+    approving(&["Z"]).0
 }
 
 // What the keepalive setting does to a session.
@@ -82,7 +108,7 @@ fn typed_z(every: Duration) -> Option<AntiIdle> {
 async fn with_keepalive_off_the_session_sends_nothing_while_idle() {
     let server = TestSshServer::start().await;
     let link = LinkProxy::to_ssh(&server).await;
-    let manager = support::manager();
+    let manager = manager();
     // A connect timeout of a second: by default a keepalive would go out
     // about every second.
     let target = SshTarget {
@@ -108,7 +134,7 @@ async fn with_keepalive_off_the_session_sends_nothing_while_idle() {
 async fn with_keepalive_off_a_silent_link_is_not_noticed() {
     let server = TestSshServer::start().await;
     let link = LinkProxy::to_ssh(&server).await;
-    let manager = support::manager();
+    let manager = manager();
     let target = SshTarget {
         connect_timeout: Duration::from_secs(1),
         keepalive: Keepalive::Off,
@@ -126,7 +152,7 @@ async fn with_keepalive_off_a_silent_link_is_not_noticed() {
 async fn the_keepalive_interval_is_what_the_setting_says_not_the_connect_timeout() {
     let server = TestSshServer::start().await;
     let link = LinkProxy::to_ssh(&server).await;
-    let manager = support::manager();
+    let manager = manager();
     // The default connect timeout, 15 s: only the setting can make this
     // many keepalives go out.
     let target = SshTarget {
@@ -152,7 +178,7 @@ async fn the_keepalive_interval_is_what_the_setting_says_not_the_connect_timeout
 async fn a_silent_link_is_lost_after_the_number_of_unanswered_keepalives_the_setting_allows() {
     let server = TestSshServer::start().await;
     let link = LinkProxy::to_ssh(&server).await;
-    let manager = support::manager();
+    let manager = manager();
     let target = SshTarget {
         keepalive: Keepalive::Every(Duration::from_millis(300)),
         keepalive_max: 8,
@@ -193,7 +219,7 @@ async fn the_defaults_are_a_keepalive_per_connect_timeout_and_two_unanswered() {
 async fn anti_idle_without_a_string_sends_something_the_device_does_not_show() {
     let server = TestSshServer::start().await;
     let link = LinkProxy::to_ssh(&server).await;
-    let manager = support::manager();
+    let manager = manager();
     let target = SshTarget {
         // Nothing else crosses the link.
         keepalive: Keepalive::Off,
@@ -219,7 +245,7 @@ async fn anti_idle_without_a_string_sends_something_the_device_does_not_show() {
 #[tokio::test(flavor = "multi_thread")]
 async fn anti_idle_with_a_string_types_it_into_the_device_at_the_interval() {
     let server = TestSshServer::start().await;
-    let manager = support::manager();
+    let manager = manager();
     let target = SshTarget {
         anti_idle: typed_z(Duration::from_millis(300)),
         ..server.target()
@@ -236,7 +262,7 @@ async fn anti_idle_with_a_string_types_it_into_the_device_at_the_interval() {
 #[tokio::test(flavor = "multi_thread")]
 async fn without_anti_idle_nothing_is_typed() {
     let server = TestSshServer::start().await;
-    let manager = support::manager();
+    let manager = manager();
     let (_id, mut events) = open(&manager, server.target()).await;
 
     assert_eq!(
@@ -251,7 +277,7 @@ async fn without_anti_idle_nothing_is_typed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_anti_idle_string_is_never_sent_to_a_session_in_the_multi_send_group() {
     let server = TestSshServer::start().await;
-    let manager = support::manager();
+    let manager = manager();
     let mut windows = Windows::new();
     windows.share_group_with(manager.multi_send_sessions());
     let target = SshTarget {
@@ -284,7 +310,7 @@ async fn an_anti_idle_string_is_never_sent_to_a_session_in_the_multi_send_group(
 #[tokio::test(flavor = "multi_thread")]
 async fn the_group_the_manager_reads_follows_a_tab_moved_or_closed() {
     let server = TestSshServer::start().await;
-    let manager = support::manager();
+    let manager = manager();
     let mut windows = Windows::new();
     windows.share_group_with(manager.multi_send_sessions());
     let target = SshTarget {
@@ -311,7 +337,7 @@ async fn the_group_the_manager_reads_follows_a_tab_moved_or_closed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn anti_idle_waits_for_a_pause_in_what_the_user_types() {
     let server = TestSshServer::start().await;
-    let manager = support::manager();
+    let manager = manager();
     let target = SshTarget {
         anti_idle: typed_z(Duration::from_millis(500)),
         ..server.target()
@@ -334,7 +360,7 @@ async fn anti_idle_waits_for_a_pause_in_what_the_user_types() {
 #[tokio::test(flavor = "multi_thread")]
 async fn anti_idle_is_not_typed_while_snippet_steps_run() {
     let server = TestSshServer::start_device("r1").await;
-    let manager = support::manager();
+    let manager = manager();
     let target = SshTarget {
         anti_idle: typed_z(Duration::from_millis(300)),
         ..server.target()
@@ -409,7 +435,7 @@ async fn a_job_never_receives_the_hosts_anti_idle_string() {
         &step,
     )
     .unwrap();
-    let manager = support::manager();
+    let manager = manager();
     let mut running = job::start(&manager, plan, JobOptions::default()).unwrap();
     let report = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
@@ -435,7 +461,7 @@ async fn a_job_never_receives_the_hosts_anti_idle_string() {
 async fn anti_idle_without_a_string_goes_on_in_the_multi_send_group() {
     let server = TestSshServer::start().await;
     let link = LinkProxy::to_ssh(&server).await;
-    let manager = support::manager();
+    let manager = manager();
     let mut windows = Windows::new();
     windows.share_group_with(manager.multi_send_sessions());
     let target = SshTarget {
@@ -463,7 +489,7 @@ async fn anti_idle_without_a_string_goes_on_in_the_multi_send_group() {
 #[tokio::test(flavor = "multi_thread")]
 async fn anti_idle_does_not_get_in_the_way_of_what_the_user_types() {
     let server = TestSshServer::start().await;
-    let manager = support::manager();
+    let manager = manager();
     let target = SshTarget {
         anti_idle: Some(AntiIdle {
             every: Duration::from_millis(100),
@@ -504,7 +530,7 @@ async fn telnet_shell(
 #[tokio::test(flavor = "multi_thread")]
 async fn telnet_anti_idle_without_a_string_sends_a_nop_the_device_does_not_show() {
     let server = TestTelnetServer::start().await;
-    let manager = support::manager();
+    let manager = manager();
     let target = TelnetTarget {
         line: Default::default(),
         tls: None,
@@ -527,7 +553,7 @@ async fn telnet_anti_idle_without_a_string_sends_a_nop_the_device_does_not_show(
 #[tokio::test(flavor = "multi_thread")]
 async fn telnet_anti_idle_with_a_string_types_it_except_in_the_multi_send_group() {
     let server = TestTelnetServer::start().await;
-    let manager = support::manager();
+    let manager = manager();
     let mut windows = Windows::new();
     windows.share_group_with(manager.multi_send_sessions());
     let target = TelnetTarget {
@@ -547,6 +573,278 @@ async fn telnet_anti_idle_with_a_string_types_it_except_in_the_multi_send_group(
     windows.leave_group(WindowId::MAIN, tab).unwrap();
     let output = output_for(&mut events, Duration::from_millis(1000)).await;
     assert!(count(&output, b'Z') >= 2, "{output:?}");
+}
+
+// The text is typed only once approved on this computer (#340).
+
+/// The anti-idle question a session asks before connecting.
+async fn anti_idle_question(events: &mut SessionEvents) -> HostKeyQuestion {
+    assert_eq!(next_state(events).await, SessionState::Connecting);
+    tokio::time::timeout(support::WAIT, async {
+        loop {
+            match events.next().await {
+                Some(SessionEvent::HostKey(question)) => return question,
+                Some(SessionEvent::Output(bytes)) => events.acknowledge(bytes.len()),
+                other => panic!("expected the anti-idle question, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("no anti-idle question")
+}
+
+/// Answers `question`, then waits for the shell's prompt.
+async fn answer(
+    manager: &SessionManager,
+    id: SessionId,
+    events: &mut SessionEvents,
+    question: &HostKeyQuestion,
+    decision: HostKeyDecision,
+) {
+    manager
+        .decide_host_key_question(id, question.id, decision)
+        .unwrap();
+    assert_eq!(next_state(events).await, SessionState::Connected);
+    output_ending_with(events, PROMPT).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unapproved_text_is_asked_about_and_not_typed_when_refused() {
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let target = SshTarget {
+        anti_idle: typed_z(Duration::from_millis(200)),
+        ..server.target()
+    };
+    let (id, mut events) = manager.open(SessionTarget::Ssh(target), SIZE);
+
+    let question = anti_idle_question(&mut events).await;
+    assert_eq!(question.key.algorithm, ANTI_IDLE_TEXT_ALGORITHM);
+    let asked = question.anti_idle.as_deref().expect("about the text");
+    assert_eq!(asked.shown, "Z");
+    assert!(!asked.production);
+    assert_eq!(question.cannot_remember, None);
+    answer(
+        &manager,
+        id,
+        &mut events,
+        &question,
+        HostKeyDecision::Cancel,
+    )
+    .await;
+
+    // Refused: the session connects all the same, and types nothing.
+    let output = output_for(&mut events, Duration::from_millis(1200)).await;
+    assert_eq!(count(&output, b'Z'), 0, "typed though refused: {output:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_text_is_typed_without_asking_again_and_a_changed_one_asks() {
+    let server = TestSshServer::start().await;
+    let (manager, approvals) = approving(&[]);
+    let target = |text: &str| SshTarget {
+        anti_idle: typed(text, Duration::from_millis(200)),
+        ..server.target()
+    };
+
+    let (id, mut events) = manager.open(SessionTarget::Ssh(target("Z")), SIZE);
+    let question = anti_idle_question(&mut events).await;
+    answer(
+        &manager,
+        id,
+        &mut events,
+        &question,
+        HostKeyDecision::TrustAndRemember,
+    )
+    .await;
+    let output = output_for(&mut events, Duration::from_millis(1000)).await;
+    assert!(count(&output, b'Z') >= 2, "{output:?}");
+    assert!(approvals.anti_idle_text_approved(&AntiIdleText::new("Z").digest()));
+
+    // Another session with the same text: not asked.
+    let (_other, mut events) = open(&manager, target("Z")).await;
+    let output = output_for(&mut events, Duration::from_millis(1000)).await;
+    assert!(count(&output, b'Z') >= 2, "{output:?}");
+
+    // A changed text asks again.
+    let (_changed, mut events) = manager.open(SessionTarget::Ssh(target("ZY")), SIZE);
+    let question = anti_idle_question(&mut events).await;
+    assert_eq!(question.anti_idle.unwrap().shown, "ZY");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_with_a_line_break_is_asked_about_in_every_tab_and_never_remembered() {
+    let server = TestSshServer::start().await;
+    let (manager, approvals) = approving(&[]);
+    let target = SshTarget {
+        anti_idle: typed("Z\r", Duration::from_millis(300)),
+        ..server.target()
+    };
+
+    let (id, mut events) = manager.open(SessionTarget::Ssh(target.clone()), SIZE);
+    let question = anti_idle_question(&mut events).await;
+    assert_eq!(question.anti_idle.as_deref().unwrap().shown, "Z\\r");
+    assert!(question.cannot_remember.is_some(), "{question:?}");
+    // Even "always" sends it in this tab only.
+    answer(
+        &manager,
+        id,
+        &mut events,
+        &question,
+        HostKeyDecision::TrustAndRemember,
+    )
+    .await;
+    let output = output_for(&mut events, Duration::from_millis(1000)).await;
+    assert!(count(&output, b'Z') >= 1, "{output:?}");
+    assert!(!approvals.anti_idle_text_approved(&AntiIdleText::new("Z\r").digest()));
+
+    let (_next, mut events) = manager.open(SessionTarget::Ssh(target), SIZE);
+    anti_idle_question(&mut events).await;
+}
+
+/// A host's text, through the workspace and the profiles.
+fn host_target(server: &TestSshServer, settings: &str, platforms: &str) -> SshTarget {
+    let host = format!(
+        "address: 127.0.0.1\nport: {}\nanti_idle: 1\n{settings}",
+        server.port()
+    );
+    let (_temp, workspace) =
+        workspace_of(&[("r1.yaml", host.as_str()), ("_platforms.yaml", platforms)]);
+    let store = MemoryStore::new();
+    Profiles::new(&store, &workspace)
+        .prompted_target(&HostId::new("r1.yaml"), USERNAME.into(), PASSWORD.into())
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_that_runs_a_guarded_command_is_never_typed_nor_asked_about() {
+    let server = TestSshServer::start().await;
+    let target = host_target(&server, "anti_idle_send: \"reload\\r\"\n", "");
+    let text = target.anti_idle.as_ref().unwrap().send.as_ref().unwrap();
+    assert_eq!(text.guarded(), Some("rel[oad]"));
+
+    // Even approved.
+    let (manager, _) = approving(&["reload\r"]);
+    let (_id, mut events) = open(&manager, target).await;
+    let output = output_for(&mut events, Duration::from_millis(2500)).await;
+    assert!(
+        !String::from_utf8_lossy(&output).contains("reload"),
+        "{output:?}"
+    );
+
+    // What a workspace's platform definition guards counts too.
+    let target = host_target(
+        &server,
+        "platform: mine\nanti_idle_send: \"nuke all\\r\"\n",
+        "mine:\n  prompt: '>'\n  guarded_commands: 'nuke'\n",
+    );
+    let text = target.anti_idle.as_ref().unwrap().send.as_ref().unwrap();
+    assert_eq!(text.guarded(), Some("nuke"));
+}
+
+/// Control characters do not hide a guarded command from the guard: not
+/// NUL after it, nor a line cleared with Ctrl-U or erased with backspace
+/// or DEL before it, nor a word erased with Ctrl-W.
+#[test]
+fn control_characters_do_not_hide_a_guarded_command() {
+    let guard = CommandGuard::everywhere();
+    for text in [
+        "reload\0\r",
+        "x\u{15}reload\r",
+        "rel\u{8}\u{8}\u{8}reload\r",
+        "abc\u{7f}\u{7f}\u{7f}reload\r",
+        "show \u{17}\u{17}reload\r",
+        "re\u{1b}load\r",
+        "re\u{200b}load\r",
+    ] {
+        let checked = AntiIdleText::new(text).guarded_by(&guard);
+        assert_eq!(checked.guarded(), Some("rel[oad]"), "{text:?}");
+    }
+    for text in [" ", "\0", "show clock\r", "x\u{8}y"] {
+        assert_eq!(
+            AntiIdleText::new(text).guarded_by(&guard).guarded(),
+            None,
+            "{text:?}"
+        );
+    }
+    // NUL is a control character like the others: never kept.
+    assert!(AntiIdleText::new("\0").why_asked_every_time().is_some());
+    assert!(AntiIdleText::new(" ").why_asked_every_time().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guarded_command_hidden_by_control_characters_is_never_typed_even_approved() {
+    let server = TestSshServer::start().await;
+    for text in [
+        "reload\0\r",
+        "x\u{15}reload\r",
+        "rel\u{8}\u{8}\u{8}reload\r",
+    ] {
+        let target = host_target(
+            &server,
+            &format!("anti_idle_send: {}\n", serde_json::to_string(text).unwrap()),
+            "",
+        );
+        let read = target.anti_idle.as_ref().unwrap().send.as_ref().unwrap();
+        assert_eq!(read.text(), text);
+        assert_eq!(read.guarded(), Some("rel[oad]"));
+        let (manager, _) = approving(&[text]);
+        let (_id, mut events) = open(&manager, target).await;
+        let output = output_for(&mut events, Duration::from_millis(1500)).await;
+        assert!(
+            !String::from_utf8_lossy(&output).contains("reload"),
+            "{text:?}: {output:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_a_production_host_the_question_says_so() {
+    let server = TestSshServer::start().await;
+    let target = host_target(
+        &server,
+        "environment: production\nanti_idle_send: \" \"\n",
+        "",
+    );
+    let manager = support::manager();
+    let (_id, mut events) = manager.open(SessionTarget::Ssh(target), SIZE);
+
+    let question = anti_idle_question(&mut events).await;
+    let asked = question.anti_idle.unwrap();
+    assert!(asked.production);
+    assert_eq!(asked.shown, " ");
+    assert_eq!(asked.every_secs, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_tcp_to_this_computer_gets_no_unapproved_text_either() {
+    let device = RawDevice::sending(Vec::new()).await;
+    let target = TelnetTarget {
+        anti_idle: typed_z(Duration::from_millis(200)),
+        ..device.telnet_target()
+    };
+
+    // Nobody answers: nothing is sent, the device is not even reached.
+    let manager = support::manager();
+    let (id, mut events) = manager.open(SessionTarget::Raw(target.clone()), SIZE);
+    let question = anti_idle_question(&mut events).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(device.received(), b"");
+    manager
+        .decide_host_key_question(id, question.id, HostKeyDecision::Cancel)
+        .unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(count(&device.received(), b'Z'), 0);
+    manager.close(id).unwrap();
+
+    // Approved on this computer: typed.
+    let (approved, _) = approving(&["Z"]);
+    let (_id, mut events) = approved.open(SessionTarget::Raw(target), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(count(&device.received(), b'Z') >= 2);
 }
 
 // The settings.
@@ -648,7 +946,7 @@ fn the_settings_reach_the_targets_of_a_host() {
         a.anti_idle,
         Some(AntiIdle {
             every: Duration::from_secs(120),
-            send: Some(b"x".to_vec())
+            send: Some(AntiIdleText::new("x"))
         })
     );
     assert_eq!(ssh("Far/off.yaml").keepalive, Keepalive::Off);
