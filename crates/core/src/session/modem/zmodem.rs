@@ -2119,12 +2119,20 @@ mod tests {
         assert!(!watch.refused(now + OFFER_LIVE));
     }
 
+    /// Random output, with now and then most of an announcement, is never
+    /// offered. What follows the part of an announcement is a byte that
+    /// cannot go on with it: random bytes there now and then were its last
+    /// two digits (`00` after a ZRQINIT's twelve, `51` after a ZRINIT's
+    /// `0100000000aa`), a whole announcement rightly offered (#394). The
+    /// seed is in the message, to replay a failure.
     #[test]
     fn random_output_makes_no_offer() {
-        let mut rng = rand::rng();
+        use rand::SeedableRng;
+        let seed: u64 = rand::random();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
         let mut watch = OfferWatch::default();
         let now = Instant::now();
-        for _ in 0..2000 {
+        for round in 0..2000 {
             let length = rng.random_range(0..4096);
             let mut bytes: Vec<u8> = (0..length).map(|_| rng.random()).collect();
             // Now and then most of an announcement, never all of it.
@@ -2132,9 +2140,14 @@ mod tests {
                 let header = hex_header(Header::at(rng.random_range(0..2), 0));
                 let keep = rng.random_range(0..17);
                 let at = rng.random_range(0..=bytes.len());
-                bytes.splice(at..at, header[..keep].iter().copied());
+                let part = header[..keep].iter().copied().chain(*b"\r");
+                bytes.splice(at..at, part);
             }
-            assert_eq!(watch.output(&bytes, now), None);
+            assert_eq!(
+                watch.output(&bytes, now),
+                None,
+                "seed {seed}, round {round}"
+            );
         }
     }
 
