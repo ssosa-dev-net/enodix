@@ -1,5 +1,6 @@
-//! PuTTY and KiTTY import (#139): a `.reg` export, the output of `reg query`,
-//! a folder of session files (PuTTY on Linux, KiTTY), through the public API,
+//! PuTTY and KiTTY import (#139): a `.reg` export, the registry itself (on
+//! Windows, under a key of the test's own), a folder of session files (PuTTY
+//! on Linux, KiTTY), through the public API,
 //! checked by reading the workspace files afterwards. The fixtures are made
 //! up (documentation addresses, stored "secrets" that are markers a test
 //! looks for) and follow PuTTY's documented layout; they were not checked
@@ -152,15 +153,6 @@ fn a_dword_is_hexadecimal_and_a_session_file_is_decimal() {
     std::fs::write(dir.path().join("a"), "HostName=h\nPortNumber=16\n").unwrap();
     let file = Putty::read(dir.path()).unwrap();
     assert_eq!(file.sessions[0].settings.port, Some(16));
-
-    let query = Putty::parse_reg_query(
-        "\r\nHKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\a\r\n    \
-         HostName    REG_SZ    h\r\n    PortNumber    REG_DWORD    0x16\r\n    \
-         ProxyPassword    REG_SZ    MADE-UP-PROXY-PASSWORD\r\n",
-    )
-    .unwrap();
-    assert_eq!(query.sessions[0].settings.port, Some(22));
-    assert!(!format!("{query:?}").contains("MADE-UP"));
 }
 
 #[test]
@@ -462,4 +454,239 @@ fn a_serial_line_the_core_refuses_is_not_a_host() {
     .preview(&workspace)
     .unwrap();
     assert_eq!(outcome(&preview, "bad"), "skip");
+}
+
+#[test]
+fn kittys_own_registry_key_is_read_from_an_export() {
+    let putty = Putty::parse_reg(
+        "Windows Registry Editor Version 5.00\r\n\r\n\
+         [HKEY_CURRENT_USER\\Software\\9bis.com\\KiTTY\\Sessions\\kitty%20box]\r\n\
+         \"HostName\"=\"192.0.2.80\"\r\n\"Protocol\"=\"telnet\"\r\n\
+         \"Password\"=\"MADE-UP-KITTY-PASSWORD\"\r\n\
+         [HKEY_CURRENT_USER\\Software\\9bis.com\\KiTTY\\Sessions\\Default%20Settings]\r\n\
+         \"HostName\"=\"\"\r\n",
+    )
+    .unwrap();
+    let sources: Vec<&str> = putty.sessions.iter().map(|s| s.source.as_str()).collect();
+    assert_eq!(sources, ["kitty box"]);
+    let kitty = session(&putty, "kitty box");
+    assert_eq!(kitty.address, "192.0.2.80");
+    assert_eq!(kitty.settings.protocol.map(|p| p.as_str()), Some("telnet"));
+    assert!(!format!("{putty:?}").contains("MADE-UP"));
+}
+
+/// A `.reg` export of these sessions (name, values as `.reg` lines).
+fn reg(sessions: &[(&str, &[&str])]) -> String {
+    let mut text = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
+    for (name, values) in sessions {
+        text.push_str(&format!(
+            "[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\{name}]\r\n"
+        ));
+        for value in *values {
+            text.push_str(value);
+            text.push_str("\r\n");
+        }
+    }
+    text
+}
+
+#[test]
+fn an_ssh_proxy_that_is_a_session_becomes_the_jump_host() {
+    let bastion: &[&str] = &["\"HostName\"=\"gw.example.net\"", "\"UserName\"=\"netops\""];
+    let through = |host: &'static str, user: &'static str| -> Vec<String> {
+        vec![
+            "\"HostName\"=\"192.0.2.5\"".into(),
+            "\"ProxyMethod\"=dword:00000006".into(),
+            format!("\"ProxyHost\"=\"{host}\""),
+            "\"ProxyPort\"=dword:00000016".into(),
+            format!("\"ProxyUsername\"=\"{user}\""),
+            "\"ProxyPassword\"=\"MADE-UP-PROXY-PASSWORD\"".into(),
+        ]
+    };
+    let by_name = through("bastion", "");
+    let by_host = through("GW.example.net", "netops");
+    let unknown = through("other.example.net", "");
+    let other_user = through("gw.example.net", "pxuser");
+    let mut own = through("192.0.2.9", "");
+    own[0] = "\"HostName\"=\"192.0.2.9\"".into();
+    fn as_str(lines: &[String]) -> Vec<&str> {
+        lines.iter().map(String::as_str).collect()
+    }
+    let (by_name, by_host, unknown, other_user, own) = (
+        as_str(&by_name),
+        as_str(&by_host),
+        as_str(&unknown),
+        as_str(&other_user),
+        as_str(&own),
+    );
+    let exec: &[&str] = &[
+        "\"HostName\"=\"192.0.2.6\"",
+        "\"ProxyMethod\"=dword:00000007",
+        "\"ProxyHost\"=\"bastion\"",
+    ];
+    let putty = Putty::parse_reg(&reg(&[
+        ("bastion", bastion),
+        ("by%20name", by_name.as_slice()),
+        ("by%20host", by_host.as_slice()),
+        ("unknown", unknown.as_slice()),
+        ("other%20user", other_user.as_slice()),
+        ("own", own.as_slice()),
+        ("exec", exec),
+    ]))
+    .unwrap();
+
+    // PuTTY takes a saved session's name as the proxy host.
+    assert_eq!(session(&putty, "by name").jump.as_deref(), Some("bastion"));
+    // Its host and port, any case, logged in as the proxy's user.
+    assert_eq!(session(&putty, "by host").jump.as_deref(), Some("bastion"));
+    for (name, says) in [
+        (
+            "unknown",
+            "the SSH proxy other.example.net:22 is not a session here",
+        ),
+        ("other user", "logged in as another user"),
+        ("own", "is this session itself"),
+        ("exec", "the proxy (SSH bastion) is not imported"),
+    ] {
+        let found = session(&putty, name);
+        assert_eq!(found.jump, None, "{name}");
+        let notes = found.left_out.join(" | ");
+        assert!(notes.contains(says), "{name}: {notes}");
+    }
+    for linked in ["by name", "by host"] {
+        let notes = session(&putty, linked).left_out.join(" | ");
+        assert!(!notes.contains("proxy"), "{linked}: {notes}");
+    }
+    // The proxy's username and password are never shown.
+    let shown = format!("{putty:?}");
+    assert!(!shown.contains("pxuser") && !shown.contains("MADE-UP"));
+
+    // The jump host is written as the bastion's host.
+    let (_temp, root, mut workspace) = workspace();
+    let job = SessionImport {
+        sessions: putty.sessions.clone(),
+        target: "Empty".into(),
+        ..SessionImport::default()
+    };
+    job.run(&mut workspace, &[]).unwrap();
+    assert!(
+        read(&root, "Empty/by name.yaml").contains("jump_host: Empty/bastion.yaml"),
+        "{}",
+        read(&root, "Empty/by name.yaml")
+    );
+}
+
+#[test]
+fn a_folder_with_too_much_in_it_is_refused_before_it_is_all_read() {
+    // More bytes of session files than an export may have.
+    let dir = TempDir::new().unwrap();
+    let mut text = String::from("HostName=192.0.2.1\n");
+    text.push_str(&"#".repeat(1024 * 1024 - text.len()));
+    for index in 0..65 {
+        std::fs::write(dir.path().join(format!("s{index:02}")), &text).unwrap();
+    }
+    assert!(
+        matches!(Putty::read(dir.path()), Err(PuttyError::TooLarge)),
+        "65 files of 1 MiB"
+    );
+    let message = PuttyError::TooLarge.to_string();
+    assert!(message.contains("64 MiB"), "{message}");
+
+    // Within the budget, the same files are read.
+    let fewer = TempDir::new().unwrap();
+    for index in 0..3 {
+        std::fs::write(fewer.path().join(format!("s{index}")), &text).unwrap();
+    }
+    assert_eq!(Putty::read(fewer.path()).unwrap().sessions.len(), 3);
+}
+
+/// Windows: the registry is read through its Unicode functions, so a host
+/// and a username with letters outside the console's code page come out as
+/// written; PuTTY's key first, then KiTTY's. The test writes a key of its
+/// own (`HKCU\Software\enodix-test-<random>`), never PuTTY's, and removes
+/// it.
+#[cfg(windows)]
+#[test]
+fn the_registry_gives_non_ascii_values_as_written() {
+    use std::process::Command;
+
+    struct Key(String);
+    impl Drop for Key {
+        fn drop(&mut self) {
+            let _ = Command::new("reg")
+                .args(["delete", &format!("HKCU\\{}", self.0), "/f"])
+                .output();
+        }
+    }
+    let root = Key(format!(
+        "Software\\enodix-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let add = |path: &str, name: &str, kind: &str, data: &str| {
+        let status = Command::new("reg")
+            .args([
+                "add",
+                &format!("HKCU\\{}\\{path}", root.0),
+                "/v",
+                name,
+                "/t",
+                kind,
+                "/d",
+                data,
+                "/f",
+            ])
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+    };
+    add(
+        "PuTTY\\caf%C3%A9%20r1",
+        "HostName",
+        "REG_SZ",
+        "router-münchen.example",
+    );
+    add("PuTTY\\caf%C3%A9%20r1", "UserName", "REG_SZ", "josé€");
+    add("PuTTY\\caf%C3%A9%20r1", "PortNumber", "REG_DWORD", "2222");
+    add(
+        "PuTTY\\caf%C3%A9%20r1",
+        "ProxyPassword",
+        "REG_SZ",
+        "MADE-UP-PROXY-PASSWORD",
+    );
+    add("KiTTY\\k%20box", "HostName", "REG_SZ", "192.0.2.80");
+    add("KiTTY\\k%20box", "Protocol", "REG_SZ", "telnet");
+    add(
+        "KiTTY\\k%20box",
+        "Password",
+        "REG_SZ",
+        "MADE-UP-KITTY-PASSWORD",
+    );
+
+    let (putty_key, missing, kitty_key) = (
+        format!("{}\\PuTTY", root.0),
+        format!("{}\\missing", root.0),
+        format!("{}\\KiTTY", root.0),
+    );
+    let putty =
+        Putty::read_registry_keys(&[putty_key.as_str(), missing.as_str(), kitty_key.as_str()])
+            .unwrap();
+    let sources: Vec<&str> = putty.sessions.iter().map(|s| s.source.as_str()).collect();
+    assert_eq!(sources, ["café r1", "k box"]);
+    let cafe = session(&putty, "café r1");
+    assert_eq!(cafe.address, "router-münchen.example");
+    assert_eq!(cafe.username.as_deref(), Some("josé€"));
+    assert_eq!(cafe.settings.port, Some(2222));
+    let kitty = session(&putty, "k box");
+    assert_eq!(kitty.settings.protocol.map(|p| p.as_str()), Some("telnet"));
+    assert!(!format!("{putty:?}").contains("MADE-UP"));
+
+    // No key at all: no sessions, said plainly.
+    assert!(matches!(
+        Putty::read_registry_keys(&[missing.as_str()]),
+        Err(PuttyError::NoSessions)
+    ));
 }
