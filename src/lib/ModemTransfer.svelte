@@ -5,10 +5,12 @@
     MODEM_PROTOCOLS,
     pickFilesToSend,
     pickReceiveTarget,
+    RECEIVE_LIMITS,
     sendsNames,
     type ModemProtocol,
     type TransferAction,
   } from "./modem";
+  import { sizeText } from "./files";
 
   interface Props {
     direction: "send" | "receive";
@@ -155,8 +157,16 @@
     {/if}
     <p class="muted">
       {#if protocol === "zmodem"}
-        Run <code>{sending ? "rz" : "sz"}</code> on the device first, then Start here.
-        Its file names never leave the folder nor replace a file in it.
+        Run <code>{sending ? "rz" : "sz"}</code> on the device first, then Start
+        here. Its file names never leave the folder nor replace a file in it.
+        {#if !sending}
+          <span data-modem-limits
+            >It takes up to {RECEIVE_LIMITS.files} files and {sizeText(
+              RECEIVE_LIMITS.bytes,
+            )}, then asks before more; a file the disk has no room for is
+            skipped.</span
+          >
+        {/if}
       {:else if sending}
         Start the device's receive first (for example <code>xmodem</code> or
         <code>copy xmodem: flash:</code> in ROMMON), then Start here.

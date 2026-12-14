@@ -737,15 +737,23 @@ fn check_pattern(pattern: &str) -> Result<(), String> {
 
 /// Whether `c` shows as nothing, or changes the direction of the text
 /// around it, where the user reads a definition: the Unicode format
-/// characters (bidi embeddings, overrides and isolates, zero-width
-/// characters, the soft hyphen, the byte order mark, tags) and the line
-/// and paragraph separators.
+/// characters (category Cf: bidi embeddings, overrides and isolates,
+/// zero-width characters, the soft hyphen, the byte order mark, tags), the
+/// line and paragraph separators, the variation selectors and the fillers
+/// that show as blank (Hangul fillers, the blank Braille pattern). One list
+/// for every name a device gives too (`crate::names::plain_file_name`,
+/// #351).
 pub fn invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
             | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
             | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
             | '\u{115F}'..='\u{1160}'
             | '\u{17B4}'..='\u{17B5}'
             | '\u{180B}'..='\u{180F}'
@@ -759,6 +767,10 @@ pub fn invisible(c: char) -> bool {
             | '\u{FEFF}'
             | '\u{FFA0}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
             | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0000}'..='\u{E007F}'
             | '\u{E0100}'..='\u{E01EF}'

@@ -102,6 +102,7 @@ async fn a_raw_session_takes_no_file_transfer() {
                 action: TransferAction::Receive(folder.path().into()),
                 timeouts: TransferTimeouts::default(),
                 resume: false,
+                limits: enodix_core::session::ReceiveLimits::default(),
             },
         )
         .await;

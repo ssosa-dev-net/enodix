@@ -290,6 +290,7 @@ pub(super) async fn run(
                 | Command::OpenChannel { .. }
                 | Command::Transfer { .. }
                 | Command::CancelTransfer
+                | Command::AnswerTransfer(_)
                 | Command::RefuseZmodem => {}
                 Command::Close => break CloseReason::ClosedLocally,
             },

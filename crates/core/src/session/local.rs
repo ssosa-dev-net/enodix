@@ -483,6 +483,7 @@ pub(super) async fn run(target: LocalTarget, link: &mut Link) -> CloseReason {
                 | Command::OpenChannel { .. }
                 | Command::Transfer { .. }
                 | Command::CancelTransfer
+                | Command::AnswerTransfer(_)
                 | Command::RefuseZmodem => {}
                 Command::Close => break CloseReason::ClosedLocally,
             },

@@ -5545,6 +5545,19 @@ fn session_transfer_cancel(manager: State<'_, SessionManager>, id: u64) -> Resul
         .map_err(|error| error.to_string())
 }
 
+/// Answers what the ZMODEM receive on the session `id` asks (#351): `yes`
+/// takes more files or the larger file, no stops or skips it.
+#[tauri::command]
+fn session_transfer_answer(
+    manager: State<'_, SessionManager>,
+    id: u64,
+    yes: bool,
+) -> Result<(), String> {
+    manager
+        .answer_transfer(SessionId(id), yes)
+        .map_err(|error| error.to_string())
+}
+
 /// Turns down the ZMODEM transfer the session `id` offered (#135): the
 /// device's `sz` or `rz` is told to stop.
 #[tauri::command]
@@ -6896,6 +6909,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_break,
             session_transfer_start,
             session_transfer_cancel,
+            session_transfer_answer,
             session_zmodem_refuse,
             session_forwards,
             forwards_list,

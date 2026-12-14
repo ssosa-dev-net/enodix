@@ -109,6 +109,11 @@ pub struct ZFaults {
     pub ask_again_after: Option<u64>,
     /// Receiving: a buffer this large in ZRINIT (0: no limit).
     pub buffer: u16,
+    /// Sending: each ZFILE states this many bytes more than the file has,
+    /// and ZEOF comes where the data ends: a file cut short at the source.
+    pub overstate: u64,
+    /// Sending: ZFILE states no size (nor anything after the name).
+    pub no_size: bool,
 }
 
 /// What the device does.
@@ -567,9 +572,12 @@ impl ZmodemDevice {
         for (index, (name, data)) in files.iter().enumerate() {
             let mut info = name.clone().into_bytes();
             info.push(0);
-            info.extend_from_slice(
-                format!("{} 0 100644 0 {} {}", data.len(), total - index, data.len()).as_bytes(),
-            );
+            if !self.faults.no_size {
+                let stated = data.len() as u64 + self.faults.overstate;
+                info.extend_from_slice(
+                    format!("{stated} 0 100644 0 {} {stated}", total - index).as_bytes(),
+                );
+            }
             info.push(0);
             self.files.push(info.clone());
             // Offered until answered.

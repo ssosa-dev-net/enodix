@@ -129,6 +129,71 @@ pub struct TransferRequest {
     /// other protocols, and a part file left before is never touched.
     #[serde(default)]
     pub resume: bool,
+    /// ZMODEM receiving: what the device may write before the user is
+    /// asked again, and the room kept free on the disk (#351).
+    #[serde(default)]
+    pub limits: ReceiveLimits,
+}
+
+/// What a ZMODEM receive takes before it asks the user again, and the
+/// room it keeps free on the disk (#351). A device is untrusted: the sizes
+/// and counts it states only make it ask sooner, never take more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReceiveLimits {
+    /// The bytes written in all. A file the device says is larger than
+    /// what is left is asked about; one that says no size and passes it
+    /// ends the transfer, and its part file is removed (resume or not).
+    pub bytes: u64,
+    /// The files taken, skipped or cut short, before the user is asked
+    /// whether to take more; never past [`MAX_RECEIVE_FILES`].
+    pub files: usize,
+    /// The room left free on the disk beside each file: a file is skipped,
+    /// before it is made, unless the disk has its size (stated, or what is
+    /// left of `bytes`) and this.
+    pub keep_free: u64,
+}
+
+impl Default for ReceiveLimits {
+    fn default() -> Self {
+        Self {
+            bytes: DEFAULT_RECEIVE_BYTES,
+            files: DEFAULT_RECEIVE_FILES,
+            keep_free: crate::serve::tftp::FREE_SPACE_MARGIN,
+        }
+    }
+}
+
+/// [`ReceiveLimits::bytes`] unless the user says otherwise: 1 GiB.
+pub const DEFAULT_RECEIVE_BYTES: u64 = 1024 * 1024 * 1024;
+/// [`ReceiveLimits::files`] unless the user says otherwise.
+pub const DEFAULT_RECEIVE_FILES: usize = 100;
+/// The most files one ZMODEM receive takes (or skips), whatever the user
+/// says.
+pub const MAX_RECEIVE_FILES: usize = 10_000;
+
+/// What a ZMODEM receive asks the user, holding the device's next file
+/// until answered ([`super::SessionManager::answer_transfer`]): the device
+/// is kept waiting meanwhile, at most [`TransferTimeouts::start`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum TransferQuestion {
+    /// The receive took (or skipped) `files`, its limit: take more? Yes
+    /// takes as many again; no ends the transfer.
+    MoreFiles { files: usize },
+    /// The device says `file` is `size` bytes, more than the `left` of the
+    /// receive's total: take it? Yes takes it, and as much again as the
+    /// total first allowed; no skips the file.
+    Larger { file: String, size: u64, left: u64 },
+}
+
+/// What the device announced of its batch in a ZMODEM receive: the files
+/// and bytes in all, counting those already through. Only what it says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Announced {
+    pub files: u64,
+    pub bytes: u64,
 }
 
 /// Which way a transfer goes, and its files.
@@ -246,12 +311,22 @@ pub struct TransferStatus {
     /// cancel or a failure is removed).
     pub saved: Vec<PathBuf>,
     /// ZMODEM: files refused or skipped, each as `name: why` (a receive
-    /// refuses a name that is not a plain file name; a device's `rz` may
-    /// skip a file it has).
+    /// refuses a name that is not a plain file name, a file the disk has
+    /// no room for, and keeps a file that ended short of its stated size
+    /// apart; a device's `rz` may skip a file it has). The first 100.
     pub skipped: Vec<String>,
+    /// How many files were refused or skipped, however many (#351).
+    pub files_skipped: usize,
     /// ZMODEM receiving with [`TransferRequest::resume`]: the part file a
     /// file cut short was kept in, to go on with next time.
     pub kept: Vec<PathBuf>,
+    /// ZMODEM receiving: the limits as they stand (raised by each yes).
+    pub limits: Option<ReceiveLimits>,
+    /// ZMODEM receiving: what the device said its batch holds, where it
+    /// says.
+    pub announced: Option<Announced>,
+    /// ZMODEM receiving: what the user is asked now, the transfer holding.
+    pub question: Option<TransferQuestion>,
 }
 
 /// Why a transfer did not start.
@@ -404,7 +479,11 @@ impl Transfer {
                     return Err(file_error(&to, "not a folder"));
                 }
                 (
-                    Side::ZmodemReceive(Box::new(zmodem::Receiver::new(to, request.resume))),
+                    Side::ZmodemReceive(Box::new(zmodem::Receiver::new(
+                        to,
+                        request.resume,
+                        request.limits,
+                    ))),
                     TransferDirection::Receive,
                     None,
                 )
@@ -414,6 +493,10 @@ impl Transfer {
                 TransferDirection::Receive,
                 None,
             ),
+        };
+        let limits = match &side {
+            Side::ZmodemReceive(receiver) => Some(receiver.limits()),
+            _ => None,
         };
         Ok(Self {
             protocol,
@@ -433,7 +516,11 @@ impl Transfer {
                 retries: 0,
                 saved: Vec::new(),
                 skipped: Vec::new(),
+                files_skipped: 0,
                 kept: Vec::new(),
+                limits,
+                announced: None,
+                question: None,
             },
             output: Vec::new(),
             changed: true,
@@ -551,6 +638,20 @@ impl Transfer {
         self.close_if_ended();
     }
 
+    /// The user answers the question the transfer asks
+    /// ([`TransferStatus::question`]); nothing if it asks none.
+    pub(super) fn answer(&mut self, yes: bool, now: Instant) {
+        if self.ended() {
+            return;
+        }
+        let mut side = std::mem::replace(&mut self.side, Side::Send(Sender::new(Vec::new())));
+        if let Side::ZmodemReceive(receiver) = &mut side {
+            receiver.answer(self, yes, now);
+        }
+        self.side = side;
+        self.close_if_ended();
+    }
+
     /// The session gives up on the device (it sends far more than it
     /// takes): it is told to stop.
     pub(super) fn give_up(&mut self, reason: impl Into<String>) {
@@ -580,11 +681,13 @@ impl Transfer {
         self.status.state.ended()
     }
 
-    /// A file refused or skipped (ZMODEM); the list stays short.
+    /// A file refused or skipped (ZMODEM): each one counted, the list of
+    /// them kept short.
     fn skip(&mut self, what: String) {
         if self.status.skipped.len() < 100 {
             self.status.skipped.push(what);
         }
+        self.status.files_skipped = self.status.files_skipped.saturating_add(1);
         self.changed = true;
     }
 
@@ -618,6 +721,8 @@ impl Transfer {
     fn end(&mut self, state: TransferState) {
         if !self.ended() {
             self.status.state = state;
+            // Nothing is asked of an ended transfer.
+            self.status.question = None;
             self.changed = true;
         }
     }

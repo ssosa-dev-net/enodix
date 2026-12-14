@@ -22,7 +22,10 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{crc16, create_new, seconds, SendFile, Transfer, TransferDirection, TransferState};
+use super::{
+    crc16, create_new, seconds, Announced, ReceiveLimits, SendFile, Transfer, TransferDirection,
+    TransferQuestion, TransferState, MAX_RECEIVE_FILES,
+};
 
 const ZPAD: u8 = b'*';
 const ZDLE: u8 = 0x18;
@@ -85,8 +88,6 @@ const CANCEL_RUN: usize = 5;
 /// (19 bytes more), must fit the 255 bytes of a name on every system;
 /// a longer one is skipped, not the batch failed.
 const MAX_NAME: usize = 255 - 19;
-/// The most files one transfer takes.
-const MAX_FILES: usize = 10_000;
 /// How long a receiver waits for the sender's closing "OO".
 const OVER_AND_OUT: Duration = Duration::from_secs(1);
 /// How many times a sender says ZFIN before taking the batch as done.
@@ -1286,6 +1287,10 @@ enum ReceivePhase {
     File,
     /// ZFIN answered; waiting for the sender's "OO".
     Closing { said: u8 },
+    /// A file offered and held while the user is asked
+    /// ([`TransferQuestion`]), since then: the device is kept offering it
+    /// (ZRINIT, to which `sz` says its ZFILE again).
+    Asking { since: Instant },
 }
 
 pub(super) struct Receiver {
@@ -1302,6 +1307,19 @@ pub(super) struct Receiver {
     /// The ZFILE subpacket, once in.
     tries: u32,
     asking_since: Instant,
+    /// The limits as they stand, raised by each yes (#351).
+    limits: ReceiveLimits,
+    /// What each yes adds: the limits first asked for (files; bytes beside
+    /// the larger file's own).
+    more_files: usize,
+    more_bytes: u64,
+    /// The bytes written in this transfer, towards `limits.bytes`.
+    taken: u64,
+    /// The file cut short passed the total: its part file goes, resume or
+    /// not.
+    over_total: bool,
+    /// The ZFILE subpacket of the file held while the user is asked.
+    held: Vec<u8>,
 }
 
 impl Drop for Receiver {
@@ -1311,7 +1329,11 @@ impl Drop for Receiver {
 }
 
 impl Receiver {
-    pub(super) fn new(folder: PathBuf, resume: bool) -> Self {
+    pub(super) fn new(folder: PathBuf, resume: bool, limits: ReceiveLimits) -> Self {
+        let limits = ReceiveLimits {
+            files: limits.files.clamp(1, MAX_RECEIVE_FILES),
+            ..limits
+        };
         Self {
             folder,
             resume,
@@ -1321,7 +1343,18 @@ impl Receiver {
             reading: None,
             tries: 0,
             asking_since: Instant::now(),
+            limits,
+            more_files: limits.files,
+            more_bytes: limits.bytes,
+            taken: 0,
+            over_total: false,
+            held: Vec::new(),
         }
+    }
+
+    /// The limits as they stand.
+    pub(super) fn limits(&self) -> ReceiveLimits {
+        self.limits
     }
 
     #[cfg(test)]
@@ -1412,6 +1445,12 @@ impl Receiver {
                     let reason = format!("the device ended the transfer during {}", file.name);
                     return transfer.fail(reason);
                 }
+                if matches!(self.phase, ReceivePhase::Asking { .. }) {
+                    // The device gave up on the file held: so is the question.
+                    self.held = Vec::new();
+                    transfer.status.question = None;
+                    transfer.changed = true;
+                }
                 transfer.send(&hex_header(Header::at(ZFIN, 0)));
                 self.phase = ReceivePhase::Closing { said: 0 };
                 transfer.deadline = now + OVER_AND_OUT.min(transfer.timeouts.reply);
@@ -1460,15 +1499,22 @@ impl Receiver {
         if !matches!(self.phase, ReceivePhase::Init) {
             return;
         }
-        if transfer.status.files_done + transfer.status.skipped.len() >= MAX_FILES {
-            return transfer.fail(format!("the device sent more than {MAX_FILES} files"));
+        let counted = transfer
+            .status
+            .files_done
+            .saturating_add(transfer.status.files_skipped);
+        if counted >= MAX_RECEIVE_FILES {
+            return transfer.fail(format!(
+                "the device sent more than {MAX_RECEIVE_FILES} files"
+            ));
         }
         let name_end = info
             .iter()
             .position(|&byte| byte == 0)
             .unwrap_or(info.len());
         let given = &info[..name_end];
-        // `size mtime-octal ...`: the first two numbers.
+        // `size mtime-octal mode-octal serial files-left bytes-left`, as
+        // lrzsz writes it; a sender may stop after any of them.
         let rest = info.get(name_end + 1..).unwrap_or_default();
         fn number(from: &[u8], radix: u32, longest: usize) -> (Option<u64>, &[u8]) {
             let from = &from[from.iter().take_while(|byte| **byte == b' ').count()..];
@@ -1482,8 +1528,32 @@ impl Receiver {
             (value, &from[digits..])
         }
         let (size, rest) = number(rest, 10, 20);
-        let (modified, _) = number(rest, 8, 22);
+        let (modified, rest) = number(rest, 8, 22);
+        let (_mode, rest) = number(rest, 8, 22);
+        let (_serial, rest) = number(rest, 10, 20);
+        let (files_left, rest) = number(rest, 10, 20);
+        let (bytes_left, _) = number(rest, 10, 20);
         let modified = modified.unwrap_or(0);
+        if let (Some(files), Some(bytes)) = (files_left, bytes_left) {
+            // What it says it holds, counting what is through: shown, never
+            // trusted (each file is checked as it comes).
+            let announced = Announced {
+                files: (counted as u64).saturating_add(files),
+                bytes: transfer.status.bytes.saturating_add(bytes),
+            };
+            if transfer.status.announced != Some(announced) {
+                transfer.status.announced = Some(announced);
+                transfer.changed = true;
+            }
+        }
+        if counted >= self.limits.files {
+            return self.hold(
+                transfer,
+                info,
+                TransferQuestion::MoreFiles { files: counted },
+                now,
+            );
+        }
         let name = match checked_name(given) {
             Ok(name) => name,
             Err(reason) => {
@@ -1492,11 +1562,35 @@ impl Receiver {
                     .take(80)
                     .flat_map(char::escape_default)
                     .collect();
-                transfer.skip(format!("\"{shown}\": {reason}"));
-                transfer.send(&hex_header(Header::at(ZSKIP, 0)));
-                return;
+                return self.refuse(transfer, format!("\"{shown}\": {reason}"), now);
             }
         };
+        if size.is_some_and(|size| size > u64::from(u32::MAX)) {
+            let reason = format!("{name}: larger than the 4 GiB ZMODEM can send");
+            return self.refuse(transfer, reason, now);
+        }
+        let left = self.limits.bytes.saturating_sub(self.taken);
+        if let Some(size) = size.filter(|size| *size > left) {
+            let question = TransferQuestion::Larger {
+                file: name,
+                size,
+                left,
+            };
+            return self.hold(transfer, info, question, now);
+        }
+        // Room for it on the disk, as the TFTP server asks: its stated size
+        // (or all that is left of the total) and the room kept free.
+        let needed = size.unwrap_or(left).saturating_add(self.limits.keep_free);
+        if let Some(free) = crate::serve::names::free_space(&self.folder) {
+            if free < needed {
+                let reason = format!(
+                    "{name}: not enough free space ({free} bytes free, {needed} needed with \
+                     the {} kept free)",
+                    self.limits.keep_free
+                );
+                return self.refuse(transfer, reason, now);
+            }
+        }
         let incoming = match Incoming::open(&self.folder, &name, (size, modified), self.resume) {
             Ok(incoming) => incoming,
             Err(error) => {
@@ -1523,9 +1617,24 @@ impl Receiver {
         let Some(file) = &mut self.current else {
             return;
         };
+        let taken = self
+            .taken
+            .checked_add(data.len() as u64)
+            .filter(|taken| *taken <= self.limits.bytes);
+        let Some(taken) = taken else {
+            // Past the total: the transfer ends, and what it wrote of the
+            // file goes, resume or not.
+            self.over_total = true;
+            let reason = format!(
+                "the device sent more than the {} bytes this receive takes; {} is not kept",
+                self.limits.bytes, file.name
+            );
+            return transfer.fail(reason);
+        };
         if let Err(reason) = file.write(data) {
             return transfer.fail(reason);
         }
+        self.taken = taken;
         self.tries = 0;
         transfer.status.blocks += 1;
         transfer.status.file_bytes = file.written;
@@ -1546,6 +1655,28 @@ impl Receiver {
         let Some(file) = self.current.take() else {
             return;
         };
+        if let Some(size) = file.size.filter(|size| file.written < *size) {
+            // Short of the size it said: never saved as if whole. Kept as
+            // its part file to go on with when the user said so, else
+            // removed; the batch goes on.
+            let (name, written) = (file.name.clone(), file.written);
+            let what = match self.set_aside(file) {
+                Some(kept) => {
+                    transfer.status.kept.push(kept);
+                    "kept as a part file to go on with"
+                }
+                None => "not kept",
+            };
+            transfer.skip(format!(
+                "{name}: shorter than the device said ({written} of {size} bytes); {what}"
+            ));
+            transfer.status.file = None;
+            transfer.status.file_size = None;
+            transfer.status.file_bytes = 0;
+            self.phase = ReceivePhase::Init;
+            self.asking_since = now;
+            return self.ask(transfer, now);
+        }
         match file.finish(&self.folder) {
             Ok(path) => {
                 transfer.status.saved.push(path);
@@ -1586,6 +1717,16 @@ impl Receiver {
     pub(super) fn timed_out(&mut self, transfer: &mut Transfer, now: Instant) {
         match self.phase {
             ReceivePhase::Closing { .. } => transfer.end(TransferState::Done),
+            ReceivePhase::Asking { since } => {
+                if now >= since + transfer.timeouts.start {
+                    transfer.fail(format!(
+                        "no answer within {}; the transfer stopped",
+                        seconds(transfer.timeouts.start)
+                    ));
+                } else {
+                    self.keep_offering(transfer, since, now);
+                }
+            }
             ReceivePhase::Init => {
                 if now >= self.asking_since + transfer.timeouts.start {
                     let what = if transfer.status.files_done > 0 {
@@ -1620,6 +1761,13 @@ impl Receiver {
     /// holds anything), otherwise removed.
     pub(super) fn discard_unfinished(&mut self) -> Option<PathBuf> {
         let file = self.current.take()?;
+        self.set_aside(file)
+    }
+
+    /// Closes a file not finished: its part file kept to go on with if the
+    /// user said so, it holds anything and did not pass the total;
+    /// otherwise removed.
+    fn set_aside(&self, file: Incoming) -> Option<PathBuf> {
         let Incoming {
             part,
             file,
@@ -1628,21 +1776,97 @@ impl Receiver {
         } = file;
         let _ = file.sync_all();
         drop(file);
-        if self.resume && written > 0 {
+        if self.resume && written > 0 && !self.over_total {
             Some(part)
         } else {
             let _ = fs::remove_file(&part);
             None
         }
     }
+
+    /// A file refused before it is made (its name, its size, no room for
+    /// it): counted as skipped, and the device told to go on to the next.
+    fn refuse(&mut self, transfer: &mut Transfer, reason: String, now: Instant) {
+        transfer.skip(reason);
+        transfer.send(&hex_header(Header::at(ZSKIP, 0)));
+        self.asking_since = now;
+        transfer.deadline = now + transfer.timeouts.reply;
+    }
+
+    /// Holds the file offered (`info`, its ZFILE subpacket) and asks the
+    /// user `question` (#351).
+    fn hold(
+        &mut self,
+        transfer: &mut Transfer,
+        info: &[u8],
+        question: TransferQuestion,
+        now: Instant,
+    ) {
+        self.held = info.to_vec();
+        self.phase = ReceivePhase::Asking { since: now };
+        transfer.status.question = Some(question);
+        transfer.changed = true;
+        transfer.deadline = now + REQUEST_INTERVAL.min(transfer.timeouts.reply);
+    }
+
+    /// While asking: ZRINIT again, to which `sz` offers its file again (it
+    /// gives up after ten seconds of silence).
+    fn keep_offering(&mut self, transfer: &mut Transfer, since: Instant, now: Instant) {
+        transfer.send(&Self::zrinit());
+        transfer.deadline = (now + REQUEST_INTERVAL.min(transfer.timeouts.reply))
+            .min(since + transfer.timeouts.start);
+    }
+
+    /// The user's answer to the question asked (#351).
+    pub(super) fn answer(&mut self, transfer: &mut Transfer, yes: bool, now: Instant) {
+        if !matches!(self.phase, ReceivePhase::Asking { .. }) {
+            return;
+        }
+        let Some(question) = transfer.status.question.take() else {
+            return;
+        };
+        let info = std::mem::take(&mut self.held);
+        transfer.changed = true;
+        self.phase = ReceivePhase::Init;
+        self.asking_since = now;
+        match (question, yes) {
+            (TransferQuestion::MoreFiles { .. }, true) => {
+                self.limits.files = self
+                    .limits
+                    .files
+                    .saturating_add(self.more_files)
+                    .min(MAX_RECEIVE_FILES);
+                transfer.status.limits = Some(self.limits);
+                self.file(transfer, &info, now);
+            }
+            (TransferQuestion::MoreFiles { .. }, false) => {
+                transfer.output.extend(super::cancel_sequence());
+                transfer.end(TransferState::Cancelled { by_device: false });
+            }
+            (TransferQuestion::Larger { size, .. }, true) => {
+                // It, and as much again as first allowed.
+                self.limits.bytes = self
+                    .taken
+                    .saturating_add(size)
+                    .saturating_add(self.more_bytes)
+                    .max(self.limits.bytes);
+                transfer.status.limits = Some(self.limits);
+                self.file(transfer, &info, now);
+            }
+            (TransferQuestion::Larger { file, size, .. }, false) => {
+                let reason = format!("{file}: {size} bytes, more than you agreed to take");
+                self.refuse(transfer, reason, now);
+            }
+        }
+    }
 }
 
 /// A name the device gave, if it is a plain file name: it must stay in the
-/// chosen folder and be a name every system takes as it is. Refused: an
-/// empty name, `.` and `..`, any `/` or `\` (so no absolute path and no
-/// folders), a drive or stream `:`, control characters and `<>"|?*`, a
-/// name ending in a dot or a blank (Windows drops them), Windows' device
-/// names (`NUL.txt`, `COM3`), and names over 255 bytes.
+/// chosen folder and be a name every system takes as it is, by the one
+/// rule for a name a device gives ([`crate::names::plain_file_name`], the
+/// TFTP server's and the Files tab's too, #351), no longer than
+/// [`MAX_NAME`] bytes, UTF-8, and not one of this receive's own part files
+/// (`.<name>.<key>.part`, which a resume would go on with).
 pub(super) fn checked_name(given: &[u8]) -> Result<String, &'static str> {
     if given.is_empty() {
         return Err("no name");
@@ -1653,73 +1877,11 @@ pub(super) fn checked_name(given: &[u8]) -> Result<String, &'static str> {
     let Ok(name) = std::str::from_utf8(given) else {
         return Err("a name that is not UTF-8");
     };
-    if name == "." || name == ".." {
-        return Err("not a file name");
-    }
-    if name.contains(['/', '\\']) {
-        return Err("a path, not a plain file name");
-    }
-    if name.contains(':') {
-        return Err("a drive or a stream, not a plain file name");
-    }
-    if name
-        .chars()
-        .any(|char| char.is_control() || "<>\"|?*".contains(char))
-    {
-        return Err("characters a file name cannot have");
-    }
-    if name.chars().any(invisible) {
-        return Err("invisible characters (such as one that turns text right to left)");
-    }
-    if name.ends_with(['.', ' ']) || name.starts_with(' ') {
-        return Err("a name that starts with a blank or ends in a dot or blank");
-    }
-    let stem = name.split('.').next().unwrap_or_default().trim_end();
-    let upper = stem.to_uppercase();
-    let reserved = matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
-    ) || ((upper.starts_with("COM") || upper.starts_with("LPT"))
-        && upper.chars().count() == 4
-        && upper
-            .chars()
-            .nth(3)
-            .is_some_and(|last| matches!(last, '0'..='9' | '¹' | '²' | '³')));
-    if reserved {
-        return Err("a device name on Windows");
+    crate::names::plain_file_name(name)?;
+    if name.starts_with('.') && name.to_ascii_lowercase().ends_with(".part") {
+        return Err("a name this app keeps for a file cut short");
     }
     Ok(name.to_string())
-}
-
-/// Unicode's format characters (category Cf: the direction overrides and
-/// isolates, zero-width ones, the byte order mark, tags) and the line and
-/// paragraph separators: a name holding one can show as another name
-/// (`exe.txt` written right to left).
-fn invisible(char: char) -> bool {
-    matches!(
-        u32::from(char),
-        0x00AD
-            | 0x0600..=0x0605
-            | 0x061C
-            | 0x06DD
-            | 0x070F
-            | 0x0890..=0x0891
-            | 0x08E2
-            | 0x180E
-            | 0x200B..=0x200F
-            | 0x2028..=0x202E
-            | 0x2060..=0x2064
-            | 0x2066..=0x206F
-            | 0xFEFF
-            | 0xFFF9..=0xFFFB
-            | 0x110BD
-            | 0x110CD
-            | 0x13430..=0x1343F
-            | 0x1BCA0..=0x1BCA3
-            | 0x1D173..=0x1D17A
-            | 0xE0001
-            | 0xE0020..=0xE007F
-    )
 }
 
 #[cfg(test)]
@@ -1964,6 +2126,17 @@ mod tests {
             "iso\u{2066}late.txt",
             "line\u{2028}break.txt",
             "tag\u{E0041}.txt",
+            // Blank fillers and variation selectors, as the TFTP server
+            // refuses them (#351).
+            "\u{3164}",
+            "\u{2800}.txt",
+            "a\u{115F}\u{1160}.txt",
+            "\u{FFA0}",
+            "emoji\u{FE0F}.txt",
+            "\u{0600}a.txt",
+            // This receive's own part files.
+            ".image.bin.0123abcd.part",
+            ".x.PART",
         ] {
             assert!(checked_name(name.as_bytes()).is_err(), "{name:?}");
         }
@@ -1992,6 +2165,7 @@ mod tests {
                 retries: 3,
             },
             resume,
+            limits: super::ReceiveLimits::default(),
         })
         .unwrap();
         transfer.start(Instant::now());

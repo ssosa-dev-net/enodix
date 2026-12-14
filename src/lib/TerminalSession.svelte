@@ -60,6 +60,7 @@
   import StepsConfirm from "./StepsConfirm.svelte";
   import ModemTransfer from "./ModemTransfer.svelte";
   import {
+    answerTransfer,
     cancelTransfer,
     followTransfers,
     followZmodemOffers,
@@ -71,6 +72,7 @@
     baseName,
     type ModemProtocol,
     type TransferAction,
+    type TransferQuestion,
     type TransferStatus,
   } from "./modem";
   import { sizeText } from "./files";
@@ -688,6 +690,20 @@
     xterm?.focus();
   }
 
+  /** The user's answer to what the ZMODEM receive asks (#351). */
+  function answerQuestion(yes: boolean) {
+    const id = session?.id;
+    if (id !== undefined) void answerTransfer(id, yes).catch(() => {});
+    xterm?.focus();
+  }
+
+  /** What a ZMODEM receive asks, in words. */
+  function questionText(question: TransferQuestion): string {
+    if (question.kind === "moreFiles")
+      return `The device has sent ${question.files} files (skipped ones counted), as many as this receive takes without asking. Take more?`;
+    return `The device says ${question.file} is ${sizeText(question.size)}, more than the ${sizeText(question.left)} left of what this receive takes. Take it?`;
+  }
+
   /** What the progress bar says of the transfer. */
   function transferText(status: TransferStatus): string {
     const verb = status.direction === "send" ? "Sending" : "Receiving";
@@ -701,9 +717,12 @@
       case "running": {
         const of =
           status.fileSize === null ? "" : ` of ${sizeText(status.fileSize)}`;
+        // Receiving: the count the device announced, if it did (#351).
+        const total = status.filesTotal ?? status.announced?.files ?? null;
+        const done = status.filesDone + (status.filesSkipped ?? 0);
         const count =
-          status.filesTotal !== null && status.filesTotal > 1
-            ? ` (file ${Math.min(status.filesDone + 1, status.filesTotal)} of ${status.filesTotal})`
+          total !== null && total > 1
+            ? ` (file ${Math.min(done + 1, total)} of ${total})`
             : "";
         return `${verb} ${file}${count} with ${how}: ${sizeText(status.fileBytes)}${of}`;
       }
@@ -720,17 +739,30 @@
       }
       case "cancelled":
         return status.state.byDevice
-          ? `${how}: the device cancelled the transfer${keptText(status)}`
-          : `${how}: transfer cancelled${keptText(status)}`;
+          ? `${how}: the device cancelled the transfer${receivedText(status)}${skippedText(status)}${keptText(status)}`
+          : `${how}: transfer cancelled${receivedText(status)}${skippedText(status)}${keptText(status)}`;
       case "failed":
         return `${how}: ${status.state.reason}${skippedText(status)}${keptText(status)}`;
     }
   }
 
-  /** The files a ZMODEM transfer refused or the device skipped. */
+  /** The files received before a transfer stopped, if any. */
+  function receivedText(status: TransferStatus): string {
+    const saved = status.saved ?? [];
+    return saved.length === 0
+      ? ""
+      : `; received ${saved.map(baseName).join(", ")}`;
+  }
+
+  /** The files a ZMODEM transfer refused or the device skipped: how many
+   * (#351), and the first ones with why. */
   function skippedText(status: TransferStatus): string {
     const skipped = status.skipped ?? [];
-    return skipped.length === 0 ? "" : `; skipped ${skipped.join("; ")}`;
+    const count = Math.max(status.filesSkipped ?? 0, skipped.length);
+    if (count === 0) return "";
+    const more =
+      count > skipped.length ? `; and ${count - skipped.length} more` : "";
+    return `; skipped ${count === 1 ? "1 file" : `${count} files`}: ${skipped.join("; ")}${more}`;
   }
 
   /** The part files a ZMODEM receive kept to go on with. */
@@ -2865,6 +2897,25 @@
           >{zmodemOffer === "receive" ? "Receive…" : "Send…"}</button
         >
         <button data-zmodem-refuse onclick={refuseOffer}>Refuse</button>
+      </div>
+    {/if}
+    {#if transfer?.question && transferRunning}
+      <div
+        class="transfer question"
+        role="alert"
+        data-transfer-question={transfer.question.kind}
+      >
+        <span class="reason">{questionText(transfer.question)}</span>
+        <button data-transfer-answer="yes" onclick={() => answerQuestion(true)}
+          >{transfer.question.kind === "moreFiles"
+            ? "Take more"
+            : "Take it"}</button
+        >
+        <button data-transfer-answer="no" onclick={() => answerQuestion(false)}
+          >{transfer.question.kind === "moreFiles"
+            ? "Stop here"
+            : "Skip it"}</button
+        >
       </div>
     {/if}
     {#if transfer}

@@ -3126,6 +3126,37 @@ describe("a ZMODEM offer (#135)", () => {
     ).toEqual([expect.objectContaining({ args: { id: ID } })]);
   });
 
+  test("its receive says what it takes, and sends those limits (#351)", async () => {
+    shell.answer("plugin:dialog|open", () => "C:\\inbox");
+    const tab = await openTab();
+    await tab.connect();
+    await shell.emit("session-zmodem-offer", { id: ID, direction: "receive" });
+    await settle();
+    offer()!.querySelector<HTMLButtonElement>("[data-zmodem-accept]")!.click();
+    await settle();
+    expect(form()!.querySelector("[data-modem-limits]")?.textContent).toContain(
+      "100 files and 1.0 GiB",
+    );
+    form()!.querySelector<HTMLButtonElement>("[data-modem-choose]")!.click();
+    await settle();
+    form()!.querySelector<HTMLButtonElement>("[data-modem=start]")!.click();
+    await settle();
+    expect(shell.called("session_transfer_start")).toEqual([
+      {
+        command: "session_transfer_start",
+        args: {
+          id: ID,
+          request: {
+            protocol: "zmodem",
+            action: { kind: "receive", path: "C:\\inbox" },
+            resume: false,
+            limits: { bytes: 1024 * 1024 * 1024, files: 100 },
+          },
+        },
+      },
+    ]);
+  });
+
   test("closed by itself (the program is over), the bar goes", async () => {
     const tab = await openTab();
     await tab.connect();
@@ -3143,6 +3174,93 @@ describe("a ZMODEM offer (#135)", () => {
     expect(
       shell.calls.filter((call) => call.command === "session_zmodem_refuse"),
     ).toEqual([]);
+  });
+});
+
+// A ZMODEM receive that reached its limits asks before more (#351): the
+// question holds the device's next file; the answer goes to the core.
+describe("a ZMODEM receive's question", () => {
+  const status = (extra: Record<string, unknown>) => ({
+    direction: "receive",
+    protocol: "zmodem",
+    state: { kind: "running" },
+    file: null,
+    fileBytes: 0,
+    fileSize: null,
+    filesDone: 1,
+    filesTotal: null,
+    bytes: 10,
+    blocks: 1,
+    retries: 0,
+    saved: ["C:\\inbox\\a.txt"],
+    skipped: ["../b: a path, not a plain file name"],
+    filesSkipped: 1,
+    kept: [],
+    limits: { bytes: 1024, files: 2, keepFree: 16 },
+    announced: { files: 4, bytes: 40 },
+    question: null,
+    ...extra,
+  });
+  const question = () =>
+    document.querySelector<HTMLElement>("[data-transfer-question]");
+
+  test("is asked with yes and no, and each answer goes to the core", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await shell.emit("session-transfer", {
+      id: ID,
+      status: status({ question: { kind: "moreFiles", files: 2 } }),
+    });
+    await settle();
+    expect(question()?.dataset.transferQuestion).toBe("moreFiles");
+    expect(question()?.textContent).toContain("2 files");
+    question()!
+      .querySelector<HTMLButtonElement>("[data-transfer-answer=yes]")!
+      .click();
+    await settle();
+    expect(shell.called("session_transfer_answer")).toEqual([
+      { command: "session_transfer_answer", args: { id: ID, yes: true } },
+    ]);
+
+    await shell.emit("session-transfer", {
+      id: ID,
+      status: status({
+        question: { kind: "larger", file: "big.bin", size: 4096, left: 1024 },
+      }),
+    });
+    await settle();
+    expect(question()?.dataset.transferQuestion).toBe("larger");
+    expect(question()?.textContent).toContain("big.bin is 4.0 KiB");
+    question()!
+      .querySelector<HTMLButtonElement>("[data-transfer-answer=no]")!
+      .click();
+    await settle();
+    expect(shell.called("session_transfer_answer").at(-1)).toEqual({
+      command: "session_transfer_answer",
+      args: { id: ID, yes: false },
+    });
+
+    // Answered (or ended): the question goes.
+    await shell.emit("session-transfer", { id: ID, status: status({}) });
+    await settle();
+    expect(question()).toBeNull();
+    expect(
+      document.querySelector("[data-transfer-text]")?.textContent,
+    ).toContain("(file 3 of 4)");
+  });
+
+  test("the end counts every skipped file, past those listed", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await shell.emit("session-transfer", {
+      id: ID,
+      status: status({ state: { kind: "done" }, filesSkipped: 130 }),
+    });
+    await settle();
+    const text = document.querySelector("[data-transfer-text]")?.textContent;
+    expect(text).toContain("skipped 130 files: ../b");
+    expect(text).toContain("and 129 more");
+    expect(question()).toBeNull();
   });
 });
 

@@ -83,8 +83,9 @@ pub use login_answer::{
     MAX_TIME as LOGIN_ANSWER_MAX_TIME, SETTLE as LOGIN_ANSWER_SETTLE,
 };
 pub use modem::{
-    ModemProtocol, TransferAction, TransferDirection, TransferError, TransferRequest,
-    TransferState, TransferStatus, TransferTimeouts,
+    Announced, ModemProtocol, ReceiveLimits, TransferAction, TransferDirection, TransferError,
+    TransferQuestion, TransferRequest, TransferState, TransferStatus, TransferTimeouts,
+    DEFAULT_RECEIVE_BYTES, DEFAULT_RECEIVE_FILES, MAX_RECEIVE_FILES,
 };
 pub use origin::{HostOrigin, HostSession, HostWay, ReconnectRefused, Reconnection, TypedLogin};
 use output::Flow;
@@ -3282,6 +3283,14 @@ impl SessionManager {
         self.send(id, Command::CancelTransfer)
     }
 
+    /// Answers the question the ZMODEM receive on session `id` asks
+    /// ([`TransferStatus::question`], #351): `yes` takes more, no stops
+    /// (more files) or skips the file (a larger one). Nothing if it asks
+    /// none.
+    pub fn answer_transfer(&self, id: SessionId, yes: bool) -> Result<(), SessionError> {
+        self.send(id, Command::AnswerTransfer(yes))
+    }
+
     /// Turns down the ZMODEM transfer session `id` offered
     /// ([`SessionEvent::ZmodemOffer`]): the device's `sz` or `rz` is sent
     /// the cancel, so it stops waiting, and the next one is offered again.
@@ -3486,6 +3495,8 @@ enum Command {
     },
     /// Stops the transfer running, if any.
     CancelTransfer,
+    /// The user's answer to what the running transfer asks.
+    AnswerTransfer(bool),
     /// Turns down the ZMODEM transfer the device offered: it is sent the
     /// cancel, if an offer is waiting.
     RefuseZmodem,
@@ -3696,6 +3707,7 @@ impl Link {
                 | Command::OpenChannel { .. }
                 | Command::Transfer { .. }
                 | Command::CancelTransfer
+                | Command::AnswerTransfer(_)
                 | Command::RefuseZmodem => {}
             }
         }

@@ -1113,9 +1113,11 @@ sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
 - **File names stay in the folder.** A name the device gives is used only
   if it is a plain file name: one with a folder in it (`/`, `\`, `..`), a
   drive (`C:`), a Windows device name (`NUL`, `COM1`), control characters
-  or `<>:"|?*`, invisible characters (such as one that turns text right to
-  left, so that `exe.pdf` shows), a trailing dot or blank, or more than
-  236 bytes is skipped, and the bar lists it; the other files still
+  or `<>:"|?*`, invisible or blank-looking characters (such as one that
+  turns text right to left, so that `exe.pdf` shows), a leading blank, a
+  trailing dot or blank, or more than 236 bytes is skipped (the TFTP
+  server and the Files tab use the same rule), and the bar lists it; the
+  other files still
   come. A file never replaces one already there: `config.txt` becomes
   `config (2).txt`. A device that asks to run a command on your computer
   (ZMODEM can) has the transfer cancelled.
@@ -1132,6 +1134,21 @@ sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
   again from where it stands, up to 10 times in a row; a device that
   stops for 10 seconds at a time, or does not start within a minute, ends
   it with the reason. **Cancel** sends the device the cancel bytes.
+- **How much a device may write.** A receive takes up to 100 files and
+  1 GiB, then asks under the terminal before it takes more: *Take more* or
+  *Stop here* after 100 files (skipped ones count), *Take it* or *Skip it*
+  for a file the device says is larger than what is left. Each yes allows
+  as much again. The device waits meanwhile; with no answer within a
+  minute the transfer stops. A file is skipped when the disk would not
+  keep 16 MiB free with it. A device that states no size and sends more
+  than the total ends the transfer, and what it sent of that file is
+  removed even with the resume box ticked. When the device names how
+  many files it sends, the bar counts them ("file 3 of 12").
+- **A file shorter than the device said** is never saved under its name
+  as if complete: with the resume box ticked it stays a part file to go
+  on with, otherwise it is removed, and the bar lists it among the
+  skipped files. The bar counts every skipped file, and names the first
+  hundred.
 - **Limits.** Files of up to 4 GiB (ZMODEM's own). Not over telnet or
   raw TCP sessions.
 
