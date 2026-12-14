@@ -347,7 +347,7 @@ impl Reconnection {
                             host: now.host.clone(),
                             name: now.name.clone(),
                             profile: String::new(),
-                            was: was.place.clone(),
+                            was: Some(was.place.clone()),
                             now: now.place.clone(),
                             sends_secret: false,
                             jump_host: now.jump_host,
@@ -356,6 +356,10 @@ impl Reconnection {
                             } else {
                                 way_of(transport_now)
                             },
+                            was_way: None,
+                            profile_changed: false,
+                            was_profile: None,
+                            was_sighted: false,
                         }
                         .to_string()
                     })
@@ -501,11 +505,15 @@ impl Reconnection {
                                     host: now.host.clone(),
                                     name: now.name.clone(),
                                     profile: String::new(),
-                                    was: was.place.clone(),
+                                    was: Some(was.place.clone()),
                                     now: now.place.clone(),
                                     sends_secret: true,
                                     jump_host: false,
                                     way: LoginWay::Ssh,
+                                    was_way: None,
+                                    profile_changed: false,
+                                    was_profile: None,
+                                    was_sighted: false,
                                 })
                             })
                             .filter(|change| {
@@ -741,11 +749,15 @@ impl Profiles<'_> {
         // The first hop is reached through its proxy (#127).
         let first = self.workspace().first_hop(host);
         let via = first.proxy_route().map(|proxy| proxy.to_string());
+        // Telnet over TLS turned off is another place (#343): the
+        // automatic reconnect never goes on in clear.
+        let tls = transport == Transport::Telnet && host.settings.telnet_tls.value;
         let one = |host: &ResolvedHost, port: u16, jump_host: bool| Reached {
             host: host.host.id.clone(),
             name: host.host.name.clone(),
             place: LoginPlace::new(host.host.address.trim(), host.port_or(port))
-                .through(via.clone().filter(|_| host.host.id == first.host.id)),
+                .through(via.clone().filter(|_| host.host.id == first.host.id))
+                .with_tls(tls && !jump_host),
             jump_host,
         };
         let mut reached = vec![one(host, port, false)];

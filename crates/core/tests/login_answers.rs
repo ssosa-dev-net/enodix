@@ -19,8 +19,9 @@ use enodix_core::credentials::{
 };
 use enodix_core::logging::LogFolder;
 use enodix_core::session::{
-    CloseReason, HostWay, LoginAnswered, OpenOptions, OutputOptions, SessionEvent, SessionEvents,
-    SessionId, SessionManager, SessionState, TerminalSize, LOGIN_ANSWER_SETTLE,
+    CloseReason, HostWay, LoginAnswered, OpenOptions, OutputOptions, ReconnectRefused,
+    Reconnection, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
+    TerminalSize, LOGIN_ANSWER_SETTLE,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use support::serial::{VirtualDevice, VirtualSerialPorts};
@@ -425,6 +426,147 @@ async fn a_stored_password_does_not_follow_a_moved_telnet_host() {
     connected(&mut events).await;
     shown_until(&mut events, TELNET_PROMPT).await;
     assert_eq!(new.logins(), vec![login()]);
+}
+
+/// #343, case 3: a host only ever logged in to over SSH has no telnet
+/// place, yet a change to telnet with its login answered is no first
+/// login: the password would go in clear, so it waits for the yes, at
+/// the same address as at a new one.
+#[tokio::test]
+async fn a_host_logged_in_to_over_ssh_asks_before_its_password_is_answered_over_telnet() {
+    let device = TestTelnetServer::start().await;
+    let mut lab = Lab::new(&[(
+        "r1.yaml",
+        "address: 127.0.0.1\ncredential_profile: lab\n".to_owned(),
+    )]);
+    let manager = support::manager();
+    let r1 = HostId::new("r1.yaml");
+    // The SSH login is kept where it went.
+    lab.profiles().profile_target(&r1).unwrap();
+    let scope = lab.workspace.credential_scope();
+    assert!(lab.places.last(&scope, &r1).is_some());
+
+    // A pulled change: telnet, the login answered, same address.
+    lab.rewrite("r1.yaml", &telnet_host(device.port(), ANSWER));
+    let expected = format!(
+        "r1 was over SSH at 127.0.0.1 port 22 and is now over telnet at 127.0.0.1 port {}",
+        device.port()
+    );
+    let changes = match lab.profiles().login(&r1).unwrap() {
+        HostLogin::Moved(changes) => changes,
+        other => panic!("expected the change of way to be said, got {other:?}"),
+    };
+    assert_eq!(changes.changes.len(), 1);
+    assert_eq!(changes.changes[0].to_string(), expected);
+    assert_eq!(changes.changes[0].way, LoginWay::Telnet);
+    assert_eq!(changes.changes[0].was_way, Some(LoginWay::Ssh));
+    match lab.profiles().host_session(&r1, HostWay::Telnet) {
+        Err(ProfileError::AddressChanged(refused)) => {
+            assert!(refused.to_string().starts_with(&expected), "{refused}");
+        }
+        other => panic!("expected the change of way to be refused, got {other:?}"),
+    }
+    assert!(device.logins().is_empty());
+
+    // The yes: answered over telnet from now on, and asked no more.
+    lab.profiles()
+        .accept_address(&r1, &changes.changes)
+        .unwrap();
+    assert_eq!(lab.profiles().login(&r1).unwrap(), HostLogin::Telnet);
+    let (_id, mut events) = lab.open(&manager, "r1.yaml", HostWay::Telnet);
+    connected(&mut events).await;
+    shown_until(&mut events, TELNET_PROMPT).await;
+    assert_eq!(device.logins(), vec![login()]);
+}
+
+/// #343, case 3 with another address: no telnet place to compare with,
+/// the SSH one says where the login went.
+#[test]
+fn a_host_moved_to_telnet_at_a_new_address_asks_with_both_places() {
+    let mut lab = Lab::new(&[(
+        "r1.yaml",
+        "address: 192.0.2.1\ncredential_profile: lab\nplatform: ios\nenter_enable: true\n"
+            .to_owned(),
+    )]);
+    let r1 = HostId::new("r1.yaml");
+    lab.profiles().profile_target(&r1).unwrap();
+    lab.rewrite(
+        "r1.yaml",
+        "address: 198.51.100.7\nprotocol: telnet\nanswer_login: true\ncredential_profile: lab\nplatform: ios\nenter_enable: true\n",
+    );
+    match lab.profiles().host_session(&r1, HostWay::Telnet) {
+        Err(ProfileError::AddressChanged(refused)) => assert_eq!(
+            refused.changes[0].to_string(),
+            "r1 was over SSH at 192.0.2.1 port 22 and is now over telnet at 198.51.100.7 port 23"
+        ),
+        other => panic!("expected the change to be refused, got {other:?}"),
+    }
+}
+
+/// #343, case 4: telnet over TLS on an explicit port turned off keeps
+/// address and port, and still asks; the automatic reconnect stops; TLS
+/// turned back on asks nothing.
+#[test]
+fn turning_telnet_tls_off_asks_whatever_the_port() {
+    let tls = |on: bool| {
+        format!(
+            "address: 127.0.0.1\nport: 2992\nprotocol: telnet\ntelnet_tls: {on}\ncredential_profile: lab\n{ANSWER}"
+        )
+    };
+    let mut lab = Lab::new(&[("r1.yaml", tls(true))]);
+    let r1 = HostId::new("r1.yaml");
+    let session = lab.profiles().host_session(&r1, HostWay::Telnet).unwrap();
+    let origin = session.origin;
+    let scope = lab.workspace.credential_scope();
+    assert!(lab
+        .places
+        .last_by(&scope, &r1, LoginWay::Telnet)
+        .is_some_and(|place| place.tls && place.port == 2992));
+
+    lab.rewrite("r1.yaml", &tls(false));
+    let expected = "r1 was 127.0.0.1 port 2992 over TLS and is now 127.0.0.1 port 2992 in clear";
+    match lab.profiles().login(&r1).unwrap() {
+        HostLogin::Moved(changes) => assert_eq!(changes.changes[0].to_string(), expected),
+        other => panic!("expected TLS turned off to be said, got {other:?}"),
+    }
+    assert!(matches!(
+        lab.profiles().host_session(&r1, HostWay::Telnet),
+        Err(ProfileError::AddressChanged(_))
+    ));
+    // The automatic reconnect after a live reload never goes on in clear.
+    let refused = Reconnection::work_out_automatically(&origin, Some(&lab.profiles()))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(refused, ReconnectRefused::AddressChanged { .. }),
+        "{refused:?}"
+    );
+
+    // Back to TLS: nothing to ask.
+    lab.rewrite("r1.yaml", &tls(true));
+    assert_eq!(lab.profiles().login(&r1).unwrap(), HostLogin::Telnet);
+}
+
+/// A telnet login kept in clear (or before #343) that turns TLS on is no
+/// reason to ask: it is kept over TLS from then on.
+#[test]
+fn turning_telnet_tls_on_asks_nothing() {
+    let host = |extra: &str| {
+        format!(
+            "address: 127.0.0.1\nport: 2992\nprotocol: telnet\ncredential_profile: lab\n{ANSWER}{extra}"
+        )
+    };
+    let mut lab = Lab::new(&[("r1.yaml", host(""))]);
+    let r1 = HostId::new("r1.yaml");
+    lab.profiles().host_session(&r1, HostWay::Telnet).unwrap();
+    lab.rewrite("r1.yaml", &host("telnet_tls: true\n"));
+    assert_eq!(lab.profiles().login(&r1).unwrap(), HostLogin::Telnet);
+    lab.profiles().host_session(&r1, HostWay::Telnet).unwrap();
+    let scope = lab.workspace.credential_scope();
+    assert!(lab
+        .places
+        .last_by(&scope, &r1, LoginWay::Telnet)
+        .is_some_and(|place| place.tls));
 }
 
 fn serial_manager(ports: &VirtualSerialPorts) -> SessionManager {

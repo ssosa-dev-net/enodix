@@ -194,11 +194,13 @@ class Logins(BridgeTest):
             f"[127.0.0.1]:{port} {self.server.device_key}\n", encoding="utf-8"
         )
         self.workspace.write("devices/new.yaml", "address: 192.0.2.44\n")
+        # Written before the first load: a host file added after it would be
+        # new to this computer, and its stored login withheld (#343).
+        self.workspace.write("devices/n.yaml", "address: 127.0.0.1\nplatform: ios\n")
         with self.assertLogs("enodix", "WARNING") as logged:
             inventory = self.load("devices/r-pass.yaml", "devices/new.yaml")
         trusted = inventory.hosts["devices/r-pass.yaml"]
         self.assertTrue(trusted["enodix"]["host_key_checked"])
-        self.workspace.write("devices/n.yaml", "address: 127.0.0.1\nplatform: ios\n")
         napalm_host = self.load("devices/n.yaml").hosts["devices/n.yaml"]
         for library, host in (("netmiko", trusted), ("napalm", napalm_host)):
             extras = host.get_connection_parameters(library).extras or {}

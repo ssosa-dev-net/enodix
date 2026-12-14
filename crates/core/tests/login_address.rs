@@ -5,7 +5,9 @@
 //! host-key card says the host moved, a job skips such a host, the
 //! automatic reconnect stops when the address changed while it waited, and
 //! a workspace identifier seen at a new folder may use the stored profiles
-//! only after the user's yes.
+//! only after the user's yes. Since #343 a stored login is bound to its
+//! profile and way too, and a host file this computer has not seen waits
+//! for a yes like a moved one.
 
 mod support;
 
@@ -984,4 +986,389 @@ fn a_typed_reconnect_asks_once_for_the_host_and_a_moved_password_jump_host() {
     };
     assert_eq!(target.port, 2204);
     assert_eq!(target.jump_hosts[0].port, 2203);
+}
+
+/// #343, case 1: another profile on the same host at the same address is
+/// no longer the same login: the new profile's password waits for a yes,
+/// which names both profiles.
+#[tokio::test]
+async fn another_profile_on_the_same_host_waits_for_a_yes() {
+    let device = TestSshServer::start().await;
+    let mut lab = Lab::new(&[("r1.yaml", host(device.port(), "credential_profile: lab\n"))]);
+    lab.password_profile("lab");
+    lab.password_profile("prod");
+    let r1 = host_id("r1.yaml");
+    lab.profiles().profile_target(&r1).unwrap();
+
+    lab.rewrite(
+        "r1.yaml",
+        &host(device.port(), "credential_profile: prod\n"),
+    );
+    let expected = format!(
+        "r1 at 127.0.0.1 port {} logged in with the profile lab and would now be sent the login of the profile prod",
+        device.port()
+    );
+    let changes = match lab.profiles().login(&r1).unwrap() {
+        HostLogin::Moved(changes) => changes,
+        other => panic!("expected the new profile to be said, got {other:?}"),
+    };
+    assert_eq!(changes.changes.len(), 1);
+    assert_eq!(changes.changes[0].to_string(), expected);
+    assert!(changes.changes[0].profile_changed);
+    assert_eq!(changes.changes[0].was_profile.as_deref(), Some("lab"));
+    assert!(said(lab.profiles().profile_target(&r1).unwrap_err()).starts_with(&expected));
+    assert!(lab.profiles().host_profile(&r1).is_err());
+    let manager = support::manager();
+    assert!(lab.profiles().host_session(&r1, PROFILE).is_err());
+    assert_eq!(device.connections(), 0);
+
+    // The name in another case is the same profile: nothing to ask.
+    lab.rewrite("r1.yaml", &host(device.port(), "credential_profile: LAB\n"));
+    assert!(matches!(
+        lab.profiles().login(&r1).unwrap(),
+        HostLogin::Profile { .. }
+    ));
+
+    lab.rewrite(
+        "r1.yaml",
+        &host(device.port(), "credential_profile: prod\n"),
+    );
+    lab.accept(&r1);
+    let (_id, mut events) = lab.open(&manager, "r1.yaml");
+    connected(&mut events).await;
+    assert_eq!(device.connections(), 1);
+    // And going back to lab asks again.
+    lab.rewrite("r1.yaml", &host(device.port(), "credential_profile: lab\n"));
+    assert!(matches!(
+        lab.profiles().login(&r1).unwrap(),
+        HostLogin::Moved(_)
+    ));
+}
+
+/// #343, case 2: a host file this computer has not seen (a pulled
+/// `evil.yaml`, or `r1.yaml` renamed outside the app) does not get a stored
+/// password silently: a connection asks, a job leaves it out with the
+/// reason, the workspace lists it among the logins waiting, and the user's
+/// yes there sends it.
+#[tokio::test]
+async fn a_host_file_never_seen_before_waits_for_a_yes() {
+    let r1 = TestSshServer::start_device("r1").await;
+    let evil = TestSshServer::start_device("evil").await;
+    let device = |server: &TestSshServer, profile: &str| {
+        format!(
+            "address: 127.0.0.1\nport: {}\nplatform: frr\ncredential_profile: {profile}\n",
+            server.port()
+        )
+    };
+    let mut lab = Lab::new(&[
+        ("r1.yaml", device(&r1, "lab")),
+        ("_snippets.yaml", "Show: show hostname\n".into()),
+    ]);
+    lab.password_profile("lab");
+    lab.password_profile("prod");
+    // The workspace as first seen here is taken as it is.
+    assert!(lab.profiles().logins_waiting().unwrap().is_empty());
+    // r1's login is kept where it went.
+    lab.profiles().profile_target(&host_id("r1.yaml")).unwrap();
+
+    lab.rewrite("evil.yaml", &device(&evil, "prod"));
+    let id = host_id("evil.yaml");
+    let expected = format!(
+        "evil at 127.0.0.1 port {} is new on this computer: the login of the profile prod has not gone to it from here before",
+        evil.port()
+    );
+    let changes = match lab.profiles().login(&id).unwrap() {
+        HostLogin::Moved(changes) => changes,
+        other => panic!("expected the new host to be asked about, got {other:?}"),
+    };
+    assert_eq!(changes.changes[0].to_string(), expected);
+    assert_eq!(changes.changes[0].was, None);
+    assert!(said(lab.profiles().host_profile(&id).unwrap_err()).starts_with(&expected));
+
+    // A job leaves it out, with the reason.
+    let step = JobStep::Snippet {
+        name: "Show".into(),
+        answers: Default::default(),
+        carry_on: false,
+    };
+    let target = JobTarget::Folder { path: "".into() };
+    let planned = job::plan(&lab.workspace, &lab.profiles(), &target, &step).unwrap();
+    let ids: Vec<&str> = planned.hosts.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(ids, ["r1.yaml"]);
+    assert!(matches!(
+        planned.skipped[0].reason,
+        SkipReason::AddressChanged { .. }
+    ));
+    assert!(
+        planned.skipped[0].message.contains(&expected),
+        "{}",
+        planned.skipped[0].message
+    );
+    assert_eq!(evil.connections(), 0);
+
+    // r1 renamed outside the app: a new host to this computer too.
+    fs::rename(
+        lab.workspace.root().join("r1.yaml"),
+        lab.workspace.root().join("r01.yaml"),
+    )
+    .unwrap();
+    assert!(lab.workspace.refresh().unwrap());
+    let waiting = lab.profiles().logins_waiting().unwrap();
+    let mut named: Vec<&str> = waiting.iter().map(|change| change.name.as_str()).collect();
+    named.sort_unstable();
+    assert_eq!(named, ["evil", "r01"]);
+
+    // One yes for what was shown: both go on, and nothing waits.
+    let shown: Vec<_> = waiting
+        .iter()
+        .filter(|change| change.name == "evil")
+        .cloned()
+        .collect();
+    let left = lab.profiles().accept_logins(&shown).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].name, "r01");
+    assert!(lab.profiles().accept_logins(&left).unwrap().is_empty());
+    assert!(lab.profiles().logins_waiting().unwrap().is_empty());
+    let manager = support::manager();
+    let (_id, mut events) = lab.open(&manager, "evil.yaml");
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    assert_eq!(evil.connections(), 1);
+}
+
+/// A yes given to the waiting logins keeps only what was shown: a host
+/// moved again (or given another profile) between the list and the click
+/// still waits.
+#[test]
+fn a_yes_to_the_waiting_logins_keeps_only_what_was_shown() {
+    let mut lab = Lab::new(&[("r1.yaml", host(2201, "credential_profile: lab\n"))]);
+    lab.password_profile("lab");
+    lab.password_profile("prod");
+    lab.profiles().logins_waiting().unwrap();
+    lab.rewrite("r9.yaml", &host(2209, "credential_profile: lab\n"));
+    let shown = lab.profiles().logins_waiting().unwrap();
+    assert_eq!(shown.len(), 1);
+    lab.rewrite("r9.yaml", &host(2209, "credential_profile: prod\n"));
+    let left = lab.profiles().accept_logins(&shown).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].profile, "prod");
+    assert!(matches!(
+        lab.profiles().login(&host_id("r9.yaml")).unwrap(),
+        HostLogin::Moved(_)
+    ));
+}
+
+/// Hosts the app itself adds (a new host, an import) are seen as they are:
+/// their first login is kept without asking, unless the file was edited
+/// outside the app meanwhile. A host renamed in the app keeps where its
+/// login went (#343), so its next login asks nothing either.
+#[test]
+fn hosts_the_app_adds_or_renames_are_seen() {
+    let mut lab = Lab::new(&[("r1.yaml", host(2201, "credential_profile: lab\n"))]);
+    lab.password_profile("lab");
+    lab.profiles().profile_target(&host_id("r1.yaml")).unwrap();
+
+    let created = lab.workspace.create_host("", "r2", "127.0.0.1").unwrap();
+    lab.rewrite("r2.yaml", &host(2202, "credential_profile: lab\n"));
+    lab.places
+        .see_hosts(&lab.workspace, std::slice::from_ref(&created))
+        .unwrap();
+    // Edited outside the app before its first login: it asks.
+    let third = lab.workspace.create_host("", "r4", "127.0.0.1").unwrap();
+    lab.places
+        .see_hosts(&lab.workspace, std::slice::from_ref(&third))
+        .unwrap();
+    lab.rewrite("r4.yaml", &host(2204, "credential_profile: lab\n"));
+    assert!(matches!(
+        lab.profiles().login(&third).unwrap(),
+        HostLogin::Moved(_)
+    ));
+    assert!(matches!(
+        lab.profiles().login(&created).unwrap(),
+        HostLogin::Profile { .. }
+    ));
+
+    let moved = lab
+        .workspace
+        .rename_host(&host_id("r1.yaml"), "core-1")
+        .unwrap();
+    let moves: Vec<(HostId, HostId)> = moved
+        .hosts
+        .iter()
+        .map(|host| (host.from.clone(), host.to.clone()))
+        .collect();
+    lab.places.carry_hosts(&lab.workspace, &moves).unwrap();
+    assert!(matches!(
+        lab.profiles().login(&moved.to).unwrap(),
+        HostLogin::Profile { .. }
+    ));
+    // Not carried, the same rename would have asked.
+    let mut fresh = Lab::new(&[("r1.yaml", host(2201, "credential_profile: lab\n"))]);
+    fresh.password_profile("lab");
+    fresh
+        .profiles()
+        .profile_target(&host_id("r1.yaml"))
+        .unwrap();
+    fresh
+        .workspace
+        .rename_host(&host_id("r1.yaml"), "core-1")
+        .unwrap();
+    assert!(fresh.workspace.refresh().is_ok());
+    assert!(matches!(
+        fresh.profiles().login(&host_id("core-1.yaml")).unwrap(),
+        HostLogin::Moved(_)
+    ));
+}
+
+/// Places kept before #343 did not record the profile: the next login
+/// with a stored password asks once, saying so, rather than take the
+/// profile the workspace names now on trust.
+#[test]
+fn a_place_kept_before_profiles_were_recorded_asks_once() {
+    let lab = Lab::new(&[
+        ("r1.yaml", host(2201, "credential_profile: lab\n")),
+        ("r2.yaml", host(2202, "credential_profile: lab\n")),
+    ]);
+    lab.password_profile("lab");
+    let data = lab._temp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let scope = lab.workspace.credential_scope();
+    fs::write(
+        data.join(enodix_core::credentials::LOGIN_PLACES_FILE),
+        format!(
+            r#"{{"hosts":[{{"workspace":{scope:?},"host":"r1.yaml","address":"127.0.0.1","port":2201}}],"folders":[]}}"#
+        ),
+    )
+    .unwrap();
+    let places = LoginPlaces::in_data_folder(&data);
+    let profiles = || Profiles::new(&lab.store, &lab.workspace).with_places(places.clone());
+    let r1 = host_id("r1.yaml");
+    let changes = match profiles().login(&r1).unwrap() {
+        HostLogin::Moved(changes) => changes.changes,
+        other => panic!("expected the unrecorded profile to be asked about, got {other:?}"),
+    };
+    assert_eq!(
+        changes[0].to_string(),
+        "r1 at 127.0.0.1 port 2201 would now be sent the login of the profile lab, and the profile it logged in with before was not recorded on this computer"
+    );
+    // Only the place kept before: a host never logged in to is taken as it
+    // is on the first open after the upgrade, and logs in without a word.
+    assert_eq!(profiles().logins_waiting().unwrap(), changes);
+    assert!(matches!(
+        profiles().login(&host_id("r2.yaml")).unwrap(),
+        HostLogin::Profile { .. }
+    ));
+    profiles().accept_address(&r1, &changes).unwrap();
+    assert!(matches!(
+        profiles().login(&r1).unwrap(),
+        HostLogin::Profile { .. }
+    ));
+    let text = fs::read_to_string(data.join(enodix_core::credentials::LOGIN_PLACES_FILE)).unwrap();
+    assert!(text.contains("\"profile\": \"lab\""), "{text}");
+}
+
+/// A workspace first opened here is taken as it is (#343), host by host:
+/// where each one's login would go, the way and the profile it names. A
+/// host never logged in to and then edited outside the app (another
+/// address, another profile, TLS turned off) waits for a yes like a host
+/// whose login went somewhere else; one removed and added again outside the
+/// app is new. The first use of a profile for a host at an address asks.
+#[test]
+fn a_host_first_seen_then_edited_outside_waits_before_its_first_login() {
+    let mut lab = Lab::new(&[
+        ("r1.yaml", host(2201, "credential_profile: lab\n")),
+        ("r2.yaml", host(2202, "credential_profile: lab\n")),
+        ("r3.yaml", host(2203, "")),
+        (
+            "t1.yaml",
+            host(
+                2992,
+                "protocol: telnet\ntelnet_tls: true\nanswer_login: true\ncredential_profile: lab\n",
+            ),
+        ),
+    ]);
+    lab.password_profile("lab");
+    lab.password_profile("prod");
+    // The first sight: r1 logs in without a word.
+    assert!(matches!(
+        lab.profiles().login(&host_id("r1.yaml")).unwrap(),
+        HostLogin::Profile { .. }
+    ));
+    assert_eq!(lab.profiles().logins_waiting().unwrap(), Vec::new());
+
+    // A pull points r2, never logged in to, elsewhere with another profile.
+    lab.rewrite(
+        "r2.yaml",
+        "address: 203.0.113.9\nport: 2202\ncredential_profile: prod\n",
+    );
+    let changes = match lab.profiles().login(&host_id("r2.yaml")).unwrap() {
+        HostLogin::Moved(changes) => changes.changes,
+        other => panic!("expected r2 to wait, got {other:?}"),
+    };
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].was_sighted && changes[0].profile_changed);
+    assert_eq!(
+        changes[0].to_string(),
+        "r2 was 127.0.0.1 port 2202 when this computer first saw it and is now 203.0.113.9 port 2202; it named the profile lab then and would now be sent the login of the profile prod"
+    );
+    // Neither a job nor the headless binary gets it meanwhile.
+    assert!(matches!(
+        lab.profiles().profile_target(&host_id("r2.yaml")),
+        Err(ProfileError::AddressChanged(_))
+    ));
+
+    // r3 named no profile; a pull gives it one.
+    lab.rewrite("r3.yaml", &host(2203, "credential_profile: prod\n"));
+    let changes = match lab.profiles().login(&host_id("r3.yaml")).unwrap() {
+        HostLogin::Moved(changes) => changes.changes,
+        other => panic!("expected r3 to wait, got {other:?}"),
+    };
+    assert_eq!(
+        changes[0].to_string(),
+        "r3 at 127.0.0.1 port 2203 named no profile when this computer first saw it and would now be sent the login of the profile prod"
+    );
+
+    // A script gets t1's profile for the way its protocol goes (telnet,
+    // over TLS), as first seen; that login is kept as gone there.
+    assert!(lab.profiles().host_profile(&host_id("t1.yaml")).is_ok());
+    // TLS turned off on a telnet host never logged in to.
+    lab.rewrite(
+        "t1.yaml",
+        &host(
+            2992,
+            "protocol: telnet\ntelnet_tls: false\nanswer_login: true\ncredential_profile: lab\n",
+        ),
+    );
+    let waiting = lab.profiles().logins_waiting().unwrap();
+    let telnet = waiting
+        .iter()
+        .find(|change| change.host == host_id("t1.yaml"))
+        .expect("t1 waits");
+    assert_eq!(
+        telnet.to_string(),
+        "t1 was 127.0.0.1 port 2992 over TLS and is now 127.0.0.1 port 2992 in clear"
+    );
+    assert!(matches!(
+        lab.profiles().host_profile(&host_id("t1.yaml")),
+        Err(ProfileError::AddressChanged(_))
+    ));
+
+    // Removed, then added again outside the app (as it was): new.
+    fs::remove_file(lab.workspace.root().join("r3.yaml")).unwrap();
+    assert!(lab.workspace.refresh().unwrap());
+    lab.profiles().logins_waiting().unwrap();
+    lab.rewrite("r3.yaml", &host(2203, "credential_profile: lab\n"));
+    let changes = match lab.profiles().login(&host_id("r3.yaml")).unwrap() {
+        HostLogin::Moved(changes) => changes.changes,
+        other => panic!("expected the re-added r3 to wait, got {other:?}"),
+    };
+    assert_eq!(changes[0].was, None);
+
+    // A yes for r2 as shown, and it logs in from then on.
+    let shown = lab.profiles().logins_waiting().unwrap();
+    lab.profiles().accept_logins(&shown).unwrap();
+    assert!(matches!(
+        lab.profiles().login(&host_id("r2.yaml")).unwrap(),
+        HostLogin::Profile { .. }
+    ));
 }

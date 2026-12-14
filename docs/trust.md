@@ -67,10 +67,21 @@ if no profile were stored (the profiles and named secrets are neither
 used nor changed from there, and the credential agent answers nothing for
 it). If that file cannot be read, no folder counts as approved. Likewise a
 host's address is written in its file, so the app keeps, per workspace
-and host, the address and port its profile last logged in at: a stored
-password (or the enable secret a job types) is not sent to another address
-until you confirm it ("r1 was 10.0.0.1 and is now 203.0.113.9"), see "A
-workspace from someone else" below. Both are kept in
+and host, where its stored login last went and with what: the address and
+port, the proxy, whether over TLS, the way (SSH, a telnet or serial login
+answered from the profile) and the profile's name. A stored password (or
+the enable secret a job types) is not sent when any of these changed until
+you confirm it ("r1 was 10.0.0.1 and is now 203.0.113.9", "r1 at 10.0.0.1
+logged in with the profile lab and would now be sent the login of the
+profile prod", "r1 was 10.0.0.1 port 992 over TLS and is now 10.0.0.1 port
+992 in clear"), and a host file this computer has not seen (one a pull
+added, or renamed outside the app) gets no stored password before your yes
+either; see "A workspace from someone else" below. The first time a
+workspace is opened here, its hosts are taken as they are: what each one
+is then (where its login would go, the way, TLS, the profile it names) is
+kept and compared like a place a login went to, so a host edited outside
+the app before its first login asks too. The hosts the app itself adds are
+kept the same way, and the ones it renames keep theirs. Both are kept in
 `<data folder>\login-places.json`, never in the workspace.
 
 The workspace's YAML files hold only a profile's name
@@ -1352,9 +1363,11 @@ check imports nothing before it has taken that folder off Python's path.
   and a job skips the host with the reason. A login with a private key or
   the SSH agent goes on, as it gives the device nothing it can use again;
   the host-key card then says where the host was (it shows only when that
-  address's key is not trusted yet). A host that is new to this computer,
-  or whose stored profile it uses for the first time, has nothing to
-  compare with: its first login is kept without a word. A typed password
+  address's key is not trusted yet). A host new to this computer (a file
+  a pull added) asks before its first stored password, and a host edited
+  outside the app since this computer first saw it asks like a moved one;
+  confirm in the app (the pane, or the card at the bottom of the window).
+  A typed password
   goes where you typed it; reconnecting by hand later with the same typed
   password asks first when the address changed. Confirming keeps only the
   address you were shown: if the workspace changes again before you

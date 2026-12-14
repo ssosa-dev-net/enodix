@@ -97,6 +97,16 @@ test("a serial console answered from the profile says its port (#131)", () => {
   );
 });
 
+test("a host new on this computer is asked about as such (#343)", () => {
+  show([{ ...moved, was: null }]);
+  expect(target.querySelector("h2")?.textContent).toBe(
+    "Where the stored login goes changed since the last login",
+  );
+  expect(target.querySelector("[data-address-change]")?.textContent).toBe(
+    "r1 at 203.0.113.9 is new on this computer: the login of the profile lab has not gone to it from here before",
+  );
+});
+
 test("the host-key card says the host moved", () => {
   shown = mount(HostKeyCheck, {
     target,

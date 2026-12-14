@@ -6,10 +6,21 @@
 //! identifier) thus decides where a stored password goes. Two things here
 //! keep that in sight:
 //!
-//! - **The address each host's profile was last used with**, per workspace
-//!   and host ([`LoginPlaces::last`]): a login with a stored password to
-//!   another address or port waits for the user's yes
-//!   ([`super::Profiles::accept_address`]); see [`AddressChange`].
+//! - **Where each host's stored login last went, and with what**, per
+//!   workspace and host ([`LoginPlaces::last`]): the address, port, proxy,
+//!   TLS, the way (SSH, telnet, serial) and the profile (#343). A login
+//!   with a stored password that differs in any of them waits for the
+//!   user's yes ([`super::Profiles::accept_address`]); see
+//!   [`AddressChange`].
+//! - **What each host was when this computer first saw it** (#343): the
+//!   first time a workspace is opened here its hosts are taken as they are
+//!   ([`LoginPlaces::note_hosts`]), and so is each host the app adds
+//!   ([`LoginPlaces::see_hosts`]). Each is kept as a place nothing has
+//!   gone to yet (where its login would go, the way, the profile it names),
+//!   and compared like any other: a host edited outside the app before its
+//!   first login waits for the yes, and so does any other host (a pulled
+//!   file, one renamed outside the app), one at a time or all together
+//!   ([`super::Profiles::logins_waiting`]).
 //! - **The folders a workspace identifier was approved at**
 //!   ([`LoginPlaces::folder_access`]): the first folder an identifier is
 //!   seen at is approved by itself; the same identifier at another folder
@@ -22,6 +33,7 @@
 //! file that cannot be read is never overwritten; it approves no folder
 //! (every workspace with an identifier asks) and holds no address.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -70,6 +82,10 @@ pub struct LoginPlace {
     /// it: only for the first hop, the one this computer connects to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// The login goes over TLS (telnet over TLS, #133): a place reached in
+    /// clear is another place (#343), whatever its port.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tls: bool,
 }
 
 impl LoginPlace {
@@ -78,7 +94,14 @@ impl LoginPlace {
             address: address.into(),
             port,
             via: None,
+            tls: false,
         }
+    }
+
+    /// The same place, reached over TLS when `tls` (#343).
+    pub fn with_tls(mut self, tls: bool) -> Self {
+        self.tls = tls;
+        self
     }
 
     /// The same place, reached through the proxy `via` (#127).
@@ -88,10 +111,11 @@ impl LoginPlace {
     }
 
     /// The same place: addresses ignoring case (host names), same port,
-    /// through the same proxy (or none).
+    /// through the same proxy (or none), over TLS both or neither.
     pub fn same(&self, other: &Self) -> bool {
         let folded = |via: &Option<String>| via.as_deref().map(|via| via.trim().to_lowercase());
         self.port == other.port
+            && self.tls == other.tls
             && self
                 .address
                 .trim()
@@ -100,8 +124,10 @@ impl LoginPlace {
     }
 }
 
-/// A host whose address (or port) differs from the one its credential
-/// profile was last used with on this computer. Its text is what the user
+/// A login with a stored profile that goes somewhere, or with something,
+/// other than when it last went on this computer: another address, port,
+/// proxy or way of logging in, TLS turned off, another profile (#343), or
+/// a host this computer has not seen before. Its text is what the user
 /// reads: "r1 was 10.0.0.1 and is now 203.0.113.9".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,7 +137,9 @@ pub struct AddressChange {
     pub name: String,
     /// The profile it logs in with.
     pub profile: String,
-    pub was: LoginPlace,
+    /// Where its stored login last went from this computer; `None`: never,
+    /// a host this computer has not seen before (#343).
+    pub was: Option<LoginPlace>,
     pub now: LoginPlace,
     /// Whether the login would send a stored secret there: a password, or
     /// the enable secret jobs type. A key or the SSH agent proves the login
@@ -124,47 +152,141 @@ pub struct AddressChange {
     /// is answered from the profile.
     #[serde(default)]
     pub way: LoginWay,
+    /// The way it went before, when another one (#343): a host logged in
+    /// to over SSH that would now be answered over telnet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was_way: Option<LoginWay>,
+    /// The profile now is not the one that went there before (#343):
+    /// [`Self::was_profile`] names that one, if it was recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub profile_changed: bool,
+    /// The profile whose login went there before, when recorded (places
+    /// kept before #343 did not record it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was_profile: Option<String>,
+    /// What [`Self::was`] and [`Self::was_profile`] say is what the host
+    /// was when this computer first saw it, not where a login went (#343):
+    /// nothing has gone to it yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_sighted: bool,
+}
+
+impl AddressChange {
+    /// The way it went before.
+    fn way_before(&self) -> LoginWay {
+        self.was_way.unwrap_or(self.way)
+    }
 }
 
 impl fmt::Display for AddressChange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = if self.jump_host { "the jump host " } else { "" };
+        let Some(was) = &self.was else {
+            return write!(
+                f,
+                "{kind}{} at {} is new on this computer: the login of the profile {} has not gone to it from here before",
+                self.name,
+                place_text(&self.now, self.way, self.now.port != 22, false, false),
+                self.profile
+            );
+        };
         if self.way == LoginWay::Proxy {
             return write!(
                 f,
                 "the proxy login {} went to the proxy {} and would now go to the proxy {}",
-                self.name, self.was.address, self.now.address
+                self.name, was.address, self.now.address
             );
         }
+        let ways = self.way_before() != self.way;
         // Ports are said when they differ or are not SSH's.
-        let ports = self.was.port != self.now.port || self.now.port != 22;
+        let ports = ways || was.port != self.now.port || self.now.port != 22;
         // The proxy is said when it changed (#127).
-        let proxies = !self.was.same(&LoginPlace {
+        let proxies = !was.same(&LoginPlace {
             via: self.now.via.clone(),
-            ..self.was.clone()
+            ..was.clone()
         });
-        let place = |place: &LoginPlace| {
-            let at = if self.way == LoginWay::Serial {
-                format!("the serial port {}", place.address)
-            } else if ports {
-                format!("{} port {}", place.address, place.port)
-            } else {
-                place.address.clone()
-            };
+        let tls = was.tls != self.now.tls;
+        let place = |place: &LoginPlace, way: LoginWay| {
+            let at = place_text(place, way, ports, ways, tls);
             match (&place.via, proxies) {
                 (Some(via), true) => format!("{at} through the proxy {via}"),
                 (None, true) => format!("{at} directly"),
                 (_, false) => at,
             }
         };
-        let kind = if self.jump_host { "the jump host " } else { "" };
-        write!(
-            f,
-            "{kind}{} was {} and is now {}",
-            self.name,
-            place(&self.was),
-            place(&self.now)
-        )
+        let moved = ways || !was.same(&self.now);
+        let first = if self.was_sighted {
+            " when this computer first saw it"
+        } else {
+            ""
+        };
+        if moved {
+            write!(
+                f,
+                "{kind}{} was {}{first} and is now {}",
+                self.name,
+                place(was, self.way_before()),
+                place(&self.now, self.way)
+            )?;
+        }
+        if !self.profile_changed {
+            return Ok(());
+        }
+        let who = if moved {
+            "; it".to_owned()
+        } else {
+            format!("{kind}{} at {}", self.name, place(&self.now, self.way))
+        };
+        if self.was_sighted {
+            let then = if moved { " then" } else { first };
+            let named = match &self.was_profile {
+                Some(before) => format!("the profile {before}"),
+                None => "no profile".to_owned(),
+            };
+            return write!(
+                f,
+                "{who} named {named}{then} and would now be sent the login of the profile {}",
+                self.profile
+            );
+        }
+        match &self.was_profile {
+            Some(before) => write!(
+                f,
+                "{who} logged in with the profile {before} and would now be sent the login of the profile {}",
+                self.profile
+            ),
+            None => write!(
+                f,
+                "{who} would now be sent the login of the profile {}, and the profile it logged in with before was not recorded on this computer",
+                self.profile
+            ),
+        }
     }
+}
+
+/// How `place` reached `way` reads: "10.0.0.1", "10.0.0.1 port 23", "over
+/// telnet at 10.0.0.1 port 23" (`ways`: the way is said), "the serial port
+/// COM3", "10.0.0.1 port 992 over TLS" (`tls`: whether TLS is said).
+fn place_text(place: &LoginPlace, way: LoginWay, ports: bool, ways: bool, tls: bool) -> String {
+    if way == LoginWay::Serial {
+        return format!("the serial port {}", place.address);
+    }
+    let mut at = if ports {
+        format!("{} port {}", place.address, place.port)
+    } else {
+        place.address.clone()
+    };
+    if tls {
+        at.push_str(if place.tls { " over TLS" } else { " in clear" });
+    }
+    if ways {
+        let way = match way {
+            LoginWay::Telnet => "telnet",
+            _ => "SSH",
+        };
+        at = format!("over {way} at {at}");
+    }
+    at
 }
 
 /// The changes that wait for the user's yes before a login to `host` (the
@@ -183,7 +305,7 @@ impl fmt::Display for AddressChanges {
         let said: Vec<String> = self.changes.iter().map(ToString::to_string).collect();
         write!(
             f,
-            "{}, so its stored password is not sent there until you confirm the new address",
+            "{}, so its stored login is not sent there until you confirm it in the app",
             said.join("; ")
         )
     }
@@ -226,6 +348,54 @@ struct KeptHost {
     /// The proxy it went through (#127); none when not written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     via: Option<String>,
+    /// Over TLS (#343); not when not written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    tls: bool,
+    /// The profile whose login went there (#343); none in files of before.
+    /// When [`Self::sighted`], the profile the host named then (none: it
+    /// named none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    /// Nothing went there: it is what the host was when this computer first
+    /// saw it (#343), compared like a place a login went to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sighted: bool,
+}
+
+impl KeptHost {
+    /// `sighting`, kept as a place nothing has gone to yet.
+    fn sighted(scope: &str, sighting: super::Sighting) -> Self {
+        Self {
+            workspace: scope.to_owned(),
+            host: sighting.host.to_string(),
+            way: sighting.way,
+            address: sighting.place.address,
+            port: sighting.place.port,
+            via: sighting.place.via,
+            tls: sighting.place.tls,
+            profile: sighting.profile,
+            sighted: true,
+        }
+    }
+
+    fn place(&self) -> LoginPlace {
+        LoginPlace {
+            address: self.address.clone(),
+            port: self.port,
+            via: self.via.clone(),
+            tls: self.tls,
+        }
+    }
+}
+
+/// Where a stored login last went, with what (#343).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeptLogin {
+    pub(crate) place: LoginPlace,
+    pub(crate) way: LoginWay,
+    pub(crate) profile: Option<String>,
+    /// It is what the host was when first seen here: nothing went there.
+    pub(crate) sighted: bool,
 }
 
 /// How a place is kept: a proxy login under its secret's name, as an SSH
@@ -250,6 +420,10 @@ struct Kept {
     hosts: Vec<KeptHost>,
     #[serde(default)]
     folders: Vec<KeptFolder>,
+    /// The workspaces (credential scopes) whose hosts were taken as they
+    /// are when first opened here (#343): [`LoginPlaces::note_hosts`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    noted: Vec<String>,
 }
 
 enum Store {
@@ -348,11 +522,178 @@ impl LoginPlaces {
             .hosts
             .into_iter()
             .find(|kept| kept.workspace == scope && kept.host == host && kept.way == way)
-            .map(|kept| LoginPlace {
-                address: kept.address,
-                port: kept.port,
-                via: kept.via,
+            .map(|kept| kept.place())
+    }
+
+    /// Where the host `host` of `scope` last logged in going `way`, and
+    /// with which profile (#343).
+    pub(crate) fn kept_by(&self, scope: &str, host: &HostId, way: LoginWay) -> Option<KeptLogin> {
+        let (host, way) = kept_key(host, way);
+        self.kept()
+            .hosts
+            .into_iter()
+            .find(|kept| kept.workspace == scope && kept.host == host && kept.way == way)
+            .map(|kept| KeptLogin {
+                place: kept.place(),
+                way,
+                profile: kept.profile,
+                sighted: kept.sighted,
             })
+    }
+
+    /// Where the host `host` of `scope` last logged in going another way
+    /// than `way` (#343): SSH first, then telnet, then serial.
+    pub(crate) fn kept_otherwise(
+        &self,
+        scope: &str,
+        host: &HostId,
+        way: LoginWay,
+    ) -> Option<KeptLogin> {
+        [LoginWay::Ssh, LoginWay::Telnet, LoginWay::Serial]
+            .into_iter()
+            .filter(|other| *other != way)
+            .find_map(|other| self.kept_by(scope, host, other))
+    }
+
+    /// The first time a workspace is opened here (#343), takes its hosts as
+    /// they are: each host with nothing kept is kept as it is now
+    /// ([`super::sightings`]), a place nothing has gone to yet, so that an
+    /// edit made outside the app before its first login still asks. A
+    /// workspace with places kept before #343 is taken the same way, except
+    /// for the hosts with a place kept: those ask once, for the profile
+    /// that was not recorded. After that, a host added outside the app has
+    /// nothing kept and waits. What was kept for a host no longer in the
+    /// workspace and never logged in to is forgotten, so a host removed and
+    /// added again outside the app asks. The app runs it each time it opens
+    /// (or reloads) a workspace whose folder is approved;
+    /// [`super::Profiles::with_places`] too.
+    pub fn note_hosts(&self, workspace: &Workspace) -> io::Result<()> {
+        let scope = workspace.credential_scope();
+        let present: BTreeSet<String> = host_ids(workspace).into_iter().collect();
+        let gone = |kept: &KeptHost| {
+            kept.workspace == scope && kept.sighted && !present.contains(&kept.host)
+        };
+        let now = self.kept_or_error()?;
+        let noted = now.noted.contains(&scope);
+        if noted && !now.hosts.iter().any(gone) {
+            return Ok(());
+        }
+        let sightings = if noted {
+            Vec::new()
+        } else {
+            let ids: Vec<HostId> = present.iter().cloned().map(HostId::new).collect();
+            super::sightings(workspace, &ids)
+        };
+        self.update(|kept| {
+            kept.hosts.retain(|kept| !gone(kept));
+            // Another copy may have noted it meanwhile.
+            if kept.noted.contains(&scope) {
+                return;
+            }
+            for sighting in sightings {
+                let known = kept
+                    .hosts
+                    .iter()
+                    .any(|kept| kept.workspace == scope && kept.host == sighting.host.as_str());
+                if !known {
+                    kept.hosts.push(KeptHost::sighted(&scope, sighting));
+                }
+            }
+            kept.noted.push(scope.clone());
+        })
+    }
+
+    /// The app itself added the hosts `hosts` to `workspace` (#343): a new
+    /// host, an import. Each is kept as it is now, a place nothing has gone
+    /// to yet, so its first login asks nothing unless it was edited outside
+    /// the app meanwhile.
+    pub fn see_hosts(&self, workspace: &Workspace, hosts: &[HostId]) -> io::Result<()> {
+        if hosts.is_empty() {
+            return Ok(());
+        }
+        let scope = workspace.credential_scope();
+        let sightings = super::sightings(workspace, hosts);
+        self.update(|kept| {
+            for host in hosts {
+                kept.hosts.retain(|kept| {
+                    !(kept.workspace == scope && kept.host == host.as_str() && kept.sighted)
+                });
+            }
+            for sighting in sightings {
+                let logged_in = kept.hosts.iter().any(|kept| {
+                    kept.workspace == scope
+                        && kept.host == sighting.host.as_str()
+                        && kept.way == sighting.way
+                });
+                if !logged_in {
+                    kept.hosts.push(KeptHost::sighted(&scope, sighting));
+                }
+            }
+        })
+    }
+
+    /// The user chose, in the app, the profile `to` for the host `host` of
+    /// `workspace`, which named `from` before (#343): where its login went
+    /// is kept as gone with `to`, so the next login asks nothing for the
+    /// profile alone (a changed place still asks). A choice made outside
+    /// the app (a pulled change) is never taken this way.
+    pub fn profile_chosen(
+        &self,
+        workspace: &Workspace,
+        host: &HostId,
+        from: Option<&str>,
+        to: &str,
+    ) -> io::Result<()> {
+        let scope = workspace.credential_scope();
+        let kept = self.kept_or_error()?;
+        let taken = |kept: &KeptHost| {
+            kept.workspace == scope
+                && kept.host == host.as_str()
+                && kept.way != LoginWay::Proxy
+                && match (&kept.profile, from) {
+                    (None, _) => true,
+                    (Some(before), Some(from)) => crate::names::same_name(before, from),
+                    (Some(_), None) => false,
+                }
+        };
+        if !kept.hosts.iter().any(taken) {
+            return Ok(());
+        }
+        self.update(|kept| {
+            for entry in kept.hosts.iter_mut().filter(|entry| taken(entry)) {
+                entry.profile = Some(to.to_owned());
+            }
+        })
+    }
+
+    /// The app renamed or moved hosts of `workspace` (#343): each `(from,
+    /// to)` keeps what was kept for `from`, under `to`.
+    pub fn carry_hosts(&self, workspace: &Workspace, moves: &[(HostId, HostId)]) -> io::Result<()> {
+        if moves.is_empty() {
+            return Ok(());
+        }
+        let scope = workspace.credential_scope();
+        self.update(|kept| {
+            for (from, to) in moves {
+                let carried: Vec<KeptHost> = kept
+                    .hosts
+                    .iter()
+                    .filter(|kept| kept.workspace == scope && kept.host == from.as_str())
+                    .map(|kept| KeptHost {
+                        host: to.to_string(),
+                        ..kept.clone()
+                    })
+                    .collect();
+                for host in carried {
+                    kept.hosts.retain(|kept| {
+                        !(kept.workspace == host.workspace
+                            && kept.host == host.host
+                            && kept.way == host.way)
+                    });
+                    kept.hosts.push(host);
+                }
+            }
+        })
     }
 
     /// Keeps `place` as where the host `host` of `scope` logs in now over
@@ -369,6 +710,19 @@ impl LoginPlaces {
         way: LoginWay,
         place: &LoginPlace,
     ) -> io::Result<()> {
+        self.remember_login(scope, host, way, place, None)
+    }
+
+    /// [`Self::remember_by`], with the profile whose login went there
+    /// (#343).
+    pub(crate) fn remember_login(
+        &self,
+        scope: &str,
+        host: &HostId,
+        way: LoginWay,
+        place: &LoginPlace,
+        profile: Option<&str>,
+    ) -> io::Result<()> {
         let (host, way) = kept_key(host, way);
         self.update(|kept| {
             kept.hosts
@@ -380,6 +734,9 @@ impl LoginPlaces {
                 address: place.address.clone(),
                 port: place.port,
                 via: place.via.clone(),
+                tls: place.tls,
+                profile: profile.map(str::to_owned),
+                sighted: false,
             });
         })
     }
@@ -469,6 +826,19 @@ impl LoginPlaces {
             }
         })
     }
+}
+
+/// The ids of every host of `workspace`.
+fn host_ids(workspace: &Workspace) -> Vec<String> {
+    fn walk(folder: &crate::workspace::Folder, ids: &mut Vec<String>) {
+        ids.extend(folder.hosts.iter().map(|host| host.id.to_string()));
+        for child in &folder.folders {
+            walk(child, ids);
+        }
+    }
+    let mut ids = Vec::new();
+    walk(workspace.tree(), &mut ids);
+    ids
 }
 
 fn read(file: &Path) -> io::Result<Kept> {

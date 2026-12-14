@@ -1731,6 +1731,41 @@ async function foldedToolEntries(evaluate, bar, what) {
   return entries;
 }
 
+/**
+ * Hosts written outside the app are new to this computer: their stored
+ * logins wait for a yes (#343), given here in the bottom card, every
+ * profile's group in turn (a group's yes is offered once its list is
+ * open), before the steps use them.
+ */
+async function sendWaitingLogins(evaluate, what) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const card = "[data-logins-waiting]";
+  const accept = "[data-logins-waiting-accept]";
+  // The card follows the reload that read the files: a moment.
+  const deadline = Date.now() + 10_000;
+  while (!(await exists(card))) {
+    if (Date.now() > deadline) return;
+    await sleep(100);
+  }
+  for (let round = 0; await exists(card); round += 1) {
+    if (round === 10) fail(`${what}' logins were never sent`);
+    // Each yes folds the card back to one line: unfold it.
+    if (!(await exists(accept))) {
+      await clickOn("[data-logins-waiting-action=review]");
+    }
+    await until(`${what}' logins listed`, () => exists(accept));
+    await clickOn("[data-logins-waiting-profile] summary");
+    await until(`${what}' first list open`, () =>
+      evaluate(`!document.querySelector(${json(accept)}).disabled`),
+    );
+    await clickOn(accept);
+    await until(`${what}' logins sent`, async () => !(await exists(accept)));
+  }
+}
+
 /** Clicks `selector` with the mouse if it is on the page. */
 async function mouseClickIfThere(evaluate, selector) {
   if (await evaluate(`!!document.querySelector(${JSON.stringify(selector)})`))
@@ -4404,6 +4439,10 @@ async function vault({ app, devtools, evaluate, step }) {
     ),
   );
   step("the Credentials view marked a missing profile and set it up");
+  // vault-r1 was written on disk while the workspace was open: with its
+  // profile set up, its stored login waits for a yes (#343), unless the
+  // workspace was first noted after the file came.
+  await sendWaitingLogins(evaluate, "vault-r1");
 
   // Turning the vault on asks for the password twice, with the warning.
   await clickOn("[data-open-preferences]");
@@ -5674,6 +5713,8 @@ async function enrichment({ evaluate, screenshot, step, ready }) {
     );
     const folderRow = 'nav button[data-item=folder][data-path="Enrich"]';
     await until("the Enrich folder in the tree", () => exists(folderRow));
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the Enrich hosts");
 
     /** Fill in from the side panel's `button`; resolves at the review. */
     const fillIn = async (row, button, hosts) => {
@@ -10112,6 +10153,9 @@ async function jobs({
     );
     const telnetRow = 'nav button[data-item=folder][data-path="TelnetJobs"]';
     await until("the TelnetJobs folder in the tree", () => exists(telnetRow));
+    // Written outside the app, they are hosts this computer has not seen:
+    // their stored login waits for a yes (#343), given in the bottom card.
+    await sendWaitingLogins(evaluate, "the TelnetJobs hosts");
     await clickOn(telnetRow);
     await showDetails(evaluate);
     await until("the TelnetJobs folder's side panel", () =>
@@ -10666,6 +10710,7 @@ async function jobs({
     const backupHost = "Jobs/jobs-b1.yaml";
     const backupRow = `nav [data-host="${backupHost}"]`;
     await until("jobs-b1 in the tree", () => exists(backupRow));
+    await sendWaitingLogins(evaluate, "jobs-b1");
     await clickOn(backupRow);
     await showDetails(evaluate);
     await until("jobs-b1's side panel", () => exists(".side [data-menu-run]"));
@@ -10938,6 +10983,8 @@ async function jobs({
           `${history} [name=config-other-host] option[value="${otherHostId}"]`,
         ),
       );
+      // jobs-c1 was written on disk: its login waits in the card (#343).
+      await sendWaitingLogins(evaluate, "jobs-c1");
       await clickOn(`${history} [data-config-action=compare-host]`);
       await until("the hosts' diff", () =>
         exists(`${history} [data-diff-caption]`),
@@ -11562,6 +11609,8 @@ async function filesTab({
       "the files hosts in the tree",
       async () => (await exists(row(r1))) && (await exists(row(typed))),
     );
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the files hosts");
 
     // A typed login and an unknown host key, over the tab. The key is
     // unknown: the trusted keys start empty (and are put back after).
@@ -12299,6 +12348,8 @@ async function keptLayouts({
         (await exists(row("Kept/kept-r1.yaml"))) &&
         (await exists(row("Kept/kept-prod.yaml"))),
     );
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the kept hosts");
     await doubleClick(row("Kept/kept-r1.yaml"));
     await until("kept-r1 connected", async () =>
       (await tabs()).some((tab) => tab.state === "connected"),
@@ -12636,6 +12687,8 @@ async function fileTransfers({
     await expandFolder(evaluate, folderRow);
     await until("the transfer hosts in the tree", () => exists(row(scp)));
     await until("the verified host in the tree", () => exists(row(verifyHost)));
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the transfer hosts");
 
     // A terminal to the same server, for its test shell's commands.
     await doubleClick(row(r1));
@@ -13936,6 +13989,8 @@ async function fileJob({ evaluate, fillForm, screenshot, step }) {
     );
     const folderRow = 'nav button[data-item=folder][data-path="Staging"]';
     await until("the Staging folder in the tree", () => exists(folderRow));
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the Staging hosts");
 
     // From the folder's panel, a third kind beside snippet and script.
     await clickOn(folderRow);
@@ -14806,6 +14861,8 @@ async function twoPreflights({ evaluate, screenshot, step }) {
     await until("the TwoJobs folder in the tree", () =>
       exists('nav button[data-item=folder][data-path="TwoJobs"]'),
     );
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the TwoJobs hosts");
     await showSideView(evaluate, "snippets");
     await until("the two snippets loaded", () =>
       exists('[data-snippet="Two lab"]'),
@@ -17793,6 +17850,20 @@ async function credentialProfiles({
     (await status()).startsWith("Closed"),
   );
   await moveHost("127.0.0.1", "127.0.0.2");
+  // The bottom notice lists it among the logins waiting (#343).
+  await until("the bottom notice of waiting logins", () =>
+    exists("[data-logins-waiting]"),
+  );
+  await clickOn("[data-logins-waiting-action=review]");
+  await until("the waiting login in the bottom notice", () =>
+    exists('[data-logins-waiting-change="Lab/smoke-r1.yaml"]'),
+  );
+  // Not now: it stays out of the way until the list changes.
+  await clickOn("[data-logins-waiting-action=dismiss]");
+  await until(
+    "the bottom notice of waiting logins dismissed",
+    async () => !(await exists("[data-logins-waiting]")),
+  );
   await pressEnter();
   const asked = await until("the address question in the pane", () =>
     text(addressCheck(SHOWN_SESSION)),
@@ -17836,6 +17907,10 @@ async function credentialProfiles({
   );
   await clickOn(`${addressCheck(".slot.connect")} [data-address-check=go]`);
   await connected();
+  await until(
+    "the bottom notice of waiting logins gone",
+    async () => !(await exists("[data-logins-waiting]")),
+  );
   await showDetails(evaluate);
   step(
     "a host's changed address was asked about before its stored password went there, in the session and in the connect view",
@@ -20599,6 +20674,26 @@ async function telnet({
   step("the host editor shows answer_login and enter_enable on");
   await doubleClick(hostRow);
   const answered = `${SHOWN_SESSION} [data-login-answered=password]`;
+  // The file was written outside the app: a stored password that last went
+  // another way (over SSH), or with another profile, is asked about before
+  // it is answered over telnet (#343). Confirmed, it goes.
+  const wayCheck = ".slot.connect [data-address-check]";
+  await until(
+    "the login answered, or asked about first",
+    async () => (await exists(wayCheck)) || (await exists(answered)),
+  );
+  if (await exists(wayCheck)) {
+    // The bottom card of waiting logins lists it too: Not now, so it covers
+    // nothing of the small window's question.
+    if (await exists("[data-logins-waiting]")) {
+      await mouseClick(evaluate, "[data-logins-waiting-action=dismiss]");
+      await until(
+        "the bottom notice of waiting logins dismissed",
+        async () => !(await exists("[data-logins-waiting]")),
+      );
+    }
+    await mouseClick(evaluate, `${wayCheck} [data-address-check=go]`);
+  }
   await until("the Login answered marker", () => exists(answered));
   // The profile's username may be another than the device's by now (the
   // credential profile steps change it): either the device's prompt, or

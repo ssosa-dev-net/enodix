@@ -402,6 +402,59 @@ fn it_says_what_is_missing() {
     }
 }
 
+/// A host file this computer has not seen (a pulled change adding it)
+/// does not get a stored password handed out (#343), nor does a host whose
+/// profile changed: both are refused with the reason, until the user says
+/// yes in the app.
+#[test]
+fn a_new_host_file_or_a_changed_profile_gets_no_stored_password() {
+    let setup = Setup::new();
+    let _app = setup.serve(memory_store());
+    let ws = setup.ws();
+    // The workspace as first seen is taken as it is.
+    assert_eq!(
+        answered(&setup.run(&["credentials", ws, "site/r1.yaml"])),
+        r1_credentials()
+    );
+
+    fs::write(
+        setup.workspace.join("site/evil.yaml"),
+        "address: 203.0.113.9\n",
+    )
+    .unwrap();
+    refused(
+        &setup.run(&["credentials", ws, "site/evil.yaml"]),
+        "evil at 203.0.113.9 is new on this computer: the login of the profile LAB has not gone to it from here before",
+    );
+
+    fs::write(
+        setup.workspace.join("site/r1.yaml"),
+        "address: 192.0.2.1\ncredential_profile: keys\n",
+    )
+    .unwrap();
+    fs::write(
+        setup.workspace.join("site/_folder.yaml"),
+        "credential_profile: keys\n",
+    )
+    .unwrap();
+    // A key profile gives the device nothing reusable: handed out.
+    assert_eq!(
+        answered(&setup.run(&["credentials", ws, "site/r1.yaml"]))["profile"],
+        "keys"
+    );
+    // Back to the password profile: it went with the key one last.
+    fs::write(setup.workspace.join("site/r1.yaml"), "address: 192.0.2.1\n").unwrap();
+    fs::write(
+        setup.workspace.join("site/_folder.yaml"),
+        "credential_profile: lab\n",
+    )
+    .unwrap();
+    refused(
+        &setup.run(&["credentials", ws, "site/r1.yaml"]),
+        "r1 at 192.0.2.1 logged in with the profile keys and would now be sent the login of the profile LAB",
+    );
+}
+
 /// A named secret or a host id that starts with `-` is read after `--`.
 #[test]
 fn a_name_that_starts_with_a_dash_comes_after_a_double_dash() {

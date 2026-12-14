@@ -615,3 +615,194 @@ port: {}
     let login = login(&app);
     assert_eq!(login["kind"], "moved", "{login}");
 }
+
+/// A host file added outside the app is not sent a stored password before
+/// the user's yes (#343): its login is `moved`, the bottom notice's list
+/// has it, and the yes there lets it log in with its profile. A host the
+/// app itself adds is seen: its first login asks nothing.
+#[test]
+fn a_host_added_outside_the_app_waits_and_one_the_app_adds_does_not() {
+    let (_temp, root) = workspace(&[]);
+    fs::create_dir_all(root.join("Lab")).unwrap();
+    fs::write(
+        root.join("Lab").join("_folder.yaml"),
+        "credential_profile: lab\n",
+    )
+    .unwrap();
+    fs::write(root.join("Lab").join("r1.yaml"), "address: 192.0.2.1\n").unwrap();
+    let app = TestApp::start();
+    open(&app, &root);
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    let login = |id: &str| app.call("host_login", json!({ "id": id, "protocol": null }));
+    assert_eq!(login("Lab/r1.yaml")["kind"], "profile");
+    assert_eq!(app.call("logins_waiting", json!({})), json!([]));
+
+    fs::write(root.join("Lab").join("evil.yaml"), "address: 203.0.113.9\n").unwrap();
+    open(&app, &root);
+    let moved = login("Lab/evil.yaml");
+    assert_eq!(moved["kind"], "moved", "{moved}");
+    let waiting = app.call("logins_waiting", json!({}));
+    assert_eq!(waiting.as_array().unwrap().len(), 1, "{waiting}");
+    assert_eq!(waiting[0]["host"], "Lab/evil.yaml");
+    assert_eq!(waiting[0]["was"], Value::Null);
+    let left = app.call("logins_accept", json!({ "changes": waiting }));
+    assert_eq!(left, json!([]));
+    assert_eq!(login("Lab/evil.yaml")["kind"], "profile");
+
+    let created = app.call(
+        "host_create",
+        json!({ "folder": "Lab", "name": "r2", "address": "192.0.2.2" }),
+    );
+    assert_eq!(created["result"], "Lab/r2.yaml");
+    assert_eq!(login("Lab/r2.yaml")["kind"], "profile");
+    // Renamed in the app, it keeps where its login went.
+    app.call(
+        "host_rename",
+        json!({ "id": "Lab/r1.yaml", "name": "core-1" }),
+    );
+    assert_eq!(login("Lab/core-1.yaml")["kind"], "profile");
+
+    // Another profile chosen in the app is the user's choice: no question.
+    // The same change made outside the app asks.
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "prod",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    app.call(
+        "login_address_accept",
+        json!({ "id": "Lab/r2.yaml", "changes": [] }),
+    );
+    app.call(
+        "hosts_setting_write",
+        json!({
+            "ids": ["Lab/r2.yaml"],
+            "setting": { "setting": "credential_profile", "value": "prod" },
+        }),
+    );
+    assert_eq!(login("Lab/r2.yaml")["kind"], "profile");
+    fs::write(
+        root.join("Lab").join("r2.yaml"),
+        "address: 192.0.2.2\ncredential_profile: lab\n",
+    )
+    .unwrap();
+    open(&app, &root);
+    let moved = login("Lab/r2.yaml");
+    assert_eq!(moved["kind"], "moved", "{moved}");
+    assert_eq!(moved["changes"][0]["wasProfile"], "prod");
+
+    // A profile changed outside the app, then an unrelated save in the app
+    // (the folder's settings as they were, which reads the folder again):
+    // the edit did not choose the profile, so it still asks. (Saving over
+    // the changed host file itself is refused.)
+    app.call(
+        "login_address_accept",
+        json!({ "id": "Lab/r2.yaml", "changes": moved["changes"] }),
+    );
+    assert_eq!(login("Lab/r2.yaml")["kind"], "profile");
+    fs::write(
+        root.join("Lab").join("r2.yaml"),
+        "address: 192.0.2.2\ncredential_profile: prod\n",
+    )
+    .unwrap();
+    app.call(
+        "folder_save_settings",
+        json!({ "path": "Lab", "settings": { "credential_profile": "lab" } }),
+    );
+    open(&app, &root);
+    let moved = login("Lab/r2.yaml");
+    assert_eq!(moved["kind"], "moved", "{moved}");
+    assert_eq!(moved["changes"][0]["wasProfile"], "lab");
+    assert_eq!(moved["changes"][0]["profile"], "prod");
+
+    // The folder's profile changed outside the app; a save of another
+    // setting of a host that inherits it reads the workspace again with
+    // that change, and still did not choose the profile: it asks.
+    fs::write(
+        root.join("Lab").join("_folder.yaml"),
+        "credential_profile: prod\n",
+    )
+    .unwrap();
+    app.call(
+        "hosts_setting_write",
+        json!({
+            "ids": ["Lab/evil.yaml"],
+            "setting": { "setting": "environment", "value": "lab" },
+        }),
+    );
+    open(&app, &root);
+    let moved = login("Lab/evil.yaml");
+    assert_eq!(moved["kind"], "moved", "{moved}");
+    assert_eq!(moved["changes"][0]["wasProfile"], "lab");
+    assert_eq!(moved["changes"][0]["profile"], "prod");
+}
+
+/// A folder save that changes another setting chooses no profile (#343):
+/// a host whose own profile was removed outside the app (so it inherits
+/// the folder's now), not yet shown, still asks after the save.
+#[test]
+fn a_folder_save_of_another_setting_chooses_no_profile() {
+    let (_temp, root) = workspace(&[]);
+    fs::create_dir_all(root.join("Lab")).unwrap();
+    fs::write(
+        root.join("Lab").join("_folder.yaml"),
+        "credential_profile: lab\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Lab").join("x.yaml"),
+        "address: 192.0.2.5\ncredential_profile: prod\n",
+    )
+    .unwrap();
+    let app = TestApp::start();
+    open(&app, &root);
+    for name in ["lab", "prod"] {
+        app.call(
+            "profile_save",
+            json!({
+                "previous": null,
+                "draft": {
+                    "name": name,
+                    "username": USERNAME,
+                    "auth": { "kind": "password", "password": PASSWORD },
+                },
+            }),
+        );
+    }
+    let login = |id: &str| app.call("host_login", json!({ "id": id, "protocol": null }));
+    assert_eq!(login("Lab/x.yaml")["kind"], "profile");
+    app.call(
+        "login_address_accept",
+        json!({ "id": "Lab/x.yaml", "changes": [] }),
+    );
+
+    fs::write(root.join("Lab").join("x.yaml"), "address: 192.0.2.5\n").unwrap();
+    app.call(
+        "folder_save_settings",
+        json!({
+            "path": "Lab",
+            "settings": { "credential_profile": "lab", "legacy_crypto": true },
+        }),
+    );
+    open(&app, &root);
+    let moved = login("Lab/x.yaml");
+    assert_eq!(moved["kind"], "moved", "{moved}");
+    assert_eq!(moved["changes"][0]["wasProfile"], "prod");
+    assert_eq!(moved["changes"][0]["profile"], "lab");
+}
