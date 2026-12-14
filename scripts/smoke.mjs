@@ -1731,6 +1731,47 @@ async function foldedToolEntries(evaluate, bar, what) {
   return entries;
 }
 
+/**
+ * Hosts written outside the app are new to this computer: their stored
+ * logins wait for a yes (#343), given here in the bottom card, every
+ * profile's group in turn, before the steps use them. Whatever is left is
+ * set aside so the card does not cover the window.
+ */
+async function sendWaitingLogins(evaluate, what) {
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
+  const count = (selector) =>
+    evaluate(`document.querySelectorAll(${JSON.stringify(selector)}).length`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const accept = "[data-logins-waiting-accept]";
+  // The card follows the reload that read the files: a moment.
+  const deadline = Date.now() + 10_000;
+  while (!(await exists("[data-logins-waiting]"))) {
+    if (Date.now() > deadline) return;
+    await sleep(100);
+  }
+  if (!(await exists(accept))) {
+    await clickOn("[data-logins-waiting-action=review]");
+  }
+  await until(`${what}' logins listed`, () => exists(accept));
+  for (let round = 0; await exists(accept); round += 1) {
+    if (round === 10) fail(`${what}' logins were never sent`);
+    const before = await count(accept);
+    await clickOn(accept);
+    await until(
+      `${what}' logins sent`,
+      async () => (await count(accept)) < before,
+    );
+    // What is left folds back to one line: unfold it again.
+    if ((await exists("[data-logins-waiting]")) && !(await exists(accept))) {
+      await clickOn("[data-logins-waiting-action=review]");
+    }
+  }
+  if (await exists("[data-logins-waiting]")) {
+    await clickOn("[data-logins-waiting-action=dismiss]");
+  }
+}
+
 /** Clicks `selector` with the mouse if it is on the page. */
 async function mouseClickIfThere(evaluate, selector) {
   if (await evaluate(`!!document.querySelector(${JSON.stringify(selector)})`))
@@ -9877,44 +9918,6 @@ async function jobs({
   const exists = (selector) =>
     evaluate(`!!document.querySelector(${json(selector)})`);
   const clickOn = (selector) => mouseClick(evaluate, selector);
-  // Hosts written outside the app are new to this computer: their stored
-  // logins wait for a yes (#343), given here in the bottom card, every
-  // profile's group in turn, before a job plans them.
-  const sendWaitingLogins = async (what) => {
-    const accept = "[data-logins-waiting-accept]";
-    // The card follows the reload that read the files: a moment.
-    const deadline = Date.now() + 10_000;
-    while (!(await exists("[data-logins-waiting]"))) {
-      if (Date.now() > deadline) return;
-      await sleep(100);
-    }
-    if (!(await exists(accept))) {
-      await clickOn("[data-logins-waiting-action=review]");
-    }
-    await until(`${what}' logins listed`, () => exists(accept));
-    for (let round = 0; await exists(accept); round += 1) {
-      if (round === 10) fail(`${what}' logins were never sent`);
-      const before = await evaluate(
-        `document.querySelectorAll(${JSON.stringify(accept)}).length`,
-      );
-      await clickOn(accept);
-      await until(
-        `${what}' logins sent`,
-        async () =>
-          (await evaluate(
-            `document.querySelectorAll(${JSON.stringify(accept)}).length`,
-          )) < before,
-      );
-      // What is left folds back to one line: unfold it again.
-      if ((await exists("[data-logins-waiting]")) && !(await exists(accept))) {
-        await clickOn("[data-logins-waiting-action=review]");
-      }
-    }
-    // Nothing left: the card goes; anything else is set aside.
-    if (await exists("[data-logins-waiting]")) {
-      await clickOn("[data-logins-waiting-action=dismiss]");
-    }
-  };
   const dialog = JOB_TAB;
   const atStep = (name) => exists(`${dialog}[data-step=${name}]`);
   const profilesDialog = CREDENTIALS;
@@ -10150,7 +10153,7 @@ async function jobs({
     await until("the TelnetJobs folder in the tree", () => exists(telnetRow));
     // Written outside the app, they are hosts this computer has not seen:
     // their stored login waits for a yes (#343), given in the bottom card.
-    await sendWaitingLogins("the TelnetJobs hosts");
+    await sendWaitingLogins(evaluate, "the TelnetJobs hosts");
     await clickOn(telnetRow);
     await showDetails(evaluate);
     await until("the TelnetJobs folder's side panel", () =>
@@ -10705,7 +10708,7 @@ async function jobs({
     const backupHost = "Jobs/jobs-b1.yaml";
     const backupRow = `nav [data-host="${backupHost}"]`;
     await until("jobs-b1 in the tree", () => exists(backupRow));
-    await sendWaitingLogins("jobs-b1");
+    await sendWaitingLogins(evaluate, "jobs-b1");
     await clickOn(backupRow);
     await showDetails(evaluate);
     await until("jobs-b1's side panel", () => exists(".side [data-menu-run]"));
@@ -10978,6 +10981,8 @@ async function jobs({
           `${history} [name=config-other-host] option[value="${otherHostId}"]`,
         ),
       );
+      // jobs-c1 was written on disk: its login waits in the card (#343).
+      await sendWaitingLogins(evaluate, "jobs-c1");
       await clickOn(`${history} [data-config-action=compare-host]`);
       await until("the hosts' diff", () =>
         exists(`${history} [data-diff-caption]`),
@@ -11602,6 +11607,8 @@ async function filesTab({
       "the files hosts in the tree",
       async () => (await exists(row(r1))) && (await exists(row(typed))),
     );
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the files hosts");
 
     // A typed login and an unknown host key, over the tab. The key is
     // unknown: the trusted keys start empty (and are put back after).
@@ -12339,6 +12346,8 @@ async function keptLayouts({
         (await exists(row("Kept/kept-r1.yaml"))) &&
         (await exists(row("Kept/kept-prod.yaml"))),
     );
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the kept hosts");
     await doubleClick(row("Kept/kept-r1.yaml"));
     await until("kept-r1 connected", async () =>
       (await tabs()).some((tab) => tab.state === "connected"),
@@ -12676,6 +12685,8 @@ async function fileTransfers({
     await expandFolder(evaluate, folderRow);
     await until("the transfer hosts in the tree", () => exists(row(scp)));
     await until("the verified host in the tree", () => exists(row(verifyHost)));
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the transfer hosts");
 
     // A terminal to the same server, for its test shell's commands.
     await doubleClick(row(r1));
@@ -13976,6 +13987,8 @@ async function fileJob({ evaluate, fillForm, screenshot, step }) {
     );
     const folderRow = 'nav button[data-item=folder][data-path="Staging"]';
     await until("the Staging folder in the tree", () => exists(folderRow));
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the Staging hosts");
 
     // From the folder's panel, a third kind beside snippet and script.
     await clickOn(folderRow);
