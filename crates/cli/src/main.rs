@@ -33,6 +33,7 @@ fn usage() -> String {
 Usage:
   {NAME} inventory <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
   {NAME} credentials <workspace folder> <host id>
+  {NAME} credentials <workspace folder> --host <id>...
   {NAME} secret <workspace folder> <name>
   {NAME} tunnel <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
                 [--port <number>...]
@@ -64,7 +65,15 @@ inventory   prints the workspace's hosts as JSON, each with the settings that
             and into the JSON's \"problems\"; they do not stop the export.
 credentials prints, as JSON, the login of the credential profile a host
             uses: username, then password, private key file and passphrase,
-            or nothing for the SSH agent; and any enable secret.
+            or nothing for the SSH agent; and any enable secret. With
+            --host (repeated) it answers for many hosts in one run, as JSON
+            {{\"format\": 1, \"hosts\": [...]}}: for each host (in the order
+            given, once each) \"host\", and either \"login\" (what the
+            one-host form prints) or \"refused\" (why, as the one-host form
+            says it), the other null. Each host is checked by itself: one
+            refused does not stop the others, and the exit status is 0. An
+            unknown host, or a store that cannot be read, is status 1 and
+            prints nothing.
 secret      prints, as JSON, the value of the workspace's named secret.
 tunnel      opens a loopback tunnel to each host behind jump hosts (in the
             same limits as inventory), through its jump chain as {PRODUCT}

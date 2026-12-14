@@ -48,6 +48,23 @@ session: none in an SSH session or WSL, and it says so), or from the vault
 after asking its master password on the terminal. A password is never taken from the command line or the
 environment, and nothing is written to disk.
 
+For many hosts at once, name each with `--host`:
+
+```powershell
+enodix-cli credentials C:\Work\inventory --host Europe/Madrid/core-r1.yaml --host Europe/Madrid/core-r2.yaml
+```
+
+It prints `{"format": 1, "hosts": [...]}`: one entry per host, in the order
+given and once each, with `host` and either `login` (what the one-host form
+prints) or `refused` (why, as the one-host form says it), the other `null`.
+Each host is checked by itself, as the one-host form checks it: a host file
+this computer has not seen, or one whose address, port, way, proxy or
+profile changed, is refused until you confirm it (see below), while the
+other hosts still get their logins, and the exit status stays 0. The app is
+asked once, and the vault's master password typed once, for the whole run.
+An unknown host, a host outside a script job's, or a store that cannot be
+read (the app said no, its vault is locked) exits with 1 and prints nothing.
+
 ## Open tunnels to hosts behind jump hosts
 
 `tunnel` opens a port on `127.0.0.1` for each host behind jump hosts,

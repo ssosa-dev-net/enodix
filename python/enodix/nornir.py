@@ -128,7 +128,7 @@ from nornir.core.inventory import (
     ParentGroups,
 )
 
-from . import Folder, EnodixError, Tunnels, credentials, inventory, tunnels
+from . import Folder, EnodixError, LoginsRefused, Tunnels, host_credentials, inventory, tunnels
 from ._tunnel import (
     no_chain_reason,
     Unreachable,
@@ -288,26 +288,27 @@ def _allowed(value: Any) -> Dict[str, frozenset]:
 
 
 def _logins(exported: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """Each host's login (by host id), asked once per credential profile."""
+    """Each host's login (by host id), each from a check of that host
+    (#395): never one host's answer for another of the same profile. A
+    refused host stops the load, naming every refused host and why."""
     root = exported["workspace"]["root"]
-    by_profile: Dict[str, Dict[str, Any]] = {}
-    logins: Dict[str, Dict[str, Any]] = {}
-    for host in exported["hosts"]:
-        profile = host["settings"]["credential_profile"]
-        if not profile:
-            continue
-        key = profile.lower()
-        if key not in by_profile:
-            try:
-                by_profile[key] = credentials(root, host["id"])
-            except EnodixError as error:
-                raise EnodixError(
-                    f"cannot get the login of {host['id']} (credential profile {profile}): "
-                    f"{error}. Set the profile up, limit the inventory to other hosts, "
-                    "or load it with credentials=False"
-                ) from error
-        logins[host["id"]] = by_profile[key]
-    return logins
+    ids = [host["id"] for host in exported["hosts"] if host["settings"]["credential_profile"]]
+    if not ids:
+        return {}
+    answers = host_credentials(root, ids)
+    refused = {host: answer["refused"] for host, answer in answers.items() if answer["login"] is None}
+    missing = [host for host in ids if host not in answers]
+    for host in missing:
+        refused[host] = "enodix-cli gave no answer for it"
+    if refused:
+        raise LoginsRefused(
+            f"the login of {len(refused)} host(s) was refused, so nothing was loaded: "
+            + "; ".join(f"{host}: {reason}" for host, reason in refused.items())
+            + ". Confirm a waiting login in the app or with enodix-cli logins accept, set the "
+            "profile up, limit the inventory to other hosts, or load it with credentials=False",
+            refused,
+        )
+    return {host: answers[host]["login"] for host in ids}
 
 
 def build_inventory(

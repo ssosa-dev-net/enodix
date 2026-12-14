@@ -396,7 +396,11 @@ fn it_says_what_is_missing() {
         &["credentials", ws][..],
         &["secret"][..],
         &["secret", ws, "a", "b"][..],
-        &["credentials", ws, "--host", "r1.yaml"][..],
+        &["credentials", ws, "r1.yaml", "--host", "r2.yaml"][..],
+        &["credentials", ws, "--folder", "site"][..],
+        &["credentials", ws, "--host", "r1.yaml", "--folder", "site"][..],
+        &["credentials", ws, "--host"][..],
+        &["credentials", "--host", "r1.yaml"][..],
     ] {
         assert_eq!(setup.run(args).status.code(), Some(2), "{args:?}");
     }
@@ -1257,4 +1261,171 @@ fn the_approval_option_goes_before_the_command_once() {
     assert_eq!(twice.status.code(), Some(2), "{}", stderr(&twice));
     let after = setup.run_with_input(&["secret", setup.ws(), "x", "--approval-from-stdin"], "\n");
     assert_eq!(after.status.code(), Some(2), "{}", stderr(&after));
+}
+
+// --- The batched form (#395) ---
+
+/// `credentials <ws> --host <id>...` prints the answer of each host, in
+/// the order given and once each: its login (as the one-host form prints
+/// it) or why it is refused, and one refused host does not stop the
+/// others. The app is asked once for them all.
+#[test]
+fn the_batched_form_answers_each_host_by_itself() {
+    let setup = Setup::new();
+    let (_app, asked) = counting(&setup);
+    let ws = setup.ws();
+    let output = setup.run_with_input(
+        &[
+            "--approval-from-stdin",
+            "credentials",
+            ws,
+            "--host",
+            "site\\r1.yaml",
+            "--host=r4.yaml",
+            "--host",
+            "r2.yaml",
+            "--host",
+            "r5.yaml",
+            "--host",
+            "site/r1.yaml",
+        ],
+        "\n",
+    );
+    let mut printed = answered(&output);
+    assert!(printed["approval"].is_string());
+    printed.as_object_mut().unwrap().remove("approval");
+    assert_eq!(*asked.lock().unwrap(), 1);
+    let hosts = printed["hosts"].as_array().unwrap();
+    let ids: Vec<&str> = hosts.iter().map(|h| h["host"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["site/r1.yaml", "r4.yaml", "r2.yaml", "r5.yaml"]);
+    assert_eq!(printed["format"], 1);
+    assert_eq!(hosts[0]["login"], r1_credentials());
+    assert_eq!(hosts[0]["refused"], Value::Null);
+    assert_eq!(hosts[1]["login"], Value::Null);
+    assert_eq!(hosts[1]["refused"], "r4.yaml has no credential profile");
+    assert_eq!(hosts[2]["login"]["username"], "netops");
+    assert_eq!(
+        hosts[3]["refused"],
+        "the credential profile nowhere is not set up on this computer"
+    );
+    // A host id that starts with `-`, after `=`.
+    fs::write(
+        setup.workspace.join("-spare.yaml"),
+        "address: 192.0.2.8\ncredential_profile: keys\n",
+    )
+    .unwrap();
+    let spare = answered(&setup.run(&["credentials", ws, "--host=-spare.yaml"]));
+    assert_eq!(spare["hosts"][0]["host"], "-spare.yaml");
+}
+
+/// Two hosts that share a profile: each is checked by itself (#395). When
+/// a pull moves r2 to a new address, r2 waits for a yes, and is refused
+/// with the reason while r1 still gets the login.
+#[test]
+fn two_hosts_of_one_profile_are_each_checked_and_the_moved_one_is_refused() {
+    let setup = Setup::new();
+    let _app = setup.serve(memory_store());
+    fs::write(setup.workspace.join("site/r2.yaml"), "address: 192.0.2.2\n").unwrap();
+    let ws = setup.ws();
+    let both = [
+        "credentials",
+        ws,
+        "--host",
+        "site/r1.yaml",
+        "--host",
+        "site/r2.yaml",
+    ];
+    let first = answered(&setup.run(&both));
+    for host in first["hosts"].as_array().unwrap() {
+        assert_eq!(host["login"]["profile"], "LAB", "{host}");
+    }
+    fs::write(
+        setup.workspace.join("site/r2.yaml"),
+        "address: 203.0.113.9\n",
+    )
+    .unwrap();
+    let after = answered(&setup.run(&both));
+    let hosts = after["hosts"].as_array().unwrap();
+    assert_eq!(hosts[0]["login"], r1_credentials());
+    assert_eq!(hosts[1]["login"], Value::Null);
+    let reason = hosts[1]["refused"].as_str().unwrap();
+    assert!(reason.contains("203.0.113.9"), "{reason}");
+    assert!(reason.contains("enodix-cli logins accept"), "{reason}");
+    // The one-host form says the same.
+    refused(
+        &setup.run(&["credentials", ws, "site/r2.yaml"]),
+        "203.0.113.9",
+    );
+}
+
+/// An unknown host, a host outside the script job's, or an app that says
+/// no fails the whole run (status 1), printing nothing.
+#[test]
+fn the_batched_form_fails_whole_on_an_unknown_host_or_a_refused_store() {
+    let setup = Setup::new();
+    let ws = setup.ws();
+    {
+        let _app = setup.serve(memory_store());
+        refused(
+            &setup.run(&[
+                "credentials",
+                ws,
+                "--host",
+                "site/r1.yaml",
+                "--host",
+                "nope.yaml",
+            ]),
+            "there is no host nope.yaml",
+        );
+        let targets = setup.data.join("targets.json");
+        fs::write(
+            &targets,
+            json!({ "format": 1, "workspace": setup.workspace, "hosts": ["site/r1.yaml"] })
+                .to_string(),
+        )
+        .unwrap();
+        let mut command = setup.command(&[
+            "credentials",
+            ws,
+            "--host",
+            "site/r1.yaml",
+            "--host",
+            "r2.yaml",
+        ]);
+        command.env("ENODIX_JOB_TARGETS", &targets);
+        without_terminal(&mut command);
+        refused(
+            &command.output().unwrap(),
+            "the hosts r2.yaml are not among the hosts of the job this script runs in",
+        );
+    }
+    let access = AgentAccess::open_to(SCOPE);
+    let asked = Arc::new(Mutex::new(0usize));
+    let counting = asked.clone();
+    let answering = Arc::downgrade(&access);
+    access.on_question(move |question| {
+        *counting.lock().unwrap() += 1;
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, false);
+        }
+        true
+    });
+    let _app = AgentServer::start(
+        AgentEndpoint::for_data_folder(&setup.data),
+        memory_store(),
+        access,
+    )
+    .unwrap();
+    refused(
+        &setup.run(&[
+            "credentials",
+            ws,
+            "--host",
+            "site/r1.yaml",
+            "--host",
+            "r2.yaml",
+        ]),
+        "the app refused to give it out",
+    );
+    assert_eq!(*asked.lock().unwrap(), 1);
 }

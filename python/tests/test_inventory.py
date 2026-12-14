@@ -293,19 +293,65 @@ class Logins(BridgeTest):
         self.assertIn("nowhere", message)
         self.assertIn("credentials=False", message)
 
-    def test_one_question_per_profile(self) -> None:
+    def test_one_run_checks_every_host_by_itself(self) -> None:
         self.workspace.write("devices/r-pass2.yaml", "address: 127.0.0.2\n")
-        with mock.patch("enodix.nornir.credentials", wraps=enodix.credentials) as asked:
+        with mock.patch("enodix._cli.subprocess.run", wraps=subprocess.run) as started:
             inventory = EnodixInventory(
                 str(self.workspace.root),
                 hosts=["devices/r-pass.yaml", "devices/r-pass2.yaml", "devices/r-key.yaml"],
                 allow_unchecked_host_keys=["devices/r-pass2.yaml"],
             ).load()
-        self.assertEqual(asked.call_count, 2)
+        asked = [call.args[0] for call in started.call_args_list if "credentials" in call.args[0]]
+        # One run of the binary, naming each host (#395): not one per profile.
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(
+            [part for part in asked[0] if part.startswith("devices/")],
+            ["devices/r-pass.yaml", "devices/r-pass2.yaml", "devices/r-key.yaml"],
+        )
         first, second, _ = inventory.hosts.values()
         password = self.server.profile("lab")["auth"]["password"]
         self.assertEqual(first.get_connection_parameters("netmiko").password, password)
         self.assertEqual(second.get_connection_parameters("netmiko").password, password)
+
+    def test_a_host_of_a_shared_profile_that_waits_stops_the_load(self) -> None:
+        # r-pass and r-pass2 share the profile lab, and both are seen here.
+        self.workspace.write("devices/r-pass2.yaml", "address: 127.0.0.2\n")
+        both = ["devices/r-pass.yaml", "devices/r-pass2.yaml"]
+        loaded = EnodixInventory(
+            str(self.workspace.root), hosts=both, allow_unchecked_host_keys=both
+        ).load()
+        self.assertEqual(len(loaded.hosts), 2)
+        # A pull moves r-pass2: it waits for a yes, and r-pass's answer is
+        # not handed to it (#395).
+        self.workspace.write("devices/r-pass2.yaml", "address: 203.0.113.9\n")
+        with self.assertRaises(enodix.LoginsRefused) as raised:
+            EnodixInventory(str(self.workspace.root), hosts=both).load()
+        self.assertEqual(list(raised.exception.refused), ["devices/r-pass2.yaml"])
+        reason = raised.exception.refused["devices/r-pass2.yaml"]
+        self.assertIn("203.0.113.9", reason)
+        self.assertIn("enodix-cli logins accept", reason)
+        message = str(raised.exception)
+        self.assertIn("devices/r-pass2.yaml", message)
+        self.assertNotIn("devices/r-pass.yaml:", message)
+        self.assertNotIn(self.server.profile("lab")["auth"]["password"], message)
+        # The same answers, host by host, without Nornir.
+        answers = enodix.host_credentials(self.workspace.root, both)
+        self.assertEqual(answers["devices/r-pass.yaml"]["login"]["username"], self.server.profile("lab")["username"])
+        self.assertIsNone(answers["devices/r-pass.yaml"]["refused"])
+        self.assertIsNone(answers["devices/r-pass2.yaml"]["login"])
+        self.assertEqual(answers["devices/r-pass2.yaml"]["refused"], reason)
+
+    def test_many_hosts_are_asked_in_runs_short_enough_for_a_command_line(self) -> None:
+        ids = [f"devices/{'x' * 40}-{number}.yaml" for number in range(250)]
+        for host in ids:
+            self.workspace.write(host, "address: 127.0.0.1\n")
+        with mock.patch("enodix._cli.subprocess.run", wraps=subprocess.run) as started:
+            answers = enodix.host_credentials(self.workspace.root, ids)
+        runs = [call.args[0] for call in started.call_args_list if "credentials" in call.args[0]]
+        self.assertGreater(len(runs), 1)
+        self.assertTrue(all(len(" ".join(command)) < 16000 for command in runs))
+        self.assertEqual(list(answers), ids)
+        self.assertTrue(all(answer["login"] for answer in answers.values()))
 
     def test_the_agent_serves_this_workspace_s_scope(self) -> None:
         self.assertEqual(self.server.agent["scope"], SCOPE)
