@@ -58,6 +58,7 @@ fn host(username: Option<&str>) -> SystemSshHost {
         port: 2222,
         username: username.map(Into::into),
         identity_file: None,
+        agent_key: None,
         jumps: None,
     }
 }
@@ -313,6 +314,7 @@ fn the_profiles_key_file_is_the_only_identity_offered() {
             None,
             &SystemSshHost {
                 identity_file: Some(file.into()),
+                agent_key: None,
                 ..host(Some("admin"))
             },
             Vec::new(),
@@ -355,6 +357,7 @@ fn a_relative_key_file_is_given_against_the_apps_working_directory() {
         None,
         &SystemSshHost {
             identity_file: Some(Path::new("keys").join("id_rsa")),
+            agent_key: None,
             ..host(Some("admin"))
         },
         Vec::new(),
@@ -378,6 +381,7 @@ fn the_key_fetch_logs_in_with_nothing() {
         None,
         &SystemSshHost {
             identity_file: Some("/home/me/id_rsa".into()),
+            agent_key: None,
             ..host(Some("admin"))
         },
         Vec::new(),
@@ -438,6 +442,7 @@ fn any_host_name_gets_an_alias_the_client_reads_whole() {
             port: 22,
             username: None,
             identity_file: None,
+            agent_key: None,
             jumps: None,
         },
         Vec::new(),
@@ -516,6 +521,7 @@ async fn the_installed_client_accepts_the_arguments() {
                     // Git's MSYS client, on Windows, reads a quote in any
                     // argument as quoting (a known limit for it alone).
                     identity_file: Some(folders[2].join("id_rsa")),
+                    agent_key: None,
                     ..host(Some("admin"))
                 },
                 Vec::new(),

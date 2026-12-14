@@ -84,8 +84,21 @@ class Server:
     """The example test SSH server (a plain one and a device-mode one) and
     the credential agent for ``workspace``'s data folder."""
 
-    def __init__(self, workspace: Workspace) -> None:
+    def __init__(self, workspace: Workspace, named_key_agent: bool = False) -> None:
         program = required("ENODIX_TEST_SSH_SERVER")
+        #: With ``named_key_agent`` (#262): the SSH agent holding a decoy key
+        #: and then the device's key (point ``SSH_AUTH_SOCK`` at it), and the
+        #: file listing the keys clients tried on the device.
+        self.ssh_agent: Optional[str] = None
+        self.keys_tried_file: Optional[Path] = None
+        extra: List[str] = []
+        if named_key_agent:
+            if os.name == "nt":
+                self.ssh_agent = rf"\\.\pipe\enodix-test-agent-{secrets.token_hex(8)}"
+            else:
+                self.ssh_agent = str(workspace.data / "ssh-agent.sock")
+            self.keys_tried_file = workspace.data / "keys-tried.txt"
+            extra = ["--named-key-agent", self.ssh_agent, "--keys-tried", str(self.keys_tried_file)]
         self.process = subprocess.Popen(
             [
                 program,
@@ -95,6 +108,7 @@ class Server:
                 "--credential-agent",
                 str(workspace.data),
                 SCOPE,
+                *extra,
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -120,6 +134,16 @@ class Server:
                 self.port = int(match[1])
             elif match := re.match(r"device \S+ \(device-mode shell\) listening on 127\.0\.0\.1:(\d+)", line):
                 self.device_port = int(match[1])
+
+    def keys_tried(self) -> List[str]:
+        """The fingerprints of the keys clients tried on the device, in
+        order (``named_key_agent`` only; the server rewrites the file within
+        a few milliseconds of each)."""
+        assert self.keys_tried_file is not None
+        try:
+            return self.keys_tried_file.read_text(encoding="utf-8").split()
+        except FileNotFoundError:
+            return []
 
     def profile(self, name: str) -> Dict[str, Any]:
         return next(p for p in self.agent["profiles"] if p["name"] == name)
@@ -224,6 +248,9 @@ class BridgeTest(unittest.TestCase):
     """A fixture copy and its server for each test; ``devices/`` reaches
     the device-mode server and uses the ``lab`` profile."""
 
+    #: Whether the server also runs the SSH agent of ``--named-key-agent``.
+    NAMED_KEY_AGENT = False
+
     def setUp(self) -> None:
         required("ENODIX_CLI")
         # Each test's agent is a new "app": an approval from another
@@ -237,7 +264,7 @@ class BridgeTest(unittest.TestCase):
         self.addCleanup(faulthandler.cancel_dump_traceback_later)
         self.workspace = Workspace()
         self.addCleanup(self.workspace.close)
-        self.server = Server(self.workspace)
+        self.server = Server(self.workspace, named_key_agent=self.NAMED_KEY_AGENT)
         self.addCleanup(self.server.close)
         self.workspace.write(
             "devices/_folder.yaml",

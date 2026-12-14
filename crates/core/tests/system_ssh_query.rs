@@ -143,6 +143,7 @@ fn open_asking(
         port: 1,
         username: Some("admin".into()),
         identity_file: None,
+        agent_key: None,
         jumps: None,
     };
     let target = system_ssh_target_asking(Some(&client.program()), &host, Vec::new());

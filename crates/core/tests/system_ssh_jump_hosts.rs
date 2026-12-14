@@ -55,6 +55,7 @@ fn device_behind(port: u16, jump_hosts: Vec<JumpHost>) -> SystemSshHost {
         port,
         username: Some(USERNAME.into()),
         identity_file: None,
+        agent_key: None,
         jumps: Some(SystemSshJumps {
             jump_hosts,
             connect_timeout: Duration::from_secs(5),
@@ -262,6 +263,7 @@ fn real_target(
         Some(program),
         &SystemSshHost {
             identity_file: Some(keys.path().join("no_such_key")),
+            agent_key: None,
             ..device_behind(device.port(), vec![bastion_at(bastion)])
         },
         vec![(

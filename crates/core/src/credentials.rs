@@ -1325,10 +1325,11 @@ impl<'a> Profiles<'a> {
     /// The host `id` for the system's ssh client (#27): its address, its
     /// port (SSH's default when nothing sets one) and the username of its
     /// credential profile, if it has a usable one, with the profile's key
-    /// file if it logs in with one (#129). Never a secret: the client asks
-    /// for the password or passphrase itself. A host behind jump hosts has
-    /// them (as [`Self::jump_hosts`]: each logs in with its own profile),
-    /// which the app connects itself and tunnels the client through.
+    /// file if it logs in with one (#129) or the agent key it names (#262).
+    /// Never a secret: the client asks for the password or passphrase
+    /// itself. A host behind jump hosts has them (as [`Self::jump_hosts`]:
+    /// each logs in with its own profile), which the app connects itself
+    /// and tunnels the client through.
     pub fn system_ssh_host(&self, id: &HostId) -> Result<SystemSshHost, ProfileError> {
         let host = self.resolve(id)?;
         let jump_hosts = self.jump_hosts(id)?;
@@ -1357,6 +1358,17 @@ impl<'a> Profiles<'a> {
             AuthSummary::PrivateKey { key_file, .. } => Some(key_file.clone()),
             _ => None,
         });
+        // The agent key the profile names (#262), as an SSH session reads it.
+        let agent_key = profile.as_ref().and_then(|profile| match &profile.auth {
+            AuthSummary::Agent {
+                key: Some(key),
+                only_this_key,
+            } if !key.trim().is_empty() => Some(AgentKeyChoice {
+                key: key.trim().to_owned(),
+                only: *only_this_key,
+            }),
+            _ => None,
+        });
         Ok(SystemSshHost {
             host: host.host.address.trim().to_owned(),
             port: host.port_or(DEFAULT_SSH_PORT),
@@ -1364,6 +1376,7 @@ impl<'a> Profiles<'a> {
                 .map(|profile| profile.username.clone())
                 .filter(|name| !name.is_empty()),
             identity_file,
+            agent_key,
             jumps,
         })
     }

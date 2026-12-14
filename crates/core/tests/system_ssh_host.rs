@@ -9,8 +9,8 @@ use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
 };
 use enodix_core::session::{
-    system_ssh_target, SessionRecord, SshAuth, SystemSshHost, Transport, DEFAULT_SSH_PORT,
-    SYSTEM_SSH_WARNING,
+    system_ssh_target, AgentKeyChoice, SessionRecord, SshAuth, SystemSshHost, Transport,
+    DEFAULT_SSH_PORT, SYSTEM_SSH_WARNING,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use tempfile::TempDir;
@@ -46,6 +46,7 @@ fn a_host_with_no_profile_leaves_the_user_to_the_client() {
             port: 2222,
             username: None,
             identity_file: None,
+            agent_key: None,
             jumps: None,
         }
     );
@@ -83,6 +84,69 @@ fn a_profiles_key_file_is_passed_but_never_its_passphrase() {
     );
     let target = system_ssh_target(None, &host, Vec::new(), &Default::default());
     assert!(!format!("{target:?}").contains("s3cret-phrase"));
+}
+
+/// #262: an agent profile that names its key has the client offer that
+/// key (alone with "only this key"); one that names none leaves the client
+/// to the agent's keys in its own order.
+#[test]
+fn an_agent_profiles_named_key_is_passed() {
+    let (_temp, workspace) = workspace(&[
+        ("only.yaml", "address: 10.0.0.9\ncredential_profile: only\n"),
+        (
+            "first.yaml",
+            "address: 10.0.0.9\ncredential_profile: first\n",
+        ),
+        (
+            "whole.yaml",
+            "address: 10.0.0.9\ncredential_profile: whole\n",
+        ),
+    ]);
+    let store = MemoryStore::new();
+    for (name, key, only_this_key) in [
+        ("only", Some(" SHA256:abc "), true),
+        ("first", Some("laptop"), false),
+        ("whole", None, false),
+    ] {
+        store
+            .put(
+                &workspace.credential_scope(),
+                &CredentialProfile {
+                    name: name.into(),
+                    username: "admin".into(),
+                    auth: ProfileAuth::Agent {
+                        key: key.map(Into::into),
+                        only_this_key,
+                    },
+                    enable_secret: None,
+                },
+            )
+            .unwrap();
+    }
+    let profiles = Profiles::new(&store, &workspace);
+    let key = |id: &str| {
+        profiles
+            .system_ssh_host(&HostId::new(id))
+            .unwrap()
+            .agent_key
+    };
+    assert_eq!(
+        key("only.yaml"),
+        Some(AgentKeyChoice {
+            key: "SHA256:abc".into(),
+            only: true
+        })
+    );
+    assert_eq!(
+        key("first.yaml"),
+        Some(AgentKeyChoice {
+            key: "laptop".into(),
+            only: false
+        })
+    );
+    assert_eq!(key("whole.yaml"), None);
+    let host = profiles.system_ssh_host(&HostId::new("only.yaml")).unwrap();
+    assert_eq!(host.identity_file, None);
 }
 
 #[test]

@@ -47,8 +47,8 @@ use tokio::task::JoinHandle;
 use super::local;
 use super::ssh::{open_jump_chain, JumpConnections};
 use super::{
-    CloseReason, HostKeyDecision, HostKeyQuestion, JumpHost, Link, LocalTarget, OpenError,
-    QuestionId,
+    AgentKeyChoice, CloseReason, HostKeyDecision, HostKeyQuestion, JumpHost, Link, LocalTarget,
+    OpenError, QuestionId,
 };
 use crate::known_hosts::{HostKey, KnownHosts};
 
@@ -298,6 +298,12 @@ pub struct SystemSshHost {
     /// `IdentitiesOnly`). `None`: the client's default identities
     /// (`~/.ssh/id_*`) and the agent.
     pub identity_file: Option<PathBuf>,
+    /// The agent key the host's credential profile names, if it logs in
+    /// with the SSH agent and names one (#262): the session writes its
+    /// public half into [`AGENT_KEY_FILE`] and gives it with `-i`, so that
+    /// the client asks the agent for that key first, and for no other key
+    /// (`IdentitiesOnly`) when the profile says "only this key".
+    pub agent_key: Option<AgentKeyChoice>,
     /// The jump hosts the host is reached through, if any: the app
     /// connects them and the client goes through a tunnel to the device
     /// (see the module's documentation).
@@ -417,6 +423,10 @@ pub fn host_key_alias(host: &str) -> String {
 
 /// The session's known-hosts file in the private folder.
 pub const KNOWN_HOSTS_FILE: &str = "known_hosts";
+
+/// The file in the private folder holding the public half of the agent
+/// key the host's profile names ([`SystemSshHost::agent_key`], #262).
+pub const AGENT_KEY_FILE: &str = "agent_key.pub";
 
 /// The file in the private folder the client writes the fetched key into.
 pub const SCANNED_FILE: &str = "scanned_host_key";
@@ -566,7 +576,9 @@ impl SystemSshTarget {
     /// file. The file is named without a path, as the client reads it from
     /// where it starts: no folder name (a user's `O'Brien`, a `$`, a space)
     /// ever goes through the client's own splitting of option values, which
-    /// takes quotes and `${...}` apart.
+    /// takes quotes and `${...}` apart. A host with an
+    /// [`SystemSshHost::agent_key`] is given [`AGENT_KEY_FILE`], which the
+    /// folder must hold.
     pub fn command(&self, folder: &Path) -> LocalTarget {
         self.session_command(folder, None)
     }
@@ -599,6 +611,15 @@ impl SystemSshTarget {
             args.push("-i".into());
             args.push(identity);
             push_option(&mut args, "IdentitiesOnly", "yes");
+        } else if let Some(choice) = &self.host.agent_key {
+            // The public half only: the client finds the key in the agent
+            // and asks the agent to sign (#262). Named without a path, as
+            // the client starts in the folder.
+            args.push("-i".into());
+            args.push(AGENT_KEY_FILE.into());
+            if choice.only {
+                push_option(&mut args, "IdentitiesOnly", "yes");
+            }
         }
         self.finish(args, folder, tunnel)
     }
@@ -1099,6 +1120,50 @@ async fn prepare(
             ))));
         }
     }
+    // The agent key the profile names (#262), before anything connects:
+    // "only this key" with a key the agent does not hold ends the session
+    // here, as an SSH session's login fails, rather than letting the
+    // client offer every other key.
+    let agent_key = match &host.agent_key {
+        Some(choice) if host.identity_file.is_none() => {
+            let agent = super::agent::openssh_client_agent(&target.environment);
+            match super::agent::chosen_public_key(&agent, choice).await {
+                Ok(Some(key)) => Some(key),
+                Err(error) if choice.only => {
+                    return Err(CloseReason::Failed(OpenError::Agent(error)));
+                }
+                Ok(None) => {
+                    let (prompter, _asker, _replies) = link.askers();
+                    prompter.notice(&format!(
+                        "the SSH agent holds no key named {}: ssh offers the agent's keys and its own in its usual order",
+                        choice.key
+                    ));
+                    None
+                }
+                Err(error) => {
+                    let (prompter, _asker, _replies) = link.askers();
+                    prompter.notice(&format!("{error}: ssh offers the keys it finds itself"));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let unnamed;
+    let target = if host.agent_key.is_some() && agent_key.is_none() {
+        // No key file to name: the client is not pointed at one.
+        unnamed = SystemSshTarget {
+            host: SystemSshHost {
+                agent_key: None,
+                ..host.clone()
+            },
+            ..target.clone()
+        };
+        &unnamed
+    } else {
+        target
+    };
+    let host = &target.host;
     let alias = host_key_alias(&host.host);
     let read = |error: crate::known_hosts::KnownHostsError| failed(error.to_string());
     let mut trusted = known_hosts.trusted(&host.host, host.port).map_err(read)?;
@@ -1133,6 +1198,18 @@ async fn prepare(
             "cannot make a private folder for the host keys of the system's ssh client: {error}"
         ))
     })?;
+    if let Some(key) = &agent_key {
+        let text = key
+            .to_openssh()
+            .map_err(|error| failed(format!("cannot write the agent key: {error}")))?;
+        folder
+            .write(AGENT_KEY_FILE, &format!("{text}\n"))
+            .map_err(|error| {
+                failed(format!(
+                    "cannot write the agent key for the system's ssh client: {error}"
+                ))
+            })?;
+    }
     let lines = |marker: &str, keys: &[PublicKey]| -> Result<String, CloseReason> {
         let mut text = String::new();
         for key in keys {

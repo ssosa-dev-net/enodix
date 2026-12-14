@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from . import Tunnels, credentials, inventory, tunnels
+from ._agent_key import AgentKeyRefused, AgentKeys, login_options as agent_login_options
 from ._tunnel import behind as _behind, direct_host_keys, host_key_options
 
 #: The variable naming the file the facts go to.
@@ -68,12 +69,17 @@ def driver_arguments(
     driver: str,
     tunnel: Optional[Mapping[str, Any]] = None,
     direct: Optional[Mapping[str, Any]] = None,
+    agent_keys: Optional[AgentKeys] = None,
 ) -> Dict[str, Any]:
     """The keyword arguments of NAPALM's driver class ``driver`` for the
     exported ``host`` and its ``login`` (``enodix-cli credentials``),
     through ``tunnel`` (an entry of :attr:`enodix.Tunnels.hosts`) if the
     host is behind jump hosts; ``direct`` (:func:`enodix._tunnel.direct_host_keys`)
-    names the keys the app trusts for a host reached directly."""
+    names the keys the app trusts for a host reached directly. An agent
+    login that names a key gets it (#262, :mod:`enodix._agent_key`, the
+    agent's keys from ``agent_keys``); one that allows only that key raises
+    :class:`enodix._agent_key.AgentKeyRefused` if the agent does not hold
+    it."""
     settings = host.get("settings") or {}
     optional: Dict[str, Any] = {}
     port = tunnel["port"] if tunnel else settings.get("port")
@@ -95,9 +101,15 @@ def driver_arguments(
         if auth.get("passphrase"):
             optional["passphrase"] = auth["passphrase"]
     elif kind == "agent":
-        # Known limit (#122): a key the profile names is not honoured; every
-        # key the agent holds is tried.
-        optional.update(use_keys=True, allow_agent=True)
+        # The key the profile names, alone or first (#262). Only the drivers
+        # that log in through Netmiko read it; the others (PyEZ, ncclient)
+        # would offer every agent key and ``~/.ssh`` key themselves.
+        if auth.get("only_this_key") and (auth.get("key") or "").strip() and driver not in NETMIKO_DRIVERS:
+            raise AgentKeyRefused(
+                f"its profile allows only one SSH agent key, and NAPALM's {driver} driver cannot be "
+                "held to one key"
+            )
+        optional.update(agent_login_options(auth, agent_keys)["paramiko"])
     if login.get("enable_secret"):
         optional["secret"] = login["enable_secret"]
     checked = tunnel or direct
@@ -178,6 +190,8 @@ def collect(
     ids: List[str] = list(targets.get("hosts") or [])
     drivers: Dict[str, str] = dict(targets.get("napalm_drivers") or {})
     entries: Dict[str, Dict[str, Any]] = {}
+    # The SSH agent's keys, listed once if a profile names one (#262).
+    agent_keys = AgentKeys()
 
     def save() -> List[Dict[str, Any]]:
         listed = [entries[host] for host in ids if host in entries]
@@ -247,7 +261,11 @@ def collect(
         except Exception as error:
             return {"id": host_id, "error": f"its login could not be had: {_reason(error)}"}
         try:
-            facts = fetch(get_driver, driver, driver_arguments(host, login, driver, tunnel, direct))
+            arguments = driver_arguments(host, login, driver, tunnel, direct, agent_keys)
+        except Exception as error:
+            return {"id": host_id, "error": f"its login cannot be used: {_reason(error)}"}
+        try:
+            facts = fetch(get_driver, driver, arguments)
         except Exception as error:
             return {"id": host_id, "error": f"NAPALM ({driver}) failed: {_reason(error)}"}
         return {"id": host_id, "facts": facts}

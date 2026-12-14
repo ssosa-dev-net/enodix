@@ -105,6 +105,51 @@ pub async fn list_agent_keys(which: &SshAgent) -> Result<Vec<AgentKey>, AgentErr
     }
 }
 
+/// The public key `choice` names among the keys of the agents `which`
+/// names (#262): the key itself, also when the agent holds only a
+/// certificate of it. `None` when no agent holds such a key and `choice`
+/// is not "only this key" (which fails instead, as an SSH session does).
+pub(super) async fn chosen_public_key(
+    which: &SshAgent,
+    choice: &AgentKeyChoice,
+) -> Result<Option<PublicKey>, AgentError> {
+    let (agents, missing) = open(which, Some(choice)).await?;
+    if missing.is_some() {
+        return Ok(None);
+    }
+    // `choose` put the named key's entries first, certificates before it.
+    Ok(agents
+        .first()
+        .and_then(|agent| agent.keys.first())
+        .map(|held| match &held.identity {
+            Identity::Key(key) => key.clone(),
+            Identity::Certificate(certificate) => PublicKey::from(certificate.public_key().clone()),
+        }))
+}
+
+/// The agent the system's OpenSSH client uses with `environment` added to
+/// this process's (#262): the one `SSH_AUTH_SOCK` names there, else the
+/// one it names in this process (on Windows only a named pipe counts, as
+/// for [`SshAgent::System`]), else on Windows the Windows OpenSSH agent
+/// (the client does not talk to Pageant).
+pub(super) fn openssh_client_agent(environment: &[(String, String)]) -> SshAgent {
+    let given = environment
+        .iter()
+        .rev()
+        .find(|(name, _)| name == SSH_AUTH_SOCK)
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .filter(|value| !value.is_empty());
+    let given = given.or_else(|| {
+        std::env::var_os(SSH_AUTH_SOCK)
+            .filter(|value| !value.is_empty() && (!cfg!(windows) || is_named_pipe(value)))
+    });
+    match given {
+        Some(path) => SshAgent::At(path.into()),
+        None if cfg!(windows) => SshAgent::At(OPENSSH_AGENT_PIPE.into()),
+        None => SshAgent::System,
+    }
+}
+
 /// Puts the keys in the order to try them (#122): the named key's
 /// certificates, then the key itself, then (unless `only`) the others in
 /// the agent's order; an agent holding the named key goes first. Gives the

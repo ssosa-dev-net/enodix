@@ -277,7 +277,7 @@ class Logins(BridgeTest):
         self.assertEqual(host["enodix"]["login"], "agent")
         self.assertEqual(
             login_extras(host, "netmiko"),
-            {"use_keys": True, "allow_agent": True},
+            {"allow_agent": True},
         )
 
     def test_a_host_without_a_profile_has_no_login(self) -> None:
