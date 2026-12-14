@@ -521,6 +521,48 @@ fn a_pasted_line_waits_for_room_and_closing_the_session_stops_the_paste() {
     assert!(closing.elapsed() < Duration::from_secs(5));
 }
 
+/// A window closing a session sends `session_paste_stop` and then
+/// `session_close`, two requests the webview can hand over out of order.
+/// A stop that comes after the close is about the connection that ended:
+/// once the session reconnects, its pasted lines go (#353 follow-up; the
+/// smoke test's multi-send paste once found a reconnected member's part
+/// "stopped" before its first line).
+#[test]
+fn a_stop_for_a_closed_connection_does_not_stop_pastes_after_a_reconnect() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    session.close();
+    session.closed();
+    // The close's stop, handled after the close itself.
+    app.call("session_paste_stop", json!({ "id": session.id }));
+    session.reconnect().expect("reconnects");
+    let question = session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "question": question["id"], "decision": "trustOnce" }),
+    );
+    session.connected();
+    session.output_showing(&String::from_utf8_lossy(PROMPT));
+
+    let planned = plan(&app, session.id, "after-the-stop\n", Value::Null);
+    assert_eq!(planned["confirm"], false);
+    let answer = app.call(
+        "session_input",
+        json!({
+            "id": session.id,
+            "data": b"after-the-stop\r",
+            "origin": "pasted",
+            "paste": null,
+            "token": planned["token"],
+        }),
+    );
+    assert_eq!(answer, json!({ "kind": "sent" }));
+    session.output_showing("after-the-stop");
+    session.close();
+}
+
 /// A paste stopped in flight (#353, the bar's Stop or a key typed): the
 /// line waiting to be handed on is answered at once (it is on its way),
 /// and no later line of it goes out, while the session stays open.
