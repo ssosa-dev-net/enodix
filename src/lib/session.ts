@@ -330,6 +330,8 @@ export type HostKeyDecision = "trustAndRemember" | "trustOnce" | "cancel";
  * user has not approved it for: nothing reaches the device until answered.
  */
 export interface AgentForwardingQuestion {
+  /** Which question this is: the answer names it (#350). */
+  id: number;
   /** The host's name in the workspace. */
   name: string;
   /** The address and port connected to. */
@@ -351,6 +353,8 @@ export type AgentForwardingDecision =
  * side. Nothing reaches the device until answered.
  */
 export interface RemoteForwardQuestion {
+  /** Which question this is: the answer names it, and `spec` (#350). */
+  id: number;
   /** The host's name in the workspace. */
   name: string;
   /** The address and port connected to. */
@@ -422,10 +426,18 @@ export interface Session {
   /** Decides the host-key question `question` (its `id`); dropped if
    * another question waits by then. */
   decideHostKey(question: number, decision: HostKeyDecision): void;
-  /** Answers `onAgentForwarding`'s question. */
-  decideAgentForwarding(decision: AgentForwardingDecision): void;
-  /** Answers `onRemoteForward`'s question. */
-  decideRemoteForward(decision: RemoteForwardDecision): void;
+  /** Answers `onAgentForwarding`'s question `question` (its `id`);
+   * dropped if another question waits by then (#350). */
+  decideAgentForwarding(
+    question: number,
+    decision: AgentForwardingDecision,
+  ): void;
+  /** Answers `onRemoteForward`'s question as it was shown (its `id` and
+   * `spec`); dropped if another question waits by then (#350). */
+  decideRemoteForward(
+    question: Pick<RemoteForwardQuestion, "id" | "spec">,
+    decision: RemoteForwardDecision,
+  ): void;
   /** Answers the backup on login's question (`asking`). */
   decideLoginBackup(decision: LoginBackupDecision): void;
   resize(size: TerminalSize): void;
@@ -1004,10 +1016,14 @@ export async function openSession(
       send(id, "session_answer", { question, answers }),
     decideHostKey: (question, decision) =>
       send(id, "session_decide_host_key", { question, decision }),
-    decideAgentForwarding: (decision) =>
-      send(id, "session_decide_agent_forwarding", { decision }),
-    decideRemoteForward: (decision) =>
-      send(id, "session_decide_remote_forward", { decision }),
+    decideAgentForwarding: (question, decision) =>
+      send(id, "session_decide_agent_forwarding", { question, decision }),
+    decideRemoteForward: (question, decision) =>
+      send(id, "session_decide_remote_forward", {
+        question: question.id,
+        spec: question.spec,
+        decision,
+      }),
     decideLoginBackup: (decision) =>
       send(id, "session_decide_login_backup", { decision }),
     resize: (size) => send(id, "session_resize", { size }),

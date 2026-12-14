@@ -3,6 +3,7 @@
   // ask for: the device would listen and reach a service on this computer's
   // side. Asked before connecting, once per forward, unless approved.
   import { tick } from "svelte";
+  import { cardHold } from "./cardHold.svelte";
   import type { RemoteForwardDecision, RemoteForwardQuestion } from "./session";
 
   interface Props {
@@ -14,6 +15,10 @@
   }
 
   let { question, ready, ondecide }: Props = $props();
+  // No answer for a moment after the card appears (#350): a double-click
+  // on the card before lands nowhere.
+  const hold = cardHold();
+  const live = $derived(ready && !hold.held);
 
   const bracketed = (host: string) => (host.includes(":") ? `[${host}]` : host);
   const listenPort = $derived(
@@ -48,7 +53,7 @@
   // accident.
   let focused = false;
   $effect(() => {
-    if (!ready || focused) return;
+    if (!live || focused) return;
     focused = true;
     tick().then(() =>
       card
@@ -59,7 +64,7 @@
 
   // Escape is the default answer.
   function keydown(event: KeyboardEvent) {
-    if (event.key !== "Escape" || !ready) return;
+    if (event.key !== "Escape" || !live) return;
     event.preventDefault();
     event.stopPropagation();
     ondecide("doNotOpen");
@@ -70,6 +75,7 @@
   <div
     class="card"
     bind:this={card}
+    data-card-held={hold.held || undefined}
     role="dialog"
     aria-label="Open a remote forward?"
     data-remote-question={question.forward}
@@ -108,14 +114,14 @@
     <div class="actions">
       <button
         data-decision="doNotOpen"
-        disabled={!ready}
+        disabled={!live}
         onclick={() => ondecide("doNotOpen")}
       >
         Connect without it
       </button>
       <button
         data-decision="openThisSession"
-        disabled={!ready}
+        disabled={!live}
         onclick={() => ondecide("openThisSession")}
       >
         Open for this session
@@ -123,10 +129,10 @@
       <button
         data-decision="alwaysOpen"
         class="warning"
-        disabled={!ready}
+        disabled={!live}
         onclick={() => ondecide("alwaysOpen")}
       >
-        Always open for this host
+        Always open this forward on {question.name}
       </button>
     </div>
   </div>

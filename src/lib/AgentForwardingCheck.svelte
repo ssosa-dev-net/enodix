@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { cardHold } from "./cardHold.svelte";
   import type {
     AgentForwardingDecision,
     AgentForwardingQuestion,
@@ -14,6 +15,10 @@
   }
 
   let { question, ready, ondecide }: Props = $props();
+  // No answer for a moment after the card appears (#350): a double-click
+  // on the card before lands nowhere.
+  const hold = cardHold();
+  const live = $derived(ready && !hold.held);
 
   const where = $derived(`${question.host} port ${question.port}`);
   let card: HTMLElement;
@@ -23,7 +28,7 @@
   // accident.
   let focused = false;
   $effect(() => {
-    if (!ready || focused) return;
+    if (!live || focused) return;
     focused = true;
     tick().then(() =>
       card
@@ -34,7 +39,7 @@
 
   // Escape is the default answer.
   function keydown(event: KeyboardEvent) {
-    if (event.key !== "Escape" || !ready) return;
+    if (event.key !== "Escape" || !live) return;
     event.preventDefault();
     event.stopPropagation();
     ondecide("withoutForwarding");
@@ -45,6 +50,7 @@
   <div
     class="card"
     bind:this={card}
+    data-card-held={hold.held || undefined}
     role="dialog"
     aria-label="Forward your SSH agent?"
     data-agent-question
@@ -65,14 +71,14 @@
     <div class="actions">
       <button
         data-decision="withoutForwarding"
-        disabled={!ready}
+        disabled={!live}
         onclick={() => ondecide("withoutForwarding")}
       >
         Connect without forwarding
       </button>
       <button
         data-decision="forwardThisSession"
-        disabled={!ready}
+        disabled={!live}
         onclick={() => ondecide("forwardThisSession")}
       >
         Forward for this session
@@ -80,7 +86,7 @@
       <button
         data-decision="alwaysForward"
         class="warning"
-        disabled={!ready}
+        disabled={!live}
         onclick={() => ondecide("alwaysForward")}
       >
         Always forward to this host

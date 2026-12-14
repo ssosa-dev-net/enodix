@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use enodix_core::credentials::Profiles;
 use enodix_core::session::{
-    ForwardState, ForwardStatus, HostSession, HostWay, OpenOptions, PortForward,
+    ForwardState, ForwardStatus, HostSession, HostWay, OpenOptions, PortForward, QuestionId,
     RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion, SessionEvent,
     SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, TerminalSize,
     REMOTE_CONNECTIONS_MAX,
@@ -145,6 +145,7 @@ async fn the_question_shows_exactly_where_the_device_listens_and_what_it_reaches
     assert_eq!(
         first,
         RemoteForwardQuestion {
+            id: first.id,
             name: "r1".into(),
             host: "127.0.0.1".into(),
             port: server.port(),
@@ -159,6 +160,7 @@ async fn the_question_shows_exactly_where_the_device_listens_and_what_it_reaches
             to_loopback: true,
         }
     );
+    assert_ne!(first.id, QuestionId::default(), "the question has an id");
     // Unanswered, nothing reaches the device.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(server.connections(), 0);
@@ -167,6 +169,7 @@ async fn the_question_shows_exactly_where_the_device_listens_and_what_it_reaches
         .decide_remote_forward(id, RemoteForwardDecision::DoNotOpen)
         .unwrap();
     let second = next_question(&mut events).await;
+    assert_ne!(second.id, first.id, "each question has its own id");
     assert_eq!(second.forward, "share");
     assert_eq!(second.listen_address, "*");
     assert!(!second.listen_loopback, "every address of the device");
@@ -458,6 +461,136 @@ async fn always_open_is_remembered_for_that_forward_of_that_host() {
     let (_id, mut events) = open_host(&again, &lab);
     let question = remote_question(&mut events).await;
     assert_eq!(question.to_port, 9999);
+}
+
+/// Asserts that nothing more happens for a moment: the session still
+/// waits for an answer, and nothing reached the device.
+async fn still_asking(server: &TestSshServer, events: &mut SessionEvents) {
+    if let Ok(event) = tokio::time::timeout(Duration::from_millis(300), events.next()).await {
+        panic!("expected the question to stay asked, got {event:?}");
+    }
+    assert_eq!(server.connections(), 0);
+}
+
+#[tokio::test]
+async fn an_answer_counts_only_for_the_question_it_names_and_the_forward_it_showed() {
+    // #350: the second click of a double-click on the first question's
+    // "always" lands on the second question; it names the first, so the
+    // second forward (a file server on this side, open to the device's
+    // network) is neither kept nor requested.
+    let server = TestSshServer::start().await;
+    let service = TcpService::echo("local service").await;
+    let lab = lab_with(
+        &server,
+        &format!(
+            "  web: R 8080:{}\n  share: R *:9445:192.0.2.10:445\n",
+            service.port()
+        ),
+    );
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab);
+
+    let first = remote_question(&mut events).await;
+    manager
+        .decide_remote_forward_question(
+            id,
+            first.id,
+            &first.spec,
+            RemoteForwardDecision::AlwaysOpen,
+        )
+        .unwrap();
+    let second = next_question(&mut events).await;
+    assert_eq!(second.forward, "share");
+    assert_ne!(second.id, first.id);
+
+    // The same answer again: it names the first question, answered.
+    manager
+        .decide_remote_forward_question(
+            id,
+            first.id,
+            &first.spec,
+            RemoteForwardDecision::AlwaysOpen,
+        )
+        .unwrap();
+    still_asking(&server, &mut events).await;
+    // The second question's id with what the first one showed.
+    manager
+        .decide_remote_forward_question(
+            id,
+            second.id,
+            &first.spec,
+            RemoteForwardDecision::AlwaysOpen,
+        )
+        .unwrap();
+    still_asking(&server, &mut events).await;
+    // An id never given.
+    manager
+        .decide_remote_forward_question(
+            id,
+            QuestionId(u64::MAX),
+            &second.spec,
+            RemoteForwardDecision::AlwaysOpen,
+        )
+        .unwrap();
+    still_asking(&server, &mut events).await;
+
+    manager
+        .decide_remote_forward_question(
+            id,
+            second.id,
+            &second.spec,
+            RemoteForwardDecision::DoNotOpen,
+        )
+        .unwrap();
+    let forwards = logged_in(&mut events).await.expect("the forwards reported");
+    assert_eq!(
+        forwards.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+        ["web"]
+    );
+    assert_eq!(server.remote_forward_requests(), 1, "web only");
+    let kept = std::fs::read_to_string(data.path().join("remote_forwards.json")).unwrap();
+    assert!(kept.contains("R 8080:127.0.0.1:"), "{kept}");
+    assert!(
+        !kept.contains("9445"),
+        "the share was never approved: {kept}"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_to_a_question_from_before_a_reconnect_approves_nothing() {
+    let server = TestSshServer::start().await;
+    let service = TcpService::echo("local service").await;
+    let lab = lab_with(&server, &format!("  web: R 8080:{}\n", service.port()));
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab);
+    let before = remote_question(&mut events).await;
+    closed(&manager, id, &mut events).await;
+
+    // Not answered, so asked again, as another question.
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    let now = remote_question(&mut events).await;
+    assert_eq!(now.spec, before.spec);
+    assert_ne!(now.id, before.id);
+
+    // A late click on the card from before the reconnect.
+    manager
+        .decide_remote_forward_question(
+            id,
+            before.id,
+            &before.spec,
+            RemoteForwardDecision::AlwaysOpen,
+        )
+        .unwrap();
+    still_asking(&server, &mut events).await;
+
+    manager
+        .decide_remote_forward_question(id, now.id, &now.spec, RemoteForwardDecision::DoNotOpen)
+        .unwrap();
+    assert_eq!(logged_in(&mut events).await, None, "no forwards at all");
+    assert_eq!(server.remote_forward_requests(), 0);
+    assert!(!data.path().join("remote_forwards.json").exists());
 }
 
 #[tokio::test]

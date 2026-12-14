@@ -88,6 +88,80 @@ fn an_ssh_host_opens_asks_for_its_key_and_logs_in_with_its_profile() {
 }
 
 #[test]
+fn a_remote_forward_answer_names_its_question_and_the_forward_shown() {
+    // #350: the command needs the question's id and the forward it showed;
+    // an answer naming another one is dropped in the core, and the
+    // question stays asked.
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&[(
+        "r1.yaml",
+        format!(
+            "address: 127.0.0.1\nport: {}\ncredential_profile: lab\nforwards:\n  web: R 8080:3000\n",
+            server.port()
+        ),
+    )]);
+    let app = TestApp::start();
+    open(&app, &root);
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    let session = app.open_session(json!({ "kind": "host", "id": host("r1.yaml") }));
+    let question = session.remote_forward_question();
+    assert_eq!(question["spec"], "R 8080:127.0.0.1:3000", "{question}");
+    assert!(
+        question["id"].as_u64().is_some_and(|id| id > 0),
+        "{question}"
+    );
+
+    let without_question = app.invoke(
+        "session_decide_remote_forward",
+        json!({ "id": session.id, "spec": question["spec"], "decision": "alwaysOpen" }),
+    );
+    assert!(
+        without_question.is_err(),
+        "an answer must name its question"
+    );
+    app.call(
+        "session_decide_remote_forward",
+        json!({
+            "id": session.id,
+            "question": question["id"],
+            "spec": "R 9445:127.0.0.1:445",
+            "decision": "alwaysOpen",
+        }),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(server.connections(), 0, "still asking");
+
+    app.call(
+        "session_decide_remote_forward",
+        json!({
+            "id": session.id,
+            "question": question["id"],
+            "spec": question["spec"],
+            "decision": "doNotOpen",
+        }),
+    );
+    let key = session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "question": key["id"], "decision": "trustOnce" }),
+    );
+    session.connected();
+    assert_eq!(server.remote_forward_requests(), 0);
+    app.workspace_answers();
+    session.close();
+}
+
+#[test]
 fn a_key_passphrase_the_user_saves_goes_into_the_sessions_profile() {
     // #121: the shell's saver stores it where the profile's secrets go.
     const PASSPHRASE: &str = "open sesame";

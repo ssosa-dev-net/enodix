@@ -5093,29 +5093,35 @@ fn session_answer(
         .map_err(|error| error.to_string())
 }
 
-/// Answers whether to forward the SSH agent, as the session asked last
-/// (the approval store and its keying live in the core).
+/// Answers the question `question` of session `id` whether to forward the
+/// SSH agent: dropped in the core if another question waits by then (#350;
+/// the approval store and its keying live in the core).
 #[tauri::command]
 fn session_decide_agent_forwarding(
     manager: State<'_, SessionManager>,
     id: u64,
+    question: QuestionId,
     decision: AgentForwardingDecision,
 ) -> Result<(), String> {
     manager
-        .decide_agent_forwarding(SessionId(id), decision)
+        .decide_agent_forwarding_question(SessionId(id), question, decision)
         .map_err(|error| error.to_string())
 }
 
-/// Answers whether to open a remote forward (#126), as the session asked
-/// last (the approval store and its keying live in the core).
+/// Answers the question `question` of session `id` whether to open the
+/// remote forward `spec` (#126): dropped in the core if another question
+/// waits by then, or it showed another forward (#350; the approval store
+/// and its keying live in the core).
 #[tauri::command]
 fn session_decide_remote_forward(
     manager: State<'_, SessionManager>,
     id: u64,
+    question: QuestionId,
+    spec: String,
     decision: RemoteForwardDecision,
 ) -> Result<(), String> {
     manager
-        .decide_remote_forward(SessionId(id), decision)
+        .decide_remote_forward_question(SessionId(id), question, &spec, decision)
         .map_err(|error| error.to_string())
 }
 

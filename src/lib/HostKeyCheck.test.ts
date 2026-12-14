@@ -4,6 +4,7 @@
 
 import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { pastCardHold } from "../test/shell";
 import HostKeyCheck from "./HostKeyCheck.svelte";
 import type { HostKeyQuestion } from "./session";
 
@@ -37,6 +38,8 @@ async function show(asked: HostKeyQuestion) {
     target,
     props: { question: asked, ready: true, ondecide },
   });
+  flushSync();
+  await pastCardHold();
   flushSync();
   await tick();
   return ondecide;

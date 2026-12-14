@@ -42,6 +42,10 @@ pub struct AgentForwardingKey {
 /// ([`super::SessionManager::decide_agent_forwarding`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentForwardingQuestion {
+    /// Which question this is, given when it is asked: name it in the
+    /// answer ([`super::SessionManager::decide_agent_forwarding_question`],
+    /// #350).
+    pub id: super::QuestionId,
     /// The host's name, as the workspace names it.
     pub name: String,
     /// The address and port the session connects to.

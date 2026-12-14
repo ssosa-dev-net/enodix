@@ -59,6 +59,10 @@ pub struct RemoteForwardKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteForwardQuestion {
+    /// Which question this is, given when it is asked: name it, with
+    /// [`Self::spec`], in the answer
+    /// ([`super::SessionManager::decide_remote_forward_question`], #350).
+    pub id: super::QuestionId,
     /// The host's name, as the workspace names it.
     pub name: String,
     /// The address and port the session connects to.
@@ -104,6 +108,7 @@ impl RemoteForwardQuestion {
             _ => String::new(),
         };
         Self {
+            id: super::QuestionId::default(),
             name: name.to_owned(),
             host: host.to_owned(),
             port,

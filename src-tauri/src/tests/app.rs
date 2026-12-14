@@ -263,6 +263,7 @@ impl TestApp {
             states: channels.states,
             prompts: channels.prompts,
             host_keys: channels.host_keys,
+            remote_forwards: channels.remote_forwards,
             seen: Vec::new(),
             answered: 0,
         }
@@ -287,7 +288,7 @@ impl TestApp {
         let (on_prompt, prompts) = self.channel();
         let (on_host_key, host_keys) = self.channel();
         let (on_agent_forwarding, _) = self.channel();
-        let (on_remote_forward, _) = self.channel();
+        let (on_remote_forward, remote_forwards) = self.channel();
         let (on_algorithms, _) = self.channel();
         let (on_log_failure, _) = self.channel();
         let (on_backup, _) = self.channel();
@@ -308,6 +309,7 @@ impl TestApp {
             states,
             prompts,
             host_keys,
+            remote_forwards,
         };
         (args, channels)
     }
@@ -319,6 +321,7 @@ struct Channels {
     states: Receiver<InvokeResponseBody>,
     prompts: Receiver<InvokeResponseBody>,
     host_keys: Receiver<InvokeResponseBody>,
+    remote_forwards: Receiver<InvokeResponseBody>,
 }
 
 /// A session opened through `session_open`, read as a terminal reads it:
@@ -333,6 +336,7 @@ pub struct TestSession<'a> {
     states: Receiver<InvokeResponseBody>,
     prompts: Receiver<InvokeResponseBody>,
     host_keys: Receiver<InvokeResponseBody>,
+    remote_forwards: Receiver<InvokeResponseBody>,
     /// Every byte of output so far.
     seen: Vec<u8>,
     /// Cursor position requests answered so far.
@@ -375,6 +379,11 @@ impl TestSession<'_> {
     /// The next host key question.
     pub fn host_key_question(&self) -> Value {
         json_of(next(&self.host_keys, "a host key question"))
+    }
+
+    /// The next question whether to open a remote forward.
+    pub fn remote_forward_question(&self) -> Value {
+        json_of(next(&self.remote_forwards, "a remote forward question"))
     }
 
     /// Reads output until `text` shows (escape sequences left out), and
@@ -445,6 +454,7 @@ impl TestSession<'_> {
         self.states = channels.states;
         self.prompts = channels.prompts;
         self.host_keys = channels.host_keys;
+        self.remote_forwards = channels.remote_forwards;
         self.seen.clear();
         self.answered = 0;
         Ok(reconnected)
