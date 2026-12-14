@@ -222,9 +222,10 @@ building anything, one that fails the gate's automatic checks.
 
 1. On a branch, set the version and the changelog (step 1 of "Each release"
    below), open a pull request and merge it once CI passes.
-2. On your computer, from the merged `main`: the checks CI cannot run, the containerlab
-   suite (`npm run test:lab`) and the installer check in Windows Sandbox with
-   the previous release (step 4 below, built with `npm run release -- --unsigned`).
+2. On a computer of the maintainer's, from the merged `main`: the checks CI
+   cannot run, the containerlab suite (`npm run test:lab`, when the lab is
+   reachable) and the installer check in Windows Sandbox with the previous
+   release (step 4 below, built with `npm run release -- --unsigned`).
 3. If the workflow changed since the last release, try it first: Actions,
    Release, Run workflow, on `main`. It builds and signs every file and
    keeps them as the run's artifacts; it never publishes (only a tag does).
@@ -232,7 +233,8 @@ building anything, one that fails the gate's automatic checks.
    meant to give, under their names, and publishes nothing if one is
    missing or anything else is there.
 4. Make sure the gate's conditions hold ("The release gate" below), then tag
-   the merged commit and push the tag; the workflow publishes a pre-release:
+   the merged commit and push the tag; the workflow publishes a pre-release.
+   The tag is signed, with the key git is configured to sign with:
 
    ```
    git tag -s v<version> -m "<product> <version>"
@@ -246,44 +248,47 @@ building anything, one that fails the gate's automatic checks.
    that its run is green, and follow the winget pull request it opens until
    Microsoft's moderators merge it.
 
+Tagging, promoting and running Distribute are the maintainer's to do, or an
+agent's acting on the maintainer's instruction for that release. Either way
+the tag is signed (`git tag -s`), and the gate below holds first.
+
 The steps below are the same release built and published from your own
 computer, for when GitHub's runners are not available.
 
 ## The release gate
 
 Decided on 2026-11-28 (ticket #76) after 0.8.0 shipped two regressions that
-a smoke run would have caught. Nothing is tagged until all of this holds:
+a smoke run would have caught, and changed on 2026-12-14: there is no longer
+a wait between the last merge and the tag, and the lab run is needed only
+when the lab is reachable. Nothing is tagged until all of this holds:
 
 1. **Evidence on record.** On the release's ticket, attached or pasted: the
    green CI run on the commit to be tagged (the smoke test is part of it: the
-   "Smoke test (Windows)" job) and the output of `npm run test:lab`. A local
-   `npm run app:build && npm run smoke:hidden` is only needed when that job
-   cannot run or a step needs repeating. A pull request that adds or changes a
-   screen adds its smoke steps (`scripts/smoke.mjs`) in the same pull request;
-   the release gate counts on the smoke job having something to check. The
-   installer checks of step 4 of "Each release" go there too.
-2. **48 hours** between the last feature merge and the tag. A feature merge
-   is any commit since the previous release that changes more than
-   documentation, the changelog (`CHANGELOG.md` and `changelog.d/`) and the version lines of the manifests
-   (`Cargo.toml`, `Cargo.lock`, `package.json`, `package-lock.json`,
-   `tauri.conf.json`), and the issue templates, pull request template and
-   `CODEOWNERS` under `.github/`. A dependency bump, a lock file change and
-   any change to a workflow or action under `.github/` are feature merges.
-   So the release's own version bump (which changes the issue template's
-   version too) does not restart the wait, and can be tagged 48 hours after
-   the last real change. Fixes found
-   by the smoke or lab run are feature merges: they restart the wait.
-3. **Pre-release first.** The workflow publishes every release as a
+   "Smoke test (Windows)" job) and, when the lab is reachable, the output of
+   `npm run test:lab`. When it is not, the ticket says so and names what the
+   lab would have covered (the platforms and areas of the suite); that does
+   not stop the tag. A local `npm run app:build && npm run smoke:hidden` is
+   only needed when that job cannot run or a step needs repeating. A pull
+   request that adds or changes a screen adds its smoke steps
+   (`scripts/smoke.mjs`) in the same pull request; the release gate counts on
+   the smoke job having something to check. The installer checks of step 4 of
+   "Each release" go there too.
+2. **Pre-release first.** The workflow publishes every release as a
    pre-release (`--prerelease`, never `--latest`), so the updater and
    `releases/latest` do not see it. Promote it (edit the release, untick
-   "pre-release", tick "latest") only after the evidence is attached and you
-   have installed from its files. Then run Distribute.
-4. **No tag mid-wave.** Tag only when the wave of tickets is finished and
-   one full smoke run and one lab run have passed on that very commit. Any
-   later merge, a fix included, means both are run again.
-5. **Two settings of the repository**, which a workflow cannot make for you
-   (see the ticket): a required reviewer on the `release` environment, and a
-   tag ruleset on `v*` so that only the maintainer can create those tags.
+   "pre-release", tick "latest") only after the evidence is attached and the
+   release has been installed from its files. Then run Distribute.
+3. **No tag mid-wave.** Tag only when the wave of tickets is finished and
+   CI, smoke job included, has passed on that very commit (and one lab run,
+   when the lab is reachable). Any later merge, a fix included, means they
+   are run again.
+4. **Two settings of the repository are not set today**: a required reviewer
+   on the `release` environment, and a tag ruleset on `v*` so that only the
+   maintainer can create those tags. They are optional hardening, not a
+   condition of a release; a workflow cannot make them (see the ticket).
+
+The maintainer, or an agent acting on the maintainer's instruction, checks
+these, tags, promotes and runs Distribute.
 
 What `.github/workflows/release.yml` enforces by itself, in its `gate` job
 (`scripts/release-gate.sh`, which you can also run in a clone:
@@ -291,16 +296,15 @@ What `.github/workflows/release.yml` enforces by itself, in its `gate` job
 `npm run test:release-gate`), before the Windows and Linux builds
 start and so before the `release` environment's secrets are used: CI
 finished green on the tagged commit (`ci.yml` only: the Dependencies
-workflow stays a manual check, step 2 of "Each release"), and 48 hours have
-passed since the last feature merge, as defined above (computed from the
-commit history, against the time the job runs, so a gate that failed
-because the tag came too early passes on a re-run after the wait). It
-refuses a shallow clone and a commit it cannot find. CI cancels a run on
-`main` when a newer merge lands: a commit overtaken that way has no green
-run, and the gate refuses it until CI is re-run on that commit. It also publishes only pre-releases, and no longer starts
-Distribute. A run by hand (not a tag) prints the gate's failures as warnings
-and goes on, since it publishes nothing. It cannot tell whether the smoke
-and lab output exist, or whether the wave is over: those are yours.
+workflow stays a manual check, step 2 of "Each release"), and no changelog
+fragment is left in `changelog.d/`. It refuses a shallow clone and a commit
+it cannot find. CI cancels a run on `main` when a newer merge lands: a
+commit overtaken that way has no green run, and the gate refuses it until
+CI is re-run on that commit. It also publishes only pre-releases, and does
+not start Distribute. A run by hand (not a tag) prints the gate's failures
+as warnings and goes on, since it publishes nothing. It cannot tell whether
+the smoke and lab output exist, or whether the wave is over: those are for
+whoever cuts the release.
 
 ### Review of every pull request before it merges
 
