@@ -85,8 +85,14 @@ commit.
   not, stay as they are. Your own git configuration applies: your name and
   email for the commit, your hooks and signing.
 - The app never pushes, pulls or changes branches; pushing is your own git
-  business. The folder must already be a repository (`git init`), and `git`
-  must be installed (version 2.26 or later).
+  business. The folder must already be a repository (`git init`), named by
+  its full path and at its top: a subfolder of another repository is
+  refused, so that nothing is committed into, say, a dotfiles repository by
+  mistake. `git` must be installed (version 2.26 or later).
+- Nothing is written through a link. If a host's file, or one of its
+  folders, is a symbolic link, a junction or a file with other hard links
+  (something a collaborator could commit), that host's file is not written
+  and the run's result says why; the other hosts are committed as usual.
 - Each git call may take 60 seconds: a hook that hangs or a signing prompt
   that waits for you is stopped and reported, and the next backup goes on.
 - If the repository cannot be used (no git, not a repository, a hook that

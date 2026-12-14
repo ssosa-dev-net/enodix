@@ -11,7 +11,7 @@
 //! per address, the size of an upload, the lines of its log).
 
 mod addresses;
-mod names;
+pub(crate) mod names;
 pub mod tftp;
 
 use std::collections::BTreeSet;

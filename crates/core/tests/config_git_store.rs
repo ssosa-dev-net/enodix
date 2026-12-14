@@ -103,28 +103,235 @@ fn nothing_is_written_while_no_repository_is_named() {
     assert_eq!(store.commit_run("ws", &[host("r1")], "Config backup"), None);
 }
 
+/// The reason of a run that failed.
+fn failed(outcome: Option<GitOutcome>) -> String {
+    match outcome {
+        Some(GitOutcome::Failed { reason }) => reason,
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+/// #358: a subfolder of some other repository's work tree is refused, and
+/// nothing is written into it; its own repository is then accepted.
 #[test]
-fn a_folder_inside_a_repository_commits_its_own_files() {
+fn a_subfolder_of_another_repository_is_refused() {
     if !git_installed() {
         return;
     }
     let temp = TempDir::new().unwrap();
     let repo = repository(&temp);
-    // The folder the user names is a subfolder of the work tree.
     let folder = repo.join("netops").join("configs");
     fs::create_dir_all(&folder).unwrap();
     let store = ConfigStore::new(temp.path().join("configs"));
     store.set_git_repository(Some(folder.clone()));
-    kept(
-        &store,
-        "r1",
-        "hostname r1
-",
-    );
+    kept(&store, "r1", "hostname r1\n");
 
+    let reason = failed(store.commit_run("ws", &[host("r1")], "Config backup"));
+    assert!(reason.contains("not the top of one"), "{reason}");
+    assert!(!folder.join("Site").exists(), "nothing is written there");
+    assert_eq!(commits(&repo), 0);
+
+    // A repository of its own in that folder is the user's choice.
+    git(&folder, &["init", "-q"]);
+    git(&folder, &["config", "commit.gpgsign", "false"]);
+    git(&folder, &["config", "user.name", "Tester"]);
+    git(&folder, &["config", "user.email", "tester@example.com"]);
     let (count, files) = committed(store.commit_run("ws", &[host("r1")], "Config backup"));
     assert_eq!((count, files), (1, vec!["Site/r1.cfg".to_string()]));
-    assert_eq!(commits(&repo), 1);
+    assert_eq!(commits(&folder), 1);
+    assert_eq!(commits(&repo), 0);
+}
+
+/// #358: a relative path would resolve against wherever the app was
+/// started; it is refused.
+#[test]
+fn a_relative_repository_path_is_refused() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some("configs-repo".into()));
+    kept(&store, "r1", "hostname r1\n");
+    let reason = failed(store.commit_run("ws", &[host("r1")], "Config backup"));
+    assert!(reason.contains("not a full path"), "{reason}");
+}
+
+/// A file outside the repository that a planted link points at.
+fn victim(temp: &TempDir) -> std::path::PathBuf {
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let file = outside.join("r1.cfg");
+    fs::write(&file, "precious\n").unwrap();
+    file
+}
+
+/// A symbolic link to a file, or `false` when the system does not let this
+/// user make one (Windows without developer mode or the privilege).
+fn file_link(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(target, link);
+    match made {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("skipped: no symbolic link could be made ({error})");
+            false
+        }
+    }
+}
+
+/// A link to a folder: a symbolic link on Unix, a junction on Windows (no
+/// privilege needed); `false` when it could not be made.
+fn folder_link(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link).is_ok();
+    #[cfg(windows)]
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !made {
+        eprintln!("skipped: no folder link could be made");
+    }
+    made
+}
+
+/// #358: a link planted as a host's file is not written through: that
+/// host's file fails with the reason, the others are committed.
+#[test]
+fn a_link_as_the_host_s_file_is_not_followed() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    let target = victim(&temp);
+    fs::create_dir_all(repo.join("Site")).unwrap();
+    if !file_link(&target, &repo.join("Site").join("r1.cfg")) {
+        return;
+    }
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    kept(&store, "r1", "hostname r1\n");
+    kept(&store, "r2", "hostname r2\n");
+
+    let outcome = store.commit_run("ws", &[host("r1"), host("r2")], "Config backup");
+    let Some(GitOutcome::Committed {
+        hosts,
+        files,
+        refused,
+        ..
+    }) = &outcome
+    else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(
+        (*hosts, files.clone()),
+        (2, vec!["Site/r2.cfg".to_string()])
+    );
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].file, "Site/r1.cfg");
+    assert!(refused[0].reason.contains("link"), "{refused:?}");
+    let summary = outcome.as_ref().unwrap().summary();
+    assert!(summary.contains("Not written: Site/r1.cfg ("), "{summary}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "precious\n");
+
+    // Alone, it fails the run, saying why.
+    let reason = failed(store.commit_run("ws", &[host("r1")], "Config backup"));
+    assert!(
+        reason.contains("Site/r1.cfg") && reason.contains("link"),
+        "{reason}"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "precious\n");
+}
+
+/// #358: a folder of the tree that is a link (a junction on Windows) is
+/// not gone through.
+#[test]
+fn a_link_as_a_parent_folder_is_not_followed() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    let target = victim(&temp);
+    if !folder_link(target.parent().unwrap(), &repo.join("Site")) {
+        return;
+    }
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    kept(&store, "r1", "hostname r1\n");
+    let other = HostId::new("Lab/r9.yaml");
+    store.save("ws", &other, "hostname r9\n", None).unwrap();
+
+    let outcome = store.commit_run("ws", &[host("r1"), other], "Config backup");
+    let Some(GitOutcome::Committed { files, refused, .. }) = &outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(files, &["Lab/r9.cfg"]);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].file, "Site/r1.cfg");
+    assert!(refused[0].reason.contains("link"), "{refused:?}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "precious\n");
+    let outside: Vec<_> = fs::read_dir(target.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(outside, ["r1.cfg"], "nothing else is left there");
+}
+
+/// #358: a file with another hard link (to a file outside the repository)
+/// is neither written through nor replaced.
+#[test]
+fn a_hard_linked_host_file_is_not_written() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    let target = victim(&temp);
+    fs::create_dir_all(repo.join("Site")).unwrap();
+    let planted = repo.join("Site").join("r1.cfg");
+    fs::hard_link(&target, &planted).unwrap();
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    kept(&store, "r1", "hostname r1\n");
+
+    let reason = failed(store.commit_run("ws", &[host("r1")], "Config backup"));
+    assert!(reason.contains("hard links"), "{reason}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "precious\n");
+    assert_eq!(fs::read_to_string(&planted).unwrap(), "precious\n");
+}
+
+/// #358: a host's file that is already there (a plain file) is replaced
+/// with the new text, and nothing of the write is left beside it.
+#[test]
+fn a_changed_file_is_replaced_and_nothing_is_left_beside_it() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    kept(&store, "r1", "hostname r1\n");
+    committed(store.commit_run("ws", &[host("r1")], "Config backup"));
+    kept(&store, "r1", "hostname r1\ninterface Loopback1\n");
+    committed(store.commit_run("ws", &[host("r1")], "Config backup"));
+
+    assert_eq!(
+        fs::read_to_string(repo.join("Site").join("r1.cfg")).unwrap(),
+        "hostname r1\ninterface Loopback1\n"
+    );
+    let names: Vec<_> = fs::read_dir(repo.join("Site"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["r1.cfg"]);
     assert!(git(&repo, &["status", "--porcelain"]).trim().is_empty());
 }
 
@@ -158,7 +365,10 @@ fn a_run_is_one_commit_and_an_unchanged_run_makes_none() {
     // The same configurations again: nothing to commit.
     assert_eq!(
         store.commit_run("ws", &hosts, "Config backup"),
-        Some(GitOutcome::Unchanged { hosts: 2 })
+        Some(GitOutcome::Unchanged {
+            hosts: 2,
+            refused: vec![]
+        })
     );
     assert_eq!(commits(&repo), 1);
 
@@ -338,7 +548,13 @@ async fn a_backup_job_commits_its_run_and_never_fails_for_the_store() {
 
     // Again, nothing changed: no second commit.
     let (_, git_store) = back_up(&workspace, &configs).await;
-    assert_eq!(git_store, Some(GitOutcome::Unchanged { hosts: 1 }));
+    assert_eq!(
+        git_store,
+        Some(GitOutcome::Unchanged {
+            hosts: 1,
+            refused: vec![]
+        })
+    );
     assert_eq!(commits(&repo), 1);
 
     // A change on the device is a new version and a second commit.
