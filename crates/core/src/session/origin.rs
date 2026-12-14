@@ -528,6 +528,7 @@ impl Reconnection {
                             let mut changes = moved;
                             changes.extend(profiles.jump_hosts_waiting(&host).map_err(unusable)?);
                             return Err(ReconnectRefused::AddressToConfirm(AddressChanges {
+                                command_line: false,
                                 host: id.clone(),
                                 changes,
                             }));

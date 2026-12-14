@@ -743,21 +743,40 @@ it; the secret holds `username:password`), kept where your other logins are
 and never in the workspace. **It crosses the network to the proxy
 unencrypted**, whichever kind of proxy: SOCKS5 sends the username and
 password as they are (RFC 1929), HTTP as a Basic login (base64, not
-encryption). It goes only to the proxy, never to the device. We chose to
+encryption). It goes only to the proxy, never to the device, and only when
+the proxy asks for it: SOCKS5 sends it when the proxy chooses the username
+and password method, and an HTTP proxy is first asked without it and sent a
+Basic login, on a new connection, only after it answers `407` offering
+Basic (a proxy asking for another kind is not sent it). We chose to
 say so here and beside the setting rather than to ask before sending it
 over `http://`: SOCKS5 sends it just as openly, so asking for one kind
 only would suggest the other is safe, and neither offers a way to encrypt
 it (an HTTPS proxy, TLS to the proxy, is not supported). Use a login that
 is only for the proxy.
 
-A workspace's writer chooses the proxy, as they choose the hosts'
-addresses, so the check of a moved login covers proxies too. A proxy login
-is remembered by its secret's name with the proxy it went to: sent to
-another proxy, from whichever host names it, it waits for your yes. A host
-whose stored password (or a telnet login answered from its profile) went
-there directly, or through another proxy, waits for your yes before it goes
-through a new one. Nothing is sent to the proxy before that. The first use
-of a secret or a host is not asked about, as for a credential profile.
+A workspace's writer chooses the proxy and names the secret, so:
+
+- **Only a secret you marked as a proxy login is ever sent to a proxy.**
+  You mark it in the Credentials view's **Secrets** (when adding it, or
+  with its **Proxy** box). Any other secret (a NetBox token, an API key
+  kept for scripts) named in `proxy_login` is refused before anything
+  connects, with the reason, even when its value reads as
+  `username:password`: a pulled change cannot have it sent to a proxy of
+  its choosing. The mark is kept on this computer (in the app's data
+  folder, beside where logins went), never in the workspace; deleting the
+  secret removes it, and a secret given the same name later is not marked.
+  Mark a secret only if it was made to log in to a proxy.
+- **A proxy login's first use at a proxy waits for your yes**, in the pane
+  or in the bottom notice's "The proxy login …" group, naming the proxy.
+  It is then remembered by its secret's name with that proxy: sent to
+  another proxy, from whichever host names it, it waits for your yes
+  again.
+- **The check of a moved login covers proxies too**: a host whose stored
+  password (or a telnet login answered from its profile) went there
+  directly, or through another proxy, waits for your yes before it goes
+  through a new one.
+
+Nothing is sent to the proxy before that.
 
 ### Proxy commands
 
@@ -792,6 +811,14 @@ anything. So:
   and only up to 16 MiB for a file an argument names and 512 MiB for the
   program: a larger one is refused, saying so, so opening a host never
   stalls on reading it.
+- **Plain ASCII only.** The program and every argument are written in
+  plain ASCII: a command holding any other character (an invisible one
+  such as U+200B, a bidirectional control such as U+202E that reorders the
+  text around it, a no-break space, or a letter from another alphabet that
+  looks like a Latin one) is refused when the workspace is read, naming the
+  character by its code point. So the card shows exactly what would run.
+  A program in a folder whose name is not ASCII has to be named on the
+  `PATH` by its bare name, or installed elsewhere.
 - **Only absolute paths.** An argument holding a relative path (text with
   a `/` or `\` that is not an absolute path, or starting with `~`, glued
   to an option or after a `=`, `:`, `@` or `,` too, such as
@@ -1292,8 +1319,9 @@ check imports nothing before it has taken that folder off Python's path.
   send a host's address and other fields to that address when you click
   them. Its jump hosts are machines your sessions pass through, and they
   get the jump host's login. Its proxies see where your sessions go, and
-  are sent the proxy login its `proxy_login` names (a secret of yours for
-  that workspace), unencrypted (see [Proxies](#proxies)). Its proxy
+  are sent the proxy login its `proxy_login` names, only if you marked that
+  secret as a proxy login and said yes to its first use at that proxy, and
+  then unencrypted (see [Proxies](#proxies)). Its proxy
   commands are programs that would run as you: none runs until you have
   approved that exact program and arguments on this computer (see
   [Proxy commands](#proxy-commands)). Its port forwards open ports on this computer

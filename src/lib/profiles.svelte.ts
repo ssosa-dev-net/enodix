@@ -13,6 +13,7 @@ export const profiles = $state({
     profiles: [],
     missing: [],
     secrets: [],
+    proxy_logins: [],
     needs_vault: false,
     no_keychain: null,
   } as ProfilesView,
@@ -81,8 +82,18 @@ export function deleteProfile(name: string) {
 }
 
 /** Resolves to an error to show, or null once saved. */
-export function saveSecret(name: string, value: string, replace: boolean) {
-  return adopt(api.saveSecret(name, value, replace));
+export function saveSecret(
+  name: string,
+  value: string,
+  replace: boolean,
+  proxyLogin = false,
+) {
+  return adopt(api.saveSecret(name, value, replace, proxyLogin));
+}
+
+/** Resolves to an error to show, or null once marked or unmarked. */
+export function markProxyLogin(name: string, proxyLogin: boolean) {
+  return adopt(api.markProxyLogin(name, proxyLogin));
 }
 
 /** Resolves to an error to show, or null once deleted. */

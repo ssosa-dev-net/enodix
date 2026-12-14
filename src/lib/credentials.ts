@@ -27,6 +27,11 @@ export interface ProfilesView {
   missing: string[];
   /** The names of the workspace's named secrets; values never come back. */
   secrets: string[];
+  /**
+   * Those marked as proxy logins on this computer (#344): only these are
+   * ever sent to the proxy a host names.
+   */
+  proxy_logins: string[];
   /** Nothing can be stored until the vault is turned on (no keychain). */
   needs_vault: boolean;
   /**
@@ -152,6 +157,8 @@ export function addressChangeText(change: AddressChange): string {
   const kind = change.jumpHost ? "the jump host " : "";
   const way = change.way ?? "ssh";
   const was = change.was;
+  if (!was && way === "proxy")
+    return `the proxy login ${change.name} has not gone to a proxy from this computer before and would now go to the proxy ${change.now.address}`;
   if (!was)
     return `${kind}${change.name} at ${placeText(change.now, way, change.now.port !== 22, false, false)} is new on this computer: the login of the profile ${change.profile} has not gone to it from here before`;
   if (way === "proxy")
@@ -251,8 +258,26 @@ export function deleteProfile(name: string) {
  * Adds a named secret, or (`replace`) gives the one called `name` a new
  * value. The value goes to the core and is never sent back.
  */
-export function saveSecret(name: string, value: string, replace: boolean) {
-  return invoke<ProfilesView>("secret_save", { name, value, replace });
+export function saveSecret(
+  name: string,
+  value: string,
+  replace: boolean,
+  proxyLogin = false,
+) {
+  return invoke<ProfilesView>("secret_save", {
+    name,
+    value,
+    replace,
+    proxyLogin,
+  });
+}
+
+/**
+ * Marks the secret `name` as a proxy login, or no longer (#344): only a
+ * marked secret is sent to the proxy a host's `proxy_login` names it for.
+ */
+export function markProxyLogin(name: string, proxyLogin: boolean) {
+  return invoke<ProfilesView>("secret_proxy_login", { name, proxyLogin });
 }
 
 export function deleteSecret(name: string) {

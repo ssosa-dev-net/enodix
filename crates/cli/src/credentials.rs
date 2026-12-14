@@ -118,6 +118,7 @@ pub fn host(args: &[String]) -> Result<(), Failure> {
     // A password the host's address changed under is not handed out (#93).
     let places = LoginPlaces::in_data_folder(&data_folder()?);
     let profile = Profiles::new(store.store(), &workspace)
+        .for_command_line()
         .with_places(places)
         .host_profile(&id)
         .map_err(|error| Failure::Error(error.to_string()))?;

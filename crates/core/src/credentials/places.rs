@@ -21,6 +21,10 @@
 //!   first login waits for the yes, and so does any other host (a pulled
 //!   file, one renamed outside the app), one at a time or all together
 //!   ([`super::Profiles::logins_waiting`]).
+//! - **The named secrets marked as proxy logins** (#344,
+//!   [`LoginPlaces::is_proxy_login`]): only a secret the user marked in the
+//!   Credentials view is ever sent to a proxy a host names, and its first
+//!   use at a proxy waits for the yes like a moved one.
 //! - **The folders a workspace identifier was approved at**
 //!   ([`LoginPlaces::folder_access`]): the first folder an identifier is
 //!   seen at is approved by itself; the same identifier at another folder
@@ -181,6 +185,13 @@ impl AddressChange {
 impl fmt::Display for AddressChange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = if self.jump_host { "the jump host " } else { "" };
+        if self.way == LoginWay::Proxy && self.was.is_none() {
+            return write!(
+                f,
+                "the proxy login {} has not gone to a proxy from this computer before and would now go to the proxy {}",
+                self.name, self.now.address
+            );
+        }
         let Some(was) = &self.was else {
             return write!(
                 f,
@@ -298,6 +309,10 @@ pub struct AddressChanges {
     /// ([`super::Profiles::accept_address`]).
     pub host: HostId,
     pub changes: Vec<AddressChange>,
+    /// Said to a command-line user (#344): the yes is given in the app,
+    /// which `enodix-cli` cannot do yet.
+    #[serde(skip)]
+    pub command_line: bool,
 }
 
 impl fmt::Display for AddressChanges {
@@ -307,7 +322,11 @@ impl fmt::Display for AddressChanges {
             f,
             "{}, so its stored login is not sent there until you confirm it in the app",
             said.join("; ")
-        )
+        )?;
+        if self.command_line {
+            f.write_str(" on this computer: enodix-cli cannot confirm it yet")?;
+        }
+        Ok(())
     }
 }
 
@@ -424,6 +443,18 @@ struct Kept {
     /// are when first opened here (#343): [`LoginPlaces::note_hosts`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     noted: Vec<String>,
+    /// The named secrets the user marked as proxy logins (#344): only these
+    /// are ever sent to a proxy a host names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    proxy_logins: Vec<KeptProxyLogin>,
+}
+
+/// A named secret of a workspace (credential scope) that the user marked
+/// as a proxy login (#344), by its name in lower case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct KeptProxyLogin {
+    workspace: String,
+    secret: String,
 }
 
 enum Store {
@@ -738,6 +769,53 @@ impl LoginPlaces {
                 profile: profile.map(str::to_owned),
                 sighted: false,
             });
+        })
+    }
+
+    /// Whether the user marked the named secret `secret` of `scope` as a
+    /// proxy login on this computer (#344), ignoring case. Only such a
+    /// secret is sent to the proxy a host's `proxy_login` names it for: any
+    /// other (a NetBox token, a script's key) is never. A file that cannot
+    /// be read marks none.
+    pub fn is_proxy_login(&self, scope: &str, secret: &str) -> bool {
+        let secret = secret.trim().to_lowercase();
+        self.kept()
+            .proxy_logins
+            .iter()
+            .any(|kept| kept.workspace == scope && kept.secret == secret)
+    }
+
+    /// The secrets of `scope` marked as proxy logins (#344), in lower case.
+    pub fn proxy_logins(&self, scope: &str) -> Vec<String> {
+        self.kept()
+            .proxy_logins
+            .into_iter()
+            .filter(|kept| kept.workspace == scope)
+            .map(|kept| kept.secret)
+            .collect()
+    }
+
+    /// Marks the secret `secret` of `scope` as a proxy login, or (`on`
+    /// false) no longer (#344). Unmarking it also forgets the proxy it last
+    /// went to, so that marking it again asks before its next use.
+    pub fn mark_proxy_login(&self, scope: &str, secret: &str, on: bool) -> io::Result<()> {
+        let secret = secret.trim().to_lowercase();
+        let (place, way) = kept_key(&HostId::new(secret.clone()), LoginWay::Proxy);
+        self.update(|kept| {
+            kept.proxy_logins
+                .retain(|kept| !(kept.workspace == scope && kept.secret == secret));
+            if on {
+                kept.proxy_logins.push(KeptProxyLogin {
+                    workspace: scope.to_owned(),
+                    secret,
+                });
+            } else {
+                kept.hosts.retain(|kept| {
+                    !(kept.workspace == scope
+                        && kept.way == way
+                        && kept.host.eq_ignore_ascii_case(&place))
+                });
+            }
         })
     }
 

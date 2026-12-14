@@ -21,7 +21,9 @@
 //! argument holding spaces and no other quoting, and any character a
 //! shell (`sh`, `cmd.exe`) would treat specially is refused, in the
 //! setting and in what replaces `%h`, `%p` and `%r`. Each replaced value
-//! stays one argument whatever it holds.
+//! stays one argument whatever it holds. The setting is plain ASCII (#344):
+//! no invisible, bidirectional or look-alike character can make the
+//! command the approval card shows differ from the one that runs.
 //!
 //! The program starts with no console window on Windows and in a session
 //! of its own elsewhere (no terminal to ask a password on), held with every
@@ -49,7 +51,7 @@ pub use crate::approvals::{ArgumentFile, ProxyCommandKey};
 use super::{HostKeyAsker, HostKeyDecision, HostKeyQuestion, OpenError, ProxyFailure, QuestionId};
 
 /// What a `proxy_command` setting must be, after its name.
-pub const PROXY_COMMAND_RULE: &str = "must be a program (a full path, or a name found on the PATH) and its arguments, with %h, %p and %r for the host, port and user, quotes around an argument with spaces, and none of | & ; < > ( ) $ ` ^ ! or a line break: it never runs in a shell";
+pub const PROXY_COMMAND_RULE: &str = "must be a program (a full path, or a name found on the PATH) and its arguments in plain ASCII, with %h, %p and %r for the host, port and user, quotes around an argument with spaces, and none of | & ; < > ( ) $ ` ^ ! or a line break: it never runs in a shell";
 
 /// What [`HostKeyQuestion::key`] calls a proxy command.
 pub const PROXY_COMMAND_ALGORITHM: &str = "proxy command";
@@ -102,6 +104,15 @@ impl ProxyCommandSpec {
             if c.is_control() {
                 return Err(format!(
                     "a proxy command holds no line break or control character: it {PROXY_COMMAND_RULE}"
+                ));
+            }
+            // Plain ASCII only, as a remote forward's host (#344): an
+            // invisible, bidirectional or look-alike character would make
+            // the command its approval shows differ from the one that runs.
+            if !c.is_ascii() {
+                return Err(format!(
+                    "a proxy command is written in plain ASCII, and it holds {}: its program and arguments must read on the approval card exactly as they run",
+                    unicode_name(c)
                 ));
             }
             match quote {
@@ -245,6 +256,20 @@ fn allowed_text(what: &str) -> &'static str {
         _ => {
             "a username given to a proxy command is made of ASCII letters, digits and . _ @ - only"
         }
+    }
+}
+
+/// How a character refused in a proxy command is named: its code point,
+/// and itself only when it can be seen (never an invisible or
+/// bidirectional one, which would hide or reorder the text around it).
+fn unicode_name(c: char) -> String {
+    let code = format!("U+{:04X}", u32::from(c));
+    if c.is_alphanumeric() {
+        format!("`{c}` ({code})")
+    } else {
+        format!(
+            "the character {code}, which cannot be seen or changes how the text around it reads"
+        )
     }
 }
 

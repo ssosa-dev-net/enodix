@@ -107,6 +107,30 @@ test("a host new on this computer is asked about as such (#343)", () => {
   );
 });
 
+test("a proxy login's first use is asked about as such (#344)", () => {
+  show([
+    {
+      ...moved,
+      host: "corp-proxy",
+      name: "corp-proxy",
+      profile: "corp-proxy",
+      was: null,
+      now: { address: "http://proxy.example:3128", port: 3128 },
+      way: "proxy",
+    },
+  ]);
+  expect(target.querySelector("h2")?.textContent).toBe(
+    "A proxy login would go to a proxy for the first time",
+  );
+  expect(target.querySelector("[data-address-change]")?.textContent).toBe(
+    "the proxy login corp-proxy has not gone to a proxy from this computer before and would now go to the proxy http://proxy.example:3128",
+  );
+  expect(target.textContent).toContain(
+    "The proxy login corp-proxy would go where it has not gone",
+  );
+  expect(target.textContent).not.toContain("credential profile");
+});
+
 test("the host-key card says the host moved", () => {
   shown = mount(HostKeyCheck, {
     target,

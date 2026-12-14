@@ -753,6 +753,57 @@ fn a_host_added_outside_the_app_waits_and_one_the_app_adds_does_not() {
     assert_eq!(moved["changes"][0]["profile"], "prod");
 }
 
+/// A secret is a proxy login only once marked in the Credentials view
+/// (#344): added marked, the view lists it as one and its first use at the
+/// proxy a host names waits in the bottom notice; unmarked, the view no
+/// longer lists it and nothing waits (it is refused, never asked about);
+/// deleted, its mark goes with it.
+#[test]
+fn a_secret_is_a_proxy_login_only_once_marked() {
+    let (_temp, root) = workspace(&[]);
+    fs::write(
+        root.join("r1.yaml"),
+        "address: 192.0.2.1\nproxy: http://192.0.2.80:3128\nproxy_login: corp-proxy\n",
+    )
+    .unwrap();
+    let app = TestApp::start();
+    open(&app, &root);
+    let view = app.call(
+        "secret_save",
+        json!({ "name": "netbox", "value": "api:t0ken", "replace": false }),
+    );
+    assert_eq!(view["proxy_logins"], json!([]));
+    let view = app.call(
+        "secret_save",
+        json!({ "name": "corp-proxy", "value": "alice:pw", "replace": false, "proxyLogin": true }),
+    );
+    assert_eq!(view["proxy_logins"], json!(["corp-proxy"]));
+    let waiting = app.call("logins_waiting", json!({}));
+    assert_eq!(waiting.as_array().unwrap().len(), 1, "{waiting}");
+    assert_eq!(waiting[0]["way"], "proxy");
+    assert_eq!(waiting[0]["host"], "corp-proxy");
+    assert_eq!(waiting[0]["was"], Value::Null);
+
+    let view = app.call(
+        "secret_proxy_login",
+        json!({ "name": "CORP-proxy", "proxyLogin": false }),
+    );
+    assert_eq!(view["proxy_logins"], json!([]));
+    assert_eq!(app.call("logins_waiting", json!({})), json!([]));
+
+    app.call(
+        "secret_proxy_login",
+        json!({ "name": "corp-proxy", "proxyLogin": true }),
+    );
+    let view = app.call("secret_delete", json!({ "name": "corp-proxy" }));
+    assert_eq!(view["proxy_logins"], json!([]));
+    let view = app.call(
+        "secret_save",
+        json!({ "name": "corp-proxy", "value": "bob:pw", "replace": false }),
+    );
+    assert_eq!(view["proxy_logins"], json!([]));
+}
+
 /// A folder save that changes another setting chooses no profile (#343):
 /// a host whose own profile was removed outside the app (so it inherits
 /// the folder's now), not yet shown, still asks after the save.

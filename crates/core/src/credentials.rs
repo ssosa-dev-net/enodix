@@ -606,6 +606,10 @@ pub struct Profiles<'a> {
     /// The profiles' [`LegProfile`]s by folded name, while
     /// [`Self::logins_waiting`] runs: each read once from the store.
     memo: Mutex<Option<BTreeMap<String, Option<LegProfile>>>>,
+    /// Read by a command-line user ([`Self::for_command_line`]): what a
+    /// refusal asks for is said as done in the app, which the command line
+    /// cannot do (#344).
+    command_line: bool,
 }
 
 /// What a leg needs of a profile: no secret.
@@ -710,6 +714,7 @@ impl<'a> Profiles<'a> {
             approved: true,
             approvals: None,
             memo: Mutex::new(None),
+            command_line: false,
         }
     }
 
@@ -719,6 +724,15 @@ impl<'a> Profiles<'a> {
     /// approved (#131); else by the defaults.
     pub fn with_approvals(mut self, approvals: crate::approvals::Approvals) -> Self {
         self.approvals = Some(approvals);
+        self
+    }
+
+    /// These profiles as `enodix-cli` uses them (#344): a refusal that
+    /// waits on something only the app can do (marking a secret as a
+    /// proxy login, confirming where a login goes) says so, and that the
+    /// command line cannot do it.
+    pub fn for_command_line(mut self) -> Self {
+        self.command_line = true;
         self
     }
 
@@ -966,6 +980,7 @@ impl<'a> Profiles<'a> {
         let waiting = self.waiting(host, own, protocol != Protocol::Serial)?;
         if !waiting.is_empty() {
             return Ok(HostLogin::Moved(AddressChanges {
+                command_line: self.command_line,
                 host: host.host.id.clone(),
                 changes: waiting,
             }));
@@ -1093,22 +1108,44 @@ impl<'a> Profiles<'a> {
         let Some(secret) = first.settings.proxy_login.as_ref() else {
             return Ok(Some(Proxy::new(address)));
         };
-        let name = &secret.value;
+        let name = secret.value.trim();
         self.refuse_unapproved()?;
-        if let Some(leg) = self.proxy_leg(host) {
-            self.settle_legs(&host.host.id, &[leg])?;
+        // Only a secret the user marked as a proxy login goes to a proxy
+        // (#344): the workspace names the proxy and the secret, so any other
+        // (a NetBox token, a script's key) would go wherever it says.
+        if !self.marked_proxy_login(name) {
+            let what = if self.command_line {
+                "It must be marked as a proxy login in the app on this computer (its Credentials view), only if it was made to log in to that proxy: enodix-cli cannot mark it yet"
+            } else {
+                "Mark it in the Credentials view's Secrets only if it was made to log in to that proxy"
+            };
+            return Err(ProfileError::Invalid(format!(
+                "{}: the proxy login is the secret {name}, which is not marked as a proxy login on this computer, so it is not sent to the proxy {address}. {what}",
+                first.host.id
+            )));
         }
-        let host = &first;
         let mut value = self.store.get_secret(&self.scope, name)?.ok_or_else(|| {
+            let what = if self.command_line {
+                "add it in the app on this computer (its Credentials view)"
+            } else {
+                "add it in the Credentials view's Secrets"
+            };
             ProfileError::Invalid(format!(
-                "{}: the proxy login is the secret {name}, which is not stored on this computer: add it in the Credentials view's Secrets, as username:password",
-                host.host.id
+                "{}: the proxy login is the secret {name}, which is not stored on this computer: {what}, as username:password",
+                first.host.id
             ))
         })?;
         let login = ProxyLogin::from_secret(name, value.expose());
         value.wipe();
-        let login = login
-            .map_err(|problem| ProfileError::Invalid(format!("{}: {problem}", host.host.id)))?;
+        let mut login = login
+            .map_err(|problem| ProfileError::Invalid(format!("{}: {problem}", first.host.id)))?;
+        // Its first use at a proxy, or another proxy, waits for a yes.
+        if let Some(leg) = self.proxy_leg(host) {
+            if let Err(error) = self.settle_legs(&host.host.id, &[leg]) {
+                login.wipe();
+                return Err(error);
+            }
+        }
         Ok(Some(Proxy::Server {
             address,
             login: Some(login),
@@ -1343,6 +1380,7 @@ impl<'a> Profiles<'a> {
         });
         if unseen {
             return Err(ProfileError::AddressChanged(AddressChanges {
+                command_line: self.command_line,
                 host: id.clone(),
                 changes: now,
             }));
@@ -1503,13 +1541,25 @@ impl<'a> Profiles<'a> {
         Ok(legs)
     }
 
+    /// Whether the secret `name` was marked as a proxy login on this
+    /// computer (#344). Never without login places: nowhere to read it.
+    fn marked_proxy_login(&self, name: &str) -> bool {
+        self.places
+            .as_ref()
+            .is_some_and(|places| places.is_proxy_login(&self.scope, name))
+    }
+
     /// The proxy login on the way to `host` (#127): the secret its first
     /// hop's `proxy_login` names, going to that hop's proxy. Kept by the
-    /// secret's name ([`LoginWay::Proxy`]).
+    /// secret's name ([`LoginWay::Proxy`]). None for a secret not marked as
+    /// a proxy login (#344): it is refused, never asked about.
     fn proxy_leg(&self, host: &ResolvedHost) -> Option<Leg> {
         let first = self.workspace.first_hop(host);
         let proxy = first.proxy_address()?;
         let secret = first.settings.proxy_login.as_ref()?.value.trim().to_owned();
+        if !self.marked_proxy_login(&secret) {
+            return None;
+        }
         Some(Leg {
             host: HostId::new(secret.clone()),
             name: secret.clone(),
@@ -1624,9 +1674,12 @@ impl<'a> Profiles<'a> {
             was_sighted: false,
         };
         if leg.way == LoginWay::Proxy {
-            // Kept by the secret's name, wherever it goes from.
-            let was = places.last_by(&self.scope, &leg.host, leg.way)?;
-            return (!was.same(&leg.now)).then(|| change(Some(was)));
+            // Kept by the secret's name, wherever it goes from. Its first
+            // use waits too (#344): the workspace chose the proxy.
+            return match places.last_by(&self.scope, &leg.host, leg.way) {
+                Some(was) => (!was.same(&leg.now)).then(|| change(Some(was))),
+                None => Some(change(None)),
+            };
         }
         let Some(kept) = places
             .kept_by(&self.scope, &leg.host, leg.way)
@@ -1727,6 +1780,7 @@ impl<'a> Profiles<'a> {
             .collect();
         if !waiting.is_empty() {
             return Err(ProfileError::AddressChanged(AddressChanges {
+                command_line: self.command_line,
                 host: id.clone(),
                 changes: waiting,
             }));
