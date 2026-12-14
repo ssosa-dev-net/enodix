@@ -1734,41 +1734,35 @@ async function foldedToolEntries(evaluate, bar, what) {
 /**
  * Hosts written outside the app are new to this computer: their stored
  * logins wait for a yes (#343), given here in the bottom card, every
- * profile's group in turn, before the steps use them. Whatever is left is
- * set aside so the card does not cover the window.
+ * profile's group in turn (a group's yes is offered once its list is
+ * open), before the steps use them.
  */
 async function sendWaitingLogins(evaluate, what) {
+  const json = (value) => JSON.stringify(value);
   const exists = (selector) =>
-    evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
-  const count = (selector) =>
-    evaluate(`document.querySelectorAll(${JSON.stringify(selector)}).length`);
+    evaluate(`!!document.querySelector(${json(selector)})`);
   const clickOn = (selector) => mouseClick(evaluate, selector);
+  const card = "[data-logins-waiting]";
   const accept = "[data-logins-waiting-accept]";
   // The card follows the reload that read the files: a moment.
   const deadline = Date.now() + 10_000;
-  while (!(await exists("[data-logins-waiting]"))) {
+  while (!(await exists(card))) {
     if (Date.now() > deadline) return;
     await sleep(100);
   }
-  if (!(await exists(accept))) {
-    await clickOn("[data-logins-waiting-action=review]");
-  }
-  await until(`${what}' logins listed`, () => exists(accept));
-  for (let round = 0; await exists(accept); round += 1) {
+  for (let round = 0; await exists(card); round += 1) {
     if (round === 10) fail(`${what}' logins were never sent`);
-    const before = await count(accept);
-    await clickOn(accept);
-    await until(
-      `${what}' logins sent`,
-      async () => (await count(accept)) < before,
-    );
-    // What is left folds back to one line: unfold it again.
-    if ((await exists("[data-logins-waiting]")) && !(await exists(accept))) {
+    // Each yes folds the card back to one line: unfold it.
+    if (!(await exists(accept))) {
       await clickOn("[data-logins-waiting-action=review]");
     }
-  }
-  if (await exists("[data-logins-waiting]")) {
-    await clickOn("[data-logins-waiting-action=dismiss]");
+    await until(`${what}' logins listed`, () => exists(accept));
+    await clickOn("[data-logins-waiting-profile] summary");
+    await until(`${what}' first list open`, () =>
+      evaluate(`!document.querySelector(${json(accept)}).disabled`),
+    );
+    await clickOn(accept);
+    await until(`${what}' logins sent`, async () => !(await exists(accept)));
   }
 }
 

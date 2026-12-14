@@ -4,7 +4,8 @@
   // workspace with a known identifier), moved hosts, another profile,
   // another way, TLS turned off. Grouped by profile, one yes per profile,
   // so a pull that adds a hundred hosts is answered in a few clicks; each
-  // yes keeps only what it listed. A card in the corner that never takes
+  // yes sends only the list as it was when the user opened it (a login that
+  // arrives later is not taken with it). A card in the corner that never takes
   // focus and never blocks the window; connecting to one host still asks
   // in its pane, and jobs leave such hosts out until the yes.
   import {
@@ -32,6 +33,9 @@
   let dismissed = $state<Set<string>>(new Set());
   /** The lists are shown: folded, the card is one line. */
   let open = $state(false);
+  /** Each opened group's list as it was when opened, by group key: what it
+   * shows and what its yes sends. A group not opened sends nothing. */
+  let opened = $state<Record<string, AddressChange[]>>({});
   let message = $state("");
   let busy = $state(false);
 
@@ -64,15 +68,50 @@
     `${change.host}\n${change.way ?? "ssh"}\n${change.profile}`;
   const kept = (change: AddressChange) => `${root}\n${key(change)}`;
 
+  type Group = {
+    key: string;
+    profile: string;
+    proxy: boolean;
+    changes: AddressChange[];
+  };
+
+  // By profile as the core finds profiles (case aside); a proxy login's
+  // named secret apart from a profile of the same name.
   const groups = $derived.by(() => {
-    const byProfile = new Map<string, AddressChange[]>();
+    const byKey = new Map<string, Group>();
     for (const change of waiting) {
-      const group = byProfile.get(change.profile) ?? [];
-      group.push(change);
-      byProfile.set(change.profile, group);
+      const proxy = change.way === "proxy";
+      const groupKey = `${proxy ? "proxy" : "profile"}\n${change.profile.trim().toLowerCase()}`;
+      const group = byKey.get(groupKey) ?? {
+        key: groupKey,
+        profile: change.profile,
+        proxy,
+        changes: [],
+      };
+      group.changes.push(change);
+      byKey.set(groupKey, group);
     }
-    return [...byProfile].map(([profile, changes]) => ({ profile, changes }));
+    return [...byKey.values()];
   });
+
+  /** What `group` shows: its list as opened, else as it is now. */
+  const shown = (group: Group) => opened[group.key] ?? group.changes;
+
+  function toggled(group: Group, isOpen: boolean) {
+    if (isOpen) {
+      // The list as it was when opened; a late toggle never replaces it.
+      if (opened[group.key]) return;
+      opened = { ...opened, [group.key]: $state.snapshot(group.changes) };
+    } else {
+      const { [group.key]: _, ...rest } = opened;
+      opened = rest;
+    }
+  }
+
+  function fold() {
+    open = false;
+    opened = {};
+  }
 
   const asked = $derived(
     waiting.some((change) => !dismissed.has(kept(change))),
@@ -80,7 +119,7 @@
 
   function notNow() {
     dismissed = new Set([...dismissed, ...waiting.map(kept)]);
-    open = false;
+    fold();
   }
 
   async function accept(changes: AddressChange[]) {
@@ -95,7 +134,7 @@
     }
     await refresh();
     // What is left folds back to one line.
-    open = false;
+    fold();
   }
 
   const hosts = (count: number) => (count === 1 ? "1 host" : `${count} hosts`);
@@ -120,7 +159,8 @@
         data-logins-waiting-action="review"
         aria-expanded={open}
         onmousedown={(event) => event.preventDefault()}
-        onclick={() => (open = !open)}>{open ? "Hide" : "Review"}</button
+        onclick={() => (open ? fold() : (open = true))}
+        >{open ? "Hide" : "Review"}</button
       >
     </div>
     {#if open}
@@ -128,18 +168,20 @@
         They would go where they have not gone from this computer. Until you say
         yes, connecting asks first and jobs leave these hosts out.
       </p>
-      {#each groups as group (group.profile)}
+      {#each groups as group (group.key)}
+        {@const list = shown(group)}
         <section data-logins-waiting-profile={group.profile}>
           <!-- Folded, so the card stays small beside the panes' questions;
-             the yes sends only what the list holds. -->
-          <details>
+             the yes is offered once the list is open, and sends that list. -->
+          <details
+            ontoggle={(event) => toggled(group, event.currentTarget.open)}
+          >
             <summary class="profile">
-              The profile <code>{visible(group.profile)}</code>, {hosts(
-                group.changes.length,
-              )}
+              {group.proxy ? "The proxy login" : "The profile"}
+              <code>{visible(group.profile)}</code>, {hosts(list.length)}
             </summary>
             <ul>
-              {#each group.changes as change (key(change))}
+              {#each list as change (key(change))}
                 <li data-logins-waiting-change={change.host}>
                   {visible(addressChangeText(change))}
                 </li>
@@ -150,10 +192,13 @@
             <button
               type="button"
               data-logins-waiting-accept={group.profile}
-              disabled={busy}
+              disabled={busy || !opened[group.key]}
+              title={opened[group.key] ? undefined : "Open the list first"}
               onmousedown={(event) => event.preventDefault()}
-              onclick={() => accept(group.changes)}
-              >Send it to {hosts(group.changes.length)}</button
+              onclick={() => {
+                const sent = opened[group.key];
+                if (sent) void accept(sent);
+              }}>Send it to {hosts(list.length)}</button
             >
           </div>
         </section>

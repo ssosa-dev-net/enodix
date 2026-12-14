@@ -121,6 +121,9 @@ export interface AddressChange {
   profileChanged?: boolean;
   /** That one, when it was recorded. */
   wasProfile?: string | null;
+  /** `was` and `wasProfile` are what the host was when this computer first
+   * saw it (#343): nothing has gone to it yet. */
+  wasSighted?: boolean;
 }
 
 /** The changes a login to `host` waits on (#93). */
@@ -174,13 +177,20 @@ export function addressChangeText(change: AddressChange): string {
     was.address.trim().toLowerCase() ===
       change.now.address.trim().toLowerCase();
   const moved = ways || !same;
+  const first = change.wasSighted ? " when this computer first saw it" : "";
   let text = moved
-    ? `${kind}${change.name} was ${place(was, wasWay)} and is now ${place(change.now, way)}`
+    ? `${kind}${change.name} was ${place(was, wasWay)}${first} and is now ${place(change.now, way)}`
     : "";
   if (!change.profileChanged) return text;
   const who = moved
     ? "; it"
     : `${kind}${change.name} at ${place(change.now, way)}`;
+  if (change.wasSighted) {
+    const named = change.wasProfile
+      ? `the profile ${change.wasProfile}`
+      : "no profile";
+    return `${text}${who} named ${named}${moved ? " then" : first} and would now be sent the login of the profile ${change.profile}`;
+  }
   text += change.wasProfile
     ? `${who} logged in with the profile ${change.wasProfile} and would now be sent the login of the profile ${change.profile}`
     : `${who} would now be sent the login of the profile ${change.profile}, and the profile it logged in with before was not recorded on this computer`;
