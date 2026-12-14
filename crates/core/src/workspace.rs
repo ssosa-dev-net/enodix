@@ -1776,6 +1776,19 @@ impl Workspace {
         name: &str,
         address: &str,
     ) -> Result<HostId, EditError> {
+        self.create_host_with(folder, name, address, &Settings::default())
+    }
+
+    /// [`Self::create_host`] with `settings` of its own: the file is
+    /// written once, whole, so nothing ever reads the host without them
+    /// (#409).
+    pub(crate) fn create_host_with(
+        &mut self,
+        folder: &str,
+        name: &str,
+        address: &str,
+        settings: &Settings,
+    ) -> Result<HostId, EditError> {
         self.existing_folder(folder)?;
         let name = check_name(name)?;
         let address = required_address(address)?;
@@ -1784,6 +1797,7 @@ impl Workspace {
         let file = join(folder, &format!("{name}.{HOST_EXTENSION}"));
         let mut document = Mapping::new();
         document.insert(ADDRESS.into(), address.into());
+        apply_settings(&mut document, &Settings::default(), settings, set_key)?;
         write_mapping(&self.root, &file, &document)?;
         self.reload()?;
         Ok(HostId::new(file))
