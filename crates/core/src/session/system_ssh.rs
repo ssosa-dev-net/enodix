@@ -133,21 +133,34 @@ pub fn legacy_options(client: &ClientAlgorithms) -> Vec<(&'static str, String)> 
         .collect()
 }
 
+/// How long each `ssh -Q` may take.
+const QUERY_LIMIT: Duration = Duration::from_secs(10);
+
 /// Asks the client (`program`, else [`SYSTEM_SSH_PROGRAM`]) what it knows,
-/// on a blocking thread, with a time limit. A client that cannot be run or
-/// answers badly gives `None` for that list, so no legacy option is used
-/// and the client's own message shows.
+/// on blocking threads, the four questions side by side, each with its own
+/// time limit. A client that cannot be run, answers badly or not in time
+/// gives `None` for that list, so no legacy option is used for it and the
+/// client's own message shows. (One after the other under one limit, the
+/// four starts of the client did not always fit on a busy machine, and then
+/// no legacy option was passed at all, #382.)
 pub async fn ask_client_algorithms(program: Option<&str>) -> ClientAlgorithms {
-    let program = program.unwrap_or(SYSTEM_SSH_PROGRAM).to_owned();
-    let asking = tokio::task::spawn_blocking(move || ClientAlgorithms {
-        cipher: query(&program, "cipher"),
-        mac: query(&program, "mac"),
-        kex: query(&program, "kex"),
-        key: query(&program, "key"),
-    });
-    match tokio::time::timeout(std::time::Duration::from_secs(10), asking).await {
-        Ok(Ok(answers)) => answers,
-        _ => ClientAlgorithms::default(),
+    let program = program.unwrap_or(SYSTEM_SSH_PROGRAM);
+    let ask = |what: &'static str| {
+        let program = program.to_owned();
+        let asking = tokio::task::spawn_blocking(move || query(&program, what));
+        async move {
+            match tokio::time::timeout(QUERY_LIMIT, asking).await {
+                Ok(Ok(answer)) => answer,
+                _ => None,
+            }
+        }
+    };
+    let (cipher, mac, kex, key) = tokio::join!(ask("cipher"), ask("mac"), ask("kex"), ask("key"));
+    ClientAlgorithms {
+        cipher,
+        mac,
+        kex,
+        key,
     }
 }
 

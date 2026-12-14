@@ -333,8 +333,14 @@ impl SerialLine for VirtualLine {
     }
 }
 
+/// How long closing a handle of a port takes, as in a driver: long enough
+/// that a session saying it closed before its handles are closed is caught
+/// (#382).
+const CLOSING: Duration = Duration::from_millis(20);
+
 impl Drop for VirtualLine {
     fn drop(&mut self) {
+        std::thread::sleep(CLOSING);
         self.port.state().handles -= 1;
     }
 }

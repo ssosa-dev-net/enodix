@@ -22,7 +22,7 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -220,12 +220,15 @@ async fn transfer_stopped(
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
     let device = fs::File::from(pair.device.try_clone().unwrap());
     let mut canceller = device.try_clone().unwrap();
+    // What lrzsz says (`-vv`: its retries and errors), shown if it fails.
+    let said = tempfile::NamedTempFile::new().unwrap();
     let mut lrzsz = Command::new(program)
+        .arg("-vv")
         .args(args)
         .current_dir(folder)
         .stdin(device.try_clone().unwrap())
         .stdout(device)
-        .stderr(Stdio::null())
+        .stderr(said.reopen().unwrap())
         .spawn()
         .unwrap_or_else(|error| panic!("{program} (lrzsz) cannot start: {error}"));
     manager
@@ -280,7 +283,28 @@ async fn transfer_stopped(
         )
     });
     if stop == Stop::Nobody {
-        assert!(lrzsz.wait().unwrap().success(), "{program} failed");
+        let status = lrzsz.wait().unwrap();
+        let said = fs::read_to_string(said.path()).unwrap_or_default();
+        let said: Vec<&str> = said
+            .split(['\r', '\n'])
+            .filter(|line| {
+                // Not the progress lines.
+                !line.trim().is_empty()
+                    && !line.contains("sectors/kbytes")
+                    && !line.contains("Blocks received")
+            })
+            .collect();
+        assert!(
+            status.success(),
+            "{program} failed ({status}); the session saw {last:?}; {program} said {said:?}"
+        );
+        // A clean line needs no retry: one means the session sat on what
+        // the device sent until its timeout (#382).
+        let retries = last.as_ref().map_or(0, |last| last.retries);
+        assert_eq!(
+            retries, 0,
+            "{program} {args:?}: {last:?}; {program} said {said:?}"
+        );
     } else {
         assert!(stopped, "the transfer ended before {program} was stopped");
         // The cancel bytes of the app can arrive while lrzsz reads the rest

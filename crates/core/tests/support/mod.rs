@@ -2100,12 +2100,17 @@ impl ScriptedShell {
                 let state = self.channels.entry(channel).or_default();
                 state.zmodem = Some((shell_end.try_clone()?, done.clone()));
                 let quirks = self.quirks.clone();
+                // The device's end stays open until what it saw is recorded:
+                // the prompt (below) follows its closing, and a test reads
+                // `zmodem_seen` as soon as it has the prompt (#382).
+                let held_open = device_end.try_clone()?;
                 std::thread::spawn(move || {
                     let device =
                         zmodem::ZmodemDevice::spawn(device_end, role, zmodem::ZFaults::default());
                     if let Ok(seen) = device.join() {
                         quirks.zmodem_seen.lock().unwrap().push(seen);
                     }
+                    drop(held_open);
                 });
                 // What the device says goes to the channel; once it is done,
                 // the prompt.

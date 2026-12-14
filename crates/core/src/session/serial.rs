@@ -527,15 +527,22 @@ pub(super) async fn run(
         }
     };
 
-    // Both threads hold `finished` until they end: once it reports closed,
-    // the port is closed too.
+    // Both threads hold `finished` until they have closed their handle of
+    // the port: once it reports closed, the port is closed too. (Not a
+    // parameter of `read_port` or `write_port`: parameters drop last first,
+    // so it went before the port's handle, and the session said closed while
+    // the port was still open, #382.)
     let (finished_tx, mut finished) = mpsc::channel::<()>(1);
     let (output_tx, mut output) = mpsc::unbounded_channel();
     let flow = link.flow();
     let reading = finished_tx.clone();
     let spawned = thread::Builder::new()
         .name(format!("serial reader {port}"))
-        .spawn(move || read_port(reader, &flow, &output_tx, reading));
+        .spawn(move || {
+            read_port(reader, &flow, &output_tx);
+            // Only once its handle of the port is closed (#382).
+            drop(reading);
+        });
     if let Err(error) = spawned {
         return failed(format!("cannot start reading it: {error}"));
     }
@@ -552,14 +559,9 @@ pub(super) async fn run(
     let spawned = thread::Builder::new()
         .name(format!("serial writer {port}"))
         .spawn(move || {
-            write_port(
-                writer,
-                &queued,
-                &write_failed_tx,
-                &stopping,
-                &done,
-                finished_tx,
-            );
+            write_port(writer, &queued, &write_failed_tx, &stopping, &done);
+            // Only once its handle of the port is closed (#382).
+            drop(finished_tx);
         });
     if let Err(error) = spawned {
         // Dropping `output` stops the reader; wait until it let go.
@@ -603,10 +605,18 @@ pub(super) async fn run(
         // a device that never takes what it asks for cannot make the
         // session hold more and more (the reader stops at the window of
         // flow control).
+        //
+        // While a transfer runs or waits to start, the writer finishing
+        // always wakes the loop (each job finished leaves one wakeup, so at
+        // most one turn more). Armed only while not idle, the writer could
+        // finish between the checks above and here: then neither the read
+        // nor this wait was armed, and what the device sent lay unread until
+        // the transfer's timeout (10 s, then a retry that lrzsz took for the
+        // answer to its next block, #382).
         let may_take = transfer
             .as_ref()
             .is_none_or(|running| running.wants_input() && jobs.idle());
-        let waiting = !jobs.idle() && (transfer.is_some() || starting.is_some());
+        let waiting = transfer.is_some() || starting.is_some();
         let offer_due = offers.deadline().map(tokio::time::Instant::from_std);
         let deadline = transfer
             .as_ref()
@@ -839,7 +849,6 @@ fn read_port(
     mut line: Box<dyn SerialLine>,
     flow: &Flow,
     output: &mpsc::UnboundedSender<io::Result<Vec<u8>>>,
-    _finished: mpsc::Sender<()>,
 ) {
     let mut buffer = vec![0; READ_SIZE];
     loop {
@@ -908,7 +917,6 @@ fn write_port(
     failed: &mpsc::UnboundedSender<io::Error>,
     stop: &AtomicBool,
     (pending, written): &(Arc<AtomicUsize>, Arc<Notify>),
-    _finished: mpsc::Sender<()>,
 ) {
     while let Ok(job) = queued.recv() {
         let done = match job {
