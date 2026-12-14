@@ -24,9 +24,13 @@
 //! if the upload fails, the server stops or the app quits. One left by a
 //! run that was killed is only listed when a server starts, never
 //! removed: a file of the user's may have the same ending.
+//!
+//! The git store (#358) writes into a repository others may commit to with
+//! the same helpers: [`open_folder_creating`], [`read_plain_file`] and
+//! [`replace_file`].
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -63,6 +67,8 @@ pub(crate) enum NameRefusal {
     NotFound,
     /// A folder, or something else that is not a plain file.
     NotAFile,
+    /// A file with other hard links: writing it would change them too.
+    HardLinked,
     /// Every `name (n)` up to [`MAX_COPIES`] is taken.
     Taken,
     /// The disk has too little room for the upload.
@@ -79,6 +85,7 @@ impl NameRefusal {
             Self::Link => "goes through a link or junction".into(),
             Self::NotFound => "no such file".into(),
             Self::NotAFile => "not a file".into(),
+            Self::HardLinked => "a file with other hard links".into(),
             Self::Taken => "every copy of that name is taken".into(),
             Self::NoSpace { free, needed } => {
                 format!("not enough free space: {free} bytes free, {needed} needed")
@@ -161,7 +168,7 @@ fn numbered(name: &str, copy: u32) -> String {
 pub(crate) fn open_for_reading(root: &Path, name: &str) -> Result<(File, u64), NameRefusal> {
     let parts = parts(name)?;
     let (last, folders) = parts.split_last().ok_or(NameRefusal::Invalid("empty"))?;
-    let folder = platform::open_folder(root, folders)?;
+    let folder = platform::open_folder(root, folders, false)?;
     let file = platform::open_file(root, &folder, last)?;
     let metadata = file.metadata().map_err(NameRefusal::of)?;
     if !metadata.is_file() {
@@ -232,7 +239,7 @@ pub(crate) fn begin_upload(
 ) -> Result<Upload, NameRefusal> {
     let parts = parts(name)?;
     let (last, folders) = parts.split_last().ok_or(NameRefusal::Invalid("empty"))?;
-    let folder = Arc::new(platform::open_folder(root, folders)?);
+    let folder = Arc::new(platform::open_folder(root, folders, false)?);
     if let Some(free) = free_space(folder.path()) {
         if free < needed {
             return Err(NameRefusal::NoSpace { free, needed });
@@ -379,6 +386,76 @@ pub(crate) fn printable(name: &str) -> String {
         .collect()
 }
 
+/// A folder of a tree the app writes into but does not trust (#358), and
+/// every folder on the way, opened as themselves, never through a link or
+/// junction ([`open_folder_creating`]).
+pub(crate) struct HeldFolder(platform::Folder);
+
+/// Opens the folder `folders` below `root` (canonical), creating each one
+/// that is missing, without following a link or junction on the way: one
+/// in the way is refused ([`NameRefusal::Link`]), and so is a file
+/// ([`NameRefusal::NotFound`]). `folders` are single names, checked by the
+/// caller.
+pub(crate) fn open_folder_creating(
+    root: &Path,
+    folders: &[&str],
+) -> Result<HeldFolder, NameRefusal> {
+    platform::open_folder(root, folders, true).map(HeldFolder)
+}
+
+/// What the plain file `name` of `folder` holds, read without following a
+/// link; `None` when there is none. A link or junction, a folder, or a file
+/// with other hard links is refused.
+pub(crate) fn read_plain_file(
+    root: &Path,
+    folder: &HeldFolder,
+    name: &str,
+) -> Result<Option<Vec<u8>>, NameRefusal> {
+    let mut file = match platform::open_file(root, &folder.0, name) {
+        Ok(file) => file,
+        Err(NameRefusal::NotFound) => return Ok(None),
+        Err(refusal) => return Err(refusal),
+    };
+    let metadata = file.metadata().map_err(NameRefusal::of)?;
+    if !metadata.is_file() {
+        return Err(NameRefusal::NotAFile);
+    }
+    if platform::links(&file).map_err(NameRefusal::of)? > 1 {
+        return Err(NameRefusal::HardLinked);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(NameRefusal::of)?;
+    Ok(Some(bytes))
+}
+
+/// Puts `bytes` in the file `name` of `folder`: written whole to a new
+/// file beside it first, then renamed over it, so that whatever stood
+/// there (a link, a file with other hard links) is replaced as an entry of
+/// the folder, never written through.
+pub(crate) fn replace_file(
+    root: &Path,
+    folder: &HeldFolder,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), NameRefusal> {
+    for copy in 1..=MAX_COPIES {
+        let part = format!(".{name}.{copy}{PARTIAL_SUFFIX}");
+        let mut file = match platform::create_new(root, &folder.0, &part) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(NameRefusal::Io(error.to_string())),
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = written.and_then(|()| platform::rename(&folder.0, &part, name)) {
+            platform::remove(&folder.0, &part);
+            return Err(NameRefusal::Io(error.to_string()));
+        }
+        return Ok(());
+    }
+    Err(NameRefusal::Taken)
+}
+
 #[cfg(windows)]
 mod platform {
     use std::fs::{File, Metadata, OpenOptions};
@@ -389,9 +466,10 @@ mod platform {
     use std::path::{Path, PathBuf};
 
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDiskFreeSpaceExW, GetFinalPathNameByHandleW, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, VOLUME_NAME_DOS,
+        GetDiskFreeSpaceExW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, VOLUME_NAME_DOS,
     };
 
     use super::NameRefusal;
@@ -464,11 +542,25 @@ mod platform {
         Ok(dir)
     }
 
-    pub(super) fn open_folder(root: &Path, folders: &[&str]) -> Result<Folder, NameRefusal> {
+    /// `create`: each missing folder is made, in its parent, which is
+    /// held open (and checked) by then.
+    pub(super) fn open_folder(
+        root: &Path,
+        folders: &[&str],
+        create: bool,
+    ) -> Result<Folder, NameRefusal> {
         let mut path = root.to_path_buf();
         let mut held = vec![open_dir(&path)?];
         for folder in folders {
             path.push(folder);
+            if create {
+                match std::fs::create_dir(&path) {
+                    Ok(()) => {}
+                    // A link or a file there is refused when opened.
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(NameRefusal::of(error)),
+                }
+            }
             held.push(open_dir(&path)?);
         }
         if let Some(last) = held.last() {
@@ -512,6 +604,17 @@ mod platform {
 
     pub(super) fn rename(folder: &Folder, from: &str, to: &str) -> io::Result<()> {
         std::fs::rename(folder.path.join(from), folder.path.join(to))
+    }
+
+    /// How many names the file has (hard links).
+    pub(super) fn links(file: &File) -> io::Result<u32> {
+        // SAFETY: zeroes are a valid value of this plain struct.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid handle and a buffer of the right type.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.nNumberOfLinks)
     }
 
     /// Removes `name` from the folder, which is held open, so that the
@@ -614,7 +717,13 @@ mod platform {
         }
     }
 
-    pub(super) fn open_folder(root: &Path, folders: &[&str]) -> Result<Folder, NameRefusal> {
+    /// `create`: each missing folder is made in the one before, by its
+    /// descriptor.
+    pub(super) fn open_folder(
+        root: &Path,
+        folders: &[&str],
+        create: bool,
+    ) -> Result<Folder, NameRefusal> {
         let root_c = CString::new(root.as_os_str().as_bytes())
             .map_err(|_| NameRefusal::Invalid("the folder's path"))?;
         // SAFETY: a NUL-ended path; the descriptor returned is ours alone.
@@ -631,12 +740,35 @@ mod platform {
         let mut dir = unsafe { File::from_raw_fd(fd) };
         let mut path = root.to_path_buf();
         for folder in folders {
+            if create {
+                mkdirat(&dir, folder).map_err(|error| refusal(&dir, folder, error))?;
+            }
             let next = openat(&dir, folder, libc::O_RDONLY | libc::O_DIRECTORY, 0)
                 .map_err(|error| refusal(&dir, folder, error))?;
             path.push(folder);
             dir = next;
         }
         Ok(Folder { path, dir })
+    }
+
+    /// Makes the folder `name` in `dir`; one already there (or anything
+    /// else of that name, refused when opened) is left as it is.
+    fn mkdirat(dir: &File, name: &str) -> io::Result<()> {
+        let c = c_name(name)?;
+        // SAFETY: a valid folder descriptor and a NUL-ended name.
+        if unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o755) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EEXIST) {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// How many names the file has (hard links).
+    pub(super) fn links(file: &File) -> io::Result<u64> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink())
     }
 
     pub(super) fn open_file(

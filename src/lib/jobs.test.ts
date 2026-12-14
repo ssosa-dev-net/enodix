@@ -56,4 +56,24 @@ describe("gitOutcomeText", () => {
       "Committed abc1234 to the git store: 2 of 2 hosts changed. May hold a secret (masked by the check, worth a look): Site/r1.cfg line 4; Site/r2.cfg lines 2, 9.",
     );
   });
+
+  it("names the files a link kept from being written (#358)", () => {
+    const refused = [
+      { file: "Site/r1.cfg", reason: "a link or junction is in its way" },
+    ];
+    expect(
+      gitOutcomeText({
+        kind: "committed",
+        commit: "abc1234",
+        hosts: 2,
+        files: ["Site/r2.cfg"],
+        refused,
+      }),
+    ).toBe(
+      "Committed abc1234 to the git store: 1 of 2 hosts changed. Not written: Site/r1.cfg (a link or junction is in its way).",
+    );
+    expect(gitOutcomeText({ kind: "unchanged", hosts: 1, refused })).toBe(
+      "Nothing to commit to the git store: 1 host unchanged. Not written: Site/r1.cfg (a link or junction is in its way).",
+    );
+  });
 });

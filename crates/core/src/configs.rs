@@ -42,7 +42,7 @@ use crate::workspace::{Host, HostId, Workspace};
 
 mod git;
 mod mask;
-pub use git::{GitOutcome, MayHoldSecret, GIT_FILE_EXTENSION};
+pub use git::{GitOutcome, MayHoldSecret, RefusedFile, GIT_FILE_EXTENSION};
 pub use mask::{mask_config, mask_secrets, MaskRules, Masked, MASK};
 
 /// The extension of a version's file.

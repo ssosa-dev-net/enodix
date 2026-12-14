@@ -405,9 +405,26 @@ export type GitOutcome =
       /** Lines the masking check found a value on that the rules had
        * left (#346): masked too, but worth a look. */
       mayHoldSecret?: { file: string; lines: number[] }[];
+      refused?: RefusedFile[];
     }
-  | { kind: "unchanged"; hosts: number }
+  | { kind: "unchanged"; hosts: number; refused?: RefusedFile[] }
   | { kind: "failed"; reason: string };
+
+/** A host's file the git store did not write, and why (#358): a link,
+ * junction or hard link in its way, say. */
+export interface RefusedFile {
+  file: string;
+  reason: string;
+}
+
+/** ` Not written: Site/r1.cfg (why).`, or nothing. */
+function refusedText(refused: RefusedFile[] | undefined): string {
+  if (!refused?.length) return "";
+  const list = refused
+    .map(({ file, reason }) => `${file} (${reason})`)
+    .join("; ");
+  return ` Not written: ${list}.`;
+}
 
 /** One line for the user about a git store outcome. */
 export function gitOutcomeText(outcome: GitOutcome): string {
@@ -415,17 +432,18 @@ export function gitOutcomeText(outcome: GitOutcome): string {
     return `The git store was not updated: ${outcome.reason}`;
   const hosts = `${outcome.hosts} host${outcome.hosts === 1 ? "" : "s"}`;
   if (outcome.kind !== "committed")
-    return `Nothing to commit to the git store: ${hosts} unchanged.`;
+    return `Nothing to commit to the git store: ${hosts} unchanged.${refusedText(outcome.refused)}`;
   const text = `Committed ${outcome.commit} to the git store: ${outcome.files.length} of ${hosts} changed.`;
+  const refused = refusedText(outcome.refused);
   const flagged = outcome.mayHoldSecret ?? [];
-  if (flagged.length === 0) return text;
+  if (flagged.length === 0) return text + refused;
   const where = flagged
     .map(
       ({ file, lines }) =>
         `${file} line${lines.length === 1 ? "" : "s"} ${lines.join(", ")}`,
     )
     .join("; ");
-  return `${text} May hold a secret (masked by the check, worth a look): ${where}.`;
+  return `${text} May hold a secret (masked by the check, worth a look): ${where}.${refused}`;
 }
 
 export type JobEvent =
