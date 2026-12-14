@@ -1,6 +1,8 @@
 //! PuTTY and KiTTY import (#139): the saved sessions of PuTTY's registry
-//! (`HKCU\Software\SimonTatham\PuTTY\Sessions`), of a `.reg` export of it, of
-//! `~/.putty/sessions` and of KiTTY's `Sessions` folder.
+//! (`HKCU\Software\SimonTatham\PuTTY\Sessions`) and KiTTY's
+//! (`HKCU\Software\9bis.com\KiTTY\Sessions`, KiTTY when it is not portable),
+//! of a `.reg` export of either, of `~/.putty/sessions` and of KiTTY's
+//! `Sessions` folder.
 //!
 //! The layout is that of PuTTY's own documentation and source (`settings.c`),
 //! and was not checked against real files when this was written:
@@ -11,8 +13,10 @@
 //! - a registry export is text (UTF-16 with a mark, or ANSI for `REGEDIT4`):
 //!   `[HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\name]` then
 //!   `"HostName"="host"` (a backslash or quote is written `\\` or `\"`) and
-//!   `"PortNumber"=dword:00000016`. **A dword is hexadecimal**, here and in
-//!   the output of `reg query` (`0x16`);
+//!   `"PortNumber"=dword:00000016`. **A dword is hexadecimal** here; the
+//!   registry itself is read through its Unicode functions
+//!   (`registry.rs`), not `reg query`, whose output is in the console's code
+//!   page;
 //! - a session file of PuTTY on Linux is `Key=Value` lines, the value as it is
 //!   (nothing is escaped); KiTTY writes
 //!   `Key\Value\` (its values are URL-escaped like the names). **Numbers in
@@ -30,7 +34,11 @@
 //! Arcfour, or `KEX` puts `dh-group1-sha1`, above its `WARN`
 //! marker**, which PuTTY's own default lists never do (they do offer DSA
 //! above `WARN` in `HostKey`, so that list is not read for it). `PublicKeyFile` and a
-//! proxy are listed, not imported.
+//! proxy are listed, not imported, except an SSH proxy that forwards the
+//! connection (`ProxyMethod` 6, PuTTY's jump host): when its `ProxyHost` is
+//! the name of another SSH session, or the host and port of exactly one
+//! (logged in as `ProxyUsername` when both name a user), that session is
+//! the jump host; otherwise it is listed with the reason.
 //!
 //! **Stored logins are never read**: a value whose name says password,
 //! passphrase, secret or token (PuTTY's `ProxyPassword`, KiTTY's `Password`)
@@ -45,8 +53,13 @@ use crate::names;
 use crate::workspace::import::{settings_from_text, TextKind};
 use crate::workspace::Settings;
 
-/// The largest file read, in bytes, the most sessions kept and the deepest
-/// folders followed.
+#[cfg(windows)]
+mod registry;
+
+/// The largest file read, in bytes (also what a folder of session files or
+/// the registry may hold in all), the largest session file, the most
+/// sessions kept (and entries of a folder looked at) and the deepest folders
+/// followed.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_SESSIONS: usize = 200_000;
@@ -64,6 +77,12 @@ pub enum PuttyError {
     NoSessions,
     #[error("there are more than {MAX_SESSIONS} sessions: import a smaller set")]
     TooMany,
+    #[error(
+        "the sessions take more than {} MiB in all: choose PuTTY's or KiTTY's own sessions \
+         folder, or a smaller set",
+        MAX_BYTES / 1024 / 1024
+    )]
+    TooLarge,
     #[error("PuTTY's sessions are read from the registry only on Windows: choose a .reg export or the sessions folder")]
     NoRegistry,
 }
@@ -79,10 +98,13 @@ impl Putty {
     /// files (`~/.putty/sessions`, KiTTY's `Sessions`).
     pub fn read(path: &Path) -> Result<Self, PuttyError> {
         let meta = std::fs::metadata(path).map_err(|e| PuttyError::Io(read_reason(&e)))?;
-        let mut sessions = Vec::new();
+        let mut found = Found::default();
         if meta.is_dir() {
-            let mut files = 0;
-            read_dir(path, &mut Vec::new(), &mut files, &mut sessions)?;
+            let mut budget = Budget {
+                entries: 0,
+                bytes: MAX_BYTES,
+            };
+            read_dir(path, &mut Vec::new(), &mut budget, &mut found)?;
         } else {
             if meta.len() > MAX_BYTES {
                 return Err(PuttyError::Io(format!(
@@ -93,30 +115,26 @@ impl Putty {
             let bytes = std::fs::read(path).map_err(|e| PuttyError::Io(read_reason(&e)))?;
             let text = decode_text(&bytes).ok_or(PuttyError::NotText)?;
             if is_reg(&text) {
-                sessions = Self::parse_reg(&text)?.sessions;
-            } else {
-                let stem = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if let Some(session) = file_session(&stem, &text, &[]) {
-                    sessions.push(session);
-                }
+                return Self::parse_reg(&text);
+            }
+            let stem = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if let Some(session) = file_session(&stem, &text, &[]) {
+                found.add(session);
             }
         }
-        if sessions.is_empty() {
-            return Err(PuttyError::NoSessions);
-        }
-        Ok(Self { sessions })
+        found.finish()
     }
 
     /// The sessions of a `.reg` export.
     pub fn parse_reg(text: &str) -> Result<Self, PuttyError> {
-        let mut sessions = Vec::new();
+        let mut found = Found::default();
         let mut current: Option<(String, Raw)> = None;
         let mut flush = |current: &mut Option<(String, Raw)>| -> Result<(), PuttyError> {
             if let Some((name, raw)) = current.take() {
-                push(&mut sessions, &name, &raw, &[])?;
+                found.push(&name, &raw, &[])?;
             }
             Ok(())
         };
@@ -148,76 +166,102 @@ impl Putty {
             }
         }
         flush(&mut current)?;
-        if sessions.is_empty() {
-            return Err(PuttyError::NoSessions);
-        }
-        Ok(Self { sessions })
+        found.finish()
     }
 
-    /// The sessions of the output of `reg query <Sessions key> /s`.
-    pub fn parse_reg_query(text: &str) -> Result<Self, PuttyError> {
-        let mut sessions = Vec::new();
-        let mut current: Option<(String, Raw)> = None;
-        let mut flush = |current: &mut Option<(String, Raw)>| -> Result<(), PuttyError> {
-            if let Some((name, raw)) = current.take() {
-                push(&mut sessions, &name, &raw, &[])?;
-            }
-            Ok(())
-        };
-        for line in text.lines() {
-            let line = line.trim_end_matches('\r');
-            if !line.starts_with(' ') {
-                flush(&mut current)?;
-                current = session_key(line.trim().trim_start_matches('\u{FEFF}'))
-                    .map(|name| (unmunge(name), Raw::default()));
-                continue;
-            }
-            let Some((_, raw)) = current.as_mut() else {
-                continue;
-            };
-            let mut parts = line.trim_start().splitn(3, "    ");
-            let (Some(name), Some(kind)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            let value = parts.next().unwrap_or_default();
-            match kind {
-                "REG_SZ" => raw.put(name, Value::Text(value.to_string())),
-                "REG_DWORD" => {
-                    if let Some(number) = value
-                        .trim()
-                        .strip_prefix("0x")
-                        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                    {
-                        raw.put(name, Value::Num(number));
-                    }
-                }
-                _ => {}
-            }
-        }
-        flush(&mut current)?;
-        if sessions.is_empty() {
-            return Err(PuttyError::NoSessions);
-        }
-        Ok(Self { sessions })
+    /// Reads PuTTY's and KiTTY's sessions from this user's registry
+    /// (Windows only): [`PUTTY_KEY`], then [`KITTY_KEY`].
+    pub fn read_registry() -> Result<Self, PuttyError> {
+        Self::read_registry_keys(&[PUTTY_KEY, KITTY_KEY])
     }
 
-    /// Reads PuTTY's sessions from this user's registry (Windows only).
+    /// Reads the sessions below these keys of `HKEY_CURRENT_USER`, in
+    /// order; a key that is not there is passed over. For the tests, which
+    /// write their own key.
+    #[doc(hidden)]
     #[cfg(windows)]
-    pub fn read_registry() -> Result<Self, PuttyError> {
-        let output = std::process::Command::new("reg")
-            .args(["query", r"HKCU\Software\SimonTatham\PuTTY\Sessions", "/s"])
-            .output()
-            .map_err(|e| PuttyError::Io(e.to_string()))?;
-        if !output.status.success() {
-            return Err(PuttyError::NoSessions);
+    pub fn read_registry_keys(paths: &[&str]) -> Result<Self, PuttyError> {
+        let io = |reason: String| PuttyError::Io(reason);
+        let mut found = Found::default();
+        let mut budget = MAX_BYTES;
+        for path in paths {
+            let Some(sessions) = registry::open_user_key(path).map_err(io)? else {
+                continue;
+            };
+            let names = sessions
+                .subkeys(MAX_SESSIONS)
+                .map_err(|error| error.map_or(PuttyError::TooMany, io))?;
+            for name in names {
+                // Gone since it was listed.
+                let Some(key) = sessions.open(&name).map_err(io)? else {
+                    continue;
+                };
+                let values = key
+                    .values(MAX_FILE_BYTES as usize, &mut budget)
+                    .map_err(|error| error.map_or(PuttyError::TooLarge, io))?;
+                let mut raw = Raw::default();
+                for (value_name, data) in values {
+                    let value = match data {
+                        registry::Data::Text(text) => Value::Text(text),
+                        registry::Data::Number(number) => Value::Num(number),
+                    };
+                    raw.put(&value_name, value);
+                }
+                found.push(&unmunge(&name), &raw, &[])?;
+            }
         }
-        Self::parse_reg_query(&decode_text(&output.stdout).ok_or(PuttyError::NotText)?)
+        found.finish()
     }
 
-    /// Reads PuTTY's sessions from this user's registry (Windows only).
+    /// Reads the sessions below these keys of `HKEY_CURRENT_USER` (Windows
+    /// only).
+    #[doc(hidden)]
     #[cfg(not(windows))]
-    pub fn read_registry() -> Result<Self, PuttyError> {
+    pub fn read_registry_keys(_paths: &[&str]) -> Result<Self, PuttyError> {
         Err(PuttyError::NoRegistry)
+    }
+}
+
+/// Where PuTTY keeps its sessions, below `HKEY_CURRENT_USER`.
+pub const PUTTY_KEY: &str = r"Software\SimonTatham\PuTTY\Sessions";
+/// Where KiTTY keeps its sessions when it is not portable.
+pub const KITTY_KEY: &str = r"Software\9bis.com\KiTTY\Sessions";
+
+/// Sessions read so far, with the SSH proxy each one names.
+#[derive(Default)]
+struct Found {
+    sessions: Vec<Session>,
+    proxies: Vec<Option<SshProxy>>,
+}
+
+impl Found {
+    fn add(&mut self, (session, proxy): (Session, Option<SshProxy>)) {
+        self.sessions.push(session);
+        self.proxies.push(proxy);
+    }
+
+    /// The session `name` of a registry key or export (not `Default
+    /// Settings`, PuTTY's template).
+    fn push(&mut self, name: &str, raw: &Raw, folders: &[String]) -> Result<(), PuttyError> {
+        if name == "Default Settings" {
+            return Ok(());
+        }
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Err(PuttyError::TooMany);
+        }
+        self.add(map_session(raw, name, folders));
+        Ok(())
+    }
+
+    /// The sessions, each SSH proxy made a jump host where it can be.
+    fn finish(mut self) -> Result<Putty, PuttyError> {
+        if self.sessions.is_empty() {
+            return Err(PuttyError::NoSessions);
+        }
+        link_proxies(&mut self.sessions, &self.proxies);
+        Ok(Putty {
+            sessions: self.sessions,
+        })
     }
 }
 
@@ -295,14 +339,20 @@ fn is_reg(text: &str) -> bool {
 
 /// The name of the session a registry key is, when it is one.
 fn session_key(key: &str) -> Option<&str> {
-    const MARK: &str = r"\simontatham\putty\sessions\";
+    // PuTTY's and KiTTY's (when it is not portable).
+    const MARKS: [&str; 2] = [
+        r"\simontatham\putty\sessions\",
+        r"\9bis.com\kitty\sessions\",
+    ];
     // `[-HKEY...]` deletes a key in a `.reg` file.
     if key.starts_with('-') {
         return None;
     }
     let lower = key.to_lowercase();
-    let at = lower.find(MARK)?;
-    let name = &key[at + MARK.len()..];
+    let (at, mark) = MARKS
+        .iter()
+        .find_map(|mark| lower.find(mark).map(|at| (at, mark)))?;
+    let name = &key[at + mark.len()..];
     (!name.is_empty() && !name.contains('\\')).then_some(name)
 }
 
@@ -363,8 +413,12 @@ fn unmunge(text: &str) -> String {
 }
 
 /// The session a file of `Key=Value` (PuTTY) or `Key\Value\` (KiTTY) lines
-/// is; none when the file is empty of values.
-fn file_session(file_name: &str, text: &str, folders: &[String]) -> Option<Session> {
+/// is, with its SSH proxy; none when the file is empty of values.
+fn file_session(
+    file_name: &str,
+    text: &str,
+    folders: &[String],
+) -> Option<(Session, Option<SshProxy>)> {
     let name = unmunge(file_name);
     if name == "Default Settings" {
         return None;
@@ -395,32 +449,32 @@ fn file_session(file_name: &str, text: &str, folders: &[String]) -> Option<Sessi
     Some(map_session(&raw, &name, folders))
 }
 
-fn push(
-    sessions: &mut Vec<Session>,
-    name: &str,
-    raw: &Raw,
-    folders: &[String],
-) -> Result<(), PuttyError> {
-    if name == "Default Settings" {
-        return Ok(());
-    }
-    if sessions.len() >= MAX_SESSIONS {
-        return Err(PuttyError::TooMany);
-    }
-    sessions.push(map_session(raw, name, folders));
-    Ok(())
+/// What reading a folder may still take: entries looked at (files and
+/// folders) and bytes of session files.
+struct Budget {
+    entries: usize,
+    bytes: u64,
 }
 
 fn read_dir(
     dir: &Path,
     folders: &mut Vec<String>,
-    files: &mut usize,
-    out: &mut Vec<Session>,
+    budget: &mut Budget,
+    out: &mut Found,
 ) -> Result<(), PuttyError> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)
-        .map_err(|e| PuttyError::Io(read_reason(&e)))?
-        .filter_map(Result::ok)
-        .collect();
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| PuttyError::Io(read_reason(&e)))? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        // Every entry counts, folders too: a wrong folder (a home or a
+        // drive) stops here, not after a walk through all of it.
+        budget.entries += 1;
+        if budget.entries > MAX_SESSIONS {
+            return Err(PuttyError::TooMany);
+        }
+        entries.push(entry);
+    }
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -436,13 +490,9 @@ fn read_dir(
                 continue;
             }
             folders.push(unmunge(&name));
-            read_dir(&entry.path(), folders, files, out)?;
+            read_dir(&entry.path(), folders, budget, out)?;
             folders.pop();
             continue;
-        }
-        *files += 1;
-        if *files > MAX_SESSIONS {
-            return Err(PuttyError::TooMany);
         }
         let session_name = unmunge(&name);
         if session_name == "Default Settings" {
@@ -453,18 +503,21 @@ fn read_dir(
                 "the file is larger than {} MiB",
                 MAX_FILE_BYTES / 1024 / 1024
             )),
+            Ok(meta) if meta.len() > budget.bytes => return Err(PuttyError::TooLarge),
             _ => std::fs::read(entry.path())
                 .map_err(|e| read_reason(&e))
                 .and_then(|bytes| {
+                    // What was read, whatever the size said before.
+                    budget.bytes = budget.bytes.saturating_sub(bytes.len() as u64);
                     decode_text(&bytes).ok_or_else(|| "the file is not text".to_string())
                 }),
         };
         let session = match read {
             Ok(text) => file_session(&name, &text, folders),
-            Err(reason) => Some(unreadable(&session_name, folders, reason)),
+            Err(reason) => Some((unreadable(&session_name, folders, reason), None)),
         };
         if let Some(session) = session {
-            out.push(session);
+            out.add(session);
         }
     }
     Ok(())
@@ -556,8 +609,46 @@ fn old_preferred(raw: &Raw) -> Vec<String> {
     found
 }
 
-/// What a PuTTY session becomes.
-fn map_session(raw: &Raw, name: &str, folders: &[String]) -> Session {
+/// An SSH proxy that forwards the connection (`ProxyMethod` 6): PuTTY's
+/// jump host.
+#[derive(Debug, Clone)]
+struct SshProxy {
+    /// A host name or address, or the name of a saved session.
+    host: String,
+    port: u16,
+    /// Never shown: only used to choose between sessions.
+    user: Option<String>,
+}
+
+/// PuTTY's proxy method that logs in to an SSH host and forwards the
+/// connection through it.
+const PROXY_SSH_FORWARD: u32 = 6;
+
+/// What a PuTTY session becomes, and the SSH proxy it names.
+fn map_session(raw: &Raw, name: &str, folders: &[String]) -> (Session, Option<SshProxy>) {
+    let session = map_fields(raw, name, folders);
+    let ssh = session.unsupported.is_none()
+        && session.settings.protocol == Some(crate::workspace::Protocol::Ssh);
+    let proxy = (ssh && raw.number("ProxyMethod") == Some(PROXY_SSH_FORWARD))
+        .then(|| {
+            let host = raw.text("ProxyHost").unwrap_or_default().to_string();
+            let port = raw
+                .number("ProxyPort")
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|port| *port != 0)
+                .unwrap_or(22);
+            let user = raw
+                .text("ProxyUsername")
+                .filter(|user| !user.is_empty())
+                .map(str::to_string);
+            SshProxy { host, port, user }
+        })
+        .filter(|proxy| !proxy.host.is_empty());
+    (session, proxy)
+}
+
+/// The values of a PuTTY session.
+fn map_fields(raw: &Raw, name: &str, folders: &[String]) -> Session {
     let source = source_of(name, folders);
     let mut session = Session {
         key: names::folded(&source),
@@ -735,7 +826,15 @@ fn map_session(raw: &Raw, name: &str, folders: &[String]) -> Session {
                 settings.backspace = parsed.backspace;
             }
         }
-        if let Some(method) = raw.number("ProxyMethod").filter(|method| *method != 0) {
+        // An SSH session's SSH forwarding proxy is its jump host
+        // (`link_proxies`), with a note when it cannot be.
+        let jump = protocol == "ssh"
+            && raw.number("ProxyMethod") == Some(PROXY_SSH_FORWARD)
+            && !raw.text("ProxyHost").unwrap_or_default().is_empty();
+        if let Some(method) = raw
+            .number("ProxyMethod")
+            .filter(|method| *method != 0 && !jump)
+        {
             let host = raw.text("ProxyHost").unwrap_or_default();
             let port = raw.number("ProxyPort").map(|port| format!(":{port}"));
             left_out.push(format!(
@@ -756,4 +855,121 @@ fn finish(mut session: Session, settings: Settings, left_out: Vec<String>) -> Se
         .map(|reason| cap_reason(&reason))
         .collect();
     session
+}
+
+/// Makes each session's SSH proxy its jump host: the session the proxy
+/// names (PuTTY takes a saved session's name as the proxy host), else the
+/// one SSH session with that host and port (logged in as the proxy's user,
+/// when both name one). Else a note says why not; the proxy's username is
+/// never shown.
+fn link_proxies(sessions: &mut [Session], proxies: &[Option<SshProxy>]) {
+    use std::collections::HashMap;
+    let usable = |session: &Session| {
+        session.unsupported.is_none()
+            && session.settings.protocol == Some(crate::workspace::Protocol::Ssh)
+    };
+    // The SSH sessions by name and by host and port: their key and user.
+    type Candidate = (String, Option<String>);
+    let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
+    let mut by_endpoint: HashMap<(String, u16), Vec<Candidate>> = HashMap::new();
+    for session in sessions.iter().filter(|session| usable(session)) {
+        by_name
+            .entry(names::folded(&session.name))
+            .or_default()
+            .push(session.key.clone());
+        by_endpoint
+            .entry((
+                session.address.to_lowercase(),
+                session.settings.port.unwrap_or(22),
+            ))
+            .or_default()
+            .push((session.key.clone(), session.username.clone()));
+    }
+    for (session, proxy) in sessions.iter_mut().zip(proxies) {
+        let Some(proxy) = proxy else { continue };
+        let at = format!("{}:{}", proxy.host, proxy.port);
+        let named = by_name
+            .get(&names::folded(&proxy.host))
+            .map_or(&[][..], Vec::as_slice);
+        let all = by_endpoint
+            .get(&(proxy.host.to_lowercase(), proxy.port))
+            .map_or(&[][..], Vec::as_slice);
+        let matching: Vec<&String> = if named.is_empty() {
+            all.iter()
+                .filter(|(_, user)| match (&proxy.user, user) {
+                    (Some(wanted), Some(user)) => wanted == user,
+                    _ => true,
+                })
+                .map(|(key, _)| key)
+                .collect()
+        } else {
+            named.iter().collect()
+        };
+        let note = match matching.as_slice() {
+            [key] if **key == session.key => {
+                format!("the SSH proxy {at} is this session itself: set its Jump host by hand")
+            }
+            [key] => {
+                session.jump = Some((*key).clone());
+                continue;
+            }
+            [] if all.is_empty() => format!(
+                "the SSH proxy {at} is not a session here: add it as a host and set this \
+                 host's Jump host"
+            ),
+            [] => format!(
+                "the SSH proxy {at} is a session here, but logged in as another user: set this \
+                 host's Jump host by hand"
+            ),
+            _ => format!(
+                "several sessions here are the SSH proxy {at}: set this host's Jump host by hand"
+            ),
+        };
+        session.left_out.push(cap_reason(&note));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_logins_are_named_by_these_words_in_any_case() {
+        for key in [
+            "Password",
+            "ProxyPassword",
+            "PassPhrase",
+            "passwd",
+            "SecretKey",
+            "ApiToken",
+            "Autocommand",
+            "AUTOCOMMANDCR",
+        ] {
+            assert!(is_stored_login(key), "{key}");
+        }
+        for key in [
+            "HostName",
+            "UserName",
+            "ProxyUsername",
+            "PublicKeyFile",
+            "KEX",
+            "Cipher",
+            "HostKey",
+            "PortNumber",
+            "TerminalType",
+        ] {
+            assert!(!is_stored_login(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_stored_login_never_reaches_the_values_of_a_session() {
+        let mut raw = Raw::default();
+        raw.put("HostName", Value::Text("192.0.2.1".into()));
+        raw.put("ProxyPassword", Value::Text("MADE-UP".into()));
+        raw.put("Password", Value::Text("MADE-UP".into()));
+        raw.put("Autocommand", Value::Text("MADE-UP".into()));
+        assert_eq!(raw.values.len(), 1);
+        assert!(!format!("{:?}", raw.values).contains("MADE-UP"));
+    }
 }

@@ -2695,7 +2695,7 @@ fn session_import_read(
                 .sessions
         }
         // PuTTY and KiTTY: a `.reg` export, a session file or a folder of
-        // them; no path reads PuTTY's registry (Windows).
+        // them; no path reads PuTTY's and KiTTY's registry (Windows).
         "putty" if path.as_os_str().is_empty() => {
             Putty::read_registry()
                 .map_err(|error| error.to_string())?
