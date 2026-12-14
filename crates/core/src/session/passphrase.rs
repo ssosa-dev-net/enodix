@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use russh::keys::load_secret_key;
@@ -46,6 +47,30 @@ type Saver = Box<dyn Fn(&Path, &KeyOwner, &str) -> Result<(), String> + Send + S
 
 static REMEMBERED: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
 static SAVER: Mutex<Option<Saver>> = Mutex::new(None);
+/// How many times the remembered passphrases were forgotten: a passphrase
+/// asked for before a forget is not remembered after it (#355).
+static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+/// Nothing is remembered from a lock of the vault until it is unlocked
+/// (#355).
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// How many times the remembered passphrases were forgotten so far: read
+/// before asking, give it to [`remember_as_of`].
+pub(crate) fn generation() -> u64 {
+    FORGOTTEN.load(Ordering::SeqCst)
+}
+
+/// Stops remembering passphrases until [`resume_remembering`] (#355: the
+/// vault was locked); what is remembered already is forgotten by
+/// [`forget_key_passphrases`].
+pub fn hold_remembering() {
+    HELD.store(true, Ordering::SeqCst);
+}
+
+/// Remembers passphrases again (the vault was unlocked).
+pub fn resume_remembering() {
+    HELD.store(false, Ordering::SeqCst);
+}
 
 /// The key file as the memory names it: the same file whichever way the
 /// path was written.
@@ -72,15 +97,22 @@ pub(crate) fn has_remembered(key_file: &Path) -> bool {
         .is_some_and(|kept| kept.contains_key(&named(key_file)))
 }
 
-/// Keeps `passphrase` for `key_file` until the app closes.
-pub(crate) fn remember(key_file: &Path, passphrase: &str) {
+/// Keeps `passphrase` for `key_file` until the app closes, unless the passphrases were forgotten since `as_of`
+/// ([`generation`], read before it was asked for) or remembering is held
+/// (the vault is locked): whether it was kept (#355).
+pub(crate) fn remember_as_of(key_file: &Path, passphrase: &str, as_of: u64) -> bool {
     let mut kept = REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner);
+    // Under the lock `forget_key_passphrases` counts under.
+    if HELD.load(Ordering::SeqCst) || FORGOTTEN.load(Ordering::SeqCst) != as_of {
+        return false;
+    }
     if let Some(mut old) = kept
         .get_or_insert_with(HashMap::new)
         .insert(named(key_file), passphrase.to_owned())
     {
         old.zeroize();
     }
+    true
 }
 
 /// Forgets the passphrase kept for `key_file`, if there is one (a remembered
@@ -92,9 +124,20 @@ pub(crate) fn forget(key_file: &Path) {
     }
 }
 
+/// Whether any passphrase given in this run of the app is kept (copies
+/// nothing).
+pub fn remembers_key_passphrases() -> bool {
+    REMEMBERED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|kept| !kept.is_empty())
+}
+
 /// Forgets every passphrase given in this run of the app.
 pub fn forget_key_passphrases() {
     let mut kept = REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner);
+    FORGOTTEN.fetch_add(1, Ordering::SeqCst);
     for (_, mut passphrase) in kept.take().into_iter().flatten() {
         passphrase.zeroize();
     }

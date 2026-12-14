@@ -268,7 +268,7 @@ const PROFILE: EntryKind = EntryKind {
     username: |blob| {
         serde_json::from_slice::<Entry>(blob)
             .ok()
-            .map(|entry| entry.profile.username)
+            .map(|entry| entry.profile.username.clone())
     },
 };
 const SECRET: EntryKind = EntryKind {

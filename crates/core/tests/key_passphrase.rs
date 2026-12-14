@@ -481,8 +481,8 @@ fn a_saved_passphrase_goes_to_the_profile_the_session_used_and_no_other() {
         .save_key_passphrase(&used, &key, PASSPHRASE)
         .unwrap();
 
-    let passphrase_of = |name: &str| match profiles.profile(name).unwrap().unwrap().auth {
-        ProfileAuth::PrivateKey { passphrase, .. } => passphrase,
+    let passphrase_of = |name: &str| match &profiles.profile(name).unwrap().unwrap().auth {
+        ProfileAuth::PrivateKey { passphrase, .. } => passphrase.clone(),
         other => panic!("{other:?}"),
     };
     assert_eq!(passphrase_of("bare").as_deref(), Some(PASSPHRASE));

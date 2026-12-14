@@ -14,14 +14,15 @@ use std::time::Duration;
 
 use enodix_core::credentials::{
     vault_file, ActiveStore, AgentAccess, AgentEndpoint, AgentServer, AgentStore,
-    CredentialProfile, CredentialStore, MemoryStore, Moment, ProfileAuth, Profiles, VaultError,
-    VaultLocker, VaultStatus, MAX_IDLE_LOCK_MINUTES,
+    CredentialProfile, CredentialStore, KdfParams, MemoryStore, Moment, ProfileAuth, Profiles,
+    StoreContents, Vault, VaultError, VaultLocker, VaultStatus, MAX_IDLE_LOCK_MINUTES,
 };
 use enodix_core::job::{self, HostState, JobEvent, HOST_VAULT_LOCKED};
 use enodix_core::preferences::Preferences;
 use enodix_core::session::{
-    HostWay, OpenOptions, OutputOptions, ReconnectRefused, Reconnection, SessionEvents, SessionId,
-    SessionManager, SessionState, SessionTarget, SshAuth, SshTarget, TerminalSize, TypedLogin,
+    CloseReason, HostKeyDecision, HostWay, OpenError, OpenOptions, OutputOptions, ReconnectRefused,
+    Reconnection, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAuth,
+    SshTarget, TerminalSize, TypedLogin,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use support::jobs::{
@@ -932,10 +933,7 @@ fn only_the_running_host_ran(ran: &Ran, running: &HostId) {
 
 /// The profile `lab` with `enable_secret`.
 fn enabling(enable_secret: &str) -> CredentialProfile {
-    CredentialProfile {
-        enable_secret: Some(enable_secret.into()),
-        ..job_profile("lab", USERNAME)
-    }
+    job_profile("lab", USERNAME).with_enable_secret(enable_secret)
 }
 
 /// A host on the serial port `port` that answers its login from `lab`.
@@ -1126,7 +1124,7 @@ async fn a_file_job_planned_before_a_lock_sends_nothing_after_it() {
     let started = job::start(&manager, plan, options).unwrap();
     let ran = follow(started, JOB_WITHIN, |_, _| {}).await;
     assert_eq!(ran.failure("r1.yaml"), HOST_VAULT_LOCKED);
-    assert_eq!(server.logins(), 0);
+    assert_eq!(server.logins(), 0, "no stored password logged in");
     assert!(!remote.path().join("images/image.bin").exists());
 }
 
@@ -1273,4 +1271,116 @@ async fn a_fetch_job_logging_in_at_a_lock_fetches_nothing() {
     let (ran, into) = fetch_with_a_lock(true).await;
     assert_eq!(ran.failure("r1.yaml"), HOST_VAULT_LOCKED);
     fetched_nothing(&into);
+}
+
+/// A session waiting at its host-key card when the vault locks ends as
+/// locked: trusting the key afterwards sends no stored password (#355).
+#[tokio::test]
+async fn a_lock_during_a_host_key_card_ends_the_session_and_sends_nothing() {
+    let server = TestSshServer::start().await;
+    let lab = Lab::new(server.port());
+    // Trusts no key: the session asks.
+    let manager = SessionManager::new(enodix_core::known_hosts::KnownHosts::in_memory());
+    let locker = VaultLocker::new(lab.store.clone(), manager.clone());
+    let (id, mut events) = lab.open(&manager, PROFILE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let question = support::next_host_key_question(&mut events).await;
+
+    locker.lock().unwrap();
+    // Too late: the session has ended, or ends now.
+    let _ = manager.decide_host_key_question(id, question.id, HostKeyDecision::TrustOnce);
+
+    let SessionState::Closed(reason) = next_state(&mut events).await else {
+        panic!("the session ends");
+    };
+    assert_eq!(reason, CloseReason::Failed(OpenError::VaultLocked));
+    assert!(reason.to_string().contains("vault was locked"), "{reason}");
+    assert_eq!(server.logins(), 0, "no stored password logged in");
+}
+
+/// A session with no stored login (asked for while connecting) goes on at
+/// its card through a lock: the lock ends only waits that lead to a stored
+/// secret (#355).
+#[tokio::test]
+async fn a_lock_leaves_a_card_alone_when_no_stored_login_follows() {
+    let server = TestSshServer::start().await;
+    let lab = Lab::new(server.port());
+    let manager = SessionManager::new(enodix_core::known_hosts::KnownHosts::in_memory());
+    let locker = VaultLocker::new(lab.store.clone(), manager.clone());
+    let (id, mut events) = manager.open(
+        SessionTarget::Ssh(SshTarget {
+            username: USERNAME.into(),
+            auth: SshAuth::Prompt,
+            ..server.target()
+        }),
+        SIZE,
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let question = support::next_host_key_question(&mut events).await;
+    locker.lock().unwrap();
+    manager
+        .decide_host_key_question(id, question.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    let prompt = next_prompt(&mut events).await;
+    manager
+        .answer_prompt(id, prompt.id, vec![PASSWORD.into()])
+        .unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+}
+
+/// The vault at `data` with a key derivation slow enough to watch (#355).
+fn slow_vault(data: &Path) -> Arc<ActiveStore> {
+    fs::create_dir_all(data).unwrap();
+    let slow = KdfParams {
+        memory_kib: 256 * 1024,
+        iterations: 6,
+        parallelism: 1,
+    };
+    drop(Vault::create_with(&vault_file(data), MASTER, slow, StoreContents::default()).unwrap());
+    Arc::new(ActiveStore::new(
+        Box::new(MemoryStore::new()),
+        vault_file(data),
+    ))
+}
+
+/// The key is derived before the store's state is held: its status (what
+/// the window asks) answers while an unlock runs (#355).
+#[test]
+fn the_status_answers_while_an_unlock_runs() {
+    let temp = TempDir::new().unwrap();
+    let store = slow_vault(&temp.path().join("data"));
+    let unlocking = {
+        let store = store.clone();
+        std::thread::spawn(move || store.unlock(MASTER))
+    };
+    std::thread::sleep(Duration::from_millis(50));
+
+    assert_eq!(store.status(), VaultStatus::Locked);
+    assert!(
+        !unlocking.is_finished(),
+        "the status answered before the unlock was done"
+    );
+    unlocking.join().unwrap().unwrap();
+    assert_eq!(store.status(), VaultStatus::Unlocked);
+}
+
+/// A lock while an unlock derives its key wins: the vault stays locked
+/// (#355).
+#[test]
+fn a_lock_during_an_unlock_keeps_the_vault_locked() {
+    let temp = TempDir::new().unwrap();
+    let store = slow_vault(&temp.path().join("data"));
+    let unlocking = {
+        let store = store.clone();
+        std::thread::spawn(move || store.unlock(MASTER))
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!unlocking.is_finished());
+
+    assert!(!store.lock().unwrap(), "it was not unlocked yet");
+
+    let refused = unlocking.join().unwrap().unwrap_err();
+    assert!(refused.to_string().contains("locked again"), "{refused}");
+    assert_eq!(store.status(), VaultStatus::Locked);
+    store.unlock(MASTER).unwrap();
 }

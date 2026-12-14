@@ -34,10 +34,7 @@ fn telnet_host(port: u16, extra: &str) -> String {
 
 /// The profile `lab` with the device's enable secret.
 fn enabling() -> CredentialProfile {
-    CredentialProfile {
-        enable_secret: Some(ENABLE_SECRET.into()),
-        ..profile("lab", USERNAME)
-    }
+    profile("lab", USERNAME).with_enable_secret(ENABLE_SECRET)
 }
 
 fn hosts(ids: &[&str]) -> JobTarget {
@@ -160,12 +157,9 @@ async fn a_refused_telnet_login_fails_the_host_without_trying_again() {
         ("Site/r1.yaml", telnet_host(device.port(), "")),
         ("_snippets.yaml", "Size: size\n".into()),
     ]);
-    lab.put(CredentialProfile {
-        auth: ProfileAuth::Password {
-            password: "wrong".into(),
-        },
-        ..profile("lab", USERNAME)
-    });
+    lab.put(profile("lab", USERNAME).with_auth(ProfileAuth::Password {
+        password: "wrong".into(),
+    }));
 
     let plan = lab.plan(&folder("Site"), &snippet("Size"));
     let options = JobOptions {
@@ -282,13 +276,10 @@ async fn a_telnet_host_whose_profile_has_no_password_is_left_out() {
             .into(),
         ),
     ]);
-    lab.put(CredentialProfile {
-        auth: ProfileAuth::Agent {
-            key: None,
-            only_this_key: false,
-        },
-        ..profile("lab", USERNAME)
-    });
+    lab.put(profile("lab", USERNAME).with_auth(ProfileAuth::Agent {
+        key: None,
+        only_this_key: false,
+    }));
     let plan = lab.plan(&folder(""), &snippet("Size"));
     assert!(plan.hosts.is_empty());
     assert_eq!(

@@ -95,7 +95,7 @@ fn behaves_as_a_store(store: &dyn CredentialStore) {
         .list(SCOPE_A)
         .unwrap()
         .into_iter()
-        .map(|profile| profile.name)
+        .map(|profile| profile.name.clone())
         .collect();
     names.sort();
     assert_eq!(names, ["Core-RW", "automation"]);

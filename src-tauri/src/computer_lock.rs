@@ -13,14 +13,142 @@
 //! lock-session`, lockers that follow it), and the manager's
 //! `PrepareForSleep(true)`. Elsewhere (macOS) nothing is watched yet.
 //!
+//! What is watched is never a guess (#355): every change of it is a
+//! [`WatchStatus`], kept in [`ComputerWatch`] and sent to every window
+//! ([`COMPUTER_WATCH_EVENT`]), so that the Security preferences say beside
+//! the option when it cannot act and offer the idle lock instead. A
+//! watcher that cannot start keeps trying from the start
+//! ([`keep_listening`]); Windows keeps asking for the session's
+//! notifications as long as they are refused.
+//!
 //! The tests give the events through [`computer_event`], never the
 //! system's; what each system message means is decided by small functions
 //! they check too ([`session_properties_event`], `os::event_of`).
 
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
 use enodix_core::credentials::VaultStatus;
+use serde::Serialize;
 use tauri::{Emitter, Manager};
 
 use crate::{AppHandle, VaultLock, VAULT_CHANGED_EVENT};
+
+/// Sent to every window when what is watched changes, with the
+/// [`WatchStatus`].
+pub(crate) const COMPUTER_WATCH_EVENT: &str = "computer-watch-changed";
+
+/// What of the computer is watched now, and why not the rest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WatchStatus {
+    /// The session locking is heard.
+    pub locking: bool,
+    /// The computer going to sleep is heard.
+    pub sleeping: bool,
+    /// Why something is not heard, said to the user.
+    pub problem: Option<String>,
+}
+
+impl WatchStatus {
+    /// Both heard.
+    pub(crate) fn watching() -> Self {
+        Self {
+            locking: true,
+            sleeping: true,
+            problem: None,
+        }
+    }
+
+    /// Nothing heard, for `problem`.
+    pub(crate) fn not_watched(problem: impl Into<String>) -> Self {
+        Self {
+            locking: false,
+            sleeping: false,
+            problem: Some(problem.into()),
+        }
+    }
+
+    /// Sleep heard, not the session locking, for `problem`.
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+    pub(crate) fn only_sleep(problem: impl Into<String>) -> Self {
+        Self {
+            locking: false,
+            sleeping: true,
+            problem: Some(problem.into()),
+        }
+    }
+}
+
+/// The app's [`WatchStatus`] (managed state).
+pub(crate) struct ComputerWatch(pub Mutex<WatchStatus>);
+
+impl ComputerWatch {
+    pub(crate) fn now(&self) -> WatchStatus {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Where a watcher says what it watches.
+pub(crate) type Report = Arc<dyn Fn(WatchStatus) + Send + Sync>;
+
+/// Keeps `status` as what is watched and tells every window, if it
+/// changed (and the standard error).
+fn report(app: &AppHandle, status: WatchStatus) {
+    let Some(watch) = app.try_state::<ComputerWatch>() else {
+        return;
+    };
+    let changed = {
+        let mut now = watch.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = *now != status;
+        *now = status.clone();
+        changed
+    };
+    if changed {
+        match &status.problem {
+            Some(problem) => eprintln!("the computer locking or sleeping: {problem}"),
+            None => eprintln!("the computer locking and sleeping are watched"),
+        }
+        let _ = app.emit(COMPUTER_WATCH_EVENT, status);
+    }
+}
+
+/// How long to wait before trying to listen again.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const LISTEN_AGAIN: Duration = Duration::from_secs(5);
+
+/// Listens with `listen` for as long as the app runs, on the calling
+/// thread: until it works (each failure reported as not watched, tried
+/// again after `wait`), then again each time what it set up ends (its
+/// receiver hears a message or is dropped). `listen` says what it watches
+/// once it works.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn keep_listening(
+    mut listen: impl FnMut() -> Result<(WatchStatus, Receiver<()>), String>,
+    report: &Report,
+    wait: Duration,
+) -> ! {
+    loop {
+        match listen() {
+            Ok((status, ended)) => {
+                report(status);
+                let _ = ended.recv();
+                report(WatchStatus::not_watched(
+                    "the system bus connection ended: listening again",
+                ));
+            }
+            Err(problem) => report(WatchStatus::not_watched(format!(
+                "not watched ({problem}): trying again every {} s",
+                wait.as_secs().max(1)
+            ))),
+        }
+        std::thread::sleep(wait);
+    }
+}
 
 /// What the system said.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,15 +191,15 @@ pub(crate) fn session_properties_event(
 }
 
 /// Starts watching the system for the computer locking or going to sleep,
-/// for as long as the app runs. What cannot be watched (no logind, no
-/// system bus) is written to stderr.
+/// for as long as the app runs. What is watched, and why not the rest, is
+/// reported ([`ComputerWatch`], [`COMPUTER_WATCH_EVENT`]) as it changes.
 pub(crate) fn watch(app: AppHandle) {
+    let told = app.clone();
+    let reporter: Report = Arc::new(move |status| report(&told, status));
     let notify = move |event: ComputerEvent| {
         computer_event(&app, event);
     };
-    if let Err(error) = os::watch(Box::new(notify)) {
-        eprintln!("the computer locking or sleeping is not watched: {error}");
-    }
+    os::watch(Box::new(notify), reporter);
 }
 
 type Notify = Box<dyn Fn(ComputerEvent) + Send + Sync>;
@@ -95,39 +223,51 @@ mod os {
         WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
     };
 
-    use super::{ComputerEvent, Notify};
+    use super::{ComputerEvent, Notify, Report, WatchStatus};
 
     /// Where the window's messages go: one watcher per process.
     static NOTIFY: OnceLock<Notify> = OnceLock::new();
+    /// Where what is watched is said.
+    static REPORT: OnceLock<Report> = OnceLock::new();
 
     /// The session's notifications can be refused for a while after the
     /// user logs in (an app started at login can come before Terminal
     /// Services, `RPC_S_INVALID_BINDING`): asked again on this timer, every
-    /// `RETRY_EVERY_MS`, up to `RETRIES` times. Suspend is heard meanwhile.
+    /// `RETRY_EVERY_MS` for `QUICK_RETRIES` times, then every
+    /// `RETRY_SLOWLY_MS` for as long as they are refused (#355). Suspend
+    /// is heard meanwhile.
     const RETRY_TIMER: usize = 1;
     const RETRY_EVERY_MS: u32 = 2_000;
-    const RETRIES: u32 = 60;
+    const QUICK_RETRIES: u32 = 60;
+    const RETRY_SLOWLY_MS: u32 = 30_000;
     static TRIES: AtomicU32 = AtomicU32::new(0);
 
-    pub(super) fn watch(notify: Notify) -> Result<(), String> {
-        if NOTIFY.set(notify).is_err() {
-            return Err("it is watched already".into());
+    fn tell(status: WatchStatus) {
+        if let Some(report) = REPORT.get() {
+            report(status);
         }
-        let (ready, started) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+    }
+
+    pub(super) fn watch(notify: Notify, report: Report) {
+        if NOTIFY.set(notify).is_err() || REPORT.set(report.clone()).is_err() {
+            report(WatchStatus::not_watched("it is watched already"));
+            return;
+        }
+        let started = std::thread::Builder::new()
             .name("computer-lock".into())
             .spawn(move || {
                 // The window belongs to this thread, which then reads its
                 // messages until the app ends.
-                if let Err(error) = hidden_window() {
-                    let _ = ready.send(Err(error));
-                    return;
+                match hidden_window() {
+                    Ok(_) => read_messages(),
+                    Err(error) => tell(WatchStatus::not_watched(format!("not watched: {error}"))),
                 }
-                let _ = ready.send(Ok(()));
-                read_messages();
-            })
-            .map_err(|error| error.to_string())?;
-        started.recv().map_err(|_| "its thread ended".to_string())?
+            });
+        if let Err(error) = started {
+            tell(WatchStatus::not_watched(format!(
+                "not watched: its thread did not start ({error})"
+            )));
+        }
     }
 
     /// What the window's `message` with `wparam` means.
@@ -194,12 +334,15 @@ mod os {
                     std::io::Error::last_os_error()
                 );
             }
-            if !register_session(window) {
-                eprintln!(
-                    "the computer locking is not heard yet ({}): asked again every {} s",
+            if register_session(window) {
+                tell(WatchStatus::watching());
+            } else {
+                tell(WatchStatus::only_sleep(format!(
+                    "the computer locking is not heard yet, only sleep: Windows refused its \
+                     notifications ({}); asked again every {} s",
                     std::io::Error::last_os_error(),
                     RETRY_EVERY_MS / 1000
-                );
+                )));
                 SetTimer(window, RETRY_TIMER, RETRY_EVERY_MS, None);
             }
             Ok(window)
@@ -212,23 +355,23 @@ mod os {
         unsafe { WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) != 0 }
     }
 
-    /// The retry timer went off: asks again, and stops once it is taken or
-    /// after the last try (the window stays, for suspend).
+    /// The retry timer went off: asks again, and stops once it is taken;
+    /// after the quick tries it goes on slowly, never giving up.
     fn retry_session(window: HWND) {
         let tries = TRIES.fetch_add(1, Ordering::Relaxed) + 1;
-        let taken = register_session(window);
-        if taken || tries >= RETRIES {
+        if register_session(window) {
             // SAFETY: the timer is this window's.
             unsafe { KillTimer(window, RETRY_TIMER) };
-            if taken {
-                eprintln!("the computer locking is heard now");
-            } else {
-                eprintln!(
-                    "the computer locking is not heard: its notifications were refused \
-                     {tries} times ({}); only sleep is",
-                    std::io::Error::last_os_error()
-                );
-            }
+            tell(WatchStatus::watching());
+        } else if tries == QUICK_RETRIES {
+            // SAFETY: the same timer, set again at the slower pace.
+            unsafe { SetTimer(window, RETRY_TIMER, RETRY_SLOWLY_MS, None) };
+            tell(WatchStatus::only_sleep(format!(
+                "the computer locking is not heard, only sleep: Windows refused its \
+                 notifications {tries} times ({}); asked again every {} s",
+                std::io::Error::last_os_error(),
+                RETRY_SLOWLY_MS / 1000
+            )));
         }
     }
 
@@ -268,71 +411,53 @@ mod os {
     use std::collections::HashMap;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::Arc;
-    use std::time::Duration;
 
     use zbus::blocking::proxy::{Builder, SignalIterator};
     use zbus::blocking::{Connection, Proxy};
     use zbus::proxy::CacheProperties;
     use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
-    use super::{session_properties_event, ComputerEvent, Notify, LOGIND_SESSION};
+    use super::{
+        keep_listening, session_properties_event, ComputerEvent, Notify, Report, WatchStatus,
+        LISTEN_AGAIN, LOGIND_SESSION,
+    };
 
     const LOGIND: &str = "org.freedesktop.login1";
     const MANAGER_PATH: &str = "/org/freedesktop/login1";
     const MANAGER: &str = "org.freedesktop.login1.Manager";
     const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
     const LOCKED_HINT: &str = "LockedHint";
-    /// How long to wait before listening again after the bus went away.
-    const LISTEN_AGAIN: Duration = Duration::from_secs(5);
 
-    /// The first time is tried at once, and its failure returned; after
-    /// that, a connection that ends (the system bus restarted) is listened
-    /// to again, each change written to stderr.
-    pub(super) fn watch(notify: Notify) -> Result<(), String> {
+    /// Listens on a thread of its own, from the first try on: no system
+    /// bus or logind at start (a sandbox, an early autostart) is tried
+    /// again every few seconds, as a connection that ends is (#355).
+    pub(super) fn watch(notify: Notify, report: Report) {
         let notify: Arc<Notify> = Arc::new(notify);
-        let mut ended = listen(&notify)?;
-        std::thread::Builder::new()
+        let told = report.clone();
+        let started = std::thread::Builder::new()
             .name("computer-watch".into())
-            .spawn(move || loop {
-                // Every listening thread sends once as its stream ends (and
-                // the sender drops): the connection is gone.
-                let _ = ended.recv();
-                eprintln!(
-                    "the system bus connection ended: the computer locking or sleeping is \
-                     not watched until it is back"
-                );
-                ended = loop {
-                    std::thread::sleep(LISTEN_AGAIN);
-                    if let Ok(again) = listen(&notify) {
-                        eprintln!("the computer locking or sleeping is watched again");
-                        break again;
-                    }
-                };
-            })
-            .map_err(|error| error.to_string())?;
-        Ok(())
+            .spawn(move || keep_listening(|| listen(&notify), &told, LISTEN_AGAIN));
+        if let Err(error) = started {
+            report(WatchStatus::not_watched(format!(
+                "not watched: its thread did not start ({error})"
+            )));
+        }
     }
 
     /// Connects and listens, each stream on its own thread. Where the
     /// end of any stream is told. Every subscription is made before any
     /// thread starts: one refused leaves nothing running (the caller tries
     /// again every few seconds).
-    fn listen(notify: &Arc<Notify>) -> Result<Receiver<()>, String> {
+    fn listen(notify: &Arc<Notify>) -> Result<(WatchStatus, Receiver<()>), String> {
         let bus = Connection::system().map_err(|error| format!("no system bus ({error})"))?;
         let manager = Proxy::new(&bus, LOGIND, MANAGER_PATH, MANAGER)
             .map_err(|error| format!("no logind ({error})"))?;
         let sleeping = manager
             .receive_signal("PrepareForSleep")
             .map_err(|error| format!("logind's sleep signal ({error})"))?;
-        let session = match own_session(&manager) {
-            Some(path) => Some(session_streams(&bus, path)?),
-            None => {
-                eprintln!(
-                    "the computer locking is not watched, only sleep: this process is in no                      logind session"
-                );
-                None
-            }
-        };
+        let session = own_session(&manager)
+            .map(|path| session_streams(&bus, path))
+            .transpose()?;
         let (ends, ended) = mpsc::channel();
         let told = notify.clone();
         on_thread("computer-sleep", ends.clone(), move || {
@@ -344,7 +469,12 @@ mod os {
             }
         })?;
         let Some((session, locking, changes)) = session else {
-            return Ok(ended);
+            return Ok((
+                WatchStatus::only_sleep(
+                    "the computer locking is not heard, only sleep: this app runs in no logind session",
+                ),
+                ended,
+            ));
         };
         let told = notify.clone();
         on_thread("computer-lock", ends.clone(), move || {
@@ -376,7 +506,7 @@ mod os {
                 }
             }
         })?;
-        Ok(ended)
+        Ok((WatchStatus::watching(), ended))
     }
 
     /// The session at `path` (a proxy that caches no property), its `Lock`
@@ -439,10 +569,12 @@ mod os {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod os {
-    use super::Notify;
+    use super::{Notify, Report, WatchStatus};
 
-    pub(super) fn watch(_notify: Notify) -> Result<(), String> {
-        Err("not on this system yet".into())
+    pub(super) fn watch(_notify: Notify, report: Report) {
+        report(WatchStatus::not_watched(
+            "the computer locking and sleeping are not watched on this system yet",
+        ));
     }
 }
 
@@ -509,6 +641,62 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_system_takes_the_hidden_windows_registration() {
-        super::os::watch(Box::new(|_| {})).expect("the window is registered");
+        let (told, heard) = std::sync::mpsc::channel();
+        let told = std::sync::Mutex::new(told);
+        super::os::watch(
+            Box::new(|_| {}),
+            std::sync::Arc::new(move |status| {
+                let _ = told.lock().unwrap().send(status);
+            }),
+        );
+        let status = heard
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the watcher says what it watches");
+        assert!(status.sleeping, "{status:?}");
+    }
+
+    /// A watcher whose first subscription fails (no system bus yet) says
+    /// so, tries again from the start, and says when it watches (#355);
+    /// what it set up ending is said and tried again too.
+    #[test]
+    fn a_watcher_whose_first_subscription_fails_tries_again_and_says_so() {
+        use super::{keep_listening, Report, WatchStatus};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (told, heard) = mpsc::channel::<WatchStatus>();
+        let told = std::sync::Mutex::new(told);
+        let report: Report = std::sync::Arc::new(move |status| {
+            let _ = told.lock().unwrap().send(status);
+        });
+        let (end, ends) = mpsc::channel::<mpsc::Sender<()>>();
+        std::thread::spawn(move || {
+            let mut tries = 0;
+            keep_listening(
+                move || {
+                    tries += 1;
+                    if tries == 1 {
+                        return Err("no system bus".into());
+                    }
+                    let (ending, ended) = mpsc::channel();
+                    end.send(ending).unwrap();
+                    Ok((WatchStatus::watching(), ended))
+                },
+                &report,
+                Duration::from_millis(10),
+            )
+        });
+        let next = || heard.recv_timeout(Duration::from_secs(10)).unwrap();
+        let first = next();
+        assert!(!first.locking && !first.sleeping, "{first:?}");
+        assert!(
+            first.problem.as_deref().unwrap().contains("no system bus"),
+            "{first:?}"
+        );
+        assert_eq!(next(), WatchStatus::watching());
+        // The connection ends: not watched, then watched again.
+        drop(ends.recv_timeout(Duration::from_secs(10)).unwrap());
+        assert!(!next().locking);
+        assert_eq!(next(), WatchStatus::watching());
     }
 }

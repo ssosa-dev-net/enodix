@@ -1149,20 +1149,22 @@ pub struct HostCredentials {
 }
 
 impl HostCredentials {
-    pub fn new(host: HostId, profile: CredentialProfile) -> Self {
-        let CredentialProfile {
-            name,
-            username,
-            auth,
-            enable_secret,
-        } = profile;
+    pub fn new(host: HostId, mut profile: CredentialProfile) -> Self {
+        // Taken out, not copied: what is left wipes itself (#355).
+        let auth = std::mem::replace(
+            &mut profile.auth,
+            ProfileAuth::Agent {
+                key: None,
+                only_this_key: false,
+            },
+        );
         Self {
             format: OUTPUT_FORMAT,
             host,
-            profile: name,
-            username,
+            profile: std::mem::take(&mut profile.name),
+            username: std::mem::take(&mut profile.username),
             auth,
-            enable_secret,
+            enable_secret: profile.enable_secret.take(),
         }
     }
 }

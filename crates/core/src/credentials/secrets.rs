@@ -43,6 +43,14 @@ impl SecretValue {
     }
 }
 
+impl Drop for SecretValue {
+    /// Every copy is overwritten in memory when dropped, not only let go
+    /// (#355).
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 impl fmt::Debug for SecretValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SecretValue(..)")

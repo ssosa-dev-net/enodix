@@ -699,10 +699,7 @@ async fn privileged_mode_is_entered_with_the_enable_secret() {
         ),
         ("_snippets.yaml", "Show: show hostname\n".into()),
     ]);
-    let with_secret = |name: &str, secret: &str| CredentialProfile {
-        enable_secret: Some(secret.into()),
-        ..profile(name, USERNAME)
-    };
+    let with_secret = |name: &str, secret: &str| profile(name, USERNAME).with_enable_secret(secret);
     let store = store(
         &workspace,
         &[
@@ -772,10 +769,7 @@ async fn a_privilege_command_that_stays_at_the_prompt_saying_something_fails_the
     ]);
     let store = store(
         &workspace,
-        &[CredentialProfile {
-            enable_secret: Some(support::ENABLE_SECRET.into()),
-            ..profile("enable", USERNAME)
-        }],
+        &[profile("enable", USERNAME).with_enable_secret(support::ENABLE_SECRET)],
     );
     let planned = plan(&workspace, &store, &folder(""), &snippet("Show", &[]));
     let report = run_with(&support::manager(), planned, JobOptions::default()).await;
@@ -822,10 +816,7 @@ async fn a_password_question_right_after_login_fails_the_host_and_is_never_answe
     ]);
     let store = store(
         &workspace,
-        &[CredentialProfile {
-            enable_secret: Some(support::ENABLE_SECRET.into()),
-            ..profile("enable", USERNAME)
-        }],
+        &[profile("enable", USERNAME).with_enable_secret(support::ENABLE_SECRET)],
     );
     let planned = plan(&workspace, &store, &folder(""), &snippet("Show", &[]));
     let report = run_with(&support::manager(), planned, JobOptions::default()).await;

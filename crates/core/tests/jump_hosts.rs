@@ -302,10 +302,7 @@ async fn a_jump_host_asking_for_a_code_is_named_in_the_question() {
         &workspace,
         &[
             password_profile("lab", PASSWORD),
-            CredentialProfile {
-                username: OTP_USERNAME.into(),
-                ..password_profile("bastion", PASSWORD)
-            },
+            password_profile("bastion", PASSWORD).with_username(OTP_USERNAME),
         ],
     );
 
@@ -972,10 +969,7 @@ async fn an_answer_naming_another_question_does_not_answer_the_login_prompt() {
         &workspace,
         &[
             password_profile("lab", PASSWORD),
-            CredentialProfile {
-                username: OTP_USERNAME.into(),
-                ..password_profile("bastion", PASSWORD)
-            },
+            password_profile("bastion", PASSWORD).with_username(OTP_USERNAME),
         ],
     );
     let manager = SessionManager::new(KnownHosts::in_memory());
@@ -1085,10 +1079,7 @@ async fn a_jump_host_s_login_answer_from_before_a_reconnect_does_not_answer_the_
         &workspace,
         &[
             password_profile("lab", PASSWORD),
-            CredentialProfile {
-                username: OTP_USERNAME.into(),
-                ..password_profile("bastion", PASSWORD)
-            },
+            password_profile("bastion", PASSWORD).with_username(OTP_USERNAME),
         ],
     );
     // Both connections ask the same questions in the same order: the

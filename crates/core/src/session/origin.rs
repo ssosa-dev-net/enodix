@@ -716,7 +716,9 @@ impl Profiles<'_> {
         let Some(named) = host.settings.credential_profile.as_ref() else {
             return Ok(None);
         };
-        Ok(self.profile(&named.value)?.map(|profile| profile.name))
+        Ok(self
+            .profile_summary(&named.value)?
+            .map(|profile| profile.name))
     }
 
     fn origin(&self, host: &ResolvedHost, login: OriginLogin) -> HostOrigin {

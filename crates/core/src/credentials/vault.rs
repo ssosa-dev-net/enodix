@@ -55,8 +55,8 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::{
-    key, CredentialProfile, CredentialStore, ScopedProfile, ScopedSecret, SecretValue,
-    StoreContents, StoreError,
+    key, CredentialProfile, CredentialStore, ProfileSummary, ScopedProfile, ScopedSecret,
+    SecretValue, StoreContents, StoreError,
 };
 
 /// The vault's file name in the data folder.
@@ -1137,6 +1137,24 @@ impl CredentialStore for Vault {
         Ok(self.body().profiles.get(&key(scope, name)).cloned())
     }
 
+    fn summaries(&self, scope: &str) -> Result<Vec<ProfileSummary>, StoreError> {
+        Ok(self
+            .body()
+            .profiles
+            .iter()
+            .filter(|((s, _), _)| s == scope)
+            .map(|(_, profile)| ProfileSummary::from(profile))
+            .collect())
+    }
+
+    fn summary(&self, scope: &str, name: &str) -> Result<Option<ProfileSummary>, StoreError> {
+        Ok(self
+            .body()
+            .profiles
+            .get(&key(scope, name))
+            .map(ProfileSummary::from))
+    }
+
     fn put(&self, scope: &str, profile: &CredentialProfile) -> Result<(), StoreError> {
         self.change(|body| {
             if let Some(mut old) = body
@@ -1340,6 +1358,9 @@ pub struct ActiveStore {
     state: RwLock<State>,
     /// The vault's record ([`ActiveStore::with_record`]), if it keeps one.
     record: Option<PathBuf>,
+    /// How many times [`ActiveStore::lock`] was called: an unlock that a
+    /// lock came in the middle of does not stand (#355).
+    locks: AtomicU64,
 }
 
 impl fmt::Debug for ActiveStore {
@@ -1369,6 +1390,7 @@ impl ActiveStore {
             vault_file,
             state: RwLock::new(state),
             record: None,
+            locks: AtomicU64::new(0),
         }
     }
 
@@ -1558,22 +1580,48 @@ impl ActiveStore {
     /// older); one it lacks is moved into it. Only what the keychain could
     /// not give up stays there (said on the standard error; the unlock
     /// stands), to be tried again at the next unlock.
+    ///
+    /// The key is derived, and the keychain's copies taken back, before the
+    /// store's state is held (#355): [`Self::status`] and every other call
+    /// answer meanwhile. A [`Self::lock`] in the middle wins: the unlock is
+    /// refused, and the vault stays locked.
     pub fn unlock(&self, password: &str) -> Result<(), VaultError> {
         self.notice_vault_turned_on();
+        let locks = self.locks.load(Ordering::SeqCst);
+        self.vault_to_open()?;
+        let vault = Vault::unlock(&self.vault_file, password)?.recorded(self.record.clone());
+        self.follow_record(&vault);
+        if let Err(error) = self.take_back_keychain_copies(&vault) {
+            eprintln!("the vault is unlocked, but the keychain still holds copies of profiles or secrets: {error}");
+        }
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        // Looked at again: the vault may have been turned off, or locked,
+        // while the key was derived.
+        if !matches!(*state, State::Off | State::Missing)
+            && self.locks.load(Ordering::SeqCst) != locks
+        {
+            return Err(VaultError::Invalid(
+                "the vault was locked again while it was being unlocked: unlock it again".into(),
+            ));
+        }
         match *state {
             State::Off => Err(VaultError::NoVault),
             State::Missing => Err(self.missing()),
             State::Unlocked(_) | State::Locked => {
-                let vault =
-                    Vault::unlock(&self.vault_file, password)?.recorded(self.record.clone());
-                self.follow_record(&vault);
-                if let Err(error) = self.take_back_keychain_copies(&vault) {
-                    eprintln!("the vault is unlocked, but the keychain still holds copies of profiles or secrets: {error}");
-                }
                 *state = State::Unlocked(vault);
+                drop(state);
+                crate::session::resume_remembering();
                 Ok(())
             }
+        }
+    }
+
+    /// Whether there is a vault to unlock (its state, not its file).
+    fn vault_to_open(&self) -> Result<(), VaultError> {
+        match *self.state() {
+            State::Off => Err(VaultError::NoVault),
+            State::Missing => Err(self.missing()),
+            State::Unlocked(_) | State::Locked => Ok(()),
         }
     }
 
@@ -1586,6 +1634,8 @@ impl ActiveStore {
     pub fn lock(&self) -> Result<bool, VaultError> {
         self.notice_vault_turned_on();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        // Under the state's lock: an unlock deriving its key now sees it.
+        self.locks.fetch_add(1, Ordering::SeqCst);
         match *state {
             State::Off => Err(VaultError::NoVault),
             State::Missing => Err(self.missing()),
@@ -1980,6 +2030,14 @@ impl CredentialStore for ActiveStore {
 
     fn get(&self, scope: &str, name: &str) -> Result<Option<CredentialProfile>, StoreError> {
         self.with(|store| store.get(scope, name))
+    }
+
+    fn summaries(&self, scope: &str) -> Result<Vec<ProfileSummary>, StoreError> {
+        self.with(|store| store.summaries(scope))
+    }
+
+    fn summary(&self, scope: &str, name: &str) -> Result<Option<ProfileSummary>, StoreError> {
+        self.with(|store| store.summary(scope, name))
     }
 
     fn put(&self, scope: &str, profile: &CredentialProfile) -> Result<(), StoreError> {

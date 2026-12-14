@@ -2,17 +2,29 @@
 //! user has given the app no input for a while, and when the computer locks
 //! or goes to sleep.
 //!
-//! Locking wipes what an unlock gave: the vault's key and every profile and
-//! secret read from it ([`ActiveStore::lock`]), the logins sessions keep for
-//! their reconnects ([`SessionManager::forget_logins`]), the key
-//! passphrases remembered until the app closes
-//! ([`crate::session::forget_key_passphrases`]), and whatever else the app
-//! keeps logins in, through the hooks given to [`VaultLocker::on_lock`]
-//! (the job plans on screen, the Files tabs). Open sessions stay
-//! connected. From then on the credential agent answers "locked", and a
-//! reconnect that needs a stored login is refused with
+//! Locking wipes the vault's key and the vault's own contents
+//! ([`ActiveStore::lock`]), the logins sessions keep for their reconnects
+//! ([`SessionManager::forget_logins`]), the key passphrases remembered
+//! until the app closes ([`crate::session::forget_key_passphrases`], with
+//! the vault off too; none is remembered again until an unlock), and
+//! whatever else the app keeps logins in, through the hooks given to
+//! [`VaultLocker::on_lock`] (the job plans on screen, the Files tabs). A
+//! session waiting for the user at a card with a stored login to send
+//! afterwards ends ([`crate::session::OpenError::VaultLocked`]). Open
+//! sessions stay connected. From then on the credential agent answers
+//! "locked", and a reconnect that needs a stored login is refused with
 //! [`crate::session::ReconnectRefused::VaultLocked`] until the vault is
 //! unlocked.
+//!
+//! What a lock does not reach (#355): the copies of profiles, secrets and
+//! logins made elsewhere are not tracked here; each wipes itself as it is
+//! dropped ([`super::CredentialProfile`], [`super::SecretValue`],
+//! [`crate::session::SshAuth`] and the proxy and telnet login types). So
+//! a lookup's copy goes when the lookup ends, and the login an open
+//! connection runs with when that connection ends; a telnet or serial
+//! session's login answers when its login watch ends (30 s at most).
+//! Copies the app cannot wipe: what russh keeps of a password it sends and
+//! of a private key it loaded, and the system's and keychain's buffers.
 //!
 //! The clocks of the idle lock are the caller's: it reports input
 //! ([`VaultLocker::input`]) and asks every so often
@@ -32,7 +44,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::{ActiveStore, VaultError, VaultStatus};
-use crate::session::{forget_key_passphrases, SessionManager};
+use crate::session::{
+    forget_key_passphrases, hold_remembering, remembers_key_passphrases, SessionManager,
+};
 
 /// The longest wait before the idle lock that can be set: a day.
 pub const MAX_IDLE_LOCK_MINUTES: u32 = 24 * 60;
@@ -105,8 +119,19 @@ impl VaultLocker {
 
     /// Locks the vault now and drops everything an unlock gave (see the
     /// module documentation). Whether it was unlocked; with the vault off
-    /// (or its file missing) it is refused and nothing is dropped.
+    /// (or its file missing) it is refused, and only the remembered key
+    /// passphrases are forgotten.
     pub fn lock(&self) -> Result<bool, VaultError> {
+        // Remembered key passphrases are no vault's: forgotten at every
+        // lock, with the vault off too (#355); and none is remembered
+        // until the vault is unlocked again.
+        if matches!(
+            self.store.status(),
+            VaultStatus::Locked | VaultStatus::Unlocked
+        ) {
+            hold_remembering();
+        }
+        forget_key_passphrases();
         let locked = self.store.lock()?;
         // Dropped even when it was locked already: an unlock elsewhere
         // never refills them, so this costs nothing.
@@ -151,7 +176,12 @@ impl VaultLocker {
     /// it is unlocked. Whether it locked it now. Nothing here tells the
     /// two apart, or looks at the system: the caller noticed.
     pub fn computer_locked(&self) -> bool {
-        if !self.locks_with_computer() || self.store.status() != VaultStatus::Unlocked {
+        if !self.locks_with_computer() {
+            return false;
+        }
+        if self.store.status() != VaultStatus::Unlocked {
+            // With no vault to lock, what the app remembers still goes.
+            forget_key_passphrases();
             return false;
         }
         self.lock().unwrap_or(false)
@@ -178,7 +208,13 @@ impl VaultLocker {
     /// locked it now.
     pub fn lock_if_idle(&self, now: Moment) -> bool {
         let minutes = self.idle_minutes();
-        if minutes == 0 || self.store.status() != VaultStatus::Unlocked {
+        if minutes == 0 {
+            return false;
+        }
+        // With no vault unlocked, only remembered passphrases are left to
+        // forget (asked every so often: only when there are some).
+        let unlocked = self.store.status() == VaultStatus::Unlocked;
+        if !unlocked && !remembers_key_passphrases() {
             return false;
         }
         let last = *self
@@ -190,6 +226,10 @@ impl VaultLocker {
         // A wall clock set back gives no time at all.
         let wall = now.wall.duration_since(last.wall).unwrap_or_default();
         if monotonic < wait && wall < wait {
+            return false;
+        }
+        if !unlocked {
+            forget_key_passphrases();
             return false;
         }
         self.lock().unwrap_or(false)

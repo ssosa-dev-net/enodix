@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use enodix_core::approvals::{Approvals, ApproveError, LoginBackupKey, FILE_NAME};
 use enodix_core::configs::ConfigStore;
-use enodix_core::credentials::{CredentialProfile, MemoryStore, Profiles};
+use enodix_core::credentials::{MemoryStore, Profiles};
 use enodix_core::job::{
     self, HostState, JobOptions, JobStep, JobTarget, LoginBackup, LoginBackupGate, SessionLogin,
     StartError,
@@ -259,10 +259,7 @@ async fn pre_flight_says_which_definition_drives_each_host_and_whether_it_is_the
 #[tokio::test]
 async fn a_job_does_not_start_while_a_definition_from_the_workspace_is_not_approved() {
     let (lab, [changed, own, built_in]) = three_hosts().await;
-    lab.put(CredentialProfile {
-        enable_secret: Some(support::ENABLE_SECRET.into()),
-        ..profile("lab", USERNAME)
-    });
+    lab.put(profile("lab", USERNAME).with_enable_secret(support::ENABLE_SECRET));
     let plan = lab.plan(&folder(""), &snippet("Show"));
     let manager = support::manager();
     let refused = StartError::NotApproved(vec!["eos".into(), "mine".into()]);

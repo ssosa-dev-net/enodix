@@ -9,14 +9,21 @@
   import TurnOnVaultForm from "./TurnOnVaultForm.svelte";
   import {
     changeVaultPassword,
+    computerWatchStatus,
     forgetMissingVault,
+    onComputerWatchChanged,
     onVaultChanged,
     turnOffVault,
     vaultFailure,
     vaultKeychain,
     vaultStatus,
+    type ComputerWatch,
     type VaultStatus,
   } from "./vault";
+
+  /** The minutes offered for the idle lock where the computer locking is
+   * not heard. */
+  const OFFERED_IDLE_MINUTES = 15;
 
   /** The form shown: turning on, changing the password, turning off. */
   type Mode = "on" | "change" | "off";
@@ -58,6 +65,23 @@
   vaultKeychain().then(
     (value) => (keychain = value),
     (failure) => (error = String(failure)),
+  );
+
+  /** What the app watches of the computer (#355): never assumed. */
+  let watch = $state<ComputerWatch | null>(null);
+  computerWatchStatus().then(
+    (value) => (watch = value ?? null),
+    () => {},
+  );
+  $effect(() => {
+    const stop = onComputerWatchChanged((value) => (watch = value));
+    return () => void stop.then((unlisten) => unlisten());
+  });
+  /** The option is on, but the computer locking is not heard. */
+  const notWatched = $derived(
+    preferences.current.vaultLockWithComputer &&
+      watch !== null &&
+      !watch.locking,
   );
 
   function turnedOn(next: VaultStatus) {
@@ -205,6 +229,33 @@
       />
       Lock when the computer locks or sleeps
     </label>
+    {#if notWatched && watch}
+      <p
+        class="warning"
+        role="status"
+        data-computer-watch={watch.sleeping ? "sleep-only" : "none"}
+      >
+        {watch.sleeping
+          ? "Only sleep is heard here, not the computer locking"
+          : "The computer locking and sleeping are not heard here"}{watch.problem
+          ? ` (${watch.problem})`
+          : ""}.
+        {#if preferences.current.vaultLockMinutes === 0}
+          Lock after some minutes without input instead:
+          <button
+            type="button"
+            data-computer-watch-idle
+            onclick={() =>
+              void changePreferences({
+                vaultLockMinutes: OFFERED_IDLE_MINUTES,
+              })}>Lock after {OFFERED_IDLE_MINUTES} minutes</button
+          >
+        {:else}
+          The vault still locks after {preferences.current.vaultLockMinutes}
+          minutes without input.
+        {/if}
+      </p>
+    {/if}
     <p>
       Locking wipes the master key and the stored logins from memory; open
       sessions stay connected, and a reconnect that needs a stored login asks

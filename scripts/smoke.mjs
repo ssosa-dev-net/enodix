@@ -4778,6 +4778,30 @@ async function lockWhileRunning({ current, step }) {
   await until("the lock with the computer saved as on", () =>
     preferencesSay("vault_lock_with_computer: true"),
   );
+  // What is watched is said (#355): the shell answers it once its watcher
+  // has started, and the option says so exactly when the session locking
+  // is not heard (a runner's session may refuse its notifications).
+  const watchNote = `${PREFERENCES} [data-computer-watch]`;
+  let watch = null;
+  await until("the computer watcher says what it watches", async () => {
+    watch = await invokeShell(evaluate, "computer_watch_status");
+    return watch && watch.problem !== "not watched yet: starting";
+  });
+  if (!watch.locking) {
+    await until("the option says the computer locking is not heard", () =>
+      shown(watchNote),
+    );
+    const said = await evaluate(
+      `document.querySelector(${JSON.stringify(watchNote)}).textContent`,
+    );
+    if (watch.problem && !said.includes(watch.problem))
+      fail(`the note beside the option reads "${said}"`);
+  } else if (await shown(watchNote)) {
+    fail("the option says the computer is not watched while it is");
+  }
+  step(
+    `what the computer watcher hears is said beside the option (locking ${watch.locking}, sleep ${watch.sleeping})`,
+  );
   await closePreferences(evaluate);
   step("locking with the computer showed on, was turned off and on, written");
 }

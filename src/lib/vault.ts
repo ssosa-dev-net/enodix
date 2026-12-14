@@ -97,6 +97,28 @@ export function onVaultChanged(handle: (status: VaultStatus) => void) {
   return listen<VaultStatus>("vault-changed", (event) => handle(event.payload));
 }
 
+/** What of the computer the app watches for "lock when the computer locks
+ * or sleeps" (#355), and why not the rest. */
+export interface ComputerWatch {
+  locking: boolean;
+  sleeping: boolean;
+  problem: string | null;
+}
+
+export function computerWatchStatus() {
+  return invoke<ComputerWatch>("computer_watch_status");
+}
+
+/** Follows changes of what is watched (a watcher that started late, or
+ * stopped). */
+export function onComputerWatchChanged(
+  handle: (status: ComputerWatch) => void,
+) {
+  return listen<ComputerWatch>("computer-watch-changed", (event) =>
+    handle(event.payload),
+  );
+}
+
 export function quitApp() {
   return invoke<void>("app_quit");
 }

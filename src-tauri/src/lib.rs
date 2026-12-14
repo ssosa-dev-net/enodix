@@ -1465,9 +1465,12 @@ impl From<VaultError> for VaultFailure {
     }
 }
 
+/// Off the main thread, as every command that can wait on the vault or the
+/// keychain (#355): a store deciding its keychain, or one copy of the app
+/// noticing another's vault, may wait.
 #[tauri::command]
-fn vault_status(shell: State<'_, Shell>) -> VaultStatus {
-    shell.credentials.status()
+async fn vault_status(app: AppHandle) -> Result<VaultStatus, String> {
+    off_main(app, |shell| shell.credentials.status()).await
 }
 
 /// What the credential agent was asked lately, newest first (#95).
@@ -1561,10 +1564,22 @@ struct VaultLock(Arc<VaultLocker>);
 /// sessions keep for their reconnects are wiped; open sessions stay
 /// connected. Every window is told.
 #[tauri::command]
-fn vault_lock(app: AppHandle, lock: State<'_, VaultLock>) -> Result<VaultStatus, VaultFailure> {
-    lock.0.lock()?;
-    let _ = app.emit(VAULT_CHANGED_EVENT, VaultStatus::Locked);
-    Ok(VaultStatus::Locked)
+async fn vault_lock(app: AppHandle) -> Result<VaultStatus, VaultFailure> {
+    off_app(app, |app| {
+        app.state::<VaultLock>().0.lock()?;
+        let _ = app.emit(VAULT_CHANGED_EVENT, VaultStatus::Locked);
+        Ok(VaultStatus::Locked)
+    })
+    .await?
+}
+
+/// What of the computer is watched for the lock with the computer, and why
+/// not the rest (#355): the Security preferences say it beside the option.
+#[tauri::command]
+fn computer_watch_status(
+    watch: State<'_, computer_lock::ComputerWatch>,
+) -> computer_lock::WatchStatus {
+    watch.now()
 }
 
 /// The user gave a window input (#96): the idle lock waits again. The
@@ -1599,15 +1614,18 @@ fn vault_turn_on_now(
 
 /// Changes the master password; `current` must open the vault.
 #[tauri::command]
-fn vault_change_password(
-    shell: State<'_, Shell>,
+async fn vault_change_password(
+    app: AppHandle,
     current: String,
     password: String,
     repeated: String,
 ) -> Result<(), VaultFailure> {
-    Ok(shell
-        .credentials
-        .change_password(&current, &password, &repeated)?)
+    off_main(app, move |shell| {
+        Ok(shell
+            .credentials
+            .change_password(&current, &password, &repeated)?)
+    })
+    .await?
 }
 
 /// Turns the vault off (the master password asked again), moving
@@ -6492,6 +6510,14 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(VaultLock(locker.clone()));
             // The computer locking or going to sleep (#96): the core locks
             // if the preference says so.
+            // What is watched is said to the user (#355).
+            app.manage(computer_lock::ComputerWatch(Mutex::new(
+                computer_lock::WatchStatus::not_watched(if watch_computer {
+                    "not watched yet: starting"
+                } else {
+                    "this run of the app does not watch the system"
+                }),
+            )));
             if watch_computer {
                 computer_lock::watch(app.handle().clone());
             }
@@ -6678,6 +6704,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_auto_reconnect_restart,
             app_quit,
             vault_status,
+            computer_watch_status,
             credential_agent_requests,
             credential_agent_questions,
             credential_agent_answer,
