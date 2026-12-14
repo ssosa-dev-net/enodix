@@ -2259,8 +2259,23 @@ async function captureFailure(folder) {
           open,
           atMiddle: middle && { tag: middle.tagName.toLowerCase(), data: [...middle.attributes].filter((a) => a.name.startsWith("data-")).map((a) => a.name + "=" + a.value), text: shorten(middle) },
           focused: document.activeElement && document.activeElement.tagName.toLowerCase(),
+          visibility: document.visibilityState,
         };
       })()`);
+      // Whether the page's timers ran on time (#394): the question cards
+      // are held by one. Null when a 100 ms timer had not fired in 5 s.
+      const timer = await Promise.race([
+        devtools.send("Runtime.evaluate", {
+          expression: `new Promise((resolve) => {
+            const at = performance.now();
+            setTimeout(() => resolve(Math.round(performance.now() - at)), 100);
+          })`,
+          awaitPromise: true,
+          returnByValue: true,
+        }),
+        sleep(5_000).then(() => null),
+      ]);
+      seen.timer100msFiredAfter = timer?.result?.value ?? null;
       const name = `failed-${index}-${seen.label ?? "window"}`.replace(
         /[^A-Za-z0-9_-]/g,
         "_",
@@ -2979,20 +2994,53 @@ async function main() {
   const doubleClick = (selector) =>
     mouseClick(evaluate, selector, { double: true });
   // Waits for the host-key question of the given kind ("first-use" or
-  // "changed") and returns its text and fingerprints.
-  const hostKeyCheck = (kind) =>
-    until(`the ${kind} host-key question`, () =>
-      evaluate(`(() => {
-        const card = document.querySelector("[data-host-key=${kind}]");
-        const shown = (which) =>
-          card.querySelector("[data-fingerprint=" + which + "]")?.textContent;
-        return card && !card.querySelector("button:disabled") && {
-          text: card.textContent,
-          presented: shown("presented"),
-          stored: shown("stored"),
-        };
-      })()`),
+  // "changed") and returns its text and fingerprints. The card comes once
+  // the app has the device's key: after the TCP connect, the SSH
+  // identification and the key exchange, each of which the app gives its
+  // connect timeout (DEFAULT_CONNECT_TIMEOUT, 15 s). A wait of 15 s in all
+  // failed connects the app still counted in time (#394: two CI runs where
+  // the card came about 15 s after the click, its hold not yet over), so
+  // the wait outlasts the three; a slow one is noted, and a timeout says
+  // whether the card was missing, held, or waiting for its session.
+  const hostKeyCheck = async (kind) => {
+    const started = Date.now();
+    const found = await until(
+      `the ${kind} host-key question`,
+      async () => {
+        const seen = await evaluate(`(() => {
+          const card = document.querySelector("[data-host-key=${kind}]");
+          const tab = document.querySelector("[role=tab][aria-selected=true]");
+          if (!card) return { missing: true, tab: tab?.dataset.tabState ?? null };
+          const shown = (which) =>
+            card.querySelector("[data-fingerprint=" + which + "]")?.textContent;
+          return {
+            held: card.hasAttribute("data-card-held"),
+            ready: !card.querySelector("button:disabled"),
+            text: card.textContent,
+            presented: shown("presented"),
+            stored: shown("stored"),
+          };
+        })()`);
+        if (seen.ready) return seen;
+        throw new Error(
+          seen.missing
+            ? `no card yet, the selected tab ${seen.tab}`
+            : seen.held
+              ? "the card is shown, held"
+              : "the card is shown, its buttons off (no session yet)",
+        );
+      },
+      // Three of the app's connect timeouts, and a little for the card.
+      3 * 15_000 + 5_000,
     );
+    const took = Date.now() - started;
+    if (took > 5_000) {
+      console.log(
+        `note: the ${kind} host-key question took ${(took / 1000).toFixed(1)} s`,
+      );
+    }
+    return found;
+  };
   // With the mouse: a button something is drawn over fails here.
   const decideHostKey = (decision) =>
     mouseClick(evaluate, `[data-decision=${decision}]`);
@@ -18457,8 +18505,13 @@ async function quickConnectModes({
   const places = [workspace, join(workspace, "Lab")].map((folder) =>
     join(folder, "saved-from-quick.yaml"),
   );
-  const saved = await until("the saved host's file", () =>
-    places.find((file) => existsSync(file)),
+  // The host is made with its address first, then given the rest (a write
+  // each, #394: read between the two, it held only the address).
+  const saved = await until("the saved host's file, with its jump host", () =>
+    places.find(
+      (file) =>
+        existsSync(file) && readFileSync(file, "utf8").includes("jump_host:"),
+    ),
   );
   const written = readFileSync(saved, "utf8");
   if (

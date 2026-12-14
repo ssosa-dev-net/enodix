@@ -23,7 +23,7 @@ use enodix_core::session::{
     SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshTarget, TelnetTarget,
     TerminalSize, ANTI_IDLE_TEXT_ALGORITHM, DEFAULT_KEEPALIVE_MAX,
 };
-use enodix_core::steps::{Permission, Step, StepRuns, Steps};
+use enodix_core::steps::{Permission, RunEnd, RunEvent, Step, StepRuns, Steps};
 use enodix_core::template::Variables;
 use enodix_core::workspace::{
     EditError, Effective, HostId, Interval, Origin, Settings, Workspace, MAX_ANTI_IDLE_SEND_BYTES,
@@ -357,6 +357,14 @@ async fn anti_idle_waits_for_a_pause_in_what_the_user_types() {
 }
 
 /// No string is typed between the lines of a snippet's steps.
+///
+/// The session is idle until the run starts, so anti-idle may type a string
+/// before it (300 ms pass quickly on a loaded machine, #394): that is the
+/// string doing its job, not a fault. The run's first step is an empty
+/// line, so such a string is sent as a command of its own rather than in
+/// front of `drip`, and only what the device echoed from `drip`'s line to
+/// the prompt that ends the run counts. A string typed while the run waits
+/// at that prompt would keep the run from finishing there.
 #[tokio::test(flavor = "multi_thread")]
 async fn anti_idle_is_not_typed_while_snippet_steps_run() {
     let server = TestSshServer::start_device("r1").await;
@@ -368,10 +376,11 @@ async fn anti_idle_is_not_typed_while_snippet_steps_run() {
     let (id, mut events) = manager.open(SessionTarget::Ssh(target), SIZE);
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
-    output_ending_with(&mut events, &support::device_prompt("r1")).await;
+    let prompt = support::device_prompt("r1");
+    output_ending_with(&mut events, &prompt).await;
 
     // `drip` shows a line every 700 ms for about two seconds, then the prompt.
-    let plan = Steps::new(vec![Step::send("drip 3 700")])
+    let plan = Steps::new(vec![Step::send(""), Step::send("drip 3 700")])
         .fill(&Variables::new(), None)
         .unwrap();
     let permission = Permission {
@@ -384,12 +393,40 @@ async fn anti_idle_is_not_typed_while_snippet_steps_run() {
         guard_outside_production: false,
     };
     let runs = StepRuns::new();
-    runs.start(&manager, id, plan, &permission, |_| {}).unwrap();
+    let (report, mut reported) = tokio::sync::mpsc::unbounded_channel();
+    runs.start(&manager, id, plan, &permission, move |event| {
+        if let RunEvent::Ended { end, .. } = event {
+            let _ = report.send(end);
+        }
+    })
+    .unwrap();
     let mut output = Vec::new();
     while runs.running(id) {
         output.extend(output_for(&mut events, Duration::from_millis(100)).await);
     }
-    assert_eq!(count(&output, b'Z'), 0, "typed during the run: {output:?}");
+    let shown = String::from_utf8_lossy(&output);
+    let end = tokio::time::timeout(Duration::from_secs(5), reported.recv())
+        .await
+        .expect("the run's end was not reported");
+    assert_eq!(end, Some(RunEnd::Finished), "{shown:?}");
+    // From the line `drip` was typed on (a string typed meanwhile would
+    // show there too) to the prompt after its last line.
+    let prompt = String::from_utf8_lossy(&prompt);
+    let run = shown
+        .find("drip 3 700")
+        .and_then(|at| shown[..at].rfind('\n').map(|start| start + 1))
+        .and_then(|from| {
+            let last = from + shown[from..].find("line 3\r\n")?;
+            Some(&shown[from..last + shown[last..].find(&*prompt)?])
+        });
+    let Some(run) = run else {
+        panic!("drip did not run: {shown:?}");
+    };
+    assert_eq!(
+        count(run.as_bytes(), b'Z'),
+        0,
+        "typed during the run: {shown:?}"
+    );
 
     // Afterwards the session is typed into again.
     let output = output_for(&mut events, Duration::from_millis(1200)).await;
