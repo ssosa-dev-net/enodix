@@ -439,6 +439,27 @@ fn a_command_line_it_does_not_understand() {
             "t",
             "--nautobot=yes",
         ],
+        vec![
+            "netbox",
+            "apply",
+            ws,
+            "--url",
+            "https://x",
+            "--token-secret",
+            "t",
+            "--rename",
+        ],
+        vec![
+            "netbox",
+            "preview",
+            ws,
+            "--url",
+            "https://x",
+            "--token-secret",
+            "t",
+            "--expect-digest",
+            "abc",
+        ],
     ] {
         let output = setup.run(&args);
         assert_eq!(
@@ -449,6 +470,43 @@ fn a_command_line_it_does_not_understand() {
         );
         assert!(output.stdout.is_empty(), "{args:?}");
     }
+}
+
+#[test]
+fn apply_with_the_previewed_digest_refuses_what_the_system_answers_since() {
+    let setup = Setup::new();
+    let _app = setup.app();
+    let netbox = FakeNetBox::start(vec![device(1, "r1", "Site A", "10.0.0.1")]);
+    json_of(&setup.netbox("apply", &netbox, &[]));
+    *netbox.devices.lock().unwrap() = vec![device(1, "r1", "Site A", "10.0.0.2")];
+    let preview = setup.netbox("preview", &netbox, &[]);
+    let digest = json_of(&preview)["preview"]["digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(stderr(&preview).contains(&digest), "{}", stderr(&preview));
+
+    // NetBox changes again before the scheduled apply.
+    *netbox.devices.lock().unwrap() = vec![device(1, "r1", "Site A", "10.6.6.6")];
+    let before = files_under(&setup.workspace);
+    let refused = setup.netbox("apply", &netbox, &["--update", "--expect-digest", &digest]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("preview again"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(refused.stdout.is_empty());
+    assert_eq!(files_under(&setup.workspace), before);
+
+    *netbox.devices.lock().unwrap() = vec![device(1, "r1", "Site A", "10.0.0.2")];
+    let applied = setup.netbox("apply", &netbox, &["--update", "--expect-digest", &digest]);
+    let answer = json_of(&applied);
+    assert_eq!(answer["report"]["updated"].as_array().unwrap().len(), 1);
+    assert_eq!(answer["digest"], digest.as_str());
+    assert!(fs::read_to_string(setup.workspace.join("Site A/r1.yaml"))
+        .unwrap()
+        .contains("10.0.0.2"));
 }
 
 #[test]

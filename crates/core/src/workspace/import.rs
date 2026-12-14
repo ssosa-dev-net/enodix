@@ -27,6 +27,94 @@ pub(crate) struct ImportedValues {
     pub tags: Option<Vec<String>>,
     /// Custom fields by key; blank values remove the field.
     pub custom: Vec<(String, String)>,
+    /// A new name for the host (`name:` in its file; the file keeps its
+    /// name): only a sync that follows a rename sets it.
+    pub name: Option<String>,
+    /// A sync from another system (#360): the key of the host file that
+    /// records what the sync wrote (`netbox_sync`). With it, `text`, `tags`
+    /// and `custom` are everything the system gives now: what the last sync
+    /// wrote and the system no longer gives is cleared, and the tags and
+    /// custom fields the user added are kept.
+    pub sync: Option<crate::import::SyncMark>,
+}
+
+/// What a sync wrote on a host the last time, as its record in the host
+/// file keeps it.
+#[derive(Debug, Default)]
+struct SyncRecord {
+    source: Option<String>,
+    fields: Vec<String>,
+    tags: Vec<String>,
+    custom: Vec<String>,
+}
+
+impl SyncRecord {
+    /// The record under `key` in `document`; empty when there is none (a
+    /// new host, or one an earlier version synced) or it is not readable.
+    fn read(document: &Mapping, key: &str) -> Self {
+        let list = |record: &Mapping, name: &str| -> Vec<String> {
+            match record.get(name) {
+                Some(Value::Sequence(items)) => items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        match document.get(key) {
+            Some(Value::Mapping(record)) => Self {
+                source: record
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                fields: list(record, "fields"),
+                tags: list(record, "tags"),
+                custom: list(record, "custom"),
+            },
+            _ => Self::default(),
+        }
+    }
+
+    /// What `values` write, as a record.
+    fn of(values: &ImportedValues) -> Value {
+        let list =
+            |items: Vec<String>| Value::Sequence(items.into_iter().map(Value::from).collect());
+        let mut record = Mapping::new();
+        if let Some(source) = values.sync.as_ref().and_then(|sync| sync.source.as_ref()) {
+            record.insert("source".into(), source.as_str().into());
+        }
+        record.insert(
+            "fields".into(),
+            list(
+                values
+                    .text
+                    .iter()
+                    .map(|(key, _)| (*key).to_string())
+                    .collect(),
+            ),
+        );
+        record.insert("tags".into(), list(values.tags.clone().unwrap_or_default()));
+        record.insert(
+            "custom".into(),
+            list(values.custom.iter().map(|(key, _)| key.clone()).collect()),
+        );
+        Value::Mapping(record)
+    }
+}
+
+/// Sets the sync record of `values` (if they come from a sync) in `document`.
+fn record_sync(document: &mut Mapping, values: &ImportedValues) {
+    if let Some(sync) = &values.sync {
+        super::set_key(document, &sync.record, SyncRecord::of(values));
+    }
+}
+
+impl Host {
+    /// The system the sync whose record is `record` (`netbox_sync`) last
+    /// wrote this host from, if it recorded one.
+    pub(crate) fn synced_from(&self, record: &str) -> Option<String> {
+        SyncRecord::read(&self.document, record).source
+    }
 }
 
 /// A host an import writes.
@@ -250,10 +338,11 @@ impl Workspace {
         let blank = Host::blank(id.clone(), name);
         let mut edit = blank.clone();
         apply(&mut edit, values);
-        let document = match updated_document(&blank, &edit) {
+        let mut document = match updated_document(&blank, &edit) {
             Ok(document) => document,
             Err(error) => return WriteOutcome::Failed(error.to_string()),
         };
+        record_sync(&mut document, values);
         match self.create_file(id.as_str(), &document) {
             Ok(()) => {}
             // Created by someone else between the listing and now.
@@ -341,7 +430,8 @@ impl Workspace {
         let current = self.existing_host(id)?;
         let mut edit = current.clone();
         apply(&mut edit, values);
-        let document = updated_document(current, &edit)?;
+        let mut document = updated_document(current, &edit)?;
+        record_sync(&mut document, values);
         if document == current.document {
             return Ok(false);
         }
@@ -394,10 +484,27 @@ impl Host {
     }
 }
 
-/// Sets `values` on `host`.
+/// Sets `values` on `host`. For a sync, what the last sync wrote (its record
+/// in the host file) and the system no longer gives is cleared first.
 fn apply(host: &mut Host, values: &ImportedValues) {
+    let synced = values
+        .sync
+        .as_ref()
+        .map(|sync| SyncRecord::read(&host.document, &sync.record));
+    if let Some(name) = &values.name {
+        host.name = name.clone();
+    }
     if let Some(address) = &values.address {
         host.address = address.clone();
+    }
+    if let Some(record) = &synced {
+        for key in &record.fields {
+            if !values.text.iter().any(|(given, _)| given == key) {
+                if let Some(field) = host.text_field_mut(key) {
+                    *field = None;
+                }
+            }
+        }
     }
     for (key, value) in &values.text {
         if let Some(field) = host.text_field_mut(key) {
@@ -405,8 +512,32 @@ fn apply(host: &mut Host, values: &ImportedValues) {
         }
     }
     overlay(&mut host.settings, &values.settings);
-    if let Some(tags) = &values.tags {
-        host.tags = tags.clone();
+    match (&synced, &values.tags) {
+        (Some(record), tags) => {
+            // The user's own tags stay; the system's are what it gives now.
+            let given = tags.as_deref().unwrap_or_default();
+            let has = |list: &[String], tag: &str| list.iter().any(|t| names::same_name(t, tag));
+            let mut kept: Vec<String> = host
+                .tags
+                .iter()
+                .filter(|tag| !has(&record.tags, tag) || has(given, tag))
+                .cloned()
+                .collect();
+            for tag in given {
+                if !has(&kept, tag) {
+                    kept.push(tag.clone());
+                }
+            }
+            host.tags = kept;
+        }
+        (None, Some(tags)) => host.tags = tags.clone(),
+        (None, None) => {}
+    }
+    if let Some(record) = &synced {
+        host.custom.retain(|field| {
+            !record.custom.contains(&field.key)
+                || values.custom.iter().any(|(key, _)| *key == field.key)
+        });
     }
     for (key, value) in &values.custom {
         let existing = host.custom.iter().position(|field| &field.key == key);

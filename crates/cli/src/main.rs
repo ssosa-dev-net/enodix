@@ -39,7 +39,8 @@ Usage:
                 [--port <number>...]
   {NAME} netbox preview|apply <workspace folder> --url <address> --token-secret <name>
                 [--nautobot] [--site <slug>...] [--role <slug>...] [--tag <slug>...]
-                [--status <name>...] [--folder <path>] [--ca-file <pem file>] [--update]
+                [--status <name>...] [--folder <path>] [--ca-file <pem file>]
+                [--update [--rename]] [--expect-digest <digest>]
   {NAME} run <workspace folder> <saved job> [--folder <path> | --filter <name> | --host <id>...]
                 [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]]
                 [--allow-skipped] [--json]
@@ -98,9 +99,15 @@ netbox      reads the devices of a NetBox (or, with --nautobot, a Nautobot) at
             preview writes nothing and prints, as JSON, what apply would do;
             apply creates the new hosts and, with --update, takes the system's
             values into the hosts that carry a device's id (netbox_id, or
-            nautobot_id: a host of the same name that someone wrote is never
-            replaced). Nothing is ever deleted: hosts whose device is gone or
-            no longer matches the filters are listed as no_longer_in_netbox.
+            nautobot_id, found anywhere in the workspace: a host of the same
+            name that someone wrote is never replaced). What the last sync
+            wrote and the system no longer gives (a tag, a serial, a custom
+            field) is cleared; tags and fields added by hand are kept.
+            --rename also gives a host its device's new name. The preview
+            prints a digest; apply --expect-digest <digest> writes nothing
+            when the system now answers otherwise. Nothing is ever deleted:
+            hosts whose device is gone or no longer matches the filters are
+            listed as no_longer_in_netbox.
             --site, --role, --tag and --status (repeated: any of them) narrow
             the devices; --folder is the workspace folder the site folders go
             into. The address must be https (plain http only for this

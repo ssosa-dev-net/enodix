@@ -20,6 +20,22 @@
 //! sync finds the host again after it was renamed, moved or the device
 //! changed site, and how it knows which hosts came from the system.
 //!
+//! The id is looked for in the whole workspace, so a synced host moved out
+//! of the target folder is still found (and written where it is).
+//!
+//! Each host the sync writes also records what it wrote (`netbox_sync`,
+//! `nautobot_sync`: the text fields, tags and custom fields, by name). An
+//! update clears what the last sync wrote and the system no longer gives
+//! (a tag removed, a serial cleared), and keeps the tags and custom fields
+//! the user added (#360). A device renamed in the system is reported
+//! ([`NetBoxPreviewHost::rename`]); the host takes the new name only when the
+//! caller asks ([`NetBoxApply::rename`]).
+//!
+//! The preview has a digest of what it would write
+//! ([`NetBoxPreview::digest`]): [`NetBoxSync::apply`] with
+//! [`NetBoxApply::expect_digest`] refuses when the system now answers
+//! otherwise, so a scheduled apply writes only what was reviewed.
+//!
 //! Nothing is ever deleted. A host that carries the id of a device the
 //! system no longer gave is only listed ([`NetBoxPreview::no_longer_in_netbox`]),
 //! and an existing host is written over only when the caller asks to update
@@ -40,7 +56,9 @@ use thiserror::Error;
 use url::Url;
 
 use super::sessions::{Session, SessionImport, SessionImportError, SessionPreviewHost};
-use super::{cap_reason, is_secret_name, FieldValue, ImportReport, PreviewOutcome, ReportEntry};
+use super::{
+    cap_reason, is_secret_name, FieldValue, ImportReport, PreviewOutcome, ReportEntry, SyncMark,
+};
 use crate::credentials::SecretValue;
 use crate::names;
 use crate::platform::PlatformSource;
@@ -75,6 +93,14 @@ impl Flavor {
         match self {
             Self::NetBox => "netbox_id",
             Self::Nautobot => "nautobot_id",
+        }
+    }
+
+    /// The key of the host file that records what the sync wrote (#360).
+    pub fn record(self) -> &'static str {
+        match self {
+            Self::NetBox => "netbox_sync",
+            Self::Nautobot => "nautobot_sync",
         }
     }
 
@@ -148,6 +174,20 @@ impl NetBoxQuery {
             ca_file: None,
             timeout: DEFAULT_TIMEOUT,
             max_total_bytes: MAX_TOTAL_BYTES,
+        }
+    }
+
+    /// The system as a sync records it in its hosts (#360): the address
+    /// without query, user or trailing slash (`https://netbox.example.com`).
+    pub fn source(&self) -> String {
+        let text = self.url.trim();
+        match Url::parse(text) {
+            Ok(url) => format!(
+                "{}{}",
+                url.origin().ascii_serialization(),
+                url.path().trim_end_matches('/')
+            ),
+            Err(_) => text.trim_end_matches('/').to_string(),
         }
     }
 
@@ -609,6 +649,10 @@ fn session_of(flavor: Flavor, device: &Value, index: usize) -> Session {
     }
     session.custom.push(CustomField::new(flavor.marker(), &id));
     session.owner = Some(format!("{} device {id}", flavor.name()));
+    session.sync = Some(SyncMark {
+        record: flavor.record().to_string(),
+        source: None,
+    });
 
     session.address = ["primary_ip", "primary_ip4", "primary_ip6"]
         .iter()
@@ -626,6 +670,23 @@ fn session_of(flavor: Flavor, device: &Value, index: usize) -> Session {
         Flavor::Nautobot => device.get("location").or_else(|| device.get("site")),
     }
     .and_then(name_of);
+    if let Some(place) = place.as_deref().filter(|place| place.chars().any(hidden)) {
+        // The site names the folder the host goes to: never guessed at.
+        if session.unsupported.is_none() {
+            session.unsupported = Some(format!(
+                "{}: the site {} holds control or invisible characters",
+                visible(&shown),
+                visible(place)
+            ));
+        }
+    }
+    if session.address.chars().any(hidden) && session.unsupported.is_none() {
+        session.unsupported = Some(format!(
+            "{}: the address {} holds control or invisible characters",
+            visible(&shown),
+            visible(&session.address)
+        ));
+    }
     if let Some(place) = &place {
         session.folders = vec![folder_name(place)];
     }
@@ -682,6 +743,19 @@ fn session_of(flavor: Flavor, device: &Value, index: usize) -> Session {
     ]
     .into_iter()
     .flatten()
+    .filter(|field| {
+        // Every text from the server is screened as names, tags and custom
+        // fields are (#360).
+        let clean = !field.value.chars().any(hidden);
+        if !clean {
+            session.left_out.push(format!(
+                "{} {}: it holds control or invisible characters, so it is not imported",
+                field.field.key().replace('_', " "),
+                visible(&field.value)
+            ));
+        }
+        clean
+    })
     .collect();
 
     if let Some(tags) = device.get("tags").and_then(Value::as_array) {
@@ -746,6 +820,24 @@ pub struct NetBoxPreviewHost {
     /// that only has the same name (never touched) and for every host that
     /// is not `exists`.
     pub synced: bool,
+    /// For a `synced` host whose device has another name in the system now:
+    /// the names, and why the host cannot take the new one, if it cannot.
+    /// The host keeps its name unless the caller asks to follow renames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rename: Option<Rename>,
+}
+
+/// A device renamed in the system since its host was synced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rename {
+    /// The host's name in the workspace.
+    pub from: String,
+    /// The device's name in the system.
+    pub to: String,
+    /// Why the host cannot take `to` (another host of its folder has that
+    /// name); `None` when it can.
+    pub refused: Option<String>,
 }
 
 impl std::ops::Deref for NetBoxPreviewHost {
@@ -769,6 +861,32 @@ pub struct NetBoxPreview {
     /// Hosts that came from the system and are not in what it gave now (the
     /// device is gone, or no longer matches the filters). Never touched.
     pub no_longer_in_netbox: Vec<MissingHost>,
+    /// A digest of all of the above (SHA-256, hex): what an apply would
+    /// write. [`NetBoxApply::expect_digest`] binds an apply to it.
+    pub digest: String,
+}
+
+/// How [`NetBoxSync::apply`] writes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetBoxApply {
+    /// Also rewrite the hosts that carry the id of their device.
+    pub update: bool,
+    /// With `update`, a host whose device was renamed takes the new name
+    /// (`name:` in its file; the file keeps its name), unless another host
+    /// of its folder has it.
+    pub rename: bool,
+    /// The digest of the preview that was reviewed: when the preview made
+    /// now has another, nothing is written.
+    pub expect_digest: Option<String>,
+}
+
+/// Why an apply wrote nothing.
+#[derive(Debug, Error)]
+pub enum NetBoxApplyError {
+    #[error(transparent)]
+    Import(#[from] SessionImportError),
+    #[error("what the system answers now is not what was previewed (digest {now}, not {expected}): preview again and review it")]
+    DigestChanged { expected: String, now: String },
 }
 
 /// The devices of one system, mapped, and the folder they go to.
@@ -778,6 +896,11 @@ pub struct NetBoxSync {
     sessions: Vec<Session>,
     /// The workspace folder the sites' folders go into (empty: the root).
     pub target: String,
+    /// The system the devices come from ([`NetBoxQuery::source`]), recorded
+    /// in each host written. A host outside `target` is found by its device
+    /// id only when it records this same system: another system's ids are
+    /// not this one's. `None`: only the hosts of `target` are looked at.
+    pub source: Option<String>,
 }
 
 impl NetBoxSync {
@@ -791,7 +914,14 @@ impl NetBoxSync {
                 .map(|(index, device)| session_of(flavor, device, index))
                 .collect(),
             target: target.to_string(),
+            source: None,
         }
+    }
+
+    /// The same, recording `source` ([`NetBoxQuery::source`]).
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
     }
 
     /// How many devices there are.
@@ -803,31 +933,65 @@ impl NetBoxSync {
         self.sessions.is_empty()
     }
 
-    /// The hosts of the target folder and below that carry a device id, by
-    /// that id.
-    fn marked(&self, workspace: &Workspace) -> Vec<(String, HostId, String)> {
-        fn walk(folder: &Folder, marker: &str, found: &mut Vec<(String, HostId, String)>) {
+    /// The hosts of the workspace that carry a device id: those of the
+    /// target folder and below, then the others that record this sync's
+    /// system. Each with that id and whether it is in the target folder.
+    fn marked(&self, workspace: &Workspace) -> Vec<Marked> {
+        let record = self.flavor.record();
+        let walk_from = |folder: &Folder,
+                         in_target: bool,
+                         seen: &mut HashSet<HostId>,
+                         found: &mut Vec<Marked>| {
+            let source = self.source.as_deref();
+            let ours = |host: &crate::workspace::Host| {
+                in_target
+                    || source
+                        .is_some_and(|source| host.synced_from(record).as_deref() == Some(source))
+            };
+            walk(folder, self.flavor.marker(), in_target, &ours, seen, found);
+        };
+        fn walk(
+            folder: &Folder,
+            marker: &str,
+            in_target: bool,
+            ours: &dyn Fn(&crate::workspace::Host) -> bool,
+            seen: &mut HashSet<HostId>,
+            found: &mut Vec<Marked>,
+        ) {
             for host in &folder.hosts {
+                if !ours(host) || seen.contains(&host.id) {
+                    continue;
+                }
                 if let Some(field) = host.custom.iter().find(|field| field.key == marker) {
-                    found.push((field.value.clone(), host.id.clone(), host.name.clone()));
+                    seen.insert(host.id.clone());
+                    found.push(Marked {
+                        device: field.value.clone(),
+                        id: host.id.clone(),
+                        name: host.name.clone(),
+                        in_target,
+                    });
                 }
             }
             for child in &folder.folders {
-                walk(child, marker, found);
+                walk(child, marker, in_target, ours, seen, found);
             }
         }
         let mut found = Vec::new();
+        let mut seen = HashSet::new();
         if let Some(folder) = workspace.folder(&self.target) {
-            walk(folder, self.flavor.marker(), &mut found);
+            walk_from(folder, true, &mut seen, &mut found);
         }
+        walk_from(workspace.tree(), false, &mut seen, &mut found);
         found
     }
 
-    fn import(&self, workspace: &Workspace) -> (SessionImport, Vec<MissingHost>) {
+    fn import(&self, workspace: &Workspace, rename: bool) -> (SessionImport, Vec<MissingHost>) {
         let marked = self.marked(workspace);
         let mut by_device: HashMap<&str, &HostId> = HashMap::new();
-        for (device, id, _) in &marked {
-            by_device.entry(device.as_str()).or_insert(id);
+        for marked in &marked {
+            by_device
+                .entry(marked.device.as_str())
+                .or_insert(&marked.id);
         }
         let marker = self.flavor.marker();
         let device_of = |session: &Session| {
@@ -843,6 +1007,9 @@ impl NetBoxSync {
             .iter()
             .map(|session| {
                 let mut session = session.clone();
+                if let Some(sync) = &mut session.sync {
+                    sync.source.clone_from(&self.source);
+                }
                 for field in &mut session.fields {
                     if field.field == HostField::Platform {
                         field.value = platform_of(workspace, &field.value);
@@ -852,19 +1019,23 @@ impl NetBoxSync {
                     session.existing = by_device.get(device.as_str()).map(|id| (*id).clone());
                     present.insert(device);
                 }
+                session.rename = rename
+                    && rename_of(workspace, &session)
+                        .is_some_and(|rename| rename.refused.is_none());
                 session
             })
             .collect();
         // The hosts a device already has are planned first: a device that has
         // only the same name as one of them must not take its place.
         sessions.sort_by_key(|session| session.existing.is_none());
+        // Only the target folder's: a host elsewhere may be another sync's.
         let missing = marked
             .iter()
-            .filter(|(device, _, _)| !present.contains(device))
-            .map(|(device, id, name)| MissingHost {
-                id: id.clone(),
-                name: name.clone(),
-                device: device.clone(),
+            .filter(|marked| marked.in_target && !present.contains(&marked.device))
+            .map(|marked| MissingHost {
+                id: marked.id.clone(),
+                name: marked.name.clone(),
+                device: marked.device.clone(),
             })
             .collect();
         (
@@ -879,15 +1050,24 @@ impl NetBoxSync {
 
     /// What a sync would do. Writes nothing.
     pub fn preview(&self, workspace: &Workspace) -> Result<NetBoxPreview, SessionImportError> {
-        let (import, missing) = self.import(workspace);
+        let (import, missing) = self.import(workspace, false);
         let preview = import.preview(workspace)?;
-        let mut hosts = synced(&import, preview.hosts);
+        let mut hosts = synced(workspace, &import, preview.hosts);
         hosts.sort_by_key(|host| host.line);
+        let digest = digest_of(
+            self.flavor,
+            &self.target,
+            &hosts,
+            &preview.skipped,
+            &preview.new_folders,
+            &missing,
+        );
         Ok(NetBoxPreview {
             hosts,
             skipped: preview.skipped,
             new_folders: preview.new_folders,
             no_longer_in_netbox: missing,
+            digest,
         })
     }
 
@@ -901,11 +1081,40 @@ impl NetBoxSync {
         workspace: &mut Workspace,
         update: bool,
     ) -> Result<ImportReport, SessionImportError> {
-        let (import, _) = self.import(workspace);
+        self.write(workspace, update, false)
+    }
+
+    /// As [`Self::run`], with the choices of `options`: renames followed on
+    /// request, and nothing written when `expect_digest` is not the digest
+    /// of the preview made now.
+    pub fn apply(
+        &self,
+        workspace: &mut Workspace,
+        options: &NetBoxApply,
+    ) -> Result<ImportReport, NetBoxApplyError> {
+        if let Some(expected) = &options.expect_digest {
+            let now = self.preview(workspace)?.digest;
+            if !now.eq_ignore_ascii_case(expected.trim()) {
+                return Err(NetBoxApplyError::DigestChanged {
+                    expected: expected.trim().to_string(),
+                    now,
+                });
+            }
+        }
+        Ok(self.write(workspace, options.update, options.update && options.rename)?)
+    }
+
+    fn write(
+        &self,
+        workspace: &mut Workspace,
+        update: bool,
+        rename: bool,
+    ) -> Result<ImportReport, SessionImportError> {
+        let (import, _) = self.import(workspace, rename);
         let replace: Vec<HostId> = if update {
             // Only a row whose own device's host it is: a device with the
             // name of another device's host is not written over it.
-            synced(&import, import.preview(workspace)?.hosts)
+            synced(workspace, &import, import.preview(workspace)?.hosts)
                 .into_iter()
                 .filter(|host| host.synced)
                 .filter_map(|host| match host.host.outcome {
@@ -920,10 +1129,23 @@ impl NetBoxSync {
     }
 }
 
+/// A host of the workspace that carries a device id.
+struct Marked {
+    device: String,
+    id: HostId,
+    name: String,
+    /// In the target folder or below.
+    in_target: bool,
+}
+
 /// Pairs each previewed host with the session it came from (one per
 /// session, in order): it is `synced` when it is the host its own device's
 /// id found.
-fn synced(import: &SessionImport, hosts: Vec<SessionPreviewHost>) -> Vec<NetBoxPreviewHost> {
+fn synced(
+    workspace: &Workspace,
+    import: &SessionImport,
+    hosts: Vec<SessionPreviewHost>,
+) -> Vec<NetBoxPreviewHost> {
     hosts
         .into_iter()
         .zip(&import.sessions)
@@ -932,7 +1154,72 @@ fn synced(import: &SessionImport, hosts: Vec<SessionPreviewHost>) -> Vec<NetBoxP
                 (&host.outcome, &session.existing),
                 (PreviewOutcome::Exists { id }, Some(existing)) if id == existing
             );
-            NetBoxPreviewHost { host, synced }
+            let rename = synced.then(|| rename_of(workspace, session)).flatten();
+            NetBoxPreviewHost {
+                host,
+                synced,
+                rename,
+            }
         })
+        .collect()
+}
+
+/// The rename of the host a session already is, when the device's name is
+/// not the host's.
+fn rename_of(workspace: &Workspace, session: &Session) -> Option<Rename> {
+    let id = session.existing.as_ref()?;
+    let host = workspace.host(id)?;
+    if host.name == session.name || session.unsupported.is_some() {
+        return None;
+    }
+    let folder = id
+        .as_str()
+        .rsplit_once('/')
+        .map_or("", |(folder, _)| folder);
+    // Another host of the folder called so, or whose file is.
+    let stem = |other: &HostId| {
+        let file = other.as_str().rsplit('/').next().unwrap_or_default();
+        file.rsplit_once('.')
+            .map_or(file, |(stem, _)| stem)
+            .to_string()
+    };
+    let taken = workspace.folder(folder).and_then(|folder| {
+        folder.hosts.iter().find(|other| {
+            other.id != *id
+                && (names::same_name(&other.name, &session.name)
+                    || names::same_name(&stem(&other.id), &session.name))
+        })
+    });
+    Some(Rename {
+        from: host.name.clone(),
+        to: session.name.clone(),
+        refused: taken
+            .map(|other| format!("{} already has that name here", visible(other.id.as_str()))),
+    })
+}
+
+/// The digest of a preview: everything it shows, in order.
+fn digest_of(
+    flavor: Flavor,
+    target: &str,
+    hosts: &[NetBoxPreviewHost],
+    skipped: &[ReportEntry],
+    new_folders: &[String],
+    missing: &[MissingHost],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let text = serde_json::to_string(&(
+        "enodix netbox digest 1",
+        flavor,
+        target,
+        hosts,
+        skipped,
+        new_folders,
+        missing,
+    ))
+    .expect("a preview serialises");
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
         .collect()
 }

@@ -1531,6 +1531,8 @@ impl SshConfigImport {
                 settings,
                 tags: Vec::new(),
                 custom: Vec::new(),
+                sync: None,
+                rename: false,
             },
             username,
             login,

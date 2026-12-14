@@ -943,3 +943,312 @@ fn visible_text_cannot_pass_for_an_escaped_character() {
     assert_eq!(visible("a\tb\u{200B}"), "a\\u{9}b\\u{200b}");
     assert_eq!(visible("José"), "José");
 }
+
+// --- #360: what an update clears, renames, the digest, ids anywhere --------
+
+fn host_of(root: &Path, file: &str) -> enodix_core::workspace::Host {
+    Workspace::open(root)
+        .unwrap()
+        .host(&enodix_core::workspace::HostId::new(file))
+        .unwrap()
+        .clone()
+}
+
+/// Syncs `first`, then lets `edit` change the host file as a person would,
+/// then updates from `second`; returns the root.
+async fn synced_then_updated(
+    first: Value,
+    edit: impl FnOnce(&Path),
+    second: Value,
+) -> (TempDir, PathBuf) {
+    let (temp, root) = workspace();
+    let mut workspace = Workspace::open(&root).unwrap();
+    NetBoxSync::from_devices(Flavor::NetBox, &[first], "")
+        .run(&mut workspace, false)
+        .unwrap();
+    edit(&root);
+    let mut workspace = Workspace::open(&root).unwrap();
+    let report = NetBoxSync::from_devices(Flavor::NetBox, &[second], "")
+        .run(&mut workspace, true)
+        .unwrap();
+    assert_eq!(report.updated.len(), 1, "{report:?}");
+    (temp, root)
+}
+
+/// What a person adds to a synced host: a tag and a custom field.
+fn add_own_tag_and_field(root: &Path) {
+    let path = root.join("Site A/r1.yaml");
+    let text = fs::read_to_string(&path).unwrap();
+    let text = text.replacen("tags:\n", "tags:\n- mine\n", 1);
+    let text = text.replacen("custom:\n", "custom:\n  note: by hand\n", 1);
+    fs::write(&path, text).unwrap();
+}
+
+#[tokio::test]
+async fn an_update_clears_what_the_system_cleared_and_keeps_what_the_user_added() {
+    let mut first = device(1, "r1", "Site A", "10.0.0.1");
+    first["tags"] = json!([{ "slug": "core" }, { "slug": "decommission-hold" }]);
+    let mut second = first.clone();
+    second["tags"] = json!([]);
+    second["serial"] = json!("");
+    second["rack"] = Value::Null;
+    second["custom_fields"] = json!({ "ports": 48 });
+    let (_temp, root) = synced_then_updated(first, add_own_tag_and_field, second).await;
+
+    let host = host_of(&root, "Site A/r1.yaml");
+    assert_eq!(host.tags, ["mine"]);
+    assert_eq!(host.serial_number, None);
+    assert_eq!(host.rack, None);
+    assert_eq!(host.vendor.as_deref(), Some("Arista"));
+    let custom: Vec<(&str, &str)> = host
+        .custom
+        .iter()
+        .map(|field| (field.key.as_str(), field.value.as_str()))
+        .collect();
+    assert!(custom.contains(&("note", "by hand")), "{custom:?}");
+    assert!(custom.contains(&("netbox_id", "1")), "{custom:?}");
+    assert!(custom.contains(&("ports", "48")), "{custom:?}");
+    assert!(!custom.iter().any(|(key, _)| *key == "owner"), "{custom:?}");
+}
+
+#[tokio::test]
+async fn one_tag_left_is_the_same_rule_as_none_left() {
+    let mut first = device(1, "r1", "Site A", "10.0.0.1");
+    first["tags"] = json!([{ "slug": "core" }, { "slug": "decommission-hold" }]);
+    let mut second = first.clone();
+    second["tags"] = json!([{ "slug": "core" }, { "slug": "new" }]);
+    let (_temp, root) = synced_then_updated(first, add_own_tag_and_field, second).await;
+    assert_eq!(
+        host_of(&root, "Site A/r1.yaml").tags,
+        ["mine", "core", "new"]
+    );
+}
+
+#[tokio::test]
+async fn a_text_field_the_user_set_that_the_sync_never_wrote_is_kept() {
+    let mut first = device(1, "r1", "Site A", "10.0.0.1");
+    first["rack"] = Value::Null;
+    let second = first.clone();
+    let (_temp, root) = synced_then_updated(
+        first,
+        |root| {
+            let path = root.join("Site A/r1.yaml");
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(&path, format!("{text}rack: R-by-hand\n")).unwrap();
+        },
+        second,
+    )
+    .await;
+    assert_eq!(
+        host_of(&root, "Site A/r1.yaml").rack.as_deref(),
+        Some("R-by-hand")
+    );
+}
+
+#[tokio::test]
+async fn a_renamed_device_is_reported_and_followed_only_when_asked() {
+    use enodix_core::import::netbox::NetBoxApply;
+    let (_temp, root) = workspace();
+    let mut workspace = Workspace::open(&root).unwrap();
+    NetBoxSync::from_devices(Flavor::NetBox, &[device(1, "r1", "Site A", "10.0.0.1")], "")
+        .run(&mut workspace, false)
+        .unwrap();
+    let sync = NetBoxSync::from_devices(
+        Flavor::NetBox,
+        &[device(1, "r1-new", "Site A", "10.0.0.1")],
+        "",
+    );
+    let mut workspace = Workspace::open(&root).unwrap();
+    let preview = sync.preview(&workspace).unwrap();
+    let rename = preview.hosts[0].rename.as_ref().expect("a rename");
+    assert_eq!((rename.from.as_str(), rename.to.as_str()), ("r1", "r1-new"));
+    assert_eq!(rename.refused, None);
+
+    // An update alone keeps the name.
+    sync.run(&mut workspace, true).unwrap();
+    assert_eq!(host_of(&root, "Site A/r1.yaml").name, "r1");
+
+    let mut workspace = Workspace::open(&root).unwrap();
+    let options = NetBoxApply {
+        update: true,
+        rename: true,
+        ..NetBoxApply::default()
+    };
+    let report = sync.apply(&mut workspace, &options).unwrap();
+    assert_eq!(report.updated.len(), 1, "{report:?}");
+    // Its file and id stay: only `name:` changes.
+    assert_eq!(host_of(&root, "Site A/r1.yaml").name, "r1-new");
+    let preview = sync.preview(&Workspace::open(&root).unwrap()).unwrap();
+    assert!(preview.hosts[0].rename.is_none());
+}
+
+#[tokio::test]
+async fn a_rename_to_the_name_of_another_host_here_is_refused_and_said() {
+    use enodix_core::import::netbox::NetBoxApply;
+    let (_temp, root) = workspace();
+    let mut workspace = Workspace::open(&root).unwrap();
+    NetBoxSync::from_devices(Flavor::NetBox, &[device(1, "r1", "Site A", "10.0.0.1")], "")
+        .run(&mut workspace, false)
+        .unwrap();
+    fs::write(root.join("Site A/r2.yaml"), "address: 192.0.2.2\n").unwrap();
+    let sync =
+        NetBoxSync::from_devices(Flavor::NetBox, &[device(1, "r2", "Site A", "10.0.0.1")], "");
+    let mut workspace = Workspace::open(&root).unwrap();
+    let preview = sync.preview(&workspace).unwrap();
+    let refused = preview.hosts[0].rename.as_ref().unwrap().refused.clone();
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|r| r.contains("Site A/r2.yaml")),
+        "{refused:?}"
+    );
+    let options = NetBoxApply {
+        update: true,
+        rename: true,
+        ..NetBoxApply::default()
+    };
+    sync.apply(&mut workspace, &options).unwrap();
+    assert_eq!(host_of(&root, "Site A/r1.yaml").name, "r1");
+    assert_eq!(read(&root, "Site A/r2.yaml"), "address: 192.0.2.2\n");
+}
+
+#[tokio::test]
+async fn apply_is_bound_to_the_previewed_digest() {
+    use enodix_core::import::netbox::{NetBoxApply, NetBoxApplyError};
+    let (_temp, root) = workspace();
+    let mut workspace = Workspace::open(&root).unwrap();
+    NetBoxSync::from_devices(Flavor::NetBox, &[device(1, "r1", "Site A", "10.0.0.1")], "")
+        .run(&mut workspace, false)
+        .unwrap();
+
+    let seen =
+        NetBoxSync::from_devices(Flavor::NetBox, &[device(1, "r1", "Site A", "10.0.0.2")], "");
+    let workspace = Workspace::open(&root).unwrap();
+    let digest = seen.preview(&workspace).unwrap().digest;
+    assert_eq!(digest.len(), 64, "{digest}");
+    assert_eq!(seen.preview(&workspace).unwrap().digest, digest);
+
+    // The system now gives another address than the one reviewed.
+    let now =
+        NetBoxSync::from_devices(Flavor::NetBox, &[device(1, "r1", "Site A", "10.6.6.6")], "");
+    let mut workspace = Workspace::open(&root).unwrap();
+    let before = snapshot(&root);
+    let options = NetBoxApply {
+        update: true,
+        expect_digest: Some(digest.clone()),
+        ..NetBoxApply::default()
+    };
+    match now.apply(&mut workspace, &options) {
+        Err(NetBoxApplyError::DigestChanged { expected, .. }) => assert_eq!(expected, digest),
+        other => panic!("should be refused, not {other:?}"),
+    }
+    assert_eq!(snapshot(&root), before);
+
+    // What was reviewed is written.
+    let report = seen.apply(&mut workspace, &options).unwrap();
+    assert_eq!(report.updated.len(), 1, "{report:?}");
+    assert!(read(&root, "Site A/r1.yaml").contains("address: 10.0.0.2\n"));
+}
+
+#[tokio::test]
+async fn a_synced_host_moved_out_of_the_target_folder_is_found_not_created_again() {
+    let (_temp, root) = workspace();
+    fs::create_dir_all(root.join("NetBox")).unwrap();
+    let mut workspace = Workspace::open(&root).unwrap();
+    let devices = [device(1, "r1", "Site A", "10.0.0.1")];
+    NetBoxSync::from_devices(Flavor::NetBox, &devices, "NetBox")
+        .with_source(A)
+        .run(&mut workspace, false)
+        .unwrap();
+    fs::create_dir_all(root.join("Moved")).unwrap();
+    fs::rename(
+        root.join("NetBox/Site A/r1.yaml"),
+        root.join("Moved/r1.yaml"),
+    )
+    .unwrap();
+
+    let moved = [device(1, "r1", "Site A", "10.0.0.5")];
+    let sync = NetBoxSync::from_devices(Flavor::NetBox, &moved, "NetBox").with_source(A);
+    let mut workspace = Workspace::open(&root).unwrap();
+    let preview = sync.preview(&workspace).unwrap();
+    assert!(preview.hosts[0].synced, "{preview:?}");
+    assert!(preview.no_longer_in_netbox.is_empty());
+    let report = sync.run(&mut workspace, true).unwrap();
+    assert!(report.created.is_empty(), "{report:?}");
+    assert!(read(&root, "Moved/r1.yaml").contains("address: 10.0.0.5\n"));
+    assert!(!root.join("NetBox/Site A/r1.yaml").exists());
+
+    // Another NetBox's device 1, synced into its own folder, is its own
+    // host: the moved host records the first system.
+    fs::create_dir_all(root.join("Other")).unwrap();
+    let other = [device(1, "x1", "Site X", "10.9.0.1")];
+    let mut workspace = Workspace::open(&root).unwrap();
+    let report = NetBoxSync::from_devices(Flavor::NetBox, &other, "Other")
+        .with_source("https://netbox-b.example.com")
+        .run(&mut workspace, true)
+        .unwrap();
+    assert_eq!(report.created.len(), 1, "{report:?}");
+    assert!(read(&root, "Moved/r1.yaml").contains("address: 10.0.0.5\n"));
+    assert!(files(&root).contains(&"Other/Site X/x1.yaml".to_string()));
+}
+
+const A: &str = "https://netbox-a.example.com";
+
+#[tokio::test]
+async fn text_fields_that_hide_or_reorder_text_are_left_out_like_names() {
+    let mut one = device(1, "r1", "Site A", "10.0.0.1");
+    one["serial"] = json!("SN\u{202e}1");
+    one["rack"] = json!({ "name": "R\u{1b}[31m1" });
+    one["device_type"]["model"] = json!("DCS\u{200b}7050");
+    one["description"] = json!("ok \u{2066}text");
+    let bad_site = device(2, "r2", "Site\u{202e}B", "10.0.0.2");
+    let (_temp, root) = workspace();
+    let mut workspace = Workspace::open(&root).unwrap();
+    let sync = NetBoxSync::from_devices(Flavor::NetBox, &[one, bad_site], "");
+    let preview = sync.preview(&workspace).unwrap();
+    assert!(matches!(
+        preview.hosts[1].outcome,
+        PreviewOutcome::Skip { .. }
+    ));
+    let report = sync.run(&mut workspace, false).unwrap();
+    assert_eq!(report.created.len(), 1, "{report:?}");
+    let text = read(&root, "Site A/r1.yaml");
+    for bad in ["\u{202e}", "\u{200b}", "\u{2066}", "\u{1b}"] {
+        assert!(!text.contains(bad), "{text:?}");
+    }
+    let host = host_of(&root, "Site A/r1.yaml");
+    assert_eq!(host.serial_number, None);
+    assert_eq!(host.rack, None);
+    assert_eq!(host.model, None);
+    assert_eq!(host.description, None);
+    assert_eq!(host.vendor.as_deref(), Some("Arista"));
+    let said: Vec<&str> = report
+        .skipped
+        .iter()
+        .filter_map(|entry| entry.reason.as_deref())
+        .collect();
+    for field in ["serial number", "rack", "model", "description"] {
+        assert!(
+            said.iter().any(|reason| reason.starts_with(field)),
+            "{field}: {said:?}"
+        );
+    }
+    assert!(!files(&root).iter().any(|name| name.contains('\u{202e}')));
+}
+
+#[test]
+fn the_source_a_sync_records_is_the_address_without_query_or_trailing_slash() {
+    for (given, recorded) in [
+        ("https://NetBox.example.com/", "https://netbox.example.com"),
+        (
+            " https://netbox.example.com/nb/?x=1 ",
+            "https://netbox.example.com/nb",
+        ),
+        (
+            "https://netbox.example.com:8443",
+            "https://netbox.example.com:8443",
+        ),
+    ] {
+        assert_eq!(NetBoxQuery::new(given, Flavor::NetBox).source(), recorded);
+    }
+}

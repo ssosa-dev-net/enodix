@@ -100,6 +100,18 @@ pub enum PreviewOutcome {
     Fail { reason: String },
 }
 
+/// A sync from another system writing hosts (#360).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncMark {
+    /// The key of the host file that records what the sync wrote
+    /// (`netbox_sync`).
+    pub record: String,
+    /// The system the hosts come from (its address), kept in the record so
+    /// that a later sync of the same system knows its hosts wherever they
+    /// are.
+    pub source: Option<String>,
+}
+
 /// The values an entry gives a host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,6 +129,14 @@ pub struct ImportedHost {
     pub tags: Vec<String>,
     /// Custom fields with a value.
     pub custom: Vec<CustomField>,
+    /// The key of the host file that records what a sync from another
+    /// system wrote (`netbox_sync`), for a sync (#360): what it wrote before
+    /// and no longer gives is then cleared.
+    #[serde(skip)]
+    pub sync: Option<SyncMark>,
+    /// An existing host takes `name` (a sync that follows a rename).
+    #[serde(skip)]
+    pub rename: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -322,12 +342,14 @@ fn values(host: &ImportedHost) -> ImportedValues {
             .map(|field| (field.field.key(), field.value.clone()))
             .collect(),
         settings: host.settings.clone(),
-        tags: (!host.tags.is_empty()).then(|| host.tags.clone()),
+        tags: (host.sync.is_some() || !host.tags.is_empty()).then(|| host.tags.clone()),
         custom: host
             .custom
             .iter()
             .map(|field| (field.key.clone(), field.value.clone()))
             .collect(),
+        name: host.rename.then(|| host.name.clone()),
+        sync: host.sync.clone(),
     }
 }
 

@@ -103,10 +103,14 @@ would create, and the hosts that are `noLongerInNetbox`. Each device also
 has `synced`: `true` when its host carries the device's id, so
 `apply --update` would rewrite it; `false` for an `exists` host that only has
 the same name (never touched) and for every device that is not `exists`.
-A summary and every problem go to standard error. Names and texts from the
-system are shown with control characters and invisible or text-reordering
-characters as `\u{..}`; a device whose name holds one is skipped, and a tag
-or custom field that holds one is left out and listed.
+A device renamed in the system has `rename` (`from`, `to`, and `refused`
+when another host of its folder already has the new name): its host keeps
+its name unless you apply with `--update --rename`. The preview ends with a
+`digest` of everything it shows (also printed on standard error). A summary
+and every problem go to standard error. Names and texts from the system are
+shown with control characters and invisible or text-reordering characters as
+`\u{..}`; a device whose name, site or address holds one is skipped, and a
+tag, custom field or other text field that holds one is left out and listed.
 
 What a device becomes:
 
@@ -124,9 +128,24 @@ What a device becomes:
 | the device's id | `custom`: `netbox_id` (`nautobot_id`) |
 
 `apply` creates the hosts that are new. With `--update` it also gives the
-hosts that carry a device's id (`netbox_id`) that device's current values
-(what the device has; anything else in the host file is kept), even if the
-host was renamed or moved to another folder. A host with the same name that
+hosts that carry a device's id (`netbox_id`) that device's current values,
+even if the host was renamed or moved to another folder. Each host the sync
+writes records what it wrote under `netbox_sync` (`nautobot_sync`): the
+system's address and the names of the fields, tags and custom fields. So an
+update also clears what the system cleared (a tag removed, a serial number
+emptied, a custom field gone), while the tags and custom fields you added
+yourself, and every field the sync never wrote, are kept. A host written by
+an earlier version has no record yet: its first update records one and
+clears nothing. With `--rename` an update also gives a renamed device's host
+its new name (`name:` in the file; the file keeps its name and the host its
+id), unless another host of its folder has that name.
+
+To apply exactly what you reviewed, as a scheduled run should, pass the
+preview's digest: `apply --update --expect-digest <digest>` writes nothing
+and exits with 1 when the system now answers otherwise (another address, a
+new device, a removed tag): preview again and review it. The digest covers
+what the preview shows, not the switches: `--update` and `--rename` decide
+what of it is written. A host with the same name that
 someone wrote is never replaced, and a host edited on disk since the
 workspace was read is refused, as in any import. A device whose name is that
 of another device's host (device 1 was renamed in NetBox and a new device took
@@ -142,10 +161,12 @@ other jobs find it, unless a platform of your workspace's own
 (`_platforms.yaml`) answers to the slug: then it is kept for that one. Any
 other slug is kept as it is.
 
-Hosts are found again by `netbox_id` only inside the `--folder` you sync
-into: a host moved out of it is created again. Two NetBox (or Nautobot)
-instances synced into one folder share one id namespace, so give each its own
-`--folder`. `--status` takes what the system's API takes: the name for
+Hosts are found again by `netbox_id` inside the `--folder` you sync into,
+and anywhere else in the workspace when their record names the same system
+(the same `--url`): a host moved out of the folder is updated where it is,
+not created again. Only the folder's hosts are listed as
+`no_longer_in_netbox`. Two NetBox (or Nautobot) instances synced into one
+folder share one id namespace, so give each its own `--folder`. `--status` takes what the system's API takes: the name for
 Nautobot (`Active`), the lowercase value for NetBox (`active`).
 
 The filters `--site`, `--role`, `--tag` and `--status` (each can be repeated:

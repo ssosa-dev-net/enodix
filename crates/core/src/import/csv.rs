@@ -1190,6 +1190,8 @@ impl<'a> Planner<'a> {
             settings: Settings { port, ..settings },
             tags,
             custom,
+            sync: None,
+            rename: false,
         };
         let outcome = match self.existing_host(&folder, &host_name) {
             Some(id) => PreviewOutcome::Exists { id },
