@@ -246,6 +246,10 @@ function sent() {
 }
 
 const pasted = () => sent().filter((each) => each.origin === "pasted");
+/** How the shell answers a line (#353). */
+const SENT = { kind: "sent" };
+const STOPPED = { kind: "stopped" };
+const answerOf = (sent: boolean) => (sent ? SENT : STOPPED);
 const question = () => document.querySelector("[data-paste-confirm]");
 
 async function answerQuestion(button: "send" | "cancel") {
@@ -1318,7 +1322,10 @@ describe("queued input and what would end its connection", () => {
     return handled;
   }
 
-  test("a move waits for the pasted lines still queued", async () => {
+  // A paste waits for each line's answer before the next (#353): while
+  // its lines are being sent the paste is in flight, and a move is
+  // refused; once it is over, nothing of it is queued.
+  test("a move is refused while a paste is being sent, and goes once it is over", async () => {
     const handled = slowShell();
     shell.answer("session_release", () => 0);
     const tab = await openTab();
@@ -1327,33 +1334,35 @@ describe("queued input and what would end its connection", () => {
     await settle();
     await answerQuestion("send");
     expect(handled.length).toBeLessThan(2);
-    const moving = tab.terminal.handOver();
-    await wait(60);
-    // Nothing was given up while a line waits to be sent.
+    expect(tab.terminal.moveRefusal()).toBe(
+      "Not while a paste is still being sent",
+    );
+    expect(await tab.terminal.handOver()).toBeNull();
     expect(shell.called("session_release")).toEqual([]);
-    await moving;
+    await wait(600);
     expect(handled).toHaveLength(2);
+    expect(await tab.terminal.handOver()).not.toBeNull();
     expect(shell.called("session_release")).toHaveLength(1);
   });
 
-  test("docking back waits for them too", async () => {
+  test("a move waits for the typed input still queued", async () => {
     const handled = slowShell();
     shell.answer("session_release", () => 0);
     const tab = await openTab();
     await tab.connect();
-    tab.terminal.sendText(LINES);
+    tab.press({ key: "a", code: "KeyA", keyCode: 65 });
+    tab.press({ key: "b", code: "KeyB", keyCode: 66 });
     await settle();
-    await answerQuestion("send");
     const docking = tab.terminal.handOver();
     await settle();
     expect(shell.called("session_release")).toEqual([]);
     await docking;
-    // The release was after the last line, so nothing queued is left here.
+    // The release was after the last key, so nothing queued is left here.
     const order = shell.calls.map((call) => call.command);
     expect(order.lastIndexOf("session_input")).toBeLessThan(
       order.indexOf("session_release"),
     );
-    expect(handled).toHaveLength(2);
+    expect(handled).toEqual(["a", "b"]);
   });
 
   test("a pasted line queued behind typed input keeps its token and its place", async () => {
@@ -1364,8 +1373,10 @@ describe("queued input and what would end its connection", () => {
     tab.terminal.sendText(LINES);
     await settle();
     await answerQuestion("send");
+    await wait(700);
+    // Typed once the paste is over (a key during it would stop it).
     tab.press({ key: "b", code: "KeyB", keyCode: 66 });
-    await wait(900);
+    await wait(300);
     const inputs = shell.called("session_input").map((call) => call.args);
     expect(inputs.map((args) => args.origin)).toEqual([
       "typed",
@@ -1386,9 +1397,8 @@ describe("queued input and what would end its connection", () => {
     shell.answer("session_release", () => 0);
     const tab = await openTab();
     await tab.connect();
-    tab.terminal.sendText(LINES);
+    tab.press({ key: "a", code: "KeyA", keyCode: 65 });
     await settle();
-    await answerQuestion("send");
     const first = tab.terminal.handOver();
     await settle();
     expect(tab.terminal.moveRefusal()).toBe(
@@ -1416,9 +1426,8 @@ describe("queued input and what would end its connection", () => {
     shell.answer("session_release", () => 0);
     const tab = await openTab();
     await tab.connect();
-    tab.terminal.sendText(LINES);
+    tab.press({ key: "a", code: "KeyA", keyCode: 65 });
     await settle();
-    await answerQuestion("send");
     return tab;
   }
   const unstick: (() => void)[] = [];
@@ -1460,7 +1469,7 @@ describe("queued input and what would end its connection", () => {
     expect(shell.called("session_release")).toEqual([]);
   });
 
-  test("closing a tab waits for the lines queued before it", async () => {
+  test("closing a tab waits for the line queued before it, and sends no more of the paste", async () => {
     const handled = slowShell();
     shell.answer("session_discard", () => {});
     const tab = await openTab();
@@ -1473,7 +1482,8 @@ describe("queued input and what would end its connection", () => {
     await wait(60);
     expect(shell.called("session_discard")).toEqual([]);
     await wait(600);
-    expect(handled).toHaveLength(2);
+    // The line on its way went; the paste ended with the tab (#353).
+    expect(handled).toEqual(["show version\r"]);
     expect(shell.called("session_discard")).toHaveLength(1);
     const order = shell.calls.map((call) => call.command);
     expect(order.lastIndexOf("session_input")).toBeLessThan(
@@ -1490,16 +1500,17 @@ describe("queued input and what would end its connection", () => {
     await settle();
     await answerQuestion("send");
     tab.events.closed();
-    await settle();
+    // The line on its way is answered, and the paste ends there.
+    await wait(200);
     tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
     await wait(600);
     const order = shell.calls.map((call) => call.command);
     const at = order.indexOf("session_reconnect");
     expect(at).toBeGreaterThan(-1);
     expect(order.slice(at)).not.toContain("session_input");
-    // The lines that were dropped are said, not lost silently.
-    expect(document.body.textContent).toMatch(
-      /pasted lines? (was|were) not sent/,
+    // The lines that were not sent are said, not lost silently.
+    expect(document.body.textContent).toContain(
+      "Lines from 2 on were not sent.",
     );
     // Some of the lines were sent before it: not all.
     expect(
@@ -1939,21 +1950,22 @@ describe("what a tab tells the page (#106)", () => {
 // close, a Disconnect or a tab closed must not wait behind that line: the
 // stand-in shell below holds every pasted line as the shell does for a
 // device that never reads, until it is told the session is being closed
-// (`session_paste_stop`): then it answers the line waiting, and every
-// pasted line after it, as not sent (`false`).
+// (`session_paste_stop`): then it answers the line waiting (it is in the
+// session, on its way), and every pasted line after it as not sent
+// (`stopped`).
 describe("a paste the device does not take does not hold a close back", () => {
   /** Holds each pasted line until `session_paste_stop`. */
   function deviceNotReading() {
     const held: Array<(sent: boolean) => void> = [];
     let stopping = false;
     shell.answer("session_input", (args) => {
-      if (args.origin !== "pasted") return true;
-      if (stopping) return false;
-      return new Promise<boolean>((done) => held.push(done));
+      if (args.origin !== "pasted") return SENT;
+      if (stopping) return STOPPED;
+      return new Promise<boolean>((done) => held.push(done)).then(answerOf);
     });
     shell.answer("session_paste_stop", () => {
       stopping = true;
-      held.splice(0).forEach((done) => done(false));
+      held.splice(0).forEach((done) => done(true));
     });
   }
 
@@ -2004,11 +2016,9 @@ describe("a paste the device does not take does not hold a close back", () => {
     expect(order.lastIndexOf("session_input")).toBeLessThan(
       order.indexOf("session_close"),
     );
-    expect(pasted().map((each) => each.text)).toEqual([
-      "show version\r",
-      "show clock\r",
-    ]);
-    expect(shown()).toContain("Paste stopped: 2 lines were not sent.");
+    // The line held was on its way; the paste handed over no more.
+    expect(pasted().map((each) => each.text)).toEqual(["show version\r"]);
+    expect(shown()).toContain("Paste stopped: 1 of 2 lines were sent.");
   });
 
   test("closing the tab discards the session at once", async () => {
@@ -2557,6 +2567,26 @@ describe("a paste in flight", () => {
     expect(bar()).toBeNull();
   });
 
+  test("a stopped group paste is forgotten here once no part of it is left (#353)", async () => {
+    const tab = await openTab({ groupSize: 2 });
+    await tab.connect();
+    const members = tab.terminal as unknown as {
+      pasteLines(l: string[], d: number, t: string): Promise<void>;
+    };
+    const part = members.pasteLines(THREE, 5000, "group-gone");
+    await settle();
+    bar()!.querySelector<HTMLButtonElement>("[data-paste-stop]")!.click();
+    await part;
+    await settle();
+    expect(members_sent()).toHaveLength(1);
+    // Nothing of it is kept: a part named by the same token later (the
+    // stand-in shell reuses it) is not taken for a stopped one here.
+    const later = members.pasteLines(["one\n", "two\n"], 0, "group-gone");
+    await later;
+    await settle();
+    expect(members_sent()).toHaveLength(3);
+  });
+
   test("a part of a paste to the sessions shown goes out as this session's own paste, and Stop stops every part (#119)", async () => {
     // Not in the group: its lines are not group lines, and the tab need
     // not be a member.
@@ -2594,6 +2624,193 @@ describe("a paste in flight", () => {
     expect(pasted()).toHaveLength(3);
     expect(shell.called("paste_wait_begin")).toEqual([]);
     expect(bar()).toBeNull();
+  });
+
+  // #353: at the default line delay (0) and no wait for the prompt, on a
+  // device that takes lines slowly, the paste stays in flight, shown in
+  // the bar, and can be stopped. The stand-in shell holds each pasted line
+  // until the test lets it through (the device took it), as the shell
+  // holds it until it is handed on; once the paste is stopped
+  // (`paste_stop`) it answers the line it holds at once (on its way) and
+  // every later one as not sent.
+  describe("at the default line delay, on a device that takes lines slowly (#353)", () => {
+    // Session ids are reused from test to test, and so is their queue:
+    // what a test left held is let go after it.
+    const held: Array<(sent: boolean) => void> = [];
+    afterEach(async () => {
+      held.splice(0).forEach((done) => done(false));
+      await settle();
+    });
+
+    function slowDevice() {
+      let stopped = false;
+      shell.answer("session_input", (args) => {
+        if (args.origin !== "pasted" && args.origin !== "group-paste")
+          return SENT;
+        if (stopped) return STOPPED;
+        return new Promise<boolean>((done) => held.push(done)).then(answerOf);
+      });
+      shell.answer("paste_stop", () => {
+        stopped = true;
+        held.splice(0).forEach((done) => done(true));
+      });
+      return {
+        /** The device takes the line it holds. */
+        take: async () => {
+          held.shift()!(true);
+          await settle();
+        },
+      };
+    }
+
+    test("the bar shows while lines wait, counts what went, and Stop stops the rest in the core", async () => {
+      const device = slowDevice();
+      await pasteThree(0);
+      // One line handed over, held by the device: the rest wait here.
+      expect(pasted()).toHaveLength(1);
+      expect(bar()).not.toBeNull();
+      expect(bar()!.dataset.pasteSent).toBe("0");
+      expect(bar()!.dataset.pasteTotal).toBe("3");
+      await device.take();
+      expect(pasted()).toHaveLength(2);
+      expect(bar()!.dataset.pasteSent).toBe("1");
+      bar()!.querySelector<HTMLButtonElement>("[data-paste-stop]")!.click();
+      await settle();
+      // The core was told, with the paste's token; the line on its way
+      // counts as sent, and nothing more was handed over.
+      expect(shell.called("paste_stop").map((call) => call.args)).toEqual([
+        { token: "token-wait" },
+      ]);
+      expect(pasted()).toHaveLength(2);
+      expect(bar()).toBeNull();
+      expect(screenText()).toContain("Paste stopped: 2 of 3 lines were sent.");
+    });
+
+    test("a key typed stops it in the core and is not sent", async () => {
+      slowDevice();
+      const tab = await pasteThree(0);
+      expect(bar()).not.toBeNull();
+      tab.press({ key: "c", code: "KeyC", keyCode: 67, ctrlKey: true });
+      await settle();
+      expect(shell.called("paste_stop")).toHaveLength(1);
+      expect(pasted()).toHaveLength(1);
+      expect(bar()).toBeNull();
+      expect(sent().filter((each) => each.origin === "typed")).toEqual([]);
+      expect(screenText()).toContain("Paste stopped: 1 of 3 lines were sent.");
+    });
+
+    test("a stop from another window ends it here at once, also between lines", async () => {
+      shell.answer("paste_plan", () => ({
+        lines: THREE,
+        confirm: false,
+        lineDelayMs: 5000,
+        waitPromptSecs: 0,
+        shown: THREE.join(""),
+        controls: false,
+        markerRemoved: false,
+        unencodable: "",
+        unencodableShown: "",
+        guarded: [],
+        token: "token-elsewhere",
+      }));
+      const tab = await openTab();
+      await tab.connect();
+      tab.terminal.sendText(THREE.join(""));
+      await settle();
+      // Line 1 went; the paste waits out the line delay.
+      expect(pasted()).toHaveLength(1);
+      expect(bar()!.dataset.pasteSent).toBe("1");
+      // Another window stopped the paste: the core says so to every window.
+      await shell.emit("paste-stopped", { token: "token-elsewhere" });
+      await settle();
+      expect(bar()).toBeNull();
+      expect(pasted()).toHaveLength(1);
+      // Only the window that stopped it tells the core.
+      expect(shell.called("paste_stop")).toEqual([]);
+      expect(screenText()).toContain("Paste stopped: 1 of 3 lines were sent.");
+    });
+
+    test("a line of a paste stopped elsewhere ends the paste there", async () => {
+      // Stopped in the core by another window before this one heard.
+      shell.answer("session_input", (args) =>
+        args.origin === "pasted" ? STOPPED : SENT,
+      );
+      await pasteThree(0);
+      expect(pasted()).toHaveLength(1);
+      expect(bar()).toBeNull();
+      expect(screenText()).toContain("Paste stopped: 0 of 3 lines were sent.");
+    });
+
+    test("a line the core refused ends the paste and says so, not as a stop", async () => {
+      let lines = 0;
+      shell.answer("session_input", (args) => {
+        if (args.origin !== "pasted") return SENT;
+        lines += 1;
+        return lines === 2
+          ? { kind: "refused", reason: "the session holds too much input" }
+          : SENT;
+      });
+      await pasteThree(0);
+      expect(pasted()).toHaveLength(2);
+      expect(bar()).toBeNull();
+      // The terminal wraps it: the whole of it is in the bar.
+      expect(screenText()).toContain("Paste ended: line 2 was refused");
+      expect(screenText()).not.toContain("Paste stopped");
+      // The bar says it until dismissed: nobody pressed Stop.
+      expect(ended()!.dataset.pasteEnded).toBe("refused");
+      expect(ended()!.textContent).toContain(
+        "Paste ended: line 2 was refused (the session holds too much input); 1 of 3 lines were sent.",
+      );
+    });
+
+    test("closing the tab stops its paste in the core", async () => {
+      slowDevice();
+      shell.answer("session_discard", () => {});
+      await pasteThree(0);
+      unmount(component!);
+      component = null;
+      await settle();
+      expect(shell.called("paste_stop").map((call) => call.args)).toEqual([
+        { token: "token-wait" },
+      ]);
+      expect(pasted()).toHaveLength(1);
+    });
+
+    test("Disconnect stops the paste in the core", async () => {
+      slowDevice();
+      shell.answer("session_paste_stop", () => {});
+      await pasteThree(0);
+      document.querySelector<HTMLButtonElement>("[data-session-menu]")!.click();
+      await settle();
+      document
+        .querySelector<HTMLButtonElement>('[data-session-action="disconnect"]')!
+        .click();
+      await settle();
+      expect(shell.called("paste_stop")).toHaveLength(1);
+      expect(shell.called("session_close")).toHaveLength(1);
+      expect(pasted()).toHaveLength(1);
+      expect(screenText()).toContain("Paste stopped: 1 of 3 lines were sent.");
+    });
+
+    test("Stop on a group paste stops it in the core once, for every member", async () => {
+      slowDevice();
+      const tab = await openTab({ groupSize: 2 });
+      await tab.connect();
+      const members = tab.terminal as unknown as {
+        pasteLines(l: string[], d: number, t: string): Promise<void>;
+      };
+      const part = members.pasteLines(THREE, 0, "group-9");
+      await settle();
+      expect(members_sent()).toHaveLength(1);
+      bar()!.querySelector<HTMLButtonElement>("[data-paste-stop]")!.click();
+      await part;
+      await settle();
+      expect(shell.called("paste_stop").map((call) => call.args)).toEqual([
+        { token: "group-9" },
+      ]);
+      expect(members_sent()).toHaveLength(1);
+      expect(bar()).toBeNull();
+    });
   });
 });
 

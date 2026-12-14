@@ -408,14 +408,16 @@ export interface Session {
    * typed, the shell sends it to every member of the multi-send group if
    * this session's tab is in it; a group paste's line only to this session
    * and only while its tab is a member; anything else to this session
-   * only.
+   * only. Resolves once the shell has answered it (#353): a pasted line
+   * once the connection took it (handed on), or at once when its paste is
+   * stopped or the session is being closed (it is on its way).
    */
   input(
     data: Uint8Array,
     origin: SessionInputOrigin,
     paste?: number,
     token?: string,
-  ): void;
+  ): Promise<LineAnswer>;
   /** Input for this session alone (the terminal's replies, mouse reports). */
   write(data: Uint8Array): void;
   /** Sends a break on the line (serial sessions only). */
@@ -444,9 +446,9 @@ export interface Session {
   /**
    * Closes the session once the input queued before it has gone. A paste
    * to a device that takes input slowly, or not at all, does not hold it
-   * back (#98): resolves to how many pasted lines were not sent.
+   * back (#98): its line waiting is answered as not sent.
    */
-  close(): Promise<number>;
+  close(): Promise<void>;
   /**
    * Opens the session again once it has closed. A session to a workspace
    * host connects as the host's settings and credential profile are now
@@ -829,14 +831,27 @@ const connections = new Map<number, number>();
 /** Pasted lines dropped for a connection that ended, by session id. */
 const droppedPasted = new Map<number, number>();
 
-/**
- * Pasted lines the shell answered as not sent because the session was
- * being closed (#98), by session id: counted from `stopSession` on.
- */
-const notSentPasted = new Map<number, number>();
-
 const isPasted = (args: Record<string, unknown>) =>
   args.origin === "pasted" || args.origin === "group-paste";
+
+/**
+ * How a line of input went, as the shell answers it (#353): sent; not
+ * sent because its paste was stopped or the session is being closed; or
+ * refused by the core, and why.
+ */
+export type LineAnswer =
+  { kind: "sent" } | { kind: "stopped" } | { kind: "refused"; reason: string };
+
+const SENT: LineAnswer = { kind: "sent" };
+
+/** The shell's answer as a `LineAnswer` (anything else: it was sent). */
+function lineAnswer(answer: unknown): LineAnswer {
+  const kind = (answer as { kind?: unknown } | null)?.kind;
+  if (kind === "stopped") return { kind };
+  if (kind === "refused")
+    return { kind, reason: String((answer as { reason?: unknown }).reason) };
+  return SENT;
+}
 
 /**
  * Sends input to the session `id` (`session_input`, `session_write`) one
@@ -845,41 +860,44 @@ const isPasted = (args: Record<string, unknown>) =>
  * out of the order they were made in, and on a device that is `l0i0n0es`
  * for `lines`. The calls of one session keep the order they were made in,
  * whatever their origin, so the multi-send group's members too get a typed
- * line in order.
+ * line in order. Resolves to how the shell answered it (#353); other
+ * input than a pasted line resolves as sent once answered.
  */
 function sendInOrder(
   id: number,
   command: string,
   args: Record<string, unknown>,
-) {
+): Promise<LineAnswer> {
   const connection = connections.get(id) ?? 0;
   const pasted = isPasted(args);
-  const start = () => {
+  const start = (): Promise<LineAnswer> => {
     // Queued for a connection that has ended: never sent to the next.
     if ((connections.get(id) ?? 0) !== connection) return dropped();
-    if (!pasted) return invoke(command, { id, ...args });
-    // The shell answers `false` for a pasted line it did not send because
-    // the session is being closed and the device had no room (#98).
-    return invoke<boolean | null>(command, { id, ...args }).then((sent) => {
-      if (sent === false && notSentPasted.has(id))
-        notSentPasted.set(id, (notSentPasted.get(id) ?? 0) + 1);
-    });
+    if (!pasted) return invoke(command, { id, ...args }).then(() => SENT);
+    return invoke<unknown>(command, { id, ...args }).then(lineAnswer);
   };
-  const dropped = () => {
+  const dropped = (): Promise<LineAnswer> => {
     if (pasted) droppedPasted.set(id, (droppedPasted.get(id) ?? 0) + 1);
-    return Promise.resolve();
+    return Promise.resolve({
+      kind: "refused",
+      reason: "the connection it was for ended",
+    });
   };
   // Nothing in flight: the call goes at once.
   const previous = writing.get(id);
-  const call = (previous ? previous.then(start) : start())
-    .then(
-      () => {},
-      () => {},
-    )
+  const answered = previous ? previous.then(start) : start();
+  // A call that failed did not send its input.
+  const result = answered.catch((error: unknown): LineAnswer => ({
+    kind: "refused",
+    reason: String(error),
+  }));
+  const call = result
+    .then(() => {})
     .finally(() => {
       if (writing.get(id) === call) writing.delete(id);
     });
   writing.set(id, call);
+  return result;
 }
 
 /**
@@ -889,17 +907,11 @@ function sendInOrder(
  * for it, so it is told at once (`session_paste_stop`, not queued) that
  * the session is being closed. From then on it sends a pasted line only
  * if there is room for it, and answers the others as not sent, so the
- * queue drains at once. Resolves to how many pasted lines were not sent.
+ * queue drains at once; the paste that sent it then says how far it got.
  */
-function stopSession(id: number, command: string): Promise<number> {
-  notSentPasted.set(id, 0);
+function stopSession(id: number, command: string): Promise<void> {
   send(id, "session_paste_stop", {});
-  const stop = () => {
-    const count = notSentPasted.get(id) ?? 0;
-    notSentPasted.delete(id);
-    send(id, command, {});
-    return count;
-  };
+  const stop = () => send(id, command, {});
   const queued = writing.get(id);
   return queued ? queued.then(stop) : Promise.resolve(stop());
 }

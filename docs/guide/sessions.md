@@ -545,10 +545,19 @@ host's **Paste line delay (ms)**; the card shows it. Snippets are sent the
 same way, so they get the same question (see [Snippets](snippets.md)).
 
 A paste of more than one line shows a bar under its terminal while it goes
-out: it names the paste (its first line), counts the lines sent ("2 of 5
-lines sent") and has **Stop**. Typing a key in the terminal stops it too,
-and that key is not sent; the dim line "Paste stopped: 2 of 5 lines were
-sent." says how far it got. Lines already sent cannot be taken back.
+out, whatever the line delay: it names the paste (its first line), counts
+the lines sent ("2 of 5 lines sent") and has **Stop**. Each line is sent
+once the one before it was handed to the connection (the SSH channel,
+the network socket or the serial port driver), so the bar stays as long
+as lines wait for room there. Typing a key in the terminal (Ctrl+C too)
+stops it, and that key is not sent; so does disconnecting or closing the
+tab. The dim line "Paste stopped: 2 of 5 lines were sent." says how far
+it got. "Sent" means handed to the connection, not run by the device:
+what the connection or the device has already buffered still runs, and
+lines already sent cannot be taken back (see [Limits](#limits)). If the
+app refuses a line itself (the session holds too much input, say), the
+paste ends there with "Paste ended: line 3 was refused (...)", and the bar
+says so until you dismiss it.
 
 For a device that is still working on a line when the next arrives, set the
 host's (or folder's) **Paste waits for the prompt (s)**, or `paste_wait_prompt`
@@ -562,7 +571,8 @@ without a prompt (banner `motd` text, a `[confirm]` or `[yes/no]` question,
 `load merge terminal`, a heredoc) times out and stops the paste: a known
 limit, so leave the setting at 0 for such text. A paste to the
 [multi-send](multi-send.md) group keeps only the line delay; its Stop, or a
-key typed in a member's terminal, stops every member's paste.
+key typed in a member's terminal, stops every member's paste, also members
+shown in another window.
 
 Text of more than one line that the system enters for you (an input method,
 dictation, clipboard history, a tool that types) is a paste too, with the
@@ -1318,6 +1328,13 @@ and a serial line send what the terminal does, the keypad included. The Backspac
 - A session cannot move to another window while it is connecting, while a
   question is open on it, while a paste is still being sent or while a file
   transfer runs on it.
+- **Stop** on a paste holds back only the lines not yet handed to the
+  connection. An SSH channel can take up to about 2 MiB before it waits for
+  the device, and a TCP socket or a serial driver buffers some more, so a
+  device that buffers a large window can receive nearly a whole paste within
+  seconds, and then Stop holds back little. Lines the connection took still
+  reach the device and run. For a paste you may need to stop, set a **Paste
+  line delay (ms)** or **Paste waits for the prompt (s)** on the host.
 - Port forwards share the terminal's connection: while the terminal is
   paused (its window cannot keep up with the output), they pause with it. A duplicate or a
   second channel of a session opens none. A device's connection for a remote

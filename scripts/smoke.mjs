@@ -16175,6 +16175,42 @@ async function pasteSafety({
     await screenshot("lab-session");
     step("a lab session is marked lab and took a multi-line paste at once");
 
+    // At the default line delay (0) and no wait for the prompt, a long
+    // paste is in flight line by line too (#353): its bar shows, and Stop
+    // ends it there; the lines after it are never sent.
+    const FAST = 5000;
+    writeClipboard(
+      Array.from({ length: FAST }, (_, i) => `later 0 fast-${i + 1}\n`).join(
+        "",
+      ),
+    );
+    await pasteKeys();
+    const fast = await until("the paste bar at delay 0", () =>
+      evaluate(`(() => {
+        const bar = document.querySelector("${SHOWN_SESSION} [data-paste-run]");
+        return bar && { total: bar.dataset.pasteTotal };
+      })()`),
+    );
+    if (fast.total !== String(FAST)) {
+      fail(`the paste bar at delay 0 shows ${json(fast)}`);
+    }
+    await clickOn(`${SHOWN_SESSION} [data-paste-stop]`);
+    await until(
+      "the paste bar gone after Stop at delay 0",
+      async () => !(await exists(`${SHOWN_SESSION} [data-paste-run]`)),
+    );
+    await until("the stopped paste's note", async () =>
+      new RegExp(`Paste stopped: \\d+ of ${FAST} lines were sent`).test(
+        await screen(),
+      ),
+    );
+    await sleep(1500);
+    if (await ran(`fast-${FAST}`))
+      fail("a paste stopped at delay 0 went on to its last line");
+    step(
+      `a paste of ${FAST} lines at the default line delay showed its bar, and Stop ended it`,
+    );
+
     // Control characters show as marks and ask on any host (#114).
     writeClipboard("later 0 lab-ctl\u0008\u0008\n");
     await pasteKeys();
