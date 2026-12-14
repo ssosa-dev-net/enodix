@@ -5713,6 +5713,8 @@ async function enrichment({ evaluate, screenshot, step, ready }) {
     );
     const folderRow = 'nav button[data-item=folder][data-path="Enrich"]';
     await until("the Enrich folder in the tree", () => exists(folderRow));
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the Enrich hosts");
 
     /** Fill in from the side panel's `button`; resolves at the review. */
     const fillIn = async (row, button, hosts) => {
@@ -14859,6 +14861,8 @@ async function twoPreflights({ evaluate, screenshot, step }) {
     await until("the TwoJobs folder in the tree", () =>
       exists('nav button[data-item=folder][data-path="TwoJobs"]'),
     );
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the TwoJobs hosts");
     await showSideView(evaluate, "snippets");
     await until("the two snippets loaded", () =>
       exists('[data-snippet="Two lab"]'),
