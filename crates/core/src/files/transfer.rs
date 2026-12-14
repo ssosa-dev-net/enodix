@@ -60,7 +60,7 @@ use sha2::Digest;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
-use super::scp::checked;
+use super::scp::{checked, DeviceTime};
 use super::sftp::file_error;
 use super::verify::{verify_upload, Algorithm, UploadCheck, Verification};
 use super::{
@@ -386,6 +386,10 @@ pub enum Partial {
     SentWhole,
     #[error("the partial local file was removed")]
     RemovedLocally,
+    /// The transfer stopped on a fault in the app before it could say
+    /// what it left (#347).
+    #[error("a partial file may remain: the transfer stopped before it could tell")]
+    Unknown,
     #[error("a partial local file remains; it could not be removed ({reason})")]
     RemainsLocally { reason: String },
 }
@@ -459,6 +463,10 @@ pub enum TransferError {
     /// fails; the host's next one connects and asks for itself.
     #[error("{0}")]
     Declined(String),
+    /// The transfer stopped on a fault in the app (a panic): what it said.
+    /// The host's next transfer goes on (#347).
+    #[error("the transfer stopped on a fault in the app ({0})")]
+    Fault(String),
 }
 
 /// The words for what other transfers under way want of the free room.
@@ -1469,15 +1477,30 @@ impl Transfers {
         let engine = self.clone();
         let host = host.to_owned();
         tokio::spawn(async move {
-            let outcome = run(
+            // Whatever ends this task, the transfer leaves the running list
+            // and the next one starts (#347).
+            let mut guard = RunGuard {
+                engine: engine.clone(),
+                host: host.clone(),
+                id: queued.id,
+                claims: claims.clone(),
+                armed: true,
+            };
+            // A panic in the transfer (a device's bytes the code did not
+            // expect) fails this transfer only, with a reason.
+            let outcome = CatchPanic(Box::pin(run(
                 &link,
                 &queued.transfer,
                 &queued.status,
                 cancelled,
                 keep,
                 (claims.clone(), queued.id),
-            )
-            .await;
+            )))
+            .await
+            .unwrap_or_else(|fault| Outcome::Failed {
+                error: TransferError::Fault(fault),
+                partial: Partial::Unknown,
+            });
             claims.release(queued.id);
             let protocol = link.protocol();
             let gone = matches!(&outcome, Outcome::Failed { error, .. } if error.connection_gone());
@@ -1538,6 +1561,7 @@ impl Transfers {
                     for (notice, text) in say {
                         notice(text);
                     }
+                    guard.armed = false;
                     engine.pump(&host);
                     return;
                 }
@@ -1580,10 +1604,81 @@ impl Transfers {
                 // waiting for a link).
                 queued.status.send_replace(Status::Finished(outcome));
             }
+            guard.armed = false;
             engine.discard(leftovers);
             engine.pump(&host);
         });
         true
+    }
+}
+
+/// Takes a running transfer off its host's running list when its task ends
+/// some other way than through its clean-up (a panic there, the task
+/// dropped): the host's queue goes on instead of waiting for ever (#347).
+/// Its watch then ends with "the transfer ended without an outcome".
+struct RunGuard {
+    engine: Transfers,
+    host: String,
+    id: TransferId,
+    claims: Arc<Claims>,
+    armed: bool,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.claims
+            .list
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|claim| claim.id != self.id);
+        {
+            let mut state = self
+                .engine
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = state.hosts.get_mut(&self.host) {
+                entry.running.retain(|running| running.id != self.id);
+            }
+        }
+        // Starting the next one spawns: only within a runtime.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let engine = self.engine.clone();
+            let host = self.host.clone();
+            // Not under an unwinding panic's frames: a task of its own.
+            tokio::spawn(async move { engine.pump(&host) });
+        }
+    }
+}
+
+/// A future that ends with the panic's message instead of unwinding
+/// through its caller.
+struct CatchPanic<F>(Pin<Box<F>>);
+
+impl<F: Future> Future for CatchPanic<F> {
+    type Output = Result<F::Output, String>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let inner = self.0.as_mut();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+            Err(panic) => Poll::Ready(Err(panic_message(panic.as_ref()))),
+        }
+    }
+}
+
+/// What a panic said, when it said it in words.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = panic.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = panic.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "an unexpected error".to_owned()
     }
 }
 
@@ -3003,10 +3098,11 @@ async fn scp_download(
                 Ok(()) => match finish_download(&part, local, bytes, bytes).await {
                     Outcome::Done(mut done) if keep_time => {
                         done.time = match modified {
-                            Some(time) => set_local_time(local, time).await,
-                            None => TimeKept::NotKept {
+                            DeviceTime::Given(time) => set_local_time(local, time).await,
+                            DeviceTime::NotSent => TimeKept::NotKept {
                                 reason: "the device did not send the file's time".into(),
                             },
+                            DeviceTime::Unusable(reason) => TimeKept::NotKept { reason },
                         };
                         Outcome::Done(done)
                     }

@@ -2,7 +2,10 @@
 //! back to it.
 //!
 //! No library speaks SCP; this is the least of it: one file per transfer,
-//! no folders, no timestamps. `scp -t <path>` sends, `scp -f <path>`
+//! no folders, a file's time only when asked (`scp -p`). Every byte the
+//! device sends is read as untrusted: one time line before a header, lines
+//! of at most [`SCP_LINE_MAX`] bytes, stderr kept to a few KiB, a time
+//! added up checked (#347). `scp -t <path>` sends, `scp -f <path>`
 //! fetches, over an exec channel: a `C0644 <size> <name>` header, the data,
 //! then a zero byte and its acknowledgement. Answers are read the way
 //! devices give them (#96, point 5):
@@ -57,6 +60,15 @@ const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// The size of each piece of an upload.
 const SEND_SIZE: usize = 32 * 1024;
 
+/// The longest line the device may send (a header, a time, an error), in
+/// bytes: a longer one, or one with no line break, fails the transfer
+/// instead of being held in memory without end (#347).
+pub const SCP_LINE_MAX: usize = 8 * 1024;
+
+/// How much of what the device writes on stderr is kept, for the reason a
+/// channel closed; the rest is read and dropped (#347).
+const STDERR_KEPT: usize = 4 * 1024;
+
 /// How a device's files are reached ([`Files::protocol`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +118,11 @@ pub enum ScpError {
     /// was sent and no connection made for it.
     #[error("{0}")]
     Path(RefusedPath),
+    /// The device's answer broke the protocol (a line over
+    /// [`SCP_LINE_MAX`], a second time line): what it sent. The channel is
+    /// closed (#347).
+    #[error("the device's SCP answer could not be read: {0}")]
+    Unreadable(String),
 }
 
 /// The longest path SCP takes, in bytes (a POSIX `PATH_MAX`).
@@ -299,7 +316,10 @@ impl Answers {
                     self.pending.extend_from_slice(&data);
                     return Ok(());
                 }
-                Some(ChannelMsg::ExtendedData { data, .. }) => self.stderr.extend_from_slice(&data),
+                Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    let room = STDERR_KEPT.saturating_sub(self.stderr.len());
+                    self.stderr.extend_from_slice(&data[..room.min(data.len())]);
+                }
                 Some(ChannelMsg::ExitStatus { exit_status }) => self.exit = Some(exit_status),
                 Some(ChannelMsg::Failure) => {
                     return Err(self.end(refused("it would not run scp".into())));
@@ -352,10 +372,18 @@ impl Answers {
     }
 
     /// The next line (without its end), or what was left when the channel
-    /// closed.
+    /// closed. A line over [`SCP_LINE_MAX`] bytes, ended or not, is
+    /// [`ScpError::Unreadable`]: nothing more is read.
     async fn line(&mut self) -> Result<String, ScpError> {
         loop {
-            if let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
+            let end = self.pending.iter().position(|&b| b == b'\n');
+            if end.unwrap_or(self.pending.len()) > SCP_LINE_MAX {
+                self.pending.clear();
+                return Err(self.end(ScpError::Unreadable(format!(
+                    "a line longer than {SCP_LINE_MAX} bytes"
+                ))));
+            }
+            if let Some(end) = end {
                 let line: Vec<u8> = self.pending.drain(..=end).collect();
                 return Ok(String::from_utf8_lossy(&line[..end]).trim().to_owned());
             }
@@ -488,7 +516,9 @@ impl FileConnection {
             let mut buffer = vec![0; SEND_SIZE];
             let mut sent = 0u64;
             while sent < size {
-                let want = buffer.len().min((size - sent) as usize);
+                let want = buffer
+                    .len()
+                    .min(usize::try_from(size - sent).unwrap_or(usize::MAX));
                 let n = source
                     .read(&mut buffer[..want])
                     .await
@@ -537,14 +567,16 @@ impl FileConnection {
 
     /// [`Self::scp_fetch`], telling `announced` the size the header gives
     /// before the data comes. With `preserve` it asks for the file's time
-    /// (`scp -p`) and gives it, as the device says it (whole seconds).
+    /// (`scp -p`) and gives it, as the device says it (whole seconds). One
+    /// time line is taken before the header; a second one fails the fetch
+    /// (#347).
     pub(crate) async fn scp_fetch_announcing(
         &self,
         path: &str,
         mut destination: impl AsyncWrite + Unpin,
         preserve: bool,
         announced: impl FnOnce(u64),
-    ) -> Result<(u64, Option<SystemTime>), ScpError> {
+    ) -> Result<(u64, DeviceTime), ScpError> {
         let command = scp_command(false, preserve, path)?;
         let _channel = self.channel_permit().ok_or(ScpError::Busy)?;
         let (mut answers, write) = self.scp_channel(&command).await?;
@@ -553,7 +585,8 @@ impl FileConnection {
         if send(vec![0]).await.is_err() {
             return Err(why_not_written(&mut answers).await);
         }
-        let mut modified = None;
+        let mut modified = DeviceTime::NotSent;
+        let mut times = 0;
         let size = loop {
             match answers.byte().await? {
                 b'C' => {
@@ -567,12 +600,14 @@ impl FileConnection {
                 // Times: kept when asked for, otherwise taken and passed.
                 b'T' => {
                     let line = answers.line().await?;
+                    times += 1;
+                    if times > 1 {
+                        return Err(answers.end(ScpError::Unreadable(
+                            "it sent a second time line (T) before the file's header".into(),
+                        )));
+                    }
                     if preserve {
-                        modified = line
-                            .split_whitespace()
-                            .next()
-                            .and_then(|seconds| seconds.parse::<u64>().ok())
-                            .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds));
+                        modified = device_time(&line);
                     }
                     if send(vec![0]).await.is_err() {
                         return Err(why_not_written(&mut answers).await);
@@ -608,7 +643,10 @@ impl FileConnection {
                     Err(error) => return Err(error),
                 }
             }
-            let take = answers.pending.len().min((size - received) as usize);
+            let take = answers
+                .pending
+                .len()
+                .min(usize::try_from(size - received).unwrap_or(usize::MAX));
             destination
                 .write_all(&answers.pending[..take])
                 .await
@@ -661,6 +699,40 @@ impl FileConnection {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+/// The file's time a fetch with `scp -p` got from the device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeviceTime {
+    /// No time line came.
+    NotSent,
+    /// The time the device gave.
+    Given(SystemTime),
+    /// A time line came that this computer cannot hold or read: why. The
+    /// file is fetched all the same (#347).
+    Unusable(String),
+}
+
+/// The modification time of an SCP time line (`T<mtime> <usec> <atime>
+/// <usec>`, the `T` taken off): whole seconds since 1970. The device
+/// writes it, so anything may come: a time this computer cannot hold, a
+/// negative one, words. None of it is added up unchecked.
+fn device_time(line: &str) -> DeviceTime {
+    let Some(seconds) = line.split_whitespace().next() else {
+        return DeviceTime::Unusable("the device's time line was empty".into());
+    };
+    let shown: String = seconds.chars().take(32).collect();
+    match seconds.parse::<u64>() {
+        Ok(since) => match UNIX_EPOCH.checked_add(Duration::from_secs(since)) {
+            Some(time) => DeviceTime::Given(time),
+            None => DeviceTime::Unusable(format!(
+                "the device gave a time this computer cannot hold ({shown} s after 1970)"
+            )),
+        },
+        Err(_) => DeviceTime::Unusable(format!(
+            "the device's time line could not be read ({shown:?} is not a number of seconds after 1970)"
+        )),
     }
 }
 

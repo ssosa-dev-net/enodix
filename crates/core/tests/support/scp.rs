@@ -53,6 +53,13 @@ pub struct ScpMode {
     /// The command had `-p`: a send keeps the time the client gives, a
     /// fetch gives the file's time first (#167). Set per command.
     pub preserve: bool,
+    /// What a fetch sends before the file's header, byte for byte, in place
+    /// of its time line (a hostile device, #347); it then reads one
+    /// acknowledgement for each line break in it.
+    pub fetch_preamble: Option<Vec<u8>>,
+    /// Answers every SCP command with this many bytes on stderr and exit
+    /// status 1, no SCP answer (a device that floods stderr, #347).
+    pub stderr_flood: Option<usize>,
 }
 
 /// The plain text cEOS answers at privilege 1.
@@ -276,7 +283,15 @@ pub async fn serve(
     };
     let quirk = |quirk| mode.quirks.contains(&quirk);
     let root = mode.root.clone().unwrap_or_default();
-    if quirk(ScpQuirk::NoProgram) {
+    if let Some(bytes) = mode.stderr_flood {
+        for _ in 0..bytes.div_ceil(32 * 1024) {
+            let _ = link
+                .channel
+                .extended_data_bytes(1, vec![b'e'; 32 * 1024])
+                .await;
+        }
+        link.end(1).await;
+    } else if quirk(ScpQuirk::NoProgram) {
         let _ = link
             .channel
             .extended_data_bytes(1, format!("{NOT_FOUND}\n").into_bytes())
@@ -299,16 +314,7 @@ pub async fn serve(
             )
             .await
         } else {
-            send(
-                &mut link,
-                &path,
-                mode.header_name.as_deref(),
-                &local(&root, &path),
-                quirk(ScpQuirk::ShortFetch),
-                quirk(ScpQuirk::StallMidway),
-                mode.preserve,
-            )
-            .await
+            send(&mut link, &path, &local(&root, &path), &mode).await
         };
         if finished && quirk(ScpQuirk::CloseConnectionAfter) {
             let _ = connection
@@ -411,15 +417,13 @@ async fn receive(
 }
 
 /// `scp -f`: sends the file at `source`. Whether the transfer went through.
-async fn send(
-    link: &mut Link,
-    asked: &str,
-    header_name: Option<&str>,
-    source: &Path,
-    short: bool,
-    stall: bool,
-    preserve: bool,
-) -> bool {
+/// `mode` says how: its header name, quirks, time and preamble.
+async fn send(link: &mut Link, asked: &str, source: &Path, mode: &ScpMode) -> bool {
+    let header_name = mode.header_name.as_deref();
+    let short = mode.quirks.contains(&ScpQuirk::ShortFetch);
+    let stall = mode.quirks.contains(&ScpQuirk::StallMidway);
+    let preserve = mode.preserve;
+    let preamble = mode.fetch_preamble.as_deref();
     if link.byte().await != Some(0) {
         return false;
     }
@@ -440,7 +444,14 @@ async fn send(
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default(),
     };
-    if preserve {
+    if let Some(preamble) = preamble {
+        link.send(preamble).await;
+        for _ in preamble.iter().filter(|&&b| b == b'\n') {
+            if link.byte().await != Some(0) {
+                return false;
+            }
+        }
+    } else if preserve {
         let seconds = file
             .metadata()
             .and_then(|metadata| metadata.modified())

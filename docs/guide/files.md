@@ -99,7 +99,12 @@ hidden files included, each with its size, time and permissions.
   app then runs `scp -p`, an upload sends the time before the file and a
   download takes the time the device sends. Some devices' `scp` refuse that
   flag and the transfer then fails: leave it off for them. An SCP upload says
-  the time was sent, since SCP cannot say whether the device kept it.
+  the time was sent, since SCP cannot say whether the device kept it. A
+  time the device sends that this computer cannot hold or read (out of
+  range, negative, not a number) is left out: the file comes with the time
+  of the transfer and its row says why. A device that answers outside SCP
+  (a second time line, a line of more than 8 KiB) fails that one transfer
+  with the reason, and the host's next transfer runs.
 - **Local pane** shows a folder of this computer beside the device's
   listing, starting in your home folder. Its path box takes an absolute
   path or one from the folder shown; a folder's name opens it, and there

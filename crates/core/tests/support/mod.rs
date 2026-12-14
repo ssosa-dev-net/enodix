@@ -974,6 +974,8 @@ impl TestSshServer {
         mode.root = Some(folder.to_path_buf());
         mode.quirks = Vec::new();
         mode.header_name = None;
+        mode.fetch_preamble = None;
+        mode.stderr_flood = None;
     }
 
     /// From now on, an exec request that is not `scp` is answered as a
@@ -990,6 +992,19 @@ impl TestSshServer {
     /// is called (a device naming it as it likes).
     pub fn scp_header_name(&self, name: &str) {
         self.scp.lock().unwrap().header_name = Some(name.to_owned());
+    }
+
+    /// From now on, a fetch sends `bytes` before the file's header instead
+    /// of its time line (a hostile device, #347); `None` goes back to the
+    /// time line.
+    pub fn scp_fetch_preamble(&self, bytes: Option<Vec<u8>>) {
+        self.scp.lock().unwrap().fetch_preamble = bytes;
+    }
+
+    /// From now on, every SCP command is answered with `bytes` bytes on
+    /// stderr and nothing else (`None`: as before).
+    pub fn scp_stderr_flood(&self, bytes: Option<usize>) {
+        self.scp.lock().unwrap().stderr_flood = bytes;
     }
 
     /// Every exec request's command line its clients sent, byte for byte,
