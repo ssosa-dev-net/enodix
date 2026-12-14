@@ -41,6 +41,7 @@ fn definition(name: &str, prompt: &str) -> PlatformDefinition {
         username_prompt: None,
         password_prompt: None,
         logout_command: None,
+        secret_patterns: None,
     }
 }
 
@@ -803,4 +804,34 @@ fn a_blank_logout_command_is_kept_to_clear_the_default() {
         enodix_core::platform::logout_command(&built.definition, built.source).as_deref(),
         Some("exit")
     );
+}
+
+/// #346: a definition adds its own secret patterns to the masking; one
+/// that cannot be used is an error, as for any pattern.
+#[test]
+fn secret_patterns_are_read_and_checked() {
+    let (_temp, workspace) = workspace_with(concat!(
+        "eos:\n",
+        "  secret_patterns: 'cloud-token (\\S+)'\n",
+        "mine:\n",
+        "  prompt: x\n",
+        "  secret_patterns: '(unclosed'\n",
+    ));
+    let eos = listed(&workspace, "eos");
+    assert_eq!(eos.error, None);
+    assert_eq!(
+        eos.definition.secret_patterns.as_deref(),
+        Some(r"cloud-token (\S+)")
+    );
+    assert_eq!(eos.source, PlatformSource::Changed);
+    let mine = listed(&workspace, "mine");
+    assert!(
+        mine.error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("secret_patterns"),
+        "{:?}",
+        mine.error
+    );
+    assert_eq!(matched(&workspace, "mine"), None);
 }

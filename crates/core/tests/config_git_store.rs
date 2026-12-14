@@ -471,3 +471,68 @@ fn a_refused_commit_leaves_nothing_staged() {
     assert!(status.contains("?? Site/"), "{status}");
     assert!(!status.contains("A  Site"), "{status}");
 }
+
+/// #346: what the git store commits is masked with the host platform's own
+/// patterns too, and a line the check had to mask is reported with the
+/// commit.
+#[tokio::test]
+async fn a_platform_s_secret_patterns_mask_the_commit_and_the_check_is_reported() {
+    if !git_installed() {
+        return;
+    }
+    let server = TestSshServer::start_device("r1").await;
+    server.configure("cloud-token Abc123Token");
+    server.configure(" authentication local pre-share key Leaked123");
+    let temp = TempDir::new().unwrap();
+    let workspace = workspace(&temp, &server);
+    let root = workspace.root().to_path_buf();
+    fs::write(
+        root.join("_platforms.yaml"),
+        "eos:\n  secret_patterns: 'cloud-token (\\S+)'\n",
+    )
+    .unwrap();
+    let workspace = Workspace::open(&root).unwrap();
+    let repo = repository(&temp);
+    let configs = ConfigStore::new(temp.path().join("configs"));
+    configs.set_git_repository(Some(repo.clone()));
+
+    let (_, git_store) = back_up(&workspace, &configs).await;
+    let text = fs::read_to_string(repo.join("Site").join("r1.cfg")).unwrap();
+    assert!(text.contains("cloud-token <masked>\n"), "{text}");
+    assert!(
+        !text.contains("Leaked123") && !text.contains("Abc123Token"),
+        "{text}"
+    );
+    let line = text
+        .lines()
+        .position(|line| line.contains("pre-share key <masked>"))
+        .expect("the line")
+        + 1;
+    let Some(outcome @ GitOutcome::Committed { .. }) = git_store else {
+        panic!("{git_store:?}")
+    };
+    let GitOutcome::Committed {
+        may_hold_secret, ..
+    } = &outcome
+    else {
+        unreachable!()
+    };
+    assert_eq!(may_hold_secret.len(), 1);
+    assert_eq!(may_hold_secret[0].file, "Site/r1.cfg");
+    assert_eq!(may_hold_secret[0].lines, vec![line]);
+    assert!(
+        outcome.summary().contains(&format!(
+            "May hold a secret (masked by the check, worth a look): Site/r1.cfg line {line}."
+        )),
+        "{}",
+        outcome.summary()
+    );
+    // The kept version is the device's text.
+    let versions = configs
+        .versions(workspace.id().unwrap(), &host("r1"))
+        .unwrap();
+    let kept = configs
+        .read(workspace.id().unwrap(), &host("r1"), &versions[0].id)
+        .unwrap();
+    assert!(kept.contains("Abc123Token") && kept.contains("Leaked123"));
+}

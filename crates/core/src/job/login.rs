@@ -330,6 +330,7 @@ impl LoginBackup {
                 command,
                 ignored_lines: given(&definition.ignored_lines),
                 retention: super::retention_of(&host.settings),
+                secret_patterns: given(&definition.secret_patterns),
             }),
             napalm_driver: None,
             remote: None,
@@ -542,6 +543,7 @@ impl WhenConnected for LoginBackup {
             }
             session.report_backup(LoginBackupOutcome::Started);
             let host_id = backup.host.id.clone();
+            let masking = super::masking_of(&backup.host.work);
             let (store, workspace) = (backup.store.clone(), backup.workspace.clone());
             let result = super::run::back_up_on_login(
                 session.manager(),
@@ -568,9 +570,9 @@ impl WhenConnected for LoginBackup {
             session.report_backup(outcome);
             if kept {
                 let (store, workspace) = (store, workspace);
-                let host = [host_id];
+                let host = [(host_id, masking)];
                 let git = tokio::task::spawn_blocking(move || {
-                    store.commit_run(&workspace, &host, "Back up on login")
+                    store.commit_run_masking(&workspace, &host, "Back up on login")
                 })
                 .await;
                 match git {

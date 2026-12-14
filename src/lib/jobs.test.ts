@@ -39,4 +39,21 @@ describe("gitOutcomeText", () => {
       "The git store was not updated: no git",
     );
   });
+
+  it("names the lines the masking check found (#346)", () => {
+    expect(
+      gitOutcomeText({
+        kind: "committed",
+        commit: "abc1234",
+        hosts: 2,
+        files: ["Site/r1.cfg", "Site/r2.cfg"],
+        mayHoldSecret: [
+          { file: "Site/r1.cfg", lines: [4] },
+          { file: "Site/r2.cfg", lines: [2, 9] },
+        ],
+      }),
+    ).toBe(
+      "Committed abc1234 to the git store: 2 of 2 hosts changed. May hold a secret (masked by the check, worth a look): Site/r1.cfg line 4; Site/r2.cfg lines 2, 9.",
+    );
+  });
 });

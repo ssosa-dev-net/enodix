@@ -13,6 +13,7 @@ use enodix_core::app_state::{resolved_path, same_folder, AppState, KnownWorkspac
 use enodix_core::approvals::Approvals;
 use enodix_core::configs::{
     BackedUpHost, ConfigSearch, ConfigSearchResults, ConfigStore, ConfigVersion, HostComparison,
+    MaskRules,
 };
 use enodix_core::credentials::{
     prepare_workspace, vault_file, vault_record_file, ActiveStore, AddressChange, AddressChanges,
@@ -2683,6 +2684,17 @@ fn workspace_id(shell: &Shell) -> Result<String, String> {
         .ok_or_else(no_workspace_id)
 }
 
+/// The masking rules of `host`'s configuration (#346): the built-in ones
+/// and its platform's secret patterns.
+fn mask_rules(shell: &Shell, host: &HostId) -> MaskRules {
+    let guard = shell.workspace();
+    MaskRules::of(
+        guard
+            .as_ref()
+            .and_then(|workspace| workspace.host_platform(host)),
+    )
+}
+
 /// Plans in the open workspace, marks the hosts whose host keys the run
 /// would refuse as the app's known hosts are now (#129: advice; the run
 /// decides), and keeps the plan for `job_start`, under the id it is shown
@@ -3377,9 +3389,16 @@ fn config_export(
     folder: PathBuf,
 ) -> Result<String, String> {
     let masked = preferred.lock().config_export_mask_secrets;
+    let rules = masked.then(|| mask_rules(&shell, &host));
     configs
         .0
-        .export_masked(&workspace_id(&shell)?, &host, &version, &folder, masked)
+        .export_masked(
+            &workspace_id(&shell)?,
+            &host,
+            &version,
+            &folder,
+            rules.as_ref(),
+        )
         .map(|copy| copy.display().to_string())
         .map_err(|error| error.to_string())
 }
@@ -3395,9 +3414,10 @@ fn config_text_for_export(
     version: String,
 ) -> Result<String, String> {
     let masked = preferred.lock().config_export_mask_secrets;
+    let rules = masked.then(|| mask_rules(&shell, &host));
     configs
         .0
-        .read_for_export(&workspace_id(&shell)?, &host, &version, masked)
+        .read_for_export(&workspace_id(&shell)?, &host, &version, rules.as_ref())
         .map_err(|error| error.to_string())
 }
 

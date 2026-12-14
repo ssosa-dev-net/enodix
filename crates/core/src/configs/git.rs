@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::{version_entries, version_path, ConfigStore};
+use super::{mask_config, version_entries, version_path, ConfigStore, MaskRules};
 use crate::workspace::HostId;
 
 /// The extension of a host's file in the repository.
@@ -40,12 +40,27 @@ pub enum GitOutcome {
         commit: String,
         hosts: usize,
         files: Vec<String>,
+        /// Lines of the changed files that the masking check found a
+        /// value on that the rules had left (#346): masked as well, but a
+        /// rule may be missing. Empty when masking is off.
+        #[serde(rename = "mayHoldSecret", skip_serializing_if = "Vec::is_empty")]
+        may_hold_secret: Vec<MayHoldSecret>,
     },
     /// Every one of the `hosts` hosts' files is in the repository as it is:
     /// nothing was committed.
     Unchanged { hosts: usize },
     /// The repository could not be used, for `reason`.
     Failed { reason: String },
+}
+
+/// The lines of one file in the git store that may hold a secret the
+/// masking rules missed (#346).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MayHoldSecret {
+    /// The file's path in the repository.
+    pub file: String,
+    /// Its lines, counted from 1.
+    pub lines: Vec<usize>,
 }
 
 impl GitOutcome {
@@ -56,11 +71,21 @@ impl GitOutcome {
                 commit,
                 hosts,
                 files,
-            } => format!(
-                "Committed {commit} to the git store: {} of {hosts} host{} changed.",
-                files.len(),
-                if *hosts == 1 { "" } else { "s" },
-            ),
+                may_hold_secret,
+            } => {
+                let mut text = format!(
+                    "Committed {commit} to the git store: {} of {hosts} host{} changed.",
+                    files.len(),
+                    if *hosts == 1 { "" } else { "s" },
+                );
+                if !may_hold_secret.is_empty() {
+                    text.push_str(&format!(
+                        " May hold a secret (masked by the check, worth a look): {}.",
+                        may_hold_secret_text(may_hold_secret)
+                    ));
+                }
+                text
+            }
             Self::Unchanged { hosts } => format!(
                 "Nothing to commit to the git store: {hosts} host{} unchanged.",
                 if *hosts == 1 { "" } else { "s" },
@@ -113,6 +138,21 @@ impl ConfigStore {
     /// named after `label` and the time; `None` when no repository is set.
     /// Blocks while `git` runs: call it from a blocking thread.
     pub fn commit_run(&self, workspace: &str, hosts: &[HostId], label: &str) -> Option<GitOutcome> {
+        let hosts: Vec<(HostId, MaskRules)> = hosts
+            .iter()
+            .map(|host| (host.clone(), MaskRules::default()))
+            .collect();
+        self.commit_run_masking(workspace, &hosts, label)
+    }
+
+    /// [`ConfigStore::commit_run`] with each host's own masking rules (its
+    /// platform's, [`MaskRules::of`]), used when masking is on.
+    pub fn commit_run_masking(
+        &self,
+        workspace: &str,
+        hosts: &[(HostId, MaskRules)],
+        label: &str,
+    ) -> Option<GitOutcome> {
         let repository = self.git_repository()?;
         Some(
             self.commit_run_in(&repository, workspace, hosts, label)
@@ -124,7 +164,7 @@ impl ConfigStore {
         &self,
         repository: &Path,
         workspace: &str,
-        hosts: &[HostId],
+        hosts: &[(HostId, MaskRules)],
         label: &str,
     ) -> Result<GitOutcome, String> {
         let git = Git {
@@ -144,9 +184,10 @@ impl ConfigStore {
 
         let masked = self.git_masking();
         let mut paths = Vec::new();
+        let mut flagged = Vec::new();
         {
             let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
-            for host in hosts {
+            for (host, rules) in hosts {
                 let folder = self
                     .host_folder(workspace, host)
                     .map_err(|e| e.to_string())?;
@@ -161,7 +202,14 @@ impl ConfigStore {
                 let text = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 let relative = self.repository_path(workspace, host, &folder)?;
                 let text = if masked {
-                    super::mask_secrets(&String::from_utf8_lossy(&text)).into_bytes()
+                    let masked = mask_config(&String::from_utf8_lossy(&text), rules);
+                    if !masked.may_hold_secret.is_empty() {
+                        flagged.push(MayHoldSecret {
+                            file: relative.clone(),
+                            lines: masked.may_hold_secret,
+                        });
+                    }
+                    masked.text.into_bytes()
                 } else {
                     text
                 };
@@ -176,6 +224,22 @@ impl ConfigStore {
         let own = nul_separated(&paths);
         git.run(&["add", FROM_STDIN, NUL], Some(&own))?;
         match self.commit_added(&git, &paths, &own, label) {
+            Ok(GitOutcome::Committed {
+                commit,
+                hosts,
+                files,
+                ..
+            }) => {
+                // Only what this commit changed: the rest was reported
+                // when it was committed.
+                flagged.retain(|flag| files.contains(&flag.file));
+                Ok(GitOutcome::Committed {
+                    commit,
+                    hosts,
+                    files,
+                    may_hold_secret: flagged,
+                })
+            }
             Ok(outcome) => Ok(outcome),
             Err(error) => {
                 // Nothing of ours is left staged in the user's index.
@@ -236,6 +300,7 @@ impl ConfigStore {
             commit: id,
             hosts: count,
             files: changed,
+            may_hold_secret: Vec::new(),
         })
     }
 
@@ -259,6 +324,23 @@ impl ConfigStore {
         parts.push(format!("{file}.{GIT_FILE_EXTENSION}"));
         Ok(parts.join("/"))
     }
+}
+
+/// `r1.cfg line 4, r2.cfg lines 2, 9`.
+fn may_hold_secret_text(flags: &[MayHoldSecret]) -> String {
+    flags
+        .iter()
+        .map(|flag| {
+            let lines: Vec<String> = flag.lines.iter().map(usize::to_string).collect();
+            format!(
+                "{} line{} {}",
+                flag.file,
+                if flag.lines.len() == 1 { "" } else { "s" },
+                lines.join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Writes `text` to `relative` in `repository` unless it is there already.

@@ -16,7 +16,7 @@ use super::{
     PlannedHost, TimeoutSource,
 };
 use crate::approvals::Approvals;
-use crate::configs::{ConfigStore, GitOutcome, SaveOutcome};
+use crate::configs::{ConfigStore, GitOutcome, MaskRules, SaveOutcome};
 use crate::enrich::CollectedFacts;
 use crate::files::Hashes;
 use crate::logging::PlainText;
@@ -444,6 +444,11 @@ pub fn start(
         });
     }
     let git_store = configs.clone();
+    let masking: std::collections::HashMap<HostId, MaskRules> = plan
+        .hosts
+        .iter()
+        .map(|host| (host.id.clone(), super::masking_of(&host.work)))
+        .collect();
     let tasks: Vec<_> = plan
         .hosts
         .into_iter()
@@ -490,14 +495,17 @@ pub fn start(
             hosts.push(result);
         }
         if let Some((store, workspace)) = git_store {
-            let backed_up: Vec<HostId> = hosts
+            let backed_up: Vec<(HostId, MaskRules)> = hosts
                 .iter()
                 .filter(|host| host.backup.is_some())
-                .map(|host| host.id.clone())
+                .map(|host| {
+                    let rules = masking.get(&host.id).cloned().unwrap_or_default();
+                    (host.id.clone(), rules)
+                })
                 .collect();
             if !backed_up.is_empty() {
                 let outcome = tokio::task::spawn_blocking(move || {
-                    store.commit_run(&workspace, &backed_up, "Config backup")
+                    store.commit_run_masking(&workspace, &backed_up, "Config backup")
                 })
                 .await
                 .unwrap_or_else(|error| {

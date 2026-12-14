@@ -34,6 +34,7 @@
     ["Username question", "usernamePrompt"],
     ["Password question", "passwordPrompt"],
     ["Logout command", "logoutCommand"],
+    ["Secret patterns", "secretPatterns"],
   ];
 
   const definition = $derived(platform.definition);

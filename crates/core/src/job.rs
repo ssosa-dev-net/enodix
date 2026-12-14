@@ -1193,6 +1193,9 @@ struct BackupWork {
     ignored_lines: Option<String>,
     /// How many versions and days the host's history keeps (#163).
     retention: Retention,
+    /// The definition's secret patterns, added to the masking rules of
+    /// what the git store commits (#346).
+    secret_patterns: Option<String>,
 }
 
 /// An enable secret, kept out of `Debug` and wiped when dropped.
@@ -1203,6 +1206,17 @@ impl std::fmt::Debug for EnableSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("EnableSecret(<hidden>)")
     }
+}
+
+/// The masking rules of a host's backup: its platform's secret patterns
+/// added to the built-in ones (#346).
+fn masking_of(work: &HostWork) -> crate::configs::MaskRules {
+    crate::configs::MaskRules::with_pattern(
+        work.backup
+            .as_ref()
+            .and_then(|backup| backup.secret_patterns.as_deref()),
+    )
+    .unwrap_or_default()
 }
 
 impl HostWork {
@@ -1923,6 +1937,7 @@ fn runnable(
             })?,
             ignored_lines: given(&definition.ignored_lines),
             retention: retention_of(&host.settings),
+            secret_patterns: given(&definition.secret_patterns),
         }),
     };
     let profile = match profiles.login_with(id, protocol).map_err(skip)? {
