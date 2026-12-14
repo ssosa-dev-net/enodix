@@ -90,13 +90,18 @@ const LEGACY_OPTIONS: &[(&str, &str, &str)] = &[
 
 /// What the installed client says it knows: the text of `ssh -Q cipher`,
 /// `mac`, `kex` and `key`, one algorithm per line. `None` for what could not
-/// be asked.
+/// be asked, and then `unasked` says why.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientAlgorithms {
     pub cipher: Option<String>,
     pub mac: Option<String>,
     pub kex: Option<String>,
     pub key: Option<String>,
+    /// Why a list is missing, in plain words (`ssh -Q kex did not answer
+    /// within 30 s`), when [`ask_client_algorithms`] could not get one;
+    /// the tab says so before the client starts (#408). `None` when
+    /// nothing was asked or everything was answered.
+    pub unasked: Option<String>,
 }
 
 impl ClientAlgorithms {
@@ -133,55 +138,137 @@ pub fn legacy_options(client: &ClientAlgorithms) -> Vec<(&'static str, String)> 
         .collect()
 }
 
-/// How long each `ssh -Q` may take.
-const QUERY_LIMIT: Duration = Duration::from_secs(10);
+/// How long each `ssh -Q` may take when the client's answers are not
+/// known yet (#408). The first start of a client can be slow (an antivirus
+/// scanning it, a cold disk): 10 s was not always enough on a loaded
+/// machine. Once answered, the answers are kept for the run, so only the
+/// first tab (or the first after the client changed) waits.
+pub const QUERY_LIMIT: Duration = Duration::from_secs(30);
 
-/// Asks the client (`program`, else [`SYSTEM_SSH_PROGRAM`]) what it knows,
-/// on blocking threads, the four questions side by side, each with its own
-/// time limit. A client that cannot be run, answers badly or not in time
-/// gives `None` for that list, so no legacy option is used for it and the
-/// client's own message shows. (One after the other under one limit, the
-/// four starts of the client did not always fit on a busy machine, and then
-/// no legacy option was passed at all, #382.)
-pub async fn ask_client_algorithms(program: Option<&str>) -> ClientAlgorithms {
-    let program = program.unwrap_or(SYSTEM_SSH_PROGRAM);
-    let ask = |what: &'static str| {
-        let program = program.to_owned();
-        let asking = tokio::task::spawn_blocking(move || query(&program, what));
-        async move {
-            match tokio::time::timeout(QUERY_LIMIT, asking).await {
-                Ok(Ok(answer)) => answer,
-                _ => None,
-            }
-        }
-    };
-    let (cipher, mac, kex, key) = tokio::join!(ask("cipher"), ask("mac"), ask("kex"), ask("key"));
-    ClientAlgorithms {
-        cipher,
-        mac,
-        kex,
-        key,
+/// The answers of each client asked in this run, by its full path, with
+/// what the file looked like when it answered.
+type Answers = std::collections::HashMap<PathBuf, (ClientFile, ClientAlgorithms)>;
+
+static ANSWERS: std::sync::Mutex<Option<Answers>> = std::sync::Mutex::new(None);
+
+/// The client's file as last seen: a client replaced in place (an upgrade)
+/// has another size or time, and is asked again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClientFile {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl ClientFile {
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
     }
 }
 
-fn query(program: &str, what: &str) -> Option<String> {
-    let mut command = std::process::Command::new(find_program(program)?);
+/// Asks the client (`program`, else [`SYSTEM_SSH_PROGRAM`]) what it knows,
+/// within [`QUERY_LIMIT`]: see [`ask_client_algorithms_within`].
+pub async fn ask_client_algorithms(program: Option<&str>) -> ClientAlgorithms {
+    ask_client_algorithms_within(program, QUERY_LIMIT).await
+}
+
+/// Asks the client (`program`, else [`SYSTEM_SSH_PROGRAM`], found as
+/// [`find_program`] finds it) what it knows: the four questions side by
+/// side, each given `limit` (one after the other under one limit, the four
+/// starts did not always fit on a busy machine, #382), and a question not
+/// answered in time ends its client. A list that could not be asked is
+/// `None`, so no legacy option is used for it, and `unasked` says why.
+///
+/// A whole answer is kept for the rest of the run, by the client's full
+/// path and its file's size and time (#408): the next tab does not wait
+/// for it, and a client found elsewhere on the `PATH`, or replaced in
+/// place, is asked anew. An answer with a list missing is not kept, so the
+/// next tab asks again.
+pub async fn ask_client_algorithms_within(
+    program: Option<&str>,
+    limit: Duration,
+) -> ClientAlgorithms {
+    let program = program.unwrap_or(SYSTEM_SSH_PROGRAM);
+    let Some(path) = find_program(program) else {
+        return ClientAlgorithms {
+            unasked: Some(format!("\"{program}\" is in no folder of the PATH")),
+            ..ClientAlgorithms::default()
+        };
+    };
+    let file = ClientFile::of(&path);
+    if let Some(file) = &file {
+        let answers = ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((seen, answer)) = answers.as_ref().and_then(|answers| answers.get(&path)) {
+            if seen == file {
+                return answer.clone();
+            }
+        }
+    }
+    let ask = |what: &'static str| query(&path, what, limit);
+    let (cipher, mac, kex, key) = tokio::join!(ask("cipher"), ask("mac"), ask("kex"), ask("key"));
+    let reasons: Vec<String> = [&cipher, &mac, &kex, &key]
+        .into_iter()
+        .filter_map(|answer| answer.as_ref().err().cloned())
+        .collect();
+    let answer = ClientAlgorithms {
+        cipher: cipher.ok(),
+        mac: mac.ok(),
+        kex: kex.ok(),
+        key: key.ok(),
+        unasked: (!reasons.is_empty()).then(|| reasons.join("; ")),
+    };
+    // Kept only whole, and only if the file is still the one that answered.
+    if let Some(file) =
+        file.filter(|file| answer.unasked.is_none() && ClientFile::of(&path).as_ref() == Some(file))
+    {
+        ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_or_insert_with(Answers::new)
+            .insert(path, (file, answer.clone()));
+    }
+    answer
+}
+
+/// `ssh -Q what` of the client at `program`: its list, or why there is
+/// none. The client is ended if it has not answered within `limit`.
+async fn query(program: &Path, what: &str, limit: Duration) -> Result<String, String> {
+    let asked = format!("ssh -Q {what}");
+    let mut command = tokio::process::Command::new(program);
     command
         .args(["-Q", what])
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         // No console window flashing up.
         command.creation_flags(0x0800_0000);
     }
-    let output = command.output().ok()?;
+    let output = match tokio::time::timeout(limit, command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => return Err(format!("{asked} could not be started: {error}")),
+        Err(_) => {
+            return Err(format!(
+                "{asked} did not answer within {} s",
+                limit.as_secs_f32()
+            ))
+        }
+    };
     if !output.status.success() {
-        return None;
+        return Err(format!("{asked} failed ({})", output.status));
     }
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    (!text.trim().is_empty()).then_some(text)
+    if text.trim().is_empty() {
+        return Err(format!("{asked} listed nothing"));
+    }
+    Ok(text)
 }
 
 /// A device to reach with the system's ssh client.
@@ -925,6 +1012,15 @@ async fn prepare(
         program,
         ..target.clone()
     };
+    // A list the client did not give leaves its outdated algorithms out:
+    // said in plain words, so that the client's own refusal that may
+    // follow is not all the user sees (#408).
+    if let Some(why) = &target.client.unasked {
+        let (prompter, _asker, _replies) = link.askers();
+        prompter.notice(&format!(
+            "could not ask ssh which algorithms it supports: {why}. It starts without the outdated algorithms it could not confirm, so a device that needs them may refuse it"
+        ));
+    }
     let host = &target.host;
     if let Some(file) = &host.identity_file {
         if identity_argument(file).is_none() {

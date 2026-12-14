@@ -27,6 +27,7 @@ fn old_client() -> ClientAlgorithms {
         mac: Some("hmac-sha1\nhmac-sha1-96\nhmac-sha2-256\nhmac-sha2-512\nhmac-md5\nhmac-md5-96\nhmac-ripemd160\numac-64@openssh.com\n".into()),
         kex: Some("diffie-hellman-group1-sha1\ndiffie-hellman-group14-sha1\ndiffie-hellman-group-exchange-sha1\ndiffie-hellman-group-exchange-sha256\ncurve25519-sha256@libssh.org\n".into()),
         key: Some("ssh-ed25519\necdsa-sha2-nistp256\nssh-dss\nssh-rsa\n".into()),
+        unasked: None,
     }
 }
 
@@ -39,6 +40,7 @@ fn current_client() -> ClientAlgorithms {
         mac: Some("hmac-sha1\nhmac-sha1-96\nhmac-sha2-256\nhmac-sha2-512\nhmac-md5\nhmac-md5-96\numac-64@openssh.com\n".into()),
         kex: Some("diffie-hellman-group1-sha1\ndiffie-hellman-group14-sha1\ndiffie-hellman-group14-sha256\ndiffie-hellman-group-exchange-sha1\ndiffie-hellman-group-exchange-sha256\ncurve25519-sha256\n".into()),
         key: Some("ssh-ed25519\necdsa-sha2-nistp256\nssh-dss\nssh-rsa\n".into()),
+        unasked: None,
     }
 }
 
@@ -134,7 +136,15 @@ fn a_client_that_could_not_be_asked_gets_no_legacy_option() {
 #[tokio::test]
 async fn a_program_that_is_not_there_gives_no_answers() {
     let answers = ask_client_algorithms(Some("enodix-no-such-ssh-client-program")).await;
-    assert_eq!(answers, ClientAlgorithms::default());
+    assert_eq!(
+        answers,
+        ClientAlgorithms {
+            unasked: Some(
+                "\"enodix-no-such-ssh-client-program\" is in no folder of the PATH".into()
+            ),
+            ..ClientAlgorithms::default()
+        }
+    );
 }
 
 /// A program file named `name` in `folder` (executable on Unix).

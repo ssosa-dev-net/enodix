@@ -19998,7 +19998,8 @@ async function screensOf080({
   await screenshot("system-ssh-offer");
   if (systemSshOnPath()) {
     await mouseClick(evaluate, `${card} [data-system-ssh]`);
-    // The client is asked what it supports first (`ssh -Q`, up to 10 s each).
+    // The client is asked what it supports first (`ssh -Q`, up to 30 s each
+    // the first time in a run, #408; the answer is kept after that).
     await until(
       "the system ssh tab",
       async () =>
