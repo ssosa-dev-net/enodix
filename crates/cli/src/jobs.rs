@@ -22,10 +22,12 @@
 //!
 //! Stdout: a summary, as text or (`--json`) one JSON document; with
 //! `--json` a failure before the summary is a JSON object too
-//! (`{format, error}`). Exit 0 when every host that ran finished, 1 when
+//! (`{format, error}`). Exit 0 when every host ran and finished, 1 when
 //! one failed or was cancelled (Ctrl+C), the git store failed, or the job
-//! could not start; hosts left out (skipped) do not count. 2 for the
-//! command line.
+//! could not start, 2 for the command line, then (#362)
+//! [`NOT_KEPT_STATUS`] when the run could not be kept whole and
+//! [`SKIPPED_STATUS`] when hosts were left out (unless `--allow-skipped`),
+//! so that a scheduler never reads a partial run as a success.
 
 use std::path::Path;
 
@@ -53,6 +55,13 @@ use crate::{
 /// The version of the JSON summary's format.
 const FORMAT: u32 = 1;
 
+/// The exit status of a run whose hosts that ran all finished, but which
+/// left hosts out (skipped) and was not given `--allow-skipped` (#362).
+pub(crate) const SKIPPED_STATUS: u8 = 3;
+/// The exit status of a run whose hosts that ran all finished, but which
+/// could not be kept whole with the app's runs (#362).
+pub(crate) const NOT_KEPT_STATUS: u8 = 4;
+
 /// The options of `run` and `backup` besides the limit, as given.
 #[derive(Default)]
 struct Switches {
@@ -60,6 +69,7 @@ struct Switches {
     guarded: bool,
     json: bool,
     plan: bool,
+    allow_skipped: bool,
     expect: Option<String>,
 }
 
@@ -68,6 +78,7 @@ const GUARDED: &str = "--confirm-guarded";
 const JSON: &str = "--json";
 const PLAN: &str = "--plan";
 const EXPECT: &str = "--expect-digest";
+const ALLOW_SKIPPED: &str = "--allow-skipped";
 
 /// `run <workspace> <saved job> [limit] [switches]`.
 pub fn run(args: &[String]) -> Result<(), Failure> {
@@ -129,7 +140,9 @@ fn with_json_errors(
         Ok((done, what)) => report(done, &what, switches),
         Err(failure) => {
             if switches.json {
-                let (Failure::Usage(message) | Failure::Error(message)) = &failure;
+                let (Failure::Usage(message)
+                | Failure::Error(message)
+                | Failure::Incomplete { message, .. }) = &failure;
                 let shown = ErrorShown {
                     format: FORMAT,
                     error: message,
@@ -169,6 +182,7 @@ fn switches(args: &[String]) -> Result<(Vec<String>, Switches), Failure> {
             GUARDED => &mut switches.guarded,
             JSON => &mut switches.json,
             PLAN => &mut switches.plan,
+            ALLOW_SKIPPED => &mut switches.allow_skipped,
             _ => {
                 rest.push(arg.clone());
                 continue;
@@ -292,6 +306,10 @@ struct Summary {
     /// Why the job did not start, if it did not.
     #[serde(rename = "error", skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// Why the kept run is not whole (#362): some of it could not be
+    /// written with the app's runs.
+    #[serde(rename = "unkept", skip_serializing_if = "Option::is_none")]
+    unkept: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -448,6 +466,7 @@ fn unattended(
         ok: false,
         approval: approval_to_print(&store).map(|approval| approval.as_str().to_string()),
         error: None,
+        unkept: None,
     };
 
     let configs = ConfigStore::new(folders.configs.clone());
@@ -499,12 +518,7 @@ fn unattended(
         }
         Err(error) => return Err(Failure::Error(error.to_string())),
     };
-    if let Some(unkept) = &outcome.unkept {
-        eprintln!(
-            "{NAME}: warning: the run {} is not kept whole: {unkept}",
-            outcome.run
-        );
-    }
+    summary.unkept = outcome.unkept;
     let report = outcome.report;
     summary.run = Some(outcome.run);
     summary.ok = !report.hosts.is_empty()
@@ -544,8 +558,30 @@ fn report(done: Done, what: &str, switches: &Switches) -> Result<(), Failure> {
     if let Some(error) = summary.error {
         return Err(Failure::Error(error));
     }
+    if let (Some(unkept), Some(run)) = (&summary.unkept, &summary.run) {
+        let message = format!("the run {run} is not kept whole: {unkept}");
+        if summary.ok {
+            return Err(Failure::Incomplete {
+                status: NOT_KEPT_STATUS,
+                message,
+            });
+        }
+        // A failed host says more: the exit status is 1.
+        eprintln!("{NAME}: warning: {message}");
+    }
     if summary.ok {
-        return Ok(());
+        if summary.skipped.is_empty() || switches.allow_skipped {
+            return Ok(());
+        }
+        let left_out = summary.skipped.len();
+        return Err(Failure::Incomplete {
+            status: SKIPPED_STATUS,
+            message: format!(
+                "{left_out} host{} left out (skipped, the summary says why): \
+                 {ALLOW_SKIPPED} accepts that",
+                if left_out == 1 { " was" } else { "s were" }
+            ),
+        });
     }
     let failed = summary
         .hosts
@@ -687,5 +723,86 @@ fn plural(count: usize) -> &'static str {
         ""
     } else {
         "s"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run whose hosts all finished, as `unattended` sums it up, with
+    /// `skipped` hosts left out and `unkept` as the run store said.
+    fn summary(skipped: usize, unkept: Option<&str>) -> Summary {
+        Summary {
+            format: FORMAT,
+            workspace: WorkspaceShown {
+                root: "ws".into(),
+                id: "id".into(),
+            },
+            job: None,
+            step: JobStep::ConfigBackup,
+            target: JobTarget::Folder {
+                path: String::new(),
+            },
+            digest: "0".repeat(64),
+            run: Some("run-1".into()),
+            hosts: vec![HostShown {
+                id: "r1.yaml".into(),
+                name: "r1".into(),
+                state: HostState::Done,
+                backup: None,
+            }],
+            skipped: (0..skipped)
+                .map(|n| SkippedShown {
+                    id: format!("p{n}.yaml"),
+                    name: format!("p{n}"),
+                    reason: SkipReason::Production,
+                    message: SkipReason::Production.to_string(),
+                })
+                .collect(),
+            git: None,
+            ok: true,
+            approval: None,
+            error: None,
+            unkept: unkept.map(str::to_string),
+        }
+    }
+
+    fn status(summary: Summary, allow_skipped: bool) -> u8 {
+        let switches = Switches {
+            allow_skipped,
+            json: true,
+            ..Switches::default()
+        };
+        match report(Done::Run(summary), "the config backup", &switches) {
+            Ok(()) => 0,
+            Err(Failure::Error(_)) => 1,
+            Err(Failure::Usage(_)) => 2,
+            Err(Failure::Incomplete { status, .. }) => status,
+        }
+    }
+
+    /// The exit statuses of a run whose hosts finished (#362): a run that
+    /// could not be kept whole is 4 whatever `--allow-skipped` says (no
+    /// test can make the run store fail from outside the binary), hosts
+    /// left out 3 unless allowed.
+    #[test]
+    fn an_unkept_run_and_hosts_left_out_have_statuses_of_their_own() {
+        assert_eq!(status(summary(0, None), false), 0);
+        assert_eq!(status(summary(2, None), false), SKIPPED_STATUS);
+        assert_eq!(status(summary(2, None), true), 0);
+        assert_eq!(
+            status(summary(0, Some("disk full")), false),
+            NOT_KEPT_STATUS
+        );
+        assert_eq!(status(summary(2, Some("disk full")), true), NOT_KEPT_STATUS);
+        assert_eq!(
+            status(summary(2, Some("disk full")), false),
+            NOT_KEPT_STATUS
+        );
+        let mut failed = summary(2, Some("disk full"));
+        failed.ok = false;
+        failed.hosts[0].state = HostState::Cancelled;
+        assert_eq!(status(failed, true), 1);
     }
 }

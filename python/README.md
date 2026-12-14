@@ -474,7 +474,13 @@ with enodix.tunnels(ws, filter="Arista", ports=[443]) as opened:
 ```
 
 Errors are `enodix.EnodixError` (`CliNotFound`, `CliFailed` with the
-binary's `status` and `reason`, or `Unreachable`). A binary of another
+binary's `status` and `reason`, or `Unreachable`). `CliFailed.kind` names
+the status: `"failed"` (1), `"usage"` (2), and for `enodix-cli run` and
+`backup` `"skipped"` (3: every host that ran finished, but hosts were left
+out; `--allow-skipped` makes it 0) and `"not_kept"` (4: the run finished but
+could not be kept whole with the app's runs). The statuses are also
+`enodix.EXIT_OK`, `EXIT_FAILED`, `EXIT_USAGE`, `EXIT_SKIPPED` and
+`EXIT_NOT_KEPT`. A binary of another
 version than the package is a `enodix.VersionWarning` (a `UserWarning`),
 given once; silence it with `warnings.filterwarnings("ignore",
 category=enodix.VersionWarning)`.

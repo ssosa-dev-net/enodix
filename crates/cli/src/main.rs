@@ -39,9 +39,11 @@ Usage:
                 [--nautobot] [--site <slug>...] [--role <slug>...] [--tag <slug>...]
                 [--status <name>...] [--folder <path>] [--ca-file <pem file>] [--update]
   {NAME} run <workspace folder> <saved job> [--folder <path> | --filter <name> | --host <id>...]
-                [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]] [--json]
+                [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]]
+                [--allow-skipped] [--json]
   {NAME} backup <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
-                [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]] [--json]
+                [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]]
+                [--allow-skipped] [--json]
   {NAME} clear-keychain --yes
   {NAME} --approval-from-stdin <command> <arguments>
   {NAME} --help | --version
@@ -101,9 +103,19 @@ backup      backs up the configuration of the hosts in the limit (all of
             whose key changed, fails with the reason. --plan only shows what
             would run (each host's lines) and the plan's digest, connecting to
             nothing; --expect-digest <digest> refuses a run whose plan has
-            another (a snippet, the job or the hosts changed): give it to every
-            scheduled run. Exit status 1 when a host failed, nothing could run,
-            the git store failed or the digest differs.
+            another (a snippet, the job, the hosts or how any of them is
+            reached changed): give it to every scheduled run. Exit status:
+              0  every host ran and finished
+              1  a host failed or was cancelled, nothing could run, the git
+                 store failed, the digest differs, or the run was refused
+              2  the command line is not understood
+              3  every host that ran finished, but hosts were left out
+                 (skipped, as the summary says why); --allow-skipped makes
+                 this 0
+              4  every host that ran finished, but the run could not be kept
+                 whole with {PRODUCT}'s runs (not changed by --allow-skipped)
+            The first that applies, in the order 1, 4, 3. --plan exits 0
+            (or 1 when the digest differs).
 clear-keychain
             removes every credential profile and named secret {PRODUCT}
             keeps in the system keychain, of every workspace, and says how
@@ -144,6 +156,10 @@ pub(crate) enum Failure {
     Usage(String),
     /// The command was understood but cannot be done: status 1.
     Error(String),
+    /// `run` or `backup` (#362): every host that ran finished, but hosts
+    /// were left out ([`jobs::SKIPPED_STATUS`]) or the run is not kept
+    /// whole ([`jobs::NOT_KEPT_STATUS`]); the summary was printed.
+    Incomplete { status: u8, message: String },
 }
 
 fn main() -> ExitCode {
@@ -157,6 +173,10 @@ fn main() -> ExitCode {
         Err(Failure::Error(message)) => {
             eprintln!("{NAME}: error: {message}");
             ExitCode::from(1)
+        }
+        Err(Failure::Incomplete { status, message }) => {
+            eprintln!("{NAME}: error: {message}");
+            ExitCode::from(status)
         }
     }
 }

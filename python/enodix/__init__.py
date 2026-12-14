@@ -27,6 +27,11 @@ from os import PathLike, fspath
 from typing import Any, Dict, Iterable, List, Optional, Union
 
 from ._cli import (
+    EXIT_FAILED,
+    EXIT_NOT_KEPT,
+    EXIT_OK,
+    EXIT_SKIPPED,
+    EXIT_USAGE,
     CliFailed,
     CliNotFound,
     EnodixError,
@@ -45,6 +50,11 @@ except ImportError:  # the source tree
     __version__ = "0+source"
 
 __all__ = [
+    "EXIT_FAILED",
+    "EXIT_NOT_KEPT",
+    "EXIT_OK",
+    "EXIT_SKIPPED",
+    "EXIT_USAGE",
     "CliFailed",
     "CliNotFound",
     "Endpoint",

@@ -350,9 +350,18 @@ fn production_hosts_run_only_with_the_production_switch() {
     setup.trust(DEVICE_KEY, &[device.port, production.port]);
     let _app = setup.serve();
 
+    // Hosts left out make a status of their own (#362): a scheduler never
+    // reads a backup that missed hosts as a success.
     let output = setup.run("backup", &["--json"]);
-    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("1 host was left out"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stderr(&output).contains("--allow-skipped"));
     let summary = json(&output);
+    assert_eq!(summary["ok"], true, "{summary:#}");
     let skipped = entry(&summary, "skipped", "Site/p1.yaml");
     assert_eq!(skipped["reason"]["kind"], "production");
     assert!(
@@ -367,6 +376,18 @@ fn production_hosts_run_only_with_the_production_switch() {
     assert_eq!(setup.versions("Site/p1.yaml"), 0);
     // Kept as skipped in the run.
     assert_eq!(setup.runs()[0].skipped.len(), 1);
+
+    // Accepted: status 0, the same summary.
+    let output = setup.run("backup", &["--allow-skipped", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(json(&output)["skipped"].as_array().unwrap().len(), 1);
+    assert_eq!(production.logins(), 0);
+    // A dry run is not a run: it shows the hosts left out, status 0.
+    let output = setup.run("backup", &["--plan"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    // --allow-skipped does not cover a host that failed or nothing to run.
+    let output = setup.run("backup", &["--allow-skipped", "--host", "Site/p1.yaml"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
 
     // As text, with the way to run them.
     let output = setup.run("backup", &["--host", "Site/p1.yaml"]);
@@ -515,7 +536,7 @@ fn the_json_summary_s_fields_are_a_contract() {
     setup.trust(DEVICE_KEY, &[device.port]);
     let _app = setup.serve();
 
-    let output = setup.run("backup", &["--json"]);
+    let output = setup.run("backup", &["--allow-skipped", "--json"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let summary = json(&output);
     assert_eq!(
@@ -788,7 +809,8 @@ fn a_step_s_line_with_a_control_character_is_never_sent_even_unattended() {
             "--json",
         ],
     );
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    // r1 left out: status 3 (#362), whatever r2 did.
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let summary = json(&output);
     left_out(&summary);
     assert_eq!(
@@ -859,6 +881,14 @@ fn what_it_refuses_before_running_anything() {
     usage(&["backup", ws, "extra"], "unexpected argument");
     usage(&["backup", ws, "--json=yes"], "--json takes no value");
     usage(
+        &["backup", ws, "--allow-skipped=yes"],
+        "--allow-skipped takes no value",
+    );
+    usage(
+        &["backup", ws, "--allow-skipped", "--allow-skipped"],
+        "given twice",
+    );
+    usage(
         &["backup", ws, "--production", "--production"],
         "given twice",
     );
@@ -911,6 +941,16 @@ fn the_help_lists_the_commands() {
     );
     assert!(help.contains("backup <workspace folder>"), "{help}");
     assert!(help.contains("--production"), "{help}");
+    // The exit statuses scripts and schedulers tell apart (#362).
+    assert!(help.contains("--allow-skipped"), "{help}");
+    for status in [
+        "0  every host",
+        "1  a host failed",
+        "3  every host",
+        "4  every host",
+    ] {
+        assert!(help.contains(status), "{status}: {help}");
+    }
 }
 
 /// An Ed25519 key that no server here has.

@@ -207,7 +207,13 @@ decided up front:
 it would be sent (guarded ones marked), the hosts left out and why, and the
 plan's **digest**, and connects to nothing (it reads the logins, to know who
 can run). The digest names exactly what would be done: the step, the hosts
-with their addresses, transport, login name and jump hosts, every line,
+with their addresses, and how each is reached and logged in to (SSH,
+telnet or serial; the port; telnet over TLS or in the clear and the
+certificate authorities it trusts; the serial line's speed, bits, parity
+and flow control; every jump host with its address, port, login name and
+kind of login; the proxy or proxy command; the credential profile and
+login name; legacy algorithms and agent forwarding; the connect,
+keepalive, quiet and longest-command times), every line,
 where a file goes or comes from and how an upload is checked, and for a
 file job the file's name, size, time and content (its SHA-256: the run
 refuses to send other bytes, even at the same size and time). It is the same from one run to the next until something changes.
@@ -220,11 +226,18 @@ enodix-cli run C:\Work\inventory "Reset BGP" --confirm-guarded --expect-digest 3
 With `--expect-digest <digest>` the run is refused (exit 1, nothing sent,
 both digests printed) when its plan has another digest: a teammate changed
 the snippet or the saved job in the shared workspace, a host was added to
-the folder, a host's platform changed. Look at it again with `--plan` and
+the folder, a host's platform changed, a host's port, TLS, jump host or
+proxy changed. Look at it again with `--plan` and
 take the new digest if it is what you want. Give `--expect-digest` to every
 scheduled run, so that a change made in the workspace is never sent unseen
 at night; the price is that a host added to a backed-up folder stops the
 backup until you take the new digest.
+
+A new version can change what the digest covers: then every digest taken
+before no longer matches, and each scheduled run is refused (exit 1, both
+digests printed) until you run `--plan` again and give the scheduler the
+new digest. The release after 0.8.1 does so: its digest also covers how
+each host is reached.
 
 ### What it prints
 
@@ -233,10 +246,19 @@ It prints a summary: each host done (for a backup, the version saved or
 prints the same as one JSON document (`format`, `digest`, `run`, `hosts`
 with their `state` and `backup`, `skipped` with their `reason`, `git`,
 `ok`); a failure before the summary is printed as `{"format": 1, "error":
-...}`. It exits with 0 when every host that ran finished, and with 1 when
-one failed (the others still run), when the git store could not take the
-backup, when nothing could run, when the digest differs, or when the job
-could not start; hosts left out do not change it. The whole output of each
+...}`; `ok` is true when every host that ran finished, and `unkept` says
+why the run could not be kept whole, if it could not. The exit status:
+
+| Status | When |
+| --- | --- |
+| 0 | Every host ran and finished |
+| 1 | A host failed or was cancelled (the others still run), the git store could not take the backup, nothing could run, the digest differs, or the job could not start |
+| 2 | The command line is not understood |
+| 3 | Every host that ran finished, but hosts were left out (production hosts, guarded lines, no stored login, a platform not approved...). `--allow-skipped` makes this 0 |
+| 4 | Every host that ran finished, but the run could not be kept whole with the app's runs. `--allow-skipped` does not change it |
+
+The first that applies counts, in the order 1, 4, 3. `--plan` exits with 0,
+or 1 when the digest differs. The whole output of each
 host is in the kept run, in the app, which shows the run as running while
 it runs (it cannot be deleted there meanwhile). Ctrl+C stops it: the hosts
 not finished are cancelled and the kept run says it was interrupted.
@@ -262,7 +284,9 @@ Register-ScheduledTask -TaskName 'enodix nightly backup' -Action $action -Trigge
 ```
 
 The task's last result is the exit status: 0 when every host was backed
-up, 1 when one was not or the plan changed.
+up, 1 when one failed or the plan changed, 3 when hosts were left out (add
+`--allow-skipped` if that is expected, say production hosts you back up
+in another task), 4 when the run could not be kept.
 
 On Linux, with **cron** (`crontab -e`):
 
