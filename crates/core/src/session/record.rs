@@ -53,6 +53,10 @@ pub struct SessionRecord {
     /// the system's ssh client with outdated algorithms (#27). The header
     /// shows it as a marker.
     pub insecure: Option<String>,
+    /// The host's `local_echo` is `on` for a telnet or raw session (#357):
+    /// the session itself shows what is typed, so the header says so.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub local_echo: bool,
 }
 
 impl SessionRecord {
@@ -72,6 +76,7 @@ impl SessionRecord {
             keys: KeyMap::default(),
             role: None,
             insecure: None,
+            local_echo: false,
         }
     }
 
@@ -139,6 +144,8 @@ impl SessionRecord {
             },
             role: workspace.host_role(id),
             insecure: None,
+            local_echo: matches!(transport, Transport::Telnet | Transport::Raw)
+                && resolved.settings.local_echo.value == crate::workspace::LocalEcho::On,
         })
     }
 

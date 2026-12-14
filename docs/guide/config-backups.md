@@ -193,6 +193,22 @@ Only the version files are touched: other files in a history folder stay.
 If a version cannot be deleted, the backup still succeeds and the version
 stays.
 
+These settings live in the workspace, so whoever can change its files (a
+colleague, a `git pull`) could set them. A value deletes nothing on your
+computer until you allow it: the host's settings show "This workspace asks to
+keep only N versions; M ... would be deleted now" under the setting, with
+**Allow on this computer**. The approval is for that workspace and that value
+(or a larger one, which keeps more); a smaller value asks again. Until you
+allow it, backups keep every version, and the backup's line in the job tab
+says why nothing was deleted.
+
+Deleting by days also stops by itself, and the job tab says why, when one pass
+would delete more than half of a host's versions (and more than one), or when
+the newest version is older than the days kept: a computer clock set ahead
+would otherwise delete every version but one. The number of versions kept
+still applies. Such a pass goes ahead once fewer versions would go at once,
+for example after a few more backups.
+
 ## Unchanged devices keep no new version
 
 Before keeping a configuration, enodix compares it with the newest version.

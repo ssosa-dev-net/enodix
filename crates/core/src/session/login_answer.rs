@@ -549,6 +549,59 @@ impl LoginWatch {
     }
 }
 
+/// The longest last line [`SecretQuestion`] keeps: a longer one is no
+/// question, and a device that never ends a line cannot make it grow.
+const MAX_QUESTION_LINE: usize = 1024;
+
+/// Whether the device's last line asks for a password (#357), so that the
+/// session's own echo (telnet's local echo) shows and logs nothing typed
+/// at it. The questions are the login watch's: the password question and
+/// the privilege password question of the host's login answers (their
+/// defaults otherwise), as whole lines, and any line ending in a colon
+/// shortly after `password`, `passphrase` or `passcode`. Stars a device echoes after the question
+/// do not end it.
+pub(super) struct SecretQuestion {
+    questions: Vec<WholeLine>,
+    text: PlainText,
+}
+
+impl SecretQuestion {
+    pub(super) fn new(patterns: Option<&LoginPatterns>) -> Self {
+        let mut questions = vec![
+            WholeLine::new(DEFAULT_PASSWORD_PROMPT, DEFAULT_PASSWORD_PROMPT),
+            WholeLine::new(
+                r"(?i).*\b(password|passphrase|passcode)\b.{0,60}:",
+                DEFAULT_PASSWORD_PROMPT,
+            ),
+        ];
+        if let Some(patterns) = patterns {
+            questions.push(WholeLine::new(&patterns.password, DEFAULT_PASSWORD_PROMPT));
+            if let Some(privilege) = &patterns.privilege_prompt {
+                questions.push(WholeLine::new(privilege, DEFAULT_PASSWORD_PROMPT));
+            }
+        }
+        Self {
+            questions,
+            text: PlainText::new(),
+        }
+    }
+
+    /// The device sent `bytes` (as received).
+    pub(super) fn output(&mut self, bytes: &[u8]) {
+        self.text.push(bytes);
+        if self.text.current_line().len() > MAX_QUESTION_LINE {
+            self.text.clear_line();
+        }
+    }
+
+    /// Whether the last line shown is a password question.
+    pub(super) fn asked(&self) -> bool {
+        let line = self.text.current_line();
+        let line = line.trim_end_matches([' ', '\t', '*']);
+        !line.trim().is_empty() && self.questions.iter().any(|question| question.matches(line))
+    }
+}
+
 /// Resolves at `deadline` (a question's [`LoginWatch::deadline`]); never
 /// without one.
 pub(super) async fn until(deadline: Option<Instant>) {
@@ -582,6 +635,31 @@ mod tests {
     fn settled(watch: &mut LoginWatch, now: Instant) -> Option<String> {
         let (answer, _) = watch.due(now + SETTLE)?;
         Some(String::from_utf8_lossy(&answer.text).into_owned())
+    }
+
+    #[test]
+    fn a_password_question_is_the_last_line_until_the_device_says_more() {
+        let mut question = SecretQuestion::new(None);
+        assert!(!question.asked());
+        for (output, asked) in [
+            ("login: admin\r\n", false),
+            ("Password: ", true),
+            ("***", true),
+            ("\r\nr1> ", false),
+            ("\r\nadmin@10.0.0.1's password:", true),
+            ("\r\n\x1b[1mEnter passphrase for key: \x1b[0m", true),
+            ("\r\nThe password policy changed.\r\n", false),
+            ("r1# ", false),
+        ] {
+            question.output(output.as_bytes());
+            assert_eq!(question.asked(), asked, "{output:?}");
+        }
+        let mut platform = SecretQuestion::new(Some(&LoginPatterns {
+            privilege_prompt: Some("Secret word:".into()),
+            ..LoginPatterns::default()
+        }));
+        platform.output(b"r1> enable\r\nSecret word: ");
+        assert!(platform.asked());
     }
 
     #[test]

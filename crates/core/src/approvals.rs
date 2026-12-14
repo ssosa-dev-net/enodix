@@ -37,6 +37,12 @@
 //! ([`ApprovedAntiIdleText`]: by the SHA-256 of the text, so a changed
 //! text asks again, on every host that names it).
 //!
+//! A seventh: a retention a workspace sets that deletes what this computer
+//! keeps (#357): `backup_keep_versions`, `backup_keep_days` and
+//! `log_keep_days` ([`RetentionKey`]). This computer's own choice is to
+//! keep everything; a workspace may keep more than an approved value, never
+//! less without a new approval, and until then nothing is deleted.
+//!
 //! Neither is used until the user has said so on this computer. A
 //! definition is approved by its [digest](PlatformDefinition::digest), so
 //! any change to it (a command, a pattern, a name) asks again; the same
@@ -174,9 +180,48 @@ pub struct ApprovedAntiIdleText {
     pub text: String,
 }
 
+/// Which retention setting a [`RetentionKey`] approves (#357).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RetentionKind {
+    /// `backup_keep_versions`: how many config versions a host keeps.
+    BackupVersions,
+    /// `backup_keep_days`: how many days a host's config versions are kept.
+    BackupDays,
+    /// `log_keep_days`: how many days a host's session logs are kept.
+    LogDays,
+}
+
+impl RetentionKind {
+    /// The setting's key, as the workspace writes it.
+    pub fn setting(self) -> &'static str {
+        match self {
+            Self::BackupVersions => "backup_keep_versions",
+            Self::BackupDays => "backup_keep_days",
+            Self::LogDays => "log_keep_days",
+        }
+    }
+}
+
+/// A retention the user approved for a workspace (#357): deleting what
+/// this computer keeps down to `value` versions or days. It covers that
+/// value and any larger one (which keeps more), in this workspace (by id)
+/// only: a smaller value, or the same files opened as another workspace,
+/// ask again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionKey {
+    /// The workspace's id (`_workspace.yaml`).
+    pub workspace: String,
+    pub kind: RetentionKind,
+    /// The versions or days kept, at least 1.
+    pub value: u32,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Kept {
+    #[serde(default)]
+    retentions: Vec<RetentionKey>,
     #[serde(default)]
     anti_idle_texts: Vec<ApprovedAntiIdleText>,
     #[serde(default)]
@@ -421,6 +466,62 @@ impl Approvals {
         })
     }
 
+    /// Whether a workspace's retention of `value` versions or days of
+    /// `kind` may delete what this computer keeps (#357): 0 (keep all)
+    /// always may; otherwise only once the user approved that value or a
+    /// smaller one for this workspace. A workspace with no id has no
+    /// approvals.
+    pub fn retention_approved(
+        &self,
+        workspace: Option<&str>,
+        kind: RetentionKind,
+        value: u32,
+    ) -> bool {
+        if value == 0 {
+            return true;
+        }
+        let Some(workspace) = workspace else {
+            return false;
+        };
+        covered(&self.kept(), workspace, kind, value)
+    }
+
+    /// Approves deleting down to `key`'s value from now on (and any larger
+    /// value); 0 approves nothing, as it deletes nothing.
+    pub fn approve_retention(&self, key: RetentionKey) -> io::Result<()> {
+        if key.value == 0 {
+            return Ok(());
+        }
+        self.update(|kept| {
+            if !covered(kept, &key.workspace, key.kind, key.value) {
+                // An approval of a larger value is covered by this one.
+                kept.retentions.retain(|old| {
+                    !(old.workspace == key.workspace
+                        && old.kind == key.kind
+                        && old.value > key.value)
+                });
+                kept.retentions.push(key);
+            }
+        })
+    }
+
+    /// `retention` with what is not approved for `workspace` left out
+    /// (kept for ever): what a backup may delete.
+    pub fn allowed_retention(
+        &self,
+        workspace: &str,
+        retention: crate::configs::Retention,
+    ) -> crate::configs::Retention {
+        let kept = self.kept();
+        let allowed = |kind, value: Option<u32>| {
+            value.filter(|value| covered(&kept, workspace, kind, *value))
+        };
+        crate::configs::Retention {
+            keep_versions: allowed(RetentionKind::BackupVersions, retention.keep_versions),
+            keep_days: allowed(RetentionKind::BackupDays, retention.keep_days),
+        }
+    }
+
     /// Whether backups on login of `key`'s host are approved.
     pub fn login_backup_approved(&self, key: &LoginBackupKey) -> bool {
         self.kept().login_backups.contains(key)
@@ -448,6 +549,12 @@ fn trusted(source: PlatformSource, definition: &PlatformDefinition, kept: &Kept)
     }
     let digest = definition.digest();
     kept.platforms.iter().any(|p| p.digest == digest)
+}
+
+fn covered(kept: &Kept, workspace: &str, kind: RetentionKind, value: u32) -> bool {
+    kept.retentions
+        .iter()
+        .any(|kept| kept.workspace == workspace && kept.kind == kind && kept.value <= value)
 }
 
 fn read(file: &Path) -> io::Result<Kept> {

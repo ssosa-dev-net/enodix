@@ -915,7 +915,7 @@ impl RunRecorder {
                 };
                 written.and(self.save_now_and_then())
             }
-            JobEvent::Backup { host, outcome } => {
+            JobEvent::Backup { host, outcome, .. } => {
                 if let Some(entry) = self.run.hosts.iter_mut().find(|h| &h.id == host) {
                     entry.backup = Some(outcome.clone());
                     self.unsaved = true;

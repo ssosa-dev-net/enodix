@@ -133,8 +133,18 @@ async function openTab(
     nextKeyArmed?: boolean;
     transport?: string;
     onrecorded?: (steps: unknown) => void;
+    /** The record says local echo is on (#357). */
+    localEcho?: boolean;
   } = {},
 ) {
+  const answer = () => {
+    const made = opened(ID);
+    return {
+      ...made,
+      transport: props.transport ?? "ssh",
+      record: { ...made.record, localEcho: props.localEcho },
+    };
+  };
   const open = pending<unknown>();
   let channels: SessionChannels | null = null;
   shell.answer("session_open", (args) => {
@@ -188,7 +198,7 @@ async function openTab(
     terminal: component as unknown as Terminal,
     textarea,
     async answerOpen() {
-      open.resolve({ ...opened(ID), transport: props.transport ?? "ssh" });
+      open.resolve(answer());
       await settle();
     },
     async refuseOpen(reason: string) {
@@ -197,7 +207,7 @@ async function openTab(
     },
     /** The session opened and logged in. */
     async connect() {
-      open.resolve({ ...opened(ID), transport: props.transport ?? "ssh" });
+      open.resolve(answer());
       await settle();
       events.connected();
       await settle();
@@ -3165,4 +3175,20 @@ describe("recording a session", () => {
     await settle();
     expect(marker()).toBeNull();
   });
+});
+
+// Local echo on (#357): the header says the app itself shows what is typed.
+test("the header says when local echo is on", async () => {
+  const echoing = await openTab({ transport: "telnet", localEcho: true });
+  await echoing.connect();
+  const marker = document.querySelector<HTMLElement>("[data-local-echo]");
+  expect(marker?.textContent?.trim()).toBe("Local echo");
+  expect(marker?.title).toContain("password");
+  unmount(component!);
+  component = null;
+  document.body.innerHTML = "";
+
+  const plain = await openTab({ transport: "telnet" });
+  await plain.connect();
+  expect(document.querySelector("[data-local-echo]")).toBeNull();
 });

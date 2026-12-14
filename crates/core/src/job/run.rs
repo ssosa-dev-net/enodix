@@ -169,7 +169,14 @@ pub enum JobEvent {
     Output { host: HostId, text: String },
     /// A config backup kept (or found unchanged) the host's configuration;
     /// the host's [`HostState::Done`] follows.
-    Backup { host: HostId, outcome: SaveOutcome },
+    /// `retention`: why it did not delete all that the host's retention
+    /// asks (#357), if it did not; live only, not kept with the run.
+    Backup {
+        host: HostId,
+        outcome: SaveOutcome,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retention: Option<String>,
+    },
     /// A config backup's run was written to the git store (#163): sent
     /// once, only when a repository is named, before [`JobEvent::Finished`].
     GitStore { outcome: GitOutcome },
@@ -768,6 +775,40 @@ fn login_question(line: &str) -> bool {
         .is_match(line.trim())
 }
 
+/// What a backup says of its host's retention (#357), when it did not
+/// delete all that the workspace asks: a value not approved on this
+/// computer, or deleting by age held.
+fn retention_note(
+    asked: crate::configs::Retention,
+    allowed: crate::configs::Retention,
+    held: Option<&crate::configs::PruneHeld>,
+) -> Option<String> {
+    let mut notes = Vec::new();
+    let plural = |n: u32, one: &str, many: &str| {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {many}")
+        }
+    };
+    if let (Some(versions), None) = (asked.keep_versions, allowed.keep_versions) {
+        notes.push(format!(
+            "The workspace asks to keep only {}: not approved on this computer, so none was deleted (approve it in the host's settings).",
+            plural(versions, "version", "versions")
+        ));
+    }
+    if let (Some(days), None) = (asked.keep_days, allowed.keep_days) {
+        notes.push(format!(
+            "The workspace asks to keep versions only {}: not approved on this computer, so none was deleted by age (approve it in the host's settings).",
+            plural(days, "day", "days")
+        ));
+    }
+    if let Some(held) = held {
+        notes.push(held.explanation());
+    }
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
+
 /// Backs `host` up over a second channel on the connected session `of`
 /// (or, if the device refuses one and the host has a target, a second
 /// connection); keeps the configuration in `configs`' store under its
@@ -779,9 +820,11 @@ pub(super) async fn back_up_on_login(
     configs: (ConfigStore, String),
     command_timeout: Duration,
     logins_as_of: u64,
+    approvals: Approvals,
 ) -> HostResult {
     let options = JobOptions {
         command_timeout,
+        approvals,
         ..JobOptions::default()
     };
     // Nobody follows its events: the outcome is the result.
@@ -1370,12 +1413,23 @@ impl HostRunner {
                 backup.ignored_lines.as_deref(),
             )
             .map_err(|error| format!("the configuration could not be kept: {error}"))?;
-        // The version is kept whatever happens here; a history that cannot
-        // be pruned is only left longer.
-        let _ = store.prune(workspace, &host.id, backup.retention);
+        // Only what the user approved on this computer deletes (#357). The
+        // version is kept whatever happens here; a history that cannot be
+        // pruned is only left longer.
+        let allowed = self
+            .options
+            .approvals
+            .allowed_retention(workspace, backup.retention);
+        let pruned = store.prune(workspace, &host.id, allowed).ok();
+        let retention = retention_note(
+            backup.retention,
+            allowed,
+            pruned.as_ref().and_then(|pruned| pruned.held.as_ref()),
+        );
         let _ = self.events.send(JobEvent::Backup {
             host: self.id.clone(),
             outcome: outcome.clone(),
+            retention,
         });
         self.backup = Some(outcome);
         Ok(())

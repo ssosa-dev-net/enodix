@@ -16,6 +16,7 @@ mod agent;
 mod app;
 mod layouts;
 mod paste;
+mod retention;
 mod sessions;
 mod tftp;
 mod updater;

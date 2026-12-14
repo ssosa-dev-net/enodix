@@ -10,7 +10,9 @@ mod support;
 use std::fs;
 use std::time::Duration;
 
-use enodix_core::approvals::{Approvals, ApproveError, LoginBackupKey, FILE_NAME};
+use enodix_core::approvals::{
+    Approvals, ApproveError, LoginBackupKey, RetentionKey, RetentionKind, FILE_NAME,
+};
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::{CredentialProfile, MemoryStore, Profiles};
 use enodix_core::job::{
@@ -658,4 +660,61 @@ fn approving_what_was_shown_refuses_a_definition_changed_since() {
     let now = reloaded.platform("mine").unwrap().digest();
     approvals.approve_shown(&reloaded, "MINE", &now).unwrap();
     assert!(approvals.platform_approved(&now));
+}
+
+/// A retention approval (#357) is kept in the approvals file, per
+/// workspace and kind; it covers its value and any larger one, and
+/// `allowed_retention` leaves out what it does not cover.
+#[test]
+fn a_retention_approval_is_kept_and_covers_only_as_much_deleting() {
+    let data = TempDir::new().unwrap();
+    let approvals = Approvals::in_data_folder(data.path());
+    let key = |kind, value| RetentionKey {
+        workspace: "ws-1".into(),
+        kind,
+        value,
+    };
+    assert!(approvals.retention_approved(Some("ws-1"), RetentionKind::BackupVersions, 0));
+    assert!(!approvals.retention_approved(Some("ws-1"), RetentionKind::BackupVersions, 5));
+    approvals
+        .approve_retention(key(RetentionKind::BackupVersions, 5))
+        .unwrap();
+
+    // Read again from the file by a new handle.
+    let again = Approvals::in_data_folder(data.path());
+    assert!(again.retention_approved(Some("ws-1"), RetentionKind::BackupVersions, 5));
+    assert!(again.retention_approved(Some("ws-1"), RetentionKind::BackupVersions, 50));
+    assert!(!again.retention_approved(Some("ws-1"), RetentionKind::BackupVersions, 4));
+    assert!(!again.retention_approved(Some("ws-2"), RetentionKind::BackupVersions, 5));
+    assert!(!again.retention_approved(None, RetentionKind::BackupVersions, 5));
+    assert!(!again.retention_approved(Some("ws-1"), RetentionKind::BackupDays, 5));
+    let text = fs::read_to_string(data.path().join(FILE_NAME)).unwrap();
+    assert!(text.contains("\"backupVersions\""), "{text}");
+
+    let asked = enodix_core::configs::Retention::from_settings(3, 30);
+    assert_eq!(
+        again.allowed_retention("ws-1", asked),
+        enodix_core::configs::Retention::from_settings(0, 0)
+    );
+    again
+        .approve_retention(key(RetentionKind::BackupVersions, 2))
+        .unwrap();
+    again
+        .approve_retention(key(RetentionKind::BackupDays, 30))
+        .unwrap();
+    assert_eq!(again.allowed_retention("ws-1", asked), asked);
+    // The approval of 2 replaced that of 5, which it covers.
+    let text = fs::read_to_string(data.path().join(FILE_NAME)).unwrap();
+    assert_eq!(text.matches("backupVersions").count(), 1, "{text}");
+
+    // A file that cannot be read approves nothing and is never overwritten.
+    fs::write(data.path().join(FILE_NAME), "not json").unwrap();
+    assert!(!again.retention_approved(Some("ws-1"), RetentionKind::BackupDays, 30));
+    assert!(again
+        .approve_retention(key(RetentionKind::LogDays, 7))
+        .is_err());
+    assert_eq!(
+        fs::read_to_string(data.path().join(FILE_NAME)).unwrap(),
+        "not json"
+    );
 }

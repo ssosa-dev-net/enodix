@@ -566,6 +566,36 @@ export function approvePlatform(name: string, digest: string) {
   return invoke<void>("platform_approve", { name, digest });
 }
 
+/** Which retention setting a workspace asks to delete by (#357). */
+export type RetentionKind = "backupVersions" | "backupDays" | "logDays";
+
+/**
+ * A retention a host's settings ask for that is not approved on this
+ * computer (#357): until it is, it deletes nothing.
+ */
+export interface RetentionAsk {
+  kind: RetentionKind;
+  /** The setting's key, such as `backup_keep_versions`. */
+  setting: string;
+  value: number;
+  /** How many config versions or log files it would delete now. */
+  wouldDelete: number;
+  /** The question, in the user's words. */
+  question: string;
+}
+
+/** The retentions the open workspace's host `host` asks for that are not
+ * approved on this computer. */
+export function retentionAsks(host: string) {
+  return invoke<RetentionAsk[]>("retention_asks", { host });
+}
+
+/** Approves the open workspace's retention of `value` of `kind` on this
+ * computer, as the user was asked. */
+export function approveRetention(kind: RetentionKind, value: number) {
+  return invoke<void>("retention_approve", { kind, value });
+}
+
 /** A platform definition as the workspace lists it. */
 export interface ListedPlatform {
   definition: PlatformDefinition;

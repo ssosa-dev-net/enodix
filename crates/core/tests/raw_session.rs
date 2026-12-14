@@ -10,10 +10,11 @@ use std::fs;
 use std::time::Duration;
 
 use enodix_core::credentials::{HostLogin, MemoryStore, Profiles};
+use enodix_core::logging::LogFolder;
 use enodix_core::session::{
     CloseReason, HostWay, LineOptions, ModemProtocol, SessionEvents, SessionId, SessionManager,
-    SessionState, SessionTarget, TerminalSize, TransferAction, TransferError, TransferRequest,
-    TransferTimeouts, Transport,
+    SessionRecord, SessionState, SessionTarget, TerminalSize, TransferAction, TransferError,
+    TransferRequest, TransferTimeouts, Transport,
 };
 use enodix_core::workspace::{EnterSends, HostId, LocalEcho, Workspace};
 use support::raw::{RawDevice, DO, ECHO, IAC, WILL};
@@ -153,6 +154,68 @@ async fn a_raw_session_echoes_nothing_by_itself_and_everything_when_local_echo_i
         raw_session(b"> ", line(EnterSends::Cr, LocalEcho::On)).await;
     manager.write(id, b"ab\r".to_vec()).unwrap();
     assert_eq!(output_ending_with(&mut events, b"ab\r\n").await, b"ab\r\n");
+}
+
+/// With local echo on (#357), what is typed while the device's last line
+/// is a password question is not echoed, so it is neither on screen nor in
+/// the log; once the device says more, typing shows again.
+#[tokio::test]
+async fn local_echo_shows_and_logs_nothing_typed_at_a_password_question() {
+    for raw in [true, false] {
+        let device = RawDevice::sending(vec![
+            (Duration::ZERO, b"Username: admin\r\nPassword: ".to_vec()),
+            (Duration::from_secs(2), b"\r\nr1> ".to_vec()),
+        ])
+        .await;
+        let manager = support::manager();
+        let logs = TempDir::new().unwrap();
+        let mut target = device.telnet_target();
+        target.line = line(EnterSends::Cr, LocalEcho::On);
+        let target = if raw {
+            SessionTarget::Raw(target)
+        } else {
+            SessionTarget::Telnet(target)
+        };
+        let (id, mut events) = manager.open_logged(
+            target,
+            SIZE,
+            Some(LogFolder::new(logs.path()).quick_log("device")),
+        );
+        assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+        assert_eq!(next_state(&mut events).await, SessionState::Connected);
+        output_ending_with(&mut events, b"Password: ").await;
+
+        manager.write(id, b"hunter2\r".to_vec()).unwrap();
+        let shown = output_ending_with(&mut events, b"r1> ").await;
+        assert!(
+            !shown.windows(7).any(|seen| seen == b"hunter2"),
+            "the password was echoed: {:?}",
+            String::from_utf8_lossy(&shown)
+        );
+        // Typed to the device all the same (telnet sends CR NUL for Enter).
+        assert!(
+            device
+                .received()
+                .windows(8)
+                .any(|sent| sent == b"hunter2\r"),
+            "raw: {raw}"
+        );
+        manager.write(id, b"show\r".to_vec()).unwrap();
+        output_ending_with(&mut events, b"show\r\n").await;
+
+        manager.close(id).unwrap();
+        while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
+        let folder = LogFolder::new(logs.path()).quick_log("device").folder();
+        let mut logged = String::new();
+        for entry in fs::read_dir(folder).unwrap() {
+            logged.push_str(&fs::read_to_string(entry.unwrap().path()).unwrap());
+        }
+        assert!(logged.contains("show"), "{logged}");
+        assert!(
+            !logged.contains("hunter2"),
+            "the password was logged: {logged}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -378,4 +441,28 @@ async fn a_raw_session_to_a_telnet_device_logs_in_with_enter_as_the_interface_se
     }
     manager.write(id, b"\r".to_vec()).unwrap();
     output_ending_with(&mut events, support::telnet::PASSWORD_PROMPT).await;
+}
+
+/// The header says when the session itself echoes what is typed (#357):
+/// a telnet or raw host with `local_echo: on`, never SSH or `auto`.
+#[test]
+fn a_session_record_says_when_local_echo_is_on() {
+    let (_temp, workspace) = workspace(&[
+        (
+            "echo.yaml",
+            "address: 10.0.0.1\nprotocol: telnet\nlocal_echo: on\n".into(),
+        ),
+        ("auto.yaml", "address: 10.0.0.2\nprotocol: telnet\n".into()),
+    ]);
+    let record = |id: &str, transport| {
+        SessionRecord::for_host(&workspace, &HostId::new(id), transport, "x", "x").unwrap()
+    };
+    assert!(record("echo.yaml", Transport::Telnet).local_echo);
+    assert!(record("echo.yaml", Transport::Raw).local_echo);
+    assert!(!record("echo.yaml", Transport::Ssh).local_echo);
+    assert!(!record("auto.yaml", Transport::Telnet).local_echo);
+    let json = serde_json::to_value(record("echo.yaml", Transport::Telnet)).unwrap();
+    assert_eq!(json["localEcho"], true);
+    let json = serde_json::to_value(record("auto.yaml", Transport::Telnet)).unwrap();
+    assert!(json.get("localEcho").is_none());
 }

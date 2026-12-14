@@ -273,3 +273,72 @@ test("a proxy put in front of a saved login is said as the core says it", () => 
     "the proxy login corp-proxy went to the proxy socks5://proxy:1080 and would now go to the proxy socks5://evil:1080",
   );
 });
+
+// A workspace's retention (#357): a value not approved on this computer is
+// asked about under its setting, with what it would delete; allowing it
+// approves that value and the question goes.
+test("a retention the workspace asks for is asked about until allowed", async () => {
+  document.body.innerHTML = "";
+  const shell = fakeShell();
+  shell.answer("serial_ports", () => []);
+  let approved = false;
+  shell.answer("retention_asks", () =>
+    approved
+      ? []
+      : [
+          {
+            kind: "backupVersions",
+            setting: "backup_keep_versions",
+            value: 1,
+            wouldDelete: 4,
+            question:
+              "This workspace asks to keep only 1 version of this host's configuration; 4 versions kept on this computer would be deleted now. Nothing is deleted until you allow it here.",
+          },
+        ],
+  );
+  shell.answer("retention_approve", () => {
+    approved = true;
+  });
+  const target = document.body.appendChild(document.createElement("div"));
+  component = mount(SettingsPanel, {
+    target,
+    props: {
+      item: { kind: "host", id: "Site/r1.yaml" },
+      // Inherited, yet shown: the question is not folded away.
+      settings: own({}),
+      effective: effective({
+        backup_keep_versions: {
+          value: 1,
+          origin: { kind: "folder", path: "Site" },
+        },
+      }),
+      hostIds: [],
+      part: "connection",
+      onchange: async () => {},
+    },
+  });
+  flushSync();
+  await settle();
+  flushSync();
+  const ask = document.querySelector<HTMLElement>(
+    "[data-retention-ask=backup_keep_versions]",
+  );
+  expect(ask?.dataset.wouldDelete).toBe("4");
+  expect(text("[data-retention-ask]")).toContain("keep only 1 version");
+  expect(shell.called("retention_asks")[0].args).toEqual({
+    host: "Site/r1.yaml",
+  });
+
+  document
+    .querySelector<HTMLButtonElement>(
+      "[data-retention-allow=backup_keep_versions]",
+    )!
+    .click();
+  await settle();
+  flushSync();
+  expect(shell.called("retention_approve")[0].args).toEqual({
+    kind: "backupVersions",
+    value: 1,
+  });
+  expect(document.querySelector("[data-retention-ask]")).toBeNull();
+});

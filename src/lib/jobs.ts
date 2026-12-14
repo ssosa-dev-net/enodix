@@ -449,7 +449,13 @@ export function gitOutcomeText(outcome: GitOutcome): string {
 export type JobEvent =
   | { kind: "state"; host: string; state: HostState }
   | { kind: "output"; host: string; text: string }
-  | { kind: "backup"; host: string; outcome: SaveOutcome }
+  | {
+      kind: "backup";
+      host: string;
+      outcome: SaveOutcome;
+      /** Why it did not delete all the host's retention asks (#357). */
+      retention?: string;
+    }
   | { kind: "gitStore"; outcome: GitOutcome }
   | { kind: "progress"; host: string; done: number; total: number | null }
   | { kind: "finished"; hosts: HostResult[]; file?: SentFile };
