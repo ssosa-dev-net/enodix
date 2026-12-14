@@ -9877,6 +9877,35 @@ async function jobs({
   const exists = (selector) =>
     evaluate(`!!document.querySelector(${json(selector)})`);
   const clickOn = (selector) => mouseClick(evaluate, selector);
+  // Hosts written outside the app are new to this computer: their stored
+  // logins wait for a yes (#343), given here in the bottom card, every
+  // profile's group in turn, before a job plans them.
+  const sendWaitingLogins = async (what) => {
+    const accept = "[data-logins-waiting-accept]";
+    // The card follows the reload that read the files: a moment.
+    const deadline = Date.now() + 10_000;
+    while (!(await exists("[data-logins-waiting]"))) {
+      if (Date.now() > deadline) return;
+      await sleep(100);
+    }
+    if (!(await exists(accept))) {
+      await clickOn("[data-logins-waiting-action=review]");
+    }
+    await until(`${what}' logins listed`, () => exists(accept));
+    while (await exists(accept)) {
+      const before = await evaluate(
+        `document.querySelectorAll(${JSON.stringify(accept)}).length`,
+      );
+      await clickOn(accept);
+      await until(
+        `${what}' logins sent`,
+        async () =>
+          (await evaluate(
+            `document.querySelectorAll(${JSON.stringify(accept)}).length`,
+          )) < before,
+      );
+    }
+  };
   const dialog = JOB_TAB;
   const atStep = (name) => exists(`${dialog}[data-step=${name}]`);
   const profilesDialog = CREDENTIALS;
@@ -10112,24 +10141,7 @@ async function jobs({
     await until("the TelnetJobs folder in the tree", () => exists(telnetRow));
     // Written outside the app, they are hosts this computer has not seen:
     // their stored login waits for a yes (#343), given in the bottom card.
-    const accept = '[data-logins-waiting-accept="jobs-login"]';
-    await until("the TelnetJobs logins waiting in the bottom card", () =>
-      exists("[data-logins-waiting]"),
-    );
-    if (!(await exists(accept))) {
-      await clickOn("[data-logins-waiting-action=review]");
-    }
-    await until("the jobs-login group in the bottom card", () =>
-      exists(accept),
-    );
-    await clickOn(accept);
-    await until(
-      "the jobs-login logins sent",
-      async () => !(await exists(accept)),
-    );
-    if (await exists("[data-logins-waiting]")) {
-      await clickOn("[data-logins-waiting-action=dismiss]");
-    }
+    await sendWaitingLogins("the TelnetJobs hosts");
     await clickOn(telnetRow);
     await showDetails(evaluate);
     await until("the TelnetJobs folder's side panel", () =>
@@ -10684,6 +10696,7 @@ async function jobs({
     const backupHost = "Jobs/jobs-b1.yaml";
     const backupRow = `nav [data-host="${backupHost}"]`;
     await until("jobs-b1 in the tree", () => exists(backupRow));
+    await sendWaitingLogins("jobs-b1");
     await clickOn(backupRow);
     await showDetails(evaluate);
     await until("jobs-b1's side panel", () => exists(".side [data-menu-run]"));
