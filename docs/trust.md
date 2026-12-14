@@ -17,8 +17,8 @@ name](#the-move-from-the-former-name).
 
 ## In short
 
-- Logins are kept in Windows Credential Manager, or, if you turn it on, in
-  the app's own vault: one file encrypted with a key made from your master
+- Logins are kept in Windows Credential Manager (on Linux, the Secret
+  Service of your desktop), or, if you turn it on, in the app's own vault: one file encrypted with a key made from your master
   password. Workspace files never hold a password, only the name of a
   credential profile.
 - Session logs, job results, config backups, the workspace, known host keys
@@ -46,8 +46,11 @@ name](#the-move-from-the-former-name).
   otherwise. Nothing in a workspace or a job can start it.
 - There is no telemetry, no account, no cloud service and no crash
   reporting.
-- The app trusts every program that runs under your Windows account, as an
-  SSH agent does. It does not protect you from malware running as you.
+- The app cannot keep your logins from a program that runs as you: with
+  the vault off it can read them from Credential Manager (or the Secret
+  Service) itself, and it can drive the app's window. A program outside a
+  script job that asks the app for a login gets nothing until you say yes
+  in the window. The app does not protect you from malware running as you.
 
 ## Where logins are kept
 
@@ -120,7 +123,7 @@ over the session's D-Bus. Each profile and each named secret is one item in
 your default keyring (normally the login keyring, unlocked when you log
 in), with the same name as on Windows in its `username` attribute, the part
 before the first `:` (`<identifier>` or `<identifier>.secret`) in its
-`service` attribute, `application` naming the app, and the same JSON as
+`service` attribute, `application` set to `enodix-core`, and the same JSON as
 its secret. Seahorse ("Passwords and Keys") lists them. An item another
 program wrote with the same `service` and `username` but its own
 `application` is never read, changed or removed; an item written by an
@@ -133,8 +136,10 @@ The app starts looking for the Secret Service at start, beside the window
 (which never waits for it), and waits at most 5 seconds for an answer the
 first time credentials are needed. If none answers (a headless or SSH session, WSL,
 a desktop without a keyring) or it has no default keyring to write to, the
-app has no keychain: the Credentials view says so and why, and the vault is
-the only store. `enodix-cli` looks for it the same way, so
+app has no keychain for now: the Credentials view says so and why, and the
+vault is the only store. It looks again when you open the Credentials view,
+and when credentials are next needed (at most every 30 seconds), so a
+keyring that starts after the app is used without a restart. `enodix-cli` looks for it the same way, so
 run over SSH it may find no keychain where the app, on the desktop, has
 one: it then says so instead of reading nothing silently.
 
@@ -146,12 +151,14 @@ written meanwhile. Every call to the Secret Service is bounded (15 seconds
 at most), and the Credentials view makes them away from the window, so a
 Secret Service that hangs never freezes it.
 
-`enodix-cli clear-keychain` removes every entry named `<identifier>:*`
-or `<identifier>.secret:*` (on Linux, every item of those services), and
+`enodix-cli clear-keychain --yes` removes every entry named `<identifier>:*`
+or `<identifier>.secret:*` (on Linux, every item of those services that the
+app wrote), and
 those of the former names, `dev.enodix.app`
 (up to 0.8.1) and the `dev.enodix` of test builds that were never
 released, named the same way; the uninstaller runs it when you tick its
-data box.
+data box. Without `--yes` it only says how many entries it would remove,
+and removes nothing.
 
 ### The move from the former name
 
@@ -185,9 +192,10 @@ name, so the saved logins and the data stay together.
 Nothing is ever written over. Every rename fails rather than replace a
 file or folder that is there; a name found under both names (an older
 version run on the old folders during the move) is kept in both, the app
-says so, and which one to keep is yours. If both names hold data before a
-move starts, the oldest released name's data is moved and the other is
-left as it is and reported, never merged.
+says so, and which one to keep is yours. If the new folders already hold
+data, nothing is moved: the app uses them and names the old folders, never
+merging them. If both former names hold data, `dev.enodix.app`'s is moved
+and the other is left as it is and reported.
 
 A data folder that is itself a link (a junction or a symbolic link: data
 kept on another drive) is not moved: the app goes on using it where it
@@ -211,8 +219,11 @@ name.
 profile and secret out of Credential Manager into one file,
 `<data folder>\credentials.vault`, and deletes them from Credential
 Manager once the file has been read back and compared; then it lists
-Credential Manager again, and if anything is still there it says so and
-does not turn the vault on. If the app stops between writing the file and
+Credential Manager again, and if anything is still there it puts back what
+it removed, says so and does not turn the vault on. If it cannot put them
+back, the vault stays on with everything in it, the app says that some
+entries are still in Credential Manager too, and the next unlock takes
+those into the vault. If the app stops between writing the file and
 deleting the entries (a crash, a power cut), the copies left in Credential
 Manager are taken into the vault and deleted the next time you unlock it.
 While that file exists the vault is the only store; turning the vault off
@@ -439,7 +450,9 @@ program of the Python environment stays one), then a file `.private` in
 the data folder records that it was done, so later starts do not walk a
 large log tree again. Nothing is ever changed through a link: a link in the
 data folder is neither changed nor followed, and what it points to is left
-as it is. A file another user owns is left as it is too.
+as it is. A file another user owns is left as it is too. A data folder that
+is itself a link to another folder is not changed either; if others can
+open the folder it points to, the app says so at every start.
 
 On Windows the folders are left as they are: `%APPDATA%` and
 `%LOCALAPPDATA%` are in your profile, which other users cannot read
@@ -461,8 +474,14 @@ readable by anyone who can read your files:
 | Trusted host keys                         | `<data folder>\known_hosts`                           | No (public keys)                        |
 | The lock that saves of trusted keys take  | `<data folder>\known_hosts.lock`                      | No (it holds nothing)                   |
 | Trusted TLS certificates (telnet over TLS) | `<data folder>\known_certificates` and its `.lock`   | No (fingerprints)                       |
-| A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder, removed when the tab's session ends (one a crash left is removed by the next tab after ten minutes) | No (public keys)          |
-| Where each host's login last went, approved folders | `<data folder>\login-places.json`          | No (addresses and folders)              |
+| A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder (on Linux in `$XDG_RUNTIME_DIR`, else `~/.cache`), removed when the tab's session ends (one a crash left is removed by the next tab after ten minutes) | No (public keys)          |
+| Where each host's login last went, what each host was when first seen, approved folders, the secrets marked as proxy logins | `<data folder>\login-places.json` | No (addresses, folders, secret names) |
+| Approvals you gave on this computer (platform definitions, backup on login, agent and remote forwards, and the like) | `<data folder>\approvals.json`, `agent_forwarding.json`, `remote_forwards.json` | No |
+| The vault's record (which vault file was last seen) | `<data folder>\vault-record`            | No (it holds no secret)                 |
+| Saved tab layouts                         | `<data folder>\layouts.json`                          | No                                      |
+| The day's record of jobs, steps and confirmed pastes ("Today") | `<local folder>\jobs\.activity`   | No (counts and digests, not the text)   |
+| Files opened from a device in the Files tab's editor | `<local folder>\edit`, removed at a later start | No                         |
+| The config git store, if you turn it on   | the folder you chose                                  | No (secrets masked by default)          |
 | Preferences, the list of workspaces       | `<data folder>\preferences.yaml`, `state.yaml`        | No                                      |
 | The Python environment and its choice     | `<local folder>\python`, `<data folder>\python.yaml`  | No                                      |
 | Files you download from devices           | where you save them                                   | No                                      |
@@ -475,9 +494,9 @@ is not planned: leave that to the disk's own encryption. A password you type
 at a device's prompt is not shown on screen by the device, so it is not in
 the log.
 
-Telnet sends everything, passwords included, in the clear; a telnet
-session is marked unencrypted in its header, unless the host has **Telnet
-over TLS** on (see below).
+Telnet and raw TCP send everything, passwords included, in the clear. Such
+a session is marked unencrypted in its header (and a telnet host in a job's
+pre-flight), unless the host has **Telnet over TLS** on (see below).
 
 ### Telnet over TLS
 
@@ -620,7 +639,8 @@ The app, not the script, decides what the agent gives out:
   of the open workspace. What started it is shown for your information
   only: on Windows a program can name any other program of yours as the
   parent of a process it starts, so the app decides nothing on it.
-- What a yes covers: a secret. With the yes, the app hands the asking
+- What a yes covers. A yes is proven by a secret, not by who started the
+  program: with the yes, the app hands the asking
   program a random approval, and whoever shows it later is answered with
   no question, for what a yes gives and no more: the workspace the yes was
   given in, while it is open. It holds until you take it back
@@ -690,8 +710,15 @@ What the question cannot stop:
   The app's own `enodix-cli` does it when it finds no app to ask, for
   example `ENODIX_DATA_DIR=<an empty folder> enodix-cli credentials
   <workspace> <host>`, with no question. So the question is a real barrier
-  only with the vault on, and unlocked only in the app; on Linux the vault
-  is the only store, so there it always is.
+  only with the vault on, and unlocked only in the app. On Linux the same
+  holds for the Secret Service: while your keyring is unlocked, any
+  program running as you can ask it for them.
+
+A stored login that waits for your yes in the app (its host moved to
+another address, port or way of logging in, names another profile, or this
+computer has not seen its host file) is not handed to a script: it is
+refused with the reason until you accept it in the app or with
+`enodix-cli logins accept`.
 
 A script's own connections check the device's host key against the keys
 the app trusts when the Python package sets them up: through a tunnel, and
@@ -710,11 +737,17 @@ remember its key, before a script logs in to it.
 
 ## The paste question
 
-A paste with a line break asks first where the rules say so, always on a
-production host. The app's core plans each paste with its own record of the
+A paste with a line break asks first where the rules say so: always on a
+production host (one line with its Enter too), and in a multi-send group of
+two or more sessions. A paste that holds control or invisible characters
+asks on every host, with them shown as marks. A line that runs a command
+the command guard knows (`reload`, `write erase`) asks and is named: always
+on production, elsewhere unless you turn that off. A paste the host's
+encoding cannot hold is refused. The app's core plans each paste with its own record of the
 host and checks every pasted line against that plan: a pasted line it did
 not plan, one sent before the yes, one for another session, or one after the
-session reconnected or its host was marked production, is not sent. This
+session reconnected or its host was marked production, or for a multi-send
+group that has changed since, is not sent. This
 guards against a fault in the window. It does not guard against a program
 that has taken over the window (a page running code it should not): the
 window draws the question and passes on the yes, and a window can type a
@@ -728,28 +761,32 @@ with other text, at most 1024 bytes at once).
 | -------------------------------------- | --------------------------------------------------------------------- | -------------------------------------------------------------- |
 | The update check                       | The app at start, if **Check for a new version at start** is on; you, with **Check now** | The release server's `latest.json`  |
 | Installing an update                   | You, with **Install and restart**                                     | The release server                                             |
-| An SSH or telnet session (telnet over TLS too) | You                                                           | The host's address and port                                    |
+| An SSH, telnet or raw TCP session (telnet over TLS too) | You                                                  | The host's address and port                                    |
 | A jump host                            | You, by opening a session through it                                  | Each jump host in turn; the device through the last one        |
 | A proxy (a host's `proxy` setting)     | You, by opening a session, a Files tab, a job or a tunnel to a host that sets it | The proxy, which connects onwards to the host (or its first jump host) |
 | A proxy command (`proxy_command`)      | You, by opening a session, a Files tab, a job or a tunnel to a host that sets it, once you approved the command on this computer | Wherever the program you approved connects (it runs as you) |
 | Back up on login                       | You, by logging in to a host that has it                              | The same device (a second channel or connection)               |
 | A Files tab, a file job                | You                                                                   | The host over SSH (SFTP, or SCP)                               |
 | A job (snippet, config backup)         | You, with **Start**                                                   | Each host of the job                                           |
+| A saved job or backup without the window | You, with `enodix-cli run` or `backup`, or a scheduled task you set up | Each host of the job                                         |
+| NetBox or Nautobot sync                | You, with `enodix-cli netbox preview` or `apply`                      | The address you give (HTTPS; plain HTTP only to this computer), with the API token from a named secret; it only reads |
 | A script job, **Fill in from devices** | You, with **Start**                                                   | Whatever the script connects to (your code)                    |
-| A tunnel for a script                  | A script, through `enodix-cli tunnel`                                | Listens on `127.0.0.1`; reaches the device through the jump hosts |
+| A tunnel for a script                  | A script, through `enodix-cli tunnel`                                | Listens on `127.0.0.1`; reaches the device through the jump hosts, proxy or proxy command |
 | A system ssh tab behind jump hosts     | You, with **Open with the system ssh**                                | Each jump host in turn; a port on `127.0.0.1` that takes one connection, to the device through the last one |
-| A port forward                         | You, by opening a session to a host that sets `forwards`             | Listens on `127.0.0.1` (or `::1`) only; reaches what the device reaches |
+| A port forward                         | You, by opening a session to a host that sets `forwards`             | Listens on a loopback address only (`127.0.0.1` unless it names another); reaches what the device reaches |
+| Agent forwarding                       | You, with a host whose agent forwarding is on, once approved          | The device can ask your SSH agent to sign through the session   |
 | A remote port forward (`R`)            | You, by approving it in the session's pane (for the session, or always) | The device listens; each connection it takes reaches the service the forward names, as this computer reaches it |
 | The TFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (UDP, port 69 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address** |
 | The Python setup                       | You, after confirming its list                                        | The package index, only for libraries you ticked               |
 | A web link, a release's page           | You, with a click                                                     | Your web browser opens it, not the app                         |
-| The SSH agent                          | You, with a profile that uses it                                      | The agent on this computer (a pipe, not the network)           |
-| Serial                                 | You                                                                   | The COM port, not the network                                  |
+| The SSH agent                          | You, with a profile that uses it                                      | The agent on this computer (a pipe or local socket, not the network) |
+| Serial                                 | You                                                                   | The serial port (`COM3`, `/dev/ttyUSB0`), not the network      |
 
-Names (a host's address written as a name) are looked up through the
-system's resolver when a connection is made, except behind a proxy: then
-only the proxy's own name is looked up here, and the host's name is sent
-to the proxy for it to look up.
+Only the name of the first machine this computer connects to (the host,
+its first jump host, or the proxy) is looked up here, through the system's
+resolver, when a connection is made. A jump host looks up the next hop's
+name itself, a proxy is sent the host's name to look up, and a proxy
+command gets it as `%h`.
 
 ### Proxies
 
@@ -793,10 +830,12 @@ A workspace's writer chooses the proxy and names the secret, so:
   its choosing. The mark is kept on this computer (in the app's data
   folder, beside where logins went), never in the workspace; deleting the
   secret removes it, and a secret given the same name later is not marked.
-  Mark a secret only if it was made to log in to a proxy. On a computer
-  without the app, `enodix-cli proxy-login mark` marks it after showing
+  Mark a secret only if it was made to log in to a proxy. When the app is
+  not running, `enodix-cli proxy-login mark` marks it after showing
   the hosts and proxies that name it and asking on the terminal (with
-  nobody to ask, only with `--yes` and the secret's name).
+  nobody to ask, only with `--yes` and the secret's name). It works only
+  for a workspace folder approved on this computer, and never from a
+  script job.
 - **A proxy login's first use at a proxy waits for your yes**, in the pane
   or in the bottom notice's "The proxy login …" group, naming the proxy.
   It is then remembered by its secret's name with that proxy: sent to
@@ -928,10 +967,11 @@ anything. So:
   agent) and the rest of your environment variables included.
 - **The system ssh tab never gets one.** OpenSSH runs `ProxyCommand`
   through your shell, which would undo the point above, so a host with a
-  proxy command and no jump host is refused to the system ssh tab. Behind
-  a jump host, the app reaches the first jump host through the command
-  itself (after the same approval) and the system ssh client only through
-  the app's tunnel.
+  proxy command and no jump host is refused to the system ssh tab (so is
+  one with a `proxy` setting and no jump host). Behind a jump host, the app
+  reaches the first jump host through the command or the proxy itself
+  (after the same approval) and the system ssh client only through the
+  app's tunnel.
 - **It ends with what it carries.** The program runs with no console
   window, and it and everything it started are ended when the session, the
   Files tab or the tunnel ends, when the connect timeout passes, or when it
@@ -955,9 +995,10 @@ the release server's `latest.json`, with `Accept: application/json` and no
 other header of the app's: no user agent, no cookie, no identifier, nothing
 about you, your computer or your inventory. The server sees what any
 connection shows: your public address and the time. It goes through the
-system's proxy, if one is set, and Windows checks the server's certificate
-against its own certificate store (Windows may fetch the certificate's
-revocation status from its issuer to do so).
+system's proxy, if one is set, and the server's certificate is checked
+against the system's store (on Windows its certificate store, which may
+fetch the certificate's revocation status from its issuer; on Linux the
+system's certificate authorities).
 
 - It runs once at start, and only if **Check for a new version at start**
   is on (Preferences; kept as `check_for_updates` in `preferences.yaml`).
@@ -967,7 +1008,8 @@ revocation status from its issuer to do so).
   (`https://github.com/ssosa-dev-net/enodix/releases/latest/download/latest.json`).
   Development builds and the unsigned pre-releases 0.1.0 to 0.5.0 have none
   and check nothing, unless the environment variable `ENODIX_UPDATE_ENDPOINT`
-  names one (the tests use it). That address must be HTTPS, or plain HTTP to
+  names one (the tests use it); set when a release runs, it replaces the
+  release's own address too. That address must be HTTPS, or plain HTTP to
   this computer.
 - Nothing is downloaded until you click **Install and restart**, and only
   an installed copy offers that. The updater then fetches `latest.json`
@@ -987,7 +1029,7 @@ revocation status from its issuer to do so).
 ### Tunnels for scripts
 
 `enodix-cli tunnel` (which the Python package and its Nornir plugin start
-for hosts behind jump hosts) listens on `127.0.0.1` only, on a port the
+for hosts behind jump hosts, a proxy or a proxy command) listens on `127.0.0.1` only, on a port the
 system picks, one per host and per device port the script names. It
 connects to the jump hosts first and to the device only when a program
 connects to its port. While it runs, **any program on this computer can
@@ -1008,7 +1050,8 @@ to the device. The port stays held until that connection ends (on Windows
 exclusively), so no other program can bind it and stand in for the device. The client connects there and checks the device's key (not
 one for `127.0.0.1`). When the app has no key for the device yet, the key
 fetch gets a port of its own the same way, so a tab uses at most two ports,
-each for a moment. **Another program on this computer that connected to the
+each open to a first connection only for a moment and then held until
+that connection ends. **Another program on this computer that connected to the
 port first**, of your account or another, would get that one connection to
 the device's SSH port instead of the client, as if from the last jump host:
 it skips the jump hosts' logins (the app did them), not the device's own,
@@ -1021,7 +1064,8 @@ tab's session ends, and so do the connections to the jump hosts.
 
 A host's `forwards` (in the workspace files) open with each SSH session to it
 and close when it ends; **Stop** in the header's **Forwarding** list closes one
-sooner. Each listens on `127.0.0.1` (or `::1`) only: a forward in the
+sooner. Each listens on a loopback address only (`127.0.0.1` unless the
+forward names another address of 127.0.0.0/8, or `::1`): a forward in the
 workspace that names any other address, `*` included, is refused as a problem
 of its file, so a shared workspace cannot open this computer's ports to the
 network. Nothing reaches
@@ -1110,8 +1154,9 @@ then:
   at most), a device that stops answering after a minute at most and any
   transfer after an hour, holds one block per transfer
   (8192 bytes at most) and keeps the last 500 lines of its log;
-- logs every request in its panel (but those from addresses not allowed,
-  above): the address and port, the file, and what came of it. The log
+- logs every request in its panel (but those it drops: from addresses not
+  allowed, above, or past the rate limits, only the first of each 10
+  seconds is logged and the rest are counted): the address and port, the file, and what came of it. The log
   is kept in memory only, and goes with the app.
 
 TFTP has no login and no encryption: anyone on the network path sees the
@@ -1296,14 +1341,18 @@ downloads nothing and does not start without WebView2.
 
 Python is optional, and nothing is installed before you confirm the
 setup's list. The app's own package comes from the wheel shipped beside the
-app, installed with `pip --no-index` (no network). Only libraries you tick
-(Nornir, Netmiko, scrapli, NAPALM) come from the package index, through
-`pip` with your `pip` configuration (its index, its proxy). Choosing your
-own interpreter installs nothing.
+app, installed with `pip --no-index` (no network). Only the libraries you
+tick (Nornir, Netmiko, scrapli, NAPALM), with Nornir's plugin for each and
+what they need, come from the package index, through `pip` with your `pip`
+configuration (its index, its proxy). They are installed at the versions
+the app was tested with (`python/constraints.txt`, shipped with it), from
+ready-made packages only, except pyeapi (NAPALM's), which pip builds from
+its source package. Choosing your own interpreter installs nothing.
 
 The check of an interpreter and every step of the setup run in a new,
-empty folder of their own that only you can write, removed when the step
-ends; never in the system's temp folder, which on Linux every user of the
+empty folder of their own, made inside the temp folder with a random name
+(on Linux only you can write it; on Windows it has your temp folder's
+access list), removed when the step ends; never in the temp folder itself, which on Linux every user of the
 computer shares (Python imports from the folder it runs in first). The
 check imports nothing before it has taken that folder off Python's path.
 
@@ -1312,18 +1361,21 @@ check imports nothing before it has taken that folder off Python's path.
 - It sends no telemetry, usage statistics or crash reports, and has no
   analytics library.
 - It has no account, no sign-in, no licence check and no cloud service.
-  Nothing is synced anywhere.
+  Nothing is synced anywhere: `enodix-cli netbox` only reads from the
+  NetBox or Nautobot you name.
 - It never uploads your inventory, your logins, session output or
   configs. Device output leaves the computer only if you copy it, or a
   script of yours sends it.
 - It opens no port reachable from the network unless you start the TFTP
-  server, and then only that one, on the address you chose, until you stop
-  it or its time limit ends (see [The TFTP server](#the-tftp-server));
+  server, and then only that server: its port on the address you chose
+  and, for each transfer, a port the system picks on the same address that
+  takes packets only from that transfer's device, until you stop it or its
+  time limit ends (see [The TFTP server](#the-tftp-server));
   nothing else can start it. The other listening sockets are the
-  credential agent's pipe (your account only), a script's tunnel ports,
-  the port forwards of open sessions and the one-connection port of a
-  system ssh tab behind jump hosts (all on `127.0.0.1`; a forward may use
-  `::1`).
+  credential agent's pipe (on Linux its socket; your account only), a
+  script's tunnel ports, the port forwards of open sessions and the
+  one-connection port of a system ssh tab behind jump hosts (all on
+  `127.0.0.1`; a forward may use another loopback address or `::1`).
 - It does not forward X11 to devices. It forwards ports from a device back
   to this computer (`ssh -R`) only for a remote forward you approved on this
   computer, in the session's pane before it logs in. It forwards your SSH agent only to a host whose
@@ -1336,8 +1388,12 @@ check imports nothing before it has taken that folder off Python's path.
 ## What it does not protect against
 
 - **A program running as you.** Any program you run can read your
-  Credential Manager entries, ask the credential agent for any login
-  while the app runs, read the app's memory, change your workspace or its
+  Credential Manager entries (on Linux, the Secret Service's while your
+  keyring is unlocked). It can ask the credential agent for the open
+  workspace's logins, which you then allow or refuse in the app's window;
+  a program inside a script job gets that job's logins without asking,
+  and a program can drive the window (see above). It can read the app's
+  memory, change your workspace or its
   data folder, and set environment variables the app or WebView2 reads
   when it starts. The vault keeps the passwords encrypted on disk, not
   from a program that runs while it is unlocked.
@@ -1466,9 +1522,11 @@ check imports nothing before it has taken that folder off Python's path.
   and `/dev/pts/ptmx`. Read a workspace you did not write before
   you use it, as you would a script.
 - **Files from a device.** A file is downloaded under the name the device
-  gives it, so a name that could leave the folder you chose (`..\`, a
-  drive, `\\server`) or that Windows cannot hold is refused: rename it on
-  the device first.
+  gives it. In the Files tab a name that could leave the folder you chose
+  (`..\`, a drive, `\\server`) or that Windows cannot hold is refused:
+  rename it on the device first. ZMODEM skips such a file. A YMODEM receive
+  keeps only the last part of the name and replaces the characters Windows
+  cannot hold.
 - **The TFTP server while it runs.** TFTP has no login and no
   encryption. Whoever can send from an allowed address (or any address,
   if you ticked it), forged or not, can fetch every file of the served
@@ -1494,10 +1552,16 @@ check imports nothing before it has taken that folder off Python's path.
   OpenSSH does, so a key type added in an upgrade is not shown as a change.
   A system ssh tab (the computer's own `ssh`, for devices that need
   outdated algorithms) is held to the same list: its client is given only
-  the keys the app trusts for the host and its `@revoked` lines, and a key
-  it has not seen before is shown and asked about first.
-- **TLS through a tunnel.** The app checks no TLS certificate of a device;
-  a script that calls an HTTPS API through a tunnel must check it itself.
+  the keys the app trusts for the host, the `@cert-authority` lines that
+  vouch for it and its `@revoked` lines, and a key
+  it has not seen before is shown and asked about first. Trusting a
+  self-signed telnet-over-TLS certificate you did not check, or approving a
+  workspace's TLS CA file, likewise accepts whoever holds that certificate
+  or whatever that authority signs.
+- **TLS through a tunnel.** The app checks a device's TLS certificate only
+  for telnet over TLS. It checks nothing a script sends through a tunnel:
+  a script that calls an HTTPS API through one must check the certificate
+  itself.
 - **A forgotten master password.** There is no recovery.
 
 ## How this page is kept true
@@ -1505,6 +1569,9 @@ check imports nothing before it has taken that folder off Python's path.
 The end-to-end smoke test (`scripts/smoke.mjs`) runs the built app through
 everything it can do: sessions, jump hosts, files, jobs, scripts, the
 Python setup, the vault, restarts. All along it watches the connections of
-the app's processes (the app, WebView2, the Python it runs and
-`enodix-cli`) and the names WebView2 looks up, and fails if any of them
-reaches anything but the test's own servers on this computer.
+the app's processes and of every program they start (WebView2, the Python
+it runs, `enodix-cli`, the system's `ssh`), sampled every 50 ms, and the
+names WebView2 looks up and what its network log shows, and fails if any of
+them reaches anything but the test's own servers on this computer. A
+connection opened and closed between two samples is seen only if WebView2
+made it.

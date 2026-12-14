@@ -425,8 +425,8 @@ not on PyPI.
    $env:TAURI_SIGNING_PRIVATE_KEY = "$env:USERPROFILE\.enodix-release\enodix-updater.key"
    $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "<from the password manager>"
    $env:ENODIX_UPDATE_ENDPOINT = "https://<host>/<owner>/enodix/releases/latest/download/latest.json"
-   $env:ENODIX_RELEASE_URL = "https://<host>/<owner>/enodix/releases/download/v0.2.0/"
-   $env:ENODIX_RELEASE_PAGE = "https://<host>/<owner>/enodix/releases/tag/v0.2.0"   # optional
+   $env:ENODIX_RELEASE_URL = "https://<host>/<owner>/enodix/releases/download/v<version>/"
+   $env:ENODIX_RELEASE_PAGE = "https://<host>/<owner>/enodix/releases/tag/v<version>"   # optional
    $env:ENODIX_RELEASE_NOTES = "Serial break works on FTDI adapters."                 # optional
    npm run release
    ```
@@ -518,7 +518,7 @@ not on PyPI.
    - in `target/dist/`, keep only the folder of the release just
      published (the next release's installer check needs its
      `setup.exe` as the previous version) and remove the older ones
-     and the `stage-*` folders;
+     and the `stage` folder (the portable zip's staging);
    - remove `target/debug`, `target/release` and `target/sandbox`;
    - in WSL, remove `~/enodix-linux-check/target` and the packages
      the Linux build left there.
