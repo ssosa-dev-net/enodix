@@ -10110,6 +10110,26 @@ async function jobs({
     );
     const telnetRow = 'nav button[data-item=folder][data-path="TelnetJobs"]';
     await until("the TelnetJobs folder in the tree", () => exists(telnetRow));
+    // Written outside the app, they are hosts this computer has not seen:
+    // their stored login waits for a yes (#343), given in the bottom card.
+    const accept = '[data-logins-waiting-accept="jobs-login"]';
+    await until("the TelnetJobs logins waiting in the bottom card", () =>
+      exists("[data-logins-waiting]"),
+    );
+    if (!(await exists(accept))) {
+      await clickOn("[data-logins-waiting-action=review]");
+    }
+    await until("the jobs-login group in the bottom card", () =>
+      exists(accept),
+    );
+    await clickOn(accept);
+    await until(
+      "the jobs-login logins sent",
+      async () => !(await exists(accept)),
+    );
+    if (await exists("[data-logins-waiting]")) {
+      await clickOn("[data-logins-waiting-action=dismiss]");
+    }
     await clickOn(telnetRow);
     await showDetails(evaluate);
     await until("the TelnetJobs folder's side panel", () =>
