@@ -6339,6 +6339,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
     } = start;
     builder
         .setup(move |app| {
+            // Who the user is, asked of the system off the main thread: a
+            // record made before it answers uses the environment's answer,
+            // marked, never waiting (#363).
+            enodix_core::logging::start_operator_lookup();
             // The app's identifier, defined once (`tauri.conf.json`): its
             // data folders and its keychain entries are named after it.
             let identifier = app.config().identifier.clone();

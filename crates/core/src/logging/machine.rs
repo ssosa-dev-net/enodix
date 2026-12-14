@@ -7,9 +7,14 @@
 //! own name. Only when the system does not say are the environment
 //! variables used (`USERNAME`, `USER`, `LOGNAME`; `COMPUTERNAME`,
 //! `HOSTNAME`), which anyone starting the app can set; a user name taken
-//! from them is marked as such ([`Machine::user_from_environment`]).
+//! from them is marked as such ([`Machine::user_from_environment`]). The
+//! system is asked on a thread of its own: until it has answered, the
+//! environment's (marked) answer is used rather than waiting.
 
 use std::fs;
+use std::sync::{Once, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// The operating system user and the computer's name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,17 +26,69 @@ pub(crate) struct Machine {
     pub(crate) user_from_environment: bool,
 }
 
-/// This computer's, looked up once.
-pub(crate) fn this_machine() -> &'static Machine {
-    static MACHINE: std::sync::OnceLock<Machine> = std::sync::OnceLock::new();
-    MACHINE.get_or_init(|| {
-        resolve(
-            system_user(),
-            system_computer(),
-            |name| std::env::var(name).ok(),
-            |file| fs::read_to_string(file).ok(),
-        )
-    })
+/// What the system said, once its lookup has finished.
+static LOOKED_UP: OnceLock<Machine> = OnceLock::new();
+
+/// The lookup's thread has been started.
+static STARTED: Once = Once::new();
+
+/// This computer's: what the system said, if its lookup has finished;
+/// otherwise the environment's answer, marked as such. Never waits: asking
+/// the system can take seconds (a domain controller or a directory that
+/// does not answer), and this is called from places that must not stall,
+/// such as a command on the interface's thread. The first call starts the
+/// lookup if [`start_operator_lookup`] did not.
+pub(crate) fn this_machine() -> Machine {
+    if let Some(machine) = LOOKED_UP.get() {
+        return machine.clone();
+    }
+    start_operator_lookup();
+    resolve(None, None, env_var, read_file)
+}
+
+/// Starts asking the system who the user is and what the computer is
+/// called, on a thread of its own, once per process. The app and the
+/// headless binary call it as they start, so the answer is there by the
+/// time anything is recorded (#363).
+pub fn start_operator_lookup() {
+    STARTED.call_once(|| {
+        let started = thread::Builder::new()
+            .name("operator lookup".into())
+            .spawn(|| {
+                let _ = LOOKED_UP.set(resolve(
+                    system_user(),
+                    system_computer(),
+                    env_var,
+                    read_file,
+                ));
+            });
+        if let Err(error) = started {
+            eprintln!("the operating system user cannot be looked up: {error}");
+        }
+    });
+}
+
+/// Starts the lookup ([`start_operator_lookup`]) and waits at most
+/// `limit` for it; whether it finished. For tests, and for a caller that
+/// may wait.
+pub fn wait_for_operator_lookup(limit: Duration) -> bool {
+    start_operator_lookup();
+    let deadline = Instant::now() + limit;
+    while LOOKED_UP.get().is_none() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+fn read_file(path: &str) -> Option<String> {
+    fs::read_to_string(path).ok()
 }
 
 /// The machine from what the system said, else from the environment

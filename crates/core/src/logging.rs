@@ -43,6 +43,7 @@ pub use root::{approve_suggestion, choose_root, LogFolderSuggestion, LogRoot, Lo
 pub use template::{LogNameTemplate, NameValues, DEFAULT_TEMPLATE, FIELDS};
 
 pub(crate) use machine::this_machine;
+pub use machine::{start_operator_lookup, wait_for_operator_lookup};
 use template::numbered;
 
 use crate::activity::ActivityLog;
@@ -52,8 +53,9 @@ use crate::workspace::{forbidden_in_file_names, is_device_name, HostId, LogTimeZ
 /// What starts every line the app writes into the middle of a text log (#363):
 /// the notes of what it did (`§ --- paste of 12 lines confirmed ---`) and
 /// the line saying the log gave up. A line of the device's that starts
-/// with it gets a space in front in the text log (never in the raw log), so
-/// a device cannot print a line that passes for the app's. The header and
+/// with it, even behind characters that show nothing (a zero-width space,
+/// a direction mark), gets a space in front in the text log (never in the
+/// raw log), so a device cannot print a line that passes for the app's. The header and
 /// the footer need none: they are the file's first and last lines, where
 /// the device's output never is.
 pub const APP_MARK: char = '\u{a7}';
@@ -804,8 +806,10 @@ impl Shared {
     }
 
     /// Gives the log up at `at` for `reason` (the first reason given
-    /// stays): what is queued is dropped and counted.
-    fn abandon(&self, at: chrono::DateTime<chrono::Local>, reason: &str) {
+    /// stays): what is queued is dropped and counted, with `also` bytes of
+    /// output dropped besides (the output that did not fit, or whose write
+    /// failed).
+    fn abandon(&self, at: chrono::DateTime<chrono::Local>, reason: &str, also: usize) {
         let dropped = {
             let mut queue = self.lock();
             if !queue.abandoned {
@@ -814,7 +818,8 @@ impl Shared {
                     .iter()
                     .filter(|message| !message.raw)
                     .map(|message| message.bytes.len())
-                    .sum();
+                    .sum::<usize>()
+                    + also;
                 *self.gave_up.lock().unwrap_or_else(PoisonError::into_inner) = Some(GaveUp {
                     at,
                     reason: reason.to_owned(),
@@ -879,12 +884,21 @@ struct Output {
     file: File,
     sink: Box<dyn Write + Send>,
     written: u64,
+    /// The last write ended a line (or nothing was written): false after
+    /// a write that failed, which may have stopped partway.
+    at_line_start: bool,
 }
 
 impl Output {
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.sink.write_all(bytes)?;
+        if let Err(error) = self.sink.write_all(bytes) {
+            self.at_line_start = false;
+            return Err(error);
+        }
         self.written += bytes.len() as u64;
+        if let Some(last) = bytes.last() {
+            self.at_line_start = *last == b'\n';
+        }
         Ok(())
     }
 
@@ -961,6 +975,7 @@ fn open_part(
             file,
             sink,
             written: 0,
+            at_line_start: true,
         })
     };
     let mut attempt = 1;
@@ -1119,7 +1134,8 @@ impl Logger {
                 || TOTAL_QUEUED.load(Ordering::Acquire) + cost > TOTAL_LIMIT);
         if full {
             drop(queue);
-            self.give_up("the disk or share is too slow to keep up");
+            // This output is dropped too.
+            self.give_up("the disk or share is too slow to keep up", bytes.len());
             return false;
         }
         queue.bytes += cost;
@@ -1160,14 +1176,15 @@ impl Logger {
         self.shared.ready.notify_one();
     }
 
-    /// Stops logging: reports why, and drops what is queued.
-    fn give_up(&mut self, reason: &str) {
+    /// Stops logging: reports why, and drops what is queued (and `also`
+    /// bytes of output besides).
+    fn give_up(&mut self, reason: &str, also: usize) {
         self.stopped = true;
         self.reporter.report(LogFailure {
             path: self.path(),
             reason: reason.into(),
         });
-        self.shared.abandon(self.log.now(), reason);
+        self.shared.abandon(self.log.now(), reason, also);
     }
 
     /// Waits until everything queued is written, with the unfinished last
@@ -1186,7 +1203,7 @@ impl Logger {
         if let Some(done) = self.done.take() {
             if tokio::time::timeout(FINISH_LIMIT, done).await.is_err() {
                 let reason = "it was not finished writing when the session closed";
-                self.give_up(reason);
+                self.give_up(reason, 0);
                 // Off the runtime: the day's list may be on a slow disk too.
                 let (log, shared, path) = (self.log.clone(), self.shared.clone(), self.path());
                 thread::spawn(move || list_not_closed(&log, &shared, &path, reason));
@@ -1206,9 +1223,15 @@ impl Writer {
     fn run(mut self) {
         let shared = self.shared.clone();
         let mut result = self.begin();
+        // The output whose write failed, counted as dropped (some of it may
+        // be in the file).
+        let mut failed = 0;
         if result.is_ok() {
             while let Some(message) = shared.next() {
                 if let Err(failure) = self.handle(&message) {
+                    if !message.raw {
+                        failed = message.bytes.len();
+                    }
                     result = Err(failure);
                     break;
                 }
@@ -1216,7 +1239,7 @@ impl Writer {
         }
         if let Err(failure) = result {
             // The rest is dropped; the session finds out.
-            shared.abandon(self.log.now(), &failure.reason);
+            shared.abandon(self.log.now(), &failure.reason, failed);
             self.reporter.report(failure);
         }
         let rest = device_text(&self.plain.finish());
@@ -1231,7 +1254,12 @@ impl Writer {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if let Some(gave_up) = gave_up {
-            let line = self.write_text(&gave_up.line(self.log.zone), at);
+            // On a line of its own, even after a write that failed partway.
+            let mut line = gave_up.line(self.log.zone);
+            if !self.text.at_line_start {
+                line.insert(0, '\n');
+            }
+            let line = self.write_text(&line, at);
             result = result.and(line);
         }
         if let Err(failure) = result.and_then(|()| self.close()) {
@@ -1379,8 +1407,10 @@ impl Writer {
     }
 }
 
-/// Lines of the device's, made so that none starts with [`APP_MARK`]: one
-/// that does gets a space in front (#363).
+/// Lines of the device's, made so that none starts with [`APP_MARK`],
+/// even behind characters that show nothing (a zero-width space, a byte
+/// order mark, a direction mark): such a line gets a space in front
+/// (#363).
 fn device_text(lines: &str) -> String {
     if !lines.contains(APP_MARK) {
         return lines.to_owned();
@@ -1388,13 +1418,51 @@ fn device_text(lines: &str) -> String {
     lines
         .split_inclusive('\n')
         .map(|line| {
-            if line.starts_with(APP_MARK) {
+            if line.trim_start_matches(shows_nothing).starts_with(APP_MARK) {
                 format!(" {line}")
             } else {
                 line.to_owned()
             }
         })
         .collect()
+}
+
+/// Whether `c` takes no room where it stands: a control or format
+/// character (general category Cc or Cf: zero-width spaces and joiners,
+/// direction marks and embeddings, the byte order mark, tags), a combining
+/// joiner or variation selector, or a filler that draws nothing.
+fn shows_nothing(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+                | '\u{E0100}'..='\u{E01EF}'
+        )
 }
 
 /// Lists `log`'s file `path` in the day's activity as not closed, for
@@ -1575,12 +1643,12 @@ fn header(
         lines.push(format!("# Device user: {username}"));
     }
     let (user, computer, from_environment) = match &log.machine {
-        Some((user, computer)) => (user.as_str(), computer.as_str(), false),
+        Some((user, computer)) => (user.clone(), computer.clone(), false),
         None => {
             let machine = this_machine();
             (
-                machine.user.as_str(),
-                machine.computer.as_str(),
+                machine.user,
+                machine.computer,
                 machine.user_from_environment,
             )
         }

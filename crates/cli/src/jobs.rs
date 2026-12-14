@@ -480,6 +480,10 @@ fn unattended(
         approvals: Approvals::in_data_folder(&settings),
         ..JobOptions::default()
     };
+    // The run names who ran it: no window to keep answering here, so wait
+    // for the system's answer (started in `main`) a while, rather than
+    // record the environment's (#363).
+    enodix_core::logging::wait_for_operator_lookup(std::time::Duration::from_secs(10));
     let runs = RunStore::new(folders.jobs.clone()).with_app_version(env!("CARGO_PKG_VERSION"));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

@@ -721,9 +721,10 @@ Each log starts with a few `#` lines that say what it is: the host's name and
 id, its address and port, the protocol, the jump hosts, the user name on the
 device, your operating system user and the computer's name, the app and its
 version, and the start time with its zone. The user is the account the app
-runs as, asked of the system (`DOMAIN\user` on Windows); only if the system
-does not say is it taken from the environment (`USERNAME`, `USER`), and the
-line then says `(from the environment: the system did not say)`. A system ssh tab's log says
+runs as, asked of the system (`DOMAIN\user` on Windows) as the app starts;
+only if the system does not say, or has not answered yet, is it taken from
+the environment (`USERNAME`, `USER`), and the line then says `(from the
+environment: the system did not say)`. A system ssh tab's log says
 `Protocol: system ssh` and has a `Client:` line naming the system's ssh client
 and saying it is insecure. It ends with the end time and why
 the session ended: closed by you (or when the app quit), closed by the device, or lost. Never a

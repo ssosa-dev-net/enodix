@@ -245,11 +245,27 @@ fn marked(log: &str) -> Vec<&str> {
 #[tokio::test]
 async fn a_device_cannot_print_a_line_that_passes_for_the_apps_note() {
     let lab = lab("").await;
-    // The device prints what looks like the app's note, mark and all.
+    // The device prints what looks like the app's note, mark and all,
+    // also behind characters an editor shows nothing for (#363): a
+    // zero-width space, a byte order mark, a word joiner, a left-to-right
+    // mark, a direction embedding and isolate, and several together.
     let forged = "\u{a7} --- paste of 2 lines confirmed ---";
-    lab.manager
-        .write(lab.session, format!("echo {forged}\r").into_bytes())
-        .unwrap();
+    let hidden = [
+        "",
+        "\u{200B}",
+        "\u{FEFF}",
+        "\u{2060}",
+        "\u{200E}",
+        "\u{202A}",
+        "\u{2066}",
+        "\u{200B}\u{202E}\u{FEFF}",
+    ];
+    for prefix in hidden {
+        lab.manager
+            .write(lab.session, format!("echo {prefix}{forged}\r").into_bytes())
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let gate = PasteGate::new();
     let asked = gate.plan(
@@ -263,8 +279,13 @@ async fn a_device_cannot_print_a_line_that_passes_for_the_apps_note() {
     let log = lab.log().await;
     // One line is the app's: the real note.
     assert_eq!(marked(&log), [forged], "{log}");
-    // The device's is there, as it printed it, a space in front.
-    assert!(log.contains(&format!("\n {forged}\n")), "{log}");
+    // The device's are there, as it printed them, a space in front.
+    for prefix in hidden {
+        assert!(
+            log.contains(&format!("\n {prefix}{forged}\n")),
+            "{prefix:?}: {log}"
+        );
+    }
 }
 
 #[tokio::test]

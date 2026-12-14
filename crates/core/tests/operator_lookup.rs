@@ -5,20 +5,56 @@
 mod support;
 
 use std::process::Command;
+use std::time::Duration;
 
 use enodix_core::job::results::Operator;
-use enodix_core::logging::LogFolder;
+use enodix_core::logging::{wait_for_operator_lookup, LogFolder};
 use enodix_core::session::{SessionEvent, SessionState, SessionTarget, TerminalSize};
 use support::{next_state, output_ending_with, TestSshServer, PROMPT};
 use tempfile::TempDir;
 
-/// The environment names whoever starts the app as someone else. Set
-/// before anything looks the operator up (it is looked up once per
-/// process), in every test of this file.
-fn pretend_to_be_someone_else() {
-    for name in ["USERNAME", "USER", "LOGNAME"] {
-        std::env::set_var(name, "someone-else");
+/// Marks the copy of this test binary that `in_a_process_named_someone_else`
+/// starts.
+const CHILD: &str = "ENODIX_TEST_OPERATOR_CHILD";
+
+/// Runs the test `name` of this binary in a process of its own whose
+/// environment names whoever started it as someone else. Set by the
+/// parent, never with `set_var` in a running test process (other threads
+/// may be reading the environment: undefined on Unix).
+fn in_a_process_named_someone_else(name: &str) {
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child.args([
+        name,
+        "--exact",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ]);
+    for variable in ["USERNAME", "USER", "LOGNAME"] {
+        child.env(variable, "someone-else");
     }
+    let output = child
+        .env(CHILD, "1")
+        .output()
+        .expect("the test binary runs");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && said.contains("1 passed"),
+        "{said}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// In the child: the environment is someone else's, and the system has
+/// answered.
+fn as_someone_else() {
+    assert_eq!(
+        std::env::var(CHILD).as_deref(),
+        Ok("1"),
+        "run by its parent test"
+    );
+    assert_eq!(std::env::var("USERNAME").as_deref(), Ok("someone-else"));
+    assert!(wait_for_operator_lookup(Duration::from_secs(30)));
 }
 
 /// The account this process runs as, as the system's own tool says:
@@ -31,7 +67,13 @@ fn whoami() -> String {
 
 #[test]
 fn the_operator_is_the_account_the_process_runs_as_whatever_the_environment_says() {
-    pretend_to_be_someone_else();
+    in_a_process_named_someone_else("operator_as_someone_else");
+}
+
+#[test]
+#[ignore = "run by the_operator_is_the_account_the_process_runs_as_whatever_the_environment_says"]
+fn operator_as_someone_else() {
+    as_someone_else();
     let operator = Operator::here("1.2.3");
     assert_ne!(operator.user, "someone-else");
     // Windows' whoami writes the name in lower case.
@@ -55,9 +97,15 @@ fn an_operator_kept_before_reads_as_asked_of_the_system_and_a_fallback_reads_bac
     assert!(fallback.user_from_environment);
 }
 
+#[test]
+fn a_logs_header_names_the_account_the_process_runs_as() {
+    in_a_process_named_someone_else("header_as_someone_else");
+}
+
 #[tokio::test]
-async fn a_logs_header_names_the_account_the_process_runs_as() {
-    pretend_to_be_someone_else();
+#[ignore = "run by a_logs_header_names_the_account_the_process_runs_as"]
+async fn header_as_someone_else() {
+    as_someone_else();
     let server = TestSshServer::start().await;
     let temp = TempDir::new().unwrap();
     let logs = LogFolder::new(temp.path());

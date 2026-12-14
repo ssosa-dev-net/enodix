@@ -113,12 +113,14 @@ pub struct Operator {
 
 impl Operator {
     /// This operating system user on this computer, running the app
-    /// `app_version`.
+    /// `app_version`. Never waits for the system: until it has answered
+    /// ([`crate::logging::start_operator_lookup`]), the environment's
+    /// answer, marked `user_from_environment`.
     pub fn here(app_version: &str) -> Self {
         let machine = crate::logging::this_machine();
         Self {
-            user: machine.user.clone(),
-            computer: machine.computer.clone(),
+            user: machine.user,
+            computer: machine.computer,
             app_version: app_version.to_string(),
             user_from_environment: machine.user_from_environment,
         }
