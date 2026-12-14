@@ -1203,6 +1203,105 @@ async fn closing_the_other_windows_tab_later_cancels_only_the_transfers_it_owns(
     assert!(matches!(last(a).await, TransferState::Done { .. }));
 }
 
+/// #348: the host's link is the newest browser's, so the first window's
+/// upload runs over the second window's connection. Closing the second
+/// window's tab mid-upload leaves it running to the end, its queued one
+/// starts after it, and the second connection ends once nothing uses it.
+#[tokio::test]
+async fn closing_the_other_windows_tab_mid_upload_leaves_this_windows_transfers_running() {
+    let remote = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    fs::write(local.path().join("big.bin"), vec![5u8; 1024 * 1024]).unwrap();
+    fs::write(local.path().join("next.bin"), b"queued behind it").unwrap();
+    let (server, browsers, first, _events) = connected(remote.path()).await;
+    let second = second_tab(&server, &browsers).await;
+    browsers.set_owner(first, 1);
+    browsers.set_owner(second, 2);
+    assert_eq!(server.connections_alive(), 2);
+    // About a second for the whole file: it cannot finish before the close.
+    server.sftp_quirks().throttle(1024 * 1024);
+    let big = running_upload(&browsers, first, local.path(), "big.bin", true).await;
+    let (_, next) = browsers
+        .upload(first, "/", vec![local.path().join("next.bin")])
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    browsers.close_host_of(HOST, 2);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        matches!(
+            TransferState::from(&big.status()),
+            TransferState::Running { .. }
+        ),
+        "still running after the other tab closed: {:?}",
+        TransferState::from(&big.status())
+    );
+
+    match last(big).await {
+        TransferState::Done { .. } => {}
+        other => panic!("expected done, got {other:?}"),
+    }
+    assert_eq!(
+        fs::metadata(remote.path().join("big.bin")).unwrap().len(),
+        1024 * 1024
+    );
+    assert!(matches!(last(next).await, TransferState::Done { .. }));
+    assert_eq!(
+        fs::read(remote.path().join("next.bin")).unwrap(),
+        b"queued behind it"
+    );
+    // The closed tab's connection ends once its last transfer let go; the
+    // first tab's stays.
+    tokio::time::timeout(WAIT, async {
+        while server.connections_alive() != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the closed tab's connection ends");
+    assert!(browsers.list(first, "/", "").await.is_ok());
+}
+
+/// #348: with no transfer running, the host's waiting ones go on over the
+/// tab left open, without anything new being added.
+#[tokio::test]
+async fn waiting_transfers_go_on_over_the_tab_left_open_when_the_newest_closes() {
+    let remote = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    fs::write(local.path().join("held.bin"), vec![1u8; 1024 * 1024]).unwrap();
+    fs::write(local.path().join("after.bin"), b"after the held one").unwrap();
+    let (server, browsers, first, _events) = connected(remote.path()).await;
+    let second = second_tab(&server, &browsers).await;
+    browsers.set_owner(first, 1);
+    browsers.set_owner(second, 2);
+    server.sftp_quirks().hold_from(512 * 1024);
+    // Window 2's upload holds the queue (limit 1); window 1's waits behind.
+    let held = running_upload(&browsers, second, local.path(), "held.bin", true).await;
+    let (_, after) = browsers
+        .upload(first, "/", vec![local.path().join("after.bin")])
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    browsers.close_host_of(HOST, 2);
+    server.sftp_quirks().release();
+
+    assert!(matches!(last(held).await, TransferState::Cancelled { .. }));
+    assert!(matches!(last(after).await, TransferState::Done { .. }));
+    assert_eq!(
+        fs::read(remote.path().join("after.bin")).unwrap(),
+        b"after the held one"
+    );
+    tokio::time::timeout(WAIT, async {
+        while server.connections_alive() != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the closed tab's connection ends");
+}
+
 #[tokio::test]
 async fn a_window_closed_mid_upload_leaves_no_partial_file() {
     for other_window_has_a_tab in [false, true] {
@@ -1330,20 +1429,22 @@ async fn a_resumed_transfer_still_belongs_to_its_tab_after_a_prune() {
     .await
     .unwrap();
 
-    // The tab reconnects: the transfer fails, keeping its partial file.
-    browsers.close(first);
+    // The transfer stops, keeping its partial file, and the tab reconnects
+    // (a running transfer would hold its connection to the end, #348).
+    browsers.cancel_transfer(big.id);
     server.sftp_quirks().release();
     let end = last(watch).await;
     assert!(
         matches!(
             end,
-            TransferState::Failed {
+            TransferState::Cancelled {
                 resumable: true,
                 ..
             }
         ),
         "{end:?}"
     );
+    browsers.close(first);
     let reconnected = second_tab(&server, &browsers).await;
     browsers.set_owner(reconnected, 1);
 

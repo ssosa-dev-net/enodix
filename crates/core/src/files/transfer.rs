@@ -658,6 +658,20 @@ impl Link {
         }
     }
 
+    /// SFTP on `connection`, which the link holds open too (#348): a Files
+    /// tab's browser gives this to the engine, so that the connection ends
+    /// only once the browser, the host's engine entry and every transfer
+    /// running over it have all let go.
+    pub(crate) fn sftp_held(sftp: Sftp, connection: Arc<FileConnection>) -> Self {
+        Self {
+            inner: LinkInner::Sftp {
+                sftp,
+                commands: Some(Arc::downgrade(&connection)),
+                _connection: Some(connection),
+            },
+        }
+    }
+
     /// SCP, connecting for each transfer with `connect`.
     pub fn scp(connect: impl Connect) -> Self {
         Self {
@@ -700,10 +714,21 @@ impl Link {
         }
     }
 
-    /// Whether `other` is this SCP link (or a clone of it).
-    fn is_scp(&self, other: &Link) -> bool {
+    /// Whether `other` is this link (or a clone of it): the same SCP
+    /// connector, or SFTP on the same connection.
+    fn is(&self, other: &Link) -> bool {
         match (&self.inner, &other.inner) {
             (LinkInner::Scp(this), LinkInner::Scp(other)) => Arc::ptr_eq(this, other),
+            (
+                LinkInner::Sftp {
+                    commands: Some(this),
+                    ..
+                },
+                LinkInner::Sftp {
+                    commands: Some(other),
+                    ..
+                },
+            ) => Weak::ptr_eq(this, other),
             _ => false,
         }
     }
@@ -1312,16 +1337,31 @@ impl Transfers {
         });
     }
 
-    /// Forgets `host`'s link if it is the SCP link `link` (whoever asked
-    /// its questions is gone): the waiting transfers wait for a new one. A
-    /// running one keeps its own.
-    pub(crate) fn forget_scp(&self, host: &str, link: &Link) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(entry) = state.hosts.get_mut(host) {
-            if entry.link.as_ref().is_some_and(|held| held.is_scp(link)) {
-                entry.link = None;
-                entry.generation += 1;
+    /// The browser whose link is `gone` (if it had one) closed (#348): if
+    /// `host`'s link is that one (or one known to be lost), the host takes the first of
+    /// `others` (the links of the tabs still open on it) that is not lost,
+    /// and its waiting transfers start over it; with none, they wait for
+    /// the next browser. A running one keeps its own link, and with it the
+    /// connection, until it ends.
+    pub(crate) fn hand_over(&self, host: &str, gone: Option<&Link>, others: Vec<Link>) {
+        let handed = {
+            let mut state = self.state.lock().unwrap();
+            let Some(entry) = state.hosts.get_mut(host) else {
+                return;
+            };
+            if !entry
+                .link
+                .as_ref()
+                .is_some_and(|held| gone.is_some_and(|gone| held.is(gone)) || held.lost())
+            {
+                return;
             }
+            entry.link = others.into_iter().find(|link| !link.lost());
+            entry.generation += 1;
+            entry.link.is_some()
+        };
+        if handed {
+            self.pump(host);
         }
     }
 

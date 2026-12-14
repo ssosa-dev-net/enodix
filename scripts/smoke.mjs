@@ -12150,6 +12150,14 @@ async function filesTab({
 
     // A transfer held part way: closing the window asks about it.
     await windowTerminal("hold sftp 1048576", "sftp held from 1048576");
+    // Two windows on one host (#348): a Files tab on files-r1 in the main
+    // window too, opened after the window's, so the host's transfers go
+    // over its connection; the window's upload below runs over it.
+    await clickOn(row(r1));
+    await showDetails(evaluate);
+    await until("Files in the details", () => exists(".side [data-menu-open]"));
+    await hostAction(evaluate, "data-open-files");
+    await listed(r1, "/flash");
     await showWindowFiles();
     const doneBefore = (await windowTransfers()).length;
     await dropInWindow([windowBig]);
@@ -12158,6 +12166,15 @@ async function filesTab({
       async () =>
         (await windowTransfers()).length > doneBefore &&
         (await windowTransfers()).at(-1) === "running",
+    );
+    await closeFilesTab(r1);
+    await sleep(1000);
+    if ((await windowTransfers()).at(-1) !== "running")
+      fail(
+        `closing the main window's Files tab on the host stopped the window's upload: ${json(await windowTransfers())}`,
+      );
+    step(
+      "two windows with a Files tab on one host: closing the main window's tab left the session window's upload running",
     );
     await closeWithButton(there.evaluate);
     await until("the close question with the transfer", () =>

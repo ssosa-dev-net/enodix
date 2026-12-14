@@ -579,9 +579,12 @@ impl FileBrowsers {
     /// The host's Files tab of `owner` closed (#167): its browsers close and
     /// the transfers they added are cancelled, running and waiting, and
     /// nothing else: another window's tab to the host keeps its connection
-    /// and its transfers. With no other owner on the host this is
-    /// [`Self::close_host`]. A cancelled upload removes its partial file over
-    /// its browser's connection first, as for a closed host.
+    /// and its transfers. Those may run over this tab's connection (the
+    /// host's link is the newest browser's): each running transfer holds the
+    /// connection it runs on until it ends, and the host's waiting ones go
+    /// on over the other tab's (#348). With no other owner on the host this
+    /// is [`Self::close_host`]. A cancelled upload removes its partial file
+    /// over its own connection first, as for a closed host.
     pub fn close_host_of(&self, host: &str, owner: u64) {
         self.prune_owned();
         let (mine, mut others): (Vec<BrowserId>, bool) = {
@@ -612,16 +615,21 @@ impl FileBrowsers {
         for id in &ids {
             self.transfers.cancel_closing(*id);
         }
-        let slots: Vec<Slot> = {
+        let closing: Vec<(BrowserId, Slot)> = {
             let mut all = self.slots();
             mine.iter()
                 .filter_map(|id| all.remove(id).map(|slot| (*id, slot)))
-                .map(|(id, slot)| {
-                    self.release(id, &slot);
-                    slot
-                })
                 .collect()
         };
+        // Released with the slots unlocked: the host's link goes to a
+        // browser still open on it.
+        let slots: Vec<Slot> = closing
+            .into_iter()
+            .map(|(id, slot)| {
+                self.release(id, &slot);
+                slot
+            })
+            .collect();
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return drop(slots);
         };
@@ -713,8 +721,9 @@ impl FileBrowsers {
     }
 
     /// Closes the browser and its connection; nothing more is reported. A
-    /// transfer asking over it is cancelled, and the host's waiting ones
-    /// wait for the next browser to ask over.
+    /// transfer asking over it is cancelled; one running over its SFTP
+    /// connection holds it until it ends (#348). The host's waiting ones go
+    /// on over another browser open on the host, else wait for the next.
     pub fn close(&self, id: BrowserId) {
         let slot = self.slots().remove(&id);
         if let Some(slot) = &slot {
@@ -732,9 +741,21 @@ impl FileBrowsers {
             .unwrap_or_else(|e| e.into_inner())
             .link
             .clone();
-        if let Some(link) = link {
-            self.transfers.forget_scp(&slot.host, &link);
-        }
+        // The host's transfers go on over another browser's link (#348).
+        let others: Vec<Link> = self
+            .slots()
+            .values()
+            .filter(|other| other.host == slot.host)
+            .filter_map(|other| {
+                other
+                    .open
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .link
+                    .clone()
+            })
+            .collect();
+        self.transfers.hand_over(&slot.host, link.as_ref(), others);
         if slot.asking.load(Ordering::SeqCst) {
             for connecting in self.transfers.connecting(&slot.host) {
                 self.transfers.cancel(connecting);
@@ -1430,7 +1451,9 @@ async fn run(
         }
     };
     let connection = Arc::new(connection);
-    let link = Link::sftp_on(sftp.clone(), &connection);
+    // The link holds the connection too (#348): transfers running over it,
+    // whichever window added them, outlive this browser.
+    let link = Link::sftp_held(sftp.clone(), connection.clone());
     let browser = Arc::new(Browser { sftp, connection });
     *open.lock().unwrap_or_else(|e| e.into_inner()) = Reach {
         browser: Some(browser.clone()),
