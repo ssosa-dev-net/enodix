@@ -418,6 +418,31 @@ async fn names_that_cannot_be_files_are_refused_before_anything_is_added() {
     assert_eq!(fs::read_dir(local.path()).unwrap().count(), 0);
 }
 
+/// #359: a listed name with a blank at either end is used as it is, never
+/// trimmed into another file's name. A local file cannot keep such a name
+/// on Windows, so the download is refused with the reason; the file
+/// without the blank is not fetched in its place.
+#[tokio::test]
+async fn a_listed_name_with_a_blank_at_either_end_is_never_trimmed() {
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("x.cfg"), b"another file").unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path()).await;
+    let local = TempDir::new().unwrap();
+    for name in [" x.cfg", "x.cfg ", "\tx.cfg"] {
+        let refused = browsers.download(id, "/", vec![name.into()], local.path());
+        let Err(BrowseError::BadName { reason }) = refused else {
+            panic!("{name:?}: {refused:?}")
+        };
+        assert!(reason.contains(name), "{name:?}: {reason}");
+        let fetched = browsers.fetch(id, &format!("/{name}"), local.path());
+        assert!(
+            matches!(fetched, Err(BrowseError::BadName { .. })),
+            "{name:?}: {fetched:?}"
+        );
+    }
+    assert_eq!(fs::read_dir(local.path()).unwrap().count(), 0);
+}
+
 /// A server with SCP only, serving a new folder, and a browser on it.
 async fn scp_only() -> (
     TestSshServer,

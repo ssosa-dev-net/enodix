@@ -869,7 +869,10 @@ async fn a_sync_deletes_nothing_after_a_lock() {
 
     locker.lock().unwrap();
 
-    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    let (started, _) = browsers
+        .start_sync(plan.id, false, true, false)
+        .await
+        .unwrap();
     let summary = tokio::time::timeout(support::WAIT, browsers.folder_summary(started.run))
         .await
         .expect("the run ends in time")

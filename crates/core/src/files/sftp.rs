@@ -360,22 +360,32 @@ impl Shared {
         &self,
         operation: impl Future<Output = Result<T, SftpError>>,
     ) -> Result<T, SftpError> {
-        self.unless_stalled(operation, |_| SftpError::Timeout).await
+        self.unless_stalled(operation, true, |_| SftpError::Timeout)
+            .await
     }
 
     /// `operation`, failing with `stalled(limit)` when the device sends no
     /// byte for the stall limit. The clock restarts at every byte the
     /// device sends on the channel, so a slow link that keeps answering
-    /// never stalls (#164).
+    /// never stalls (#164). With `one_request` (an operation that is a
+    /// single request), it also fails when the request is still unanswered
+    /// the stall limit after the device answered one sent after it (#359):
+    /// a request the device dropped stalls even while another transfer
+    /// keeps bytes coming, and one the device answers late but within the
+    /// limit does not. Answers may come out of order, so only the call's own
+    /// request counts: a request lost elsewhere never fails it.
     async fn unless_stalled<T, E>(
         &self,
         operation: impl Future<Output = Result<T, E>>,
+        one_request: bool,
         stalled: impl FnOnce(Duration) -> E,
     ) -> Result<T, E> {
         let limit = self.timeout;
         let tick = (limit / 50).clamp(Duration::from_millis(5), Duration::from_millis(100));
+        let from = self.router.sent();
         let mut seen = self.received.load(Ordering::Acquire);
         let mut since = tokio::time::Instant::now();
+        let mut passed: Option<tokio::time::Instant> = None;
         tokio::pin!(operation);
         loop {
             tokio::select! {
@@ -386,6 +396,12 @@ impl Shared {
                         seen = now;
                         since = tokio::time::Instant::now();
                     } else if since.elapsed() >= limit {
+                        return Err(stalled(limit));
+                    }
+                    if one_request && passed.is_none() && self.router.answered_since(from) {
+                        passed = Some(tokio::time::Instant::now());
+                    }
+                    if passed.is_some_and(|passed| passed.elapsed() >= limit) {
                         return Err(stalled(limit));
                     }
                 }
@@ -486,7 +502,7 @@ impl Sftp {
         operation: impl Future<Output = Result<T, E>>,
         stalled: impl FnOnce(Duration) -> E,
     ) -> Result<T, E> {
-        self.shared.unless_stalled(operation, stalled).await
+        self.shared.unless_stalled(operation, false, stalled).await
     }
 
     /// The folder the login lands in, as an absolute path.
@@ -712,6 +728,18 @@ impl Sftp {
             .map_err(|error| shared.failed(error, path, || format!("set the time of {path}")))
     }
 
+    /// The file, folder or link `path` itself (a link is not followed).
+    pub(crate) async fn lstat(&self, path: &str) -> Result<RemoteEntry, FileError> {
+        let shared = &self.shared;
+        let metadata = shared
+            .guard(shared.session.symlink_metadata(path))
+            .await
+            .map_err(|error| {
+                shared.failed(error, path, || format!("read the details of {path}"))
+            })?;
+        Ok(RemoteEntry::new(last_part(path), &metadata))
+    }
+
     /// Whether `path` exists (for telling what a bare failure meant).
     async fn exists(&self, path: &str) -> bool {
         self.shared
@@ -809,7 +837,7 @@ impl Sftp {
             let shared = &self.shared;
             let seeking = async { reader.file.seek(io::SeekFrom::Start(offset)).await };
             shared
-                .unless_stalled(seeking, |_| io::Error::from(io::ErrorKind::TimedOut))
+                .unless_stalled(seeking, false, |_| io::Error::from(io::ErrorKind::TimedOut))
                 .await
                 .map_err(|error| shared.stream_failed(error, path, "read"))
                 .map_err(file_error)?;
@@ -868,6 +896,12 @@ struct Stall {
     seen: u64,
     /// Whether the last poll was left waiting (the clock runs).
     waiting: bool,
+    /// The requests sent from the moment the stream began waiting: when
+    /// the device answers one of them while the stream still waits, the
+    /// stream's own request was passed over.
+    from: u64,
+    /// When the stream was first seen passed over in this wait.
+    passed: Option<tokio::time::Instant>,
 }
 
 impl Stall {
@@ -876,11 +910,15 @@ impl Stall {
             sleep: Box::pin(tokio::time::sleep(shared.timeout)),
             seen: shared.received.load(Ordering::Acquire),
             waiting: false,
+            from: shared.router.sent(),
+            passed: None,
         }
     }
 
     /// The operation `poll` is waiting on, or its result; `Ready(Err)` when
-    /// the device has gone quiet for the stall limit.
+    /// the device has gone quiet for the stall limit, or has answered
+    /// requests sent after the stream began waiting while leaving the
+    /// stream's own unanswered for the stall limit (#359).
     fn watch<T>(
         &mut self,
         shared: &Shared,
@@ -888,27 +926,42 @@ impl Stall {
         poll: Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
         let now = shared.received.load(Ordering::Acquire);
-        let restart = || tokio::time::Instant::now() + shared.timeout;
+        let limit = shared.timeout;
         if poll.is_ready() {
             self.waiting = false;
             return poll;
         }
+        if !self.waiting {
+            self.from = shared.router.sent();
+            self.passed = None;
+        }
         if !self.waiting || now != self.seen {
             self.waiting = true;
             self.seen = now;
-            self.sleep.as_mut().reset(restart());
+            let at = tokio::time::Instant::now() + limit;
+            let at = self.passed.map_or(at, |passed| at.min(passed + limit));
+            self.sleep.as_mut().reset(at);
         }
-        match self.sleep.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(()) => {
-                let now = shared.received.load(Ordering::Acquire);
-                if now != self.seen {
+        loop {
+            match self.sleep.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => {
+                    let timed_out = Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)));
+                    let clock = tokio::time::Instant::now();
+                    if self.passed.is_none() && shared.router.answered_since(self.from) {
+                        self.passed = Some(clock);
+                    }
+                    if self.passed.is_some_and(|passed| clock >= passed + limit) {
+                        return timed_out;
+                    }
+                    let now = shared.received.load(Ordering::Acquire);
+                    if now == self.seen {
+                        return timed_out;
+                    }
                     self.seen = now;
-                    self.sleep.as_mut().reset(restart());
-                    let _ = self.sleep.as_mut().poll(cx);
-                    Poll::Pending
-                } else {
-                    Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)))
+                    let at = clock + limit;
+                    let at = self.passed.map_or(at, |passed| at.min(passed + limit));
+                    self.sleep.as_mut().reset(at);
                 }
             }
         }

@@ -24,8 +24,14 @@
     production: boolean;
     /** Asks for the local folder; null when none was chosen. */
     choose: () => Promise<string | null>;
-    /** Starts the confirmed plan; `del` is the separate yes to deleting. */
-    onstart: (plan: SyncPlan, anyway: boolean, del: boolean) => void;
+    /** Starts the confirmed plan; `del` is the separate yes to deleting,
+     * `clocks` the one to the warning about the clocks (#359). */
+    onstart: (
+      plan: SyncPlan,
+      anyway: boolean,
+      del: boolean,
+      clocks: boolean,
+    ) => void;
     onclose: () => void;
   }
 
@@ -41,6 +47,8 @@
   let error = $state<string | null>(null);
   /** The yes to the deletions, apart from the one to the copies. */
   let yesDelete = $state(false);
+  /** The yes to a Both ways plan whose clocks look wrong (#359). */
+  let yesClocks = $state(false);
   let confirmButton = $state<HTMLButtonElement>();
   let cancelButton = $state<HTMLButtonElement>();
   let latest = 0;
@@ -62,6 +70,7 @@
     busy = true;
     error = null;
     yesDelete = false;
+    yesClocks = false;
     const old = plan;
     plan = null;
     if (old) void discardFolderPlan(old.id);
@@ -107,6 +116,7 @@
       plan.deleteCount === 0,
   );
   const short = $derived(plan?.notEnoughSpace ?? null);
+  const clocks = $derived(plan?.clockWarning ?? null);
   const deleting = $derived(plan !== null && plan.deleteCount > 0 && yesDelete);
   const writesDevice = $derived(
     plan !== null &&
@@ -116,9 +126,9 @@
   );
 
   function confirm() {
-    if (!plan || busy) return;
+    if (!plan || busy || (clocks !== null && !yesClocks)) return;
     consumed = true;
-    onstart(plan, short !== null, deleting);
+    onstart(plan, short !== null, deleting, clocks !== null);
   }
 
   function keydown(event: KeyboardEvent) {
@@ -221,6 +231,20 @@
 
     {#if plan}
       <section data-files-sync-plan>
+        {#if clocks}
+          <div class="delete" data-files-sync-clock-warning>
+            <p><strong>{clocks}</strong></p>
+            <label class="check">
+              <input
+                type="checkbox"
+                name="sync-yes-clocks"
+                bind:checked={yesClocks}
+                data-files-sync-yes-clocks
+              />
+              Yes, the clocks are right: copy the newer file each way.
+            </label>
+          </div>
+        {/if}
         <p data-files-sync-summary>
           {#if nothing}
             The two folders are the same: {plural(plan.same, "file")}.
@@ -343,7 +367,7 @@
         class={production && writesDevice ? "danger" : ""}
         data-files-sync-action="confirm"
         bind:this={confirmButton}
-        disabled={busy || !plan || nothing}
+        disabled={busy || !plan || nothing || (clocks !== null && !yesClocks)}
         onclick={confirm}
         >{deleting ? "Copy and delete" : short ? "Copy anyway" : "Copy"}</button
       >

@@ -61,6 +61,22 @@ test("a transfer is counted once, when it is over", () => {
   expect(left(run)).toBe(0);
 });
 
+test("a copy left out because its target changed counts as skipped, not failed", () => {
+  const run = newFolderRun("top", 2, "sync");
+  const names = new Map<number, string>();
+  const leftOut = {
+    kind: "failed",
+    reason: "a.txt changed since the comparison: not copied",
+    leftOut: true,
+  } as unknown as TransferState;
+  noteState(run, 1, leftOut, names);
+  noteState(run, 2, done, names);
+  expect([run.done, run.failed, run.skipped]).toEqual([1, 0, 1]);
+  expect(run.failures).toEqual([]);
+  expect(ended(run)).toBe(2);
+  expect(left(run)).toBe(0);
+});
+
 test("failures at the start are in the total once, not on top of it", () => {
   const run = newFolderRun("top", 5);
   const names = new Map<number, string>();

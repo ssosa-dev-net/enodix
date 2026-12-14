@@ -124,7 +124,8 @@ pub struct Transfer {
     /// [`Transfers::resume`] can go on from it. Without it the partial file
     /// is removed.
     pub keep_part: bool,
-    /// How an upload is checked on the device once it is sent (#166).
+    /// How an upload is checked on the device once it is sent (#166), and
+    /// a download that went on from a part once it is whole (#359).
     /// Nothing by default.
     pub check: UploadCheck,
     /// The finished file gets its source's modification time (#167): set
@@ -136,6 +137,45 @@ pub struct Transfer {
     /// temporary name on the device for an upload, the local `.part` path
     /// for a download.
     resume: Option<String>,
+    /// What the source (the local file of an upload, the device's file of
+    /// a download) was when the kept part was started (#359): a resume
+    /// goes on only while it still is.
+    source: Option<Seen>,
+    /// What the target must still be when the transfer starts (#359): a
+    /// synchronisation's copy, checked again just before it runs, since
+    /// its plan may be hours old by then.
+    expect: Option<Expected>,
+}
+
+/// A file's size and modification time, as seen at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Seen {
+    pub(crate) size: Option<u64>,
+    pub(crate) modified: Option<std::time::SystemTime>,
+}
+
+impl Seen {
+    /// Whether `now` is the same file state as this, on the fields both
+    /// give: a device may give fewer attributes in a listing than for a
+    /// single file (#359), and a field one side lacks says nothing.
+    fn agrees(self, now: Seen) -> bool {
+        fn same<T: PartialEq>(then: Option<T>, now: Option<T>) -> bool {
+            match (then, now) {
+                (Some(then), Some(now)) => then == now,
+                _ => true,
+            }
+        }
+        same(self.size, now.size) && same(self.modified, now.modified)
+    }
+}
+
+/// What a transfer's target must be when it starts ([`Transfer::expect`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expected {
+    /// Nothing at the name.
+    Absent,
+    /// A plain file (not a link) of this size and time.
+    File(Seen),
 }
 
 impl Transfer {
@@ -152,6 +192,8 @@ impl Transfer {
             check: UploadCheck::Off,
             keep_time: false,
             resume: None,
+            source: None,
+            expect: None,
         }
     }
 
@@ -199,6 +241,14 @@ impl Transfer {
         self
     }
 
+    /// Starts only while the target is still `target` (#359); otherwise
+    /// fails with [`TransferError::TargetChanged`], moving nothing. SFTP
+    /// only (a synchronisation's copies).
+    pub(crate) fn expecting(mut self, target: Expected) -> Self {
+        self.expect = Some(target);
+        self
+    }
+
     /// Fetches `remote` into the local file `local`, replacing a file
     /// there.
     pub fn download(remote: impl Into<String>, local: impl Into<PathBuf>) -> Self {
@@ -213,6 +263,8 @@ impl Transfer {
             check: UploadCheck::Off,
             keep_time: false,
             resume: None,
+            source: None,
+            expect: None,
         }
     }
 }
@@ -260,6 +312,9 @@ pub struct Done {
     pub verification: Verification,
     /// What became of the file's modification time (#167).
     pub time: TimeKept,
+    /// A resume that could not go on from its part and sent the whole
+    /// file instead (#359): why.
+    pub restarted: Option<String>,
 }
 
 /// What a transfer did about the file's modification time (#167).
@@ -451,6 +506,11 @@ pub enum TransferError {
     /// transfer did not start; the part was removed.
     #[error("the partial file cannot be continued: {0}")]
     ResumeRefused(String),
+    /// The target is no longer what the plan saw (#359): a
+    /// synchronisation's copy, checked again just before it starts. Nothing
+    /// was moved.
+    #[error("{path} changed since the comparison: not copied")]
+    TargetChanged { path: String },
     /// Connecting for an SCP transfer failed.
     #[error("could not connect for the transfer: {0}")]
     Connect(String),
@@ -866,17 +926,41 @@ pub enum ResumeKind {
 }
 
 /// What a part to go on from holds, once compared with the other side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeOffer {
-    /// The bytes the part holds: the transfer goes on from here.
+    /// The bytes the part holds: the transfer goes on from here (0 when
+    /// it starts over).
     pub bytes: u64,
-    /// The file's size.
+    /// The file's size (0 when the device does not give it).
     pub total: u64,
     /// How many bytes at the end of the part were read back from the other
     /// side and found equal (the device cannot give a hash: russh-sftp
     /// offers no `check-file`, so the check is the size and this tail).
     pub compared: u64,
+    /// The part cannot be gone on from (#359): the source's size or time
+    /// is not what it was when the part was started, or its bytes are not
+    /// the source's. Resuming then sends the whole file again; this says
+    /// why.
+    pub starts_over: Option<String>,
+}
+
+impl ResumeOffer {
+    /// An offer to send the whole file of `total` bytes again, and why.
+    fn over(total: u64, why: String) -> Self {
+        Self {
+            bytes: 0,
+            total,
+            compared: 0,
+            starts_over: Some(why),
+        }
+    }
+}
+
+/// A part compared with its source: the offer, and what the source is now.
+struct PartCheck {
+    offer: ResumeOffer,
+    now: Seen,
 }
 
 /// Why a transfer cannot be resumed.
@@ -1412,12 +1496,15 @@ impl Transfers {
             (ended.transfer.clone(), part, sftp)
         };
         let checked = match transfer.direction {
-            Direction::Upload => check_upload_part(&sftp, &transfer.local, &part).await,
-            Direction::Download => check_download_part(&sftp, &transfer.remote, Path::new(&part))
-                .await
-                .map(|(offer, _)| offer),
+            Direction::Upload => {
+                check_upload_part(&sftp, &transfer.local, &part, transfer.source).await
+            }
+            Direction::Download => {
+                check_download_part(&sftp, &transfer.remote, Path::new(&part), transfer.source)
+                    .await
+            }
         };
-        checked.map_err(ResumeError::Check)
+        checked.map(|check| check.offer).map_err(ResumeError::Check)
     }
 
     /// Goes on with the failed or cancelled transfer `id` from the partial
@@ -1502,6 +1589,7 @@ impl Transfers {
         let (cancel, cancelled) = watch::channel(false);
         let cancel = Arc::new(cancel);
         let keep = Arc::new(AtomicBool::new(queued.transfer.keep_part));
+        let seen = Arc::new(Mutex::new(None));
         entry.running.push(Running {
             id: queued.id,
             remote: queued.transfer.remote.clone(),
@@ -1535,6 +1623,7 @@ impl Transfers {
                 cancelled,
                 keep,
                 (claims.clone(), queued.id),
+                seen.clone(),
             )))
             .await
             .unwrap_or_else(|fault| Outcome::Failed {
@@ -1619,9 +1708,13 @@ impl Transfers {
                 // the tab's own out of the last 64.
                 let part = part.filter(|_| queued.transfer.keep_part);
                 if let Some(part) = part {
+                    // The part remembers what its source was when it was
+                    // started (#359).
+                    let mut transfer = queued.transfer.clone();
+                    transfer.source = *seen.lock().unwrap();
                     let ended = Ended {
                         host: host.clone(),
-                        transfer: queued.transfer.clone(),
+                        transfer,
                         part,
                         protocol,
                     };
@@ -1748,15 +1841,27 @@ async fn run(
     cancel: watch::Receiver<bool>,
     keep: Arc<AtomicBool>,
     claims: (Arc<Claims>, TransferId),
+    seen: Arc<Mutex<Option<Seen>>>,
 ) -> Outcome {
     let progress = Progress {
         status,
         total: Mutex::new(None),
         keep,
         claims,
+        seen,
     };
     let local = transfer.local.as_path();
     let remote = transfer.remote.as_str();
+    // A synchronisation's copy starts only while its target is what the
+    // plan saw (#359): a file edited since then is not overwritten.
+    if let (Some(expected), LinkInner::Sftp { sftp, .. }) = (transfer.expect, &link.inner) {
+        if let Err(error) = target_as_expected(sftp, transfer, expected).await {
+            return Outcome::Failed {
+                error,
+                partial: Partial::Nothing,
+            };
+        }
+    }
     let checking = cancel.clone();
     let transferring = async {
         match (&link.inner, transfer.direction) {
@@ -1764,7 +1869,7 @@ async fn run(
                 sftp_upload(sftp, local, remote, transfer, &progress, cancel).await
             }
             (LinkInner::Sftp { sftp, .. }, Direction::Download) => {
-                sftp_download(sftp, remote, local, transfer, &progress, cancel).await
+                sftp_download(link, sftp, remote, local, transfer, &progress, cancel).await
             }
             (LinkInner::Scp(connect), Direction::Upload) => {
                 let keep = transfer.keep_time;
@@ -1798,6 +1903,67 @@ async fn run(
             verify_upload(link, &transfer.check, remote, done, checking).await
         }
         outcome => outcome,
+    }
+}
+
+/// Whether the target of `transfer` is still what its synchronisation
+/// expects ([`Transfer::expect`]; `Ok` when it expects nothing), looked at
+/// again just before the copy is put in place (#359): an edit made during
+/// a long copy is not overwritten.
+async fn still_as_expected(sftp: &Sftp, transfer: &Transfer) -> Result<(), TransferError> {
+    match transfer.expect {
+        Some(expected) => target_as_expected(sftp, transfer, expected).await,
+        None => Ok(()),
+    }
+}
+
+/// Whether the target of `transfer` is still `expected`, looked at just
+/// before it starts and again before the copy is put in place (#359),
+/// without following a link: the device's file for an upload, the local
+/// file for a download.
+async fn target_as_expected(
+    sftp: &Sftp,
+    transfer: &Transfer,
+    expected: Expected,
+) -> Result<(), TransferError> {
+    let now = match transfer.direction {
+        Direction::Upload => match device_step(sftp, sftp.lstat(&transfer.remote)).await {
+            Ok(entry) => Some((
+                entry.kind == super::EntryKind::File,
+                Seen {
+                    size: entry.size,
+                    modified: entry.modified,
+                },
+            )),
+            Err(TransferError::Device(FileError::NotFound { .. })) => None,
+            Err(error) => return Err(error),
+        },
+        Direction::Download => match tokio::fs::symlink_metadata(&transfer.local).await {
+            Ok(metadata) => Some((
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+                Seen {
+                    size: Some(metadata.len()),
+                    modified: metadata.modified().ok(),
+                },
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(local_error("read", &transfer.local, error)),
+        },
+    };
+    let same = match (expected, now) {
+        (Expected::Absent, None) => true,
+        (Expected::File(then), Some((true, seen))) => then.agrees(seen),
+        _ => false,
+    };
+    if same {
+        Ok(())
+    } else {
+        Err(TransferError::TargetChanged {
+            path: match transfer.direction {
+                Direction::Upload => transfer.remote.clone(),
+                Direction::Download => transfer.local.display().to_string(),
+            },
+        })
     }
 }
 
@@ -1867,9 +2033,17 @@ struct Progress<'a> {
     total: Mutex<Option<u64>>,
     keep: Arc<AtomicBool>,
     claims: (Arc<Claims>, TransferId),
+    /// What the source was when the part being written was started
+    /// (#359), recorded with a kept part.
+    seen: Arc<Mutex<Option<Seen>>>,
 }
 
 impl Progress<'_> {
+    /// Records what the source was when the part was started.
+    fn saw(&self, seen: Seen) {
+        *self.seen.lock().unwrap() = Some(seen);
+    }
+
     /// Whether a stop now keeps the partial file.
     fn keeping(&self) -> bool {
         self.keep.load(Ordering::Acquire)
@@ -2072,6 +2246,28 @@ fn remote_temp(remote: &str, token: u64) -> String {
     format!("{folder}.{}.part-{token:010x}", &name[..end])
 }
 
+/// Whether `name` is the partial file of an unfinished transfer (#359):
+/// an upload's temporary name on the device (`.<name>.part-<token>`,
+/// [`remote_temp`]) or a download's beside its target (`.<name>.part`,
+/// `.<name>.<n>.part`, [`free_part`]). A synchronisation leaves these out:
+/// a kept part is not a file of the folder. The download form cannot be
+/// told from a real hidden file of that shape (`.config.part`): such a
+/// file is left out too, and listed as left out, never copied or deleted.
+pub(crate) fn is_part_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    if rest.len() > ".part".len() && rest.ends_with(".part") {
+        return true;
+    }
+    match rest.rsplit_once(".part-") {
+        Some((stem, token)) => {
+            !stem.is_empty() && token.len() == 10 && token.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        None => false,
+    }
+}
+
 /// A temporary name for an upload to `remote` that nothing on the device
 /// has.
 async fn free_remote_temp(sftp: &Sftp, remote: &str) -> String {
@@ -2211,40 +2407,56 @@ fn left_partial(name: Option<String>) -> Partial {
 const TAIL_COMPARED: u64 = BUFFER_SIZE as u64;
 
 /// The upload's part `part` on the device, compared with the local file:
-/// its size must not pass the file's, and its last bytes must be the local
-/// file's bytes at the same place. (The device cannot give a hash:
-/// russh-sftp has no `check-file`.)
+/// the local file must still be what it was when the part was started
+/// (`source`, its size and time, #359), the part must not pass its size,
+/// and the part's last bytes must be the local file's bytes at the same
+/// place. (The device cannot give a hash: russh-sftp has no `check-file`.)
+/// A part that fails any of these is offered to start over, with why.
 async fn check_upload_part(
     sftp: &Sftp,
     local: &Path,
     part: &str,
-) -> Result<ResumeOffer, TransferError> {
+    source: Option<Seen>,
+) -> Result<PartCheck, TransferError> {
     use tokio::io::AsyncSeekExt;
-    let refused = |why: String| TransferError::ResumeRefused(why);
     let mut file = tokio::fs::File::open(local)
         .await
         .map_err(|error| local_error("open", local, error))?;
-    let total = file
+    let metadata = file
         .metadata()
         .await
-        .map_err(|error| local_error("read", local, error))?
-        .len();
+        .map_err(|error| local_error("read", local, error))?;
+    let total = metadata.len();
+    let now = Seen {
+        size: Some(total),
+        modified: metadata.modified().ok(),
+    };
+    let over = |why: String| {
+        Ok(PartCheck {
+            offer: ResumeOffer::over(total, why),
+            now,
+        })
+    };
+    if source.is_some_and(|then| then != now) {
+        return over(
+            "the local file's size or time is not what it was when the part was started: it changed"
+                .into(),
+        );
+    }
     let entry = match device_step(sftp, sftp.stat(part)).await {
         Ok(entry) => entry,
         Err(TransferError::Device(FileError::NotFound { .. })) => {
-            return Err(refused(format!("{part} is no longer on the device")))
+            return over(format!("{part} is no longer on the device"))
         }
         Err(error) => return Err(error),
     };
     let Some(have) = entry.size else {
-        return Err(refused(format!(
-            "the device does not say the size of {part}"
-        )));
+        return over(format!("the device does not say the size of {part}"));
     };
     if have > total {
-        return Err(refused(format!(
+        return over(format!(
             "the device holds {have} bytes of it and the local file has {total}: the local file changed"
-        )));
+        ));
     }
     let compared = have.min(TAIL_COMPARED);
     let at = have - compared;
@@ -2257,14 +2469,18 @@ async fn check_upload_part(
         .map_err(|error| local_error("read", local, error))?;
     let theirs = read_remote_at(sftp, part, at, compared as usize).await?;
     if mine != theirs {
-        return Err(refused(format!(
+        return over(format!(
             "the last {compared} bytes of {part} are not the local file's: it is another file, or the local file changed"
-        )));
+        ));
     }
-    Ok(ResumeOffer {
-        bytes: have,
-        total,
-        compared,
+    Ok(PartCheck {
+        offer: ResumeOffer {
+            bytes: have,
+            total,
+            compared,
+            starts_over: None,
+        },
+        now,
     })
 }
 
@@ -2292,20 +2508,42 @@ async fn read_remote_at(
 }
 
 /// The download's part `part` (a local file), compared with the device's
-/// file `remote`: the part must not be longer than the file, and its last
-/// bytes must be the device's bytes at the same place. Gives the offer and
-/// the size the device announced.
+/// file `remote`: the device's file must still have the size and time it
+/// had when the part was started (`source`, #359), the part must not be
+/// longer than the file, and its last bytes must be the device's bytes at
+/// the same place. A part that fails any of these is offered to start
+/// over, with why.
 async fn check_download_part(
     sftp: &Sftp,
     remote: &str,
     part: &Path,
-) -> Result<(ResumeOffer, Option<u64>), TransferError> {
+    source: Option<Seen>,
+) -> Result<PartCheck, TransferError> {
     use tokio::io::AsyncSeekExt;
-    let refused = |why: String| TransferError::ResumeRefused(why);
+    let entry = device_step(sftp, sftp.stat(remote)).await?;
+    let now = Seen {
+        size: entry.size,
+        modified: entry.modified,
+    };
+    let total = entry.size.unwrap_or(0);
+    let over = |why: String| {
+        Ok(PartCheck {
+            offer: ResumeOffer::over(total, why),
+            now,
+        })
+    };
+    if source.is_some_and(|then| then != now) {
+        return over(format!(
+            "{remote} on the device has another size or time than when the part was started: it changed"
+        ));
+    }
+    let Some(total) = entry.size else {
+        return over(format!("the device does not say the size of {remote}"));
+    };
     let mut file = match tokio::fs::File::open(part).await {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(refused(format!("{} is no longer there", part.display())))
+            return over(format!("{} is no longer there", part.display()))
         }
         Err(error) => return Err(local_error("open", part, error)),
     };
@@ -2314,17 +2552,11 @@ async fn check_download_part(
         .await
         .map_err(|error| local_error("read", part, error))?
         .len();
-    let announced = device_step(sftp, sftp.stat(remote)).await?.size;
-    let Some(total) = announced else {
-        return Err(refused(format!(
-            "the device does not say the size of {remote}"
-        )));
-    };
     if have > total {
-        return Err(refused(format!(
+        return over(format!(
             "{} holds {have} bytes and the file on the device has {total}: the file changed",
             part.display()
-        )));
+        ));
     }
     let compared = have.min(TAIL_COMPARED);
     let at = have - compared;
@@ -2337,19 +2569,20 @@ async fn check_download_part(
         .map_err(|error| local_error("read", part, error))?;
     let theirs = read_remote_at(sftp, remote, at, compared as usize).await?;
     if mine != theirs {
-        return Err(refused(format!(
+        return over(format!(
             "the last {compared} bytes of {} are not the device's: the file on the device changed",
             part.display()
-        )));
+        ));
     }
-    Ok((
-        ResumeOffer {
+    Ok(PartCheck {
+        offer: ResumeOffer {
             bytes: have,
             total,
             compared,
+            starts_over: None,
         },
-        announced,
-    ))
+        now,
+    })
 }
 
 /// What an upload that stopped leaves of its temporary file: kept to go on
@@ -2390,16 +2623,24 @@ async fn sftp_upload(
         Ok(file) => file,
         Err(error) => return failed(local_error("open", local, error)),
     };
-    let total = file.metadata().await.ok().map(|metadata| metadata.len());
+    let metadata = file.metadata().await.ok();
+    let total = metadata.as_ref().map(|metadata| metadata.len());
     progress.total(total);
+    // What the local file is as this part starts (#359).
+    progress.saw(Seen {
+        size: total,
+        modified: metadata.and_then(|metadata| metadata.modified().ok()),
+    });
     // Going on from a part: it is compared with the local file first, and
     // goes on being written under the same temporary name (never the
-    // target in place, #168).
+    // target in place, #168). A part that is no longer the file's is
+    // removed, and the whole file sent again (#359).
     let mut start = 0u64;
     let mut had = 0u64;
     let mut resumed: Option<String> = None;
+    let mut restarted: Option<String> = None;
     if let Some(part) = &options.resume {
-        let checking = async { check_upload_part(sftp, local, part).await };
+        let checking = async { check_upload_part(sftp, local, part, options.source).await };
         let checked = tokio::select! {
             biased;
             () = cancelled(cancel.clone()) => {
@@ -2408,18 +2649,32 @@ async fn sftp_upload(
             checked = while_connected(sftp, checking) => checked,
         };
         match checked {
-            Ok(offer) => {
+            Ok(PartCheck {
+                offer:
+                    ResumeOffer {
+                        starts_over: Some(why),
+                        ..
+                    },
+                ..
+            }) => {
+                if let partial @ Partial::RemainsOnDevice { .. } = remove_remote(sftp, part).await {
+                    return Outcome::Failed {
+                        error: TransferError::ResumeRefused(why),
+                        partial,
+                    };
+                }
+                restarted = Some(why);
+            }
+            Ok(PartCheck { offer, .. }) => {
                 had = offer.bytes;
                 // The requests in flight when it stopped may have landed
                 // out of order, leaving a hole before the end that the
                 // tail check does not see: that window is sent again.
                 start = offer.bytes.saturating_sub(super::sftp::WRITE_WINDOW);
                 resumed = Some(part.clone());
-            }
-            Err(error @ TransferError::ResumeRefused(_)) => {
-                return Outcome::Failed {
-                    error,
-                    partial: remove_remote(sftp, part).await,
+                // The part keeps the time it was started at.
+                if let Some(source) = options.source {
+                    progress.saw(source);
                 }
             }
             Err(error) => {
@@ -2658,6 +2913,12 @@ async fn sftp_upload(
                     None => Placed::InPlace,
                 })
             } else {
+                if let Err(error) = still_as_expected(sftp, options).await {
+                    return Outcome::Failed {
+                        error,
+                        partial: remove_remote(sftp, &temp).await,
+                    };
+                }
                 if let Some(Some(mode)) = old_mode {
                     let _ = device_step(sftp, sftp.set_mode(&temp, mode)).await;
                 }
@@ -2679,6 +2940,7 @@ async fn sftp_upload(
                     placed,
                     verification: Verification::Off,
                     time: TimeKept::NotAsked,
+                    restarted,
                 }),
             }
         }
@@ -2686,6 +2948,7 @@ async fn sftp_upload(
 }
 
 async fn sftp_download(
+    link: &Link,
     sftp: &Sftp,
     remote: &str,
     local: &Path,
@@ -2698,12 +2961,14 @@ async fn sftp_download(
         partial: Partial::Nothing,
     };
     // Going on from a part: compared with the device's file first; it goes
-    // on being written to the same `.part` file.
+    // on being written to the same `.part` file. A part that is no longer
+    // the file's is removed, and the whole file fetched again (#359).
     let mut start = 0u64;
     let mut resumed: Option<PathBuf> = None;
+    let mut restarted: Option<String> = None;
     if let Some(part) = &options.resume {
         let part = PathBuf::from(part);
-        let checking = async { check_download_part(sftp, remote, &part).await };
+        let checking = async { check_download_part(sftp, remote, &part, options.source).await };
         let checked = tokio::select! {
             biased;
             () = cancelled(cancel.clone()) => {
@@ -2712,15 +2977,27 @@ async fn sftp_download(
             checked = while_connected(sftp, checking) => checked,
         };
         match checked {
-            Ok((offer, _)) => {
+            Ok(PartCheck {
+                offer:
+                    ResumeOffer {
+                        starts_over: Some(why),
+                        ..
+                    },
+                ..
+            }) => {
+                if let partial @ Partial::RemainsLocally { .. } = remove_local(&part).await {
+                    return Outcome::Failed {
+                        error: TransferError::ResumeRefused(why),
+                        partial,
+                    };
+                }
+                restarted = Some(why);
+            }
+            Ok(PartCheck { offer, now }) => {
                 start = offer.bytes;
                 resumed = Some(part);
-            }
-            Err(error @ TransferError::ResumeRefused(_)) => {
-                return Outcome::Failed {
-                    error,
-                    partial: remove_local(&part).await,
-                }
+                // The part keeps what the file was when it was started.
+                progress.saw(options.source.unwrap_or(now));
             }
             Err(error) => {
                 return Outcome::Failed {
@@ -2749,13 +3026,22 @@ async fn sftp_download(
             let opening = async {
                 let entry = sftp.stat(remote).await?;
                 let reader = sftp.open_read_at(remote, start).await?;
-                Ok((entry.size, reader))
+                Ok((entry, reader))
             };
             opening.await.map_err(|error| device_error(sftp, error))
         })) => opened,
     };
     let (announced, reader) = match opened {
-        Ok(opened) => opened,
+        Ok((entry, reader)) => {
+            // What the device's file is as this part starts (#359).
+            if resumed.is_none() {
+                progress.saw(Seen {
+                    size: entry.size,
+                    modified: entry.modified,
+                });
+            }
+            (entry.size, reader)
+        }
         Err(error) => {
             return Outcome::Failed {
                 error,
@@ -2819,6 +3105,7 @@ async fn sftp_download(
             .map_err(|error| local_error("write", local, error))?;
         Ok(received)
     };
+    let checking = cancel.clone();
     let copied = tokio::select! {
         biased;
         () = cancelled(cancel) => None,
@@ -2836,13 +3123,47 @@ async fn sftp_download(
             remove_local(&part).await
         }
     };
-    match copied {
+    // A download gone on from a part is hashed whole and compared with
+    // the device's checksum where the device can give one (#359): the
+    // tail check sees only the end of the part.
+    let mut verification = Verification::Off;
+    if let (Some(Ok(_)), Some(_)) = (&copied, &resumed) {
+        if matches!(options.check, UploadCheck::Command(_)) {
+            progress.verifying();
+        }
+        match verify_resumed(link, &options.check, remote, &part, checking).await {
+            Ok(checked) => verification = checked,
+            // The part could not be read: it is kept, to go on from later.
+            Err(Unchecked::Unread(error)) => {
+                return Outcome::Failed {
+                    error,
+                    partial: kept(&part),
+                }
+            }
+            Err(Unchecked::Differs(error)) => {
+                return Outcome::Failed {
+                    error,
+                    partial: remove_local(&part).await,
+                }
+            }
+        }
+    }
+    // The local file is looked at again before the part replaces it.
+    let mut changed = None;
+    if let Some(Ok(_)) = &copied {
+        changed = still_as_expected(sftp, options).await.err();
+    }
+    let outcome = match copied {
         None => Outcome::Cancelled {
             partial: leave().await,
         },
         Some(Err(error)) => Outcome::Failed {
             error,
             partial: leave().await,
+        },
+        Some(Ok(_)) if changed.is_some() => Outcome::Failed {
+            error: changed.expect("checked"),
+            partial: remove_local(&part).await,
         },
         Some(Ok(received)) => match announced {
             Some(announced) => finish_download(&part, local, announced, received).await,
@@ -2854,11 +3175,59 @@ async fn sftp_download(
                     placed: Placed::Renamed,
                     verification: Verification::Off,
                     time: TimeKept::NotAsked,
+                    restarted: None,
                 };
                 place_download(&part, local, done).await
             }
         },
+    };
+    match outcome {
+        Outcome::Done(mut done) => {
+            done.verification = verification;
+            done.restarted = restarted;
+            Outcome::Done(done)
+        }
+        outcome => outcome,
     }
+}
+
+/// Why a resumed download's part was not taken ([`verify_resumed`]).
+enum Unchecked {
+    /// It could not be read to hash: it is kept.
+    Unread(TransferError),
+    /// It is not the device's file: it is removed.
+    Differs(TransferError),
+}
+
+/// The whole of a resumed download's part, hashed here and compared with
+/// the device's checksum of `remote` where the device can give one (the
+/// platform's command, `how`; #359). Where the host asks for a check the
+/// device cannot give, it says so ([`Verification::NotVerified`]).
+async fn verify_resumed(
+    link: &Link,
+    how: &UploadCheck,
+    remote: &str,
+    part: &Path,
+    cancel: watch::Receiver<bool>,
+) -> Result<Verification, Unchecked> {
+    let command = match how {
+        UploadCheck::Off => return Ok(Verification::Off),
+        UploadCheck::Unavailable(why) => {
+            return Ok(Verification::NotVerified {
+                reason: format!("the resumed download was not checked whole: {why}"),
+            })
+        }
+        UploadCheck::Command(command) => command,
+    };
+    let path = part.to_path_buf();
+    let hashes = match tokio::task::spawn_blocking(move || hash_file(&path)).await {
+        Ok(Ok(hashes)) => hashes,
+        Ok(Err(error)) => return Err(Unchecked::Unread(local_error("read", part, error))),
+        Err(error) => return Err(Unchecked::Unread(TransferError::Local(error.to_string()))),
+    };
+    super::verify::check(link, command, remote, Some(&hashes), cancel)
+        .await
+        .map_err(Unchecked::Differs)
 }
 
 /// A new file at `path`, for writing: an error if something is there.
@@ -2949,6 +3318,7 @@ async fn checked_on_disk(local: &Path, announced: u64, received: u64) -> Outcome
         placed: Placed::Renamed,
         verification: Verification::Off,
         time: TimeKept::NotAsked,
+        restarted: None,
     })
 }
 
@@ -3043,6 +3413,7 @@ async fn scp_upload(
                     reason: "the local file's time could not be read".into(),
                 },
             },
+            restarted: None,
         }),
         Err(ScpError::Cancelled) => Outcome::Cancelled {
             partial: Partial::MayRemainOnDevice,
@@ -3277,6 +3648,29 @@ mod claims_tests {
         assert_eq!(claims.others(a, "/flash"), 200);
         claims.release(b);
         assert_eq!(claims.others(a, "/flash"), 0);
+    }
+
+    #[test]
+    fn the_names_of_partial_files_are_told_apart_from_others() {
+        use super::{free_part, is_part_name, remote_temp};
+        let up = remote_temp("/cfg/run.cfg", 0x12_3456_789a);
+        assert!(is_part_name(up.rsplit('/').next().unwrap()), "{up}");
+        let down = free_part(std::path::Path::new("no-such-folder/run.cfg")).unwrap();
+        assert!(is_part_name(down.file_name().unwrap().to_str().unwrap()));
+        for name in [".run.cfg.2.part", ".a.part-00000000ff"] {
+            assert!(is_part_name(name), "{name}");
+        }
+        for name in [
+            "run.cfg",
+            "run.part",
+            ".part",
+            ".x.part-zz",
+            ".x.part-123",
+            ".x.old-0123456789",
+            "x.part-0123456789",
+        ] {
+            assert!(!is_part_name(name), "{name}");
+        }
     }
 
     #[test]

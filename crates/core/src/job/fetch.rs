@@ -130,17 +130,9 @@ pub(crate) fn safe_component(given: &str, fallback: &str) -> String {
     if cleaned.is_empty() {
         return fallback.to_string();
     }
-    let stem = cleaned.split('.').next().unwrap_or_default().trim_end();
-    let reserved = matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || matches!(
-        stem.as_bytes(),
-        [a, b, c, b'1'..=b'9']
-            if [a, b, c].map(u8::to_ascii_uppercase) == *b"COM"
-                || [a, b, c].map(u8::to_ascii_uppercase) == *b"LPT"
-    );
-    if reserved {
+    // The one reserved-name rule (#359): the Files tab's, ZMODEM's and
+    // the TFTP server's too.
+    if crate::workspace::is_device_name(&cleaned) {
         format!("_{cleaned}")
     } else {
         cleaned

@@ -299,18 +299,20 @@ pub(super) async fn files_plan_sync(
 }
 
 /// Does what a confirmed comparison said (#165); `delete` is the separate
-/// yes to its deletions. The copies' states arrive on `on_update`.
+/// yes to its deletions, `clocks` the one to a warning about the clocks
+/// (#359). The copies' states arrive on `on_update`.
 #[tauri::command]
 pub(super) async fn files_start_sync(
     files: State<'_, FileTabs>,
     plan: PlanId,
     anyway: bool,
     delete: bool,
+    clocks: bool,
     on_update: Channel<TransferUpdate>,
 ) -> Result<FolderStarted, String> {
     let (started, watches) = files
         .browsers
-        .start_sync(plan, anyway, delete)
+        .start_sync(plan, anyway, delete, clocks)
         .await
         .map_err(|error| error.to_string())?;
     let added = started.added.iter().cloned().zip(watches).collect();

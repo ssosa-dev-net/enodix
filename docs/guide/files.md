@@ -57,7 +57,10 @@ hidden files included, each with its size, time and permissions.
   press Edit). The editor opens text files up to 1 MiB and refuses a binary
   file, text that is not UTF-8 or UTF-16 with a byte order mark, and a file
   over the limit, each with its reason, so a file is never opened in a way
-  that would change its bytes. The file's encoding (UTF-8 with or without a
+  that would change its bytes. The file passes through a scratch folder in
+  the app's own local data folder (its `edit` folder), removed
+  as soon as the file is read or written; one an app crash left behind is
+  removed the next time the app starts, once it is a day old. The file's encoding (UTF-8 with or without a
   BOM, UTF-16) and line ending (LF, CRLF or CR) are kept when it is saved;
   a file that mixes endings says so and is saved with the commonest one.
   **Save** (or Ctrl+S) writes the file back through the transfer engine,
@@ -167,18 +170,37 @@ hidden files included, each with its size, time and permissions.
 
   **Clocks.** Which file is newer is read from the modification times, so
   both ways trusts the clock of the device as much as this computer's. The
-  app cannot check a device's clock over SFTP: if a device's date is wrong, the
-  wrong file looks newer. Check the device's date before a both-ways run (the
-  dialog says so too). A mirror does not depend on it, except for the
-  warning.
+  app cannot read a device's clock over SFTP, but it looks at the times: when
+  the device has a file dated before 2000 (a clock never set), or most of the
+  files on both sides (at least three) have times more than an hour apart,
+  the plan shows a warning above the lists, and the copy waits until you tick
+  "Yes, the clocks are right". Check the device's date before a both-ways
+  run (the dialog says so too). A mirror does not depend on it, except for
+  the warning about replacing a newer file.
+
+  **Partial files.** The hidden partial file a cancelled or failed transfer
+  kept (`.<name>.part` here, `.<name>.part-<digits>` on the device) is never
+  copied either way nor deleted: the plan lists it as left out. A mirror
+  does not delete the folder that holds one either. A hidden file of your
+  own with the same shape of name (such as `.config.part`) cannot be told
+  from one and is left out too.
+
+  **Each copy is checked as it starts and before it is put in place.** A
+  large synchronisation runs for a while. Just before each copy starts, and
+  again just before the copied file replaces its target, the target is
+  looked at again; if it changed since the comparison (you edited the local
+  file meanwhile), it is not overwritten: the copy is removed, its row says
+  Skipped and the summary lists it as skipped. A mirror then deletes
+  nothing, as when a copy fails.
 
   **Deleting is off.** A mirror leaves files that exist only on its target
   where they are and says how many. Tick "Also list what a mirror would
   delete" to see them (both ways cannot delete); even then the dialog's
   "Yes, delete these as well" box is unticked, and the copy button only
   deletes when it is ticked ("Copy and delete"). Deleting happens last, only
-  when every copy went through (one failed or cancelled copy holds all
-  deletions back, and the summary says so), and each file only if it is
+  when every copy went through (one failed or cancelled copy, or one skipped
+  because its target changed, holds all deletions back, and the summary says
+  so), and each file only if it is
   still as it was when compared and no folder on its way has become a link (on
   this computer or the device) since; a copy is made only if the file it would
   replace is still as it was when compared; a folder is removed only when it is empty.
@@ -359,13 +381,22 @@ direction, name, progress and speed.
 - A cancelled or failed SFTP transfer in the Files tab keeps its partial
   file (the hidden `.part-<digits>` file beside an upload's target, the
   `.<name>.part` file beside a download's) and says so, and its row has a
-  **Resume** button. Resume first compares the part with the other side:
-  the size, and the last 256 KiB read back from both. The question shows
-  how much is already there and that the check passed; **Resume** then
-  sends only the rest, into the same part, and the file is put in place
-  when it is whole, as for any transfer. A part that does not match (the
-  file changed, or the part is longer than the file) is refused and
-  removed; send the file again. Closing the tab removes the parts instead
+  **Resume** button. The part remembers the size and time the file it
+  copies had when the part was started. Resume first compares the part with
+  the other side: that size and time, the part's size, and the last 256 KiB
+  read back from both. The question shows how much is already there and that
+  the check passed; **Resume** then sends only the rest, into the same part,
+  and the file is put in place when it is whole, as for any transfer. A
+  download that went on from a part is then hashed whole and compared with
+  the device's checksum where its platform has a checksum command (the one
+  used to check uploads): a difference fails it and removes the file. On a
+  host that checks uploads but has no checksum command, the finished row
+  says the resumed download was not checked whole. If the part cannot be
+  read to hash it, the transfer fails and the part is kept. A
+  part that does not match (the file changed since, or the part is longer
+  than the file) cannot be gone on from: the question says why and offers
+  **Send again**, which removes the part and sends the whole file; the
+  finished row says it was sent whole again and why. Closing the tab removes the parts instead
   (also those of transfers that ended earlier), and so does sending the
   same file to the same place again: only the part of the latest try is
   kept. A part cannot be removed when the connection is already gone: the
@@ -378,7 +409,11 @@ direction, name, progress and speed.
   partial file may remain.
 - A transfer fails as stalled when the device sends no byte for three
   connect timeouts (45 s with the default timeout of 15 s). A slow link
-  that keeps answering is never stalled, however long the file takes.
+  that keeps answering is never stalled, however long the file takes. A
+  request the device never answers stalls after the same time even while
+  other transfers keep bytes coming, once the device has answered requests
+  sent after it. A device may answer requests out of order: one answered
+  late, but within that time, does not stall.
 - Finished transfers stay listed while the tab is open.
 
 ### Production hosts and existing files
@@ -676,12 +711,20 @@ Which device platforms and versions this was tried on is in the
   needs a typed login.
 - **Renaming onto an existing name fails** on every device tried, and is
   reported as such.
-- **Resume is SFTP only**, and the check is the size and the last 256 KiB,
-  not a hash of the whole part: the SFTP library has no way to ask the
-  device for one. An upload goes back 2 MiB from the end of the part and
+- **Resume is SFTP only**, and the check before it goes on is the file's
+  size and time when the part was started, the part's size and the last
+  256 KiB, not a hash of the whole part: the SFTP library has no way to ask
+  the device for one. A file rewritten in the same second at the same size
+  would pass it. A resumed download is hashed whole afterwards only where
+  the platform has a checksum command (which runs over an exec channel
+  beside SFTP). An upload goes back 2 MiB from the end of the part and
   sends that again, so a device that wrote requests out of order and was
   cut leaves no hole; the size shown after the transfer is still checked,
   and an upload is checked against the device's own checksum.
+- **A name with a blank at its start or end is used as the device lists
+  it**, never trimmed: the editor opens and saves that file, and a download
+  of it is refused with the reason (Windows cannot keep such a name), so
+  the file without the blank is never fetched in its place.
 - **The checksum commands are mostly unchecked on the lab.** What each
   platform runs is in the table above; the lab check (`lab_upload_checksum`)
   says which of them a device answers over an exec channel, and a device

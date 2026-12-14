@@ -28,8 +28,8 @@ mod folder;
 mod permissions;
 mod sync;
 pub use edit::{
-    EditError, EditFormat, EditOpened, FileVersion, LineEnding, SaveOptions, SaveOutcome,
-    TextEncoding, EDIT_MAX_BYTES,
+    sweep_edit_scratch, EditError, EditFormat, EditOpened, FileVersion, LineEnding, SaveOptions,
+    SaveOutcome, TextEncoding, EDIT_MAX_BYTES, SCRATCH_KEPT,
 };
 pub use folder::{
     FolderFailure, FolderPlan, FolderRunId, FolderStarted, FolderSummary, PlanId, Skipped,
@@ -246,6 +246,9 @@ pub enum TransferState {
         /// Why the file's modification time was not kept, when it was
         /// asked to be and was not (#167).
         time: Option<String>,
+        /// A resume that sent the whole file again, its part being no
+        /// longer the file's (#359): why.
+        restarted: Option<String>,
     },
     Failed {
         /// The device's words, or the app's.
@@ -267,6 +270,10 @@ pub enum TransferState {
         /// For an upload whose checksum on the device differs: both
         /// values (#166).
         checksum: Option<ChecksumMismatch>,
+        /// A synchronisation's copy left out because its target changed
+        /// since the comparison (#359): not a failure, and the run's
+        /// summary counts it as left out.
+        left_out: bool,
     },
     Cancelled {
         partial: String,
@@ -293,6 +300,7 @@ impl From<&Status> for TransferState {
                 placed: done.placed.note(),
                 verification: done.verification.clone(),
                 time: done.time.note(),
+                restarted: done.restarted.clone(),
             },
             Status::Finished(Outcome::Failed { error, partial }) => Self::Failed {
                 reason: error.to_string(),
@@ -325,6 +333,7 @@ impl From<&Status> for TransferState {
                     }),
                     _ => None,
                 },
+                left_out: matches!(error, TransferError::TargetChanged { .. }),
             },
             Status::Finished(Outcome::Cancelled { partial }) => Self::Cancelled {
                 partial: partial.to_string(),
@@ -424,11 +433,26 @@ pub struct FileBrowsers {
     /// and host so that a reconnect (a new browser) keeps them: closing the
     /// tab cancels these, and only these, whatever other tabs the host has.
     owned: Mutex<HashMap<(u64, String), Vec<TransferId>>>,
+    /// Where the editor's scratch folders go (#359): the app's private
+    /// data folder; the system's temporary folder when none was given.
+    scratch: Option<PathBuf>,
 }
 
 impl FileBrowsers {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// As [`Self::new`], with the editor's scratch folders (a device's file
+    /// in transit, a configuration often) made in `folder`, the app's
+    /// private data folder, instead of the system's temporary folder
+    /// (#359). Old ones a crash left there are removed by
+    /// [`sweep_edit_scratch`], which the app runs at start.
+    pub fn with_scratch_folder(folder: PathBuf) -> Self {
+        Self {
+            scratch: Some(folder),
+            ..Self::default()
+        }
     }
 
     fn slots(&self) -> MutexGuard<'_, HashMap<BrowserId, Slot>> {
@@ -940,10 +964,9 @@ impl FileBrowsers {
             .map(|(name, transfer)| {
                 // The tab keeps a partial file to go on from (#164).
                 let transfer = transfer.keep_part(keep).keeping_time(times);
-                let transfer = match transfer.direction {
-                    Direction::Upload => transfer.checking(check.clone()),
-                    Direction::Download => transfer,
-                };
+                // An upload is checked on the device once sent; a download
+                // only when it went on from a part (#359).
+                let transfer = transfer.checking(check.clone());
                 let direction = transfer.direction;
                 let remote = transfer.remote.clone();
                 let local = transfer.local.clone();
@@ -1047,7 +1070,7 @@ impl FileBrowsers {
         let transfers = names
             .into_iter()
             .map(|name| {
-                let name = checked_name(&name)?.to_owned();
+                listed_name(&name)?;
                 let remote = join_path(folder, &name);
                 let local = local_path(into, &name)?;
                 Ok((name, Transfer::download(remote, local)))
@@ -1109,8 +1132,7 @@ impl FileBrowsers {
         in_place: bool,
         ignore_space: bool,
     ) -> Result<(Added, TransferWatch), BrowseError> {
-        let remote = remote.trim();
-        let name = checked_name(remote_name(remote))
+        let name = listed_name(remote_name(remote))
             .map_err(|_| bad_name("a path on the device, ending in the file's name, is needed"))?
             .to_owned();
         local_name(&local)?;
@@ -1130,8 +1152,7 @@ impl FileBrowsers {
         remote: &str,
         into: &Path,
     ) -> Result<(Added, TransferWatch), BrowseError> {
-        let remote = remote.trim();
-        let name = checked_name(remote_name(remote))
+        let name = listed_name(remote_name(remote))
             .map_err(|_| bad_name("a path to a file on the device is needed"))?
             .to_owned();
         let local = local_path(into, &name)?;
@@ -1683,9 +1704,17 @@ fn remote_name(path: &str) -> &str {
     path.rsplit(['/', ':']).next().unwrap_or(path)
 }
 
-/// A name for a new folder or a rename, trimmed, unless it cannot be one.
+/// A name the user typed for a new folder or a rename, trimmed, unless it
+/// cannot be one.
 fn checked_name(name: &str) -> Result<&str, BrowseError> {
-    let name = name.trim();
+    listed_name(name.trim())
+}
+
+/// A name as the device listed it (or the last part of a path), used
+/// exactly as it is (#359): a name with a blank at either end is another
+/// file than the one without, so it is never trimmed. Refused only when it
+/// cannot be one name in a folder.
+pub(super) fn listed_name(name: &str) -> Result<&str, BrowseError> {
     let reason = if name.is_empty() {
         "a name is needed"
     } else if name.contains('/') {
