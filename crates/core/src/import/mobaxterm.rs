@@ -184,9 +184,14 @@ fn user_of(text: &str) -> Option<String> {
 const MAX_USER: usize = 256;
 
 /// The name of a serial port at the start of what MobaXterm saved, and the
-/// rest: its list shows `COM3  (USB Serial Port (COM3))`.
+/// rest: its list shows `COM3  (USB Serial Port (COM3))`. A value that is
+/// only the description, `(USB Serial Port)` as saved for a device that
+/// was unplugged, names no port: the port is empty.
 fn serial_port(text: &str) -> (&str, &str) {
     let text = text.trim();
+    if text.starts_with('(') {
+        return ("", text);
+    }
     match text.find(char::is_whitespace) {
         Some(end) => (&text[..end], text[end..].trim()),
         None => (text, ""),
@@ -295,14 +300,25 @@ fn map_session(
                     "the port's description ({description}) is not used"
                 )));
             }
-            session.address = port.clone();
             settings.protocol = Some(crate::workspace::Protocol::Serial);
+            // As the PuTTY import: a serial session with no usable port is
+            // no host.
+            if port.is_empty() {
+                session.unsupported = Some("the session has no serial port".into());
+                session.settings = settings;
+                return (session, gateway);
+            }
             match settings_from_text(&["serial", "port"], TextKind::Text, &port) {
                 Ok(parsed) => settings.serial.port = parsed.serial.port,
                 Err(reason) => {
-                    left_out.push(format!("the serial port {port} is not used: {reason}"))
+                    session.unsupported = Some(cap_reason(&format!(
+                        "the serial port {port} is not usable: {reason}"
+                    )));
+                    session.settings = settings;
+                    return (session, gateway);
                 }
             }
+            session.address = port.clone();
             // The speed, written either as it is or after a leading 100.
             const SPEEDS: [u32; 9] = [
                 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115_200, 230_400,

@@ -959,7 +959,11 @@ impl Sender {
             self.tries += 1;
             transfer.retried();
             if self.tries > transfer.timeouts.retries {
-                transfer.fail("the device kept refusing the file's blocks");
+                if sent == Sent::Eot {
+                    transfer.fail(end_not_confirmed(transfer, "kept refusing"));
+                } else {
+                    transfer.fail("the device kept refusing the file's blocks");
+                }
                 return;
             }
         } else {
@@ -1058,13 +1062,33 @@ impl Sender {
                 self.tries += 1;
                 transfer.retried();
                 if self.tries > transfer.timeouts.retries {
-                    transfer.fail("the device stopped answering");
+                    if sent == Sent::Eot {
+                        transfer.fail(end_not_confirmed(transfer, "did not confirm"));
+                    } else {
+                        transfer.fail("the device stopped answering");
+                    }
                 } else {
                     self.put(transfer, sent, packet, now);
                 }
             }
         }
     }
+}
+
+/// Why a send failed once every block of the file was acknowledged and only
+/// the end of it (EOT) was not: the device may well have the whole file (a
+/// receiver that ends at once can lose its last ACK), which "stopped
+/// answering" would hide.
+fn end_not_confirmed(transfer: &Transfer, how: &str) -> String {
+    let file = transfer
+        .status
+        .file
+        .as_deref()
+        .map_or_else(|| "the file".to_string(), |name| name.to_string());
+    format!(
+        "every block of {file} was acknowledged, but the device {how} the end of the file: \
+         it may have the whole file; check it on the device before sending it again"
+    )
 }
 
 /// A file being received.

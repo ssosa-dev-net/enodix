@@ -757,6 +757,10 @@ pub enum EditError {
 fn invalid_name(name: &str, reason: &str) -> String {
     if name.is_empty() {
         "the name is empty".into()
+    } else if name.chars().count() > 60 {
+        // A name too long to be one is not shown whole.
+        let start: String = name.chars().take(40).collect();
+        format!("\"{start}…\" cannot be used as a name: {reason}")
     } else {
         format!("\"{name}\" cannot be used as a name: {reason}")
     }
@@ -2262,12 +2266,24 @@ pub(crate) fn is_device_name(name: &str) -> bool {
     numbered("COM") || numbered("LPT")
 }
 
+/// The longest folder or host name, in bytes of UTF-8. A file name is at
+/// most 255 bytes on Linux and macOS (255 UTF-16 units on Windows, which
+/// this keeps to as well), and the longest one the workspace makes for a
+/// name is the hidden file a host is written to first, `.<name>.yaml.tmp`.
+const MAX_NAME_BYTES: usize = 255 - "..yaml.tmp".len();
+const _: () = assert!(MAX_NAME_BYTES == 245, "the reason below names 245");
+
 /// A folder or host name, trimmed, if it is a file name that works on every
 /// system and that the workspace format does not reserve.
 fn check_name(name: &str) -> Result<&str, EditError> {
     let name = name.trim();
     let reason = if name.is_empty() {
         Some("it is empty")
+    } else if name.len() > MAX_NAME_BYTES {
+        Some(
+            "it is too long for a file name: at most 245 bytes (245 plain letters, fewer \
+             with accents or in other scripts)",
+        )
     } else if name.starts_with('.') {
         Some("names starting with `.` are hidden")
     } else if name.starts_with('_') {

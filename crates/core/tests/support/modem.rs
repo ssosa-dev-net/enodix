@@ -53,6 +53,9 @@ pub struct Faults {
     pub damage_start: Option<u64>,
     /// Sending, drops one byte of a data block on the line.
     pub drop_byte: Option<DropByte>,
+    /// Receiving, answers every EOT with a NAK: the end of the file is
+    /// never confirmed, though every block was taken.
+    pub refuse_eot: bool,
 }
 
 /// A byte lost on the line: byte `index` of data block `block` (0 is its
@@ -281,6 +284,10 @@ impl ModemDevice {
                     }
                 }
                 match self.byte(WAIT).expect("the session stopped sending") {
+                    EOT if self.faults.refuse_eot => {
+                        eots += 1;
+                        self.write(&[NAK]);
+                    }
                     EOT if batch && eots == 0 => {
                         eots = 1;
                         self.write(&[NAK]);
