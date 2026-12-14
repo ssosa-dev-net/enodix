@@ -610,7 +610,11 @@ Each built-in platform adds its own: on IOS `erase flash:`, `configure
 replace`, `factory-reset`, `install activate` and clearing every BGP
 session; on NX-OS `init system`, `install all`, `no feature bgp`; on EOS `zerotouch
 cancel`; on Junos `request vmhost reboot`, `load factory-default`, `restart
-routing`; on SR Linux `tools platform chassis reboot`. A workspace adds
+routing`; on SR Linux `tools platform chassis reboot`. A host whose
+platform is not a built-in one (no platform, or one your workspace
+defines) also gets every built-in platform's `erase`, `format`, `reload`
+and `write` commands, such as `erase /all nvram:` and `erase flash:`,
+since those take a device down whatever it is. A workspace adds
 more for a platform with `guarded_commands` in its platform definitions
 (see [Inventory](inventory.md#platforms)); it cannot remove the app's.
 
@@ -629,15 +633,23 @@ reboot`), `env`, `exec`, `nohup`, `command` and `bash` before it, options of
 cancel`, a soft BGP reset (`clear ip bgp * soft in`, the word `soft` in
 full, not a VRF named soft) and `format` as an output filter (`show run |
 format ...`); a command your workspace adds is matched as written, even
-then. What is not caught: a line you type yourself (keys are yours, and only
-a paste is checked), a shorter form than the app's (`re`), aliases, macros
-and scripts on the device, a command quoted or escaped inside the word
-(`'reboot'`, `"reboot"`, `r\eboot`, `bash -c "reboot"`), a command split
-over two lines, and a
-configuration change that cuts the device off (an access list, `shutdown`
-on the management interface). A line with no line break is not checked:
-it runs nothing until you press Enter. The forms were written from the
-platforms' documentation, not checked on each device.
+then.
+
+The guard checks only lines that a paste, a snippet or the command window
+sends, each line whole. It does not see:
+
+- what you type: keys are yours, and only a paste is checked;
+- a line pasted with no line break: it runs nothing until you press
+  Enter, and pressing Enter is typing;
+- a command split over two pastes, or over two lines;
+- a form shorter than the app's: the shortest forms were written from
+  memory of each platform's parser and were not checked on a device, so a
+  device may accept a shorter one;
+- aliases, macros and scripts on the device;
+- a command quoted or escaped inside the word (`'reboot'`, `"reboot"`,
+  `r\eboot`, `bash -c "reboot"`);
+- a configuration change that cuts the device off (an access list,
+  `shutdown` on the management interface).
 
 ## Session logs
 

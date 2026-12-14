@@ -11,7 +11,7 @@ use std::fs;
 use enodix_core::approvals::Approvals;
 use enodix_core::guard::{asks, CommandGuard, GuardSource, GuardedCommand, EVERYWHERE};
 use enodix_core::paste::{PasteGate, PasteRefused, PasteRules, PasteSafety, SessionNow};
-use enodix_core::platform::PlatformInUse;
+use enodix_core::platform::{built_in_platforms, PlatformInUse, BUILT_IN_PLATFORMS};
 use enodix_core::session::SessionId;
 use enodix_core::steps::{Permission, StartError, Step, StepRuns, Steps};
 use enodix_core::template::Variables;
@@ -100,17 +100,19 @@ fn every_host_guards_the_common_commands_with_a_platform_or_without() {
     }
     // A platform's own commands only on that platform.
     assert_eq!(
-        matched(&guard_of(&workspace, "ios.yaml"), "erase flash:"),
-        Some("era[se] fla[sh:]".into())
+        matched(
+            &guard_of(&workspace, "ios.yaml"),
+            "configure replace flash:a"
+        ),
+        Some("conf[igure] rep[lace]".into())
     );
-    assert_eq!(
-        matched(&guard_of(&workspace, "bare.yaml"), "erase flash:"),
-        None
-    );
-    assert_eq!(
-        matched(&guard_of(&workspace, "own.yaml"), "erase flash:"),
-        None
-    );
+    for host in ["bare.yaml", "own.yaml", "unknown.yaml"] {
+        assert_eq!(
+            matched(&guard_of(&workspace, host), "configure replace flash:a"),
+            None,
+            "{host}"
+        );
+    }
 }
 
 #[test]
@@ -765,5 +767,128 @@ fn nx_os_guards_removing_the_bgp_feature() {
     assert_eq!(
         matched(&guard_of(&workspace, "ios.yaml"), "no feature bgp"),
         None
+    );
+}
+
+// --- #354: the shortest forms, and hosts with no built-in platform ---
+
+/// The line made of the shortest form of each word of `command` (a word
+/// in angle brackets becomes `x`).
+fn shortest_line(command: &str) -> String {
+    command
+        .split_whitespace()
+        .map(|word| {
+            if word.len() > 2 && word.starts_with('<') && word.ends_with('>') {
+                "x"
+            } else {
+                word.split('[').next().unwrap()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn every_shipped_command_is_caught_from_its_shortest_form_and_not_below_it() {
+    let listed = built_in_platforms();
+    let mut lists = vec![(None, EVERYWHERE)];
+    lists.extend(
+        BUILT_IN_PLATFORMS
+            .iter()
+            .map(|platform| (Some(platform.name), platform.guarded_commands)),
+    );
+    for (platform, commands) in lists {
+        let guard = CommandGuard::for_platform(platform, &listed);
+        for command in commands.iter().copied() {
+            let line = shortest_line(command);
+            assert_eq!(
+                matched(&guard, &line).as_deref(),
+                Some(command),
+                "{platform:?}: {line:?}"
+            );
+            assert_eq!(
+                matched(&guard, &line.to_uppercase()).as_deref(),
+                Some(command),
+                "{platform:?}: {line:?} in capitals"
+            );
+            // One letter short of the shortest form, in each word that has
+            // one: not this command.
+            let words: Vec<&str> = command.split_whitespace().collect();
+            for (at, word) in words.iter().enumerate() {
+                let Some((least, _)) = word.split_once('[') else {
+                    continue;
+                };
+                if least.chars().count() < 2 {
+                    continue;
+                }
+                let mut short: Vec<String> = words.iter().map(|word| shortest_line(word)).collect();
+                short[at] = least[..least.len() - 1].to_string();
+                let short = short.join(" ");
+                assert_ne!(
+                    matched(&guard, &short).as_deref(),
+                    Some(command),
+                    "{platform:?}: {short:?} is shorter than the shortest form"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_host_without_a_built_in_platform_gets_every_platforms_erase_format_reload_and_write() {
+    let (_temp, workspace) = workspace(
+        "mine:\n  prompt: '>'\n",
+        &[
+            ("bare.yaml", None),
+            ("own.yaml", Some("mine")),
+            ("unknown.yaml", Some("no-such-platform")),
+            ("ios.yaml", Some("ios")),
+            ("eos.yaml", Some("eos")),
+        ],
+    );
+    let destructive = ["erase", "format", "reload", "write"];
+    let union: Vec<&str> = BUILT_IN_PLATFORMS
+        .iter()
+        .flat_map(|platform| platform.guarded_commands.iter().copied())
+        .filter(|command| {
+            let first = command
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .replace(['[', ']'], "");
+            destructive.contains(&first.as_str())
+        })
+        .collect();
+    assert!(union.contains(&"era[se] /all"), "{union:?}");
+    for host in ["bare.yaml", "own.yaml", "unknown.yaml"] {
+        let guard = guard_of(&workspace, host);
+        for command in &union {
+            let line = shortest_line(command);
+            assert_eq!(
+                matched(&guard, &line).as_deref(),
+                Some(*command),
+                "{host}: {line:?}"
+            );
+        }
+        for line in ["erase /all nvram:", "erase flash:", "era boo"] {
+            assert!(matched(&guard, line).is_some(), "{host}: {line:?} passed");
+        }
+        // Only those words: another platform's other commands stay its own.
+        assert_eq!(matched(&guard, "configure replace flash:a"), None, "{host}");
+        assert_eq!(matched(&guard, "load factory-default"), None, "{host}");
+    }
+    // The same as a guard made for no host.
+    assert_eq!(
+        guard_of(&workspace, "bare.yaml"),
+        CommandGuard::everywhere()
+    );
+    // A built-in platform keeps to its own list.
+    assert_eq!(
+        matched(&guard_of(&workspace, "eos.yaml"), "erase /all nvram:"),
+        None
+    );
+    assert_eq!(
+        matched(&guard_of(&workspace, "ios.yaml"), "erase /all nvram:").as_deref(),
+        Some("era[se] /all")
     );
 }
