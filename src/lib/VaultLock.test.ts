@@ -10,7 +10,7 @@ import VaultSection from "./VaultSection.svelte";
 import VaultUnlockCard from "./VaultUnlockCard.svelte";
 import { preferences, type Preferences } from "./preferences.svelte";
 import { followUserInput, INPUT_REPORT_MS } from "./userInput";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
 import type { VaultStatus } from "./vault";
 
 let target: HTMLElement;
@@ -231,4 +231,25 @@ test("nothing is said while the computer is watched, and a change is followed (#
   await settle();
   flushSync();
   expect(watchNote()).toBeNull();
+});
+
+test("a change that comes before the first answer is not undone by it (#355)", async () => {
+  preferences.current.vaultLockWithComputer = true;
+  const first = pending<unknown>();
+  await securityWith(undefined);
+  unmount(shown!);
+  shown = null;
+  shell.answer("computer_watch_status", () => first.promise);
+  shown = mount(VaultSection, { target });
+  await settle();
+  await shell.emit("computer-watch-changed", {
+    locking: false,
+    sleeping: false,
+    problem: "no system bus",
+  });
+  await settle();
+  first.resolve({ locking: true, sleeping: true, problem: null });
+  await settle();
+  flushSync();
+  expect(watchNote()!.dataset.computerWatch).toBe("none");
 });

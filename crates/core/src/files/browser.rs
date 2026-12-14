@@ -50,7 +50,9 @@ use crate::credentials::AddressChange;
 use crate::known_hosts::KnownHosts;
 use crate::platform::PlatformDefinition;
 use crate::session::connection::{ConnectError, FileConnection, OpeningEvent};
-use crate::session::{HostKeyDecision, HostKeyQuestion, LoginPrompt, QuestionId, Reply, SshTarget};
+use crate::session::{
+    HostKeyDecision, HostKeyQuestion, LockGate, LoginPrompt, QuestionId, Reply, SshTarget,
+};
 
 /// How long a closed browser's connection stays for its host's cancelled
 /// transfer to clean up (remove its partial file).
@@ -396,6 +398,15 @@ fn local_path(into: &Path, name: &str) -> Result<PathBuf, BrowseError> {
     }
 }
 
+/// [`FileBrowsers::locks`], as it changes.
+struct LockSignal(tokio::sync::watch::Sender<u64>);
+
+impl Default for LockSignal {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(0).0)
+    }
+}
+
 /// The open browsers, by id, and their hosts' transfers. Closing one (or
 /// dropping this) closes its connection.
 #[derive(Default)]
@@ -413,6 +424,9 @@ pub struct FileBrowsers {
     /// How many times the logins were dropped ([`Self::forget_logins`]):
     /// a browser still logging in at a lock keeps nothing (#96).
     locks: Arc<AtomicU64>,
+    /// The same count, for the browsers waiting for the user to follow
+    /// (#355: a lock ends a card with a stored login behind it).
+    lock_signal: LockSignal,
     /// The transfers each window's tabs added to a host (#167), by window
     /// and host so that a reconnect (a new browser) keeps them: closing the
     /// tab cancels these, and only these, whatever other tabs the host has.
@@ -512,8 +526,13 @@ impl FileBrowsers {
         let (commands_tx, commands) = mpsc::unbounded_channel();
         let open = Arc::new(Mutex::new(Reach::default()));
         let asking = Arc::new(AtomicBool::new(false));
+        // A card with a stored login behind it ends at a lock (#355).
+        let lock_gate = target
+            .holds_stored_login()
+            .then(|| LockGate::new(self.lock_signal.0.subscribe(), as_of));
         let task = tokio::spawn(run(
             Run {
+                lock_gate,
                 locks: self.locks.clone(),
                 as_of,
                 key: id.0,
@@ -778,7 +797,8 @@ impl FileBrowsers {
     /// login; a browser connected over SFTP stays connected.
     pub fn forget_logins(&self) {
         // First: a browser that keeps its link after this sees it.
-        self.locks.fetch_add(1, Ordering::SeqCst);
+        let locks = self.locks.fetch_add(1, Ordering::SeqCst) + 1;
+        self.lock_signal.0.send_replace(locks);
         let links: Vec<Link> = self
             .slots()
             .values()
@@ -1271,6 +1291,8 @@ struct Run {
     /// [`FileBrowsers::locks`], and its count when the browser opened.
     locks: Arc<AtomicU64>,
     as_of: u64,
+    /// Ends its login's waits for the user at a lock (#355).
+    lock_gate: Option<LockGate>,
 }
 
 /// Why a browser that was logging in when the vault was locked (#96) did
@@ -1299,6 +1321,7 @@ async fn run(
         asking,
         locks,
         as_of,
+        lock_gate,
     } = run;
     let locked = || locks.load(Ordering::SeqCst) != as_of;
     let send = |event| {
@@ -1310,7 +1333,7 @@ async fn run(
     transfers.on_notice(&host, key, move |text| {
         let _ = notices.send(BrowserEvent::Notice { text });
     });
-    let mut opening = FileConnection::open_moved(target, known_hosts, moves);
+    let mut opening = FileConnection::open_gated(target, known_hosts, moves, lock_gate);
     let connection = loop {
         tokio::select! {
             event = opening.next() => match event {

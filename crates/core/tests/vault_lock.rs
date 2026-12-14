@@ -680,9 +680,11 @@ async fn a_session_worked_out_before_a_lock_is_not_opened_after_it() {
 /// A Files tab still logging in when the vault is locked (here, waiting
 /// on its host-key question) does not go on with the login it read: over
 /// SFTP it fails saying so, and an SCP-only device's login starts dropped.
+/// Waiting at its host-key card, it ends at the lock and sends nothing
+/// (#355).
 #[tokio::test]
 async fn a_files_tab_logging_in_at_a_lock_keeps_nothing() {
-    use enodix_core::files::{BrowserEvent, FileBrowsers, VAULT_LOCKED_WHILE_LOGGING_IN};
+    use enodix_core::files::{BrowserEvent, FileBrowsers};
     use enodix_core::known_hosts::KnownHosts;
     use enodix_core::session::HostKeyDecision;
     async fn next(events: &mut tokio::sync::mpsc::UnboundedReceiver<BrowserEvent>) -> BrowserEvent {
@@ -708,11 +710,15 @@ async fn a_files_tab_logging_in_at_a_lock_keeps_nothing() {
         BrowserEvent::HostKey { .. }
     ));
     locker.lock().unwrap();
+    // Too late: the card ended at the lock, and its stored password is
+    // never sent (#355).
     browsers.decide_host_key(id, HostKeyDecision::TrustOnce);
     match next(&mut events).await {
-        BrowserEvent::Failed { reason } => assert_eq!(reason, VAULT_LOCKED_WHILE_LOGGING_IN),
+        BrowserEvent::Failed { reason } => assert_eq!(reason, OpenError::VaultLocked.to_string()),
         other => panic!("expected a failure, got {other:?}"),
     }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.logins(), 0, "the stored password was not sent");
 
     // SCP only.
     let server = TestSshServer::start().await;
@@ -725,11 +731,15 @@ async fn a_files_tab_logging_in_at_a_lock_keeps_nothing() {
         BrowserEvent::HostKey { .. }
     ));
     locker.lock().unwrap();
+    // Too late: the card ended at the lock, and its stored password is
+    // never sent (#355).
     browsers.decide_host_key(id, HostKeyDecision::TrustOnce);
     match next(&mut events).await {
-        BrowserEvent::Failed { reason } => assert_eq!(reason, VAULT_LOCKED_WHILE_LOGGING_IN),
+        BrowserEvent::Failed { reason } => assert_eq!(reason, OpenError::VaultLocked.to_string()),
         other => panic!("expected a failure, got {other:?}"),
     }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.logins(), 0, "the stored password was not sent");
 }
 
 /// A Files tab whose target was read just before a lock (the shell reads
@@ -1383,4 +1393,130 @@ fn a_lock_during_an_unlock_keeps_the_vault_locked() {
     assert!(refused.to_string().contains("locked again"), "{refused}");
     assert_eq!(store.status(), VaultStatus::Locked);
     store.unlock(MASTER).unwrap();
+}
+
+/// A key passphrase card for a key read from a credential profile ends at
+/// a lock: the passphrase given afterwards opens nothing (#355).
+#[tokio::test]
+async fn a_lock_during_a_profile_keys_passphrase_card_ends_the_session() {
+    let server = TestSshServer::start().await;
+    let temp = TempDir::new().unwrap();
+    let lab = Lab::new(server.port());
+    let manager = support::manager();
+    let locker = VaultLocker::new(lab.store.clone(), manager.clone());
+    let key = temp.path().join("id_ed25519");
+    server.write_client_key(&key, Some("open sesame"));
+    let (id, mut events) = manager.open(
+        SessionTarget::Ssh(SshTarget {
+            username: USERNAME.into(),
+            auth: SshAuth::PrivateKey {
+                key_file: key,
+                passphrase: None,
+                owner: Some(Box::new(enodix_core::session::KeyOwner {
+                    scope: lab.workspace.credential_scope(),
+                    profile: "lab".into(),
+                })),
+            },
+            ..server.target()
+        }),
+        SIZE,
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let prompt = next_prompt(&mut events).await;
+    assert!(prompt.passphrase.is_some(), "{prompt:?}");
+
+    locker.lock().unwrap();
+    let _ = manager.answer_prompt(id, prompt.id, vec!["open sesame".into(), "session".into()]);
+
+    let SessionState::Closed(reason) = next_state(&mut events).await else {
+        panic!("the session ends");
+    };
+    assert_eq!(reason, CloseReason::Failed(OpenError::VaultLocked));
+    assert_eq!(server.logins(), 0);
+}
+
+/// A keyboard-interactive question (a one-time code after the stored
+/// password) waiting at a lock ends the session: nothing more is sent
+/// (#355).
+#[tokio::test]
+async fn a_lock_during_a_keyboard_interactive_question_ends_the_session() {
+    let server = TestSshServer::start().await;
+    let lab = Lab::new(server.port());
+    let manager = support::manager();
+    let locker = VaultLocker::new(lab.store.clone(), manager.clone());
+    let (id, mut events) = manager.open(
+        SessionTarget::Ssh(SshTarget {
+            username: support::OTP_USERNAME.into(),
+            auth: SshAuth::Password(PASSWORD.into()),
+            ..server.target()
+        }),
+        SIZE,
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let prompt = next_prompt(&mut events).await;
+    assert_eq!(prompt.name, support::CODE_NAME);
+
+    locker.lock().unwrap();
+    let _ = manager.answer_prompt(id, prompt.id, vec![support::ONE_TIME_CODE.into()]);
+
+    let SessionState::Closed(reason) = next_state(&mut events).await else {
+        panic!("the session ends");
+    };
+    assert_eq!(reason, CloseReason::Failed(OpenError::VaultLocked));
+    assert_eq!(server.logins(), 0, "the code was not sent");
+}
+
+/// A telnet session locked after it connected and before the device asks
+/// answers nothing: its login watch ends at the lock (#355).
+#[tokio::test]
+async fn a_telnet_login_watch_answers_nothing_after_a_lock() {
+    use enodix_core::session::SessionEvent;
+    use support::telnet::{EchoMode, TestTelnetServer, USERNAME_PROMPT};
+
+    // A banner in pieces: the question comes about half a second after
+    // the connection.
+    let banner: Vec<&[u8]> = vec![b"Welcome\r\n"; 8];
+    let server = TestTelnetServer::start_with_banner(EchoMode::Remote, &banner).await;
+    let mut lab = Lab::new(1);
+    fs::write(
+        lab.workspace.root().join("t1.yaml"),
+        format!(
+            "address: 127.0.0.1\nport: {}\nprotocol: telnet\ncredential_profile: lab\nplatform: ios\nanswer_login: true\n",
+            server.port()
+        ),
+    )
+    .unwrap();
+    assert!(lab.workspace.refresh().unwrap());
+    let manager = support::manager();
+    let locker = VaultLocker::new(lab.store.clone(), manager.clone());
+    let session = lab
+        .profiles()
+        .host_session(&HostId::new("t1.yaml"), HostWay::Telnet)
+        .unwrap();
+    let (_id, mut events) = manager.open_host(session, SIZE, OpenOptions::default());
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+
+    locker.lock().unwrap();
+
+    let mut shown = Vec::new();
+    let mut answered = 0;
+    tokio::time::timeout(support::WAIT, async {
+        while !shown.ends_with(USERNAME_PROMPT) {
+            match events.next().await {
+                Some(SessionEvent::Output(bytes)) => {
+                    events.acknowledge(bytes.len());
+                    shown.extend_from_slice(&bytes);
+                }
+                Some(SessionEvent::LoginAnswered(_)) => answered += 1,
+                Some(_) => {}
+                None => panic!("the session went away"),
+            }
+        }
+    })
+    .await
+    .expect("the question in time");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(answered, 0);
+    assert!(server.logins().is_empty(), "nothing was answered");
 }

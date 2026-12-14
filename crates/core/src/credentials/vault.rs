@@ -1609,7 +1609,7 @@ impl ActiveStore {
             State::Missing => Err(self.missing()),
             State::Unlocked(_) | State::Locked => {
                 *state = State::Unlocked(vault);
-                drop(state);
+                // Under the state's lock, as a lock holds it (#355).
                 crate::session::resume_remembering();
                 Ok(())
             }
@@ -1636,6 +1636,11 @@ impl ActiveStore {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         // Under the state's lock: an unlock deriving its key now sees it.
         self.locks.fetch_add(1, Ordering::SeqCst);
+        // Nothing is remembered until the next unlock (#355), held under
+        // the same lock that unlock resumes it under.
+        if matches!(*state, State::Locked | State::Unlocked(_)) {
+            crate::session::hold_remembering();
+        }
         match *state {
             State::Off => Err(VaultError::NoVault),
             State::Missing => Err(self.missing()),

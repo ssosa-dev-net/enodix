@@ -277,6 +277,17 @@ impl SessionTarget {
         anti_idle.and_then(|anti_idle| anti_idle.send.as_mut())
     }
 
+    /// Whether it holds a stored login a lock of the vault must stop
+    /// (#355): a password, a passphrase, a proxy's password, or a key read
+    /// from a credential profile ([`KeyOwner`]).
+    fn holds_stored_login(&mut self) -> bool {
+        self.holds_secret()
+            || self
+                .logins()
+                .into_iter()
+                .any(|auth| matches!(auth, SshAuth::PrivateKey { owner: Some(_), .. }))
+    }
+
     fn logins(&mut self) -> Vec<&mut SshAuth> {
         let (auth, jumps) = match self {
             Self::Ssh(target) => (Some(&mut target.auth), &mut target.jump_hosts),
@@ -290,6 +301,28 @@ impl SessionTarget {
 }
 
 impl SshTarget {
+    /// [`SessionTarget::holds_stored_login`] of this target (#355).
+    pub(crate) fn holds_stored_login(&self) -> bool {
+        let stored = |auth: &SshAuth| {
+            matches!(
+                auth,
+                SshAuth::Password(_)
+                    | SshAuth::PrivateKey {
+                        passphrase: Some(_),
+                        ..
+                    }
+                    | SshAuth::PrivateKey { owner: Some(_), .. }
+            )
+        };
+        stored(&self.auth)
+            || self.jump_hosts.iter().any(|jump| stored(&jump.auth))
+            || self
+                .proxy
+                .as_ref()
+                .and_then(Proxy::login)
+                .is_some_and(ProxyLogin::holds_password)
+    }
+
     /// Its passwords and key passphrases (the jump hosts' too) overwritten
     /// in memory, where they are (#96).
     pub(crate) fn wipe(&mut self) {
@@ -2652,12 +2685,8 @@ impl SessionManager {
         let logins_as_of = self.logins_generation();
         // A connection that would send a stored login once the user has
         // answered a card ends if the vault locks meanwhile (#355).
-        let lock_gate =
-            (entry.target.holds_secret() || login_answers.is_some()).then(|| LockGate {
-                locks: self.inner.locks.subscribe(),
-                as_of: logins_as_of,
-                hit: Arc::default(),
-            });
+        let lock_gate = (entry.target.holds_stored_login() || login_answers.is_some())
+            .then(|| LockGate::new(self.inner.locks.subscribe(), logins_as_of));
         let when_connected = entry.options.when_connected.clone().map(|hook| {
             let manager = manager.clone();
             Box::new(move |events: &mpsc::UnboundedSender<SessionEvent>| {
@@ -3460,7 +3489,7 @@ struct Link {
 /// its connection holds a stored login it would send once the user has
 /// answered, so a card answered after the lock must not lead to it.
 #[derive(Clone)]
-struct LockGate {
+pub(crate) struct LockGate {
     /// [`SessionManager::logins_generation`], as it changes.
     locks: watch::Receiver<u64>,
     /// The generation the connection's login was read at.
@@ -3471,8 +3500,18 @@ struct LockGate {
 }
 
 impl LockGate {
+    /// A gate that `locks` (a count of locks, as it changes) closes once it
+    /// is no longer `as_of`.
+    pub(crate) fn new(locks: watch::Receiver<u64>, as_of: u64) -> Self {
+        Self {
+            locks,
+            as_of,
+            hit: Arc::default(),
+        }
+    }
+
     /// Whether the vault was locked since the login was read.
-    fn locked(&self) -> bool {
+    pub(crate) fn locked(&self) -> bool {
         *self.locks.borrow() != self.as_of
     }
 
@@ -3504,7 +3543,7 @@ impl LockGate {
         }
     }
 
-    fn was_hit(&self) -> bool {
+    pub(crate) fn was_hit(&self) -> bool {
         self.hit.load(Ordering::SeqCst)
     }
 }
@@ -3514,6 +3553,12 @@ impl Link {
     /// questions, if the session answers them (#131). The answers move
     /// into it: once the watch ends (30 s at most) they are wiped, not
     /// kept for the life of the connection (#355).
+    /// Whether the vault was locked since this connection's login was
+    /// read: its login watch answers nothing more (#355).
+    fn login_locked(&self) -> bool {
+        self.lock_gate.as_ref().is_some_and(LockGate::locked)
+    }
+
     fn login_watch(&mut self) -> Option<login_answer::LoginWatch> {
         self.login_answers.take().map(login_answer::LoginWatch::new)
     }

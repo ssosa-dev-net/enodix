@@ -690,6 +690,7 @@ impl FileConnection {
                 let scp = Scp {
                     target: std::sync::Mutex::new(target.clone()),
                     forgotten: std::sync::atomic::AtomicBool::new(false),
+                    forgets: tokio::sync::watch::channel(0).0,
                     known_hosts: known_hosts.clone(),
                     no_sftp,
                     hint: junos.then_some(JUNOS_NO_SFTP),
@@ -768,6 +769,9 @@ pub struct Scp {
     /// The login was dropped when the vault was locked: no transfer
     /// connects with this any more.
     forgotten: std::sync::atomic::AtomicBool,
+    /// 1 once [`Scp::forget_login`] ran: a transfer's connection waiting at
+    /// a card with the login ends then (#355).
+    forgets: tokio::sync::watch::Sender<u64>,
     known_hosts: KnownHosts,
     no_sftp: NoSftp,
     hint: Option<&'static str>,
@@ -808,6 +812,7 @@ impl Scp {
     pub fn forget_login(&self) {
         self.forgotten
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.forgets.send_replace(1);
         let mut target = self
             .target
             .lock()
@@ -828,7 +833,11 @@ impl Scp {
     /// Opens a connection for one transfer, attended: a typed login is
     /// asked again each time.
     pub fn connect(&self) -> Opening {
-        FileConnection::open(self.target(), self.known_hosts.clone())
+        let target = self.target();
+        // A card with this login behind it ends when it is dropped (#355).
+        let gate = (!self.login_forgotten() && target.holds_stored_login())
+            .then(|| crate::session::LockGate::new(self.forgets.subscribe(), 0));
+        FileConnection::open_gated(target, self.known_hosts.clone(), Vec::new(), gate)
     }
 
     /// Opens a connection for one transfer with nobody to ask; refused once

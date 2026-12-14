@@ -1,7 +1,9 @@
 Security
 
-- Locking the vault now ends a session that waits at its host-key or key
-  passphrase card with a stored login to send afterwards ("the vault was
+- Locking the vault now ends a session or Files tab that waits at its
+  host-key, key passphrase or login question card with a stored login to
+  send afterwards, and a telnet or serial session answers no login
+  question after it ("the vault was
   locked while the login waited for you"), and a key passphrase given after
   a lock, or while the vault stays locked, is not remembered. Remembered key
   passphrases are forgotten when the computer locks or sleeps even with the

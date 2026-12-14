@@ -326,9 +326,11 @@ or off.
   A session, job plan or Files tab whose login was being read when the
   lock came is refused rather than kept, and a backup on login waiting
   for your answer does not run: it says the vault is locked. A session
-  waiting for you (its host-key card, a key passphrase, a login question)
-  with a stored login to send afterwards ends at the lock, saying the
-  vault was locked: answering the card afterwards sends nothing. A key
+  or a Files tab waiting for you (its host-key card, a key passphrase, a
+  login question) with a stored login to send afterwards ends at the
+  lock, saying the vault was locked: answering the card afterwards sends
+  nothing. A telnet or serial session that answers the device's login
+  questions answers none after a lock. A key
   passphrase you give after the lock, or while the vault stays locked,
   opens the key for that login only and is not remembered, whatever you
   chose. Remembered key passphrases are also forgotten when the vault is
@@ -347,7 +349,8 @@ or off.
   only a profile's name, username or key file copies no password (with
   the keychain the entry is read whole, and that copy is wiped). A telnet
   or serial session's login answers are wiped once its login watch ends
-  (30 seconds at most after it connects), not kept for the connection.
+  (30 seconds at most after it connects, or at a lock), not kept for the
+  connection.
 - **What locking does not reach:**
   - A connection that is open holds the login it logged in with until it
     ends; that copy is wiped then. Some copies cannot be wiped by the app:

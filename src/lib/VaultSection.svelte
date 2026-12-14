@@ -69,12 +69,19 @@
 
   /** What the app watches of the computer (#355): never assumed. */
   let watch = $state<ComputerWatch | null>(null);
+  /** A change came: newer than the first answer, which then counts not. */
+  let changed = false;
   computerWatchStatus().then(
-    (value) => (watch = value ?? null),
+    (value) => {
+      if (!changed) watch = value ?? null;
+    },
     () => {},
   );
   $effect(() => {
-    const stop = onComputerWatchChanged((value) => (watch = value));
+    const stop = onComputerWatchChanged((value) => {
+      changed = true;
+      watch = value;
+    });
     return () => void stop.then((unlisten) => unlisten());
   });
   /** The option is on, but the computer locking is not heard. */

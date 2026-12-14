@@ -97,6 +97,11 @@ impl VaultLocker {
     /// so is the lock with the computer until
     /// [`Self::set_lock_with_computer`].
     pub fn new(store: Arc<ActiveStore>, sessions: SessionManager) -> Self {
+        // Locked as the app starts: nothing is remembered until an unlock
+        // (#355).
+        if store.status() == VaultStatus::Locked {
+            hold_remembering();
+        }
         Self {
             store,
             sessions,
@@ -122,17 +127,11 @@ impl VaultLocker {
     /// (or its file missing) it is refused, and only the remembered key
     /// passphrases are forgotten.
     pub fn lock(&self) -> Result<bool, VaultError> {
-        // Remembered key passphrases are no vault's: forgotten at every
-        // lock, with the vault off too (#355); and none is remembered
-        // until the vault is unlocked again.
-        if matches!(
-            self.store.status(),
-            VaultStatus::Locked | VaultStatus::Unlocked
-        ) {
-            hold_remembering();
-        }
+        // The store holds remembering first (until its next unlock, #355);
+        // then what was remembered goes, with the vault off too.
+        let locked = self.store.lock();
         forget_key_passphrases();
-        let locked = self.store.lock()?;
+        let locked = locked?;
         // Dropped even when it was locked already: an unlock elsewhere
         // never refills them, so this costs nothing.
         self.sessions.forget_logins();
