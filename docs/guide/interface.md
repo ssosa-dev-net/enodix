@@ -307,8 +307,11 @@ it, and the terminals in tabs and split panes.
   ([credentials.md](credentials.md)).
 - **Palette** (Ctrl+K): hosts, snippets (`>`), and every action that has
   no button of its own any more: each side view, fold the side view, new
-  host or folder, a new local shell, both imports, switch workspace, Preferences, platform
-  definitions, highlight rules, Python setup.
+  host or folder, a new local shell, the imports (CSV, Nornir, SSH config,
+  SecureCRT, MobaXterm, PuTTY or KiTTY), Command window, TFTP server, Lock
+  or Unlock the vault, Save layout as… and each saved layout's Open and
+  Delete, switch workspace, Preferences, platform definitions, highlight
+  rules, Python setup.
 - **Questions**: those about one terminal (host key, a telnet device's TLS certificate, login questions, the
   ticket for the log file's name,
   a host whose address (or profile, way of logging in, TLS) changed since

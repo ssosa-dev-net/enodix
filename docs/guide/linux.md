@@ -52,7 +52,7 @@ The app appears in the application menu with its icon.
   folder).
 - **The system ssh tab** keeps the host keys it gives the client in a
   folder of yours alone, in your runtime folder (`$XDG_RUNTIME_DIR`), else
-  in `~/.cache`; never in the shared `/tmp`. The client is the `ssh` found
+  in your cache folder (`$XDG_CACHE_HOME`, else `~/.cache`); never in the shared `/tmp`. The client is the `ssh` found
   in a folder of your `PATH` (never one in the current folder): without
   OpenSSH's client installed, the tab says so.
 - **Updates.** The update check only announces a new version, with a link

@@ -401,5 +401,6 @@ system keychain itself.
   logs in on its own. An expired certificate is offered, and the server
   refuses it.
 - On Linux without a Secret Service in the session, the vault is the only
-  store. The app looks for one at start: a keyring started later is used
-  from the next start.
+  store. A keyring that starts after the app is found without a restart:
+  the app looks again when the Credentials view opens and when a login is
+  next needed, at most every half minute.

@@ -285,7 +285,7 @@ backup until you take the new digest.
 A new version can change what the digest covers: then every digest taken
 before no longer matches, and each scheduled run is refused (exit 1, both
 digests printed) until you run `--plan` again and give the scheduler the
-new digest. The release after 0.8.1 does so: its digest also covers how
+new digest. Version 0.9.0 does so: its digest also covers how
 each host is reached.
 
 ### What it prints
