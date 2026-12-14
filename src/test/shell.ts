@@ -180,7 +180,8 @@ export async function pastCardHold() {
   // not for a fixed time.
   await settle();
   const giveUp = performance.now() + 10 * CARD_HOLD_MS;
-  const card = "[data-host-key], [data-agent-question], [data-remote-question]";
+  const card =
+    "[data-host-key], [data-agent-question], [data-remote-question], [data-transfer-question]";
   while (
     !document.querySelector(card) ||
     document.querySelector("[data-card-held]")
