@@ -24,7 +24,9 @@ transfers as in the main window. Closing a session window (or quitting the
 app) while its Files tab has transfers running or text edited and not saved
 asks first, as closing the tab does. Two Files tabs to one host, one in each
 window, are two connections that share the host's limit of transfers at once
-(see **At once**). A Files tab is not kept when you save a layout, and
+(see **At once**). Closing one of them leaves the other's transfers running:
+a transfer keeps the connection it runs on until it ends, and the other
+tab's waiting ones go on over its own connection. A Files tab is not kept when you save a layout, and
 switching workspace closes the Files tabs of every window, whichever way you answer about the sessions.
 
 The tab makes a connection of its own, the way a terminal would: the
