@@ -55,6 +55,8 @@
     done: boolean;
     /** Sent whole. */
     sent: boolean;
+    /** Ctrl+C can cancel it (a group paste's hold cannot). */
+    cancellable: boolean;
     cancel(): void;
   }
   /** Keys held longer than this are said on the terminal (#376). */
@@ -2138,8 +2140,14 @@
           heldTimer = undefined;
           if (held.length === 0 || disposed) return;
           heldNoted = true;
+          // A group paste's hold has no cancel: say only that keys wait.
+          const cancellable = held.every(({ waits }) =>
+            waits.every((each) => each.cancellable),
+          );
           noteReconnect(
-            "--- keys waiting for the paste (Ctrl+C cancels it) ---",
+            cancellable
+              ? "--- keys waiting for the paste (Ctrl+C cancels it) ---"
+              : "--- keys waiting for the paste ---",
           );
         }, HELD_NOTE_MS);
       // Ctrl+C cancels what the keys wait for; it goes after them if the
@@ -2153,6 +2161,7 @@
       const each: Hold = {
         done: false,
         sent: false,
+        cancellable: cancel !== undefined,
         cancel: () => {
           if (!cancel || cancel.cancelled) return;
           cancel.cancelled = true;
@@ -2164,7 +2173,10 @@
       void work
         .then(
           (sent) => {
-            each.sent = sent && !cancel?.cancelled;
+            // A paste the cancel came too late for was sent: the keys
+            // behind it (the Ctrl+C too) go after it. `sendPaste` and
+            // `pasteEach` say false when the cancel stopped something.
+            each.sent = sent;
           },
           () => {},
         )

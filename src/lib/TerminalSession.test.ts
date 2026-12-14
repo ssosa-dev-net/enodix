@@ -3577,6 +3577,54 @@ describe("keys typed while a paste is planned (#376)", () => {
     expect(screenNow()).toContain("--- not sent: 2 keys typed");
   });
 
+  // Re-review of #376: a line already written when Ctrl+C is held runs on
+  // the device, so the Ctrl+C must reach it after the line.
+  test("Ctrl+C held behind a line that was written anyway goes after it", async () => {
+    const answers: Array<(answer: unknown) => void> = [];
+    shell.answer("session_input", (args) =>
+      args.origin === "pasted"
+        ? new Promise((resolve) => answers.push(resolve))
+        : SENT,
+    );
+    // The core had already handed the line on: the stop comes too late.
+    shell.answer("paste_stop", () => {
+      answers.splice(0).forEach((answer) => answer(SENT));
+    });
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show version\n", "F5");
+    await settle();
+    tab.terminal.typeKeys(["\x03"]);
+    await settle();
+
+    expect(inOrder()).toEqual(["show version\r", "\x03"]);
+    expect(screenNow()).not.toContain("--- not sent:");
+  });
+
+  test("in the group, keys behind a paste whose own part never comes are dropped after a while", async () => {
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: () => Promise.resolve({ token: "lost", own: true }),
+    });
+    await tab.connect();
+    // Only the tab's own timers: `settle` would wait on fake ones.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      tab.terminal.pasteKeys("show clock\n", "F5");
+      tab.terminal.typeKeys(["x"]);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(screenNow()).toContain("--- keys waiting for the paste ---");
+      expect(screenNow()).not.toContain("Ctrl+C cancels it");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(screenNow()).toContain("--- not sent: a key typed");
+    } finally {
+      vi.useRealTimers();
+    }
+    await settle();
+    expect(sent()).toEqual([]);
+  });
+
   test("Ctrl+C typed while a pasted line is stuck stops it in the core", async () => {
     const answers: Array<(answer: unknown) => void> = [];
     shell.answer("session_input", (args) =>
