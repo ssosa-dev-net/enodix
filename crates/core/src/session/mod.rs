@@ -2605,6 +2605,7 @@ impl SessionManager {
                         port: ssh.port,
                     },
                     question: AgentForwardingQuestion {
+                        id: QuestionId::default(),
                         name: origin.name().to_owned(),
                         host: ssh.host.clone(),
                         port: ssh.port,
@@ -3048,22 +3049,69 @@ impl SessionManager {
         self.send(id, Command::Answer(Reply::to(prompt, answers)))
     }
 
-    /// Answers the last [`SessionEvent::AgentForwarding`] question.
+    /// Answers the [`SessionEvent::AgentForwarding`] question waiting,
+    /// whichever it is: for a program answering what it was just asked. A
+    /// person's answers go through [`Self::decide_agent_forwarding_question`].
     pub fn decide_agent_forwarding(
         &self,
         id: SessionId,
         decision: AgentForwardingDecision,
     ) -> Result<(), SessionError> {
-        self.send(id, Command::AgentForwarding(decision))
+        self.send(id, Command::AgentForwarding(Reply::current(decision)))
     }
 
-    /// Answers the last [`SessionEvent::RemoteForward`] question.
+    /// Answers the agent forwarding question `question`
+    /// ([`AgentForwardingQuestion::id`]) only: if another question waits by
+    /// the time it arrives, or none, the answer is dropped and the question
+    /// waiting stays asked (#350).
+    pub fn decide_agent_forwarding_question(
+        &self,
+        id: SessionId,
+        question: QuestionId,
+        decision: AgentForwardingDecision,
+    ) -> Result<(), SessionError> {
+        self.send(id, Command::AgentForwarding(Reply::to(question, decision)))
+    }
+
+    /// Answers the [`SessionEvent::RemoteForward`] question waiting,
+    /// whichever it is: for a program answering what it was just asked
+    /// (a job, refusing). A person's answers go through
+    /// [`Self::decide_remote_forward_question`].
     pub fn decide_remote_forward(
         &self,
         id: SessionId,
         decision: RemoteForwardDecision,
     ) -> Result<(), SessionError> {
-        self.send(id, Command::RemoteForward(decision))
+        self.send(
+            id,
+            Command::RemoteForward(RemoteAnswer {
+                shown: None,
+                reply: Reply::current(decision),
+            }),
+        )
+    }
+
+    /// Answers the remote forward question `question`
+    /// ([`RemoteForwardQuestion::id`]) only, which showed the forward
+    /// `spec` ([`RemoteForwardQuestion::spec`]): if another question waits
+    /// by the time it arrives, or none, or the one waiting showed another
+    /// forward, the answer is dropped and the question waiting stays asked
+    /// (#350: the second click of a double-click, landing on the next
+    /// forward's question, approves nothing it did not name).
+    pub fn decide_remote_forward_question(
+        &self,
+        id: SessionId,
+        question: QuestionId,
+        spec: &str,
+        decision: RemoteForwardDecision,
+    ) -> Result<(), SessionError> {
+        self.send(
+            id,
+            Command::RemoteForward(RemoteAnswer {
+                shown: Some(spec.into()),
+                reply: Reply::to(question, decision),
+            }),
+        )
     }
 
     /// The remote forwards its sessions always open (shared: the same
@@ -3323,6 +3371,25 @@ fn parent_commands(
     Some(session.commands.clone())
 }
 
+/// An answer about opening a remote forward, and what it answers.
+struct RemoteAnswer {
+    /// The forward the question showed ([`RemoteForwardQuestion::spec`]);
+    /// `None` with an answer to whichever question waits.
+    shown: Option<Box<str>>,
+    reply: Reply<RemoteForwardDecision>,
+}
+
+impl RemoteAnswer {
+    /// Whether this answers `question`, asked with that id.
+    fn answers(&self, question: &RemoteForwardQuestion) -> bool {
+        self.reply.answers(question.id)
+            && self
+                .shown
+                .as_deref()
+                .is_none_or(|shown| shown == question.spec)
+    }
+}
+
 /// What a session's owner asks of its transport.
 enum Command {
     /// Input for the device, counted against the session's input queue
@@ -3334,9 +3401,9 @@ enum Command {
     /// The decision on a host key.
     HostKey(Reply<HostKeyDecision>),
     /// The answer about forwarding the agent.
-    AgentForwarding(AgentForwardingDecision),
+    AgentForwarding(Reply<AgentForwardingDecision>),
     /// The answer about opening a remote forward.
-    RemoteForward(RemoteForwardDecision),
+    RemoteForward(RemoteAnswer),
     /// A break on a serial line.
     Break,
     /// Another shell on this session's SSH connection, for a second
@@ -3680,12 +3747,14 @@ impl Link {
     /// resizes are remembered. `None`: the session was closed.
     async fn ask_agent_forwarding(
         &mut self,
-        question: AgentForwardingQuestion,
+        mut question: AgentForwardingQuestion,
     ) -> Option<AgentForwardingDecision> {
+        question.id = QuestionIds.next();
+        let id = question.id;
         self.ask_before_connecting(
             SessionEvent::AgentForwarding(question),
             |command| match command {
-                Command::AgentForwarding(decision) => Some(*decision),
+                Command::AgentForwarding(reply) if reply.answers(id) => Some(*reply.value()),
                 _ => None,
             },
         )
@@ -3694,22 +3763,28 @@ impl Link {
 
     /// Asks whether to open a remote forward and waits for the answer,
     /// before anything is sent to the device, as
-    /// [`Link::ask_agent_forwarding`] does.
+    /// [`Link::ask_agent_forwarding`] does. Only an answer naming this
+    /// question, and the forward it showed, counts (#350).
     async fn ask_remote_forward(
         &mut self,
-        question: RemoteForwardQuestion,
+        mut question: RemoteForwardQuestion,
     ) -> Option<RemoteForwardDecision> {
+        question.id = QuestionIds.next();
+        let asked = question.clone();
         self.ask_before_connecting(
             SessionEvent::RemoteForward(question),
             |command| match command {
-                Command::RemoteForward(decision) => Some(*decision),
+                Command::RemoteForward(answer) if answer.answers(&asked) => {
+                    Some(*answer.reply.value())
+                }
                 _ => None,
             },
         )
         .await
     }
 
-    /// Sends `question` and waits for the command `answer` takes. Input
+    /// Sends `question` and waits for the command `answer` takes; any
+    /// other answer (one naming an earlier question) is dropped. Input
     /// typed meanwhile is dropped; resizes are remembered. `None`: the
     /// session was closed.
     async fn ask_before_connecting<T>(

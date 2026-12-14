@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { cardHold } from "./cardHold.svelte";
   import type { HostKeyDecision, HostKeyQuestion } from "./session";
 
   interface Props {
@@ -11,6 +12,10 @@
   }
 
   let { question, ready, ondecide }: Props = $props();
+  // No answer for a moment after the card appears (#350): a double-click
+  // on the card before lands nowhere.
+  const hold = cardHold();
+  const live = $derived(ready && !hold.held);
 
   const changed = $derived(question.stored.length > 0);
   /** A telnet session's TLS certificate (#133), not an SSH host key. */
@@ -32,7 +37,7 @@
   // Cancel, has it, so Enter never accepts such a key by accident.
   let focused = false;
   $effect(() => {
-    if (!ready || focused) return;
+    if (!live || focused) return;
     focused = true;
     const selector =
       changed || question.unvouched || caFile || command || antiIdle
@@ -50,6 +55,8 @@
     class="card"
     class:changed
     bind:this={card}
+    data-card-held={hold.held || undefined}
+    {@attach hold.guard}
     role={changed ? "alert" : "dialog"}
     aria-label={changed
       ? "Host key changed"
@@ -238,14 +245,14 @@
     <div class="actions">
       <button
         data-decision="cancel"
-        disabled={!ready}
+        disabled={!live}
         onclick={() => ondecide("cancel")}
       >
         {antiIdle ? "Do not send" : "Cancel"}
       </button>
       <button
         data-decision="trustOnce"
-        disabled={!ready}
+        disabled={!live}
         onclick={() => ondecide("trustOnce")}
       >
         {antiIdle
@@ -262,7 +269,7 @@
         <button
           data-decision="trustAndRemember"
           class:danger={changed}
-          disabled={!ready}
+          disabled={!live}
           onclick={() => ondecide("trustAndRemember")}
         >
           {antiIdle

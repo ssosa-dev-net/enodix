@@ -23,8 +23,8 @@ use enodix_core::job::{
 };
 use enodix_core::session::{
     AgentApprovals, AgentForwardingDecision, AgentForwardingQuestion, HostSession, HostWay,
-    JumpHost, OpenOptions, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
-    SessionTarget, SshAgent, SshAuth, SshTarget, TerminalSize,
+    JumpHost, OpenOptions, QuestionId, SessionEvent, SessionEvents, SessionId, SessionManager,
+    SessionState, SessionTarget, SshAgent, SshAuth, SshTarget, TerminalSize,
 };
 use enodix_core::workspace::HostId;
 use russh::keys::{Algorithm, PrivateKey};
@@ -367,6 +367,7 @@ async fn a_host_asking_for_forwarding_asks_before_anything_reaches_the_device() 
     assert_eq!(
         question,
         AgentForwardingQuestion {
+            id: question.id,
             name: "r1".into(),
             host: "127.0.0.1".into(),
             port: server.port(),
@@ -398,6 +399,42 @@ async fn declining_connects_without_forwarding_the_agent() {
     assert_eq!(server.agent_requests(), 0);
     assert!(!manager.agent_forwarded(id).unwrap());
     // Nothing was remembered in the data folder.
+    assert!(!data.path().join("agent_forwarding.json").exists());
+}
+
+#[tokio::test]
+async fn an_answer_counts_only_for_the_question_it_names() {
+    // #350: a late click on the card from before a reconnect, or one
+    // naming an id never given, forwards nothing.
+    let server = TestSshServer::start().await;
+    let agent = TestAgent::start(&[server.client_key().clone()]).await;
+    let lab = asking_lab(&server);
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab, "r1.yaml", &agent);
+    let before = agent_question(&mut events).await;
+    assert_ne!(before.id, QuestionId::default(), "the question has an id");
+    closed(&manager, id, &mut events).await;
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    let now = agent_question(&mut events).await;
+    assert_ne!(now.id, before.id);
+
+    for stale in [before.id, QuestionId(u64::MAX)] {
+        manager
+            .decide_agent_forwarding_question(id, stale, AgentForwardingDecision::AlwaysForward)
+            .unwrap();
+    }
+    if let Ok(event) = tokio::time::timeout(Duration::from_millis(300), events.next()).await {
+        panic!("expected the question to stay asked, got {event:?}");
+    }
+    assert_eq!(server.connections(), 0);
+
+    manager
+        .decide_agent_forwarding_question(id, now.id, AgentForwardingDecision::WithoutForwarding)
+        .unwrap();
+    logged_in(&mut events).await;
+    assert_eq!(server.agent_requests(), 0);
+    assert!(!manager.agent_forwarded(id).unwrap());
     assert!(!data.path().join("agent_forwarding.json").exists());
 }
 

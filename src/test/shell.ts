@@ -8,6 +8,7 @@
 import type { Channel } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { CARD_HOLD_MS } from "../lib/cardHold.svelte";
 
 /** One command the page called, with its arguments. */
 export interface Call {
@@ -117,6 +118,16 @@ export function sessionEvents(channels: SessionChannels) {
     hostKey(question: unknown) {
       channels.onHostKey.onmessage(question);
     },
+    /** Whether to forward the agent (`AgentForwardingQuestion`, with its
+     * `id`). */
+    agentForwarding(question: unknown) {
+      channels.onAgentForwarding.onmessage(question);
+    },
+    /** Whether to open a remote forward (`RemoteForwardQuestion`, with its
+     * `id`). */
+    remoteForward(question: unknown) {
+      channels.onRemoteForward.onmessage(question);
+    },
     closed(reason = "the connection closed") {
       channels.onState.onmessage({
         state: "closed",
@@ -158,6 +169,27 @@ export function opened(id: number) {
       insecure: null,
     },
   };
+}
+
+/** Waits until a question card shown just now takes answers (#350: it
+ * takes none for `CARD_HOLD_MS` after it appears), then lets the page
+ * catch up. */
+export async function pastCardHold() {
+  // The card's hold starts when it mounts, which may be after this is
+  // called: wait for the cards on the page to say they are no longer held,
+  // not for a fixed time.
+  await settle();
+  const giveUp = performance.now() + 10 * CARD_HOLD_MS;
+  const card = "[data-host-key], [data-agent-question], [data-remote-question]";
+  while (
+    !document.querySelector(card) ||
+    document.querySelector("[data-card-held]")
+  ) {
+    if (performance.now() > giveUp)
+      throw new Error("a question card stayed held");
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  }
+  await settle();
 }
 
 /** Lets everything already queued run: promises, then a macrotask. */

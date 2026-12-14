@@ -16,6 +16,7 @@ import plans from "../test/paste-plans.json";
 import {
   fakeShell,
   opened,
+  pastCardHold,
   pending,
   sentText,
   sessionEvents,
@@ -1520,7 +1521,7 @@ describe("the login's questions are answered by their id (#98)", () => {
       stored: [],
       certificate: null,
     });
-    await settle();
+    await pastCardHold();
     document
       .querySelector<HTMLButtonElement>('[data-decision="trustOnce"]')!
       .click();
@@ -1718,7 +1719,7 @@ describe("the login's questions are answered by their id (#98)", () => {
     await settle();
     if (!channels) throw new Error("the tab did not reconnect");
     sessionEvents(channels).hostKey({ id: 12, ...key });
-    await settle();
+    await pastCardHold();
     document
       .querySelector<HTMLButtonElement>('[data-decision="trustOnce"]')!
       .click();
@@ -1726,6 +1727,81 @@ describe("the login's questions are answered by their id (#98)", () => {
     expect(
       shell.called("session_decide_host_key").map((call) => call.args),
     ).toEqual([{ id: ID, question: 12, decision: "trustOnce" }]);
+  });
+});
+
+describe("the forwarding questions are answered by their id (#350)", () => {
+  const remote = (id: number, forward: string, spec: string) => ({
+    id,
+    name: "r1",
+    host: "192.0.2.1",
+    port: 22,
+    forward,
+    spec,
+    listenAddress: "127.0.0.1",
+    listenPort: 8080,
+    listenLoopback: true,
+    toHost: "127.0.0.1",
+    toAddresses: ["127.0.0.1"],
+    toPort: 3000,
+    toLoopback: true,
+  });
+  const button = (decision: string) =>
+    document.querySelector<HTMLButtonElement>(`[data-decision="${decision}"]`);
+
+  test("a double-click on one card's button never answers the card that follows it", async () => {
+    const tab = await openTab();
+    await tab.answerOpen();
+
+    tab.events.agentForwarding({
+      id: 30,
+      name: "r1",
+      host: "192.0.2.1",
+      port: 22,
+    });
+    await pastCardHold();
+    button("alwaysForward")!.click();
+    await settle();
+    expect(
+      shell.called("session_decide_agent_forwarding").map((call) => call.args),
+    ).toEqual([{ id: ID, question: 30, decision: "alwaysForward" }]);
+
+    tab.events.remoteForward(remote(31, "web", "R 8080:127.0.0.1:3000"));
+    await settle();
+    // The double-click's second click, on the same place of the new card.
+    button("alwaysOpen")?.click();
+    await settle();
+    expect(shell.called("session_decide_remote_forward")).toEqual([]);
+    await pastCardHold();
+    button("alwaysOpen")!.click();
+    await settle();
+
+    // The next forward's card at once, as the core asks: again a click
+    // right away lands nowhere.
+    tab.events.remoteForward(remote(32, "share", "R *:9445:192.0.2.10:445"));
+    await settle();
+    button("alwaysOpen")?.click();
+    await settle();
+    await pastCardHold();
+    button("doNotOpen")!.click();
+    await settle();
+    expect(
+      shell.called("session_decide_remote_forward").map((call) => call.args),
+    ).toEqual([
+      {
+        id: ID,
+        question: 31,
+        spec: "R 8080:127.0.0.1:3000",
+        decision: "alwaysOpen",
+      },
+      {
+        id: ID,
+        question: 32,
+        spec: "R *:9445:192.0.2.10:445",
+        decision: "doNotOpen",
+      },
+    ]);
+    expect(document.querySelector("[data-remote-question]")).toBeNull();
   });
 });
 

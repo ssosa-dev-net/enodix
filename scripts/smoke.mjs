@@ -1624,6 +1624,13 @@ async function mouseClickElement(evaluate, element, what, options) {
  * the look and the click, as it would under a user's mouse.
  */
 async function settled(evaluate, element, what) {
+  // A question card takes no answer for a moment after it appears (#350):
+  // wait it out, as a user's click after reading it does.
+  const held = `!!(${element})?.closest("[data-card-held]")`;
+  for (let tries = 0; await evaluate(held); tries++) {
+    if (tries === 100) fail(`${what} stayed on a held card`);
+    await sleep(40);
+  }
   let last = await reachableElement(evaluate, element, what);
   for (let tries = 0; tries < 20; tries++) {
     await sleep(40);
@@ -19428,6 +19435,11 @@ async function screensOf080({
       evaluate,
       `${SHOWN_SESSION} [data-decision=openThisSession]`,
     );
+    // The kept approval is this forward on this host, and says so (#350).
+    const always = await text(`${SHOWN_SESSION} [data-decision=alwaysOpen]`);
+    if (!/^Always open this forward on \S/.test(always.trim())) {
+      fail(`the remote forward's always button says ${JSON.stringify(always)}`);
+    }
     await screenshot("remote-forward-question");
     await until("the safe answer focused", () =>
       evaluate(`document.activeElement?.dataset.decision === "doNotOpen"`),

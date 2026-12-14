@@ -988,13 +988,15 @@ forward is listed as not open, with why.
   never asked to listen.
 - **Open for this session**: this tab opens it, its reconnects too, until it
   is closed.
-- **Always open for this host**: from now on it opens without asking. This
+- **Always open this forward on** *host*: from now on it opens without asking. This
   is kept in the app's data folder (`remote_forwards.json`), never in the  workspace, and covers only that forward exactly as written (both ends),
   with the addresses its service resolved to, of that host of that workspace
   at that address and port.
 
 Connecting without it also holds for the tab until it is closed. A host with
-several remote forwards asks about each in turn. Once open, it is listed
+several remote forwards asks about each in turn. Each new question takes no
+answer for half a second after it appears, so the second click of a
+double-click on the one before never answers it unseen. Once open, it is listed
 under **Forwarding n** with the device's address and port. The app accepts
 only the connections the device sends for a forward it asked for; any other
 the device tries to send is refused. A remote forward carries at most **16
