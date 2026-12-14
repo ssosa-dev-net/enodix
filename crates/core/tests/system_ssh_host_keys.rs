@@ -407,6 +407,36 @@ async fn a_key_that_could_not_be_fetched_leaves_the_client_nothing_to_accept() {
     stand_in::removed(&given.file);
 }
 
+/// #408: when the client could not be asked what it knows, the tab says so
+/// in plain words before the client starts, so that its refusal is not all
+/// the user sees; a client that answered gets no such line.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_client_that_could_not_be_asked_is_said_in_the_tab() {
+    let client = stand_in::StandIn::new();
+    let mut target = client.target(None);
+    target.client = ClientAlgorithms {
+        unasked: Some("ssh -Q kex did not answer within 30 s".into()),
+        ..ClientAlgorithms::default()
+    };
+    let data = TempDir::new().unwrap();
+    let (_manager, _id, mut events) = open(known_hosts_with(&data, ""), target).await;
+    let (output, _) = output_until_closed(&mut events, Duration::from_secs(10)).await;
+    let text = String::from_utf8_lossy(&output);
+    assert!(
+        text.contains(
+            "could not ask ssh which algorithms it supports: ssh -Q kex did not answer within 30 s."
+        ),
+        "{text}"
+    );
+
+    let answered = stand_in::StandIn::new();
+    let (_manager, _id, mut events) =
+        open(known_hosts_with(&data, ""), answered.target(None)).await;
+    let (output, _) = output_until_closed(&mut events, Duration::from_secs(10)).await;
+    assert!(!String::from_utf8_lossy(&output).contains("could not ask ssh"));
+}
+
 /// An installed client, or `None` (the test then says it is skipped).
 fn installed_client() -> Option<String> {
     let on_path = std::env::var_os("PATH").is_some_and(|path| {
