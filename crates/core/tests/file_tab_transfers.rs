@@ -21,7 +21,10 @@ use enodix_core::files::{
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{HostKeyDecision, SshTarget};
 use support::scp::ScpQuirk;
-use support::{known_hosts, TestSshServer, CODE_QUESTION, ONE_TIME_CODE, OTP_USERNAME, WAIT};
+use support::{
+    known_hosts, Misbehaviour, Stage, TestSshServer, CODE_QUESTION, ONE_TIME_CODE, OTP_USERNAME,
+    WAIT,
+};
 use tempfile::TempDir;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -551,9 +554,13 @@ async fn a_failed_scp_connection_does_not_leave_the_next_send_waiting() {
     let (server, _remote, browsers, id, _) = scp_only().await;
     let local = TempDir::new().unwrap();
     fs::write(local.path().join("a.cfg"), b"a").unwrap();
-    // The server goes; the transfer cannot connect.
-    let target = server.target();
-    drop(server);
+    // The device drops every connection: the transfer cannot connect. The
+    // server stays, holding its port: once dropped, another test's
+    // listener could take the port and answer, or hold, the connection
+    // (#394).
+    server
+        .quirks()
+        .misbehave_at(Stage::Login, Misbehaviour::Close);
     let (_, watch) = browsers
         .send(id, local.path().join("a.cfg"), "/a.cfg")
         .unwrap();
@@ -565,7 +572,6 @@ async fn a_failed_scp_connection_does_not_leave_the_next_send_waiting() {
         matches!(last(watch).await, TransferState::Failed { .. }),
         "tried again rather than left waiting"
     );
-    drop(target);
 }
 
 #[tokio::test]

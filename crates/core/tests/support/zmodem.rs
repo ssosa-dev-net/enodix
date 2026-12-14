@@ -10,7 +10,7 @@
 //! ([`ZFaults`]).
 
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
@@ -198,8 +198,6 @@ impl ZmodemDevice {
     /// Plays `role` on `line` on a thread of its own; the handle gives what
     /// it saw.
     pub fn spawn(line: TcpStream, role: ZRole, faults: ZFaults) -> std::thread::JoinHandle<ZSeen> {
-        line.set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
         std::thread::spawn(move || {
             let mut device = ZmodemDevice {
                 line,
@@ -255,15 +253,12 @@ impl ZmodemDevice {
                 return None;
             }
             let mut buffer = [0; 4096];
-            match self.line.read(&mut buffer) {
-                Ok(0) => return None,
-                Ok(count) => self.pending.extend(&buffer[..count]),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) => {}
-                Err(_) => return None,
+            // Never on a read timeout (`support::line`, #394).
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match super::line::read_within(&self.line, &mut buffer, wait) {
+                Ok(Some(0)) | Err(_) => return None,
+                Ok(Some(count)) => self.pending.extend(&buffer[..count]),
+                Ok(None) => {}
             }
         }
     }
@@ -284,10 +279,11 @@ impl ZmodemDevice {
         }
         let line = self.line.try_clone().unwrap();
         let reading = std::thread::spawn(move || {
-            line.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
             let mut total = 0usize;
             let mut buffer = [0u8; 65536];
-            while let Ok(count) = (&line).read(&mut buffer) {
+            while let Ok(Some(count)) =
+                super::line::read_within(&line, &mut buffer, Duration::from_secs(1))
+            {
                 if count == 0 {
                     break;
                 }

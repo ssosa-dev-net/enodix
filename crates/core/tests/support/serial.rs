@@ -15,7 +15,7 @@
 //! reads and writes then fail, and it cannot be opened again.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -86,7 +86,6 @@ impl SerialPorts for VirtualSerialPorts {
             ));
         }
         let (line, device) = socket_pair()?;
-        line.set_read_timeout(Some(SERIAL_POLL))?;
         line.set_write_timeout(Some(SERIAL_POLL))?;
         line.set_nodelay(true)?;
         state.device = Some(device);
@@ -197,12 +196,9 @@ impl VirtualDevice {
     /// Reads what the session sends until it ends with `expected`, and
     /// returns all of it. Panics if it does not arrive in time.
     pub async fn received_ending_with(&self, expected: &[u8]) -> Vec<u8> {
-        let mut stream = self.stream().expect("the device cannot read");
+        let stream = self.stream().expect("the device cannot read");
         let expected = expected.to_vec();
         tokio::task::spawn_blocking(move || {
-            stream
-                .set_read_timeout(Some(Duration::from_millis(50)))
-                .unwrap();
             let deadline = Instant::now() + WAIT;
             let mut received = Vec::new();
             let mut buffer = [0; 1024];
@@ -213,13 +209,13 @@ impl VirtualDevice {
                     String::from_utf8_lossy(&expected),
                     String::from_utf8_lossy(&received)
                 );
-                match stream.read(&mut buffer) {
-                    Ok(0) => panic!(
+                match super::line::read_within(&stream, &mut buffer, Duration::from_millis(50)) {
+                    Ok(Some(0)) => panic!(
                         "the line closed; the device received {:?}",
                         String::from_utf8_lossy(&received)
                     ),
-                    Ok(count) => received.extend_from_slice(&buffer[..count]),
-                    Err(error) if is_timeout(&error) => {}
+                    Ok(Some(count)) => received.extend_from_slice(&buffer[..count]),
+                    Ok(None) => {}
                     Err(error) => panic!("the device cannot read: {error}"),
                 }
             }
@@ -279,15 +275,17 @@ impl SerialLine for VirtualLine {
             }
         }
         self.check_plugged_in()?;
-        let read = self.stream.read(buffer);
+        // Within the poll a real port's read takes, never on a read
+        // timeout (`support::line`, #394).
+        let read = super::line::read_within(&self.stream, buffer, SERIAL_POLL);
         self.check_plugged_in()?;
         match read {
-            Ok(0) => Err(io::Error::new(
+            Ok(Some(0)) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "the device closed the line",
             )),
-            Ok(count) => Ok(count),
-            Err(error) if is_timeout(&error) => Ok(0),
+            Ok(Some(count)) => Ok(count),
+            Ok(None) => Ok(0),
             Err(error) => Err(error),
         }
     }
