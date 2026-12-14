@@ -19998,8 +19998,9 @@ async function screensOf080({
   await screenshot("system-ssh-offer");
   if (systemSshOnPath()) {
     await mouseClick(evaluate, `${card} [data-system-ssh]`);
-    // The client is asked what it supports first (`ssh -Q`, up to 30 s each
-    // the first time in a run, #408; the answer is kept after that).
+    // The tab opens at once: its session asks the client what it supports
+    // (`ssh -Q`, up to 30 s each the first time in a run, #408) and says so
+    // meanwhile (#413), so the tab no longer waits for the answer.
     await until(
       "the system ssh tab",
       async () =>
@@ -20009,8 +20010,19 @@ async function screensOf080({
             `the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
           ),
         ),
-      45_000,
+      10_000,
     );
+    // Seen only while the client is asked (often a moment): when it is,
+    // the status line says what for.
+    const waitingFor = await evaluate(
+      `document.querySelector(${JSON.stringify(shown("[data-session-waiting]"))})?.textContent ?? null`,
+    );
+    if (
+      waitingFor !== null &&
+      waitingFor !== "Connecting: asking ssh which algorithms it supports…"
+    ) {
+      fail(`the waiting system ssh tab says ${JSON.stringify(waitingFor)}`);
+    }
     await until(
       "the Insecure marker",
       async () => (await text(shown("[data-insecure]"))).trim() === "Insecure",

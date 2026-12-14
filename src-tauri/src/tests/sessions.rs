@@ -410,6 +410,13 @@ fn the_system_ssh_tab_opens_and_runs_the_systems_client() {
         session.opened
     );
     assert_eq!(session.opened["record"]["host"], "old-r1.yaml");
+    // #413: the tab is there before the client is asked what it knows,
+    // and says that it is asking.
+    assert_eq!(session.next_state(), json!({ "state": "connecting" }));
+    assert_eq!(
+        session.next_state(),
+        json!({ "state": "connecting", "waiting": enodix_core::session::WAITING_FOR_CLIENT })
+    );
     app.workspace_answers();
     session.connected();
     session.output_showing(&format!("port {port}"));

@@ -118,10 +118,10 @@ pub(crate) use ssh::JumpConnections;
 pub use system_ssh::{
     ask_client_algorithms, ask_client_algorithms_within, filter_known_algorithms, find_program,
     find_program_in, host_key_alias, legacy_options, private_folders_root,
-    private_folders_root_from, sweep_stale, system_ssh_target, ClientAlgorithms, SystemSshHost,
-    SystemSshJumps, SystemSshTarget, FALLBACK_HOST_KEY_ALIAS, KNOWN_HOSTS_FILE, NO_IDENTITY_FILE,
-    PRIVATE_FOLDER_LOCK, PRIVATE_FOLDER_PREFIX, QUERY_LIMIT, SCANNED_FILE, SYSTEM_SSH_PROGRAM,
-    SYSTEM_SSH_WARNING,
+    private_folders_root_from, sweep_stale, system_ssh_target, system_ssh_target_asking,
+    ClientAlgorithms, SystemSshHost, SystemSshJumps, SystemSshTarget, FALLBACK_HOST_KEY_ALIAS,
+    KNOWN_HOSTS_FILE, NO_IDENTITY_FILE, PRIVATE_FOLDER_LOCK, PRIVATE_FOLDER_PREFIX, QUERY_LIMIT,
+    SCANNED_FILE, SYSTEM_SSH_PROGRAM, SYSTEM_SSH_WARNING, WAITING_FOR_CLIENT,
 };
 
 /// Identifies one session within its [`SessionManager`].
@@ -711,6 +711,11 @@ pub enum SessionEvent {
     /// from the host's credential profile (#131): sent after each answer,
     /// saying which questions were answered so far. Never the secret.
     LoginAnswered(LoginAnswered),
+    /// While connecting, what the session waits for before it can go on,
+    /// in plain words ("asking ssh which algorithms it supports", #413):
+    /// it stands until the next [`SessionEvent::State`]. Closing the
+    /// session stops the wait.
+    Waiting(String),
 }
 
 /// Names one question a session or file connection asks its owner (a

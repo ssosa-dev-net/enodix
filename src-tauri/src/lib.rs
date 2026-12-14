@@ -64,16 +64,16 @@ use enodix_core::quick::{
     quick_ssh_target, quick_telnet_target, QuickHost, QuickLogin, QuickSsh, QuickTelnet,
 };
 use enodix_core::session::{
-    ask_client_algorithms, list_agent_keys, local_environment, local_shell_for, local_shells,
-    local_start_folder, system_ssh_target, AgentApprovals, AgentForwardingDecision,
-    AgentForwardingQuestion, AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone,
-    ConsumerKey, ForwardStatus, HostKeyDecision, HostKeyQuestion, HostSession, HostWay,
-    LoginAnswered, LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId,
-    ReconnectRefused, Reconnection, RemoteForwardApprovals, RemoteForwardDecision,
-    RemoteForwardQuestion, SerialParameters, SerialPortInfo, SerialPorts, SerialTarget,
-    SessionEvent, SessionId, SessionManager, SessionRecord, SessionRecords, SessionRelays,
-    SessionState, SessionTarget, SshAgent, TerminalSize, TerminalType, TransferDirection,
-    TransferRequest, TransferStatus, Transport, TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
+    list_agent_keys, local_environment, local_shell_for, local_shells, local_start_folder,
+    system_ssh_target_asking, AgentApprovals, AgentForwardingDecision, AgentForwardingQuestion,
+    AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone, ConsumerKey,
+    ForwardStatus, HostKeyDecision, HostKeyQuestion, HostSession, HostWay, LoginAnswered,
+    LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId, ReconnectRefused,
+    Reconnection, RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion,
+    SerialParameters, SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId,
+    SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget,
+    SshAgent, TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus,
+    Transport, TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
 };
 use enodix_core::steps::{Recordings, StepRuns};
 use enodix_core::template::Variables;
@@ -846,13 +846,17 @@ impl From<Size> for TerminalSize {
 // variant would only add noise.
 #[allow(clippy::large_enum_variant)]
 enum StateMessage {
-    Connecting,
+    /// Connecting; `waiting`: what it waits for, in plain words, when it
+    /// said (#413: the system ssh tab asking its client).
+    #[serde(rename_all = "camelCase")]
+    Connecting {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        waiting: Option<String>,
+    },
     /// Connected; `agent_forwarded`: whether this connection forwards the
     /// SSH agent (settled before it connected; the header's badge).
     #[serde(rename_all = "camelCase")]
-    Connected {
-        agent_forwarded: bool,
-    },
+    Connected { agent_forwarded: bool },
     #[serde(rename_all = "camelCase")]
     Closed {
         reason: String,
@@ -903,7 +907,7 @@ struct NegotiationMessage {
 impl From<SessionState> for StateMessage {
     fn from(state: SessionState) -> Self {
         match state {
-            SessionState::Connecting => Self::Connecting,
+            SessionState::Connecting => Self::Connecting { waiting: None },
             // The relay's consumer says whether it forwards the agent.
             SessionState::Connected => Self::Connected {
                 agent_forwarded: false,
@@ -3841,8 +3845,8 @@ async fn session_open(
             )
         }
         ConnectTarget::SystemSsh { id } => {
-            // Ask the client what it knows before the workspace is locked.
-            let client = ask_client_algorithms(None).await;
+            // The client is asked what it knows by the session, in the tab
+            // (#413), not here: a slow first answer would hold the tab back.
             // Before the workspace is locked below: it locks it too (a
             // second lock of the same mutex never returned). Only its
             // environment: the client starts in its own private folder.
@@ -3863,7 +3867,7 @@ async fn session_open(
                 .and_then(|jumps| jumps.jump_hosts.last())
                 .map(|jump| jump.name.clone());
             let target =
-                SessionTarget::SystemSsh(system_ssh_target(None, &host, environment, &client));
+                SessionTarget::SystemSsh(system_ssh_target_asking(None, &host, environment));
             let mut record =
                 SessionRecord::for_host(workspace, &id, Transport::Local, &name, &title)
                     .unwrap_or_else(|| SessionRecord::new(&name, &title))
@@ -4440,6 +4444,10 @@ impl Consumer for Channels {
                 let _ = self.app.emit(ZMODEM_OFFER_EVENT, message);
                 Ok(())
             }
+            // Shown with the connecting state, until the next state.
+            SessionEvent::Waiting(what) => self.state.send(StateMessage::Connecting {
+                waiting: Some(what),
+            }),
             SessionEvent::LoginAnswered(answered) => {
                 let message = LoginAnsweredMessage {
                     id: self.session.0,

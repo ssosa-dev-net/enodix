@@ -941,7 +941,9 @@
 
   const statusText = $derived(
     status.state === "connecting"
-      ? "Connecting…"
+      ? status.waiting
+        ? `Connecting: ${status.waiting}…`
+        : "Connecting…"
       : status.state === "connected"
         ? movePending
           ? "Connected, moving once its input is sent…"
@@ -2645,7 +2647,10 @@
                   status = state;
                   if (state.state === "closed") onMoveClosed?.();
                   // Open again however it reconnected: pastes go again.
-                  if (state.state === "connecting") closing = false;
+                  // Not for what it waits for (#413): that comes after
+                  // the connecting state, perhaps after a close was asked.
+                  if (state.state === "connecting" && !state.waiting)
+                    closing = false;
                   if (state.state !== "connecting") {
                     prompt = null;
                     hostKey = null;
@@ -3008,8 +3013,13 @@
         Not logging
       </span>
     {/if}
-    <span class="status {status.state}" role="status" title={statusText}
-      >{statusText}</span
+    <span
+      class="status {status.state}"
+      role="status"
+      title={statusText}
+      data-session-waiting={status.state === "connecting"
+        ? status.waiting
+        : undefined}>{statusText}</span
     >
     <button
       class="menu-button"

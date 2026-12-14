@@ -97,13 +97,19 @@ pub struct Reported {
     pub backup: Option<LoginBackupOutcome>,
     /// The login questions answered from the credential profile (#131).
     pub login_answered: Option<super::LoginAnswered>,
+    /// What the connecting session waits for (#413), until the next state.
+    pub waiting: Option<String>,
 }
 
 impl Reported {
     /// Keeps what `event` reports, once delivered.
     fn note(&mut self, event: &SessionEvent) {
         match event {
-            SessionEvent::State(state) => self.state = Some(state.clone()),
+            SessionEvent::State(state) => {
+                self.state = Some(state.clone());
+                self.waiting = None;
+            }
+            SessionEvent::Waiting(what) => self.waiting = Some(what.clone()),
             SessionEvent::Algorithms(algorithms) => self.algorithms = Some(algorithms.clone()),
             SessionEvent::LogFailed(failure) => self.log_failure = Some(failure.clone()),
             SessionEvent::Backup(outcome) => self.backup = Some(outcome.clone()),

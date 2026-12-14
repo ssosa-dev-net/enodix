@@ -215,7 +215,10 @@ In order of preference:
    itself dropped some of these algorithms, and refuses a whole option
    that names one it does not know. enodix therefore asks the client
    (`ssh -Q`) what it knows and passes only that; if the client cannot be
-   asked, it passes none and the client's own message shows. As the two
+   asked, it passes none and the client's own message shows. The tab opens
+   first and its status line says "Connecting: asking ssh which algorithms
+   it supports…" while it asks (a client can be slow the first time);
+   closing the tab then starts nothing. As the two
    clients on the computer this was written on report it (OpenSSH for
    Windows 9.5 and OpenSSH 10.6 from Git):
 

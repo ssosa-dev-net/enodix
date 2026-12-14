@@ -3281,6 +3281,9 @@ pub async fn next_state(events: &mut SessionEvents) -> SessionState {
                 Some(SessionEvent::ZmodemOffer(_) | SessionEvent::ZmodemOfferClosed) => {}
                 // Login answers: `login_answers.rs` reads them.
                 Some(SessionEvent::LoginAnswered(_)) => {}
+                // What a connecting session waits for (#413):
+                // `system_ssh_query.rs` reads it.
+                Some(SessionEvent::Waiting(_)) => {}
                 Some(SessionEvent::LogFailed(failure)) => {
                     panic!("expected a state change, got the log failure {failure:?}")
                 }
@@ -3417,7 +3420,9 @@ pub async fn output_until_closed(
                     received.extend_from_slice(&bytes);
                 }
                 Some(SessionEvent::State(SessionState::Closed(reason))) => return reason,
-                Some(SessionEvent::State(_) | SessionEvent::Algorithms(_)) => {}
+                Some(
+                    SessionEvent::State(_) | SessionEvent::Algorithms(_) | SessionEvent::Waiting(_),
+                ) => {}
                 other => panic!("expected output or the end, got {other:?}"),
             }
         }

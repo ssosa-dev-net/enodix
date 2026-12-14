@@ -129,7 +129,12 @@ export interface TerminalSize {
 }
 
 export type SessionState =
-  | { state: "connecting" }
+  | {
+      state: "connecting";
+      /** What it waits for, in plain words, when it said (#413: the
+       * system ssh tab asking its client which algorithms it supports). */
+      waiting?: string;
+    }
   | {
       state: "connected";
       /** Whether this connection forwards the SSH agent (settled before it
