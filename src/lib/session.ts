@@ -908,12 +908,14 @@ function sendInOrder(
  * the session is being closed. From then on it sends a pasted line only
  * if there is room for it, and answers the others as not sent, so the
  * queue drains at once; the paste that sent it then says how far it got.
+ * The close goes only once the stop is answered: two requests can be
+ * handled out of order, and a stop handled after the close would outlive
+ * it, refusing every pasted line once the session reconnects.
  */
 function stopSession(id: number, command: string): Promise<void> {
-  send(id, "session_paste_stop", {});
+  const told = invoke("session_paste_stop", { id }).catch(() => {});
   const stop = () => send(id, command, {});
-  const queued = writing.get(id);
-  return queued ? queued.then(stop) : Promise.resolve(stop());
+  return Promise.all([told, writing.get(id)]).then(stop);
 }
 
 /**

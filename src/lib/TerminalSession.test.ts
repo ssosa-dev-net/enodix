@@ -2052,6 +2052,28 @@ describe("a paste the device does not take does not hold a close back", () => {
     await settle();
     expect(shell.called("session_close")).toHaveLength(1);
   });
+
+  // Two requests to the shell can be handled out of the order they were
+  // made in: a stop handled after the close outlived it, and refused every
+  // pasted line once the session reconnected (#353 follow-up). The close
+  // goes only once the stop is answered.
+  test("the close goes only once the shell has taken the stop", async () => {
+    const stopped = pending<void>();
+    shell.answer("session_paste_stop", () => stopped.promise);
+    const tab = await openTab();
+    await tab.connect();
+    document.querySelector<HTMLButtonElement>("[data-session-menu]")!.click();
+    await settle();
+    document
+      .querySelector<HTMLButtonElement>('[data-session-action="disconnect"]')!
+      .click();
+    await settle();
+    expect(shell.called("session_paste_stop")).toHaveLength(1);
+    expect(shell.called("session_close")).toHaveLength(0);
+    stopped.resolve();
+    await settle();
+    expect(shell.called("session_close")).toHaveLength(1);
+  });
 });
 
 describe("the multi-send frame (#117)", () => {

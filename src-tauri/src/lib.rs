@@ -4498,6 +4498,7 @@ async fn session_reconnect(
     configs: State<'_, Configs>,
     relays: State<'_, SessionRelays>,
     records: State<'_, SessionRecords>,
+    stops: State<'_, PasteStops>,
     id: u64,
     size: Size,
     on_output: Channel<InvokeResponseBody>,
@@ -4514,6 +4515,9 @@ async fn session_reconnect(
 ) -> Result<Reconnected, ReconnectFailure> {
     let window = calling_window(&window)?;
     let session = SessionId(id);
+    // The new connection is not being closed: a stop for the old one,
+    // handled after its close, ends here (#353 follow-up).
+    stops.done(id);
     let failed = |error: enodix_core::session::SessionError| error.to_string();
     // Read before the login is: a lock meanwhile refuses to keep it (#96).
     let logins_as_of = manager.logins_generation();
