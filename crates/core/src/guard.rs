@@ -1,10 +1,15 @@
 //! The command guard (#120): a question before a line that takes a device
 //! down (`reload`, `write erase`, `request system reboot`) is sent.
 //!
-//! What is guarded on a host is the union of three lists:
+//! What is guarded on a host is the union of these lists:
 //!
 //! - [`EVERYWHERE`]: a short list that applies to every host, those with no
 //!   platform and those on a workspace's own definition included;
+//! - on a host whose platform is no built-in one (none, a workspace's own
+//!   definition, or a name nothing defines), the commands of every
+//!   built-in platform that begin with a word destructive on every
+//!   platform ([`DESTRUCTIVE_WORDS`]: `erase`, `format`, `reload`,
+//!   `write`), so that `erase /all nvram:` asks there too (#354);
 //! - the commands the app ships for the host's built-in platform
 //!   (`BuiltInPlatform::guarded_commands`): those of the built-in
 //!   definition the host's platform finds in the workspace (as the
@@ -47,9 +52,12 @@
 //! # What it does not catch
 //!
 //! Typed keys: a line typed in the terminal is the user's own, and the app
-//! cannot tell a command from its arguments as it is typed. Abbreviations
-//! shorter than the shortest form given (`re` for `reload`: IOS takes it as
-//! ambiguous anyway). Aliases (`alias exec r reload`), macros, EEM applets,
+//! cannot tell a command from its arguments as it is typed. A line pasted
+//! with no line break (it runs nothing until Enter is typed), and a command
+//! split over two pastes. Abbreviations shorter than the shortest form
+//! given. The shortest forms were written from memory of the platforms'
+//! parsers and have not been checked on a device (#354): some may be
+//! longer than what a device accepts. Aliases (`alias exec r reload`), macros, EEM applets,
 //! scripts on the device, and commands written inside quotes or another
 //! shell's syntax (`bash -c "reboot"`, `'reboot'`, `r\eboot`). A command split over
 //! two lines. A configuration change that cuts the device off (an ACL, `shutdown` on
@@ -63,7 +71,9 @@ use crate::platform::{
 };
 use crate::workspace::Environment;
 
-/// The commands guarded on every host, whatever its platform.
+/// The commands guarded on every host, whatever its platform. Their
+/// shortest forms are from memory of the platforms' parsers, not checked
+/// on a device (#354).
 pub const EVERYWHERE: &[&str] = &[
     "rel[oad]",
     "wr[ite] e[rase]",
@@ -96,6 +106,11 @@ pub const EVERYWHERE: &[&str] = &[
     // FRR take it without the AS number).
     "no rou[ter] bgp",
 ];
+
+/// The first words of commands that take a device down on every platform:
+/// a host with no built-in platform gets every built-in platform's
+/// commands that begin with one of them (see the module).
+pub const DESTRUCTIVE_WORDS: &[&str] = &["erase", "format", "reload", "write"];
 
 /// Lines that begin as a guarded command but do not take a device down.
 const NOT_GUARDED: &[&str] = &["rel[oad] can[cel]"];
@@ -256,8 +271,17 @@ impl Default for CommandGuard {
 }
 
 impl CommandGuard {
-    /// What is guarded on a host with no platform: [`EVERYWHERE`].
+    /// What is guarded on a host with no platform: [`EVERYWHERE`], and
+    /// every built-in platform's commands that begin with one of
+    /// [`DESTRUCTIVE_WORDS`].
     pub fn everywhere() -> Self {
+        let mut guard = Self::floor();
+        guard.add_destructive();
+        guard
+    }
+
+    /// [`EVERYWHERE`] alone.
+    fn floor() -> Self {
         let mut guard = Self {
             commands: Vec::new(),
         };
@@ -265,22 +289,43 @@ impl CommandGuard {
         guard
     }
 
+    /// Every built-in platform's commands that begin with one of
+    /// [`DESTRUCTIVE_WORDS`], as every host's.
+    fn add_destructive(&mut self) {
+        for shipped in &BUILT_IN_PLATFORMS {
+            for command in shipped.guarded_commands {
+                let command = GuardedCommand::parse(command, GuardSource::Everywhere)
+                    .expect("the shipped guarded commands are well written");
+                if DESTRUCTIVE_WORDS.contains(&command.words[0].full.as_str()) {
+                    self.add(command);
+                }
+            }
+        }
+    }
+
     /// What is guarded on a host whose platform setting is `platform`,
     /// among the workspace's definitions `listed`: see the module.
     pub fn for_platform(platform: Option<&str>, listed: &[ListedPlatform]) -> Self {
-        let mut guard = Self::everywhere();
         let Some(text) = platform.map(str::trim).filter(|text| !text.is_empty()) else {
-            return guard;
+            return Self::everywhere();
         };
+        let mut guard = Self::floor();
+        let mut built_in = false;
         for shipped in &BUILT_IN_PLATFORMS {
             if same(shipped.name, text) || shipped.other_names.iter().any(|n| same(n, text)) {
                 guard.add_all(shipped.guarded_commands, GuardSource::Platform);
+                built_in = true;
             }
         }
-        if let Some(found) = find_listed(listed, text) {
-            if let Some(shipped) = built_in_platform(&found.definition.name) {
-                guard.add_all(shipped.guarded_commands, GuardSource::Platform);
-            }
+        let found = find_listed(listed, text);
+        if let Some(shipped) = found.and_then(|found| built_in_platform(&found.definition.name)) {
+            guard.add_all(shipped.guarded_commands, GuardSource::Platform);
+            built_in = true;
+        }
+        if !built_in {
+            guard.add_destructive();
+        }
+        if let Some(found) = found {
             // Even from a definition that cannot be used, or is not
             // approved: an addition only asks.
             if let Some(added) = &found.definition.guarded_commands {

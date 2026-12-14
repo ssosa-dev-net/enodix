@@ -405,7 +405,9 @@ pub struct BuiltInPlatform {
     pub checksum_algorithm: Option<&'static str>,
     /// What the command guard asks about on this platform's hosts, on top
     /// of [`crate::guard::EVERYWHERE`] (#120). Not part of the definition
-    /// (nor its digest): no workspace can take them away.
+    /// (nor its digest): no workspace can take them away. Where they come
+    /// from: the commands from each vendor's documentation, their shortest
+    /// forms from memory of the parsers; none was tried on a device (#354).
     pub guarded_commands: &'static [&'static str],
     pub username_prompt: Option<&'static str>,
     pub password_prompt: Option<&'static str>,
