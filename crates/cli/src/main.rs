@@ -104,8 +104,10 @@ netbox      reads the devices of a NetBox (or, with --nautobot, a Nautobot) at
             wrote and the system no longer gives (a tag, a serial, a custom
             field) is cleared; tags and fields added by hand are kept.
             --rename also gives a host its device's new name. The preview
-            prints a digest; apply --expect-digest <digest> writes nothing
-            when the system now answers otherwise. Nothing is ever deleted:
+            lists what an update would clear and prints a digest; apply
+            --expect-digest <digest> writes nothing when the system's answer
+            or a host it would rewrite changed since. The digest does not
+            cover --url or the switches (--update, --rename). Nothing is ever deleted:
             hosts whose device is gone or no longer matches the filters are
             listed as no_longer_in_netbox.
             --site, --role, --tag and --status (repeated: any of them) narrow

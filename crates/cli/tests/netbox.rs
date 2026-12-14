@@ -510,6 +510,31 @@ fn apply_with_the_previewed_digest_refuses_what_the_system_answers_since() {
 }
 
 #[test]
+fn the_preview_says_what_an_update_would_clear() {
+    let setup = Setup::new();
+    let _app = setup.app();
+    let netbox = FakeNetBox::start(vec![device(1, "r1", "Site A", "10.0.0.1")]);
+    json_of(&setup.netbox("apply", &netbox, &[]));
+    let mut now = device(1, "r1", "Site A", "10.0.0.1");
+    now["tags"] = json!([]);
+    now["custom_fields"] = json!({});
+    *netbox.devices.lock().unwrap() = vec![now];
+    let preview = setup.netbox("preview", &netbox, &[]);
+    let answer = json_of(&preview);
+    let clears = &answer["preview"]["hosts"][0]["clearsOnUpdate"];
+    assert_eq!(clears["tags"], json!(["edge"]));
+    assert_eq!(clears["custom"], json!(["owner"]));
+    assert!(
+        stderr(&preview).contains("apply --update would clear tag edge, custom field owner"),
+        "{}",
+        stderr(&preview)
+    );
+    json_of(&setup.netbox("apply", &netbox, &["--update"]));
+    let r1 = fs::read_to_string(setup.workspace.join("Site A/r1.yaml")).unwrap();
+    assert!(!r1.contains("edge") && !r1.contains("net-team"), "{r1}");
+}
+
+#[test]
 fn it_does_not_run_from_a_script_job() {
     let setup = Setup::new();
     let _app = setup.app();

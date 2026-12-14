@@ -110,6 +110,28 @@ pub struct SyncMark {
     /// that a later sync of the same system knows its hosts wherever they
     /// are.
     pub source: Option<String>,
+    /// Text fields (file keys) whose value the system gave was not taken
+    /// (it held hidden characters): the value here is kept, not cleared.
+    pub held_fields: Vec<String>,
+    /// The same for custom fields, by key.
+    pub held_custom: Vec<String>,
+}
+
+/// What an update of a synced host would clear (#360): what the last sync
+/// wrote, the system no longer gives and nobody changed since.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SyncClears {
+    /// Text fields, by file key (`serial_number`).
+    pub fields: Vec<String>,
+    pub tags: Vec<String>,
+    /// Custom fields, by key.
+    pub custom: Vec<String>,
+}
+
+impl SyncClears {
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.tags.is_empty() && self.custom.is_empty()
+    }
 }
 
 /// The values an entry gives a host.
@@ -333,7 +355,7 @@ fn not_replaced(id: &HostId) -> String {
     format!("{id} already exists; it is only replaced when you confirm it")
 }
 
-fn values(host: &ImportedHost) -> ImportedValues {
+pub(crate) fn values(host: &ImportedHost) -> ImportedValues {
     ImportedValues {
         address: Some(host.address.clone()),
         text: host

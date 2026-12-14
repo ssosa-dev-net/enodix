@@ -57,7 +57,8 @@ use url::Url;
 
 use super::sessions::{Session, SessionImport, SessionImportError, SessionPreviewHost};
 use super::{
-    cap_reason, is_secret_name, FieldValue, ImportReport, PreviewOutcome, ReportEntry, SyncMark,
+    cap_reason, is_secret_name, FieldValue, ImportReport, PreviewOutcome, ReportEntry, SyncClears,
+    SyncMark,
 };
 use crate::credentials::SecretValue;
 use crate::names;
@@ -652,6 +653,7 @@ fn session_of(flavor: Flavor, device: &Value, index: usize) -> Session {
     session.sync = Some(SyncMark {
         record: flavor.record().to_string(),
         source: None,
+        ..SyncMark::default()
     });
 
     session.address = ["primary_ip", "primary_ip4", "primary_ip6"]
@@ -749,10 +751,13 @@ fn session_of(flavor: Flavor, device: &Value, index: usize) -> Session {
         let clean = !field.value.chars().any(hidden);
         if !clean {
             session.left_out.push(format!(
-                "{} {}: it holds control or invisible characters, so it is not imported",
+                "{} {}: it holds control or invisible characters, so it is not imported (the value here is kept)",
                 field.field.key().replace('_', " "),
                 visible(&field.value)
             ));
+            if let Some(sync) = &mut session.sync {
+                sync.held_fields.push(field.field.key().to_string());
+            }
         }
         clean
     })
@@ -781,9 +786,12 @@ fn session_of(flavor: Flavor, device: &Value, index: usize) -> Session {
             };
             if key.chars().any(hidden) || text.chars().any(hidden) {
                 session.left_out.push(format!(
-                    "custom field {}: its name or value holds control or invisible characters, so it is not imported",
+                    "custom field {}: its name or value holds control or invisible characters, so it is not imported (the value here is kept)",
                     visible(key)
                 ));
+                if let Some(sync) = &mut session.sync {
+                    sync.held_custom.push(key.clone());
+                }
             } else if is_secret_name(key) {
                 session.left_out.push(format!(
                     "custom field {key}: its name says it holds a secret, so it is not imported"
@@ -825,6 +833,13 @@ pub struct NetBoxPreviewHost {
     /// The host keeps its name unless the caller asks to follow renames.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rename: Option<Rename>,
+    /// The device's id in the system.
+    pub device: Option<String>,
+    /// For a `synced` host: what `apply --update` would clear on it (what
+    /// the last sync wrote, the system no longer gives and nobody changed
+    /// since). Shown whether or not the apply will update.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clears_on_update: Option<SyncClears>,
 }
 
 /// A device renamed in the system since its host was synced.
@@ -943,10 +958,11 @@ impl NetBoxSync {
                          seen: &mut HashSet<HostId>,
                          found: &mut Vec<Marked>| {
             let source = self.source.as_deref();
-            let ours = |host: &crate::workspace::Host| {
-                in_target
-                    || source
-                        .is_some_and(|source| host.synced_from(record).as_deref() == Some(source))
+            // In the target, a host of another system (by its record) is
+            // not this one's; elsewhere, only this system's hosts are.
+            let ours = |host: &crate::workspace::Host| match (source, host.synced_from(record)) {
+                (Some(source), Some(recorded)) => recorded == source,
+                (None, _) | (_, None) => in_target,
             };
             walk(folder, self.flavor.marker(), in_target, &ours, seen, found);
         };
@@ -1052,9 +1068,10 @@ impl NetBoxSync {
     pub fn preview(&self, workspace: &Workspace) -> Result<NetBoxPreview, SessionImportError> {
         let (import, missing) = self.import(workspace, false);
         let preview = import.preview(workspace)?;
-        let mut hosts = synced(workspace, &import, preview.hosts);
+        let mut hosts = synced(workspace, self.flavor.marker(), &import, preview.hosts);
         hosts.sort_by_key(|host| host.line);
         let digest = digest_of(
+            workspace,
             self.flavor,
             &self.target,
             &hosts,
@@ -1114,14 +1131,19 @@ impl NetBoxSync {
         let replace: Vec<HostId> = if update {
             // Only a row whose own device's host it is: a device with the
             // name of another device's host is not written over it.
-            synced(workspace, &import, import.preview(workspace)?.hosts)
-                .into_iter()
-                .filter(|host| host.synced)
-                .filter_map(|host| match host.host.outcome {
-                    PreviewOutcome::Exists { id } => Some(id),
-                    _ => None,
-                })
-                .collect()
+            synced(
+                workspace,
+                self.flavor.marker(),
+                &import,
+                import.preview(workspace)?.hosts,
+            )
+            .into_iter()
+            .filter(|host| host.synced)
+            .filter_map(|host| match host.host.outcome {
+                PreviewOutcome::Exists { id } => Some(id),
+                _ => None,
+            })
+            .collect()
         } else {
             Vec::new()
         };
@@ -1143,6 +1165,7 @@ struct Marked {
 /// id found.
 fn synced(
     workspace: &Workspace,
+    marker: &str,
     import: &SessionImport,
     hosts: Vec<SessionPreviewHost>,
 ) -> Vec<NetBoxPreviewHost> {
@@ -1155,10 +1178,26 @@ fn synced(
                 (PreviewOutcome::Exists { id }, Some(existing)) if id == existing
             );
             let rename = synced.then(|| rename_of(workspace, session)).flatten();
+            let clears_on_update = match (&host.outcome, &host.host) {
+                (PreviewOutcome::Exists { id }, Some(imported)) if synced => workspace
+                    .host(id)
+                    .and_then(|current| {
+                        crate::workspace::import::sync_clears(current, &super::values(imported))
+                    })
+                    .filter(|clears| !clears.is_empty()),
+                _ => None,
+            };
+            let device = session
+                .custom
+                .iter()
+                .find(|field| field.key == marker)
+                .map(|field| field.value.clone());
             NetBoxPreviewHost {
                 host,
                 synced,
                 rename,
+                device,
+                clears_on_update,
             }
         })
         .collect()
@@ -1198,8 +1237,12 @@ fn rename_of(workspace: &Workspace, session: &Session) -> Option<Rename> {
     })
 }
 
-/// The digest of a preview: everything it shows, in order.
+/// The digest of a preview: everything it shows, in an order that does not
+/// depend on the order the system listed the devices in (by device id), and
+/// the content of each host an update would write, so a host edited since
+/// the preview changes it too.
 fn digest_of(
+    workspace: &Workspace,
     flavor: Flavor,
     target: &str,
     hosts: &[NetBoxPreviewHost],
@@ -1208,11 +1251,52 @@ fn digest_of(
     missing: &[MissingHost],
 ) -> String {
     use sha2::{Digest, Sha256};
+    #[derive(Serialize)]
+    struct Entry<'a> {
+        device: Option<&'a str>,
+        name: &'a str,
+        source: &'a str,
+        outcome: &'a PreviewOutcome,
+        host: Option<&'a super::ImportedHost>,
+        username: Option<&'a str>,
+        synced: bool,
+        rename: Option<&'a Rename>,
+        clears_on_update: Option<&'a SyncClears>,
+        content: Option<String>,
+    }
+    let mut entries: Vec<Entry<'_>> = hosts
+        .iter()
+        .map(|host| Entry {
+            device: host.device.as_deref(),
+            name: &host.name,
+            source: &host.source,
+            outcome: &host.outcome,
+            host: host.host.host.as_ref(),
+            username: host.username.as_deref(),
+            synced: host.synced,
+            rename: host.rename.as_ref(),
+            clears_on_update: host.clears_on_update.as_ref(),
+            content: match &host.outcome {
+                PreviewOutcome::Exists { id } if host.synced => {
+                    workspace.host(id).map(crate::workspace::Host::content_hash)
+                }
+                _ => None,
+            },
+        })
+        .collect();
+    entries.sort_by(|a, b| (a.device, a.name).cmp(&(b.device, b.name)));
+    let mut skipped: Vec<(&str, Option<&str>)> = skipped
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.reason.as_deref()))
+        .collect();
+    skipped.sort_unstable();
+    let mut new_folders: Vec<&String> = new_folders.iter().collect();
+    new_folders.sort_unstable();
     let text = serde_json::to_string(&(
-        "enodix netbox digest 1",
+        "enodix netbox digest 2",
         flavor,
         target,
-        hosts,
+        entries,
         skipped,
         new_folders,
         missing,

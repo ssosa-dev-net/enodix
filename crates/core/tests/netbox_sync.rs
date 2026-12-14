@@ -1252,3 +1252,216 @@ fn the_source_a_sync_records_is_the_address_without_query_or_trailing_slash() {
         assert_eq!(NetBoxQuery::new(given, Flavor::NetBox).source(), recorded);
     }
 }
+
+// --- #360 review round: values changed since, the preview's clears --------
+
+fn set_line(root: &Path, file: &str, from: &str, to: &str) {
+    let path = root.join(file);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains(from), "{from} not in\n{text}");
+    fs::write(&path, text.replacen(from, to, 1)).unwrap();
+}
+
+#[tokio::test]
+async fn a_value_the_user_changed_after_the_sync_is_not_cleared() {
+    let first = device(1, "r1", "Site A", "10.0.0.1");
+    let mut second = first.clone();
+    second["serial"] = json!("");
+    second["custom_fields"] = json!({ "ports": 48 });
+    let (_temp, root) = synced_then_updated(
+        first,
+        |root| {
+            set_line(
+                root,
+                "Site A/r1.yaml",
+                "serial_number: SN123",
+                "serial_number: SN999",
+            );
+            set_line(root, "Site A/r1.yaml", "owner: net-team", "owner: my-team");
+        },
+        second,
+    )
+    .await;
+    let host = host_of(&root, "Site A/r1.yaml");
+    assert_eq!(host.serial_number.as_deref(), Some("SN999"));
+    assert!(
+        host.custom
+            .iter()
+            .any(|field| field.key == "owner" && field.value == "my-team"),
+        "{:?}",
+        host.custom
+    );
+}
+
+#[tokio::test]
+async fn a_tag_the_user_had_before_the_system_gave_it_stays_the_users() {
+    let mut first = device(1, "r1", "Site A", "10.0.0.1");
+    first["tags"] = json!([{ "slug": "core" }]);
+    let (_temp, root) = synced_then_updated(
+        first.clone(),
+        |root| set_line(root, "Site A/r1.yaml", "tags:\n", "tags:\n- watch\n"),
+        {
+            let mut second = first.clone();
+            second["tags"] = json!([{ "slug": "core" }, { "slug": "watch" }]);
+            second
+        },
+    )
+    .await;
+    // The system gave "watch" after the user had it; now it drops both.
+    let mut third = first.clone();
+    third["tags"] = json!([]);
+    let mut workspace = Workspace::open(&root).unwrap();
+    NetBoxSync::from_devices(Flavor::NetBox, &[third], "")
+        .run(&mut workspace, true)
+        .unwrap();
+    assert_eq!(host_of(&root, "Site A/r1.yaml").tags, ["watch"]);
+}
+
+#[tokio::test]
+async fn the_preview_says_what_an_update_would_clear_and_an_edit_since_changes_the_digest() {
+    use enodix_core::import::netbox::{NetBoxApply, NetBoxApplyError};
+    let mut first = device(1, "r1", "Site A", "10.0.0.1");
+    first["tags"] = json!([{ "slug": "core" }, { "slug": "hold" }]);
+    let (_temp, root) = workspace();
+    let mut workspace = Workspace::open(&root).unwrap();
+    NetBoxSync::from_devices(Flavor::NetBox, &[first.clone()], "")
+        .run(&mut workspace, false)
+        .unwrap();
+
+    let mut now = first.clone();
+    now["tags"] = json!([{ "slug": "core" }]);
+    now["serial"] = json!("");
+    now["custom_fields"] = json!({ "ports": 48 });
+    let sync = NetBoxSync::from_devices(Flavor::NetBox, &[now], "");
+    let workspace = Workspace::open(&root).unwrap();
+    let preview = sync.preview(&workspace).unwrap();
+    let clears = preview.hosts[0].clears_on_update.clone().expect("clears");
+    assert_eq!(clears.fields, ["serial_number"]);
+    assert_eq!(clears.tags, ["hold"]);
+    assert_eq!(clears.custom, ["owner"]);
+    assert_eq!(preview.hosts[0].device.as_deref(), Some("1"));
+
+    // Someone corrects the serial after the review: the digest changes and
+    // the reviewed apply writes nothing.
+    set_line(
+        &root,
+        "Site A/r1.yaml",
+        "serial_number: SN123",
+        "serial_number: SN124",
+    );
+    let mut workspace = Workspace::open(&root).unwrap();
+    let after = sync.preview(&workspace).unwrap();
+    assert_ne!(after.digest, preview.digest);
+    assert_eq!(
+        after.hosts[0].clears_on_update.as_ref().unwrap().fields,
+        Vec::<String>::new()
+    );
+    let before = snapshot(&root);
+    let options = NetBoxApply {
+        update: true,
+        expect_digest: Some(preview.digest.clone()),
+        ..NetBoxApply::default()
+    };
+    assert!(matches!(
+        sync.apply(&mut workspace, &options),
+        Err(NetBoxApplyError::DigestChanged { .. })
+    ));
+    assert_eq!(snapshot(&root), before);
+}
+
+#[tokio::test]
+async fn any_edit_of_a_host_an_update_would_rewrite_changes_the_digest() {
+    let (_temp, root) = workspace();
+    let mut workspace = Workspace::open(&root).unwrap();
+    let devices = [device(1, "r1", "Site A", "10.0.0.1")];
+    NetBoxSync::from_devices(Flavor::NetBox, &devices, "")
+        .run(&mut workspace, false)
+        .unwrap();
+    let sync = NetBoxSync::from_devices(Flavor::NetBox, &devices, "");
+    let digest = sync
+        .preview(&Workspace::open(&root).unwrap())
+        .unwrap()
+        .digest;
+    let path = root.join("Site A/r1.yaml");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{text}building: B2\n")).unwrap();
+    assert_ne!(
+        sync.preview(&Workspace::open(&root).unwrap())
+            .unwrap()
+            .digest,
+        digest
+    );
+}
+
+#[tokio::test]
+async fn the_digest_does_not_depend_on_the_order_the_system_lists_devices_in() {
+    let (_temp, root) = workspace();
+    let workspace = Workspace::open(&root).unwrap();
+    let one = device(1, "r1", "Site A", "10.0.0.1");
+    let two = device(2, "r2", "Site B", "10.0.0.2");
+    let a = NetBoxSync::from_devices(Flavor::NetBox, &[one.clone(), two.clone()], "");
+    let b = NetBoxSync::from_devices(Flavor::NetBox, &[two, one], "");
+    assert_eq!(
+        a.preview(&workspace).unwrap().digest,
+        b.preview(&workspace).unwrap().digest
+    );
+}
+
+#[tokio::test]
+async fn in_the_target_folder_a_host_of_another_system_is_not_this_ones() {
+    let (_temp, root) = workspace();
+    let mut workspace = Workspace::open(&root).unwrap();
+    NetBoxSync::from_devices(Flavor::NetBox, &[device(1, "r1", "Site A", "10.0.0.1")], "")
+        .with_source(A)
+        .run(&mut workspace, false)
+        .unwrap();
+    let other =
+        NetBoxSync::from_devices(Flavor::NetBox, &[device(1, "x1", "Site A", "10.9.0.1")], "")
+            .with_source("https://netbox-b.example.com");
+    let mut workspace = Workspace::open(&root).unwrap();
+    let preview = other.preview(&workspace).unwrap();
+    assert!(!preview.hosts[0].synced, "{preview:?}");
+    assert!(preview.no_longer_in_netbox.is_empty(), "{preview:?}");
+    let report = other.run(&mut workspace, true).unwrap();
+    assert_eq!(report.created.len(), 1, "{report:?}");
+    assert!(read(&root, "Site A/r1.yaml").contains("address: 10.0.0.1\n"));
+}
+
+#[tokio::test]
+async fn a_value_screened_out_keeps_the_value_here_and_says_so() {
+    let first = device(1, "r1", "Site A", "10.0.0.1");
+    let mut second = first.clone();
+    second["serial"] = json!("SN\u{202e}9");
+    second["custom_fields"] = json!({ "owner": "a\u{200b}b", "ports": 48 });
+    let (_temp, root) = workspace();
+    let mut workspace = Workspace::open(&root).unwrap();
+    NetBoxSync::from_devices(Flavor::NetBox, &[first], "")
+        .run(&mut workspace, false)
+        .unwrap();
+    let mut workspace = Workspace::open(&root).unwrap();
+    let report = NetBoxSync::from_devices(Flavor::NetBox, &[second.clone()], "")
+        .run(&mut workspace, true)
+        .unwrap();
+    let host = host_of(&root, "Site A/r1.yaml");
+    assert_eq!(host.serial_number.as_deref(), Some("SN123"));
+    assert!(host
+        .custom
+        .iter()
+        .any(|field| field.key == "owner" && field.value == "net-team"));
+    assert!(report.skipped.iter().any(|entry| entry
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.starts_with("serial number") && reason.contains("kept"))));
+
+    // When the system clears it for good, the sync's value is cleared.
+    let mut third = second;
+    third["serial"] = json!("");
+    third["custom_fields"] = json!({ "ports": 48 });
+    let mut workspace = Workspace::open(&root).unwrap();
+    NetBoxSync::from_devices(Flavor::NetBox, &[third], "")
+        .run(&mut workspace, true)
+        .unwrap();
+    let host = host_of(&root, "Site A/r1.yaml");
+    assert_eq!(host.serial_number, None);
+    assert!(!host.custom.iter().any(|field| field.key == "owner"));
+}

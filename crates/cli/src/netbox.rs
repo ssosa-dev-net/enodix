@@ -196,6 +196,27 @@ fn summarise(preview: &NetBoxPreview) {
             PreviewOutcome::Exists { .. } => {
                 exists += 1;
                 synced += usize::from(host.synced);
+                if let Some(clears) = &host.clears_on_update {
+                    let mut what: Vec<String> = Vec::new();
+                    what.extend(clears.fields.iter().map(|key| key.replace('_', " ")));
+                    what.extend(
+                        clears
+                            .tags
+                            .iter()
+                            .map(|tag| format!("tag {}", visible(tag))),
+                    );
+                    what.extend(
+                        clears
+                            .custom
+                            .iter()
+                            .map(|key| format!("custom field {}", visible(key))),
+                    );
+                    eprintln!(
+                        "{NAME}: {}: apply --update would clear {} (the system no longer gives them)",
+                        visible(&host.name),
+                        what.join(", ")
+                    );
+                }
                 if let Some(rename) = &host.rename {
                     match &rename.refused {
                         None => eprintln!(
