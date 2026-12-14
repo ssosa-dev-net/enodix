@@ -303,13 +303,10 @@ impl client::Handler for Client {
             .and_then(std::sync::Weak::upgrade)
         {
             Some(forwards) => forwards.forwarded(forwarded, connected_address, connected_port),
-            None => Some(forwarded),
+            None => Some((forwarded, ChannelOpenFailure::AdministrativelyProhibited)),
         };
-        if let Some(refused) = refused {
-            refused
-                .reply
-                .reject(ChannelOpenFailure::AdministrativelyProhibited)
-                .await;
+        if let Some((refused, reason)) = refused {
+            refused.reply.reject(reason).await;
         }
         Ok(())
     }

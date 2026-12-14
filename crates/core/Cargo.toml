@@ -37,6 +37,9 @@ portable-pty = "0.9.0"
 russh = { workspace = true }
 # SFTP on a file connection, and its server half in the tests' SSH server.
 russh-sftp = { workspace = true }
+# The app's own SFTP listing requests (#349), in russh-sftp's packet types;
+# already in the tree through russh-sftp.
+bytes = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Telnet over TLS (#133): the handshake over a TCP socket or a jump host's
 # channel, the system's trusted certificate authorities, and the issuer of a

@@ -3355,6 +3355,9 @@ pub async fn output_batches_ending_with(
                     received.extend_from_slice(&bytes);
                     batches.push(bytes);
                 }
+                // A forward's count of connections changes as the device
+                // opens and ends them, between any two outputs (#349).
+                Some(SessionEvent::Forwards(_)) => {}
                 other => panic!("expected output, got {other:?}"),
             }
         }

@@ -8,7 +8,10 @@ mod support;
 
 use std::fs;
 
-use enodix_core::files::{EntryKind, FileConnection, FileError, NoSftp, Sftp, StartError};
+use enodix_core::files::{
+    EntryKind, FileConnection, FileError, NoSftp, Sftp, StartError, LIST_MAX_BATCHES,
+    LIST_MAX_ENTRIES,
+};
 use support::sftp::{SFTP_HOME, SFTP_LOCKED};
 use support::{known_hosts, TestSshServer, WAIT};
 use tempfile::TempDir;
@@ -358,4 +361,85 @@ async fn sftp_can_start_again_after_a_device_without_it_said_no() {
     server.serve_sftp(folder.path());
     let sftp = connection.start_sftp().await.unwrap();
     assert_eq!(sftp.home().await.unwrap(), "/");
+}
+
+/// The listing is cut at the limit with the app's reason, and the same SFTP
+/// session still answers: the next listing works (#349).
+async fn assert_cut_then_usable(served: &Served, error: FileError) {
+    assert_own_words(&error);
+    served.server.sftp_quirks().list_normally();
+    fs::write(served.local("after.txt"), b"x").unwrap();
+    let names: Vec<String> = served
+        .sftp
+        .list("/")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(names, ["after.txt"]);
+}
+
+#[tokio::test]
+async fn a_listing_that_never_ends_is_cut_at_the_entry_limit() {
+    let served = Served::start().await;
+    served.server.sftp_quirks().list_without_end(500);
+    let error = tokio::time::timeout(WAIT * 4, served.sftp.list("/"))
+        .await
+        .expect("cut, not read for ever")
+        .unwrap_err();
+    assert_eq!(
+        error,
+        FileError::TooManyEntries {
+            path: "/".into(),
+            limit: LIST_MAX_ENTRIES
+        }
+    );
+    assert!(
+        error.to_string().contains("more than 100000 entries"),
+        "{error}"
+    );
+    assert_cut_then_usable(&served, error).await;
+}
+
+#[tokio::test]
+async fn a_listing_of_empty_answers_without_end_is_cut_at_the_batch_limit() {
+    let served = Served::start().await;
+    served.server.sftp_quirks().list_without_end(0);
+    let error = tokio::time::timeout(WAIT * 4, served.sftp.list("/"))
+        .await
+        .expect("cut, not read for ever")
+        .unwrap_err();
+    assert_eq!(
+        error,
+        FileError::EndlessListing {
+            path: "/".into(),
+            batches: LIST_MAX_BATCHES
+        }
+    );
+    assert_cut_then_usable(&served, error).await;
+}
+
+#[tokio::test]
+async fn a_listing_of_a_million_names_ends_at_the_limit() {
+    let served = Served::start().await;
+    served.server.sftp_quirks().list_many(1_000_000, 1000);
+    let error = served.sftp.list("/").await.unwrap_err();
+    assert!(
+        matches!(error, FileError::TooManyEntries { limit, .. } if limit == LIST_MAX_ENTRIES),
+        "{error}"
+    );
+    assert_cut_then_usable(&served, error).await;
+}
+
+#[tokio::test]
+async fn a_listing_of_exactly_the_limit_is_whole() {
+    let served = Served::start().await;
+    served
+        .server
+        .sftp_quirks()
+        .list_many(LIST_MAX_ENTRIES as u64, 100);
+    let entries = served.sftp.list("/").await.unwrap();
+    assert_eq!(entries.len(), LIST_MAX_ENTRIES);
+    assert_eq!(entries[0].name, "name-0");
 }

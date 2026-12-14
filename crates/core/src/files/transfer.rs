@@ -953,7 +953,7 @@ impl Claims {
                     .needed
                     .saturating_sub(claim.done.saturating_sub(claim.had))
             })
-            .sum()
+            .fold(0, u64::saturating_add)
     }
 
     fn set(&self, id: TransferId, folder: &str, needed: u64, had: u64) {

@@ -982,7 +982,10 @@ Connecting without it also holds for the tab until it is closed. A host with
 several remote forwards asks about each in turn. Once open, it is listed
 under **Forwarding n** with the device's address and port. The app accepts
 only the connections the device sends for a forward it asked for; any other
-the device tries to send is refused. A quick connection never opens one.
+the device tries to send is refused. A remote forward carries at most **16
+connections at once**: further ones the device opens are refused until one
+ends, and the list under **Forwarding n** shows how many are open and says
+when the device went past the limit. A quick connection never opens one.
 
 ## Local shell
 

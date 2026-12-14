@@ -67,7 +67,10 @@ pub use anti_idle::{
 pub use auto_reconnect::{
     AutoReconnect, AutoReconnects, Retry, AUTO_RECONNECT_DELAYS, AUTO_RECONNECT_STABLE,
 };
-pub use forward::{ForwardKind, ForwardState, ForwardStatus, PortForward, SOCKS_HANDSHAKE_TIMEOUT};
+pub use forward::{
+    ForwardKind, ForwardState, ForwardStatus, PortForward, REMOTE_CONNECTIONS_MAX,
+    SOCKS_HANDSHAKE_TIMEOUT,
+};
 use input::{Input, InputQueue};
 pub use input::{INPUT_ROOM, MAX_INPUT_QUEUED};
 pub use local::{

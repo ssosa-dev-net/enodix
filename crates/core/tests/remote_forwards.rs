@@ -19,6 +19,7 @@ use enodix_core::session::{
     ForwardState, ForwardStatus, HostSession, HostWay, OpenOptions, PortForward,
     RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion, SessionEvent,
     SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, TerminalSize,
+    REMOTE_CONNECTIONS_MAX,
 };
 use enodix_core::workspace::HostId;
 use support::jobs::{host, Lab};
@@ -510,4 +511,73 @@ fn a_remote_forward_that_cannot_be_read_is_a_problem_of_its_file() {
         problems.iter().any(|p| p.contains("not a port to reach")),
         "{problems:?}"
     );
+}
+
+#[tokio::test]
+async fn a_remote_forward_carries_at_most_its_limit_of_connections_at_once() {
+    let server = TestSshServer::start().await;
+    let service = TcpService::echo("local service").await;
+    let lab = lab_with(&server, &format!("  web: R 8080:{}\n", service.port()));
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab);
+    remote_question(&mut events).await;
+    manager
+        .decide_remote_forward(id, RemoteForwardDecision::OpenThisSession)
+        .unwrap();
+    let forwards = logged_in(&mut events).await.expect("the forwards reported");
+    assert_eq!(forwards[0].connections, Some(0));
+
+    // The device opens a thousand channels on the forward and keeps them.
+    let mut open = Vec::new();
+    let mut refused = 0;
+    for _ in 0..1000 {
+        match server.open_forwarded("localhost", 8080).await {
+            Ok(channel) => open.push(channel),
+            Err(_) => refused += 1,
+        }
+    }
+    assert_eq!(open.len(), REMOTE_CONNECTIONS_MAX);
+    assert_eq!(refused, 1000 - REMOTE_CONNECTIONS_MAX);
+    assert_eq!(service.accepted(), REMOTE_CONNECTIONS_MAX);
+
+    // The session's status says how many it carries, and why others failed.
+    let status = tokio::time::timeout(WAIT, async {
+        loop {
+            let now = manager.forwards(id).unwrap().remove(0);
+            if now.connections == Some(REMOTE_CONNECTIONS_MAX) {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the count reported");
+    let failure = status.last_failure.unwrap();
+    assert!(
+        failure.contains(&format!("more than {REMOTE_CONNECTIONS_MAX} connections")),
+        "{failure}"
+    );
+
+    // One ends: its place is free for the next.
+    let ended = open.pop().unwrap();
+    ended.close().await.unwrap();
+    drop(ended);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Ok(channel) = server.open_forwarded("localhost", 8080).await {
+                open.push(channel);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a place freed when a connection ended");
+    // The ones carried still work.
+    let mut stream = open.remove(0).into_stream();
+    assert_eq!(line(&mut stream).await, "local service");
+    stream.write_all(b"still here\n").await.unwrap();
+    assert_eq!(line(&mut stream).await, "still here");
+    closed(&manager, id, &mut events).await;
 }

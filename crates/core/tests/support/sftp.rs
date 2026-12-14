@@ -82,7 +82,11 @@ pub struct SftpQuirks {
     /// Names each listing holds besides its real files,
     /// whatever they are (a hostile device's), with whether each is a
     /// folder.
-    extra_entries: Mutex<Vec<(String, bool)>>,
+    extra_entries: Mutex<Vec<(String, bool, u64)>>,
+    /// Every listing goes on, after its real entries, with generated names
+    /// in batches of this many: up to the count given, or without end
+    /// (#349, a hostile device).
+    generated: Mutex<Option<(usize, Option<u64>)>>,
     /// `stat` says files are this many bytes smaller than they are: a
     /// device that lies about a size.
     understate: Mutex<u64>,
@@ -102,6 +106,7 @@ impl Default for SftpQuirks {
             throttle: Mutex::new(None),
             space: Mutex::new(None),
             extra_entries: Mutex::new(Vec::new()),
+            generated: Mutex::new(None),
             understate: Mutex::new(0),
         }
     }
@@ -174,7 +179,33 @@ impl SftpQuirks {
         self.extra_entries
             .lock()
             .unwrap()
-            .push((name.to_owned(), folder));
+            .push((name.to_owned(), folder, 5));
+    }
+
+    /// Every listing also holds a file called `name` of `size` bytes,
+    /// whatever its real size: a device that lies about sizes.
+    pub fn list_also_sized(&self, name: &str, size: u64) {
+        self.extra_entries
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), false, size));
+    }
+
+    /// From now on every listing goes on with `total` generated names
+    /// (`name-<n>`), `batch` to an answer: a device listing a huge folder.
+    pub fn list_many(&self, total: u64, batch: usize) {
+        *self.generated.lock().unwrap() = Some((batch, Some(total)));
+    }
+
+    /// From now on every listing never ends: answer after answer of
+    /// `batch` generated names (0: empty answers), never the end.
+    pub fn list_without_end(&self, batch: usize) {
+        *self.generated.lock().unwrap() = Some((batch, None));
+    }
+
+    /// Listings end with the folder's entries again.
+    pub fn list_normally(&self) {
+        *self.generated.lock().unwrap() = None;
     }
 
     /// From now on, each read and write is answered after `len / rate`
@@ -210,8 +241,16 @@ pub struct FolderServer {
 
 enum Open {
     File(fs::File),
-    /// A folder's entries, given out once.
-    Folder(Option<Vec<File>>),
+    /// A folder's entries, given out once, then generated ones if any.
+    Folder(Option<Vec<File>>, Option<Generated>),
+}
+
+/// Names a listing makes up as it goes: `batch` an answer, from `next`
+/// until `end` (never, for `None`).
+struct Generated {
+    batch: usize,
+    next: u64,
+    end: Option<u64>,
 }
 
 impl FolderServer {
@@ -416,24 +455,48 @@ impl russh_sftp::server::Handler for FolderServer {
             ));
         }
         {
-            for (name, is_folder) in self.quirks.extra_entries.lock().unwrap().iter() {
+            for (name, is_folder, size) in self.quirks.extra_entries.lock().unwrap().iter() {
                 let attrs = FileAttributes {
-                    size: Some(5),
+                    size: Some(*size),
                     permissions: Some(if *is_folder { 0o040755 } else { 0o100644 }),
                     ..FileAttributes::default()
                 };
                 files.push(File::new(name.as_str(), attrs));
             }
         }
-        let handle = self.handle(Open::Folder(Some(files)));
+        let generated = self
+            .quirks
+            .generated
+            .lock()
+            .unwrap()
+            .map(|(batch, end)| Generated {
+                batch,
+                next: 0,
+                end,
+            });
+        let handle = self.handle(Open::Folder(Some(files), generated));
         Ok(Handle { id, handle })
     }
 
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
         match self.handles.get_mut(&handle) {
-            Some(Open::Folder(entries)) => match entries.take() {
-                Some(files) => Ok(Name { id, files }),
-                None => Err(StatusCode::Eof.into()),
+            Some(Open::Folder(entries, generated)) => match (entries.take(), generated) {
+                (Some(files), _) => Ok(Name { id, files }),
+                (None, Some(made)) if made.end.is_none_or(|end| made.next < end) => {
+                    let last = made.next.saturating_add(made.batch as u64);
+                    let last = made.end.map_or(last, |end| last.min(end));
+                    let attrs = FileAttributes {
+                        size: Some(1),
+                        permissions: Some(0o100644),
+                        ..FileAttributes::default()
+                    };
+                    let files = (made.next..last)
+                        .map(|n| File::new(format!("name-{n}"), attrs.clone()))
+                        .collect();
+                    made.next = last;
+                    Ok(Name { id, files })
+                }
+                (None, _) => Err(StatusCode::Eof.into()),
             },
             _ => Err(StatusCode::Failure.into()),
         }

@@ -11,12 +11,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::fs::{File, Metadata};
 use russh_sftp::client::{Config, SftpSession};
-use russh_sftp::protocol::{OpenFlags, StatusCode};
+use russh_sftp::protocol::{Close, OpenDir, OpenFlags, Packet, ReadDir, StatusCode};
 use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{watch, OwnedSemaphorePermit};
 
 use super::{FileConnection, Lost};
 use crate::session::connection::SubsystemRefusal;
+
+mod router;
 
 /// How many SFTP requests may wait for their answer at once, for reads and
 /// for writes: about 2 MiB of writes in flight, which the lab's fastest
@@ -39,6 +41,15 @@ pub(super) const STALL_TIMEOUTS: u32 = 3;
 /// request queued behind 2 MiB of others on a slow link can wait longer than
 /// the stall limit while bytes still arrive.
 const REQUEST_BACKSTOP_SECS: u64 = 24 * 60 * 60;
+
+/// The most entries a folder's listing may hold (#349): past it the listing
+/// ends with [`FileError::TooManyEntries`], and nothing more of it is held.
+pub const LIST_MAX_ENTRIES: usize = 100_000;
+
+/// The most batches a device may send for one listing (#349): one that
+/// sends empty or near empty batches without end is cut there
+/// ([`FileError::EndlessListing`]).
+pub const LIST_MAX_BATCHES: usize = 10_000;
 
 /// Why a device has no SFTP ([`StartError::NoSftp`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -96,6 +107,14 @@ pub enum FileError {
     /// `action` ("list a folder").
     #[error("this device offers transfer only (SCP, no SFTP), so it cannot {action}")]
     TransferOnly { action: String },
+    /// The folder's listing went past [`LIST_MAX_ENTRIES`]: it was cut
+    /// there, and the connection goes on (#349).
+    #[error("the folder {path} holds more than {limit} entries")]
+    TooManyEntries { path: String, limit: usize },
+    /// The device sent more than [`LIST_MAX_BATCHES`] batches for one
+    /// listing without ending it (#349).
+    #[error("the device did not end the listing of {path} after {batches} batches")]
+    EndlessListing { path: String, batches: usize },
 }
 
 fn detail(message: &str) -> String {
@@ -226,6 +245,8 @@ pub struct Sftp {
 /// What an SFTP session and its streams share.
 struct Shared {
     session: SftpSession,
+    /// Carries the app's own listing requests beside russh-sftp's (#349).
+    router: router::Router,
     ended: watch::Receiver<Option<Lost>>,
     timeout: Duration,
     /// Set once a rename of an upload's file went through on this
@@ -284,10 +305,12 @@ impl FileConnection {
             answered: answered.clone(),
             received: received.clone(),
         };
+        let (router, stream) = router::Router::start(stream);
         match SftpSession::new_with_config(stream, config).await {
             Ok(session) => Ok(Sftp {
                 shared: Arc::new(Shared {
                     session,
+                    router,
                     ended: self.ended(),
                     timeout,
                     renames: AtomicBool::new(false),
@@ -475,17 +498,81 @@ impl Sftp {
     }
 
     /// What is in the folder `path`: files, folders and links, hidden ones
-    /// included, without `.` and `..`, in the device's order.
+    /// included, without `.` and `..`, in the device's order. Read batch by
+    /// batch, with [`LIST_MAX_ENTRIES`] and [`LIST_MAX_BATCHES`] applied as
+    /// they come (#349): the one listing the tab, folder transfers,
+    /// Synchronise and the fetch job use.
     pub async fn list(&self, path: &str) -> Result<Vec<RemoteEntry>, FileError> {
         let shared = &self.shared;
-        let entries = shared
-            .guard(shared.session.read_dir(path))
+        let failed = |error| shared.failed(error, path, || format!("list {path}"));
+        let router = &shared.router;
+        let opened = shared
+            .guard(router.request(Packet::OpenDir(OpenDir {
+                id: router.id(),
+                path: path.to_owned(),
+            })))
             .await
-            .map_err(|error| shared.failed(error, path, || format!("list {path}")))?;
-        Ok(entries
-            .filter(|entry| !matches!(entry.file_name().as_str(), "." | ".."))
-            .map(|entry| RemoteEntry::new(entry.file_name(), &entry.metadata()))
-            .collect())
+            .map_err(failed)?;
+        let handle = match opened {
+            Packet::Handle(handle) => handle.handle,
+            Packet::Status(status) => return Err(failed(SftpError::Status(status))),
+            _ => return Err(failed(SftpError::UnexpectedPacket)),
+        };
+        let listed = self.read_listing(path, &handle).await;
+        // Closed whatever happened, unless the connection is gone.
+        if !matches!(
+            listed,
+            Err(FileError::ConnectionLost | FileError::SessionEnded | FileError::TimedOut { .. })
+        ) {
+            let _ = shared
+                .guard(router.request(Packet::Close(Close {
+                    id: router.id(),
+                    handle,
+                })))
+                .await;
+        }
+        listed
+    }
+
+    /// The entries of the open folder `handle`, batch by batch.
+    async fn read_listing(&self, path: &str, handle: &str) -> Result<Vec<RemoteEntry>, FileError> {
+        let shared = &self.shared;
+        let failed = |error| shared.failed(error, path, || format!("list {path}"));
+        let router = &shared.router;
+        let mut entries = Vec::new();
+        for _ in 0..LIST_MAX_BATCHES {
+            let batch = shared
+                .guard(router.request(Packet::ReadDir(ReadDir {
+                    id: router.id(),
+                    handle: handle.to_owned(),
+                })))
+                .await
+                .map_err(failed)?;
+            let files = match batch {
+                Packet::Name(name) => name.files,
+                Packet::Status(status) if status.status_code == StatusCode::Eof => {
+                    return Ok(entries)
+                }
+                Packet::Status(status) => return Err(failed(SftpError::Status(status))),
+                _ => return Err(failed(SftpError::UnexpectedPacket)),
+            };
+            for file in files {
+                if matches!(file.filename.as_str(), "." | "..") {
+                    continue;
+                }
+                if entries.len() >= LIST_MAX_ENTRIES {
+                    return Err(FileError::TooManyEntries {
+                        path: path.to_owned(),
+                        limit: LIST_MAX_ENTRIES,
+                    });
+                }
+                entries.push(RemoteEntry::new(file.filename, &file.attrs));
+            }
+        }
+        Err(FileError::EndlessListing {
+            path: path.to_owned(),
+            batches: LIST_MAX_BATCHES,
+        })
     }
 
     /// The file or folder `path` (what a link points to, for a link).

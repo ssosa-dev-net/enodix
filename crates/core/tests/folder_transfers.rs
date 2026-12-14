@@ -633,3 +633,37 @@ async fn names_that_are_not_text_are_skipped_each_with_its_own_path() {
     assert_ne!(plan.skipped[0].path, plan.skipped[1].path);
     assert!(plan.skipped[0].reason.contains("not valid text"));
 }
+
+#[tokio::test]
+async fn sizes_a_device_states_add_up_without_wrapping() {
+    let remote = TempDir::new().unwrap();
+    let into = TempDir::new().unwrap();
+    fs::create_dir_all(remote.path().join("top")).unwrap();
+    let (server, browsers, id) = connected(remote.path()).await;
+    // Two files of 2^63 bytes each: their sum does not fit in 64 bits.
+    server.sftp_quirks().list_also_sized("huge-1", 1 << 63);
+    server.sftp_quirks().list_also_sized("huge-2", 1 << 63);
+    let plan = browsers
+        .plan_download_folder(id, "/", "top", into.path())
+        .await
+        .unwrap();
+    assert_eq!(plan.files, 2);
+    assert_eq!(plan.bytes, u64::MAX);
+}
+
+#[tokio::test]
+async fn a_folder_with_too_many_entries_to_list_is_refused_with_the_reason() {
+    let remote = TempDir::new().unwrap();
+    let into = TempDir::new().unwrap();
+    fs::create_dir_all(remote.path().join("top")).unwrap();
+    let (server, browsers, id) = connected(remote.path()).await;
+    server.sftp_quirks().list_without_end(1000);
+    let error = browsers
+        .plan_download_folder(id, "/", "top", into.path())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("more than 100000 entries"),
+        "{error}"
+    );
+}
