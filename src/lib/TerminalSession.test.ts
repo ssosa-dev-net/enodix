@@ -591,7 +591,7 @@ describe("every paste goes through the paste path", () => {
     const groupPastes: string[] = [];
     const tab = await openTab({
       groupSize: 2,
-      ongrouppaste: (text) => groupPastes.push(text),
+      ongrouppaste: (text) => void groupPastes.push(text),
     });
     await tab.connect();
     clipboard = TWO_LINES;
@@ -606,7 +606,7 @@ describe("every paste goes through the paste path", () => {
     const groupPastes: string[] = [];
     const tab = await openTab({
       groupSize: 2,
-      ongrouppaste: (text) => groupPastes.push(text),
+      ongrouppaste: (text) => void groupPastes.push(text),
     });
     await tab.connect();
     tab.terminal.sendText("show run\n");
@@ -859,7 +859,7 @@ describe("the card shows what is sent", () => {
     const tab = await openTab({
       safety: PRODUCTION,
       groupSize: 2,
-      ongrouppaste: (text) => groupPastes.push(text),
+      ongrouppaste: (text) => void groupPastes.push(text),
     });
     await tab.connect();
     clipboard = "reload\n";
@@ -3137,7 +3137,7 @@ describe("a mapped text with a line break is pasted (#101, #341)", () => {
     const grouped: string[] = [];
     const tab = await openTab({
       groupSize: 2,
-      ongrouppaste: (text) => grouped.push(text),
+      ongrouppaste: (text) => void grouped.push(text),
     });
     await tab.connect();
 
@@ -3185,7 +3185,7 @@ describe("a mapped text with a line break is pasted (#101, #341)", () => {
     const grouped: string[] = [];
     const tab = await openTab({
       groupSize: 2,
-      ongrouppaste: (text) => grouped.push(text),
+      ongrouppaste: (text) => void grouped.push(text),
     });
     await tab.connect();
 
