@@ -14,7 +14,7 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use enodix_core::known_hosts::{HostKey, KnownHosts, FILE_NAME};
@@ -744,26 +744,64 @@ fn a_planted_fifo_or_link_never_holds_up_the_sweep() {
 }
 
 /// The sessions' private folders are made in a folder of the user's own,
-/// never in the shared temporary folder on Linux (#356).
+/// never in the shared temporary folder on Linux (#356): the runtime folder
+/// only when it is this user's and no one else's (after `su` it can name
+/// another user's, and some setups point it at `/tmp`), else the cache
+/// folder.
 #[test]
 fn private_folders_are_made_in_a_folder_of_the_users_own() {
-    use enodix_core::session::private_folders_root;
+    use enodix_core::session::{private_folders_root, private_folders_root_from};
 
-    let root = private_folders_root();
+    let temp = TempDir::new().unwrap();
+    let runtime = temp.path().join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    let cache = temp.path().join("cache");
+    let home = temp.path().join("home");
+    let root = |runtime: &Path| private_folders_root_from(Some(runtime), Some(&cache), Some(&home));
+
     if cfg!(all(unix, not(target_os = "macos"))) {
-        match std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| Path::new(dir).is_dir()) {
-            Some(runtime) => assert_eq!(root, PathBuf::from(runtime)),
-            None => {
-                if let Some(home) = std::env::var_os("HOME") {
-                    assert!(root.starts_with(home), "{root:?}");
-                }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let set_mode = |mode| {
+                std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            set_mode(0o700);
+            assert_eq!(root(&runtime), runtime);
+            // Others can open it: not a runtime folder of the user's own.
+            set_mode(0o755);
+            assert_eq!(root(&runtime), cache);
+            set_mode(0o1777);
+            assert_eq!(root(&runtime), cache);
+            set_mode(0o700);
+            // Another user's folder (the root folder, `/`, is root's; the
+            // test is not run as root).
+            let mine = std::fs::metadata(temp.path()).unwrap().uid();
+            if std::fs::metadata("/").unwrap().uid() != mine {
+                assert_eq!(root(Path::new("/")), cache);
             }
         }
+        // Not there, or relative: not taken.
+        assert_eq!(root(&temp.path().join("missing")), cache);
+        assert_eq!(root(Path::new("runtime")), cache);
+        assert_eq!(
+            private_folders_root_from(None, None, Some(&home)),
+            home.join(".cache")
+        );
+        assert_eq!(
+            private_folders_root_from(None, Some(Path::new("relative")), Some(&home)),
+            home.join(".cache")
+        );
+        assert_eq!(
+            private_folders_root_from(None, None, None),
+            std::env::temp_dir()
+        );
         if std::env::var_os("HOME").is_some() {
-            assert_ne!(root, std::env::temp_dir());
+            assert_ne!(private_folders_root(), std::env::temp_dir());
         }
     } else {
-        assert_eq!(root, std::env::temp_dir());
+        assert_eq!(root(&runtime), std::env::temp_dir());
+        assert_eq!(private_folders_root(), std::env::temp_dir());
     }
 }
 

@@ -1400,13 +1400,25 @@ struct ProfilesView {
     no_keychain: Option<String>,
 }
 
-/// Why the app keeps credentials without a keychain, if it does: the
-/// system's reason, or the smoke's `ENODIX_CREDENTIAL_STORE=none`.
-fn keychain_absence(store: &ActiveStore) -> Option<String> {
-    (!store.has_keychain()).then(|| {
-        KeychainStore::unavailable()
-            .unwrap_or_else(|| format!("{CREDENTIAL_STORE_VARIABLE}=none turns it off"))
-    })
+/// Whether the store has a keychain and, if not, why: the system's
+/// reason, or the smoke's `ENODIX_CREDENTIAL_STORE=none`. One reading
+/// (#356): a keychain that appears between the two questions is taken as
+/// there, never given the wrong reason. May look for the Secret Service
+/// (seconds): never call it while holding the workspace.
+fn keychain_reading(store: &ActiveStore) -> (bool, Option<String>) {
+    if store.has_keychain() {
+        return (true, None);
+    }
+    match KeychainStore::unavailable() {
+        Some(reason) => (false, Some(reason)),
+        // The system has one: it appeared just now, or this store was
+        // made without one.
+        None if store.has_keychain() => (true, None),
+        None => (
+            false,
+            Some(format!("{CREDENTIAL_STORE_VARIABLE}=none turns it off")),
+        ),
+    }
 }
 
 /// Runs `action` on the open workspace's credential profiles and secrets
@@ -1415,6 +1427,11 @@ fn with_profiles<E: std::fmt::Display>(
     shell: &Shell,
     action: impl FnOnce(&Profiles<'_>, &Secrets<'_>) -> Result<(), E>,
 ) -> Result<ProfilesView, String> {
+    // Before the workspace is held: deciding the keychain may look for
+    // the Secret Service, which takes seconds (#356). The calls under the
+    // lock then find its answer kept (a keychain for the run, a failure for
+    // half a minute), so none of them looks again.
+    let (has_keychain, no_keychain) = keychain_reading(&shell.credentials);
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
     let profiles = shell.profiles(workspace);
@@ -1427,8 +1444,8 @@ fn with_profiles<E: std::fmt::Display>(
         missing: profiles.missing().map_err(text)?,
         secrets: secrets.list().map_err(|error| error.to_string())?,
         proxy_logins: secrets.proxy_logins().map_err(|error| error.to_string())?,
-        needs_vault: shell.credentials.needs_vault(),
-        no_keychain: keychain_absence(&shell.credentials),
+        needs_vault: !has_keychain && shell.credentials.status() == VaultStatus::Off,
+        no_keychain,
     })
 }
 
@@ -1689,10 +1706,11 @@ fn app_quit(app: AppHandle) {
 
 #[tauri::command]
 async fn profiles_list(app: AppHandle) -> Result<ProfilesView, String> {
-    // The Credentials view is opening: a keychain not found earlier is
-    // looked for again (#356).
-    KeychainStore::look_again();
     off_main(app, |shell| {
+        // The Credentials view is opening: a keychain not found earlier is
+        // looked for again (#356), here, before `with_profiles` holds the
+        // workspace.
+        KeychainStore::look_again();
         with_profiles(shell, |_, _| Ok::<_, ProfileError>(()))
     })
     .await?

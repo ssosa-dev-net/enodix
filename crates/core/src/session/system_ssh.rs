@@ -308,29 +308,60 @@ pub const PRIVATE_FOLDER_PREFIX: &str = "enodix-ssh-";
 
 /// Where the sessions' private folders are made: a folder of this user's
 /// alone, never one other users write in (#356). On Linux (and the other
-/// Unix systems but macOS) the user's runtime folder (`XDG_RUNTIME_DIR`),
+/// Unix systems but macOS) the user's runtime folder (`XDG_RUNTIME_DIR`)
+/// when it is what the XDG specification says it is (a folder this user
+/// owns that no one else can open: after `su` or `sudo` without a login it
+/// can still name the other user's, and some setups point it at `/tmp`),
 /// else the user's cache folder (`XDG_CACHE_HOME`, else `~/.cache`), and
 /// the shared temporary folder only when the user has neither (no `HOME`).
 /// On Windows and macOS the temporary folder, which is the user's own
 /// there.
 pub fn private_folders_root() -> PathBuf {
+    let variable = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    private_folders_root_from(
+        variable("XDG_RUNTIME_DIR").as_deref(),
+        variable("XDG_CACHE_HOME").as_deref(),
+        variable("HOME").as_deref(),
+    )
+}
+
+/// [`private_folders_root`] with these values of `XDG_RUNTIME_DIR`,
+/// `XDG_CACHE_HOME` and `HOME` (relative ones are not taken). The three
+/// are not looked at on Windows and macOS.
+pub fn private_folders_root_from(
+    runtime: Option<&Path>,
+    cache: Option<&Path>,
+    home: Option<&Path>,
+) -> PathBuf {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let absolute = |name: &str| {
-            std::env::var_os(name)
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-        };
-        if let Some(runtime) = absolute("XDG_RUNTIME_DIR").filter(|path| path.is_dir()) {
-            return runtime;
+        fn absolute(path: Option<&Path>) -> Option<&Path> {
+            path.filter(|path| path.is_absolute())
         }
-        if let Some(cache) =
-            absolute("XDG_CACHE_HOME").or_else(|| absolute("HOME").map(|home| home.join(".cache")))
+        if let Some(runtime) = absolute(runtime).filter(|path| users_own_folder(path)) {
+            return runtime.to_path_buf();
+        }
+        if let Some(cache) = absolute(cache)
+            .map(Path::to_path_buf)
+            .or_else(|| absolute(home).map(|home| home.join(".cache")))
         {
             return cache;
         }
     }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let _ = (runtime, cache, home);
     std::env::temp_dir()
+}
+
+/// Whether `path` is a folder this user owns that no one else can open.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn users_own_folder(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|metadata| {
+        metadata.is_dir()
+            && owned_by_this_user(&metadata)
+            && metadata.permissions().mode() & 0o077 == 0
+    })
 }
 
 /// The ssh client `program` as the path to start: a name with no folder in
@@ -338,7 +369,9 @@ pub fn private_folders_root() -> PathBuf {
 /// only, so that a file of that name in the current folder is never taken
 /// for it (an empty or relative `PATH` entry would name the current
 /// folder); on Windows with the extensions of `PATHEXT` too. A path is
-/// taken as it is. `None` when the name is in no folder of the `PATH`.
+/// taken as it is: one the user gave relative to a folder (`bin/ssh`) is
+/// taken against the app's current folder, as the user wrote it. `None`
+/// when the name is in no folder of the `PATH`.
 pub fn find_program(program: &str) -> Option<PathBuf> {
     find_program_in(program, std::env::var_os("PATH").as_deref())
 }
@@ -880,8 +913,16 @@ async fn prepare(
             target.program
         ))));
     };
+    // The command holds the program as text: a path that is not UTF-8 is
+    // refused rather than mangled into another.
+    let Ok(program) = program.into_os_string().into_string() else {
+        return Err(CloseReason::Failed(OpenError::Connect(format!(
+            "the system's ssh client \"{}\" was found in a folder whose name is not valid UTF-8, which the app cannot start a program from: put the client in another folder of the PATH",
+            target.program
+        ))));
+    };
     let target = &SystemSshTarget {
-        program: program.to_string_lossy().into_owned(),
+        program,
         ..target.clone()
     };
     let host = &target.host;

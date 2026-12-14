@@ -29,15 +29,44 @@ fn profile() -> CredentialProfile {
     }
 }
 
+/// Puts the session bus back and removes everything under the test's
+/// prefix when dropped, pass or fail.
+struct Cleanup {
+    bus: Option<std::ffi::OsString>,
+    store: KeychainStore,
+}
+
+impl Cleanup {
+    fn bus_back(&self) {
+        match &self.bus {
+            Some(bus) => std::env::set_var(BUS_VARIABLE, bus),
+            None => std::env::remove_var(BUS_VARIABLE),
+        }
+    }
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        self.bus_back();
+        KeychainStore::look_again();
+        if KeychainStore::unavailable().is_none() {
+            let _ = self.store.remove_all();
+        }
+    }
+}
+
 #[test]
 fn a_keychain_not_answering_at_first_is_used_once_it_answers() {
-    let bus = std::env::var_os(BUS_VARIABLE);
+    let cleanup = Cleanup {
+        bus: std::env::var_os(BUS_VARIABLE),
+        store: KeychainStore::new(format!("{TEST_PREFIX}{:016x}", rand::random::<u64>())),
+    };
+    let store = &cleanup.store;
     let nowhere = tempfile::TempDir::new().unwrap();
     std::env::set_var(
         BUS_VARIABLE,
         format!("unix:path={}", nowhere.path().join("no-bus").display()),
     );
-    let store = KeychainStore::new(format!("{TEST_PREFIX}{:016x}", rand::random::<u64>()));
 
     let missing = KeychainStore::unavailable();
     assert!(missing.is_some(), "a keychain on a bus that is not there");
@@ -45,10 +74,7 @@ fn a_keychain_not_answering_at_first_is_used_once_it_answers() {
 
     // The bus is back. Without being told, the failure is kept a while: a
     // store call does not wait for a new look each time.
-    match bus {
-        Some(bus) => std::env::set_var(BUS_VARIABLE, bus),
-        None => std::env::remove_var(BUS_VARIABLE),
-    }
+    cleanup.bus_back();
     assert_eq!(KeychainStore::unavailable(), missing);
 
     // Told (the Credentials view opened), it looks again at once.
@@ -59,5 +85,5 @@ fn a_keychain_not_answering_at_first_is_used_once_it_answers() {
     assert_eq!(KeychainStore::unavailable(), None);
     store.put(SCOPE, &profile()).unwrap();
     assert_eq!(store.get(SCOPE, "core").unwrap(), Some(profile()));
-    store.remove_all().unwrap();
+    // `cleanup` removes it.
 }
