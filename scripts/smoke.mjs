@@ -9892,7 +9892,8 @@ async function jobs({
       await clickOn("[data-logins-waiting-action=review]");
     }
     await until(`${what}' logins listed`, () => exists(accept));
-    while (await exists(accept)) {
+    for (let round = 0; await exists(accept); round += 1) {
+      if (round === 10) fail(`${what}' logins were never sent`);
       const before = await evaluate(
         `document.querySelectorAll(${JSON.stringify(accept)}).length`,
       );
@@ -9904,6 +9905,14 @@ async function jobs({
             `document.querySelectorAll(${JSON.stringify(accept)}).length`,
           )) < before,
       );
+      // What is left folds back to one line: unfold it again.
+      if ((await exists("[data-logins-waiting]")) && !(await exists(accept))) {
+        await clickOn("[data-logins-waiting-action=review]");
+      }
+    }
+    // Nothing left: the card goes; anything else is set aside.
+    if (await exists("[data-logins-waiting]")) {
+      await clickOn("[data-logins-waiting-action=dismiss]");
     }
   };
   const dialog = JOB_TAB;

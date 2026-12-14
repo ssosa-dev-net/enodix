@@ -94,6 +94,8 @@
       busy = false;
     }
     await refresh();
+    // What is left folds back to one line.
+    open = false;
   }
 
   const hosts = (count: number) => (count === 1 ? "1 host" : `${count} hosts`);
