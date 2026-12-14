@@ -474,12 +474,12 @@ readable by anyone who can read your files:
 | Trusted host keys                         | `<data folder>\known_hosts`                           | No (public keys)                        |
 | The lock that saves of trusted keys take  | `<data folder>\known_hosts.lock`                      | No (it holds nothing)                   |
 | Trusted TLS certificates (telnet over TLS) | `<data folder>\known_certificates` and its `.lock`   | No (fingerprints)                       |
-| A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder (on Linux in `$XDG_RUNTIME_DIR`, else `~/.cache`), removed when the tab's session ends (one a crash left is removed by the next tab after ten minutes) | No (public keys)          |
+| A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder (on Linux in `$XDG_RUNTIME_DIR`, else `$XDG_CACHE_HOME`, else `~/.cache`), removed when the tab's session ends (one a crash left is removed by the next tab after ten minutes) | No (public keys)          |
 | Where each host's login last went, what each host was when first seen, approved folders, the secrets marked as proxy logins | `<data folder>\login-places.json` | No (addresses, folders, secret names) |
 | Approvals you gave on this computer (platform definitions, backup on login, agent and remote forwards, and the like) | `<data folder>\approvals.json`, `agent_forwarding.json`, `remote_forwards.json` | No |
-| The vault's record (which vault file was last seen) | `<data folder>\vault-record`            | No (it holds no secret)                 |
+| The vault's record (which vault file was last seen) | `<local folder>\vault-record`            | No (it holds no secret)                 |
 | Saved tab layouts                         | `<data folder>\layouts.json`                          | No                                      |
-| The day's record of jobs, steps and confirmed pastes ("Today") | `<local folder>\jobs\.activity`   | No (counts and digests, not the text)   |
+| The day's record of jobs, steps and confirmed pastes ("Today") | `<local folder>\jobs\.activity`   | No (snippet names, operators, hosts, line counts and digests; not the text sent)   |
 | Files opened from a device in the Files tab's editor | `<local folder>\edit`, removed at a later start | No                         |
 | The config git store, if you turn it on   | the folder you chose                                  | No (secrets masked by default)          |
 | Preferences, the list of workspaces       | `<data folder>\preferences.yaml`, `state.yaml`        | No                                      |
@@ -495,8 +495,8 @@ at a device's prompt is not shown on screen by the device, so it is not in
 the log.
 
 Telnet and raw TCP send everything, passwords included, in the clear. Such
-a session is marked unencrypted in its header (and a telnet host in a job's
-pre-flight), unless the host has **Telnet over TLS** on (see below).
+a session is marked unencrypted in its header, and such a host in a job's
+pre-flight, unless the host has **Telnet over TLS** on (see below).
 
 ### Telnet over TLS
 
@@ -786,7 +786,9 @@ Only the name of the first machine this computer connects to (the host,
 its first jump host, or the proxy) is looked up here, through the system's
 resolver, when a connection is made. A jump host looks up the next hop's
 name itself, a proxy is sent the host's name to look up, and a proxy
-command gets it as `%h`.
+command gets it as `%h`. A remote forward's target is looked up on this
+computer once, when the forward opens, and those addresses are used for
+every connection it carries.
 
 ### Proxies
 

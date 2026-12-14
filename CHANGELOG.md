@@ -130,7 +130,7 @@ and saved logins to the new name.
   new session with a stored login asks for the master password first.
   Windows counts switching user and a remote desktop disconnected as a
   lock; Linux hears it from logind (systemd), as GNOME and KDE tell it;
-  macOS does not lock with the computer yet [96].
+  macOS does not lock with the computer [96].
 - Locking the vault now reaches a job that is running: the hosts it has
   connected to finish, and the hosts still waiting their turn lose their
   logins (passwords, key passphrases, enable secrets, telnet and serial
@@ -276,9 +276,9 @@ and saved logins to the new name.
   treated as a paste: planned, asked about where the rules say so, and never
   sent as typed or to the multi-send group. So is an input method's commit
   of several lines, and any single entry longer than typing. A composed
-  character or word still types as before. Which input features of Windows
-  and Linux send text this way is still to be tried at a real desktop
-  [187].
+  character or word still types as before. A known limit: which input
+  features of Windows and Linux send text this way has not been tried at a
+  real desktop [187].
 - A serial port setting can no longer be `/dev/tty` (the terminal the app was
   started from), a Linux virtual console (`/dev/tty0` to `/dev/tty63`, or any
   `/dev/tty` followed by digits only) or `/dev/pts/ptmx`: they are terminals but
@@ -411,7 +411,8 @@ and saved logins to the new name.
   keeps the vault locked [355].
 - On Linux, another local user can no longer hang the system ssh tab with a
   file planted in the shared temporary folder: the tab's private folders
-  are made in your runtime folder (or `~/.cache`), the clean-up of what a
+  are made in your runtime folder (or your cache folder, `~/.cache`
+  unless `XDG_CACHE_HOME` says otherwise), the clean-up of what a
   crash left looks only at your own folders and opens nothing but regular
   files, and the ssh client is started by its full path found on the `PATH`,
   never from the current folder [356].
@@ -773,7 +774,7 @@ and saved logins to the new name.
   client as insecure, and the log never holds the password typed at the
   client's own prompt [129] [151].
 - Session logs start a new file at midnight and at a size (100 MiB unless set), named with `_part002`, `_part003` after the usual name so they sort. New settings `log_rotate_daily` and `log_max_size`, inherited like the other log settings [152].
-- **Keep logs (days)** (`log_keep_days`), off unless set, deletes old log files when a log starts, only ones the log file naming can have made, in the host's log folder [152].
+- **Keep logs (days)** (`log_keep_days`), off unless set, deletes old log files when a log starts, only ones the log file naming can have made, in the host's log folder. A value set in the workspace deletes nothing until you allow it for the host (see Security, [357]) [152].
 - **Raw log** (`log_raw`) also writes the bytes the device sent, exactly as received, to a `.raw` file beside the text log; it rotates and is cleaned up the same way [152].
 - The Jobs view ends with **Today**: what was sent to devices from this
   computer today, newest first (job runs, snippet steps and confirmed
@@ -859,7 +860,9 @@ and saved logins to the new name.
 - A configuration can leave the app with its secrets masked: passwords, secrets, keys, community strings and hashes of Cisco, Arista and Junos become `<masked>`. The git store masks by default (Preferences, "Mask secrets in the git store"); saving or copying a version from the history can mask too, and the kept versions are never changed [163].
 - The config history can keep fewer versions: "Keep backup versions" and "Keep
   backup versions (days)" in a host or folder settings delete older versions
-  after each backup, never the newest; by default everything is kept [163].
+  after each backup, never the newest; by default everything is kept. A
+  value set in the workspace deletes nothing until you allow it for the
+  host (see Security, [357]) [163].
 - The config history can search the latest configuration of every host for a
   text or a regular expression (case ignored unless asked), showing host, line
   number and the line with some context, at most 500 lines, and compare the
@@ -890,8 +893,10 @@ and saved logins to the new name.
   comparison finds nothing to do. Links are never followed, copied or deleted;
   names that differ only in capital letters are left alone [165].
 - An upload is **checked on the device**: after it, in the Files tab and for
-  each host of a file job, the platform's checksum command is run (`verify /md5 {path}` on IOS, `bash sha256sum {path}` on EOS, `file checksum` on
-  Junos and SR Linux, `show file {path} sha256sum` on NX-OS), its answer read
+  each host of a file job, the platform's checksum command is run
+  (`verify /md5 {path}` on IOS, `bash sha256sum {path}` on EOS and SR
+  Linux, `sha256sum {path}` on FRR, `file checksum sha-256 {path}` on Junos,
+  `show file {path} sha256sum` on NX-OS), its answer read
   and compared with the file's checksum. The transfer is marked Verified, or
   Failed with both checksums when they differ (the file is left on the
   device), or Not verified with the reason (no command, the device's error,
@@ -1246,7 +1251,10 @@ and saved logins to the new name.
   it with no word about why. The client now gets 30 seconds the first time,
   its answer is kept until the app closes or the client changes, and when
   it still cannot be asked the tab says so in plain words before the client
-  starts [382] [408].
+  starts. The tab opens at once meanwhile, its status line reading
+  "Connecting: asking ssh which algorithms it supports…" until the answer
+  comes, and closing it then ends the questions and starts no ssh [382]
+  [408] [413].
 - Saving a quick session as a host writes its file once, whole. Before, the
   file was written with the address alone and then again with the rest, so
   live reload, another window or `enodix-cli` could read a host without its
@@ -1257,11 +1265,6 @@ and saved logins to the new name.
   moves. Before, live reload, another window or `enodix-cli` could read an
   imported host as an empty file, or a renamed host under its new file name
   with its old name [412].
-- Opening a system ssh tab no longer shows nothing while ssh is slow to say
-  which algorithms it supports: the tab opens at once and its status line
-  reads "Connecting: asking ssh which algorithms it supports…" until the
-  answer comes. Closing the tab meanwhile ends the questions and starts no
-  ssh [413].
 
 ### For contributors
 
