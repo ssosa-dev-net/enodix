@@ -296,7 +296,8 @@ it, and the terminals in tabs and split panes.
   logins of the open workspace that would go where they have not gone from
   this computer (a host new here, a new address, another profile, another
   way, TLS turned off). One line until **Review** shows them, grouped by
-  profile; **Send it to N hosts** confirms that group; **Not now** leaves
+  profile; open a profile's list, then **Send it to N hosts** confirms that
+  list as opened; **Not now** leaves
   them asking, and the card comes back only for another one. It blocks
   nothing
   ([credentials.md](credentials.md)).

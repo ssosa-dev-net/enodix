@@ -191,13 +191,19 @@ changed address is:
   renamed outside the app) asks before its first stored password: "evil at
   203.0.113.9 is new on this computer: the login of the profile prod has not
   gone to it from here before". The first time a workspace is opened here,
-  with nothing kept for it, its hosts are taken as they are; the hosts you
-  add in the app (a new host, an import, a quick connection saved) and the
-  ones you rename or move in it are seen already.
+  its hosts are taken as they are: the app remembers what each one is then
+  (its address and port, the way, TLS, the profile it names), and the same
+  for each host you add in the app (a new host, an import, a quick
+  connection saved); the ones you rename or move in it keep theirs. A host
+  edited outside the app before its first login asks too ("r2 was 10.0.0.2
+  when this computer first saw it and is now 203.0.113.9; it named the
+  profile lab then and would now be sent the login of the profile prod"),
+  and so does one removed and added again outside the app.
 
 A card at the bottom of the window says how many stored logins wait;
-**Review** lists them, grouped by profile, each saying what changed. **Send it to N hosts** confirms
-what that profile's group lists (and only that: a host changed again since
+**Review** lists them, grouped by profile, each saying what changed. Open
+a profile's list to see its hosts; **Send it to N hosts** then confirms
+the list as you opened it (and only that: a host added or changed since
 still waits); **Not now** leaves them asking. A pull that adds a hundred
 hosts is so answered in one click per profile, rather than one connection at
 a time. Until then a job leaves such hosts out with the reason, and
@@ -205,8 +211,10 @@ a time. Until then a job leaves such hosts out with the reason, and
 
 Places remembered by versions before this check (which did not record the
 profile) ask once, in the same card, saying the profile was not recorded.
-A host this computer has seen whose profile has never logged in here has
-nothing to compare with: its first login is remembered without a question.
+The hosts of such a workspace that never logged in here are taken as they
+are on the first open after the update, and ask nothing. A host whose
+login with a private key or the SSH agent has nothing to compare with
+logs in without a question, as it gives the device nothing to keep.
 
 ## A copy of a workspace
 
