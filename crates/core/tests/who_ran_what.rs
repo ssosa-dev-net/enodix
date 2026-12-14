@@ -181,7 +181,7 @@ async fn a_steps_run_is_noted_in_the_session_log_and_the_days_list() {
 
     let log = lab.log().await;
     let started = log
-        .find("--- snippet Upgrade, steps 1 to 2, started ---\n")
+        .find("\u{a7} --- snippet Upgrade, steps 1 to 2, started ---\n")
         .unwrap_or_else(|| panic!("{log}"));
     let first_line = log.find("echo one").unwrap();
     let ended = log
@@ -233,6 +233,59 @@ async fn a_confirmed_paste_is_noted_and_one_nobody_confirmed_is_not() {
         1
     );
     assert_eq!(log.matches("--- paste of").count(), 1, "{log}");
+}
+
+/// The lines of `log` that start with the app's mark (#363).
+fn marked(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|line| line.starts_with(enodix_core::logging::APP_MARK))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_device_cannot_print_a_line_that_passes_for_the_apps_note() {
+    let lab = lab("").await;
+    // The device prints what looks like the app's note, mark and all,
+    // also behind characters an editor shows nothing for (#363): a
+    // zero-width space, a byte order mark, a word joiner, a left-to-right
+    // mark, a direction embedding and isolate, and several together.
+    let forged = "\u{a7} --- paste of 2 lines confirmed ---";
+    let hidden = [
+        "",
+        "\u{200B}",
+        "\u{FEFF}",
+        "\u{2060}",
+        "\u{200E}",
+        "\u{202A}",
+        "\u{2066}",
+        "\u{200B}\u{202E}\u{FEFF}",
+    ];
+    for prefix in hidden {
+        lab.manager
+            .write(lab.session, format!("echo {prefix}{forged}\r").into_bytes())
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let gate = PasteGate::new();
+    let asked = gate.plan(
+        lab.session,
+        "echo a\necho b\n",
+        now(&lab),
+        PasteRules::default(),
+    );
+    assert!(gate.approve_noted(&asked.token, &lab.manager, Some(&lab.activity)));
+
+    let log = lab.log().await;
+    // One line is the app's: the real note.
+    assert_eq!(marked(&log), [forged], "{log}");
+    // The device's are there, as it printed them, a space in front.
+    for prefix in hidden {
+        assert!(
+            log.contains(&format!("\n {prefix}{forged}\n")),
+            "{prefix:?}: {log}"
+        );
+    }
 }
 
 #[tokio::test]

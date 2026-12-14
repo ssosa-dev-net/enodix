@@ -202,6 +202,8 @@ pub(crate) enum Failure {
 }
 
 fn main() -> ExitCode {
+    // Who is running this, asked of the system off this thread (#363).
+    enodix_core::logging::start_operator_lookup();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,

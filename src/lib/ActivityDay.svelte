@@ -1,7 +1,8 @@
 <script lang="ts">
   // Today in the Jobs side view (#153): what was sent to devices from this
   // computer today, newest first: job runs, snippet steps and confirmed
-  // pastes, each with who did it. The core keeps and orders the list; this
+  // pastes, each with who did it, and the session logs that could not be
+  // closed (#363). The core keeps and orders the list; this
   // only shows it. It is fetched when the view opens, when a job starts or
   // finishes, by Refresh (steps and pastes announce nothing), on focus or
   // visibility, and when the date changes.
@@ -89,7 +90,8 @@
   {:else if entries && entries.length === 0}
     <p class="hint" data-activity-empty>
       Nothing was sent to a device from this computer today. Job runs, snippet
-      steps and confirmed pastes are listed here with who did them.
+      steps and confirmed pastes are listed here with who did them, and so are
+      session logs that could not be closed.
     </p>
   {:else if entries}
     <ul aria-label="Today's activity, newest first">

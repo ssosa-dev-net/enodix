@@ -1,7 +1,7 @@
 //! Who ran what (#153): the record of what was sent to devices from this
 //! computer, as one list for a day.
 //!
-//! Three kinds of thing are in it:
+//! Three kinds of thing sent are in it:
 //!
 //! - a **job run**, which the run store keeps already ([`StoredRun`]: its
 //!   operator, step, target and each host's times and outcome); the list
@@ -10,7 +10,10 @@
 //! - a **paste the user confirmed** into one session or several, the
 //!   multi-send group's included ([`crate::paste::PasteGate::approve_noted`]).
 //!
-//! The last two are appended here, one JSON line each, to a file per local
+//! A fourth is not something sent: a **session log that could not be
+//! closed** (#363), so that a log cut short is not taken for a whole one.
+//!
+//! The last three are appended here, one JSON line each, to a file per local
 //! day under the jobs folder (`.activity/YYYY-MM-DD.jsonl`, beside the
 //! runs, so it moves with them and a user deletes the lot together). Only
 //! what the app did is written, never the text sent: a snippet's name and
@@ -45,6 +48,10 @@ pub enum ActivityKind {
     Steps,
     /// A paste the user confirmed, into one session or several.
     Paste,
+    /// A session log that could not be closed: the disk or share did not
+    /// finish writing it in time, or closing it failed (#363). The file
+    /// may be missing its end.
+    Log,
 }
 
 /// One thing that was done, as the day's list shows it.
@@ -175,6 +182,27 @@ impl ActivityLog {
             hosts: sessions.to_vec(),
             outcome: None,
             digest,
+            workspace: None,
+            run: None,
+        })
+    }
+
+    /// Keeps that the session log `file` of the session named `session`
+    /// could not be closed, for `reason` (#363).
+    pub fn log_not_closed(
+        &self,
+        session: &str,
+        file: &Path,
+        reason: &str,
+    ) -> Result<(), ActivityError> {
+        self.keep(&ActivityEntry {
+            at: now(),
+            kind: ActivityKind::Log,
+            operator: Some(Operator::here(&self.app_version)),
+            what: format!("session log not closed: {reason}"),
+            hosts: vec![session.to_string()],
+            outcome: Some(file.display().to_string()),
+            digest: None,
             workspace: None,
             run: None,
         })
