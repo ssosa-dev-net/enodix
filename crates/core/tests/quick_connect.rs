@@ -518,6 +518,104 @@ jump_host: bastion.yaml"
 }
 
 #[test]
+fn a_saved_host_file_is_never_seen_without_its_settings() {
+    // #409: the host file is written once, whole. A reader that keeps
+    // reading the folder while hosts are saved never finds one of them
+    // holding its address alone.
+    let (temp, mut workspace) = workspace(&[
+        ("Lab/_folder.yaml", "tags: [lab]\n".into()),
+        ("bastion.yaml", host(22, "")),
+    ]);
+    let folder = temp.path().join("quick/Lab");
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = {
+        let folder = folder.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok(entries) = fs::read_dir(&folder) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with("saved-") {
+                        continue;
+                    }
+                    if let Ok(text) = fs::read_to_string(entry.path()) {
+                        seen.push((name, text));
+                    }
+                }
+            }
+            seen
+        })
+    };
+    for n in 0..20 {
+        workspace
+            .save_quick_host(
+                "Lab",
+                &format!("saved-{n}"),
+                &QuickHost {
+                    address: format!("10.0.0.{n}"),
+                    protocol: Protocol::Ssh,
+                    port: 2222,
+                    jump_host: Some(HostId::new("bastion.yaml")),
+                    legacy_crypto: false,
+                    terminal_type: TerminalType::default(),
+                },
+            )
+            .unwrap();
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let seen = reader.join().unwrap();
+    assert!(!seen.is_empty(), "the reader saw no host file");
+    for (name, text) in seen {
+        assert!(
+            text.contains("jump_host: bastion.yaml") && text.contains("port: 2222"),
+            "{name} was read as {text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_save_that_fails_part_way_leaves_no_host() {
+    // #409: when the host file cannot be written, nothing of it is left:
+    // no file, no host in the workspace, nothing beside it.
+    let (temp, mut workspace) = workspace(&[("bastion.yaml", host(22, ""))]);
+    let root = temp.path().join("quick");
+    // A folder where the file is first written makes that write fail.
+    fs::create_dir(root.join(".blocked.yaml.tmp")).unwrap();
+    let before: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    let error = workspace
+        .save_quick_host(
+            "",
+            "blocked",
+            &QuickHost {
+                address: "10.0.0.9".into(),
+                protocol: Protocol::Ssh,
+                port: 2222,
+                jump_host: Some(HostId::new("bastion.yaml")),
+                legacy_crypto: false,
+                terminal_type: TerminalType::default(),
+            },
+        )
+        .unwrap_err();
+    assert!(!root.join("blocked.yaml").exists(), "{error}");
+    assert!(workspace.host(&HostId::new("blocked.yaml")).is_none());
+    let mut after: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    let mut before = before;
+    before.sort();
+    after.sort();
+    assert_eq!(before, after);
+}
+
+#[test]
 fn a_folders_jump_host_that_a_host_cannot_switch_off_refuses_the_save() {
     let (temp, mut workspace) = workspace(&[
         (

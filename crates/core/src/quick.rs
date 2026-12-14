@@ -152,9 +152,11 @@ impl Workspace {
     /// Creates the host `name` in the folder at `folder` from a quick
     /// connection: its address, protocol, port (when not the protocol's
     /// own), jump host, legacy-crypto switch and terminal type (each only
-    /// when it differs from what the host inherits from its folders). No username, password or key: the host logs in through
-    /// a credential profile, chosen as for any host. Returns its id; the
-    /// host is not left half made when a setting is refused.
+    /// when it differs from what the host inherits from its folders). No
+    /// username, password or key: the host logs in through a credential
+    /// profile, chosen as for any host. Returns its id. The host file is
+    /// written once, whole: no reader sees it without its settings, and
+    /// nothing is left when a setting is refused or the write fails.
     pub fn save_quick_host(
         &mut self,
         folder: &str,
@@ -180,42 +182,26 @@ impl Workspace {
             }
             None => None,
         };
-        let id = self.create_host(folder, name, &quick.address)?;
-        match self.quick_settings(&id, folder, quick, jump) {
-            Ok(host) => {
-                if let Err(error) = self.write_host(&host) {
-                    let _ = self.delete_host(&id);
-                    return Err(error);
-                }
-                Ok(id)
-            }
-            Err(error) => {
-                let _ = self.delete_host(&id);
-                Err(error)
-            }
-        }
+        let settings = self.quick_settings(folder, quick, jump)?;
+        // One write of the whole file (#409): nothing reads the host with
+        // its address alone, and a failed write leaves no host.
+        self.create_host_with(folder, name, &quick.address, &settings)
     }
 
-    /// The new host `id` with the settings that make it connect as `quick`
-    /// did: each one is written when what the host inherits from its
-    /// folders differs, and left to be inherited when it is the same. A
-    /// jump host the folders set cannot be switched off, so a quick
-    /// connection without one is refused there.
+    /// The settings that make a new host in the folder at `folder` connect
+    /// as `quick` did: each one is set when what the host would inherit
+    /// from its folders differs, and left to be inherited when it is the
+    /// same. A jump host the folders set cannot be switched off, so a
+    /// quick connection without one is refused there.
     fn quick_settings(
         &self,
-        id: &HostId,
         folder: &str,
         quick: &QuickHost,
         jump: Option<HostId>,
-    ) -> Result<crate::workspace::Host, EditError> {
-        let mut host = self
-            .host(id)
-            .cloned()
-            .ok_or_else(|| EditError::Invalid(format!("{id} was not created")))?;
+    ) -> Result<Settings, EditError> {
         let inherited = self
-            .resolve_host(id)
-            .ok_or_else(|| EditError::Invalid(format!("{id} was not created")))?
-            .settings;
+            .resolve_folder(folder)
+            .ok_or_else(|| EditError::NotFound(folder.to_string()))?;
         let inherited_jump = inherited
             .jump_host
             .as_ref()
@@ -235,7 +221,7 @@ impl Workspace {
             .port
             .as_ref()
             .map_or(default_port, |port| port.value);
-        host.settings = Settings {
+        Ok(Settings {
             protocol: (inherited.protocol.value != quick.protocol).then_some(quick.protocol),
             port: (inherited_port != quick.port).then_some(quick.port),
             jump_host: jump
@@ -246,8 +232,7 @@ impl Workspace {
                 .then_some(quick.legacy_crypto),
             terminal_type: (inherited.terminal_type.value != quick.terminal_type)
                 .then_some(quick.terminal_type),
-            ..host.settings
-        };
-        Ok(host)
+            ..Settings::default()
+        })
     }
 }

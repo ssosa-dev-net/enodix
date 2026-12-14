@@ -18505,13 +18505,10 @@ async function quickConnectModes({
   const places = [workspace, join(workspace, "Lab")].map((folder) =>
     join(folder, "saved-from-quick.yaml"),
   );
-  // The host is made with its address first, then given the rest (a write
-  // each, #394: read between the two, it held only the address).
-  const saved = await until("the saved host's file, with its jump host", () =>
-    places.find(
-      (file) =>
-        existsSync(file) && readFileSync(file, "utf8").includes("jump_host:"),
-    ),
+  // The host file is written once, whole (#409): once it is there, it
+  // holds everything.
+  const saved = await until("the saved host's file", () =>
+    places.find((file) => existsSync(file)),
   );
   const written = readFileSync(saved, "utf8");
   if (
