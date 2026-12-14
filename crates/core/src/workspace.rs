@@ -1821,13 +1821,26 @@ impl Workspace {
         }
         if new_id != *id {
             self.ensure_free(folder, Entry::Host(name), Some(file_name))?;
-            fs::rename(self.root.join(id.as_str()), self.root.join(new_id.as_str()))
-                .map_err(io_error(id.as_str()))?;
         }
+        // The new `name:` goes into the file where it is, whole, and only
+        // then is the file moved (#412): each step is one rename, so a
+        // reader sees the host once, never its old document under its new
+        // file name. Between the two it reads the host under its new name
+        // and old file name, a file it can load as it is.
         if rewrites_name {
             let mut document = host.document;
             document.insert(NAME.into(), name.into());
-            write_mapping(&self.root, new_id.as_str(), &document)?;
+            write_mapping(&self.root, id.as_str(), &document)?;
+        }
+        if new_id != *id {
+            if let Err(error) =
+                fs::rename(self.root.join(id.as_str()), self.root.join(new_id.as_str()))
+            {
+                // The file may hold its new name already: take it in as it
+                // is, so the next save does not find it changed outside.
+                self.reload()?;
+                return Err(io_error(id.as_str())(error));
+            }
         }
         self.reload()?;
         Ok(self.moved_host(id, new_id))
@@ -2499,25 +2512,83 @@ fn set_key_in(document: &mut Mapping, key: &str, value: Value, order: &[&str]) {
 /// Writes a YAML mapping to `file` (relative to `root`): beside the file
 /// first, then over it, so a failure never leaves a half-written file.
 fn write_mapping(root: &Path, file: &str, document: &Mapping) -> Result<(), EditError> {
+    put_mapping(root, file, document, Put::Replace)
+}
+
+/// [`write_mapping`] for a new file: put in place only if nothing is at
+/// `file` yet, else an [`io::ErrorKind::AlreadyExists`] error and nothing
+/// written (#412). Imports create hosts this way.
+fn create_mapping(root: &Path, file: &str, document: &Mapping) -> Result<(), EditError> {
+    put_mapping(root, file, document, Put::New)
+}
+
+/// How a file written beside its target is put in place.
+#[derive(Clone, Copy)]
+enum Put {
+    /// Over whatever is there.
+    Replace,
+    /// Only where nothing is.
+    New,
+}
+
+fn put_mapping(root: &Path, file: &str, document: &Mapping, put: Put) -> Result<(), EditError> {
     let text = serde_norway::to_string(document).map_err(|error| EditError::Io {
         file: file.to_string(),
         source: io::Error::other(error),
     })?;
-    write_text(root, file, &text)
+    put_text(root, file, &text, put)
 }
 
 /// Writes `text` to `file` (relative to `root`): whole to a hidden file
 /// beside it, then renamed over it.
 fn write_text(root: &Path, file: &str, text: &str) -> Result<(), EditError> {
+    put_text(root, file, text, Put::Replace)
+}
+
+fn put_text(root: &Path, file: &str, text: &str, put: Put) -> Result<(), EditError> {
     let path = root.join(file);
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     let temporary = path.with_file_name(format!(".{file_name}.tmp"));
     fs::write(&temporary, text)
-        .and_then(|()| fs::rename(&temporary, &path))
+        .and_then(|()| match put {
+            Put::Replace => fs::rename(&temporary, &path),
+            Put::New => rename_new(&temporary, &path),
+        })
         .map_err(|error| {
             let _ = fs::remove_file(&temporary);
             io_error(file)(error)
         })
+}
+
+/// Renames `from` to `to` if nothing is at `to`; fails with
+/// [`io::ErrorKind::AlreadyExists`] otherwise. One step on Windows
+/// (`MoveFileExW` without its replace flag); on Unix, where a rename always
+/// replaces, a hard link (which never does) then the old name removed.
+#[cfg(windows)]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |path: &Path| -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both are NUL-terminated wide strings that outlive the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    // The file is in place: a temporary left behind is hidden and written
+    // over by the next save.
+    let _ = fs::remove_file(from);
+    Ok(())
 }
 
 /// The built-in roles with those of the workspace's roles file, if it has

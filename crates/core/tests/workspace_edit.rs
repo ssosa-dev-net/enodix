@@ -715,3 +715,77 @@ fn a_folder_description_is_written_to_its_settings_file() {
         .unwrap_err();
     assert!(matches!(error, EditError::NotFound(_)), "{error}");
 }
+
+#[test]
+fn a_renamed_host_file_never_holds_its_old_name_nor_shows_twice() {
+    // #412: a rename that rewrites `name:` puts the new name in the file
+    // first, whole, then moves the file. A reader that keeps reading the
+    // folder never finds the file under its new name with the old `name:`
+    // in it, and never finds the host twice.
+    let (_temp, root) = fixture_copy("edit");
+    fs::write(
+        root.join("Empty/r-0.yaml"),
+        "name: r-0\naddress: 10.0.0.9\n",
+    )
+    .unwrap();
+    let mut workspace = Workspace::open(&root).unwrap();
+    let folder = root.join("Empty");
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = {
+        let folder = folder.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let mut listings = Vec::new();
+            let mut seen = Vec::new();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok(entries) = fs::read_dir(&folder) else {
+                    continue;
+                };
+                let names: Vec<String> = entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with("r-"))
+                    .collect();
+                for name in &names {
+                    if let Ok(text) = fs::read_to_string(folder.join(name)) {
+                        seen.push((name.clone(), text));
+                    }
+                }
+                listings.push(names);
+            }
+            (listings, seen)
+        })
+    };
+    let mut id = HostId::new("Empty/r-0.yaml");
+    for n in 1..=50 {
+        id = workspace.rename_host(&id, &format!("r-{n}")).unwrap().to;
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (listings, seen) = reader.join().unwrap();
+    assert_eq!(id, HostId::new("Empty/r-50.yaml"));
+    assert_eq!(
+        read(&root, "Empty/r-50.yaml"),
+        "name: r-50\naddress: 10.0.0.9\n"
+    );
+    assert!(!seen.is_empty(), "the reader saw no host file");
+    for names in listings {
+        assert!(names.len() <= 1, "the host was listed as {names:?}");
+    }
+    let number = |text: &str| -> u32 { text.trim_end_matches(".yaml").parse().unwrap() };
+    for (name, text) in seen {
+        let file = number(name.trim_start_matches("r-"));
+        let Some(named) = text
+            .strip_prefix("name: r-")
+            .and_then(|rest| rest.split_once('\n'))
+        else {
+            panic!("{name} was read as {text:?}");
+        };
+        // The file may already hold the name it is about to be moved to,
+        // never one it had before.
+        assert!(number(named.0) >= file, "{name} was read as {text:?}");
+        assert_eq!(
+            named.1, "address: 10.0.0.9\n",
+            "{name} was read as {text:?}"
+        );
+    }
+}
