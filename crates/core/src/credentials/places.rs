@@ -12,12 +12,14 @@
 //!   with a stored password that differs in any of them waits for the
 //!   user's yes ([`super::Profiles::accept_address`]); see
 //!   [`AddressChange`].
-//! - **The hosts this computer has seen** (#343): a workspace seen for the
-//!   first time with nothing kept is taken as it is
-//!   ([`LoginPlaces::note_hosts`]), the hosts the app adds are seen
-//!   ([`LoginPlaces::see_hosts`]); any other host (a pulled file, one
-//!   renamed outside the app) waits for the yes before its first stored
-//!   password, one at a time or all together
+//! - **What each host was when this computer first saw it** (#343): the
+//!   first time a workspace is opened here its hosts are taken as they are
+//!   ([`LoginPlaces::note_hosts`]), and so is each host the app adds
+//!   ([`LoginPlaces::see_hosts`]). Each is kept as a place nothing has
+//!   gone to yet (where its login would go, the way, the profile it names),
+//!   and compared like any other: a host edited outside the app before its
+//!   first login waits for the yes, and so does any other host (a pulled
+//!   file, one renamed outside the app), one at a time or all together
 //!   ([`super::Profiles::logins_waiting`]).
 //! - **The folders a workspace identifier was approved at**
 //!   ([`LoginPlaces::folder_access`]): the first folder an identifier is
@@ -31,6 +33,7 @@
 //! file that cannot be read is never overwritten; it approves no folder
 //! (every workspace with an identifier asks) and holds no address.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -161,6 +164,11 @@ pub struct AddressChange {
     /// kept before #343 did not record it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub was_profile: Option<String>,
+    /// What [`Self::was`] and [`Self::was_profile`] say is what the host
+    /// was when this computer first saw it, not where a login went (#343):
+    /// nothing has gone to it yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_sighted: bool,
 }
 
 impl AddressChange {
@@ -207,10 +215,15 @@ impl fmt::Display for AddressChange {
             }
         };
         let moved = ways || !was.same(&self.now);
+        let first = if self.was_sighted {
+            " when this computer first saw it"
+        } else {
+            ""
+        };
         if moved {
             write!(
                 f,
-                "{kind}{} was {} and is now {}",
+                "{kind}{} was {}{first} and is now {}",
                 self.name,
                 place(was, self.way_before()),
                 place(&self.now, self.way)
@@ -224,6 +237,18 @@ impl fmt::Display for AddressChange {
         } else {
             format!("{kind}{} at {}", self.name, place(&self.now, self.way))
         };
+        if self.was_sighted {
+            let then = if moved { " then" } else { first };
+            let named = match &self.was_profile {
+                Some(before) => format!("the profile {before}"),
+                None => "no profile".to_owned(),
+            };
+            return write!(
+                f,
+                "{who} named {named}{then} and would now be sent the login of the profile {}",
+                self.profile
+            );
+        }
         match &self.was_profile {
             Some(before) => write!(
                 f,
@@ -280,7 +305,7 @@ impl fmt::Display for AddressChanges {
         let said: Vec<String> = self.changes.iter().map(ToString::to_string).collect();
         write!(
             f,
-            "{}, so its stored login is not sent there until you confirm it",
+            "{}, so its stored login is not sent there until you confirm it in the app",
             said.join("; ")
         )
     }
@@ -327,11 +352,32 @@ struct KeptHost {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     tls: bool,
     /// The profile whose login went there (#343); none in files of before.
+    /// When [`Self::sighted`], the profile the host named then (none: it
+    /// named none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
+    /// Nothing went there: it is what the host was when this computer first
+    /// saw it (#343), compared like a place a login went to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sighted: bool,
 }
 
 impl KeptHost {
+    /// `sighting`, kept as a place nothing has gone to yet.
+    fn sighted(scope: &str, sighting: super::Sighting) -> Self {
+        Self {
+            workspace: scope.to_owned(),
+            host: sighting.host.to_string(),
+            way: sighting.way,
+            address: sighting.place.address,
+            port: sighting.place.port,
+            via: sighting.place.via,
+            tls: sighting.place.tls,
+            profile: sighting.profile,
+            sighted: true,
+        }
+    }
+
     fn place(&self) -> LoginPlace {
         LoginPlace {
             address: self.address.clone(),
@@ -348,15 +394,8 @@ pub(crate) struct KeptLogin {
     pub(crate) place: LoginPlace,
     pub(crate) way: LoginWay,
     pub(crate) profile: Option<String>,
-}
-
-/// The hosts of a workspace this computer has seen (#343): taken as they
-/// are the first time the workspace is seen with nothing kept, then each
-/// one the app itself adds, and each one the user said yes to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct KeptSeen {
-    workspace: String,
-    hosts: Vec<String>,
+    /// It is what the host was when first seen here: nothing went there.
+    pub(crate) sighted: bool,
 }
 
 /// How a place is kept: a proxy login under its secret's name, as an SSH
@@ -381,8 +420,10 @@ struct Kept {
     hosts: Vec<KeptHost>,
     #[serde(default)]
     folders: Vec<KeptFolder>,
+    /// The workspaces (credential scopes) whose hosts were taken as they
+    /// are when first opened here (#343): [`LoginPlaces::note_hosts`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    seen: Vec<KeptSeen>,
+    noted: Vec<String>,
 }
 
 enum Store {
@@ -496,6 +537,7 @@ impl LoginPlaces {
                 place: kept.place(),
                 way,
                 profile: kept.profile,
+                sighted: kept.sighted,
             })
     }
 
@@ -513,65 +555,78 @@ impl LoginPlaces {
             .find_map(|other| self.kept_by(scope, host, other))
     }
 
-    /// Whether this computer has seen the host `host` of `scope` (#343): a
-    /// login of it was kept, or it is among the hosts seen.
-    pub(crate) fn seen(&self, scope: &str, host: &HostId) -> bool {
-        let kept = self.kept();
-        kept.seen
-            .iter()
-            .any(|seen| seen.workspace == scope && seen.hosts.iter().any(|id| id == host.as_str()))
-            || kept.hosts.iter().any(|kept| {
-                kept.workspace == scope && kept.host == host.as_str() && kept.way != LoginWay::Proxy
-            })
-    }
-
-    /// The first time a workspace is seen here with nothing kept for it
-    /// (no login, no host seen), takes its hosts as they are (#343), as the
-    /// first folder of an identifier is (#93). The app runs it each time it
-    /// opens (or reloads) a workspace; [`super::Profiles::with_places`] too.
+    /// The first time a workspace is opened here (#343), takes its hosts as
+    /// they are: each host with nothing kept is kept as it is now
+    /// ([`super::sightings`]), a place nothing has gone to yet, so that an
+    /// edit made outside the app before its first login still asks. A
+    /// workspace with places kept before #343 is taken the same way, except
+    /// for the hosts with a place kept: those ask once, for the profile
+    /// that was not recorded. After that, a host added outside the app has
+    /// nothing kept and waits. What was kept for a host no longer in the
+    /// workspace and never logged in to is forgotten, so a host removed and
+    /// added again outside the app asks. The app runs it each time it opens
+    /// (or reloads) a workspace whose folder is approved;
+    /// [`super::Profiles::with_places`] too.
     pub fn note_hosts(&self, workspace: &Workspace) -> io::Result<()> {
         let scope = workspace.credential_scope();
-        let known = |kept: &Kept| {
-            kept.seen.iter().any(|seen| seen.workspace == scope)
-                || kept.hosts.iter().any(|kept| kept.workspace == scope)
+        let present: BTreeSet<String> = host_ids(workspace).into_iter().collect();
+        let gone = |kept: &KeptHost| {
+            kept.workspace == scope && kept.sighted && !present.contains(&kept.host)
         };
-        if known(&self.kept_or_error()?) {
+        let now = self.kept_or_error()?;
+        let noted = now.noted.contains(&scope);
+        if noted && !now.hosts.iter().any(gone) {
             return Ok(());
         }
-        let hosts = host_ids(workspace);
+        let sightings = if noted {
+            Vec::new()
+        } else {
+            let ids: Vec<HostId> = present.iter().cloned().map(HostId::new).collect();
+            super::sightings(workspace, &ids)
+        };
         self.update(|kept| {
+            kept.hosts.retain(|kept| !gone(kept));
             // Another copy may have noted it meanwhile.
-            if !known(kept) {
-                kept.seen.push(KeptSeen {
-                    workspace: scope.clone(),
-                    hosts,
-                });
+            if kept.noted.contains(&scope) {
+                return;
             }
+            for sighting in sightings {
+                let known = kept
+                    .hosts
+                    .iter()
+                    .any(|kept| kept.workspace == scope && kept.host == sighting.host.as_str());
+                if !known {
+                    kept.hosts.push(KeptHost::sighted(&scope, sighting));
+                }
+            }
+            kept.noted.push(scope.clone());
         })
     }
 
     /// The app itself added the hosts `hosts` to `workspace` (#343): a new
-    /// host, an import. Their first login is kept without asking.
+    /// host, an import. Each is kept as it is now, a place nothing has gone
+    /// to yet, so its first login asks nothing unless it was edited outside
+    /// the app meanwhile.
     pub fn see_hosts(&self, workspace: &Workspace, hosts: &[HostId]) -> io::Result<()> {
         if hosts.is_empty() {
             return Ok(());
         }
         let scope = workspace.credential_scope();
+        let sightings = super::sightings(workspace, hosts);
         self.update(|kept| {
-            let index = match kept.seen.iter().position(|seen| seen.workspace == scope) {
-                Some(index) => index,
-                None => {
-                    kept.seen.push(KeptSeen {
-                        workspace: scope.clone(),
-                        hosts: Vec::new(),
-                    });
-                    kept.seen.len() - 1
-                }
-            };
-            let seen = &mut kept.seen[index].hosts;
             for host in hosts {
-                if !seen.iter().any(|id| id == host.as_str()) {
-                    seen.push(host.to_string());
+                kept.hosts.retain(|kept| {
+                    !(kept.workspace == scope && kept.host == host.as_str() && kept.sighted)
+                });
+            }
+            for sighting in sightings {
+                let logged_in = kept.hosts.iter().any(|kept| {
+                    kept.workspace == scope
+                        && kept.host == sighting.host.as_str()
+                        && kept.way == sighting.way
+                });
+                if !logged_in {
+                    kept.hosts.push(KeptHost::sighted(&scope, sighting));
                 }
             }
         })
@@ -637,13 +692,6 @@ impl LoginPlaces {
                     });
                     kept.hosts.push(host);
                 }
-                for seen in kept.seen.iter_mut().filter(|seen| seen.workspace == scope) {
-                    if seen.hosts.iter().any(|id| id == from.as_str())
-                        && !seen.hosts.iter().any(|id| id == to.as_str())
-                    {
-                        seen.hosts.push(to.to_string());
-                    }
-                }
             }
         })
     }
@@ -688,6 +736,7 @@ impl LoginPlaces {
                 via: place.via.clone(),
                 tls: place.tls,
                 profile: profile.map(str::to_owned),
+                sighted: false,
             });
         })
     }

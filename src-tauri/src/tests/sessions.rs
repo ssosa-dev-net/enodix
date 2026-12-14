@@ -706,4 +706,49 @@ fn a_host_added_outside_the_app_waits_and_one_the_app_adds_does_not() {
     let moved = login("Lab/r2.yaml");
     assert_eq!(moved["kind"], "moved", "{moved}");
     assert_eq!(moved["changes"][0]["wasProfile"], "prod");
+
+    // A profile changed outside the app, then an unrelated save in the app
+    // (the folder's settings as they were, which reads the folder again):
+    // the edit did not choose the profile, so it still asks. (Saving over
+    // the changed host file itself is refused.)
+    app.call(
+        "login_address_accept",
+        json!({ "id": "Lab/r2.yaml", "changes": moved["changes"] }),
+    );
+    assert_eq!(login("Lab/r2.yaml")["kind"], "profile");
+    fs::write(
+        root.join("Lab").join("r2.yaml"),
+        "address: 192.0.2.2\ncredential_profile: prod\n",
+    )
+    .unwrap();
+    app.call(
+        "folder_save_settings",
+        json!({ "path": "Lab", "settings": { "credential_profile": "lab" } }),
+    );
+    open(&app, &root);
+    let moved = login("Lab/r2.yaml");
+    assert_eq!(moved["kind"], "moved", "{moved}");
+    assert_eq!(moved["changes"][0]["wasProfile"], "lab");
+    assert_eq!(moved["changes"][0]["profile"], "prod");
+
+    // The folder's profile changed outside the app; a save of another
+    // setting of a host that inherits it reads the workspace again with
+    // that change, and still did not choose the profile: it asks.
+    fs::write(
+        root.join("Lab").join("_folder.yaml"),
+        "credential_profile: prod\n",
+    )
+    .unwrap();
+    app.call(
+        "hosts_setting_write",
+        json!({
+            "ids": ["Lab/evil.yaml"],
+            "setting": { "setting": "environment", "value": "lab" },
+        }),
+    );
+    open(&app, &root);
+    let moved = login("Lab/evil.yaml");
+    assert_eq!(moved["kind"], "moved", "{moved}");
+    assert_eq!(moved["changes"][0]["wasProfile"], "lab");
+    assert_eq!(moved["changes"][0]["profile"], "prod");
 }

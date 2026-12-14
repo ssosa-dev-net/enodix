@@ -28,7 +28,7 @@ use enodix_core::highlight::{HighlightRule, Highlighter, ListedRule, Span};
 use enodix_core::history::{self, LeftHistory};
 use enodix_core::import::csv::{
     suggest_mapping, ColumnTarget, CsvImport, CsvTable, ExistingProfile, ImportPreview,
-    ProfileChoice, Separator,
+    ImportSetting, ProfileChoice, Separator,
 };
 use enodix_core::import::mobaxterm::MobaXterm;
 use enodix_core::import::nornir::{GroupFolder, NornirImport, NornirInventory, NornirPreview};
@@ -411,14 +411,21 @@ impl Shell {
         let root = workspace.root().to_path_buf();
         // The first folder its identifier is seen at may use its profiles;
         // another asks (#93).
-        if let Err(error) = self.places.note_folder(&workspace) {
-            eprintln!("cannot keep the workspace's folder: {error}");
-        }
-        // A workspace seen here for the first time is taken as it is; a
+        let approved = match self.places.note_folder(&workspace) {
+            Ok(access) => access.approved(),
+            Err(error) => {
+                eprintln!("cannot keep the workspace's folder: {error}");
+                self.places.folder_access(&workspace).approved()
+            }
+        };
+        // A workspace opened here for the first time is taken as it is; a
         // host added to it outside the app asks before a stored login
-        // goes to it (#343).
-        if let Err(error) = self.places.note_hosts(&workspace) {
-            eprintln!("cannot keep the workspace's hosts: {error}");
+        // goes to it (#343). Not from a folder not approved for its
+        // identifier: its hosts are taken once it is.
+        if approved {
+            if let Err(error) = self.places.note_hosts(&workspace) {
+                eprintln!("cannot keep the workspace's hosts: {error}");
+            }
         }
         answer_for(app, &workspace, &self.places);
         *self.workspace() = Some(workspace);
@@ -558,13 +565,19 @@ impl Shell {
         let result = workspace.refresh_with(fresh);
         // Its id may have changed with `_workspace.yaml`: one never seen
         // here is noted at this folder, one approved elsewhere asks (#93).
-        if let Err(error) = self.places.note_folder(workspace) {
-            eprintln!("cannot keep the workspace's folder: {error}");
-        }
-        // Only an identifier seen for the first time takes its hosts as
-        // they are; this reload's new hosts are not seen (#343).
-        if let Err(error) = self.places.note_hosts(workspace) {
-            eprintln!("cannot keep the workspace's hosts: {error}");
+        let approved = match self.places.note_folder(workspace) {
+            Ok(access) => access.approved(),
+            Err(error) => {
+                eprintln!("cannot keep the workspace's folder: {error}");
+                self.places.folder_access(workspace).approved()
+            }
+        };
+        // Only a workspace opened here for the first time takes its hosts
+        // as they are; this reload's new hosts are not seen (#343).
+        if approved {
+            if let Err(error) = self.places.note_hosts(workspace) {
+                eprintln!("cannot keep the workspace's hosts: {error}");
+            }
         }
         answer_for(app, workspace, &self.places);
         let view = (workspace.revision() != revision).then(|| WorkspaceView::from(&*workspace));
@@ -1164,26 +1177,47 @@ fn edit<T>(
     })
 }
 
-/// [`edit`] for an edit the user makes in the app that may choose another
-/// credential profile for the hosts `hosts` gives: a host that names
-/// another one afterwards keeps where its login went, as gone with the
-/// profile chosen (#343). A profile changed outside the app still asks.
+/// [`edit`] for an edit the user makes in the app that writes the
+/// credential profile `chosen` (the edit's own value: the host's, the
+/// folder's, the setting written) for the hosts `hosts` gives: a host that
+/// names it afterwards, and named another before, keeps where its login
+/// went, as gone with the profile chosen (#343). Only the value the edit
+/// writes counts: a profile changed outside the app (on disk, not yet
+/// shown) still asks, whatever else the edit saves.
 fn edit_choosing_profiles<T>(
     shell: &Shell,
     hosts: impl Fn(&Workspace) -> Vec<HostId>,
+    chosen: Option<&str>,
     change: impl FnOnce(&mut Workspace) -> Result<T, EditError>,
 ) -> Result<Edited<T>, String> {
     let mut guard = shell.workspace();
     let workspace = guard.as_mut().ok_or("no workspace is open")?;
-    let ids = hosts(workspace);
+    let chosen = chosen.map(str::trim).filter(|chosen| !chosen.is_empty());
+    let ids = match chosen {
+        Some(_) => hosts(workspace),
+        None => Vec::new(),
+    };
     let before = named_profiles(workspace, &ids);
     let result = change(workspace).map_err(|error| error.to_string())?;
+    let Some(chosen) = chosen else {
+        return Ok(Edited {
+            workspace: WorkspaceView::from(&*workspace),
+            result,
+        });
+    };
     for (id, now) in named_profiles(workspace, &ids) {
         let then = before
             .iter()
             .find(|(was, _)| *was == id)
             .and_then(|(_, then)| then.clone());
-        if let Some(now) = now.filter(|now| then.as_deref() != Some(now.as_str())) {
+        // The host names the profile the edit wrote (its own, or inherited
+        // from the folder written), and named another before.
+        let written = now.filter(|now| enodix_core::credentials::same_profile_name(now, chosen));
+        if let Some(now) = written.filter(|now| {
+            !then
+                .as_deref()
+                .is_some_and(|then| enodix_core::credentials::same_profile_name(then, now))
+        }) {
             if let Err(error) = shell
                 .places
                 .profile_chosen(workspace, &id, then.as_deref(), &now)
@@ -1287,9 +1321,12 @@ fn folder_save_settings(
     settings: Settings,
 ) -> Result<Edited<()>, String> {
     let below = |workspace: &Workspace| hosts_below(workspace, &path);
-    edit_choosing_profiles(&shell, below, |workspace| {
-        workspace.write_folder_settings(&path, &settings)
-    })
+    edit_choosing_profiles(
+        &shell,
+        below,
+        settings.credential_profile.as_deref(),
+        |workspace| workspace.write_folder_settings(&path, &settings),
+    )
 }
 
 #[tauri::command]
@@ -2181,7 +2218,11 @@ fn hosts_setting_write(
     setting: SettingEdit,
 ) -> Result<Edited<SettingWritten>, String> {
     let chosen = |_: &Workspace| ids.clone();
-    edit_choosing_profiles(&shell, chosen, |workspace| {
+    let profile = match setting.setting {
+        ImportSetting::CredentialProfile => setting.value.as_deref(),
+        _ => None,
+    };
+    edit_choosing_profiles(&shell, chosen, profile, |workspace| {
         workspace.write_setting(&ids, &setting)
     })
 }
@@ -2240,9 +2281,11 @@ fn host_save_quick(
 #[tauri::command]
 fn host_save(shell: State<'_, Shell>, host: Host) -> Result<Edited<()>, String> {
     let id = host.id.clone();
+    let profile = host.settings.credential_profile.clone();
     edit_choosing_profiles(
         &shell,
         |_| vec![id.clone()],
+        profile.as_deref(),
         |workspace| workspace.write_host(&host),
     )
 }

@@ -359,6 +359,7 @@ impl Reconnection {
                             was_way: None,
                             profile_changed: false,
                             was_profile: None,
+                            was_sighted: false,
                         }
                         .to_string()
                     })
@@ -512,6 +513,7 @@ impl Reconnection {
                                     was_way: None,
                                     profile_changed: false,
                                     was_profile: None,
+                                    was_sighted: false,
                                 })
                             })
                             .filter(|change| {
