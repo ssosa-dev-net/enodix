@@ -47,7 +47,7 @@ export interface TftpStatus {
   startedAt: number;
   stopsAt: number;
   /** null while it listens. */
-  ended: null | "timeUp" | "stopped" | "failed";
+  ended: null | "timeUp" | "stopped" | "failed" | "slept";
   transfers: number;
   dropped: number;
   /** Requests from addresses not allowed (none answered). */
@@ -62,11 +62,51 @@ export interface OfferedAddress {
   facesADevice: boolean;
 }
 
+/** How this computer reaches an open session's device (#352): only a
+ * device reached straight is answered by itself, at the address its
+ * connection is connected to. */
+export type DeviceReach =
+  | { kind: "direct"; address: string }
+  | { kind: "jumpHost" }
+  | { kind: "proxy" }
+  | { kind: "systemClient" }
+  | { kind: "notConnected" };
+
+/** An open session's device. */
+export interface SessionDevice {
+  host: string;
+  reach: DeviceReach;
+}
+
+/** Why a session's device is not answered by itself, in words. */
+export function notAnsweredText(reach: DeviceReach): string | null {
+  switch (reach.kind) {
+    case "direct":
+      return null;
+    case "jumpHost":
+      return "through a jump host";
+    case "proxy":
+      return "through a proxy";
+    case "systemClient":
+      return "through the system's ssh client";
+    case "notConnected":
+      return "not connected";
+  }
+}
+
+/** The addresses typed into `text` (separated by commas or blanks). */
+export function typedAddresses(text: string): string[] {
+  return text
+    .split(/[\s,]+/)
+    .map((address) => address.trim())
+    .filter((address) => address.length > 0);
+}
+
 /** What the start form offers. */
 export interface TftpOffer {
   addresses: OfferedAddress[];
   suggested: string | null;
-  devices: string[];
+  devices: SessionDevice[];
   port: number;
   minutes: number;
   maxMinutes: number;
@@ -83,6 +123,8 @@ export interface TftpStart {
   minutes: number;
   allowWrite: boolean;
   anyAddress: boolean;
+  /** Addresses answered beside the open sessions' devices. */
+  also: string[];
 }
 
 /** The server, running or the last one stopped; null: none yet. */
@@ -169,4 +211,5 @@ export const ENDED_TEXT: Record<NonNullable<TftpStatus["ended"]>, string> = {
   timeUp: "Stopped: its time limit was reached",
   stopped: "Stopped",
   failed: "Stopped: its port failed",
+  slept: "Stopped: the computer slept, or its clock jumped",
 };

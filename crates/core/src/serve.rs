@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use crate::session::SessionManager;
 
-pub use addresses::{address_facing, machine_addresses, resolve_host, LocalAddress};
+pub use addresses::{address_facing, machine_addresses, LocalAddress};
 
 /// Which addresses a server answers.
 #[derive(Clone)]
@@ -30,71 +30,70 @@ pub enum Peers {
     Any,
     /// Only these.
     Only(Vec<IpAddr>),
-    /// Only the devices of the sessions open in this manager
-    /// ([`SessionManager::device_hosts`]), names resolved: a session
-    /// opened while the server runs is answered within
-    /// [`PEERS_REFRESH`], one closed stops being answered as soon.
-    OpenSessions(SessionManager),
-    /// Already worked out ([`Peers::resolve`]).
-    Resolved(ResolvedPeers),
+    /// The devices this computer's open sessions in `sessions` are
+    /// connected to straight, at the address their sockets are connected
+    /// to ([`SessionManager::device_addresses`]), and `also`, the
+    /// addresses the user typed (#352). A session through a jump host or a
+    /// proxy adds nothing by itself: what its device sends from is not
+    /// known here. No name is looked up. A session that opens while the
+    /// server runs is answered as soon as it has connected; one that
+    /// closes, no longer.
+    OpenSessions {
+        sessions: SessionManager,
+        also: Vec<IpAddr>,
+    },
 }
 
-/// Peers whose names are resolved, ready for a server to start with.
-#[derive(Clone)]
-pub struct ResolvedPeers(Arc<AllowedPeers>);
+/// How often a server limited to the open sessions looks whether the
+/// addresses it answers changed, to tell the windows. The addresses
+/// themselves are looked at for each request.
+pub const PEERS_REFRESH: Duration = Duration::from_secs(1);
 
-impl Peers {
-    /// Resolves the open sessions' names now, so that starting a server
-    /// later waits on no name (the shell resolves before it takes its
-    /// lock).
-    pub async fn resolve(self) -> Peers {
-        match self {
-            Peers::Resolved(_) => self,
-            peers => Peers::Resolved(ResolvedPeers(AllowedPeers::new(peers).await)),
-        }
-    }
-}
-
-/// How often a server limited to the open sessions looks at them again.
-pub const PEERS_REFRESH: Duration = Duration::from_secs(2);
-
-/// How long a name of an open session's device may take to resolve.
-const RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// The addresses a server answers now, kept current for
-/// [`Peers::OpenSessions`] by a task of the server.
+/// The addresses a server answers.
 pub(crate) struct AllowedPeers {
     any: bool,
-    addresses: Mutex<BTreeSet<IpAddr>>,
+    /// The addresses always answered.
+    fixed: BTreeSet<IpAddr>,
     sessions: Option<SessionManager>,
+    /// The list last told ([`Self::refresh`]).
+    told: Mutex<Vec<IpAddr>>,
 }
 
 impl AllowedPeers {
-    /// The set for `peers`, the open sessions' names resolved once.
-    pub(crate) async fn new(peers: Peers) -> Arc<Self> {
-        let (any, addresses, sessions) = match peers {
-            Peers::Resolved(resolved) => return resolved.0,
+    pub(crate) fn new(peers: Peers) -> Arc<Self> {
+        let (any, fixed, sessions) = match peers {
             Peers::Any => (true, BTreeSet::new(), None),
             Peers::Only(list) => (false, list.into_iter().map(canonical).collect(), None),
-            Peers::OpenSessions(manager) => {
-                (false, session_addresses(&manager).await, Some(manager))
-            }
+            Peers::OpenSessions { sessions, also } => (
+                false,
+                also.into_iter().map(canonical).collect(),
+                Some(sessions),
+            ),
         };
-        Arc::new(Self {
+        let allowed = Self {
             any,
-            addresses: Mutex::new(addresses),
+            fixed,
             sessions,
-        })
+            told: Mutex::new(Vec::new()),
+        };
+        *allowed.told() = allowed.addresses().into_iter().collect();
+        Arc::new(allowed)
     }
 
-    /// Whether `address` is answered.
+    /// Whether `address` is answered now.
     pub(crate) fn allows(&self, address: IpAddr) -> bool {
-        self.any || self.lock().contains(&canonical(address))
+        let address = canonical(address);
+        self.any
+            || self.fixed.contains(&address)
+            || self
+                .sessions
+                .as_ref()
+                .is_some_and(|sessions| sessions.device_addresses().contains(&address))
     }
 
     /// The addresses answered now; `None`: any.
     pub(crate) fn list(&self) -> Option<Vec<IpAddr>> {
-        (!self.any).then(|| self.lock().iter().copied().collect())
+        (!self.any).then(|| self.addresses().into_iter().collect())
     }
 
     /// Whether it follows the open sessions.
@@ -102,36 +101,31 @@ impl AllowedPeers {
         self.sessions.is_some()
     }
 
-    /// Looks at the open sessions again; `true` if the set changed.
-    pub(crate) async fn refresh(&self) -> bool {
-        let Some(manager) = &self.sessions else {
-            return false;
-        };
-        let fresh = session_addresses(manager).await;
-        let mut addresses = self.lock();
-        if *addresses == fresh {
+    /// Whether the addresses answered changed since last asked.
+    pub(crate) fn refresh(&self) -> bool {
+        if self.sessions.is_none() {
             return false;
         }
-        *addresses = fresh;
+        let fresh: Vec<IpAddr> = self.addresses().into_iter().collect();
+        let mut told = self.told();
+        if *told == fresh {
+            return false;
+        }
+        *told = fresh;
         true
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<IpAddr>> {
-        self.addresses
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// The open sessions' devices as addresses.
-async fn session_addresses(manager: &SessionManager) -> BTreeSet<IpAddr> {
-    let mut addresses = BTreeSet::new();
-    for host in manager.device_hosts() {
-        if let Ok(found) = tokio::time::timeout(RESOLVE_TIMEOUT, resolve_host(&host)).await {
-            addresses.extend(found.into_iter().map(canonical));
+    fn addresses(&self) -> BTreeSet<IpAddr> {
+        let mut addresses = self.fixed.clone();
+        if let Some(sessions) = &self.sessions {
+            addresses.extend(sessions.device_addresses().into_iter().map(canonical));
         }
+        addresses
     }
-    addresses
+
+    fn told(&self) -> std::sync::MutexGuard<'_, Vec<IpAddr>> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// An IPv4 address written as IPv6 (`::ffff:192.0.2.1`) as plain IPv4.

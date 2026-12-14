@@ -1721,7 +1721,44 @@ struct SessionHandle {
     watchers: Arc<Watchers>,
     /// Where notes for its log go (#153).
     log_notes: Arc<LogNotes>,
+    /// The address this computer's connection to the device is connected
+    /// to, once connected straight to it (#352).
+    device_address: DeviceAddress,
 }
+
+/// An open session's device, as [`SessionManager::session_devices`] lists
+/// it (#352).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDevice {
+    /// The device's address or name, as the session was told it.
+    pub host: String,
+    pub reach: DeviceReach,
+}
+
+/// How this computer reaches an open session's device (#352).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DeviceReach {
+    /// Straight: this computer's connection is to `address`, as its
+    /// socket says.
+    Direct { address: std::net::IpAddr },
+    /// Through a jump host: the device's own address is not known here.
+    JumpHost,
+    /// Through a SOCKS5 or HTTP proxy, or a proxy command: the proxy
+    /// reaches the device, so its address is not known here.
+    Proxy,
+    /// Through the system's ssh client, whose own settings may route it.
+    SystemClient,
+    /// Not connected (yet, or again).
+    NotConnected,
+}
+
+/// Where a transport records the address its connection to the device is
+/// connected to: set only when that connection goes straight from this
+/// computer to the device (no jump host, proxy or proxy command), from the
+/// socket itself, never from a name looked up again (#352).
+type DeviceAddress = Arc<Mutex<Option<std::net::IpAddr>>>;
 
 /// A serial port's name as the system tells ports apart (#134): blanks
 /// around it dropped; ignoring case on Windows, where `COM3` and `com3` are
@@ -2468,6 +2505,7 @@ impl SessionManager {
         let forwards = Arc::new(forward::Forwards::default());
         let watchers = Arc::new(Watchers::new());
         let log_notes = Arc::new(LogNotes::default());
+        let device_address = DeviceAddress::default();
         entry.open = Some(SessionHandle {
             commands: command_tx,
             input: Arc::new(InputQueue::default()),
@@ -2476,6 +2514,7 @@ impl SessionManager {
             forwards: forwards.clone(),
             watchers: watchers.clone(),
             log_notes: log_notes.clone(),
+            device_address: device_address.clone(),
         });
 
         // The task holds the manager weakly so that dropping the last manager
@@ -2612,6 +2651,7 @@ impl SessionManager {
                 logger: None,
                 log_notes,
                 connected,
+                device_address,
                 watchers,
                 when_connected,
                 login_banner,
@@ -3164,28 +3204,79 @@ impl SessionManager {
         all
     }
 
-    /// The addresses (or names) of the devices of the open sessions, each
-    /// once: what an SSH, telnet, raw TCP or system ssh session connects
-    /// to (the device itself, not its jump hosts). Serial and local
-    /// sessions have none. A temporary server limited to the open
-    /// sessions' devices answers only these (#137).
-    pub fn device_hosts(&self) -> Vec<String> {
+    /// The devices of the open sessions, each once, and how this computer
+    /// reaches each (#352): an SSH, telnet or raw TCP session connected
+    /// straight to its device gives the address its socket is connected
+    /// to; one through a jump host or a proxy (or a proxy command), or
+    /// through the system's ssh client, gives none, as the device's own
+    /// address is not known here. Serial and local sessions, and second
+    /// channels of a connection, are not listed. A temporary server
+    /// limited to the open sessions' devices answers only the
+    /// [`DeviceReach::Direct`] addresses: no name is looked up again.
+    pub fn session_devices(&self) -> Vec<SessionDevice> {
         let sessions = self.inner.sessions();
-        let mut hosts: Vec<String> = sessions
+        let mut devices: Vec<SessionDevice> = sessions
             .values()
-            .filter(|entry| entry.open.is_some())
-            .filter_map(|entry| match &entry.target {
-                SessionTarget::Ssh(target) => Some(target.host.clone()),
-                SessionTarget::Telnet(target) | SessionTarget::Raw(target) => {
-                    Some(target.host.clone())
-                }
-                SessionTarget::SystemSsh(target) => Some(target.host.host.clone()),
-                SessionTarget::Serial(_) | SessionTarget::Local(_) => None,
+            .filter(|entry| entry.channel_of.is_none())
+            .filter_map(|entry| {
+                let open = entry.open.as_ref()?;
+                let (host, jumped, proxied) = match &entry.target {
+                    SessionTarget::Ssh(target) => (
+                        target.host.clone(),
+                        !target.jump_hosts.is_empty(),
+                        target.proxy.is_some(),
+                    ),
+                    SessionTarget::Telnet(target) | SessionTarget::Raw(target) => (
+                        target.host.clone(),
+                        !target.jump_hosts.is_empty(),
+                        target.proxy.is_some(),
+                    ),
+                    SessionTarget::SystemSsh(target) => {
+                        return Some(SessionDevice {
+                            host: target.host.host.clone(),
+                            reach: DeviceReach::SystemClient,
+                        })
+                    }
+                    SessionTarget::Serial(_) | SessionTarget::Local(_) => return None,
+                };
+                let reach = if jumped {
+                    DeviceReach::JumpHost
+                } else if proxied {
+                    DeviceReach::Proxy
+                } else {
+                    let address = *open
+                        .device_address
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    match address {
+                        Some(address) if open.connected.load(Ordering::Acquire) => {
+                            DeviceReach::Direct { address }
+                        }
+                        _ => DeviceReach::NotConnected,
+                    }
+                };
+                Some(SessionDevice { host, reach })
             })
             .collect();
-        hosts.sort();
-        hosts.dedup();
-        hosts
+        devices.sort();
+        devices.dedup();
+        devices
+    }
+
+    /// The addresses of [`Self::session_devices`] reached straight, each
+    /// once: those a server limited to the open sessions answers (#352).
+    pub fn device_addresses(&self) -> Vec<std::net::IpAddr> {
+        let mut addresses: Vec<_> = self
+            .session_devices()
+            .into_iter()
+            .filter_map(|device| match device.reach {
+                DeviceReach::Direct { address } => Some(address),
+                _ => None,
+            })
+            .collect();
+        addresses.sort();
+        addresses.dedup();
+        addresses
     }
 
     /// Stops the forward `name` of the open session `id`: it listens no
@@ -3294,6 +3385,9 @@ struct Link {
     log_notes: Arc<LogNotes>,
     /// Shared with the manager's handle: set once connected.
     connected: Arc<AtomicBool>,
+    /// Shared with the manager's handle: the address the connection to
+    /// the device is connected to, when it goes straight to it (#352).
+    device_address: DeviceAddress,
     /// Shared with the manager's handle: given a copy of the output.
     watchers: Arc<Watchers>,
     /// Called on every [`SessionState::Connected`].
@@ -3640,6 +3734,15 @@ impl Link {
                 _ => {}
             }
         }
+    }
+
+    /// Records the address this connection to the device is connected to:
+    /// `None` when it does not go straight there (#352).
+    fn reached(&self, address: Option<std::net::IpAddr>) {
+        *self
+            .device_address
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = address.map(|ip| ip.to_canonical());
     }
 
     fn algorithms(&mut self, algorithms: Vec<NegotiatedAlgorithms>) {

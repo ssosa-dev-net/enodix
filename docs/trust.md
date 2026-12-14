@@ -712,7 +712,7 @@ with other text, at most 1024 bytes at once).
 | A system ssh tab behind jump hosts     | You, with **Open with the system ssh**                                | Each jump host in turn; a port on `127.0.0.1` that takes one connection, to the device through the last one |
 | A port forward                         | You, by opening a session to a host that sets `forwards`             | Listens on `127.0.0.1` (or `::1`) only; reaches what the device reaches |
 | A remote port forward (`R`)            | You, by approving it in the session's pane (for the session, or always) | The device listens; each connection it takes reaches the service the forward names, as this computer reaches it |
-| The TFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (UDP, port 69 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the open sessions' devices unless you tick **Answer any address** |
+| The TFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (UDP, port 69 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address** |
 | The Python setup                       | You, after confirming its list                                        | The package index, only for libraries you ticked               |
 | A web link, a release's page           | You, with a click                                                     | Your web browser opens it, not the app                         |
 | The SSH agent                          | You, with a profile that uses it                                      | The agent on this computer (a pipe, not the network)           |
@@ -1003,15 +1003,24 @@ then:
   exclusively (`SO_EXCLUSIVEADDRUSE`): no other program can bind it beside
   the server and take its requests;
 - stops by itself after its time limit (30 minutes unless you change it,
-  2 hours at most), or when you click **Stop** in the status line, where it
-  shows for as long as it listens, in every window; quitting the app
-  stops it too, and removes the uploads going on;
-- answers only the addresses of the devices of the sessions open in the
-  app (their names resolved, looked at again every 2 seconds) unless you
-  tick **Answer any address**. Any other address gets no reply at all,
-  so the server does not show itself to it. Such requests are counted
-  apart (they use none of the allowed addresses' share of the limits
-  below) and the first of each 10 seconds is logged;
+  2 hours at most), counted on the monotonic clock and on the wall clock
+  alike, or when you click **Stop** in the status line, where it shows
+  for as long as it listens, in every window; quitting the app stops it
+  too, and removes the uploads going on. If the computer sleeps (or its
+  clock jumps by more than 15 seconds), it stops: it never listens on
+  after a resume, maybe on another network;
+- answers only the devices of the sessions open in the app that this
+  computer connects to straight, at the address its connection is
+  connected to (read from the socket; no name is looked up again), and
+  any address you type in its panel, unless you tick **Answer any
+  address**. A session through a jump host, a proxy or a proxy command,
+  or through the system's ssh client, adds no address: the address its
+  device sends from is not known here, and the one the session was given
+  may be another machine's on this network; the panel says so, and you
+  type the address to answer. Any other address gets no reply at all, so
+  the server does not show itself to it. Such requests are counted apart
+  (they use none of the allowed addresses' share of the limits below) and
+  the first of each 10 seconds is logged;
 - is read only unless you tick **Let devices send files**. Then a file is
   only ever created, in the folder or a folder in it that exists, never
   replacing one (`name (2)`), at most 64 MB each and 1 GB and 200 files
@@ -1034,10 +1043,14 @@ then:
   meanwhile, and the final path of each handle must be inside the folder;
   on Unix each folder is opened from the one before it and the file from
   its folder, none through a symbolic link;
-- carries at most 16 transfers at once and 4 from one address, drops
-  requests past 30 per address in 10 seconds (and past 100 a second in
-  all) unanswered, gives up a device that stops answering after a minute
-  at most and any transfer after an hour, holds one block per transfer
+- carries at most 16 transfers at once and 4 from one address, of which
+  one at most the device has not answered yet: a newer request from that
+  address replaces it, so a request with a forged address cannot keep
+  the device out. It drops requests past 30 per address in 10 seconds
+  (and past 100 a second in all) unanswered, gives up a transfer the
+  device has not answered after 3 seconds (its first packet sent 3 times
+  at most), a device that stops answering after a minute at most and any
+  transfer after an hour, holds one block per transfer
   (8192 bytes at most) and keeps the last 500 lines of its log;
 - logs every request in its panel (but those from addresses not allowed,
   above): the address and port, the file, and what came of it. The log

@@ -8102,9 +8102,16 @@ async function tftpServer({ evaluate, screenshot, step }) {
       any: ticked("tftp-any-address"),
       write: ticked("tftp-allow-write"),
       minutes: document.querySelector("[name=tftp-minutes]").value,
+      also: document.querySelector("[name=tftp-also]")?.value ?? null,
     };
   })()`);
-  if (defaults.any || defaults.write || defaults.minutes !== "30")
+  // Limited to the open sessions, it offers addresses to type (#352).
+  if (
+    defaults.any ||
+    defaults.write ||
+    defaults.minutes !== "30" ||
+    defaults.also !== ""
+  )
     fail(`the TFTP form's defaults: ${json(defaults)}`);
   if (await exists("[data-status-line] [data-status-tftp]"))
     fail("the status line shows a TFTP server before one started");

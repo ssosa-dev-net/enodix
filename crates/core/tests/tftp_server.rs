@@ -13,13 +13,18 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use enodix_core::serve::tftp::{
-    TftpEnd, TftpOperation, TftpOptions, TftpOutcome, TftpServer, TftpStatus,
+    TftpEnd, TftpOperation, TftpOptions, TftpOutcome, TftpServer, TftpStatus, FIRST_ANSWER_WAIT,
     MAX_TRANSFERS_PER_ADDRESS, REQUESTS_PER_ADDRESS,
 };
-use enodix_core::serve::{address_facing, machine_addresses, Peers, PEERS_REFRESH};
-use enodix_core::session::{SessionState, SessionTarget, TerminalSize};
+use enodix_core::serve::{address_facing, machine_addresses, Peers};
+use enodix_core::session::{
+    DeviceReach, JumpHost, Proxy, ProxyAddress, ProxyKind, SessionDevice, SessionEvents, SessionId,
+    SessionManager, SessionState, SessionTarget, SshTarget, TerminalSize,
+};
+use support::proxies::TestProxy;
 use support::telnet::TestTelnetServer;
 use support::tftp::{self, Failure};
+use support::TestSshServer;
 use tempfile::TempDir;
 
 const LOOPBACK: &str = "127.0.0.1:0";
@@ -453,25 +458,16 @@ async fn an_address_not_allowed_gets_no_reply_and_is_logged() {
     assert!(refused(&last_for(&status, "image.bin")).contains("not allowed"));
 }
 
-#[tokio::test]
-async fn limited_to_the_open_sessions_it_answers_their_devices_only() {
-    let folder = folder();
-    fs::write(folder.served.join("image.bin"), b"image").unwrap();
-    let manager = support::manager();
-    let server = start(options(&folder, Peers::OpenSessions(manager.clone()))).await;
-    assert!(server.status().peers_follow_sessions);
-    assert_eq!(server.status().peers, Some(vec![]));
+fn open_sessions(manager: &SessionManager) -> Peers {
+    Peers::OpenSessions {
+        sessions: manager.clone(),
+        also: Vec::new(),
+    }
+}
 
-    // No session: 127.0.0.1 is not answered.
-    let failure = tftp::get(server.address(), "image.bin").await.unwrap_err();
-    assert_eq!(failure, Failure::NoReply);
-
-    // A session to a device on 127.0.0.1 opens: it is, soon.
-    let device = TestTelnetServer::start().await;
-    let (id, mut events) = manager.open(
-        SessionTarget::Telnet(device.target()),
-        TerminalSize { cols: 80, rows: 24 },
-    );
+/// Opens `target` in `manager` and waits until it has connected.
+async fn connected(manager: &SessionManager, target: SessionTarget) -> (SessionId, SessionEvents) {
+    let (id, mut events) = manager.open(target, TerminalSize { cols: 80, rows: 24 });
     assert_eq!(
         support::next_state(&mut events).await,
         SessionState::Connecting
@@ -480,12 +476,45 @@ async fn limited_to_the_open_sessions_it_answers_their_devices_only() {
         support::next_state(&mut events).await,
         SessionState::Connected
     );
-    assert_eq!(manager.device_hosts(), vec!["127.0.0.1".to_string()]);
-    tokio::time::sleep(PEERS_REFRESH + Duration::from_millis(500)).await;
+    (id, events)
+}
+
+fn loopback() -> IpAddr {
+    "127.0.0.1".parse().unwrap()
+}
+
+/// The device of a session reached straight is answered at the address
+/// its socket is connected to, not at what its name resolves to here
+/// (#352): `localhost` may stand for `::1` too, which is not answered.
+#[tokio::test]
+async fn limited_to_the_open_sessions_it_answers_their_devices_only() {
+    let folder = folder();
+    fs::write(folder.served.join("image.bin"), b"image").unwrap();
+    let manager = support::manager();
+    let server = start(options(&folder, open_sessions(&manager))).await;
+    assert!(server.status().peers_follow_sessions);
+    assert_eq!(server.status().peers, Some(vec![]));
+
+    // No session: 127.0.0.1 is not answered.
+    let failure = tftp::get(server.address(), "image.bin").await.unwrap_err();
+    assert_eq!(failure, Failure::NoReply);
+
+    // A session to a device on 127.0.0.1, by name, opens: it is answered
+    // at once.
+    let device = TestTelnetServer::start().await;
+    let mut target = device.target();
+    target.host = "localhost".into();
+    let (id, _events) = connected(&manager, SessionTarget::Telnet(target)).await;
     assert_eq!(
-        server.status().peers,
-        Some(vec!["127.0.0.1".parse::<IpAddr>().unwrap()])
+        manager.session_devices(),
+        vec![SessionDevice {
+            host: "localhost".into(),
+            reach: DeviceReach::Direct {
+                address: loopback()
+            },
+        }]
     );
+    assert_eq!(server.status().peers, Some(vec![loopback()]));
     assert_eq!(
         tftp::get(server.address(), "image.bin").await.unwrap(),
         b"image"
@@ -503,6 +532,105 @@ async fn limited_to_the_open_sessions_it_answers_their_devices_only() {
     }
     let failure = tftp::get(server.address(), "image.bin").await.unwrap_err();
     assert_eq!(failure, Failure::NoReply);
+}
+
+/// An SSH session reached straight gives its socket's address too.
+#[tokio::test]
+async fn an_ssh_session_reached_straight_is_answered() {
+    let folder = folder();
+    fs::write(folder.served.join("image.bin"), b"image").unwrap();
+    let device = TestSshServer::start().await;
+    let manager = support::manager();
+    let _session = connected(&manager, SessionTarget::Ssh(device.target())).await;
+    assert_eq!(manager.device_addresses(), vec![loopback()]);
+    let server = start(options(&folder, open_sessions(&manager))).await;
+    assert_eq!(
+        tftp::get(server.address(), "image.bin").await.unwrap(),
+        b"image"
+    );
+}
+
+fn bastion(server: &TestSshServer) -> JumpHost {
+    let target = server.target();
+    JumpHost {
+        name: "bastion".into(),
+        host: target.host,
+        port: target.port,
+        username: target.username,
+        auth: target.auth,
+        legacy_crypto: false,
+        connect_timeout: target.connect_timeout,
+    }
+}
+
+/// A session through a jump host or a proxy allows nothing by itself
+/// (#352): what its device sends from is not known here, and the address
+/// it was given may be another machine's on this network. An address the
+/// user typed is answered.
+#[tokio::test]
+async fn sessions_through_a_jump_host_or_a_proxy_allow_nothing_by_themselves() {
+    let folder = folder();
+    fs::write(folder.served.join("image.bin"), b"image").unwrap();
+    let manager = support::manager();
+    let jump = TestSshServer::start().await;
+
+    // Telnet and SSH through the jump host, to devices on 127.0.0.1.
+    let telnet = TestTelnetServer::start().await;
+    let mut target = telnet.target();
+    target.jump_hosts = vec![bastion(&jump)];
+    let _telnet = connected(&manager, SessionTarget::Telnet(target)).await;
+    let ssh = TestSshServer::start().await;
+    let target = SshTarget {
+        jump_hosts: vec![bastion(&jump)],
+        ..ssh.target()
+    };
+    let _ssh = connected(&manager, SessionTarget::Ssh(target)).await;
+    assert_eq!(jump.forwarded(), 2);
+
+    // Telnet through a SOCKS5 proxy, to a device on 127.0.0.1.
+    let proxied = TestTelnetServer::start().await;
+    let proxy = TestProxy::socks5().await;
+    let mut target = proxied.target();
+    target.proxy = Some(Proxy::new(ProxyAddress {
+        kind: ProxyKind::Socks5,
+        host: "127.0.0.1".into(),
+        port: proxy.port(),
+    }));
+    let _proxied = connected(&manager, SessionTarget::Telnet(target)).await;
+    assert_eq!(proxy.connections(), 1);
+
+    let reaches: Vec<DeviceReach> = manager
+        .session_devices()
+        .into_iter()
+        .map(|device| device.reach)
+        .collect();
+    assert_eq!(
+        reaches,
+        vec![DeviceReach::JumpHost, DeviceReach::Proxy],
+        "{:?}",
+        manager.session_devices()
+    );
+    assert!(manager.device_addresses().is_empty());
+
+    let server = start(options(&folder, open_sessions(&manager))).await;
+    assert_eq!(server.status().peers, Some(vec![]));
+    assert_eq!(
+        tftp::get(server.address(), "image.bin").await.unwrap_err(),
+        Failure::NoReply
+    );
+    server.stop().await;
+
+    // The address the user typed for them.
+    let typed = Peers::OpenSessions {
+        sessions: manager.clone(),
+        also: vec![loopback()],
+    };
+    let server = start(options(&folder, typed)).await;
+    assert_eq!(server.status().peers, Some(vec![loopback()]));
+    assert_eq!(
+        tftp::get(server.address(), "image.bin").await.unwrap(),
+        b"image"
+    );
 }
 
 #[tokio::test]
@@ -588,7 +716,7 @@ async fn a_device_that_stops_answering_is_given_up_and_its_upload_removed() {
     options.allow_write = true;
     let server = start(options).await;
 
-    // A fetch whose first block is never acknowledged.
+    // A fetch whose options and first block are acknowledged, and no more.
     let reader = tftp::device().await;
     reader
         .send_to(
@@ -597,8 +725,12 @@ async fn a_device_that_stops_answering_is_given_up_and_its_upload_removed() {
         )
         .await
         .unwrap();
-    let (oack, _) = tftp::receive(&reader, tftp::WAIT).await.unwrap();
+    let (oack, port) = tftp::receive(&reader, tftp::WAIT).await.unwrap();
     assert_eq!(&oack[..2], &[0, 6]);
+    reader.send_to(&[0, 4, 0, 0], port).await.unwrap();
+    let (first, _) = tftp::receive(&reader, tftp::WAIT).await.unwrap();
+    assert_eq!(&first[..4], &[0, 3, 0, 1]);
+    reader.send_to(&[0, 4, 0, 1], port).await.unwrap();
 
     // An upload that sends one full block and no more.
     let writer = tftp::device().await;
@@ -631,35 +763,145 @@ async fn a_device_that_stops_answering_is_given_up_and_its_upload_removed() {
     assert_eq!(server.status().transfers, 0);
 }
 
+/// A request nobody answers (its address forged) holds its place for
+/// [`FIRST_ANSWER_WAIT`] at most, whatever its `timeout`, and is sent its
+/// first packet a few times only (#352).
+#[tokio::test]
+async fn a_request_never_answered_is_given_up_soon() {
+    let folder = folder();
+    fs::write(folder.served.join("image.bin"), content(8192 * 4)).unwrap();
+    let server = start(options(&folder, Peers::Any)).await;
+    let forged = tftp::device().await;
+    let started = Instant::now();
+    forged
+        .send_to(
+            &tftp::request(1, "image.bin", &[("timeout", "10"), ("blksize", "8192")]),
+            server.address(),
+        )
+        .await
+        .unwrap();
+    let mut sent = 0;
+    while tftp::receive(&forged, Duration::from_millis(1500))
+        .await
+        .is_some()
+    {
+        sent += 1;
+    }
+    let failed = settled(&server, "image.bin").await;
+    assert!(
+        matches!(&failed, TftpOutcome::Failed { reason, .. } if reason.contains("no answer within")),
+        "{failed:?}"
+    );
+    assert!(
+        started.elapsed() < FIRST_ANSWER_WAIT + Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!((1..=3).contains(&sent), "sent {sent} times");
+    assert_eq!(server.status().transfers, 0);
+}
+
+/// Forged requests from a device's address, which nobody answers, never
+/// keep the device out (#352): each replaces the one before, and the
+/// device's own request replaces the last.
+#[tokio::test]
+async fn forged_requests_leave_the_real_device_served() {
+    let folder = folder();
+    fs::write(folder.served.join("image.bin"), content(4096)).unwrap();
+    let server = start(options(&folder, Peers::Any)).await;
+
+    let mut forged = Vec::new();
+    for _ in 0..MAX_TRANSFERS_PER_ADDRESS * 2 {
+        let socket = tftp::device().await;
+        socket
+            .send_to(
+                &tftp::request(1, "image.bin", &[("timeout", "10")]),
+                server.address(),
+            )
+            .await
+            .unwrap();
+        forged.push(socket);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // One unanswered transfer from the address at a time.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        server.status().transfers <= 1,
+        "{}",
+        server.status().transfers
+    );
+
+    assert_eq!(
+        tftp::get(server.address(), "image.bin").await,
+        Ok(content(4096))
+    );
+    let replaced = server
+        .status()
+        .log
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.outcome, TftpOutcome::Failed { reason, .. } if reason.contains("replaced"))
+        })
+        .count();
+    assert_eq!(replaced, forged.len());
+    assert!(!server.status().log.iter().any(
+        |entry| matches!(&entry.outcome, TftpOutcome::Refused { reason } if reason.contains("busy"))
+    ));
+    server.stop().await;
+}
+
+/// The same request again from the device's port, while it is not
+/// answered yet, is the device asking again: the transfer goes on.
+#[tokio::test]
+async fn a_request_sent_again_is_not_a_second_transfer() {
+    let folder = folder();
+    fs::write(folder.served.join("image.bin"), b"image").unwrap();
+    let server = start(options(&folder, Peers::Any)).await;
+    let device = tftp::device().await;
+    let request = tftp::request(1, "image.bin", &[]);
+    device.send_to(&request, server.address()).await.unwrap();
+    let (first, port) = tftp::receive(&device, tftp::WAIT).await.unwrap();
+    assert_eq!(&first[..4], &[0, 3, 0, 1]);
+    device.send_to(&request, server.address()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    device.send_to(&[0, 4, 0, 1], port).await.unwrap();
+    assert_eq!(
+        settled(&server, "image.bin").await,
+        TftpOutcome::Sent { bytes: 5 }
+    );
+    let lines = server
+        .status()
+        .log
+        .iter()
+        .filter(|entry| entry.file == "image.bin")
+        .count();
+    assert_eq!(lines, 1);
+}
+
+/// Transfers the device has answered count towards its cap.
 #[tokio::test]
 async fn transfers_at_once_from_one_address_are_capped() {
     let folder = folder();
     fs::write(folder.served.join("image.bin"), content(4096)).unwrap();
     let server = start(options(&folder, Peers::Any)).await;
 
-    // Requests whose first block is never acknowledged hold their slot.
+    // Each acknowledges its first block, then waits.
     let mut devices = Vec::new();
-    for _ in 0..MAX_TRANSFERS_PER_ADDRESS + 2 {
+    for _ in 0..MAX_TRANSFERS_PER_ADDRESS {
         let device = tftp::device().await;
         device
             .send_to(&tftp::request(1, "image.bin", &[]), server.address())
             .await
             .unwrap();
+        let (packet, port) = tftp::receive(&device, tftp::WAIT).await.unwrap();
+        assert_eq!(&packet[..4], &[0, 3, 0, 1]);
+        device.send_to(&[0, 4, 0, 1], port).await.unwrap();
+        let (packet, _) = tftp::receive(&device, tftp::WAIT).await.unwrap();
+        assert_eq!(&packet[..4], &[0, 3, 0, 2]);
         devices.push(device);
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let mut busy = 0;
-    let mut served = 0;
-    for device in &devices {
-        let (packet, _) = tftp::receive(device, tftp::WAIT).await.unwrap();
-        match packet[1] {
-            3 => served += 1,
-            5 => busy += 1,
-            other => panic!("opcode {other}"),
-        }
-    }
-    assert_eq!(served, MAX_TRANSFERS_PER_ADDRESS);
-    assert_eq!(busy, 2);
+    let failure = tftp::get(server.address(), "image.bin").await.unwrap_err();
+    assert_eq!(failure.code(), Some(0), "{failure:?}");
     assert!(server.status().log.iter().any(
         |entry| matches!(&entry.outcome, TftpOutcome::Refused { reason } if reason.contains("busy"))
     ));

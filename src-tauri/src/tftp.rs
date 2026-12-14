@@ -16,8 +16,8 @@ use enodix_core::serve::tftp::{
     TftpOptions, TftpServer, TftpStatus, DEFAULT_MAX_TOTAL_UPLOAD, DEFAULT_MAX_UPLOAD,
     DEFAULT_MAX_UPLOAD_FILES, DEFAULT_PORT, DEFAULT_TIME_LIMIT, MAX_TIME_LIMIT,
 };
-use enodix_core::serve::{address_facing, machine_addresses, resolve_host, Peers};
-use enodix_core::session::SessionManager;
+use enodix_core::serve::{address_facing, machine_addresses, Peers};
+use enodix_core::session::{DeviceReach, SessionDevice, SessionManager};
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 use tokio::sync::Mutex;
@@ -56,8 +56,9 @@ pub struct TftpOffer {
     /// The one to choose first: the address facing an open session's
     /// device, else the first that is not loopback.
     suggested: Option<IpAddr>,
-    /// The open sessions' devices (addresses or names).
-    devices: Vec<String>,
+    /// The open sessions' devices, and how each is reached: only those
+    /// reached straight are answered by themselves (#352).
+    devices: Vec<SessionDevice>,
     port: u16,
     minutes: u64,
     max_minutes: u64,
@@ -67,17 +68,15 @@ pub struct TftpOffer {
 }
 
 /// The machine's addresses, the one facing the open sessions' devices
-/// first.
+/// first. No name is looked up: only the addresses the sessions reached
+/// straight are known (#352).
 #[tauri::command]
 pub async fn tftp_offer(manager: State<'_, SessionManager>) -> Result<TftpOffer, String> {
-    let devices = manager.device_hosts();
+    let devices = manager.session_devices();
     let mut facing = Vec::new();
-    for host in &devices {
-        let found = tokio::time::timeout(Duration::from_secs(2), resolve_host(host))
-            .await
-            .unwrap_or_default();
-        for device in found {
-            if let Some(local) = address_facing(device) {
+    for device in &devices {
+        if let DeviceReach::Direct { address } = device.reach {
+            if let Some(local) = address_facing(address) {
                 if !facing.contains(&local) {
                     facing.push(local);
                 }
@@ -127,7 +126,8 @@ pub async fn tftp_offer(manager: State<'_, SessionManager>) -> Result<TftpOffer,
 }
 
 /// Starts the server, unless one runs. `any_address`: answer every
-/// address, not only the open sessions' devices.
+/// address, not only the open sessions' devices; else also `also`, the
+/// addresses the user typed (#352).
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn tftp_start(
@@ -140,16 +140,18 @@ pub async fn tftp_start(
     minutes: u64,
     allow_write: bool,
     any_address: bool,
+    also: Option<Vec<String>>,
 ) -> Result<TftpStatus, String> {
     if minutes == 0 {
         return Err("the time limit must be at least a minute".into());
     }
-    // The open sessions' names resolved before the lock: a slow name
-    // holds up no other command.
     let peers = if any_address {
         Peers::Any
     } else {
-        Peers::OpenSessions(manager.inner().clone()).resolve().await
+        Peers::OpenSessions {
+            sessions: manager.inner().clone(),
+            also: typed_addresses(also.unwrap_or_default())?,
+        }
     };
     // Held until the new server is in place: a second start waits, then
     // finds it running.
@@ -170,6 +172,22 @@ pub async fn tftp_start(
     drop(slot);
     tauri::async_runtime::spawn(tell_windows(app, server));
     Ok(status)
+}
+
+/// The addresses the user typed, each an IP address (no name: nothing is
+/// looked up).
+fn typed_addresses(typed: Vec<String>) -> Result<Vec<IpAddr>, String> {
+    typed
+        .iter()
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            text.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .map_err(|_| format!("{text} is not an IP address"))
+        })
+        .collect()
 }
 
 /// Tells the windows of every change of `server`, until it has stopped.

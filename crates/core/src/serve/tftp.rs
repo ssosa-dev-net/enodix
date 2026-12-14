@@ -35,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tokio::net::UdpSocket;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{oneshot, watch, Notify, Semaphore};
 use tokio::task::JoinSet;
 
 use super::names::{self, NameRefusal};
@@ -109,6 +109,30 @@ pub const DEFAULT_MAX_UPLOAD_FILES: u32 = 200;
 /// refused before its file is made if the disk has less than its size
 /// (announced, or the largest allowed) and this.
 pub const FREE_SPACE_MARGIN: u64 = 16 * 1024 * 1024;
+
+/// How often the server looks at the wall clock: its time limit ends by
+/// it too, and a jump of it (the computer slept) stops the server (#352).
+const CLOCK_CHECK: Duration = Duration::from_secs(1);
+
+/// How far the clocks may drift apart between two looks before the
+/// computer counts as having slept (or its clock as changed).
+pub const CLOCK_JUMP: Duration = Duration::from_secs(15);
+
+/// Before the device has answered anything, a transfer waits at most this
+/// for its answer, whatever the request's `timeout`: a request with a
+/// forged address, which nobody answers, holds its place no longer (#352).
+pub const FIRST_ANSWER_WAIT: Duration = Duration::from_secs(3);
+
+/// The wait before sending again while no answer came yet.
+const FIRST_ANSWER_RETRY: Duration = Duration::from_secs(1);
+
+/// How long a newer request from an address waits for the unanswered
+/// transfer it replaces to end.
+const REPLACED_WAIT: Duration = Duration::from_millis(500);
+
+/// Why a transfer a newer request replaced ended.
+const REPLACED: &str =
+    "a newer request from the same address replaced it before the device answered";
 
 /// How many times a packet is sent again before the transfer is given up.
 pub const RETRIES: u32 = 5;
@@ -249,6 +273,9 @@ pub enum TftpEnd {
     Stopped,
     /// Its socket failed.
     Failed,
+    /// The computer slept (or its clock jumped): it does not listen on
+    /// after a resume, maybe on another network (#352).
+    Slept,
 }
 
 /// A server's state, for the window.
@@ -321,6 +348,9 @@ struct State {
     ended: Option<TftpEnd>,
     transfers: usize,
     per_address: HashMap<IpAddr, usize>,
+    /// Each address's transfer the device has not answered yet: one at
+    /// most (#352).
+    unanswered: HashMap<IpAddr, Unanswered>,
     dropped: u64,
     not_allowed: u64,
     /// When a request from an address not allowed was last logged.
@@ -358,7 +388,7 @@ impl TftpServer {
                 reason: error.to_string(),
             })?;
         let time_limit = options.time_limit.min(MAX_TIME_LIMIT);
-        let peers = AllowedPeers::new(options.peers).await;
+        let peers = AllowedPeers::new(options.peers);
         let started_at = now_millis();
         let shared = Arc::new(Shared {
             root,
@@ -527,6 +557,61 @@ impl Shared {
     }
 }
 
+/// A transfer the device has not answered yet.
+struct Unanswered {
+    /// Its log line.
+    id: u64,
+    /// The device's port it answers.
+    port: u16,
+    replace: Arc<Replace>,
+    /// Resolves once it has ended and given back its places.
+    ended: oneshot::Receiver<()>,
+}
+
+/// Between a transfer not answered yet and a newer request from its
+/// address.
+#[derive(Default)]
+struct Replace {
+    /// It has sent its first packet and waits for the device.
+    waiting: std::sync::atomic::AtomicBool,
+    /// A newer request replaces it.
+    replaced: std::sync::atomic::AtomicBool,
+    notify: Notify,
+}
+
+impl Replace {
+    fn replace(&self) {
+        self.replaced.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+
+    fn replaced(&self) -> bool {
+        self.replaced.load(Ordering::Acquire)
+    }
+}
+
+/// A transfer's entry in [`State::unanswered`], removed as the device
+/// first answers or the transfer ends.
+struct Pending {
+    shared: Arc<Shared>,
+    address: IpAddr,
+    id: u64,
+    replace: Arc<Replace>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        if state
+            .unanswered
+            .get(&self.address)
+            .is_some_and(|pending| pending.id == self.id)
+        {
+            state.unanswered.remove(&self.address);
+        }
+    }
+}
+
 /// Counts requests, for the limits on how fast they may come.
 struct Rates {
     per_address: HashMap<IpAddr, (Instant, u32)>,
@@ -599,27 +684,42 @@ async fn serve(
     // Room for any datagram, so that one too long is read whole and
     // refused rather than failing the receive (as Windows does).
     let mut buffer = vec![0u8; 65_536];
-    if shared.peers.follows_sessions() {
-        // Apart from the loop: a name may take a while to resolve.
-        let shared = shared.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(PEERS_REFRESH).await;
-                if shared.lock().ended.is_some() {
-                    break;
-                }
-                if shared.peers.refresh().await {
-                    shared.changed();
-                }
-            }
-        });
-    }
+    // The windows are told when the open sessions' addresses change.
+    let mut peers_refresh = tokio::time::interval(PEERS_REFRESH);
+    peers_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let follows_sessions = shared.peers.follows_sessions();
     let time_up = tokio::time::sleep_until(deadline.into());
     tokio::pin!(time_up);
+    // The wall clock too: the monotonic one stands still while the
+    // computer sleeps on some systems (#352).
+    let mut clock = tokio::time::interval(CLOCK_CHECK);
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_check = (Instant::now(), SystemTime::now());
     let mut errors_in_a_row = 0u32;
     let end = loop {
         tokio::select! {
             _ = &mut time_up => break TftpEnd::TimeUp,
+            _ = clock.tick() => {
+                let now = (Instant::now(), SystemTime::now());
+                let slept = clock_jumped(
+                    now.0.duration_since(last_check.0),
+                    now.1
+                        .duration_since(last_check.1)
+                        .map_err(|back| back.duration()),
+                );
+                last_check = now;
+                if slept {
+                    break TftpEnd::Slept;
+                }
+                if now_millis() >= shared.stops_at {
+                    break TftpEnd::TimeUp;
+                }
+            }
+            _ = peers_refresh.tick(), if follows_sessions => {
+                if shared.peers.refresh() {
+                    shared.changed();
+                }
+            }
             changed = stop.changed() => {
                 let asked = *stop.borrow();
                 if changed.is_err() || asked.is_some() {
@@ -636,11 +736,15 @@ async fn serve(
                             &buffer[..length], peer, &stop,
                         ).await;
                     }
+                    // A reply's port that was closed, or a host that
+                    // cannot be reached (ICMP, which Windows reports on
+                    // the next receive): about a device, never the
+                    // server's own socket failing (#352).
+                    Err(error) if reported_by_icmp(&error) => {}
                     Err(_) => {
-                        // A reply's port that was closed (Windows reports
-                        // it on the next receive), a packet too large:
-                        // nothing to do but go on, a little later if it
-                        // keeps happening.
+                        // A packet too large, or another failure: nothing
+                        // to do but go on, a little later if it keeps
+                        // happening.
                         errors_in_a_row += 1;
                         if errors_in_a_row > 100 {
                             break TftpEnd::Failed;
@@ -664,6 +768,34 @@ async fn serve(
     while transfers.join_next().await.is_some() {}
     shared.changed();
     let _ = ended.send(true);
+}
+
+/// Whether a receive failed for an ICMP message about a packet sent (a
+/// port closed, a host or network unreachable): about a device, not the
+/// server's socket (#352).
+fn reported_by_icmp(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+    )
+}
+
+/// Whether, between two looks [`CLOCK_CHECK`] apart, the computer slept or
+/// its clock jumped: the monotonic clock went on much longer than the
+/// check (the timer could not fire: asleep, where it counts sleep), or
+/// the wall clock moved much further than it, or back (where the
+/// monotonic one stands still during sleep). `wall`: how far the wall
+/// clock went on, or `Err` how far back.
+fn clock_jumped(monotonic: Duration, wall: Result<Duration, Duration>) -> bool {
+    let late = monotonic > CLOCK_CHECK + CLOCK_JUMP;
+    match wall {
+        Ok(wall) => late || wall > monotonic + CLOCK_JUMP,
+        Err(back) => late || back > CLOCK_JUMP,
+    }
 }
 
 /// A request read from the server's port.
@@ -777,6 +909,28 @@ async fn take_request(
         let _ = socket.send_to(&packet, peer).await;
         return;
     }
+    // One unanswered transfer per address (#352): a request again from
+    // the port a transfer waits on is the device asking again, which the
+    // transfer answers; any other request replaces it (a device that gave
+    // up and asked again, or a forged request the device never answers),
+    // so forged requests never keep the device out.
+    let replaced = {
+        let mut state = shared.lock();
+        match state.unanswered.get(&address) {
+            Some(pending)
+                if pending.port == peer.port()
+                    && pending.replace.waiting.load(Ordering::Acquire) =>
+            {
+                return
+            }
+            Some(_) => state.unanswered.remove(&address),
+            None => None,
+        }
+    };
+    if let Some(replaced) = replaced {
+        replaced.replace.replace();
+        let _ = tokio::time::timeout(REPLACED_WAIT, replaced.ended).await;
+    }
     let per_address_full = || {
         shared
             .lock()
@@ -819,6 +973,23 @@ async fn take_request(
         &request.file,
         TftpOutcome::InProgress { bytes: 0 },
     );
+    let replace = Arc::new(Replace::default());
+    let (ended_tx, ended_rx) = oneshot::channel();
+    shared.lock().unanswered.insert(
+        address,
+        Unanswered {
+            id,
+            port: peer.port(),
+            replace: replace.clone(),
+            ended: ended_rx,
+        },
+    );
+    let pending = Pending {
+        shared: shared.clone(),
+        address,
+        id,
+        replace,
+    };
     let shared = shared.clone();
     let stop = stop.clone();
     let local = SocketAddr::new(shared.address.ip(), 0);
@@ -827,11 +998,13 @@ async fn take_request(
         address,
     };
     transfers.spawn(async move {
-        let outcome = transfer(&shared, local, peer, &request, id, stop, slot).await;
+        let outcome = transfer(&shared, local, peer, &request, id, stop, slot, pending).await;
         shared.update(id, outcome);
         shared.lock().transfers -= 1;
         drop(permit);
         shared.changed();
+        // A request that replaces this one goes on now.
+        drop(ended_tx);
     });
 }
 
@@ -937,6 +1110,7 @@ fn parse_request(packet: &[u8]) -> Result<Request, &'static str> {
 }
 
 /// Carries one transfer on a port of its own; how it ended.
+#[allow(clippy::too_many_arguments)]
 async fn transfer(
     shared: &Arc<Shared>,
     local: SocketAddr,
@@ -945,6 +1119,7 @@ async fn transfer(
     id: u64,
     stop: watch::Receiver<Option<TftpEnd>>,
     slot: AddressSlot,
+    pending: Pending,
 ) -> TftpOutcome {
     let socket = match UdpSocket::bind(local).await {
         Ok(socket) => socket,
@@ -972,6 +1147,8 @@ async fn transfer(
         ended: shared.clone(),
         deadline: Instant::now() + MAX_TRANSFER_TIME,
         slot: Some(slot),
+        first_answer_by: Some(Instant::now() + FIRST_ANSWER_WAIT),
+        pending: Some(pending),
     };
     match request.operation {
         TftpOperation::Read => send_file(shared, &mut link, request, id).await,
@@ -993,6 +1170,10 @@ struct Link {
     deadline: Instant,
     /// Its place among its address's transfers, while the device has one.
     slot: Option<AddressSlot>,
+    /// Until the device first answers: when it is given up (#352).
+    first_answer_by: Option<Instant>,
+    /// Until the device first answers: its entry among the unanswered.
+    pending: Option<Pending>,
 }
 
 /// What came back while waiting.
@@ -1001,6 +1182,9 @@ enum Heard {
     TimedOut,
     /// The server stopped.
     Stopped,
+    /// A newer request from the device's address replaced it before the
+    /// device answered.
+    Replaced,
     /// The device's port is closed, or another failure of the socket.
     Gone(String),
 }
@@ -1032,8 +1216,17 @@ impl Link {
         let period = Duration::from_millis(200);
         let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         let until = tokio::time::Instant::now() + wait;
+        let replace = self.pending.as_ref().map(|pending| pending.replace.clone());
+        let replaced = async {
+            match &replace {
+                Some(replace) => replace.notify.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(replaced);
         loop {
             tokio::select! {
+                () = &mut replaced => return Heard::Replaced,
                 received = self.socket.recv(buffer) => {
                     return match received {
                         Ok(length) => Heard::Packet(buffer[..length].to_vec()),
@@ -1071,13 +1264,35 @@ impl Link {
                     MAX_TRANSFER_TIME.as_secs() / 60
                 ));
             }
+            let mut until = (Instant::now() + self.timeout).min(self.deadline);
+            if let Some(by) = self.first_answer_by {
+                // Not answered yet: sent again sooner, and given up soon.
+                if Instant::now() >= by {
+                    return Err(format!(
+                        "no answer within {} seconds (the request may not have come from \
+                         the device)",
+                        FIRST_ANSWER_WAIT.as_secs()
+                    ));
+                }
+                until = (Instant::now() + self.timeout.min(FIRST_ANSWER_RETRY)).min(by);
+            }
+            let pending = self.pending.as_ref().map(|pending| pending.replace.clone());
+            if pending.as_ref().is_some_and(|replace| replace.replaced()) {
+                return Err(REPLACED.into());
+            }
             self.send(packet).await?;
-            let until = (Instant::now() + self.timeout).min(self.deadline);
+            if let Some(replace) = pending {
+                replace.waiting.store(true, Ordering::Release);
+            }
             loop {
                 let left = until.saturating_duration_since(Instant::now());
                 match self.hear(left, buffer).await {
                     Heard::Packet(reply) => match accept(&reply) {
-                        Answer::Take(value) => return Ok(value),
+                        Answer::Take(value) => {
+                            self.first_answer_by = None;
+                            self.pending = None;
+                            return Ok(value);
+                        }
                         Answer::Ignore => continue,
                         Answer::Fail(reason) => return Err(reason),
                     },
@@ -1088,6 +1303,7 @@ impl Link {
                             .await;
                         return Err("the server stopped".into());
                     }
+                    Heard::Replaced => return Err(REPLACED.into()),
                     Heard::Gone(reason) => return Err(format!("the device went away ({reason})")),
                 }
             }
@@ -1536,4 +1752,47 @@ fn now_millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_suspend_or_a_clock_change_counts_as_a_jump() {
+        // Clocks in step, a timer a little late: no jump.
+        assert!(!clock_jumped(SECOND, Ok(SECOND)));
+        assert!(!clock_jumped(3 * SECOND, Ok(3 * SECOND)));
+        assert!(!clock_jumped(SECOND, Err(Duration::from_millis(5))));
+        // Linux and macOS: the monotonic clock stood still while the wall
+        // clock went on (20 minutes asleep).
+        assert!(clock_jumped(SECOND, Ok(20 * 60 * SECOND)));
+        // Where the monotonic clock counts the sleep: the timer fired that
+        // much late.
+        assert!(clock_jumped(20 * 60 * SECOND, Ok(20 * 60 * SECOND)));
+        // The wall clock set back.
+        assert!(clock_jumped(SECOND, Err(60 * SECOND)));
+    }
+
+    #[test]
+    fn icmp_errors_are_told_apart_from_the_sockets_own() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkUnreachable,
+        ] {
+            assert!(reported_by_icmp(&Error::from(kind)), "{kind:?}");
+        }
+        for kind in [
+            ErrorKind::Other,
+            ErrorKind::InvalidInput,
+            ErrorKind::NotConnected,
+        ] {
+            assert!(!reported_by_icmp(&Error::from(kind)), "{kind:?}");
+        }
+    }
 }

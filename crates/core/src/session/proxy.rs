@@ -346,6 +346,17 @@ impl Carried {
         }
     }
 
+    /// The address the device is reached at, when [`open`] connected
+    /// straight to it (no `proxy`): its socket's peer, never a name
+    /// looked up again (#352). `None` through a proxy or a proxy command,
+    /// whose address is not the device's.
+    pub(super) fn device_address(&self, proxy: Option<&Proxy>) -> Option<std::net::IpAddr> {
+        match (self, proxy) {
+            (Self::Tcp(socket), None) => socket.peer_addr().ok().map(|peer| peer.ip()),
+            _ => None,
+        }
+    }
+
     pub(super) fn boxed(self) -> super::tls::BoxedStream {
         match self {
             Self::Tcp(socket) => Box::new(socket),
