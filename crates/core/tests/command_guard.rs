@@ -892,3 +892,56 @@ fn a_host_without_a_built_in_platform_gets_every_platforms_erase_format_reload_a
         Some("era[se] /all")
     );
 }
+
+// #375 review: a line with control characters in it is read the ways a
+// device may take them, and never fewer ways than before: every shipped
+// command, from its shortest form, is still caught with vertical tabs or
+// form feeds between its words (blanks to `split_whitespace`), with a
+// control character before it, after it, or in place of a blank, and with
+// a line kill before it.
+#[test]
+fn every_shipped_command_is_still_caught_with_control_characters_around_it() {
+    let listed = built_in_platforms();
+    let mut lists = vec![(None, EVERYWHERE)];
+    lists.extend(
+        BUILT_IN_PLATFORMS
+            .iter()
+            .map(|platform| (Some(platform.name), platform.guarded_commands)),
+    );
+    for (platform, commands) in lists {
+        let guard = CommandGuard::for_platform(platform, &listed);
+        for command in commands.iter().copied() {
+            let line = shortest_line(command);
+            let mut variants = vec![
+                line.replace(' ', "\x0b"),
+                line.replace(' ', "\x0c"),
+                line.replace(' ', " \x0b"),
+                line.replace(' ', "\x01"),
+                format!("\x15{line}"),
+                format!("junk\x15{line}"),
+                format!("show ver\x03{line}"),
+                format!("\x1b{line}"),
+                format!("{line}\x0f"),
+                format!("{line}\x1a"),
+                format!("{line} \x0b"),
+            ];
+            if line.ends_with(char::is_alphabetic) {
+                variants.push(format!("{line}x\x08"));
+            }
+            for variant in variants {
+                // What matched on the raw line before still does.
+                let before = guard.matching(&variant).is_some();
+                let hits = guard.check([variant.as_str()]);
+                assert!(
+                    !hits.is_empty(),
+                    "{platform:?}: {variant:?} (raw match before: {before})"
+                );
+                assert!(
+                    !hits[0].line.chars().any(char::is_control),
+                    "{platform:?}: {:?}",
+                    hits[0].line
+                );
+            }
+        }
+    }
+}

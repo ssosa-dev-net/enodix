@@ -386,9 +386,15 @@ impl CommandGuard {
                 let (read, command) = readings(line)
                     .into_iter()
                     .find_map(|read| Some((read.clone(), self.matching(&read)?)))?;
+                // Named with no control character in it (the raw line may
+                // be the reading that matched).
+                let named: String = read
+                    .chars()
+                    .map(|c| if crate::paste::is_control(c) { ' ' } else { c })
+                    .collect();
                 Some(GuardHit {
                     number: index + 1,
-                    line: read.trim().to_string(),
+                    line: named.trim().to_string(),
                     command: command.command.clone(),
                     source: command.source,
                 })
@@ -402,6 +408,8 @@ impl CommandGuard {
 /// line could take them, so that the guard sees what runs whichever way
 /// the device edits the line:
 ///
+/// - as it is (vertical tab and form feed separate words, as blanks do);
+/// - each control character as a blank;
 /// - edited: `^U` and `^C` drop what came before them (kill the line,
 ///   abandon it), `^H` and DEL rub out a character, `^W` a word, Escape
 ///   goes with the character after it (a meta key), any other control
@@ -445,7 +453,14 @@ fn readings(line: &str) -> Vec<String> {
             c => edited.push(c),
         }
     }
-    let mut readings = vec![edited, line.chars().filter(|&c| !control(c)).collect()];
+    let mut readings = vec![
+        line.to_string(),
+        line.chars()
+            .map(|c| if control(c) { ' ' } else { c })
+            .collect(),
+        edited,
+        line.chars().filter(|&c| !control(c)).collect(),
+    ];
     for (at, c) in line.char_indices() {
         if control(c) {
             let rest: String = line[at + c.len_utf8()..]
@@ -455,7 +470,8 @@ fn readings(line: &str) -> Vec<String> {
             readings.push(rest);
         }
     }
-    readings.dedup();
+    let mut seen = std::collections::HashSet::new();
+    readings.retain(|reading| seen.insert(reading.clone()));
     readings
 }
 

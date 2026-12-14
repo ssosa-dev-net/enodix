@@ -401,17 +401,19 @@ describe("a mapped key's line in the group (#374, #375, #376)", () => {
     ).toEqual(["F5"]);
     expect(questions).toHaveLength(1);
     questions[0].answer(true);
-    expect(await handed).toBe(true);
+    // Handed on, with the token its parts go out with; the tab pasted in
+    // is a member, so its own part comes too.
+    expect(await handed).toEqual({ token: `token-${revision}`, own: true });
     expect(shell.called("group_paste_send")).toHaveLength(1);
   });
 
-  test("says when it was not handed on: cancelled", async () => {
+  test("says when it was not handed on: cancelled (#376)", async () => {
     const { paste, questions } = pastingWindow();
     paste.groupChanged(revision);
     const handed = paste.paste(1, "show clock\n", "F5");
     await settle();
     questions[0].answer(false);
-    expect(await handed).toBe(false);
+    expect(await handed).toBeNull();
     expect(shell.called("group_paste_send")).toEqual([]);
   });
 

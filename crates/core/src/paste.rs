@@ -213,9 +213,10 @@ pub fn plan_guarded_paste(
 
 /// How the text of a key the user mapped (#375) is pasted: as
 /// [`plan_guarded_paste`], but a control character the user wrote in the
-/// mapping (C0, such as `^U` or Escape, and DEL) does not ask by itself, as
-/// the user wrote them as they wrote its Enter. Every other question
-/// stands: production, the line-break and multi-line preferences, the
+/// mapping (C0, such as `^U` or Escape, and DEL) does not ask by itself
+/// outside production, as the user wrote them as they wrote its Enter.
+/// Keypad Enter (`ESC O M`) is a line break like any ([`ENTER`]). Every other
+/// question stands: production, the line-break and multi-line preferences, the
 /// command guard (which reads each line as the device would run it, a
 /// `^U` before `reload` included: [`CommandGuard::check`]), characters
 /// that cannot be seen or reorder text (zero-width, bidirectional, C1),
@@ -240,8 +241,10 @@ fn plan_text(
     let controls = has_controls(text) || has_lone_return(&clean);
     // What asks of the controls: for a mapped key only what the user could
     // not have meant to write in it (or a lone CR, which `as_pasted` never
-    // leaves), and a marker taken out of it.
-    let controls_ask = if mapped_key {
+    // leaves), and a marker taken out of it. Never on production: a C0 key
+    // can run a line there (`^Z` in IOS configuration mode, `^O` in
+    // readline), so every control asks as in any paste (#375 review).
+    let controls_ask = if mapped_key && !safety.always_confirms() {
         text.chars()
             .any(|c| is_control(c) && !written_in_a_mapping(c))
             || has_lone_return(&clean)
@@ -263,10 +266,17 @@ fn plan_text(
         mapped_key,
     };
     plan.unencodable_shown = shown_characters(&plan.unencodable);
+    // Each line as the guard reads it: without its Enter (keypad Enter
+    // would otherwise be read as text). A line sent with its Enter counts;
+    // so does one with a control character in it, which may run it
+    // without one (`^O` in readline, `^Z` in IOS configuration mode).
     plan.guarded = guard
-        .check(plan.lines.iter().map(String::as_str))
+        .check(plan.lines.iter().map(|line| without_enter(line)))
         .into_iter()
-        .filter(|hit| ends_with_break(&plan.lines[hit.number - 1]))
+        .filter(|hit| {
+            let line = &plan.lines[hit.number - 1];
+            ends_with_break(line) || line.chars().any(is_control)
+        })
         .collect();
     let line_break = plan.has_line_break();
     plan.confirm = controls_ask
@@ -288,8 +298,27 @@ fn written_in_a_mapping(character: char) -> bool {
     matches!(character, '\u{0}'..='\u{1f}' | '\u{7f}')
 }
 
+/// What a device takes as Enter (#375): CR LF, keypad Enter in application
+/// mode (`ESC O M`), CR and LF, longest first. The one definition the
+/// keymap ([`crate::keymap::typed_chunks`]), typing ([`is_typing`]) and a
+/// paste's lines ([`paste_lines`]) share.
+pub const ENTER: &[&str] = &["\r\n", "\x1bOM", "\r", "\n"];
+
+/// The Enter `text` begins with, if it begins with one.
+pub(crate) fn enter_at(text: &str) -> Option<&'static str> {
+    ENTER.iter().copied().find(|enter| text.starts_with(enter))
+}
+
 fn ends_with_break(line: &str) -> bool {
-    line.ends_with('\n') || line.ends_with('\r')
+    ENTER.iter().any(|enter| line.ends_with(enter))
+}
+
+/// `line` without the Enter it ends with.
+fn without_enter(line: &str) -> &str {
+    ENTER
+        .iter()
+        .find_map(|enter| line.strip_suffix(enter))
+        .unwrap_or(line)
 }
 
 /// Characters the user cannot see, or that change what they see, which is
@@ -422,22 +451,19 @@ pub fn confirms_steps(safety: &PasteSafety, confirm_multi_line: bool) -> bool {
     confirm_multi_line || safety.always_confirms()
 }
 
-/// `text` split after each line break (`\r\n`, `\n` or a lone `\r`),
-/// keeping the breaks; text after the last break is a line of its own.
+/// `text` split after each Enter ([`ENTER`]: `\r\n`, keypad Enter
+/// `ESC O M`, `\n` or a lone `\r`), keeping the breaks; text after the last
+/// break is a line of its own.
 pub fn paste_lines(text: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut start = 0;
-    let bytes = text.as_bytes();
     let mut index = 0;
-    while index < bytes.len() {
-        let end = match bytes[index] {
-            b'\r' if bytes.get(index + 1) == Some(&b'\n') => index + 2,
-            b'\r' | b'\n' => index + 1,
-            _ => {
-                index += 1;
-                continue;
-            }
+    while index < text.len() {
+        let Some(enter) = enter_at(&text[index..]) else {
+            index += text[index..].chars().next().map_or(1, char::len_utf8);
+            continue;
         };
+        let end = index + enter.len();
         lines.push(text[start..end].to_string());
         start = end;
         index = end;

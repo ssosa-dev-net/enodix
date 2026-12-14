@@ -660,15 +660,17 @@ pub fn is_typing(data: &[u8]) -> bool {
     if data.len() > MAX_TYPED_BYTES {
         return false;
     }
-    if matches!(
-        data,
-        b"\r" | b"\n" | b"\r\n" | b"\x1b\r" | b"\x1b\n" | b"\x1bOM"
-    ) {
+    // One Enter alone ([`super::ENTER`]), CR or LF with an Escape before
+    // it (Alt+Enter).
+    let enter = |bytes: &[u8]| super::ENTER.iter().any(|e| e.as_bytes() == bytes);
+    if enter(data) || (data.first() == Some(&0x1b) && matches!(&data[1..], b"\r" | b"\n")) {
         return true;
     }
     let nel = data.windows(2).any(|pair| pair == [0xc2, 0x85]);
-    let keypad_enter = data.windows(3).any(|three| three == b"\x1bOM");
-    !(nel || keypad_enter || data.iter().any(|byte| matches!(byte, b'\r' | b'\n')))
+    let has_enter = super::ENTER
+        .iter()
+        .any(|e| data.windows(e.len()).any(|part| part == e.as_bytes()));
+    !(nel || has_enter)
 }
 
 /// Whether `data` is one or more old-style (X10) mouse reports, as the

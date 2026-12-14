@@ -473,20 +473,29 @@ connection, so it reconnects by itself; one the device closes does not.
       are: `\n` and `\r\n` reach the device as CR too.
     - A control character you wrote in the mapping (`^U` before the
       command to clear a half-typed line, `^C`, an Escape) does not ask by
-      itself: you wrote it, as you wrote its Enter. The question still
+      itself outside production: you wrote it, as you wrote its Enter. On a
+      production host it asks as in any paste (some keys run the line, such
+      as `^Z` in IOS configuration mode or `^O` in bash). The question still
       comes where it would for the line pasted: on a production host, for
       several lines when you ask for that, and for a command the guard
       knows, which it finds behind `^U`, `^C`, an Escape or a rubbed-out
-      character (`^Ureload\r` names `reload`). Characters you cannot see
-      or that reorder text (zero-width, right-to-left) always ask.
+      character (`^Ureload\r` names `reload`), and on a line with a control
+      character even without an Enter (`reload^Z`). Characters you cannot
+      see or that reorder text (zero-width, right-to-left) always ask.
+      Keypad Enter (`\eOM`) ends a line like `\r`.
     - The line is sent without the bracketed-paste markers, as the key
       would type it, so a command line that turned bracketed paste on
       (bash, vtysh, SR Linux) runs it instead of leaving it on the line.
     - A key you type while a mapped line (or any paste) is still being
-      checked waits and goes after it, so F5 then a quick typed key never
-      reaches the device as the key first. If the paste is not sent (you
-      cancel it, it is refused or stopped), the keys typed behind it are
-      not sent either, and the terminal says so.
+      checked waits and goes right after it, so F5 then a quick typed key
+      never reaches the device as the key first (F5, x, F5 sends the line,
+      x, the line). In the multi-send group it waits for this tab's own
+      lines. If the paste is not sent (you cancel it, it is refused or
+      stopped), the keys typed behind it are not sent either, and the
+      terminal says so. Keys that wait more than a second are said on the
+      terminal; Ctrl+C then cancels the paste they wait for (what of it is
+      not sent yet), as a key does while a paste's bar shows. In the
+      multi-send group Ctrl+C only drops the waiting keys.
   - **A snippet** goes the way the snippet key does (a snippet with steps runs
     its steps, with their checks).
   - **Where it works.** In a connected terminal. A key pressed in a text field
@@ -647,9 +656,11 @@ then.
 
 The guard checks only lines that a paste, a snippet or the command window
 sends, each line whole. A line with control characters in it is read the
-ways the device may take them: `^U` or `^C` clearing what came before,
-backspace or `^?` rubbing out a character, `^W` a word, each character
-dropped. It does not see:
+ways the device may take them: as it is, each one as a blank, `^U` or
+`^C` clearing what came before, backspace or `^?` rubbing out a
+character, `^W` a word, each one dropped. Such a line is checked even
+without an Enter at its end, since some control keys run the line. It
+does not see:
 
 - what you type: keys are yours, and only a paste is checked;
 - a line pasted with no line break: it runs nothing until you press

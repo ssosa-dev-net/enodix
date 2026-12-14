@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import TerminalSession from "./TerminalSession.svelte";
 import { groupView } from "./groupState.svelte";
 import { markRawKey } from "./keyBindings";
+import type { HandedOn } from "./groupPaste";
 import { preferences } from "./preferences.svelte";
 import type { PasteSafety } from "./workspace";
 import plans from "../test/paste-plans.json";
@@ -137,7 +138,10 @@ interface Terminal {
 async function openTab(
   props: {
     groupSize?: number | null;
-    ongrouppaste?: (text: string, key?: string) => Promise<boolean> | void;
+    ongrouppaste?: (
+      text: string,
+      key?: string,
+    ) => Promise<HandedOn | null> | void;
     safety?: PasteSafety;
     shown?: boolean;
     focused?: boolean;
@@ -3415,7 +3419,7 @@ describe("keys typed while a paste is planned (#376)", () => {
     expect(inOrder()).toEqual(["term len 0\r", "show "]);
   });
 
-  test("keys typed behind two pastes wait for both, in order", async () => {
+  test("keys typed behind two pastes each go after the paste before them", async () => {
     const core = slowPlan();
     const tab = await openTab();
     await tab.connect();
@@ -3426,9 +3430,9 @@ describe("keys typed while a paste is planned (#376)", () => {
     tab.terminal.typeKeys(["b"]);
     await settle();
     await core.answer();
-    expect(inOrder()).toEqual(["term len 0\r"]);
+    expect(inOrder()).toEqual(["term len 0\r", "a"]);
     await core.answer();
-    expect(inOrder()).toEqual(["term len 0\r", "show clock\r", "a", "b"]);
+    expect(inOrder()).toEqual(["term len 0\r", "a", "show clock\r", "b"]);
   });
 
   test("a paste cancelled drops the keys held behind it and says so", async () => {
@@ -3464,12 +3468,12 @@ describe("keys typed while a paste is planned (#376)", () => {
     expect(inOrder()).toEqual(["show clock\r", "x"]);
   });
 
-  test("in the group, a key waits until the group's paste is handed on", async () => {
-    let handOn = (_sent: boolean) => {};
+  test("in the group, a key waits until the paste is handed on when the tab gets none of it", async () => {
+    let handOn = (_handed: HandedOn | null) => {};
     const tab = await openTab({
       groupSize: 2,
       ongrouppaste: () =>
-        new Promise<boolean>((resolve) => {
+        new Promise<HandedOn | null>((resolve) => {
           handOn = resolve;
         }),
     });
@@ -3480,9 +3484,121 @@ describe("keys typed while a paste is planned (#376)", () => {
     await settle();
     expect(inOrder()).toEqual([]);
 
-    handOn(true);
+    handOn({ token: "group", own: false });
     await settle();
     expect(inOrder()).toEqual(["x"]);
+  });
+
+  // Review of #376: the tab's own part comes by event, possibly after the
+  // shell answered: its keys wait for that part's lines.
+  test("in the group, a key waits for the tab's own part of the paste", async () => {
+    let handOn = (_handed: HandedOn | null) => {};
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: () =>
+        new Promise<HandedOn | null>((resolve) => {
+          handOn = resolve;
+        }),
+    });
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show clock\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    handOn({ token: "group", own: true });
+    await settle();
+    expect(sent().map((each) => each.text)).toEqual([]);
+
+    await tab.terminal.pasteLines(["show clock\n"], 0, "group", true, true);
+    await settle();
+    expect(sent().map((each) => each.text)).toEqual(["show clock\r", "x"]);
+  });
+
+  test("a group paste called off drops the keys behind it", async () => {
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: () => Promise.resolve(null),
+    });
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show clock\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    await settle();
+
+    expect(sent()).toEqual([]);
+    expect(screenNow()).toContain("--- not sent: a key typed");
+  });
+
+  // Review of #376: a key waits for the pastes before it, not after.
+  test("F5, a key, F5 sends line, key, line", async () => {
+    const core = slowPlan();
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("term len 0\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    tab.terminal.pasteKeys("show clock\n", "F6");
+    await settle();
+    await core.answer();
+    expect(inOrder()).toEqual(["term len 0\r", "x"]);
+    await core.answer();
+    expect(inOrder()).toEqual(["term len 0\r", "x", "show clock\r"]);
+  });
+
+  test("keys held for a while are said on the terminal", async () => {
+    const core = slowPlan();
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show clock\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    await settle();
+    expect(screenNow()).not.toContain("keys waiting for the paste");
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    expect(screenNow()).toContain("keys waiting for the paste");
+
+    await core.answer();
+    expect(inOrder()).toEqual(["show clock\r", "x"]);
+  });
+
+  test("Ctrl+C typed while keys wait cancels the paste still being planned", async () => {
+    const core = slowPlan();
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("reload in 5\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    tab.terminal.typeKeys(["\x03"]);
+    await settle();
+    await core.answer();
+
+    expect(inOrder()).toEqual([]);
+    expect(shell.called("paste_forget")).toHaveLength(1);
+    expect(screenNow()).toContain("Paste not sent: Ctrl+C was typed");
+    expect(screenNow()).toContain("--- not sent: 2 keys typed");
+  });
+
+  test("Ctrl+C typed while a pasted line is stuck stops it in the core", async () => {
+    const answers: Array<(answer: unknown) => void> = [];
+    shell.answer("session_input", (args) =>
+      args.origin === "pasted"
+        ? new Promise((resolve) => answers.push(resolve))
+        : SENT,
+    );
+    shell.answer("paste_stop", () => {
+      answers.splice(0).forEach((answer) => answer(STOPPED));
+    });
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show version\n", "F5");
+    await settle();
+    expect(pasted()).toHaveLength(1);
+    tab.terminal.typeKeys(["\x03"]);
+    await settle();
+
+    expect(shell.called("paste_stop")).toHaveLength(1);
+    expect(sent().filter((each) => each.origin === "typed")).toEqual([]);
+    expect(screenNow()).toContain("Paste stopped: 0 of 1 line was sent.");
   });
 });
 

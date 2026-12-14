@@ -206,13 +206,10 @@ pub fn typed_chunks(text: &str) -> Vec<String> {
     let mut rest = text;
     let mut current = String::new();
     while !rest.is_empty() {
-        let token = ["\x1bOM", "\r\n", "\r", "\n"]
-            .iter()
-            .find(|token| rest.starts_with(**token));
-        match token {
+        match crate::paste::enter_at(rest) {
             Some(token) => {
                 // An Escape right before a line break goes with it.
-                let escape = current.ends_with('\x1b') && *token != "\x1bOM";
+                let escape = current.ends_with('\x1b') && token != "\x1bOM";
                 if escape {
                     current.pop();
                 }
@@ -222,7 +219,7 @@ pub fn typed_chunks(text: &str) -> Vec<String> {
                 chunks.push(if escape {
                     format!("\x1b{token}")
                 } else {
-                    (*token).to_string()
+                    token.to_string()
                 });
                 rest = &rest[token.len()..];
             }

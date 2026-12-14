@@ -116,6 +116,14 @@ export interface GroupPasteQuestion {
   scope: "group" | "shown";
 }
 
+/** A group paste handed to its members (#376): its plan's token, and
+ * whether the tab it was pasted in is one of them (its own part arrives
+ * as the others' do). */
+export interface HandedOn {
+  token: string;
+  own: boolean;
+}
+
 /** A window's terminal, as a member's lines go through it. */
 export interface MemberTerminal {
   sessionId(): number | null;
@@ -246,9 +254,9 @@ export class GroupPaste {
 
   /** Pastes `text` into every member, as pasted in `from`; `key`: the
    * chord of the mapped key that pastes it (#374, #375), for the core to
-   * plan it as that key's. Resolves to whether it was handed to the
-   * members (false: cancelled, refused or failed, said by `failed`). */
-  paste(from: TabId, text: string, key?: string): Promise<boolean> {
+   * plan it as that key's. Resolves once it was handed to the members
+   * (null: cancelled, refused or failed, said by `failed`). */
+  paste(from: TabId, text: string, key?: string): Promise<HandedOn | null> {
     return this.#queue(async () =>
       this.#send(from, await this.receiving(from), () => text, key),
     );
@@ -345,15 +353,15 @@ export class GroupPaste {
     }
   }
 
-  #queue(
-    send: () => Promise<boolean | void>,
+  #queue<T>(
+    send: () => Promise<T | void>,
     failed: (reason: unknown) => void = this.hooks.failed,
-  ): Promise<boolean> {
+  ): Promise<T | null> {
     const step = this.#chain.then(send).then(
-      (sent) => sent === true,
+      (sent) => sent ?? null,
       (reason) => {
         failed(reason);
-        return false;
+        return null;
       },
     );
     this.#chain = step.then(() => {});
@@ -365,9 +373,9 @@ export class GroupPaste {
     { revision, members: receiving }: GroupMembers,
     textOf: (member: GroupMember) => string | undefined,
     key?: string,
-  ): Promise<boolean> {
+  ): Promise<HandedOn | void> {
     const members = receiving.filter((member) => textOf(member) !== undefined);
-    if (members.length === 0) return false;
+    if (members.length === 0) return;
     const plan = await planGroupPaste(
       from,
       members.map((member) => ({
@@ -428,7 +436,7 @@ export class GroupPaste {
       }
       if (!send) {
         void forgetPaste(plan.token);
-        return false;
+        return;
       }
       if (!(await approvePaste(plan.token)))
         throw "the paste was not sent: it waited too long; paste again";
@@ -445,7 +453,12 @@ export class GroupPaste {
       })),
       token: plan.token,
     });
-    return true;
+    return {
+      token: plan.token,
+      own: members.some(
+        (member) => member.window === this.window && member.tab === from,
+      ),
+    };
   }
 }
 
