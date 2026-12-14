@@ -11,8 +11,8 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use enodix_core::files::{
-    BrowserEvent, BrowserId, EditError, EditOpened, FileBrowsers, LineEnding, SaveOptions,
-    SaveOutcome, TextEncoding, EDIT_MAX_BYTES,
+    sweep_edit_scratch, BrowserEvent, BrowserId, EditError, EditOpened, FileBrowsers, LineEnding,
+    SaveOptions, SaveOutcome, TextEncoding, EDIT_MAX_BYTES, SCRATCH_KEPT,
 };
 use support::{known_hosts, TestSshServer, WAIT};
 use tempfile::TempDir;
@@ -291,6 +291,40 @@ async fn save_writes_under_a_temporary_name_and_leaves_nothing_behind() {
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), "a\nb\n");
     assert_eq!(files_in(remote.path()), ["run.cfg"]);
+}
+
+/// #359: a name the device lists with a blank at its start is another file
+/// than the one without: the editor opens and saves that one, never the
+/// trimmed name.
+#[tokio::test]
+async fn a_name_starting_with_a_blank_is_opened_and_saved_as_it_is() {
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join(" run.cfg"), "spaced\n").unwrap();
+    fs::write(remote.path().join("run.cfg"), "plain\n").unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path()).await;
+
+    let opened = browsers.edit_open(id, "/ run.cfg").await.unwrap();
+    assert_eq!(opened.text, "spaced\n");
+    assert_eq!(opened.name, " run.cfg");
+    let saved = save(
+        &browsers,
+        id,
+        "/ run.cfg",
+        &opened,
+        "edited\n",
+        SaveOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(saved, SaveOutcome::Saved { .. }), "{saved:?}");
+    assert_eq!(
+        fs::read_to_string(remote.path().join(" run.cfg")).unwrap(),
+        "edited\n"
+    );
+    assert_eq!(
+        fs::read_to_string(remote.path().join("run.cfg")).unwrap(),
+        "plain\n"
+    );
 }
 
 #[tokio::test]
@@ -596,4 +630,68 @@ async fn over_scp_a_file_over_the_limit_is_stopped_while_it_is_read() {
         browsers.edit_open(id, "/big.log").await,
         Err(EditError::TooLarge { .. })
     ));
+}
+
+/// #359: the editor's scratch folders go under the folder the app gives
+/// (its private data folder), and are gone once the file is open.
+#[tokio::test]
+async fn the_scratch_folder_is_under_the_folder_given_and_removed_after_use() {
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("run.cfg"), "a\n").unwrap();
+    let data = TempDir::new().unwrap();
+    let scratch = data.path().join("edit");
+    let server = TestSshServer::start().await;
+    server.serve_sftp(remote.path());
+    let browsers = FileBrowsers::with_scratch_folder(scratch.clone());
+    let (id, mut events) =
+        browsers.open(HOST, server.target(), known_hosts(), Some("/".into()), None);
+    match next(&mut events).await {
+        BrowserEvent::Connected { .. } => {}
+        other => panic!("expected a listing, got {other:?}"),
+    }
+
+    let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
+    assert_eq!(opened.text, "a\n");
+    // Made there for the download, and removed with what it held.
+    assert!(scratch.is_dir());
+    assert_eq!(files_in(&scratch), Vec::<String>::new());
+}
+
+/// #359: a scratch folder a crash left behind (a device's file in it) is
+/// removed at start once it is older than a day; nothing else is touched.
+#[test]
+fn scratch_folders_older_than_a_day_are_swept_and_nothing_else() {
+    let folder = TempDir::new().unwrap();
+    let left = folder
+        .path()
+        .join("enodix-edit-67e55044-10b1-426f-9247-bb680e5fe0c8");
+    fs::create_dir(&left).unwrap();
+    fs::write(left.join("content"), "hostname r1\n").unwrap();
+    fs::create_dir(folder.path().join("enodix-edit-not-an-id")).unwrap();
+    fs::create_dir(folder.path().join("mine")).unwrap();
+    fs::write(
+        folder
+            .path()
+            .join("enodix-edit-0e6a1bd1-34a3-4be9-a1a1-6a3f0c6b7a10"),
+        "a file, not a scratch folder",
+    )
+    .unwrap();
+
+    // A day has not passed: kept, an editor may still be using it.
+    assert_eq!(sweep_edit_scratch(folder.path(), SystemTime::now()), 0);
+    assert!(left.exists());
+
+    let later = SystemTime::now() + SCRATCH_KEPT + Duration::from_secs(60);
+    assert_eq!(sweep_edit_scratch(folder.path(), later), 1);
+    assert!(!left.exists());
+    assert_eq!(
+        files_in(folder.path()),
+        [
+            "enodix-edit-0e6a1bd1-34a3-4be9-a1a1-6a3f0c6b7a10",
+            "enodix-edit-not-an-id",
+            "mine"
+        ]
+    );
+    // A folder that is not there sweeps nothing.
+    assert_eq!(sweep_edit_scratch(&folder.path().join("gone"), later), 0);
 }

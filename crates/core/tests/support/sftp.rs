@@ -93,6 +93,9 @@ pub struct SftpQuirks {
     /// `stat` says files are this many bytes smaller than they are: a
     /// device that lies about a size.
     understate: Mutex<u64>,
+    /// A `stat` or `lstat` of a file of this name is never answered, while
+    /// every other request is (#359): a device that drops one request.
+    never_answer: Mutex<Option<String>>,
 }
 
 impl Default for SftpQuirks {
@@ -112,6 +115,7 @@ impl Default for SftpQuirks {
             generated: Mutex::new(None),
             mangle_next_listing: Arc::new(AtomicBool::new(false)),
             understate: Mutex::new(0),
+            never_answer: Mutex::new(None),
         }
     }
 }
@@ -121,6 +125,18 @@ impl SftpQuirks {
     /// request after them) until [`Self::release`].
     pub fn hold_from(&self, offset: u64) {
         self.hold.send_replace(Some(offset));
+    }
+
+    /// From now on a `stat` or `lstat` of a file called `name` is never
+    /// answered; every other request still is.
+    pub fn never_answer(&self, name: &str) {
+        *self.never_answer.lock().unwrap() = Some(name.to_owned());
+    }
+
+    /// Whether a request about `path` goes unanswered.
+    fn unanswered(&self, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        self.never_answer.lock().unwrap().as_deref() == Some(name)
     }
 
     /// Lets held reads and writes go on.
@@ -330,6 +346,14 @@ fn ok(id: u32) -> Status {
     }
 }
 
+/// The words of an answer [`Mangling`] never lets out
+/// ([`SftpQuirks::never_answer`]).
+const UNANSWERED: &str = "enodix-test: this answer is never sent";
+
+fn unanswered() -> StatusReply {
+    StatusReply::new(StatusCode::Failure).with_message(UNANSWERED)
+}
+
 /// What an I/O error is in SFTP v3's few codes.
 fn refusal(error: &io::Error) -> StatusReply {
     match error.kind() {
@@ -427,6 +451,9 @@ impl russh_sftp::server::Handler for FolderServer {
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        if self.quirks.unanswered(&path) {
+            return Err(unanswered());
+        }
         let metadata = fs::metadata(self.local(&path)?).map_err(|e| refusal(&e))?;
         let mut attrs = attributes(&metadata);
         let less = *self.quirks.understate.lock().unwrap();
@@ -435,6 +462,9 @@ impl russh_sftp::server::Handler for FolderServer {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        if self.quirks.unanswered(&path) {
+            return Err(unanswered());
+        }
         let metadata = fs::symlink_metadata(self.local(&path)?).map_err(|e| refusal(&e))?;
         Ok(Attrs {
             id,
@@ -699,6 +729,9 @@ pub struct Mangling<S> {
     quirks: Arc<SftpQuirks>,
     /// Bytes left of the packet being written.
     left: usize,
+    /// Bytes left of a packet that is never sent
+    /// ([`SftpQuirks::never_answer`]).
+    dropping: usize,
 }
 
 impl<S> Mangling<S> {
@@ -707,12 +740,14 @@ impl<S> Mangling<S> {
             inner,
             quirks,
             left: 0,
+            dropping: 0,
         }
     }
 }
 
 /// `SSH_FXP_NAME` and `SSH_FXP_ATTRS`.
 const NAME: u8 = 104;
+const STATUS: u8 = 101;
 const ATTRS: u8 = 105;
 
 impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Mangling<S> {
@@ -731,6 +766,19 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Mangling<S> {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
+        // An answer that is never sent goes nowhere, whole.
+        if self.dropping == 0 && self.left == 0 && buf.len() >= 5 && buf[4] == STATUS {
+            let marker = UNANSWERED.as_bytes();
+            if buf.windows(marker.len()).any(|window| window == marker) {
+                let length = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                self.dropping = 4 + length;
+            }
+        }
+        if self.dropping > 0 {
+            let taken = self.dropping.min(buf.len());
+            self.dropping -= taken;
+            return std::task::Poll::Ready(Ok(taken));
+        }
         let starts = self.left == 0 && buf.len() >= 5;
         let mangle =
             starts && buf[4] == NAME && self.quirks.mangle_next_listing.load(Ordering::SeqCst);

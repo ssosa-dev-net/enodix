@@ -366,7 +366,10 @@ impl Shared {
     /// `operation`, failing with `stalled(limit)` when the device sends no
     /// byte for the stall limit. The clock restarts at every byte the
     /// device sends on the channel, so a slow link that keeps answering
-    /// never stalls (#164).
+    /// never stalls (#164). It also fails when a request sent since it
+    /// began has gone unanswered for the stall limit while the device
+    /// answered later ones (#359): a request the device dropped stalls even
+    /// while another transfer keeps bytes coming.
     async fn unless_stalled<T, E>(
         &self,
         operation: impl Future<Output = Result<T, E>>,
@@ -374,6 +377,7 @@ impl Shared {
     ) -> Result<T, E> {
         let limit = self.timeout;
         let tick = (limit / 50).clamp(Duration::from_millis(5), Duration::from_millis(100));
+        let from = self.router.sent();
         let mut seen = self.received.load(Ordering::Acquire);
         let mut since = tokio::time::Instant::now();
         tokio::pin!(operation);
@@ -388,9 +392,25 @@ impl Shared {
                     } else if since.elapsed() >= limit {
                         return Err(stalled(limit));
                     }
+                    if self.left_behind(from, None) {
+                        return Err(stalled(limit));
+                    }
                 }
             }
         }
+    }
+
+    /// Whether a request sent at or after the mark `from` has gone
+    /// unanswered for the stall limit while later ones were answered, and
+    /// the caller has waited (since `waiting`, when given) that long too.
+    fn left_behind(&self, from: u64, waiting: Option<tokio::time::Instant>) -> bool {
+        let limit = self.timeout;
+        let waited = waiting.is_none_or(|since| since.elapsed() >= limit);
+        waited
+            && self
+                .router
+                .stuck_since(from)
+                .is_some_and(|since| since.elapsed() >= limit)
     }
 
     /// Whether the connection has ended.
@@ -712,6 +732,18 @@ impl Sftp {
             .map_err(|error| shared.failed(error, path, || format!("set the time of {path}")))
     }
 
+    /// The file, folder or link `path` itself (a link is not followed).
+    pub(crate) async fn lstat(&self, path: &str) -> Result<RemoteEntry, FileError> {
+        let shared = &self.shared;
+        let metadata = shared
+            .guard(shared.session.symlink_metadata(path))
+            .await
+            .map_err(|error| {
+                shared.failed(error, path, || format!("read the details of {path}"))
+            })?;
+        Ok(RemoteEntry::new(last_part(path), &metadata))
+    }
+
     /// Whether `path` exists (for telling what a bare failure meant).
     async fn exists(&self, path: &str) -> bool {
         self.shared
@@ -868,6 +900,11 @@ struct Stall {
     seen: u64,
     /// Whether the last poll was left waiting (the clock runs).
     waiting: bool,
+    /// Since when the polls have been left waiting.
+    since: tokio::time::Instant,
+    /// The requests sent from here on are the stream's (and those of
+    /// whatever else runs beside it): a mark for [`Shared::left_behind`].
+    from: u64,
 }
 
 impl Stall {
@@ -876,6 +913,8 @@ impl Stall {
             sleep: Box::pin(tokio::time::sleep(shared.timeout)),
             seen: shared.received.load(Ordering::Acquire),
             waiting: false,
+            since: tokio::time::Instant::now(),
+            from: shared.router.sent(),
         }
     }
 
@@ -893,6 +932,9 @@ impl Stall {
             self.waiting = false;
             return poll;
         }
+        if !self.waiting {
+            self.since = tokio::time::Instant::now();
+        }
         if !self.waiting || now != self.seen {
             self.waiting = true;
             self.seen = now;
@@ -902,6 +944,10 @@ impl Stall {
             Poll::Pending => Poll::Pending,
             Poll::Ready(()) => {
                 let now = shared.received.load(Ordering::Acquire);
+                // A request left behind while others are answered (#359).
+                if shared.left_behind(self.from, Some(self.since)) {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)));
+                }
                 if now != self.seen {
                     self.seen = now;
                     self.sleep.as_mut().reset(restart());

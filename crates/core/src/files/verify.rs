@@ -407,9 +407,9 @@ fn error_line(text: &str, errors: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// What the upload's check says. `Err` is a check that failed: the
-/// device's checksum is not the file's.
-async fn check(
+/// What the upload's check says (or a resumed download's, #359). `Err` is
+/// a check that failed: the device's checksum is not the file's.
+pub(super) async fn check(
     link: &Link,
     command: &ChecksumCommand,
     remote: &str,

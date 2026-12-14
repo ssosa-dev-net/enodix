@@ -448,7 +448,12 @@ fn a_host_name_becomes_one_safe_folder_name() {
         ("nul.txt", "_nul.txt"),
         ("com1", "_com1"),
         ("lpt9", "_lpt9"),
-        ("COM0", "COM0"),
+        // The one reserved-name rule (#359): COM0, LPT0 and the
+        // superscript digits are Windows devices too.
+        ("COM0", "_COM0"),
+        ("lpt0.log", "_lpt0.log"),
+        ("COM\u{b2}", "_COM\u{b2}"),
+        ("COM10", "COM10"),
         ("edge.", "edge"),
         ("edge. . ", "edge"),
         ("  edge  ", "edge"),

@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{checked_name, remote_name, BrowseError, BrowserId, FileBrowsers};
+use super::{listed_name, remote_name, BrowseError, BrowserId, FileBrowsers};
 use crate::files::sftp::{EntryKind, FileError};
 use crate::files::transfer::{Outcome, Status, Transfer, TransferError, TransferWatch};
 use crate::files::Protocol;
@@ -282,14 +282,63 @@ fn kind_name(kind: EntryKind) -> &'static str {
     }
 }
 
+/// How the editor's scratch folders are named: this, then a random id.
+const SCRATCH_PREFIX: &str = "enodix-edit-";
+
+/// How old a scratch folder must be before [`sweep_edit_scratch`] removes
+/// it: a day, so that one an editor still uses is never taken.
+pub const SCRATCH_KEPT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Removes the editor's scratch folders (`enodix-edit-<id>`) in `folder`
+/// last changed more than [`SCRATCH_KEPT`] before `now` (#359): a crash
+/// between a download and the end of an edit leaves one, holding a
+/// device's file. Run at start on the app's scratch folder and on the
+/// system's temporary folder (where older versions made them). Nothing
+/// else in `folder` is touched, and a link is never followed. Returns
+/// how many were removed.
+pub fn sweep_edit_scratch(folder: &Path, now: std::time::SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(SCRATCH_PREFIX))
+        else {
+            continue;
+        };
+        if uuid::Uuid::parse_str(rest).is_err() {
+            continue;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let old = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > SCRATCH_KEPT);
+        if old && std::fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// A scratch folder for the file in transit, removed when dropped.
 struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new() -> Result<Self, EditError> {
-        let path = std::env::temp_dir().join(format!("enodix-edit-{}", uuid::Uuid::new_v4()));
+    fn new(base: &Path) -> Result<Self, EditError> {
+        let path = base.join(format!("{SCRATCH_PREFIX}{}", uuid::Uuid::new_v4()));
         // Only its owner reaches the file in transit: 0700 on Unix; on
-        // Windows the temp folder is already in the user's profile.
+        // Windows the base (the app's data folder, or the temp folder) is
+        // already in the user's profile.
         let mut folder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
@@ -313,10 +362,14 @@ impl Drop for Scratch {
 const DIRECT_NOTICE: &str = "this device offers SCP only, which cannot rename: Save writes the file directly, so a failure part-way would leave it partly written. It cannot be checked for changes except by reading it again";
 
 impl FileBrowsers {
+    /// Where the editor's scratch folders are made.
+    fn scratch_base(&self) -> PathBuf {
+        self.scratch.clone().unwrap_or_else(std::env::temp_dir)
+    }
+
     /// Opens the file `remote` on the device for editing.
     pub async fn edit_open(&self, id: BrowserId, remote: &str) -> Result<EditOpened, EditError> {
-        let remote = remote.trim();
-        let name = checked_name(remote_name(remote))
+        let name = listed_name(remote_name(remote))
             .map_err(|_| BrowseError::BadName {
                 reason: "a path to a file on the device is needed".into(),
             })?
@@ -378,8 +431,7 @@ impl FileBrowsers {
         opened: &FileVersion,
         options: SaveOptions,
     ) -> Result<SaveOutcome, EditError> {
-        let remote = remote.trim();
-        let name = checked_name(remote_name(remote))
+        let name = listed_name(remote_name(remote))
             .map_err(|_| BrowseError::BadName {
                 reason: "a path to a file on the device is needed".into(),
             })?
@@ -391,7 +443,7 @@ impl FileBrowsers {
             }
         }
         let bytes = encode(text, format);
-        let scratch = Scratch::new()?;
+        let scratch = Scratch::new(&self.scratch_base())?;
         std::fs::write(scratch.file(), &bytes).map_err(|error| {
             EditError::Transfer(format!("could not write the scratch file: {error}"))
         })?;
@@ -483,7 +535,7 @@ impl FileBrowsers {
         remote: &str,
         name: &str,
     ) -> Result<Vec<u8>, EditError> {
-        let scratch = Scratch::new()?;
+        let scratch = Scratch::new(&self.scratch_base())?;
         let download = Transfer::download(remote, scratch.file());
         let (added, watch) = self
             .add_with(id, vec![(name.to_owned(), download)], false, false)?

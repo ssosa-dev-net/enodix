@@ -29,11 +29,13 @@ use std::sync::atomic::Ordering;
 use serde::Serialize;
 
 use super::{
-    bad_name, checked_name, join_path, local_path, BrowseError, BrowserId, FileBrowsers,
+    bad_name, join_path, listed_name, local_path, BrowseError, BrowserId, FileBrowsers,
     NotEnoughSpace,
 };
 use crate::files::sftp::{EntryKind, FileError};
-use crate::files::transfer::{Direction, Outcome, Transfer, TransferId, TransferWatch};
+use crate::files::transfer::{
+    Direction, Outcome, Transfer, TransferError, TransferId, TransferWatch,
+};
 use crate::files::Protocol;
 
 /// The most files a folder may hold to be sent or fetched in one go; more is
@@ -440,7 +442,7 @@ impl FileBrowsers {
             .into());
         }
         let browser = self.browser(id)?;
-        let name = checked_name(name)?.to_owned();
+        let name = listed_name(name)?.to_owned();
         let local_root = local_path(into, &name)?;
         let remote_root = join_path(folder, &name);
         let mut walk = Walk::default();
@@ -772,6 +774,20 @@ impl FileBrowsers {
                     summary.bytes = summary.bytes.saturating_add(done.bytes);
                     if let Some(sync) = &sync {
                         self.stamp(sync, index).await;
+                    }
+                }
+                // A synchronisation's copy whose target changed since the
+                // plan (#359): left out, and listed, not a failure.
+                Outcome::Failed {
+                    error: TransferError::TargetChanged { .. },
+                    ..
+                } => {
+                    summary.skipped_count += 1;
+                    if summary.skipped.len() < SHOWN_MAX {
+                        summary.skipped.push(Skipped {
+                            path,
+                            reason: super::sync::CHANGED.to_owned(),
+                        });
                     }
                 }
                 Outcome::Failed { error, .. } => {

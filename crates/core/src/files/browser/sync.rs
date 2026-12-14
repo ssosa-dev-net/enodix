@@ -46,13 +46,29 @@ use super::{
     bad_name, join_path, local_path, BrowseError, BrowserId, FileBrowsers, NotEnoughSpace, PlanId,
 };
 use crate::files::sftp::{EntryKind, FileError};
-use crate::files::transfer::{Direction, Transfer, TransferWatch};
+use crate::files::transfer::{Direction, Expected, Seen, Transfer, TransferWatch};
 use crate::files::{Protocol, Skipped};
 use crate::files::{FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX};
 
 /// How far apart two times may be and still be the same: a device keeps
 /// seconds, a FAT disk two.
 pub const TIME_TOLERANCE: Duration = Duration::from_secs(2);
+
+/// Both ways decides by time (#359): when most files on both sides have
+/// times further apart than this, a clock is likely wrong, and the plan
+/// warns ([`SyncPlan::clock_warning`]).
+pub const CLOCK_GAP: Duration = Duration::from_secs(60 * 60);
+
+/// How many files on both sides the "most files" of [`CLOCK_GAP`] needs at
+/// least: with fewer, a file or two edited on one side is no sign.
+pub const CLOCK_FILES_MIN: usize = 3;
+
+/// A device time before this (2000-01-01) is a clock that was never set.
+const CLOCK_EARLIEST: Duration = Duration::from_secs(946_684_800);
+
+/// Why a part file is left out of a comparison.
+const PART_LEFT_OUT: &str =
+    "the partial file of an unfinished transfer: left out of the comparison";
 
 /// Which way a synchronisation goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -150,6 +166,11 @@ pub struct SyncPlan {
     pub skipped_count: usize,
     /// Copies up to a device that says it has less free than `up_bytes`.
     pub not_enough_space: Option<NotEnoughSpace>,
+    /// Both ways only (#359): why the clocks on the two sides look wrong
+    /// (most files' times further apart than [`CLOCK_GAP`], or a device
+    /// time before 2000). Shown above the lists; the plan starts only with
+    /// its own yes (`start_sync`'s `clocks`).
+    pub clock_warning: Option<String>,
 }
 
 pub(super) struct SyncCopy {
@@ -196,6 +217,8 @@ pub(super) struct StoredSync {
     skipped: Vec<Skipped>,
     skipped_count: usize,
     not_enough_space: Option<NotEnoughSpace>,
+    /// The plan warned about the clocks: it needs its own yes.
+    clock_warning: bool,
 }
 
 /// What a started synchronisation does after its copies.
@@ -394,6 +417,12 @@ struct Found {
     same: usize,
     extra: usize,
     folders: usize,
+    /// Files on both sides with a time on each, and of them those whose
+    /// times are further apart than [`CLOCK_GAP`] (#359).
+    timed: usize,
+    far_apart: usize,
+    /// A device time before 2000 was seen.
+    unset_clock: bool,
 }
 
 impl Found {
@@ -543,6 +572,17 @@ impl FileBrowsers {
             for (name, (l, r)) in names {
                 found.walk.look()?;
                 let shown = rel_join(&at.rel, &name);
+                // A kept part (#359) is a transfer's, not the folder's: it
+                // is never copied either way, nor deleted.
+                if crate::files::transfer::is_part_name(&name) {
+                    found.walk.skip(shown, PART_LEFT_OUT);
+                    continue;
+                }
+                if let Some(time) = r.as_ref().and_then(|entry| entry.modified) {
+                    if time < SystemTime::UNIX_EPOCH + CLOCK_EARLIEST {
+                        found.unset_clock = true;
+                    }
+                }
                 if by_lowercase[&fold(&name)].len() > 1 {
                     found.walk.skip(
                         shown,
@@ -589,26 +629,34 @@ impl FileBrowsers {
                                 subfolders.push(child(true, true));
                             }
                         }
-                        (Kind::File, Kind::File) => match compare(mode, &l, &r) {
-                            Verdict::Same => found.same += 1,
-                            Verdict::Copy(direction, reason) => {
-                                let (size, modified, target) = match direction {
-                                    Direction::Upload => (l.size, l.modified, r.clone()),
-                                    Direction::Download => (r.size, r.modified, l.clone()),
-                                };
-                                found.copy(SyncCopy {
-                                    rel: shown,
-                                    local: local_path,
-                                    remote: remote_path,
-                                    direction,
-                                    size: size.unwrap_or(0),
-                                    reason,
-                                    modified,
-                                    target: Some(target),
-                                })?;
+                        (Kind::File, Kind::File) => {
+                            if let Some(gap) = gap(l.modified, r.modified) {
+                                found.timed += 1;
+                                if gap > CLOCK_GAP {
+                                    found.far_apart += 1;
+                                }
                             }
-                            Verdict::Conflict(why) => found.walk.skip(shown, why),
-                        },
+                            match compare(mode, &l, &r) {
+                                Verdict::Same => found.same += 1,
+                                Verdict::Copy(direction, reason) => {
+                                    let (size, modified, target) = match direction {
+                                        Direction::Upload => (l.size, l.modified, r.clone()),
+                                        Direction::Download => (r.size, r.modified, l.clone()),
+                                    };
+                                    found.copy(SyncCopy {
+                                        rel: shown,
+                                        local: local_path,
+                                        remote: remote_path,
+                                        direction,
+                                        size: size.unwrap_or(0),
+                                        reason,
+                                        modified,
+                                        target: Some(target),
+                                    })?;
+                                }
+                                Verdict::Conflict(why) => found.walk.skip(shown, why),
+                            }
+                        }
                         _ => found.walk.skip(
                             shown,
                             "a file on one side and a folder on the other: left alone",
@@ -770,6 +818,9 @@ impl FileBrowsers {
                 size: delete.size,
             })
             .collect();
+        let clock_warning = (mode == SyncMode::Both)
+            .then(|| clock_warning(&found))
+            .flatten();
         let plan_id = PlanId(self.next_id());
         let plan = SyncPlan {
             id: plan_id,
@@ -802,6 +853,7 @@ impl FileBrowsers {
             skipped: found.walk.skipped.clone(),
             skipped_count: found.walk.skipped_count,
             not_enough_space,
+            clock_warning: clock_warning.clone(),
         };
         let stored = StoredSync {
             browser: id,
@@ -817,6 +869,7 @@ impl FileBrowsers {
             skipped: found.walk.skipped,
             skipped_count: found.walk.skipped_count,
             not_enough_space,
+            clock_warning: clock_warning.is_some(),
         };
         let mut syncs = self.syncs.lock().unwrap_or_else(|e| e.into_inner());
         while syncs.len() >= 16 {
@@ -836,7 +889,11 @@ impl FileBrowsers {
     /// plan was made to delete); they come last, in
     /// [`FileBrowsers::folder_summary`], once every copy went through. A copy
     /// to a device found too small is refused (`BrowseError::NoRoom`) unless
-    /// `anyway`. Returns the transfers' watches beside the rows, as
+    /// `anyway`; a plan that warned about the clocks
+    /// ([`SyncPlan::clock_warning`]) is refused unless `clocks`, the user's
+    /// yes to that warning (#359). Each copy is checked again just before
+    /// it starts: a target changed since the plan is not overwritten, and
+    /// the summary lists it as left out. Returns the transfers' watches beside the rows, as
     /// [`FileBrowsers::start_folder`] does; the run is summarised and
     /// cancelled the same way.
     pub async fn start_sync(
@@ -844,6 +901,7 @@ impl FileBrowsers {
         plan: PlanId,
         anyway: bool,
         delete: bool,
+        clocks: bool,
     ) -> Result<(FolderStarted, Vec<TransferWatch>), BrowseError> {
         let stored = self
             .syncs
@@ -861,6 +919,12 @@ impl FileBrowsers {
             keep(self, stored);
             return Err(bad_name(
                 "the comparison was made without deleting: compare again with deleting on",
+            ));
+        }
+        if stored.clock_warning && !clocks {
+            keep(self, stored);
+            return Err(bad_name(
+                "the comparison warned that a clock looks wrong: say yes to that warning to start",
             ));
         }
         if let (false, Some(space)) = (anyway, stored.not_enough_space) {
@@ -912,6 +976,8 @@ impl FileBrowsers {
         let mut transfers = Vec::new();
         let mut stamps = Vec::new();
         let mut remote_cache: RemoteCache = HashMap::new();
+        let mut skipped = stored.skipped;
+        let mut skipped_count = stored.skipped_count;
         for copy in stored.copies {
             if let Some((folder, reason)) = is_under(&broken, &copy.rel) {
                 failures.push(FolderFailure {
@@ -929,16 +995,36 @@ impl FileBrowsers {
                 });
                 continue;
             }
-            // The target must still be what the comparison saw.
-            if let Some(reason) =
-                target_changed(&browser.sftp, &stored.remote_root, &copy, &mut remote_cache).await
+            // The target must still be what the comparison saw; the engine
+            // looks again just before the copy starts (#359).
+            match target_changed(&browser.sftp, &stored.remote_root, &copy, &mut remote_cache).await
             {
-                failures.push(FolderFailure {
-                    path: copy.rel,
-                    reason,
-                });
-                continue;
+                Changed::No => {}
+                Changed::Yes => {
+                    skipped_count += 1;
+                    if skipped.len() < SHOWN_MAX {
+                        skipped.push(Skipped {
+                            path: copy.rel,
+                            reason: CHANGED.to_owned(),
+                        });
+                    }
+                    continue;
+                }
+                Changed::Refused(reason) => {
+                    failures.push(FolderFailure {
+                        path: copy.rel,
+                        reason,
+                    });
+                    continue;
+                }
             }
+            let expected = match &copy.target {
+                None => Expected::Absent,
+                Some(entry) => Expected::File(Seen {
+                    size: entry.size,
+                    modified: entry.modified,
+                }),
+            };
             stamps.push(Stamp {
                 direction: copy.direction,
                 local: copy.local.clone(),
@@ -949,7 +1035,7 @@ impl FileBrowsers {
                 Direction::Upload => Transfer::upload(copy.local, copy.remote),
                 Direction::Download => Transfer::download(copy.remote, copy.local),
             };
-            transfers.push((copy.rel, transfer.ignore_space(anyway)));
+            transfers.push((copy.rel, transfer.ignore_space(anyway).expecting(expected)));
         }
         let added = if transfers.is_empty() {
             Vec::new()
@@ -969,8 +1055,8 @@ impl FileBrowsers {
                     .collect(),
                 ids: added.iter().map(|added| added.id).collect(),
                 failures: failures.clone(),
-                skipped: stored.skipped,
-                skipped_count: stored.skipped_count,
+                skipped,
+                skipped_count,
                 sync: Some(SyncRun {
                     browser: stored.browser,
                     stamps,
@@ -1204,19 +1290,30 @@ async fn remote_walk(
 }
 
 /// What a target is now: a plain file or not, its size and its time.
-type Seen = (bool, Option<u64>, Option<SystemTime>);
+type Now = (bool, Option<u64>, Option<SystemTime>);
 
-/// Why the target of `copy` is not what the comparison saw, if it is not.
+/// Why a copy whose target changed since the plan is left out.
+pub(super) const CHANGED: &str = "the other side changed since the comparison: not copied";
+
+/// Whether a copy's target is still what the comparison saw.
+enum Changed {
+    No,
+    Yes,
+    /// It cannot be told, or a link stands on the way: why.
+    Refused(String),
+}
+
+/// Whether the target of `copy` is not what the comparison saw.
 async fn target_changed(
     sftp: &crate::files::sftp::Sftp,
     remote_root: &str,
     copy: &SyncCopy,
     cache: &mut RemoteCache,
-) -> Option<String> {
-    let now: Option<Seen> = match copy.direction {
+) -> Changed {
+    let now: Option<Now> = match copy.direction {
         Direction::Upload => match remote_walk(sftp, remote_root, &copy.rel, cache).await {
             Ok(entry) => entry.map(|e| (e.kind == EntryKind::File, e.size, e.modified)),
-            Err(reason) => return Some(reason),
+            Err(reason) => return Changed::Refused(reason),
         },
         Direction::Download => match tokio::fs::symlink_metadata(&copy.local).await {
             Ok(metadata) => Some((
@@ -1225,18 +1322,46 @@ async fn target_changed(
                 metadata.modified().ok(),
             )),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Some(format!("the target cannot be read: {error}")),
+            Err(error) => return Changed::Refused(format!("the target cannot be read: {error}")),
         },
     };
     match (&copy.target, now) {
-        (None, None) => None,
+        (None, None) => Changed::No,
         (Some(then), Some((true, size, modified)))
             if then.size == size && then.modified == modified =>
         {
-            None
+            Changed::No
         }
-        _ => Some("the other side changed since the comparison: not copied".to_owned()),
+        _ => Changed::Yes,
     }
+}
+
+/// How far apart two times are: `None` when one is not known.
+fn gap(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<Duration> {
+    let (a, b) = (a?, b?);
+    a.duration_since(b).or_else(|_| b.duration_since(a)).ok()
+}
+
+/// Why a Both ways plan cannot trust the clocks, if it cannot (#359).
+fn clock_warning(found: &Found) -> Option<String> {
+    if found.unset_clock {
+        return Some(
+            "The device has file times before 2000: its clock looks unset. Both ways copies \
+             the newer file, so these times decide which side wins."
+                .to_owned(),
+        );
+    }
+    if found.timed >= CLOCK_FILES_MIN && found.far_apart * 2 > found.timed {
+        return Some(format!(
+            "{} of the {} files on both sides have times more than {} hour apart: one of the \
+             clocks may be wrong. Both ways copies the newer file, so the clocks decide which \
+             side wins.",
+            found.far_apart,
+            found.timed,
+            CLOCK_GAP.as_secs() / 3600
+        ));
+    }
+    None
 }
 
 /// Deletes one planned file or (empty) folder, if it is still as planned and

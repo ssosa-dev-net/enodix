@@ -767,7 +767,12 @@
 
   /** Starts a confirmed synchronisation: the same row and summary as a
    * folder's, with the deletions only when they were said yes to. */
-  async function runSync(plan: SyncPlan, anyway: boolean, del: boolean) {
+  async function runSync(
+    plan: SyncPlan,
+    anyway: boolean,
+    del: boolean,
+    clocks: boolean,
+  ) {
     syncing = false;
     const total = plan.upCount + plan.downCount;
     await runStarted(
@@ -775,7 +780,7 @@
       total,
       plan.id,
       "sync",
-      (update) => startSync(plan.id, anyway, del, update),
+      (update) => startSync(plan.id, anyway, del, clocks, update),
     );
   }
 
@@ -1050,13 +1055,18 @@
       return;
     }
     const what = row.added.name;
+    const over = offer.startsOver;
     transferQuestion = {
       kind: row.added.direction,
-      title: `Go on with ${what} from ${sizeText(offer.bytes)} of ${sizeText(offer.total)}?`,
+      title: over
+        ? `Send ${what} again from the start?`
+        : `Go on with ${what} from ${sizeText(offer.bytes)} of ${sizeText(offer.total)}?`,
       replaced: [],
       where: "",
-      label: "Resume",
-      detail: `The ${sizeText(offer.bytes)} already there were checked: the size, and the last ${sizeText(offer.compared)} read back from both sides were equal. Only the rest is sent again.`,
+      label: over ? "Send again" : "Resume",
+      detail: over
+        ? `The part already there cannot be gone on from: ${over}. The whole file (${sizeText(offer.total)}) is sent again.`
+        : `The ${sizeText(offer.bytes)} already there were checked: the file's size and time are as they were when it was started, and the last ${sizeText(offer.compared)} read back from both sides were equal. Only the rest is sent again.`,
       run: () => {
         void startTransfers(async () => {
           const added = await resumeTransfer(row.added.id, track);
@@ -1955,6 +1965,11 @@
                   {sentence(state.time)}
                 </p>
               {/if}
+              {#if state.restarted}
+                <p class="outcome note" data-transfer-restarted>
+                  Sent whole again: {state.restarted}.
+                </p>
+              {/if}
               <TransferVerification verification={state.verification} />
               {#if state.hashes}
                 <dl class="hashes">
@@ -2197,7 +2212,8 @@
         chooseFolder(
           `Synchronise a folder with ${listing?.folder ?? ""} on ${name}`,
         )}
-      onstart={(plan, anyway, del) => void runSync(plan, anyway, del)}
+      onstart={(plan, anyway, del, clocks) =>
+        void runSync(plan, anyway, del, clocks)}
       onclose={() => (syncing = false)}
     />
   {/if}

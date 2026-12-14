@@ -6611,9 +6611,22 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 let _ = saving.emit(PROFILES_CHANGED_EVENT, ());
                 Ok(())
             });
-            // The Files tab's connections (#103) check the same keys.
+            // The Files tab's connections (#103) check the same keys. The
+            // editor's scratch folders (a device's file in transit) go in
+            // the private local folder; those a crash left, there or in
+            // the temporary folder where older versions made them, go
+            // once a day old (#359).
+            let scratch = local_folder.join("edit");
+            {
+                let scratch = scratch.clone();
+                std::thread::spawn(move || {
+                    let now = std::time::SystemTime::now();
+                    enodix_core::files::sweep_edit_scratch(&scratch, now);
+                    enodix_core::files::sweep_edit_scratch(&std::env::temp_dir(), now);
+                });
+            }
             app.manage(files::FileTabs {
-                browsers: enodix_core::files::FileBrowsers::new(),
+                browsers: enodix_core::files::FileBrowsers::with_scratch_folder(scratch),
                 known_hosts,
             });
             app.manage(tabs);

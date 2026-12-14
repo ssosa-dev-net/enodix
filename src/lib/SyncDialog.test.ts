@@ -47,6 +47,7 @@ const plan = (over: Partial<SyncPlan> = {}): SyncPlan => ({
   skipped: [],
   skippedCount: 0,
   notEnoughSpace: null,
+  clockWarning: null,
   ...over,
 });
 
@@ -95,6 +96,7 @@ test("the differences are listed and the copy starts without deleting", async ()
     expect.objectContaining({ id: 7 }),
     false,
     false,
+    false,
   );
 });
 
@@ -111,7 +113,12 @@ test("deletions have a yes of their own, unticked by default", async () => {
   ).toContain("old.txt");
   expect(button("confirm").textContent).toBe("Copy");
   button("confirm").click();
-  expect(onstart).toHaveBeenLastCalledWith(expect.anything(), false, false);
+  expect(onstart).toHaveBeenLastCalledWith(
+    expect.anything(),
+    false,
+    false,
+    false,
+  );
 });
 
 test("ticking the deletion's yes says so on the button and in the call", async () => {
@@ -129,7 +136,12 @@ test("ticking the deletion's yes says so on the button and in the call", async (
   flushSync();
   expect(button("confirm").textContent).toBe("Copy and delete");
   button("confirm").click();
-  expect(onstart).toHaveBeenLastCalledWith(expect.anything(), false, true);
+  expect(onstart).toHaveBeenLastCalledWith(
+    expect.anything(),
+    false,
+    true,
+    false,
+  );
 });
 
 test("cancel drops the plan in the core and starts nothing", async () => {
@@ -197,4 +209,38 @@ test("both ways warns about the device's clock", async () => {
   flushSync();
   await settle();
   expect(target.querySelector("[data-files-sync-clocks]")).not.toBeNull();
+});
+
+test("a warning about the clocks is shown above the lists and needs its own yes", async () => {
+  const warned = plan({
+    mode: "both",
+    clockWarning:
+      "The device has file times before 2000: its clock looks unset.",
+  });
+  shell.answer("files_plan_sync", () => warned);
+  const { onstart } = await show(warned);
+  const warning = target.querySelector("[data-files-sync-clock-warning]");
+  expect(warning?.textContent).toContain("before 2000");
+  // Above the lists.
+  const summary = target.querySelector("[data-files-sync-summary]")!;
+  expect(
+    warning!.compareDocumentPosition(summary) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  expect(button("confirm").disabled).toBe(true);
+  button("confirm").click();
+  expect(onstart).not.toHaveBeenCalled();
+
+  target
+    .querySelector<HTMLInputElement>("[data-files-sync-yes-clocks]")!
+    .click();
+  flushSync();
+  expect(button("confirm").disabled).toBe(false);
+  button("confirm").click();
+  expect(onstart).toHaveBeenLastCalledWith(
+    expect.anything(),
+    false,
+    false,
+    true,
+  );
 });

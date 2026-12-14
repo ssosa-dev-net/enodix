@@ -1632,18 +1632,8 @@ fn safe_name(given: &str) -> String {
         return "received".to_string();
     }
     // Names Windows keeps for devices, with any extension: `NUL.txt` is
-    // the null device there.
-    let stem = cleaned.split('.').next().unwrap_or_default().trim_end();
-    let reserved = matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || matches!(
-        stem.as_bytes(),
-        [a, b, c, b'1'..=b'9']
-            if [a, b, c].map(u8::to_ascii_uppercase) == *b"COM"
-                || [a, b, c].map(u8::to_ascii_uppercase) == *b"LPT"
-    );
-    if reserved {
+    // the null device there. The one reserved-name rule (#359).
+    if crate::workspace::is_device_name(&cleaned) {
         format!("_{cleaned}")
     } else {
         cleaned
@@ -1705,5 +1695,10 @@ mod tests {
         assert_eq!(safe_name("com3"), "_com3");
         assert_eq!(safe_name("COM10.bin"), "COM10.bin");
         assert_eq!(safe_name("console.log"), "console.log");
+        // The one reserved-name rule (#359): `COM0`, `LPT0` and the
+        // superscript digits too.
+        assert_eq!(safe_name("COM0"), "_COM0");
+        assert_eq!(safe_name("lpt0.txt"), "_lpt0.txt");
+        assert_eq!(safe_name("COM\u{b9}.bin"), "_COM\u{b9}.bin");
     }
 }

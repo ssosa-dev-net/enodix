@@ -517,3 +517,48 @@ async fn an_answer_of_the_wrong_kind_fails_the_listing_and_the_session_goes_on()
         .collect();
     assert_eq!(names, ["a.txt"]);
 }
+
+/// #359: the stall rule counts per request. A request the device never
+/// answers stalls after three connect timeouts even while another stream
+/// keeps the device's bytes coming; the stream goes on.
+#[tokio::test]
+async fn a_request_the_device_never_answers_stalls_while_another_keeps_bytes_coming() {
+    let server = TestSshServer::start().await;
+    let folder = TempDir::new().unwrap();
+    server.serve_sftp(folder.path());
+    fs::write(folder.path().join("big.bin"), vec![7u8; 4 * 1024 * 1024]).unwrap();
+    fs::write(folder.path().join("never.txt"), b"x").unwrap();
+    let mut target = server.target();
+    target.connect_timeout = std::time::Duration::from_secs(1);
+    target.keepalive = enodix_core::session::Keepalive::Every(std::time::Duration::from_secs(30));
+    let connection = FileConnection::open_unattended(target, known_hosts())
+        .await
+        .unwrap();
+    let sftp = connection.start_sftp().await.unwrap();
+    // About ten seconds of reading, answered all along.
+    server.sftp_quirks().throttle(400 * 1024);
+    server.sftp_quirks().never_answer("never.txt");
+
+    let reader = sftp.clone();
+    let reading = tokio::spawn(async move {
+        let mut file = reader.open_read("/big.bin").await.unwrap();
+        let mut all = Vec::new();
+        file.read_to_end(&mut all).await.map(|_| all.len())
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    let error = sftp.stat("/never.txt").await.unwrap_err();
+    let took = started.elapsed();
+    assert!(matches!(error, FileError::TimedOut { .. }), "{error:?}");
+    assert!(
+        took >= std::time::Duration::from_secs(3) && took < std::time::Duration::from_secs(8),
+        "{took:?}"
+    );
+    assert!(!reading.is_finished(), "the stream was still answered");
+    let read = tokio::time::timeout(std::time::Duration::from_secs(60), reading)
+        .await
+        .expect("the stream ends")
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, 4 * 1024 * 1024);
+}

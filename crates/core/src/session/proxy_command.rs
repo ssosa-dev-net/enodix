@@ -531,19 +531,9 @@ pub(crate) fn device_name(text: &str) -> Option<&str> {
             .split('.')
             .next()
             .unwrap_or_default()
-            .trim_end_matches([' ', ':'])
-            .to_ascii_uppercase();
-        let numbered = ["COM", "LPT"].iter().any(|prefix| {
-            stem.strip_prefix(prefix).is_some_and(|number| {
-                let mut chars = number.chars();
-                matches!(chars.next(), Some('0'..='9' | '¹' | '²' | '³')) && chars.next().is_none()
-            })
-        });
-        numbered
-            || matches!(
-                stem.as_str(),
-                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-            )
+            .trim_end_matches([' ', ':']);
+        // The one reserved-name rule (#359).
+        crate::workspace::is_device_name(stem)
     })
 }
 

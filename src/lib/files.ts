@@ -237,6 +237,9 @@ export interface SyncPlan {
   skipped: Skipped[];
   skippedCount: number;
   notEnoughSpace: NotEnoughSpace | null;
+  /** Both ways only: why the clocks look wrong. The plan starts only with
+   * its own yes (`startSync`'s `clocks`, #359). */
+  clockWarning: string | null;
 }
 
 /** Compares the local folder with the device's `folder`, moving nothing. */
@@ -256,17 +259,20 @@ export const planSync = (
   });
 
 /** Does what a confirmed comparison said. `del` is the separate yes to its
- * deletions; without it only the copies are made. */
+ * deletions; without it only the copies are made. `clocks` is the yes to
+ * the plan's warning about the clocks (#359). */
 export const startSync = (
   plan: number,
   anyway: boolean,
   del: boolean,
+  clocks: boolean,
   onupdate: (update: TransferUpdate) => void,
 ) =>
   invoke<FolderStarted>("files_start_sync", {
     plan,
     anyway,
     delete: del,
+    clocks,
     onUpdate: updates(onupdate),
   });
 
@@ -427,6 +433,9 @@ export type TransferState =
       /** Why the file's modification time was not kept, when it was asked
        * to be and was not (#167). */
       time: string | null;
+      /** A resume whose part was no longer the file's sent the whole file
+       * again: why (#359). */
+      restarted: string | null;
     }
   | {
       kind: "failed";
@@ -593,6 +602,10 @@ export interface ResumeOffer {
   /** How many bytes at the end of the part were read back from both sides
    * and found equal. */
   compared: number;
+  /** The part cannot be gone on from (the file changed since it was
+   * started, or its bytes are not the file's): resuming sends the whole
+   * file again, and this says why (#359). */
+  startsOver: string | null;
 }
 
 export const checkResume = (transfer: number) =>

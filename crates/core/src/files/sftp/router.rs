@@ -14,6 +14,7 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::Packet;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 
 /// The request ids the app's own requests use: russh-sftp counts up from 1
 /// and never reaches them.
@@ -38,11 +39,74 @@ const QUEUED: usize = 8;
 /// side has ended, so none waits for ever.
 type Waiting = Arc<Mutex<Option<HashMap<u32, oneshot::Sender<Bytes>>>>>;
 
+/// The requests sent to the device and not yet answered (#359): what the
+/// stall rule counts per request. A request is *overtaken* once the device
+/// answers one sent after it: a device answers in order, so one left
+/// behind for the stall limit while others are answered is never going to
+/// be.
+#[derive(Default)]
+struct Outstanding {
+    /// How many requests have gone out.
+    sent: u64,
+    /// By request id: its place in the order sent, and since when it has
+    /// been overtaken.
+    by_id: HashMap<u32, (u64, Option<Instant>)>,
+}
+
+/// The most unanswered requests remembered: past it the oldest are
+/// forgotten (a device that never answers many would otherwise grow it).
+const OUTSTANDING_KEPT: usize = 4096;
+
+type Tracked = Arc<Mutex<Outstanding>>;
+
+fn tracked(tracked: &Tracked) -> std::sync::MutexGuard<'_, Outstanding> {
+    tracked.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Notes the request in `packet` (a whole packet, its length first) as
+/// sent. `SSH_FXP_INIT` has no id and is not counted.
+fn note_sent(outstanding: &Tracked, packet: &[u8]) {
+    if packet.len() < 9 || packet[4] == INIT {
+        return;
+    }
+    let id = u32::from_be_bytes([packet[5], packet[6], packet[7], packet[8]]);
+    let mut outstanding = tracked(outstanding);
+    let at = outstanding.sent;
+    outstanding.sent += 1;
+    outstanding.by_id.insert(id, (at, None));
+    if outstanding.by_id.len() > OUTSTANDING_KEPT {
+        if let Some(oldest) = outstanding
+            .by_id
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(id, _)| *id)
+        {
+            outstanding.by_id.remove(&oldest);
+        }
+    }
+}
+
+/// Notes the answer to `id`: every request sent before it and still
+/// unanswered is overtaken from now.
+fn note_answered(outstanding: &Tracked, id: u32) {
+    let mut outstanding = tracked(outstanding);
+    let Some((answered, _)) = outstanding.by_id.remove(&id) else {
+        return;
+    };
+    let now = Instant::now();
+    for (at, overtaken) in outstanding.by_id.values_mut() {
+        if *at < answered && overtaken.is_none() {
+            *overtaken = Some(now);
+        }
+    }
+}
+
 /// The app's side of the router: sends its own requests.
 pub(super) struct Router {
     next: AtomicU32,
     waiting: Waiting,
     send: mpsc::UnboundedSender<Bytes>,
+    outstanding: Tracked,
 }
 
 impl Router {
@@ -60,17 +124,48 @@ impl Router {
         let (send, own) = mpsc::unbounded_channel();
         let (packets, queued) = mpsc::channel(QUEUED);
         let (done, ended) = watch::channel(false);
+        let outstanding = Tracked::default();
         tokio::spawn(read_sftp(from_sftp, packets));
-        tokio::spawn(write_device(to_device, queued, own, done));
-        tokio::spawn(read_device(from_device, to_sftp, waiting.clone(), ended));
+        tokio::spawn(write_device(
+            to_device,
+            queued,
+            own,
+            done,
+            outstanding.clone(),
+        ));
+        tokio::spawn(read_device(
+            from_device,
+            to_sftp,
+            waiting.clone(),
+            ended,
+            outstanding.clone(),
+        ));
         (
             Self {
                 next: AtomicU32::new(0),
                 waiting,
                 send,
+                outstanding,
             },
             sftp_end,
         )
+    }
+
+    /// How many requests have gone out so far: a mark to count from.
+    pub(super) fn sent(&self) -> u64 {
+        tracked(&self.outstanding).sent
+    }
+
+    /// Since when the earliest-overtaken request sent at or after the mark
+    /// `from` ([`Self::sent`]) has waited, unanswered, while the device
+    /// answered later ones (#359); `None` when none has.
+    pub(super) fn stuck_since(&self, from: u64) -> Option<Instant> {
+        tracked(&self.outstanding)
+            .by_id
+            .values()
+            .filter(|(at, _)| *at >= from)
+            .filter_map(|(_, overtaken)| *overtaken)
+            .min()
     }
 
     /// The id for the next request of the app's own.
@@ -167,6 +262,7 @@ async fn write_device<W: AsyncWrite + Unpin>(
     mut packets: mpsc::Receiver<Bytes>,
     mut own: mpsc::UnboundedReceiver<Bytes>,
     done: watch::Sender<bool>,
+    outstanding: Tracked,
 ) {
     loop {
         let packet = tokio::select! {
@@ -176,6 +272,7 @@ async fn write_device<W: AsyncWrite + Unpin>(
             },
             Some(packet) = own.recv() => packet,
         };
+        note_sent(&outstanding, &packet);
         if to_device.write_all(&packet).await.is_err() {
             break;
         }
@@ -192,6 +289,7 @@ async fn read_device<R, W>(
     mut to_sftp: W,
     waiting: Waiting,
     mut done: watch::Receiver<bool>,
+    outstanding: Tracked,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -205,6 +303,9 @@ async fn read_device<R, W>(
         // Type, then the id (every answer but VERSION has one).
         let id = (body.len() >= 5 && body[0] != VERSION)
             .then(|| u32::from_be_bytes([body[1], body[2], body[3], body[4]]));
+        if let Some(id) = id {
+            note_answered(&outstanding, id);
+        }
         if let Some(id) = id.filter(|id| *id & OWN_IDS != 0) {
             let caller = waiting
                 .lock()
@@ -229,3 +330,6 @@ async fn read_device<R, W>(
 
 /// `SSH_FXP_VERSION`: the one answer without an id.
 const VERSION: u8 = 2;
+
+/// `SSH_FXP_INIT`: the one request without an id.
+const INIT: u8 = 1;

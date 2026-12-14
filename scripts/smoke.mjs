@@ -13475,10 +13475,40 @@ async function fileTransfers({
     if (existsSync(remote("xfer/tree/sub/b.txt")))
       fail("the file was not deleted after its yes");
     await clickOn(`${tabOf(r1)} [data-files-folder-action=dismiss]`);
+    // #359: a device file dated 1990 is a clock never set: Both ways warns
+    // above the lists and the copy waits for a yes of its own.
+    const unsetClock = 631152000;
+    utimesSync(remote("xfer/tree/a.txt"), unsetClock, unsetClock);
+    await answerDialogs([syncLocal]);
+    await clickOn(`${tabOf(r1)} [data-files-action=sync]`);
+    await until("the third comparison", () =>
+      exists(`${syncDialog} [data-files-sync-plan]`),
+    );
+    await clickOn(`${syncDialog} [data-files-sync-mode=both]`);
+    await until("the warning about the clocks", () =>
+      exists(`${syncDialog} [data-files-sync-clock-warning]`),
+    );
+    const clockWarning = await syncText("[data-files-sync-clock-warning]");
+    if (!clockWarning.includes("before 2000"))
+      fail(`the warning about the clocks says: ${clockWarning}`);
+    const confirmDisabled = () =>
+      evaluate(
+        `document.querySelector(${json(`${syncDialog} [data-files-sync-action=confirm]`)}).disabled`,
+      );
+    if (!(await confirmDisabled()))
+      fail("Both ways with a wrong clock can start without its own yes");
+    await screenshot("files-sync-clock-warning");
+    await clickOn(`${syncDialog} [data-files-sync-yes-clocks]`);
+    await until(
+      "the copy allowed after the yes",
+      async () => !(await confirmDisabled()),
+    );
+    await clickOn(`${syncDialog} [data-files-sync-action=cancel]`);
+    await until("the dialog closed", async () => !(await exists(syncDialog)));
     await clickOn(`${tabOf(r1)} [data-files-action=up]`);
     await listed(r1, "/xfer");
     step(
-      "Synchronise… compares a folder by size and time, lists what would be copied and deleted before anything moves, copies on its yes and deletes only on a yes of its own",
+      "Synchronise… compares a folder by size and time, lists what would be copied and deleted before anything moves, copies on its yes and deletes only on a yes of its own; Both ways with a device clock before 2000 warns and waits for its own yes",
     );
 
     // Production: an upload asks first, Cancel focused.

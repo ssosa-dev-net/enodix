@@ -136,7 +136,10 @@ async fn the_differences_are_shown_before_anything_moves_and_a_second_run_finds_
     // Nothing moved by planning.
     assert_eq!((tree(local.path()), tree(remote.path())), before);
 
-    let (started, _) = browsers.start_sync(plan.id, false, false).await.unwrap();
+    let (started, _) = browsers
+        .start_sync(plan.id, false, false, false)
+        .await
+        .unwrap();
     assert_eq!(started.added.len(), 3);
     let summary = finish(&browsers, started.run).await;
     assert_eq!((summary.done, summary.deleted), (3, 0));
@@ -184,7 +187,10 @@ async fn nothing_is_deleted_without_a_yes_of_its_own() {
     assert_eq!(tree(remote.path()).len(), 5);
 
     // Yes to the copies, no to the deletions.
-    let (started, _) = browsers.start_sync(plan.id, false, false).await.unwrap();
+    let (started, _) = browsers
+        .start_sync(plan.id, false, false, false)
+        .await
+        .unwrap();
     let summary = finish(&browsers, started.run).await;
     assert_eq!((summary.done, summary.deleted), (3, 0));
     assert!(tree(remote.path()).contains_key("extra.txt"));
@@ -193,7 +199,7 @@ async fn nothing_is_deleted_without_a_yes_of_its_own() {
     // A plan made without deleting cannot be started with it.
     let plain = self::plan(&browsers, id, local.path(), SyncMode::Up, false).await;
     assert!(matches!(
-        browsers.start_sync(plain.id, false, true).await,
+        browsers.start_sync(plain.id, false, true, false).await,
         Err(BrowseError::BadName { .. })
     ));
     browsers.discard_plan(plain.id);
@@ -201,7 +207,10 @@ async fn nothing_is_deleted_without_a_yes_of_its_own() {
     // The separate yes.
     let again = self::plan(&browsers, id, local.path(), SyncMode::Up, true).await;
     assert_eq!(again.up_count, 0);
-    let (started, _) = browsers.start_sync(again.id, false, true).await.unwrap();
+    let (started, _) = browsers
+        .start_sync(again.id, false, true, false)
+        .await
+        .unwrap();
     let summary = finish(&browsers, started.run).await;
     assert_eq!(summary.deleted, 3, "{summary:?}");
     assert!(summary.failed.is_empty());
@@ -218,7 +227,10 @@ async fn a_file_that_changed_since_the_plan_is_kept_not_deleted() {
     // Someone writes to the device's file after the plan.
     fs::write(remote.path().join("extra.txt"), b"extra, and more").unwrap();
 
-    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    let (started, _) = browsers
+        .start_sync(plan.id, false, true, false)
+        .await
+        .unwrap();
     let summary = finish(&browsers, started.run).await;
     assert!(
         summary
@@ -243,7 +255,10 @@ async fn deletion_waits_for_every_copy_and_is_held_when_one_fails() {
     // A file to send is gone by the time of the yes.
     fs::remove_file(local.path().join("new.txt")).unwrap();
 
-    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    let (started, _) = browsers
+        .start_sync(plan.id, false, true, false)
+        .await
+        .unwrap();
     let summary = finish(&browsers, started.run).await;
     assert_eq!(summary.done, 2);
     assert_eq!(summary.failed.len(), 1);
@@ -270,7 +285,10 @@ async fn a_cancelled_run_deletes_nothing_and_leaves_no_parts() {
     browsers.set_parallel(id, 1);
     server.sftp_quirks().throttle(200_000);
     let plan = plan(&browsers, id, local.path(), SyncMode::Up, true).await;
-    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    let (started, _) = browsers
+        .start_sync(plan.id, false, true, false)
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(browsers.cancel_folder(started.run) >= 5);
     let summary = finish(&browsers, started.run).await;
@@ -303,7 +321,10 @@ async fn a_mirror_down_copies_and_deletes_on_this_side_and_warns_of_a_newer_targ
     assert!(plan.deletes.iter().all(|d| d.side == Side::Local));
     assert_eq!(plan.delete_count, 3);
 
-    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    let (started, _) = browsers
+        .start_sync(plan.id, false, true, false)
+        .await
+        .unwrap();
     let summary = finish(&browsers, started.run).await;
     assert_eq!((summary.done, summary.deleted), (3, 3), "{summary:?}");
     assert_eq!(tree(local.path()), tree(remote.path()));
@@ -338,8 +359,13 @@ async fn both_ways_the_newer_wins_new_files_cross_and_nothing_is_deleted() {
     assert!(plan.deletes.is_empty());
     assert_eq!(plan.skipped.len(), 1);
     assert_eq!(plan.skipped[0].path, "tie.txt");
+    // Times a few minutes apart are no sign of a wrong clock (#359).
+    assert_eq!(plan.clock_warning, None);
 
-    let (started, _) = browsers.start_sync(plan.id, false, false).await.unwrap();
+    let (started, _) = browsers
+        .start_sync(plan.id, false, false, false)
+        .await
+        .unwrap();
     let summary = finish(&browsers, started.run).await;
     assert_eq!(summary.done, 4, "{summary:?}");
     let (l, r) = (tree(local.path()), tree(remote.path()));
@@ -393,7 +419,10 @@ async fn a_link_is_never_followed_written_through_copied_or_deleted() {
         skipped.contains(&"sub") && skipped.contains(&"linked"),
         "{skipped:?}"
     );
-    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    let (started, _) = browsers
+        .start_sync(plan.id, false, true, false)
+        .await
+        .unwrap();
     let summary = finish(&browsers, started.run).await;
     assert_eq!((summary.done, summary.deleted), (0, 0));
     assert_eq!(
@@ -417,7 +446,10 @@ async fn a_folder_that_became_a_link_after_the_plan_is_not_written_through() {
     fs::remove_dir_all(local.path().join("sub")).unwrap();
     link_dir(outside.path(), &local.path().join("sub"));
 
-    let (started, _) = browsers.start_sync(plan.id, false, false).await.unwrap();
+    let (started, _) = browsers
+        .start_sync(plan.id, false, false, false)
+        .await
+        .unwrap();
     let summary = finish(&browsers, started.run).await;
     assert_eq!(summary.done, 0, "{summary:?}");
     assert!(summary.failed.iter().all(|f| f.reason.contains("link")));
@@ -461,9 +493,12 @@ async fn a_plan_is_used_once_and_over_scp_nothing_is_compared() {
     write_aged(&local.path().join("a.txt"), b"a", 100);
     let (_server, browsers, id) = connected(remote.path()).await;
     let plan = plan(&browsers, id, local.path(), SyncMode::Up, false).await;
-    browsers.start_sync(plan.id, false, false).await.unwrap();
+    browsers
+        .start_sync(plan.id, false, false, false)
+        .await
+        .unwrap();
     assert!(matches!(
-        browsers.start_sync(plan.id, false, false).await,
+        browsers.start_sync(plan.id, false, false, false).await,
         Err(BrowseError::BadName { .. })
     ));
 
@@ -503,11 +538,14 @@ async fn a_device_with_no_room_for_the_copies_asks_first() {
     let space = plan.not_enough_space.expect("a warning");
     assert_eq!((space.free, space.needed), (1_000, 50_000));
     assert!(matches!(
-        browsers.start_sync(plan.id, false, false).await,
+        browsers.start_sync(plan.id, false, false, false).await,
         Err(BrowseError::NoRoom { .. })
     ));
     // Kept: the user may say yes anyway.
-    let (started, _) = browsers.start_sync(plan.id, true, false).await.unwrap();
+    let (started, _) = browsers
+        .start_sync(plan.id, true, false, false)
+        .await
+        .unwrap();
     assert_eq!(finish(&browsers, started.run).await.done, 1);
 }
 
@@ -544,13 +582,18 @@ async fn a_target_changed_since_the_plan_is_not_copied_over() {
     let plan = plan(&browsers, id, local.path(), SyncMode::Up, false).await;
     // Someone edits the device's file after the comparison.
     write_aged(&remote.path().join("a.txt"), b"edited meanwhile", 1);
-    let (started, _) = browsers.start_sync(plan.id, false, false).await.unwrap();
+    let (started, _) = browsers
+        .start_sync(plan.id, false, false, false)
+        .await
+        .unwrap();
     let summary = finish(&browsers, started.run).await;
     assert_eq!(summary.done, 1, "{summary:?}");
+    // Left out and listed, not a failure (#359).
+    assert_eq!(summary.failed_count, 0, "{summary:?}");
     assert!(summary
-        .failed
+        .skipped
         .iter()
-        .any(|f| f.path == "a.txt" && f.reason.contains("changed")));
+        .any(|s| s.path == "a.txt" && s.reason.contains("changed")));
     assert_eq!(
         fs::read(remote.path().join("a.txt")).unwrap(),
         b"edited meanwhile"
@@ -571,7 +614,10 @@ async fn a_folder_swapped_for_a_link_after_the_plan_is_not_deleted_through_here(
     fs::rename(local.path().join("logs"), outside.path().join("logs")).unwrap();
     link_dir(&outside.path().join("logs"), &local.path().join("logs"));
 
-    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    let (started, _) = browsers
+        .start_sync(plan.id, false, true, false)
+        .await
+        .unwrap();
     let summary = finish(&browsers, started.run).await;
     assert_eq!(summary.deleted, 0, "{summary:?}");
     assert!(summary.failed.iter().any(|f| f.reason.contains("link")));
@@ -595,7 +641,10 @@ async fn a_folder_swapped_for_a_link_on_the_device_is_not_deleted_through() {
     fs::rename(remote.path().join("logs"), outside.path().join("logs")).unwrap();
     link_dir(&outside.path().join("logs"), &remote.path().join("logs"));
 
-    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    let (started, _) = browsers
+        .start_sync(plan.id, false, true, false)
+        .await
+        .unwrap();
     let summary = finish(&browsers, started.run).await;
     assert_eq!(summary.deleted, 0, "{summary:?}");
     assert!(!summary.failed.is_empty());
@@ -657,4 +706,166 @@ async fn sizes_a_device_states_add_up_without_wrapping() {
     let up = plan(&browsers, id, local.path(), SyncMode::Up, true).await;
     assert_eq!(up.delete_count, 2);
     assert_eq!(up.delete_bytes, u64::MAX);
+}
+
+/// Writes `bytes` to `path` with the modification time `time`.
+fn write_at(path: &Path, bytes: &[u8], time: SystemTime) {
+    fs::write(path, bytes).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+/// #359: the partial file a tab's transfer kept, on either side and in
+/// either name form, is never copied: it is listed as left out.
+#[tokio::test]
+async fn partial_files_of_unfinished_transfers_are_left_out_and_listed() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    write_aged(&local.path().join("run.cfg"), b"config", 100);
+    write_aged(
+        &local.path().join(".image.bin.part"),
+        b"half a download",
+        100,
+    );
+    write_aged(
+        &local.path().join(".image.bin.2.part"),
+        b"another half",
+        100,
+    );
+    write_aged(
+        &remote.path().join(".big.bin.part-00a1b2c3d4"),
+        b"half an upload",
+        100,
+    );
+    let (_server, browsers, id) = connected(remote.path()).await;
+
+    for mode in [SyncMode::Up, SyncMode::Down, SyncMode::Both] {
+        let plan = plan(&browsers, id, local.path(), mode, false).await;
+        let copied: Vec<&str> = plan
+            .up
+            .iter()
+            .chain(&plan.down)
+            .map(|i| i.path.as_str())
+            .collect();
+        assert!(
+            copied.iter().all(|path| !path.contains(".part")),
+            "{mode:?}: {copied:?}"
+        );
+        let mut left: Vec<&str> = plan.skipped.iter().map(|s| s.path.as_str()).collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                ".big.bin.part-00a1b2c3d4",
+                ".image.bin.2.part",
+                ".image.bin.part"
+            ],
+            "{mode:?}"
+        );
+        assert!(plan
+            .skipped
+            .iter()
+            .all(|s| s.reason.contains("partial file")));
+        browsers.discard_plan(plan.id);
+    }
+    // Deleting leaves them too.
+    let plan = plan(&browsers, id, local.path(), SyncMode::Down, true).await;
+    assert_eq!(plan.delete_count, 1, "{plan:?}");
+    assert_eq!(plan.deletes[0].path, "run.cfg");
+}
+
+/// #359: a device whose files are dated before 2000 has a clock that was
+/// never set: Both ways warns above the list and starts only with a yes of
+/// its own. A mirror does not decide by time and does not ask.
+#[tokio::test]
+async fn both_ways_warns_of_a_device_clock_before_2000_and_needs_its_own_yes() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let unset = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400 * 30);
+    write_aged(&local.path().join("a.txt"), b"local", 100);
+    write_at(&remote.path().join("a.txt"), b"remote!", unset);
+    write_at(&remote.path().join("b.txt"), b"only there", unset);
+    let (_server, browsers, id) = connected(remote.path()).await;
+
+    let plan = plan(&browsers, id, local.path(), SyncMode::Both, false).await;
+    let warning = plan.clock_warning.clone().expect("a clock warning");
+    assert!(warning.contains("before 2000"), "{warning}");
+    assert!(matches!(
+        browsers.start_sync(plan.id, false, false, false).await,
+        Err(BrowseError::BadName { .. })
+    ));
+    // The plan is kept for the yes.
+    let (started, _) = browsers
+        .start_sync(plan.id, false, false, true)
+        .await
+        .unwrap();
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!(summary.done, 2, "{summary:?}");
+
+    let mirror = self::plan(&browsers, id, local.path(), SyncMode::Up, false).await;
+    assert_eq!(mirror.clock_warning, None);
+}
+
+/// #359: when most files on both sides have times hours apart, one clock
+/// is likely wrong: Both ways says so.
+#[tokio::test]
+async fn both_ways_warns_when_most_files_have_times_hours_apart() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        write_aged(&local.path().join(name), b"same", 60);
+        write_aged(&remote.path().join(name), b"same", 60 + 5 * 3600);
+    }
+    write_aged(&local.path().join("d.txt"), b"same", 60);
+    write_aged(&remote.path().join("d.txt"), b"same", 60);
+    let (_server, browsers, id) = connected(remote.path()).await;
+
+    let plan = plan(&browsers, id, local.path(), SyncMode::Both, false).await;
+    let warning = plan.clock_warning.expect("a clock warning");
+    assert!(warning.starts_with("3 of the 4 files"), "{warning}");
+}
+
+/// #359: each copy is checked again just before it starts, not only when
+/// the run starts: a local file edited while earlier copies ran is not
+/// overwritten, and the summary lists it as left out.
+#[tokio::test]
+async fn a_target_edited_while_earlier_copies_run_is_not_overwritten() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    write_aged(&remote.path().join("a.txt"), b"device a", 10);
+    write_aged(&remote.path().join("b.txt"), b"device b", 10);
+    write_aged(&local.path().join("a.txt"), b"old a", 5000);
+    write_aged(&local.path().join("b.txt"), b"old b", 5000);
+    let (server, browsers, id) = connected(remote.path()).await;
+    browsers.set_parallel(id, 1);
+
+    let plan = plan(&browsers, id, local.path(), SyncMode::Down, false).await;
+    assert_eq!(names(&plan.down), ["a.txt", "b.txt"]);
+    // The first copy waits on the device; the second waits its turn.
+    server.sftp_quirks().hold_from(0);
+    let (started, _) = browsers
+        .start_sync(plan.id, false, false, false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fs::write(local.path().join("b.txt"), b"edited here meanwhile").unwrap();
+    server.sftp_quirks().release();
+
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!(summary.done, 1, "{summary:?}");
+    assert_eq!(summary.failed_count, 0, "{summary:?}");
+    assert_eq!(summary.skipped_count, 1, "{summary:?}");
+    assert_eq!(summary.skipped[0].path, "b.txt");
+    assert!(summary.skipped[0]
+        .reason
+        .contains("changed since the comparison"));
+    assert_eq!(fs::read(local.path().join("a.txt")).unwrap(), b"device a");
+    assert_eq!(
+        fs::read(local.path().join("b.txt")).unwrap(),
+        b"edited here meanwhile"
+    );
 }

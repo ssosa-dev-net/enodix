@@ -6,7 +6,7 @@
 
 use serde::Serialize;
 
-use super::{checked_name, join_path, BrowseError, BrowserId, FileBrowsers};
+use super::{join_path, listed_name, BrowseError, BrowserId, FileBrowsers};
 use crate::files::sftp::{permission_text, EntryKind, FileError};
 use crate::files::Protocol;
 
@@ -76,7 +76,7 @@ impl FileBrowsers {
         folder: &str,
         name: &str,
     ) -> Result<String, BrowseError> {
-        let name = checked_name(name)?;
+        let name = listed_name(name)?;
         let (_, link) = self.link(id)?;
         if link.protocol() == Protocol::Scp {
             return Err(FileError::TransferOnly {
