@@ -752,3 +752,57 @@ fn a_host_added_outside_the_app_waits_and_one_the_app_adds_does_not() {
     assert_eq!(moved["changes"][0]["wasProfile"], "lab");
     assert_eq!(moved["changes"][0]["profile"], "prod");
 }
+
+/// A folder save that changes another setting chooses no profile (#343):
+/// a host whose own profile was removed outside the app (so it inherits
+/// the folder's now), not yet shown, still asks after the save.
+#[test]
+fn a_folder_save_of_another_setting_chooses_no_profile() {
+    let (_temp, root) = workspace(&[]);
+    fs::create_dir_all(root.join("Lab")).unwrap();
+    fs::write(
+        root.join("Lab").join("_folder.yaml"),
+        "credential_profile: lab\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Lab").join("x.yaml"),
+        "address: 192.0.2.5\ncredential_profile: prod\n",
+    )
+    .unwrap();
+    let app = TestApp::start();
+    open(&app, &root);
+    for name in ["lab", "prod"] {
+        app.call(
+            "profile_save",
+            json!({
+                "previous": null,
+                "draft": {
+                    "name": name,
+                    "username": USERNAME,
+                    "auth": { "kind": "password", "password": PASSWORD },
+                },
+            }),
+        );
+    }
+    let login = |id: &str| app.call("host_login", json!({ "id": id, "protocol": null }));
+    assert_eq!(login("Lab/x.yaml")["kind"], "profile");
+    app.call(
+        "login_address_accept",
+        json!({ "id": "Lab/x.yaml", "changes": [] }),
+    );
+
+    fs::write(root.join("Lab").join("x.yaml"), "address: 192.0.2.5\n").unwrap();
+    app.call(
+        "folder_save_settings",
+        json!({
+            "path": "Lab",
+            "settings": { "credential_profile": "lab", "legacy_crypto": true },
+        }),
+    );
+    open(&app, &root);
+    let moved = login("Lab/x.yaml");
+    assert_eq!(moved["kind"], "moved", "{moved}");
+    assert_eq!(moved["changes"][0]["wasProfile"], "prod");
+    assert_eq!(moved["changes"][0]["profile"], "lab");
+}

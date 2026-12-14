@@ -1178,8 +1178,9 @@ fn edit<T>(
 }
 
 /// [`edit`] for an edit the user makes in the app that writes the
-/// credential profile `chosen` (the edit's own value: the host's, the
-/// folder's, the setting written) for the hosts `hosts` gives: a host that
+/// credential profile `chosen` gives (the edit's own value: the host's, the
+/// folder's when the save changes it, the setting written; worked out from
+/// the workspace as shown, before the edit) for the hosts `hosts` gives: a host that
 /// names it afterwards, and named another before, keeps where its login
 /// went, as gone with the profile chosen (#343). Only the value the edit
 /// writes counts: a profile changed outside the app (on disk, not yet
@@ -1187,12 +1188,16 @@ fn edit<T>(
 fn edit_choosing_profiles<T>(
     shell: &Shell,
     hosts: impl Fn(&Workspace) -> Vec<HostId>,
-    chosen: Option<&str>,
+    chosen: impl FnOnce(&Workspace) -> Option<String>,
     change: impl FnOnce(&mut Workspace) -> Result<T, EditError>,
 ) -> Result<Edited<T>, String> {
     let mut guard = shell.workspace();
     let workspace = guard.as_mut().ok_or("no workspace is open")?;
-    let chosen = chosen.map(str::trim).filter(|chosen| !chosen.is_empty());
+    let chosen = chosen(workspace);
+    let chosen = chosen
+        .as_deref()
+        .map(str::trim)
+        .filter(|chosen| !chosen.is_empty());
     let ids = match chosen {
         Some(_) => hosts(workspace),
         None => Vec::new(),
@@ -1321,12 +1326,22 @@ fn folder_save_settings(
     settings: Settings,
 ) -> Result<Edited<()>, String> {
     let below = |workspace: &Workspace| hosts_below(workspace, &path);
-    edit_choosing_profiles(
-        &shell,
-        below,
-        settings.credential_profile.as_deref(),
-        |workspace| workspace.write_folder_settings(&path, &settings),
-    )
+    // The folder's profile is chosen only when this save changes it: a
+    // save of another setting re-stamps nothing, even for a host that
+    // inherits it since an outside edit not yet shown.
+    let chosen = |workspace: &Workspace| {
+        let now = workspace
+            .folder(&path)
+            .and_then(|folder| folder.settings.credential_profile.clone());
+        let written = settings.credential_profile.clone()?;
+        let same = now
+            .as_deref()
+            .is_some_and(|now| enodix_core::credentials::same_profile_name(now, &written));
+        (!same).then_some(written)
+    };
+    edit_choosing_profiles(&shell, below, chosen, |workspace| {
+        workspace.write_folder_settings(&path, &settings)
+    })
 }
 
 #[tauri::command]
@@ -2143,23 +2158,29 @@ fn host_create(
     name: String,
     address: String,
 ) -> Result<Edited<HostId>, String> {
-    let edited = edit(&shell, |workspace| {
+    edit_adding_host(&shell, |workspace| {
         workspace.create_host(&folder, &name, &address)
-    })?;
-    see_hosts(&shell, std::slice::from_ref(&edited.result));
-    Ok(edited)
+    })
 }
 
-/// The app itself added the hosts `ids` to the open workspace (#343): their
-/// first login with a stored profile is kept without asking.
-fn see_hosts(shell: &Shell, ids: &[HostId]) {
-    let guard = shell.workspace();
-    let Some(workspace) = guard.as_ref() else {
-        return;
-    };
-    if let Err(error) = shell.places.see_hosts(workspace, ids) {
-        eprintln!("cannot keep the new hosts as seen: {error}");
+/// [`edit`] for an edit that adds a host to the open workspace: the host it
+/// returns is kept as the app wrote it (#343), under the same hold of the
+/// workspace, so a reload in between cannot take an outside edit of the
+/// new file for the app's own.
+fn edit_adding_host(
+    shell: &Shell,
+    change: impl FnOnce(&mut Workspace) -> Result<HostId, EditError>,
+) -> Result<Edited<HostId>, String> {
+    let mut guard = shell.workspace();
+    let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    let id = change(workspace).map_err(|error| error.to_string())?;
+    if let Err(error) = shell.places.see_hosts(workspace, std::slice::from_ref(&id)) {
+        eprintln!("cannot keep the new host as seen: {error}");
     }
+    Ok(Edited {
+        workspace: WorkspaceView::from(&*workspace),
+        result: id,
+    })
 }
 
 /// [`see_hosts`] for the hosts an import created.
@@ -2218,8 +2239,8 @@ fn hosts_setting_write(
     setting: SettingEdit,
 ) -> Result<Edited<SettingWritten>, String> {
     let chosen = |_: &Workspace| ids.clone();
-    let profile = match setting.setting {
-        ImportSetting::CredentialProfile => setting.value.as_deref(),
+    let profile = |_: &Workspace| match setting.setting {
+        ImportSetting::CredentialProfile => setting.value.clone(),
         _ => None,
     };
     edit_choosing_profiles(&shell, chosen, profile, |workspace| {
@@ -2259,7 +2280,7 @@ fn host_save_quick(
     legacy_crypto: bool,
     terminal_type: TerminalType,
 ) -> Result<Edited<HostId>, String> {
-    let edited = edit(&shell, |workspace| {
+    edit_adding_host(&shell, |workspace| {
         workspace.save_quick_host(
             &folder,
             &name,
@@ -2272,9 +2293,7 @@ fn host_save_quick(
                 terminal_type,
             },
         )
-    })?;
-    see_hosts(&shell, std::slice::from_ref(&edited.result));
-    Ok(edited)
+    })
 }
 
 /// Saves a host's fields, as edited in the side panel.
@@ -2285,7 +2304,7 @@ fn host_save(shell: State<'_, Shell>, host: Host) -> Result<Edited<()>, String> 
     edit_choosing_profiles(
         &shell,
         |_| vec![id.clone()],
-        profile.as_deref(),
+        |_| profile,
         |workspace| workspace.write_host(&host),
     )
 }
