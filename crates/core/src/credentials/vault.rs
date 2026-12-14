@@ -1262,14 +1262,16 @@ enum State {
 /// The keychain of an [`ActiveStore`], and whether it is a real one.
 enum Keychain {
     Decided(Box<dyn CredentialStore>, bool),
+    /// Asked each time until it gives a keychain, which is then kept: a
+    /// keychain that appears later in the run is used from then on (#356).
     Deciding {
-        decide: Mutex<Option<DecideKeychain>>,
-        decided: OnceLock<(Box<dyn CredentialStore>, bool)>,
+        decide: DecideKeychain,
+        decided: OnceLock<Box<dyn CredentialStore>>,
     },
 }
 
 /// What decides an [`ActiveStore`]'s keychain ([`ActiveStore::deciding`]).
-type DecideKeychain = Box<dyn FnOnce() -> Option<Box<dyn CredentialStore>> + Send>;
+type DecideKeychain = Box<dyn Fn() -> Option<Box<dyn CredentialStore>> + Send + Sync>;
 
 impl Keychain {
     fn decided(store: Box<dyn CredentialStore>, real: bool) -> Self {
@@ -1277,17 +1279,23 @@ impl Keychain {
     }
 
     fn get(&self) -> (&dyn CredentialStore, bool) {
+        static NO_KEYCHAIN: NoKeychain = NoKeychain;
         match self {
             Self::Decided(store, real) => (store.as_ref(), *real),
             Self::Deciding { decide, decided } => {
-                let (store, real) = decided.get_or_init(|| {
-                    let decide = decide.lock().unwrap_or_else(PoisonError::into_inner).take();
-                    match decide.and_then(|decide| decide()) {
-                        Some(store) => (store, true),
-                        None => (Box::new(NoKeychain) as Box<dyn CredentialStore>, false),
+                if let Some(store) = decided.get() {
+                    return (store.as_ref(), true);
+                }
+                match decide() {
+                    Some(store) => {
+                        // Another thread may have kept one first: that one
+                        // is used.
+                        let _ = decided.set(store);
+                        let store = decided.get().expect("a keychain was just kept");
+                        (store.as_ref(), true)
                     }
-                });
-                (store.as_ref(), *real)
+                    None => (&NO_KEYCHAIN, false),
+                }
             }
         }
     }
@@ -1499,14 +1507,19 @@ impl ActiveStore {
     /// [`without_keychain`](Self::without_keychain)) if it gives none.
     /// `decide` runs the first time the keychain is needed, not here: on
     /// Linux it looks for the Secret Service, which may take seconds, and
-    /// the app's window must not wait for that (#97).
+    /// the app's window must not wait for that (#97). Until it gives a
+    /// keychain it is asked again each time one is needed, and the first
+    /// it gives is kept: a keychain that appears later in the run (a
+    /// keyring that started after the app) is used without a restart
+    /// (#356). It should answer quickly when asked often (on Linux the
+    /// reason for no keychain is kept for a while).
     pub fn deciding(
-        decide: impl FnOnce() -> Option<Box<dyn CredentialStore>> + Send + 'static,
+        decide: impl Fn() -> Option<Box<dyn CredentialStore>> + Send + Sync + 'static,
         vault_file: impl Into<PathBuf>,
     ) -> Self {
         Self {
             keychain: Keychain::Deciding {
-                decide: Mutex::new(Some(Box::new(decide))),
+                decide: Box::new(decide),
                 decided: OnceLock::new(),
             },
             ..Self::new(Box::new(NoKeychain), vault_file)

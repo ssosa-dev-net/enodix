@@ -143,13 +143,21 @@ pub enum NoticeKind {
     /// (another drive) and is not copied: it goes on working where it is
     /// until it is set up again.
     SetUpAgain,
+    /// A data folder is a link to a folder others can open (Unix): it is
+    /// left as it is, and the user told (#356). Its `what` is
+    /// [`DATA_FOLDER`].
+    NotPrivate,
 }
+
+/// The `what` of a [`Notice`] about a data folder itself rather than one
+/// of [`MOVED`].
+pub const DATA_FOLDER: &str = "data";
 
 /// Something about where the data is that the user should be told.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Notice {
-    /// Which of [`MOVED`].
+    /// Which of [`MOVED`], or [`DATA_FOLDER`].
     pub what: &'static str,
     pub kind: NoticeKind,
     /// The words to show.

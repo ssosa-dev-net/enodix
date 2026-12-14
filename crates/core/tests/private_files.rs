@@ -247,10 +247,20 @@ fn the_data_folders_are_private_from_the_first_start() {
 
     let failed = private::private_folders(&[&new, &older, &linked]);
 
-    assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(mode(&new), 0o700);
     assert_eq!(mode(&older), 0o700);
+    // The link is not followed to change what it points to; it is reported
+    // (#356), saying what to do.
     assert_eq!(mode(&elsewhere), 0o755);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].0, linked);
+    assert!(failed[0].1.contains("is a link to"), "{}", failed[0].1);
+    assert!(failed[0].1.contains("chmod 700"), "{}", failed[0].1);
+
+    // Once what it points to is the user's alone, it is not reported.
+    set_mode(&elsewhere, 0o700);
+    assert!(private::private_folders(&[&linked]).is_empty());
+    assert_eq!(mode(&elsewhere), 0o700);
 }
 
 #[test]

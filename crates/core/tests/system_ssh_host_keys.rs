@@ -14,6 +14,7 @@
 
 mod support;
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use enodix_core::known_hosts::{HostKey, KnownHosts, FILE_NAME};
@@ -224,6 +225,11 @@ printf 'END\n'
                 .unwrap()
                 .to_string_lossy()
                 .starts_with(enodix_core::session::PRIVATE_FOLDER_PREFIX),
+            "{folder:?}"
+        );
+        assert_eq!(
+            folder.parent(),
+            Some(enodix_core::session::private_folders_root().as_path()),
             "{folder:?}"
         );
         assert!(!folder.exists(), "{folder:?} is still there");
@@ -686,6 +692,79 @@ fn folders_left_by_a_crash_are_swept_but_not_one_in_use() {
     assert!(in_use.exists());
     assert!(other.exists());
     drop(lock);
+}
+
+/// A folder another local user (or anything else) planted where the sweep
+/// looks, with a FIFO for the lock file, or a link to one, does not hang
+/// it (#356): the sweep opens nothing but a regular file, without
+/// following a link, and leaves such a folder as it is. It runs on a
+/// thread of its own here, given a few seconds.
+#[cfg(unix)]
+#[test]
+fn a_planted_fifo_or_link_never_holds_up_the_sweep() {
+    use enodix_core::session::{sweep_stale, PRIVATE_FOLDER_LOCK, PRIVATE_FOLDER_PREFIX};
+
+    let temporary = TempDir::new().unwrap();
+    let folder = |name: &str| {
+        let path = temporary
+            .path()
+            .join(format!("{PRIVATE_FOLDER_PREFIX}{name}"));
+        std::fs::create_dir(&path).unwrap();
+        path
+    };
+    let fifo_at = |path: &Path| {
+        let made = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    };
+    let fifo = folder("fifo");
+    fifo_at(&fifo.join(PRIVATE_FOLDER_LOCK));
+    let linked = folder("link");
+    let elsewhere = temporary.path().join("elsewhere-fifo");
+    fifo_at(&elsewhere);
+    std::os::unix::fs::symlink(&elsewhere, linked.join(PRIVATE_FOLDER_LOCK)).unwrap();
+    let left = folder("left");
+    std::fs::write(left.join(PRIVATE_FOLDER_LOCK), "").unwrap();
+
+    let root = temporary.path().to_path_buf();
+    let (done, swept) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        sweep_stale(&root, Duration::ZERO);
+        let _ = done.send(());
+    });
+    swept
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the sweep is held up by a FIFO");
+    assert!(fifo.exists(), "a folder with a FIFO is left as it is");
+    assert!(linked.exists(), "a folder with a link is left as it is");
+    assert!(elsewhere.exists());
+    assert!(!left.exists(), "a folder a crash left still goes");
+}
+
+/// The sessions' private folders are made in a folder of the user's own,
+/// never in the shared temporary folder on Linux (#356).
+#[test]
+fn private_folders_are_made_in_a_folder_of_the_users_own() {
+    use enodix_core::session::private_folders_root;
+
+    let root = private_folders_root();
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        match std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| Path::new(dir).is_dir()) {
+            Some(runtime) => assert_eq!(root, PathBuf::from(runtime)),
+            None => {
+                if let Some(home) = std::env::var_os("HOME") {
+                    assert!(root.starts_with(home), "{root:?}");
+                }
+            }
+        }
+        if std::env::var_os("HOME").is_some() {
+            assert_ne!(root, std::env::temp_dir());
+        }
+    } else {
+        assert_eq!(root, std::env::temp_dir());
+    }
 }
 
 /// An old device the app's own SSH cannot negotiate with (MD5 MACs only):

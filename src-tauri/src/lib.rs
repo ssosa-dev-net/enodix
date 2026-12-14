@@ -1689,6 +1689,9 @@ fn app_quit(app: AppHandle) {
 
 #[tauri::command]
 async fn profiles_list(app: AppHandle) -> Result<ProfilesView, String> {
+    // The Credentials view is opening: a keychain not found earlier is
+    // looked for again (#356).
+    KeychainStore::look_again();
     off_main(app, |shell| {
         with_profiles(shell, |_, _| Ok::<_, ProfileError>(()))
     })
@@ -6433,8 +6436,16 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 log_folder.clone(),
             ];
             let own: Vec<&Path> = own_folders.iter().map(PathBuf::as_path).collect();
+            // Said in the data notice too: a data folder that is a link to
+            // a folder others can open is left as it is (#356).
+            let mut not_private = Vec::new();
             for (folder, error) in private::private_folders(&own) {
-                eprintln!("{} cannot be made private: {error}", folder.display());
+                // Printed with the other notices below.
+                not_private.push(data_folders::Notice {
+                    what: data_folders::DATA_FOLDER,
+                    kind: data_folders::NoticeKind::NotPrivate,
+                    message: format!("{} cannot be made private: {error}", folder.display()),
+                });
             }
             // What an older version wrote with the system's default
             // permissions is tightened once, beside the start: a large log
@@ -6456,6 +6467,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             if let Some(taken) = renamed {
                 settled.notices.splice(0..0, taken.notices);
             }
+            settled.notices.extend(not_private);
             for what in &settled.moved {
                 eprintln!("moved {what} to {}", local_folder.display());
             }
@@ -6476,11 +6488,13 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     // former one while the data is still under it), which
                     // stays put if the product is renamed.
                     // Decided the first time it is needed, so that the window
-                    // never waits for the Secret Service (#97).
+                    // never waits for the Secret Service (#97), and asked
+                    // again while there is none: a keyring that starts
+                    // after the app is used without a restart (#356).
                     _ => ActiveStore::deciding(
                         move || {
                             KeychainStore::is_supported().then(|| {
-                                Box::new(KeychainStore::new(keychain_prefix))
+                                Box::new(KeychainStore::new(keychain_prefix.clone()))
                                     as Box<dyn enodix_core::credentials::CredentialStore>
                             })
                         },

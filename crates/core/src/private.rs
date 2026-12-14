@@ -209,6 +209,12 @@ fn walk(path: &Path, done: &mut Tightened) {
 /// does at every start for the data folder, the local one and its log
 /// folder, before anything is written there. Returns those that could not
 /// be, with the reason. Nothing on Windows (not even creating them).
+///
+/// A folder that is a link the user made to elsewhere is not changed (the
+/// app does not follow it to change what it points to), and is reported
+/// when what it points to is not private already: not a folder of this
+/// user's that others cannot open (#356). One that points to such a
+/// folder is not reported.
 pub fn private_folders(folders: &[&Path]) -> Vec<(PathBuf, String)> {
     if !cfg!(unix) {
         return Vec::new();
@@ -216,11 +222,53 @@ pub fn private_folders(folders: &[&Path]) -> Vec<(PathBuf, String)> {
     folders
         .iter()
         .filter_map(|folder| {
+            if let Some(reason) = open_link(folder) {
+                return Some((folder.to_path_buf(), reason));
+            }
             private_folder(folder)
                 .err()
                 .map(|error| (folder.to_path_buf(), error.to_string()))
         })
         .collect()
+}
+
+/// Why the link at `path` leaves the folder open to others; `None` when
+/// `path` is no link, or a link to a folder of this user's that only this
+/// user can open.
+fn open_link(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if !fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
+            return None;
+        }
+        let target = fs::read_link(path)
+            .map(|target| target.display().to_string())
+            .unwrap_or_else(|_| "elsewhere".into());
+        let left = "it is left as it is: make the folder it points to readable by you alone (chmod 700) or move the data back";
+        match fs::metadata(path) {
+            Ok(metadata) if !metadata.is_dir() => Some(format!(
+                "is a link to {target}, which is not a folder; {left}"
+            )),
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            Ok(metadata) if metadata.uid() != unsafe { libc::geteuid() } => Some(format!(
+                "is a link to {target}, a folder of another user; {left}"
+            )),
+            Ok(metadata) if metadata.permissions().mode() & 0o077 != 0 => Some(format!(
+                "is a link to {target}, which others can open (mode {:o}); {left}",
+                metadata.permissions().mode() & 0o777
+            )),
+            Ok(_) => None,
+            Err(error) => Some(format!(
+                "is a link to {target}, which cannot be opened ({error}); {left}"
+            )),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Unless the record `record` says it was done, tightens every tree below

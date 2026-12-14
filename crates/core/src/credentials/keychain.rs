@@ -63,10 +63,20 @@ impl KeychainStore {
 
     /// Why this system has no keychain this store can use, in a sentence
     /// for the user; `None` when it has one. On Linux the Secret Service is
-    /// looked for once per process (waiting a few seconds at most for it to
-    /// answer), and the answer kept.
+    /// looked for (waiting a few seconds at most for it to answer); a
+    /// connection made is kept for the run, but a failure only for half a
+    /// minute: the next call after that looks again, so that a keyring that
+    /// starts after the app is used without a restart (#356).
     pub fn unavailable() -> Option<String> {
         os::unavailable()
+    }
+
+    /// Forgets why the last look found no keychain, so that the next call
+    /// ([`unavailable`](Self::unavailable), or any store call) looks again
+    /// at once: what the app does when the Credentials view is opened
+    /// (#356). Nothing on systems whose answer cannot change.
+    pub fn look_again() {
+        os::look_again();
     }
 
     /// Starts looking for the keychain ([`unavailable`](Self::unavailable))
@@ -510,6 +520,8 @@ mod os {
 
     pub fn look_for() {}
 
+    pub fn look_again() {}
+
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
     }
@@ -788,8 +800,8 @@ mod os {
 
     use std::collections::HashMap;
     use std::sync::mpsc;
-    use std::sync::{Mutex, OnceLock, PoisonError};
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    use std::time::{Duration, Instant};
 
     use secret_service::blocking::{Item, SecretService};
     use secret_service::EncryptionType;
@@ -831,26 +843,97 @@ mod os {
         bus: Connection,
     }
 
-    /// The connection, made once per process, or why there is none.
-    type Reached = Result<Mutex<Connected>, String>;
+    /// How long the reason a look found no Secret Service is kept before
+    /// the next call that needs it looks again (#356): a keyring that
+    /// starts after the app (a desktop still logging in, a slow D-Bus
+    /// activation) is used from then on, without a restart.
+    /// [`look_again`] drops the reason at once.
+    const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(30);
 
-    fn connection() -> &'static Reached {
-        static CONNECTED: OnceLock<Reached> = OnceLock::new();
-        CONNECTED.get_or_init(|| {
-            // On a thread of its own, waited for at most `ANSWER_WAIT` (and a
-            // little): every call it makes has that timeout too, so it ends.
-            let (sender, answer) = mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = sender.send(connect());
-            });
-            match answer.recv_timeout(ANSWER_WAIT + Duration::from_secs(1)) {
-                Ok(connected) => connected.map(Mutex::new),
-                Err(_) => Err(format!(
+    /// The connection once made, or the last look's failure.
+    #[derive(Default)]
+    struct Probe {
+        connected: Option<Arc<Mutex<Connected>>>,
+        /// Why the last look found none, and when.
+        failed: Option<(String, Instant)>,
+        /// A look that did not answer in time, still waited for: its
+        /// connection is taken when it comes.
+        late: Option<mpsc::Receiver<Result<Connected, String>>>,
+    }
+
+    /// The probe, its lock held while a look is made: a second caller
+    /// waits for that look's answer rather than making one of its own.
+    fn probe() -> &'static Mutex<Probe> {
+        static PROBE: OnceLock<Mutex<Probe>> = OnceLock::new();
+        PROBE.get_or_init(Mutex::default)
+    }
+
+    /// The connection, or why there is none. Once made it is kept for the
+    /// run; a failure is kept for [`LOOK_AGAIN_AFTER`] (or until
+    /// [`look_again`]), then the Secret Service is looked for again.
+    fn connection() -> Result<Arc<Mutex<Connected>>, String> {
+        let mut probe = probe().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(connected) = &probe.connected {
+            return Ok(Arc::clone(connected));
+        }
+        // A look that answered after it was given up on.
+        if let Some(late) = &probe.late {
+            match late.try_recv() {
+                Ok(Ok(connected)) => return Ok(probe.keep(connected)),
+                Ok(Err(reason)) => {
+                    probe.late = None;
+                    probe.failed = Some((reason, Instant::now()));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => probe.late = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some((reason, when)) = &probe.failed {
+            if when.elapsed() < LOOK_AGAIN_AFTER || probe.late.is_some() {
+                return Err(reason.clone());
+            }
+        }
+        // On a thread of its own, waited for at most `ANSWER_WAIT` (and a
+        // little): every call it makes has that timeout too, so it ends.
+        let (sender, answer) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(connect());
+        });
+        match answer.recv_timeout(ANSWER_WAIT + Duration::from_secs(1)) {
+            Ok(Ok(connected)) => Ok(probe.keep(connected)),
+            Ok(Err(reason)) => {
+                probe.failed = Some((reason.clone(), Instant::now()));
+                Err(reason)
+            }
+            Err(_) => {
+                let reason = format!(
                     "the Secret Service did not answer within {} s",
                     ANSWER_WAIT.as_secs()
-                )),
+                );
+                probe.failed = Some((reason.clone(), Instant::now()));
+                probe.late = Some(answer);
+                Err(reason)
             }
-        })
+        }
+    }
+
+    impl Probe {
+        fn keep(&mut self, connected: Connected) -> Arc<Mutex<Connected>> {
+            let connected = Arc::new(Mutex::new(connected));
+            self.connected = Some(Arc::clone(&connected));
+            self.failed = None;
+            self.late = None;
+            connected
+        }
+    }
+
+    /// Forgets why the last look found no Secret Service, so that the next
+    /// call looks again at once. A connection made is kept.
+    pub fn look_again() {
+        let mut probe = probe().lock().unwrap_or_else(PoisonError::into_inner);
+        if probe.late.is_none() {
+            probe.failed = None;
+        }
     }
 
     /// Connects, and checks that there is a default collection to keep
@@ -881,7 +964,7 @@ mod os {
     }
 
     pub fn unavailable() -> Option<String> {
-        connection().as_ref().err().cloned()
+        connection().err()
     }
 
     /// Runs `call` with the connection, on a thread of its own, waiting
@@ -890,9 +973,8 @@ mod os {
     fn call<T: Send + 'static>(
         call: impl FnOnce(&Connected) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
-        let connected = connection()
-            .as_ref()
-            .map_err(|reason| StoreError(format!("no keychain: {reason}")))?;
+        let connected =
+            connection().map_err(|reason| StoreError(format!("no keychain: {reason}")))?;
         let (sender, answer) = mpsc::channel();
         std::thread::spawn(move || {
             let connected = connected.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1190,6 +1272,8 @@ mod os {
     }
 
     pub fn look_for() {}
+
+    pub fn look_again() {}
 
     fn unsupported() -> StoreError {
         StoreError("this system's keychain is not supported yet".into())

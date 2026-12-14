@@ -165,7 +165,7 @@ pub async fn ask_client_algorithms(program: Option<&str>) -> ClientAlgorithms {
 }
 
 fn query(program: &str, what: &str) -> Option<String> {
-    let mut command = std::process::Command::new(program);
+    let mut command = std::process::Command::new(find_program(program)?);
     command
         .args(["-Q", what])
         .stdin(std::process::Stdio::null())
@@ -302,9 +302,82 @@ pub const NO_IDENTITY_FILE: &str = "no_identity";
 /// runs, so that the sweep of folders left by a crash passes it by.
 pub const PRIVATE_FOLDER_LOCK: &str = "in_use";
 
-/// The prefix of the private folder's name, in the system's temporary
-/// folder.
+/// The prefix of the private folder's name, in
+/// [`private_folders_root`].
 pub const PRIVATE_FOLDER_PREFIX: &str = "enodix-ssh-";
+
+/// Where the sessions' private folders are made: a folder of this user's
+/// alone, never one other users write in (#356). On Linux (and the other
+/// Unix systems but macOS) the user's runtime folder (`XDG_RUNTIME_DIR`),
+/// else the user's cache folder (`XDG_CACHE_HOME`, else `~/.cache`), and
+/// the shared temporary folder only when the user has neither (no `HOME`).
+/// On Windows and macOS the temporary folder, which is the user's own
+/// there.
+pub fn private_folders_root() -> PathBuf {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let absolute = |name: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        if let Some(runtime) = absolute("XDG_RUNTIME_DIR").filter(|path| path.is_dir()) {
+            return runtime;
+        }
+        if let Some(cache) =
+            absolute("XDG_CACHE_HOME").or_else(|| absolute("HOME").map(|home| home.join(".cache")))
+        {
+            return cache;
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// The ssh client `program` as the path to start: a name with no folder in
+/// it (`ssh`) is looked for in the folders of the `PATH`, the absolute ones
+/// only, so that a file of that name in the current folder is never taken
+/// for it (an empty or relative `PATH` entry would name the current
+/// folder); on Windows with the extensions of `PATHEXT` too. A path is
+/// taken as it is. `None` when the name is in no folder of the `PATH`.
+pub fn find_program(program: &str) -> Option<PathBuf> {
+    find_program_in(program, std::env::var_os("PATH").as_deref())
+}
+
+/// [`find_program`] with `path` for the `PATH`.
+pub fn find_program_in(program: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let given = Path::new(program);
+    if given.components().count() != 1 || given.is_absolute() {
+        return Some(given.to_path_buf());
+    }
+    let names: Vec<String> = if cfg!(windows) && given.extension().is_none() {
+        let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        extensions
+            .split(';')
+            .filter(|extension| !extension.is_empty())
+            .map(|extension| format!("{program}{}", extension.to_ascii_lowercase()))
+            .collect()
+    } else {
+        vec![program.to_owned()]
+    };
+    std::env::split_paths(path?)
+        .filter(|folder| folder.is_absolute())
+        .flat_map(|folder| names.iter().map(move |name| folder.join(name)))
+        .find(|candidate| is_program(candidate))
+}
+
+/// Whether `path` is a file that can be run (on Unix, with an execute bit).
+fn is_program(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    metadata.is_file()
+}
 
 /// How long the client may take to connect and finish the key exchange
 /// (`ConnectTimeout`, which OpenSSH applies to both) when it fetches the
@@ -486,10 +559,20 @@ struct PrivateFolder {
 }
 
 impl PrivateFolder {
+    /// Sweeps what crashes left, then makes the folder: on a blocking
+    /// thread, never an async worker (the sweep opens files and removes
+    /// folders).
+    async fn make() -> io::Result<Self> {
+        tokio::task::spawn_blocking(Self::create)
+            .await
+            .unwrap_or_else(|error| Err(io::Error::other(error)))
+    }
+
     fn create() -> io::Result<Self> {
-        let temporary = std::env::temp_dir();
-        sweep_stale(&temporary, STALE_AFTER);
-        let path = temporary.join(format!("{PRIVATE_FOLDER_PREFIX}{}", uuid::Uuid::new_v4()));
+        let root = private_folders_root();
+        crate::private::make_folders(&root)?;
+        sweep_stale(&root, STALE_AFTER);
+        let path = root.join(format!("{PRIVATE_FOLDER_PREFIX}{}", uuid::Uuid::new_v4()));
         // Changed on Unix only.
         #[allow(unused_mut)]
         let mut builder = fs::DirBuilder::new();
@@ -542,6 +625,12 @@ impl Drop for PrivateFolder {
 /// (the app ended before the session did): those older than `stale_after`
 /// whose lock file no session holds. A folder in use is never removed: its
 /// session holds the lock (and on Windows its client runs in it).
+///
+/// Only this user's own folders are looked at (on Unix), and in them only
+/// a regular lock file is opened: it is opened without following a link
+/// and without waiting (a FIFO put there would otherwise block the sweep
+/// for ever, #356), and anything else there leaves the folder as it is.
+/// It blocks on the file system: run it off the async workers.
 pub fn sweep_stale(temporary: &Path, stale_after: Duration) {
     let Ok(entries) = fs::read_dir(temporary) else {
         return;
@@ -564,14 +653,13 @@ pub fn sweep_stale(temporary: &Path, stale_after: Duration) {
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age >= stale_after);
-        if !metadata.is_dir() || !old {
+        if !metadata.is_dir() || !old || !owned_by_this_user(&metadata) {
             continue;
         }
-        let free = match fs::OpenOptions::new()
-            .read(true)
-            .open(path.join(PRIVATE_FOLDER_LOCK))
-        {
-            Ok(file) => file.try_lock().is_ok(),
+        let free = match open_lock(&path.join(PRIVATE_FOLDER_LOCK)) {
+            Ok(file) => {
+                file.metadata().is_ok_and(|metadata| metadata.is_file()) && file.try_lock().is_ok()
+            }
             // Left before its lock file was made.
             Err(error) => error.kind() == io::ErrorKind::NotFound,
         };
@@ -579,6 +667,35 @@ pub fn sweep_stale(temporary: &Path, stale_after: Duration) {
             let _ = fs::remove_dir_all(&path);
         }
     }
+}
+
+/// Whether the file whose `metadata` this is belongs to the user running
+/// the app (always on Windows, where the folder is the user's own).
+fn owned_by_this_user(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        metadata.uid() == unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        true
+    }
+}
+
+/// Opens a private folder's lock file for the sweep: on Unix never through
+/// a link, and without waiting for a writer should it be a FIFO.
+fn open_lock(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    options.open(path)
 }
 
 /// Runs one session of the system's ssh client over `link` until it ends:
@@ -755,6 +872,18 @@ async fn prepare(
     link: &mut Link,
 ) -> Result<Prepared, CloseReason> {
     let failed = |reason: String| CloseReason::Failed(OpenError::KnownHosts(reason));
+    // The client by its full path, found on the `PATH` (never in the
+    // current folder, #356).
+    let Some(program) = find_program(&target.program) else {
+        return Err(CloseReason::Failed(OpenError::Connect(format!(
+            "the system's ssh client \"{}\" is in no folder of the PATH: install the OpenSSH client",
+            target.program
+        ))));
+    };
+    let target = &SystemSshTarget {
+        program: program.to_string_lossy().into_owned(),
+        ..target.clone()
+    };
     let host = &target.host;
     if let Some(file) = &host.identity_file {
         if identity_argument(file).is_none() {
@@ -795,7 +924,7 @@ async fn prepare(
         }
         _ => None,
     };
-    let folder = PrivateFolder::create().map_err(|error| {
+    let folder = PrivateFolder::make().await.map_err(|error| {
         failed(format!(
             "cannot make a private folder for the host keys of the system's ssh client: {error}"
         ))
