@@ -1442,8 +1442,12 @@ check imports nothing before it has taken that folder off Python's path.
   or, on a computer without it, with `enodix-cli logins accept`, which
   shows the same list (control and invisible characters made visible) and
   asks on the terminal, or with nobody to ask takes only the digest of the
-  exact list it confirms (never a yes to all). It is refused while the app
-  runs, in a script job, and at a folder not approved on this computer.
+  exact list it confirms (no option confirms whatever waits). The digest
+  binds a yes to a listing, not to a person: a program running as your
+  user can list and accept as well, as it can write the app's data
+  folder, so same-user code is outside what this protects against. It is
+  refused while the app runs (detected by the app's credential agent), in
+  a script job, and at a folder not approved on this computer.
   A typed password
   goes where you typed it; reconnecting by hand later with the same typed
   password asks first when the address changed. Confirming keeps only the

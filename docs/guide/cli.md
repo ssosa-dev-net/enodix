@@ -360,15 +360,16 @@ enodix-cli proxy-login unmark C:\Work\inventory corp-proxy
 example `r1 was 10.0.0.1 and is now 203.0.113.9`, or `evil at 203.0.113.9
 is new on this computer: ...`), then the listing's **digest**. A control
 character or an invisible one (a zero-width space, a right-to-left mark) in
-a host name, address or profile is shown as `\u{202e}`, so a name cannot
-hide what it is. `--profile <name>` and `--proxy-login <secret>` (each
+a host id, name, address or profile is shown as `\u{202e}`, and a
+backslash as `\\`, so a name cannot hide what it is or pass for an escaped
+character. The host id is shown before each line. `--profile <name>` and `--proxy-login <secret>` (each
 repeated) narrow the listing to those profiles and proxy logins; `--json`
 prints it as JSON:
 
 ```json
 {
   "format": 1,
-  "workspace": { "root": "C:\\Work\\inventory", "id": "inventory" },
+  "workspace": { "root": "C:\\\\Work\\\\inventory", "id": "inventory" },
   "waiting": [
     {
       "host": "site/evil.yaml", "name": "evil", "way": "ssh",
@@ -383,7 +384,13 @@ prints it as JSON:
 }
 ```
 
-`way` is `ssh`, `telnet`, `serial` or `proxy`. A proxy login's first use
+Every string the workspace or a device decides (`workspace.root` and
+`id`, `host`, `name`, `profile`, `proxy_login`, `was_profile`, the
+places' `address` and `via`, `text`) is escaped in the JSON the same way:
+`"site/ev\\u{202e}il.yaml"` is a host file name holding a right-to-left
+mark, and the path `C:\Work\inventory` is `C:\\Work\\inventory` once
+escaped (`"C:\\\\Work\\\\inventory"` in the JSON text). `way` is `ssh`,
+`telnet`, `serial` or `proxy`. A proxy login's first use
 has `"way": "proxy"`, `"host": null`, its secret in `proxy_login` and the
 proxy in `now.address`. `was` is where the login went before (or, with
 `was_sighted`, what the host was when this computer first saw it); `null`
@@ -398,7 +405,11 @@ means never.
   terminal) it takes only `--expect-digest <digest>`, the digest that
   `logins list` printed, with the same `--profile` and `--proxy-login`. It
   is refused if anything changed since: a host edited, added or removed, or
-  another listing given. There is no "yes to all".
+  another listing given. There is no option that confirms whatever waits.
+  The digest binds the yes to a listing, not to a person: whoever runs it
+  should have read that listing. A program that runs as your user can list
+  and accept too, as it can write the app's data folder; keeping such code
+  off the host is not something these commands can do.
 - A login that changed between the listing and the yes is never confirmed;
   it is named and still waits (exit 1).
 
@@ -407,7 +418,7 @@ It prints `confirmed N logins` and exits 0, or exits 1 with the reason.
 `proxy-login list` lists the workspace's named secrets, which of them are
 proxy logins, and the hosts that name each one with their proxy (`--json`:
 `{"format": 1, "secrets": [{"name", "proxy_login", "used_by": [{"host",
-"proxy"}]}]}`). `proxy-login mark` shows the hosts and proxies that would
+"proxy"}]}]}`, escaped as above). `proxy-login mark` shows the hosts and proxies that would
 get the secret and asks on the terminal. With nobody to ask, it needs
 `--yes`, which marks only the one secret named on the command line. Mark a
 secret only if it was made to log in to that proxy. Its first use at each
@@ -417,8 +428,14 @@ away, and marking it again asks again before its next use.
 These commands:
 
 - work only for a workspace folder approved on this computer, as in the
-  app. The first folder a workspace's id is seen at is its approved one; a
-  copy elsewhere is refused (approve it in the app);
+  app. Listing writes no approval, and ties the workspace to no folder.
+  The first `logins accept` or `proxy-login mark` that writes an approval
+  for a workspace id with no approved folder yet makes its folder the
+  approved one, as the app does when it first opens it. After that a copy
+  elsewhere with the same id is refused here, and so are `run`, `backup`,
+  `credentials` and `tunnel` from it (approve it in the app). A host that
+  checks the workspace out at a new path for each build should give its
+  approvals from the path it keeps;
 - are refused in a script job, and while the app runs on this computer:
   give the approvals there, or close it first (the two would write the
   same file);

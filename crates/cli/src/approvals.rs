@@ -120,10 +120,10 @@ fn options<'a>(args: &'a [String], allowed: Allowed) -> Result<Options<'a>, Fail
 
 /// The workspace at `root` and where its approvals are kept, refused in a
 /// script job, while the app runs, and at a folder not approved for the
-/// workspace's identifier on this computer. A workspace identifier seen
-/// here for the first time gets this folder as its approved one, as the
-/// app does when it first opens it, so an approval given here is never
-/// used by a copy elsewhere.
+/// workspace's identifier on this computer. Only read: listing never
+/// makes this folder the approved one ([`pin_folder`] does, when an
+/// approval is written), so a host that checks a workspace out at a new
+/// path for each build is not tied to one of them by a list.
 fn approved_workspace(root: &str) -> Result<(Workspace, LoginPlaces), Failure> {
     if ScriptTargets::from_environment().is_some() {
         return Err(Failure::Error(
@@ -133,9 +133,22 @@ fn approved_workspace(root: &str) -> Result<(Workspace, LoginPlaces), Failure> {
     let workspace = open_workspace(root)?;
     refuse_while_the_app_runs()?;
     let places = LoginPlaces::in_data_folder(&data_folder()?);
+    refuse_unapproved(places.folder_access(&workspace))?;
+    Ok((workspace, places))
+}
+
+/// Before an approval is written: a workspace identifier with no approved
+/// folder on this computer gets this one, as when the app first opens it,
+/// so the approval is never used by a copy elsewhere with the same
+/// identifier.
+fn pin_folder(places: &LoginPlaces, workspace: &Workspace) -> Result<(), Failure> {
     let access = places
-        .note_folder(&workspace)
+        .note_folder(workspace)
         .map_err(|error| Failure::Error(format!("cannot read what is approved here: {error}")))?;
+    refuse_unapproved(access)
+}
+
+fn refuse_unapproved(access: FolderAccess) -> Result<(), Failure> {
     if let FolderAccess::Unapproved { id, approved } = access {
         let folders: Vec<String> = approved
             .iter()
@@ -151,7 +164,7 @@ fn approved_workspace(root: &str) -> Result<(Workspace, LoginPlaces), Failure> {
             }
         )));
     }
-    Ok((workspace, places))
+    Ok(())
 }
 
 /// The logins of `workspace` that wait for a yes, narrowed to the
@@ -199,8 +212,8 @@ fn list_logins(args: &[String]) -> Result<(), Failure> {
         let listing = Listing {
             format: 1,
             workspace: WorkspaceOf {
-                root: workspace.root().display().to_string(),
-                id: workspace.id(),
+                root: visible(&workspace.root().display().to_string()),
+                id: workspace.id().map(visible),
             },
             waiting: changes.iter().map(Waiting::of).collect(),
             digest: &digest,
@@ -231,9 +244,22 @@ fn listing_text(changes: &[AddressChange]) -> String {
         count => format!("{count} logins wait for a yes:\n"),
     };
     for change in changes {
-        text.push_str(&format!("  - {}\n", visible(&change.to_string())));
+        text.push_str(&format!(
+            "  - {}: {}\n",
+            listed_as(change),
+            visible(&change.to_string())
+        ));
     }
     text
+}
+
+/// What a listed login is about: the host's id, or the proxy login.
+fn listed_as(change: &AddressChange) -> String {
+    if change.way == LoginWay::Proxy {
+        format!("proxy login {}", visible(&change.name))
+    } else {
+        visible(change.host.as_str())
+    }
 }
 
 /// `logins accept <workspace> [--profile <name>...] [--proxy-login <secret>...] [--expect-digest <digest>]`.
@@ -260,7 +286,7 @@ fn accept_logins(args: &[String]) -> Result<(), Failure> {
         })?),
     };
     let store = open_store_here()?;
-    let profiles = profiles_of(store.as_ref(), &workspace, places);
+    let profiles = profiles_of(store.as_ref(), &workspace, places.clone());
     let shown = waiting(&profiles, &given)?;
     if let Some(expected) = given.digest {
         let digest = logins_digest(&workspace, &shown);
@@ -281,6 +307,7 @@ fn accept_logins(args: &[String]) -> Result<(), Failure> {
             return Err(Failure::Error("nothing was confirmed".into()));
         }
     }
+    pin_folder(&places, &workspace)?;
     let left = profiles
         .accept_logins(&shown)
         .map_err(|error| Failure::Error(error.to_string()))?;
@@ -349,13 +376,13 @@ fn list_proxy_logins(args: &[String]) -> Result<(), Failure> {
     let entries: Vec<SecretEntry> = names
         .iter()
         .map(|name| SecretEntry {
-            name: name.clone(),
+            name: visible(name),
             proxy_login: marked.contains(name),
             used_by: proxy_login_uses(&workspace, name)
                 .into_iter()
                 .map(|found| ProxyUse {
-                    host: found.host.to_string(),
-                    proxy: found.proxy,
+                    host: visible(found.host.as_str()),
+                    proxy: visible(&found.proxy),
                 })
                 .collect(),
         })
@@ -374,7 +401,7 @@ fn list_proxy_logins(args: &[String]) -> Result<(), Failure> {
         text.push_str("No named secret is stored for this workspace.\n");
     }
     for entry in &entries {
-        text.push_str(&visible(&entry.name));
+        text.push_str(&entry.name);
         if entry.proxy_login {
             text.push_str(" (proxy login)");
         }
@@ -382,8 +409,7 @@ fn list_proxy_logins(args: &[String]) -> Result<(), Failure> {
         for found in &entry.used_by {
             text.push_str(&format!(
                 "  {} names it for the proxy {}\n",
-                visible(&found.host),
-                visible(&found.proxy)
+                found.host, found.proxy
             ));
         }
     }
@@ -443,10 +469,13 @@ fn mark_proxy_login(args: &[String], on: bool) -> Result<(), Failure> {
     if let Some(terminal) = &mut terminal {
         let uses = proxy_login_uses(&workspace, name);
         let mut text = if uses.is_empty() {
-            format!("No host names {} as its proxy login now.\n", visible(name))
+            format!(
+                "Mark {} as a proxy login? No host names it as its proxy login now.\n",
+                visible(name)
+            )
         } else {
             format!(
-                "Marked, {} goes to these proxies, for these hosts:\n",
+                "Mark {} as a proxy login? It would go to these proxies, for these hosts:\n",
                 visible(name)
             )
         };
@@ -458,7 +487,7 @@ fn mark_proxy_login(args: &[String], on: bool) -> Result<(), Failure> {
             ));
         }
         text.push_str(
-            "Its first use at each proxy still waits for a yes (logins list, logins accept).\n",
+            "Its first use at each proxy would still wait for a yes (logins list, logins accept).\n",
         );
         terminal.say(&text);
         let answer = terminal.ask(&format!(
@@ -469,6 +498,7 @@ fn mark_proxy_login(args: &[String], on: bool) -> Result<(), Failure> {
             return Err(Failure::Error("nothing was marked".into()));
         }
     }
+    pin_folder(&places, &workspace)?;
     secrets
         .mark_proxy_login(name, true)
         .map_err(|error| Failure::Error(error.to_string()))?;
@@ -481,19 +511,21 @@ fn mark_proxy_login(args: &[String], on: bool) -> Result<(), Failure> {
 #[derive(Serialize)]
 struct Listing<'a> {
     format: u8,
-    workspace: WorkspaceOf<'a>,
+    workspace: WorkspaceOf,
     waiting: Vec<Waiting>,
     digest: &'a str,
 }
 
 #[derive(Serialize)]
-struct WorkspaceOf<'a> {
+struct WorkspaceOf {
     root: String,
-    id: Option<&'a str>,
+    id: Option<String>,
 }
 
 /// One login that waits, as `logins list --json` prints it (a contract:
-/// the names are pinned).
+/// the names are pinned). Every string the workspace or a device decides
+/// is escaped as `text` is ([`visible`]: control and invisible characters
+/// as `\u{..}`, a backslash doubled), so none can hide what it is.
 #[derive(Serialize)]
 struct Waiting {
     /// The host's id; none for a proxy login.
@@ -547,9 +579,9 @@ struct Place {
 impl Place {
     fn of(place: &LoginPlace) -> Self {
         Self {
-            address: place.address.clone(),
+            address: visible(&place.address),
             port: place.port,
-            via: place.via.clone(),
+            via: place.via.as_deref().map(visible),
             tls: place.tls,
         }
     }
@@ -568,15 +600,15 @@ impl Waiting {
     fn of(change: &AddressChange) -> Self {
         let proxy = change.way == LoginWay::Proxy;
         Self {
-            host: (!proxy).then(|| change.host.to_string()),
-            name: change.name.clone(),
+            host: (!proxy).then(|| visible(change.host.as_str())),
+            name: visible(&change.name),
             way: way_name(change.way),
-            profile: (!proxy).then(|| change.profile.clone()),
-            proxy_login: proxy.then(|| change.name.clone()),
+            profile: (!proxy).then(|| visible(&change.profile)),
+            proxy_login: proxy.then(|| visible(&change.name)),
             jump_host: change.jump_host,
             was: change.was.as_ref().map(Place::of),
             was_way: change.was_way.map(way_name),
-            was_profile: change.was_profile.clone(),
+            was_profile: change.was_profile.as_deref().map(visible),
             was_sighted: change.was_sighted,
             profile_changed: change.profile_changed,
             now: Place::of(&change.now),

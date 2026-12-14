@@ -14,11 +14,14 @@ use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use enodix_core::app_state::resolved_path;
+use enodix_core::credentials::LoginPlaces;
 use enodix_core::credentials::{
     vault_file, AgentAccess, AgentEndpoint, AgentServer, CredentialProfile, CredentialStore,
     KdfParams, MemoryStore, ProfileAuth, ScopedProfile, ScopedSecret, SecretValue, StoreContents,
     Vault,
 };
+use enodix_core::workspace::Workspace;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -262,7 +265,9 @@ fn waiting_logins_are_confirmed_only_as_listed() {
     let listing = setup.listing(&[]);
     let waiting = listing["waiting"].as_array().unwrap();
     assert_eq!(waiting.len(), 1, "{listing}");
-    assert_eq!(waiting[0]["host"], evil);
+    // Every string escaped as the text is.
+    assert_eq!(waiting[0]["host"], "site/ev\\u{202e}il.yaml");
+    assert_eq!(waiting[0]["name"], "ev\\u{202e}il");
     assert_eq!(waiting[0]["way"], "ssh");
     assert_eq!(waiting[0]["profile"], "lab");
     assert_eq!(waiting[0]["proxy_login"], Value::Null);
@@ -279,7 +284,10 @@ fn waiting_logins_are_confirmed_only_as_listed() {
     assert_eq!(plain.status.code(), Some(0), "{}", stderr(&plain));
     let shown = stdout(&plain);
     assert!(shown.contains("1 login waits for a yes:"), "{shown}");
-    assert!(shown.contains("ev\\u{202e}il at 203.0.113.9"), "{shown}");
+    assert!(
+        shown.contains("  - site/ev\\u{202e}il.yaml: ev\\u{202e}il at 203.0.113.9"),
+        "{shown}"
+    );
     assert!(!shown.contains('\u{202E}'), "{shown}");
     assert!(
         shown.contains(&format!("digest: {}", digest(&listing))),
@@ -423,6 +431,45 @@ fn a_proxy_login_is_marked_and_its_first_use_confirmed() {
     );
 }
 
+/// Listing reads only: a host that checks the workspace out at a new path
+/// for each build is not tied to one of them by a list. The folder
+/// becomes the workspace's approved one when an approval is written.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn listing_ties_no_folder_and_an_approval_does() {
+    let setup = Setup::new();
+    let Some(_keychain) = keychain(&setup) else {
+        return;
+    };
+    let checkout = setup.temp.path().join("build-2");
+    fs::create_dir_all(checkout.join("site")).unwrap();
+    for file in ["_workspace.yaml", "site/r1.yaml", "proxied.yaml"] {
+        fs::copy(setup.workspace.join(file), checkout.join(file)).unwrap();
+    }
+    let checkout = checkout.to_str().unwrap();
+    let ws = setup.ws();
+    for root in [ws, checkout, ws] {
+        let listed = setup.run(&["logins", "list", root]);
+        assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+        let listed = setup.run(&["proxy-login", "list", root]);
+        assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+    }
+    let kept = fs::read_to_string(setup.data.join("login-places.json")).unwrap_or_default();
+    assert!(!kept.contains("\"folder\""), "a list kept a folder: {kept}");
+    assert_eq!(
+        answered(&setup.run(&["credentials", checkout, "site/r1.yaml"]))["username"],
+        "admin"
+    );
+
+    // An approval written at the first checkout ties the identifier to it.
+    let marked = setup.run(&["proxy-login", "mark", ws, "squid", "--yes"]);
+    assert_eq!(marked.status.code(), Some(0), "{}", stderr(&marked));
+    refused(
+        &setup.run(&["logins", "list", checkout]),
+        "this folder is not approved on this computer",
+    );
+}
+
 /// Never in a script job, never while the app runs (it gives these
 /// approvals itself, and both write the same file), and never at a folder
 /// not approved for the workspace on this computer.
@@ -465,10 +512,12 @@ fn approvals_are_refused_in_a_job_while_the_app_runs_and_at_an_unapproved_folder
     }
     assert!(!setup.data.join("login-places.json").exists());
 
-    // The first folder is the workspace's (as the app takes it); a copy
-    // elsewhere with the same identifier is not approved.
-    let unmarked = setup.run(&["proxy-login", "unmark", ws, "squid"]);
-    assert_eq!(unmarked.status.code(), Some(0), "{}", stderr(&unmarked));
+    // Once a folder is the workspace's (as the app takes the first it
+    // opens), a copy elsewhere with the same identifier is not approved.
+    let opened = Workspace::open(resolved_path(&setup.workspace)).unwrap();
+    LoginPlaces::in_data_folder(&setup.data)
+        .note_folder(&opened)
+        .unwrap();
     let copy = setup.temp.path().join("copy");
     fs::create_dir_all(&copy).unwrap();
     fs::write(copy.join("_workspace.yaml"), format!("id: {SCOPE}\n")).unwrap();

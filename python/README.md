@@ -169,8 +169,17 @@ enodix-cli proxy-login mark ~/inventory corp-proxy
 For a pipeline with nobody at a terminal, read `logins list` yourself and
 give the digest it printed: `enodix-cli logins accept ~/inventory
 --expect-digest <digest>` confirms exactly that listing, and is refused if
-anything changed since. There is no "yes to all", and the package never
-confirms anything by itself. See
+anything changed since. The package never confirms anything by itself.
+The digest ties the yes to a listing, not to a person: a program running as
+the same user could list and accept as well, as it could write the app's
+data folder, so such code is outside what this protects against.
+
+The first approval written for a workspace (`logins accept`, `proxy-login
+mark`) makes the folder it was given from the workspace's approved one on
+this computer; listing ties it to nothing. If your pipeline checks the
+workspace out at a new path for each build, give approvals and run your
+scripts from one path you keep: another checkout of the same workspace is
+then refused until it is approved in the app. See
 [Confirm waiting logins and mark proxy logins](../docs/guide/cli.md#confirm-waiting-logins-and-mark-proxy-logins).
 
 ### Host keys and who gets the login
