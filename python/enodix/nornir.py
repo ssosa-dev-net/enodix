@@ -128,7 +128,7 @@ from nornir.core.inventory import (
     ParentGroups,
 )
 
-from . import Folder, EnodixError, LoginsRefused, Tunnels, host_credentials, inventory, tunnels
+from . import CliFailed, Folder, EnodixError, LoginsRefused, Tunnels, host_credentials, inventory, tunnels
 from ._tunnel import (
     no_chain_reason,
     Unreachable,
@@ -295,7 +295,15 @@ def _logins(exported: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
     ids = [host["id"] for host in exported["hosts"] if host["settings"]["credential_profile"]]
     if not ids:
         return {}
-    answers = host_credentials(root, ids)
+    try:
+        answers = host_credentials(root, ids)
+    except CliFailed as error:
+        raise CliFailed(
+            f"cannot get the logins of the inventory's hosts: {error}. Set the profile up, "
+            "limit the inventory to other hosts, or load it with credentials=False",
+            error.status,
+            error.reason,
+        ) from error
     refused = {host: answer["refused"] for host, answer in answers.items() if answer["login"] is None}
     missing = [host for host in ids if host not in answers]
     for host in missing:

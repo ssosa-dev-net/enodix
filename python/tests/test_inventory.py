@@ -9,6 +9,7 @@ import subprocess
 import threading
 import unittest
 from pathlib import Path
+from typing import Any, List
 from unittest import mock
 
 from nornir import InitNornir
@@ -17,7 +18,7 @@ from nornir.core.inventory import Inventory
 
 import enodix
 from enodix import _cli
-from enodix.nornir import EnodixInventory
+from enodix.nornir import EnodixInventory, _logins
 
 from support import SCOPE, BridgeTest
 
@@ -340,6 +341,78 @@ class Logins(BridgeTest):
         self.assertIsNone(answers["devices/r-pass.yaml"]["refused"])
         self.assertIsNone(answers["devices/r-pass2.yaml"]["login"])
         self.assertEqual(answers["devices/r-pass2.yaml"]["refused"], reason)
+
+    def older_binary(self, store_fails_for: str = "") -> "mock._patch[Any]":
+        """The binary as one older than ``credentials --host`` answers (exit
+        2 for that form), the one-host form run for real; for the host
+        ``store_fails_for`` its store fails, as when the app says no."""
+        real = subprocess.run
+
+        def answer(command: List[str], *args: Any, **kwargs: Any) -> Any:
+            if "credentials" in command and any(part.startswith("--host") for part in command):
+                return subprocess.CompletedProcess(
+                    command, 2, b"", b'enodix-cli: unknown option "--host"\n'
+                )
+            if "credentials" in command and store_fails_for in command:
+                return subprocess.CompletedProcess(
+                    command,
+                    1,
+                    b"",
+                    b"enodix-cli: error: the credential store failed: the app refused to give it out\n",
+                )
+            return real(command, *args, **kwargs)
+
+        return mock.patch("enodix._cli.subprocess.run", side_effect=answer)
+
+    def asked_one_by_one(self, started: Any) -> List[str]:
+        return [
+            call.args[0][-1]
+            for call in started.call_args_list
+            if "credentials" in call.args[0] and not any(part.startswith("--host") for part in call.args[0])
+        ]
+
+    def test_an_older_binary_is_asked_host_by_host_each_checked(self) -> None:
+        self.workspace.write("devices/r-pass2.yaml", "address: 127.0.0.2\n")
+        both = ["devices/r-pass.yaml", "devices/r-pass2.yaml"]
+        enodix.host_credentials(self.workspace.root, both)
+        self.workspace.write("devices/r-pass2.yaml", "address: 203.0.113.9\n")
+        with self.older_binary() as started:
+            answers = enodix.host_credentials(
+                self.workspace.root, ["devices\\r-pass.yaml", "devices/r-pass2.yaml", "devices/r-missing.yaml"]
+            )
+        self.assertEqual(
+            self.asked_one_by_one(started), ["devices/r-pass.yaml", "devices/r-pass2.yaml", "devices/r-missing.yaml"]
+        )
+        # Keyed as the batched form keys them: "/" between folders.
+        self.assertEqual(list(answers), ["devices/r-pass.yaml", "devices/r-pass2.yaml", "devices/r-missing.yaml"])
+        self.assertEqual(answers["devices/r-pass.yaml"]["login"]["username"], self.server.profile("lab")["username"])
+        self.assertIsNone(answers["devices/r-pass2.yaml"]["login"])
+        self.assertIn("203.0.113.9", answers["devices/r-pass2.yaml"]["refused"])
+        self.assertIn("is not set up on this computer", answers["devices/r-missing.yaml"]["refused"])
+
+    def test_an_older_binary_s_store_failure_or_unknown_host_stops_at_once(self) -> None:
+        ids = ["devices/r-pass.yaml", "devices/r-key.yaml", "devices/r-agent.yaml"]
+        with self.older_binary(store_fails_for="devices/r-key.yaml") as started:
+            with self.assertRaises(enodix.CliFailed) as raised:
+                enodix.host_credentials(self.workspace.root, ids)
+        self.assertEqual(raised.exception.status, 1)
+        self.assertIn("the credential store failed", str(raised.exception))
+        # Nobody is asked for the hosts after it.
+        self.assertEqual(self.asked_one_by_one(started), ids[:2])
+        with self.older_binary() as started:
+            with self.assertRaises(enodix.CliFailed) as raised:
+                enodix.host_credentials(self.workspace.root, ["nope.yaml", "devices/r-pass.yaml"])
+        self.assertIn("there is no host nope.yaml", str(raised.exception))
+        self.assertEqual(self.asked_one_by_one(started), ["nope.yaml"])
+
+    def test_an_unknown_host_stops_the_load_with_the_hint(self) -> None:
+        exported = enodix.inventory(self.workspace.root, hosts=["devices/r-pass.yaml"])
+        exported["hosts"][0]["id"] = "devices/gone.yaml"
+        with self.assertRaises(enodix.CliFailed) as raised:
+            _logins(exported)
+        self.assertEqual(raised.exception.status, 1)
+        self.assertIn("there is no host devices/gone.yaml", str(raised.exception))
+        self.assertIn("credentials=False", str(raised.exception))
 
     def test_many_hosts_are_asked_in_runs_short_enough_for_a_command_line(self) -> None:
         ids = [f"devices/{'x' * 40}-{number}.yaml" for number in range(250)]

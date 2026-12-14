@@ -211,16 +211,25 @@ class LoginsRefused(EnodixError):
 
 
 def host_credentials(workspace: Optional[Folder], hosts: Iterable[str]) -> Dict[str, Dict[str, Any]]:
-    """Each host's answer, by host id: ``{"login": <as credentials gives
-    it>, "refused": None}``, or ``{"login": None, "refused": <why>}``.
-    Every host is checked by itself, as :func:`credentials` checks it (its
-    own login place, way, profile and proxy), in as few runs of the binary
-    as the command line allows (``enodix-cli credentials <ws> --host
-    <id>...``): one question in the app, one master password per run. A
-    refused host does not stop the others. An unknown host, or a store that
-    cannot be read, raises :class:`CliFailed`."""
+    """Each host's answer, by host id as the binary writes it (``/``
+    between folders, a ``\\`` given is taken as ``/``): ``{"login": <as
+    credentials gives it>, "refused": None}``, or ``{"login": None,
+    "refused": <why>}``. Every host is checked by itself, as
+    :func:`credentials` checks it (its own login place, way, profile and
+    proxy), in as few runs of the binary as the command line allows
+    (``enodix-cli credentials <ws> --host <id>...``): one question in the
+    app, one master password per run. A refused host does not stop the
+    others. An unknown host, a host outside the script job's, or a store
+    that cannot be read (the app said no, its vault locked) raises
+    :class:`CliFailed`.
+
+    With a binary older than that form (it exits 2), each host is asked in
+    a run of its own, still checked by itself; the first answer that is
+    not a refusal of that host raises :class:`CliFailed` at once, and no
+    further host is asked."""
     root = _workspace(workspace)
-    ids = list(dict.fromkeys([hosts] if isinstance(hosts, str) else hosts))
+    given = [hosts] if isinstance(hosts, str) else hosts
+    ids = list(dict.fromkeys(_canonical(host) for host in given))
     answers: Dict[str, Dict[str, Any]] = {}
     for batch in _batches(ids):
         try:
@@ -234,6 +243,11 @@ def host_credentials(workspace: Optional[Folder], hosts: Iterable[str]) -> Dict[
         for entry in printed["hosts"]:
             answers[entry["host"]] = {"login": entry["login"], "refused": entry["refused"]}
     return answers
+
+
+def _canonical(host: str) -> str:
+    """A host id as the binary writes it: ``/`` between folders."""
+    return host.replace("\\", "/")
 
 
 def _batches(ids: List[str]) -> List[List[str]]:
@@ -255,13 +269,39 @@ def _workspace_and_hosts(root: str, ids: List[str]) -> List[str]:
     return [root, *limit]
 
 
+#: What the one-host form says, in its versions since #343, when the check
+#: of that host refuses it (``ProfileError``): a profile not set up here,
+#: none at all, a login that waits for a yes, a folder not approved, no
+#: serial port. Any other failure (an unknown host, one outside the job,
+#: a store that cannot be read) is none of these.
+_REFUSALS = (
+    "is not set up on this computer",
+    "has no credential profile",
+    "is new on this computer",
+    "logins accept",
+    "confirm it in the app",
+    "this folder is not approved",
+    "has no serial port set",
+)
+#: Said when the store failed for this host: never a refusal of the host.
+_STORE_FAILED = "the credential store failed"
+
+
+def _refusal(error: CliFailed) -> bool:
+    """Whether the one-host form refused this host by its own check."""
+    said = str(error)
+    if error.status != EXIT_FAILED or _STORE_FAILED in said:
+        return False
+    return any(marker in said for marker in _REFUSALS)
+
+
 def _one_by_one(root: str, ids: List[str]) -> Dict[str, Dict[str, Any]]:
     answers: Dict[str, Dict[str, Any]] = {}
     for host in ids:
         try:
             answers[host] = {"login": credentials(root, host), "refused": None}
         except CliFailed as error:
-            if error.status != EXIT_FAILED:
+            if not _refusal(error):
                 raise
             answers[host] = {"login": None, "refused": str(error)}
     return answers

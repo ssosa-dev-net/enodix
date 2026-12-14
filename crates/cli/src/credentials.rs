@@ -195,11 +195,19 @@ fn hosts(args: &[String]) -> Result<(), Failure> {
             .filter(|id| !targets.allows(id))
             .map(ToString::to_string)
             .collect();
-        if !outside.is_empty() {
-            return Err(Failure::Error(format!(
-                "the hosts {} are not among the hosts of the job this script runs in",
-                outside.join(", ")
-            )));
+        match outside.as_slice() {
+            [] => {}
+            [one] => {
+                return Err(Failure::Error(format!(
+                    "the host {one} is not among the hosts of the job this script runs in"
+                )))
+            }
+            _ => {
+                return Err(Failure::Error(format!(
+                    "the hosts {} are not among the hosts of the job this script runs in",
+                    outside.join(", ")
+                )))
+            }
         }
     }
     let store = open_store()?;

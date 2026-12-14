@@ -1396,7 +1396,15 @@ fn the_batched_form_fails_whole_on_an_unknown_host_or_a_refused_store() {
         without_terminal(&mut command);
         refused(
             &command.output().unwrap(),
-            "the hosts r2.yaml are not among the hosts of the job this script runs in",
+            "the host r2.yaml is not among the hosts of the job this script runs in",
+        );
+        let mut command =
+            setup.command(&["credentials", ws, "--host", "r2.yaml", "--host", "r3.yaml"]);
+        command.env("ENODIX_JOB_TARGETS", &targets);
+        without_terminal(&mut command);
+        refused(
+            &command.output().unwrap(),
+            "the hosts r2.yaml, r3.yaml are not among the hosts of the job this script runs in",
         );
     }
     let access = AgentAccess::open_to(SCOPE);
