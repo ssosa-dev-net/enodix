@@ -541,6 +541,9 @@ export interface SessionRecord {
    * outdated algorithms rather than an SSH session of the app; null
    * otherwise. */
   insecure: string | null;
+  /** The host's `local_echo` is on for a telnet or raw session (#357): the
+   * session itself shows what is typed. */
+  localEcho?: boolean;
 }
 
 /** Why a reconnect did not start (`Session.reconnect` rejects with it):

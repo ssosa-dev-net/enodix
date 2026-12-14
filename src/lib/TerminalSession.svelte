@@ -2527,6 +2527,15 @@
         {loginAnswered.enable ? "Login and enable answered" : "Login answered"}
       </span>
     {/if}
+    {#if session?.record.localEcho}
+      <span
+        class="marker unencrypted"
+        data-local-echo
+        title="Local echo is on: this app shows what you type, as the host's settings say. What you type while the device's last line asks for a password is neither shown nor logged; any other secret you type is"
+      >
+        Local echo
+      </span>
+    {/if}
     {#if session && !session.encrypted}
       <span
         class="marker unencrypted"

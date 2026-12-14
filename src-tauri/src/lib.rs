@@ -353,6 +353,8 @@ impl Shell {
             .clone()
             .with_root(root.folder)
             .with_name_template(template)
+            // A workspace's log retention deletes only once approved (#357).
+            .with_approvals(self.approvals.clone())
     }
 
     /// Moves the logs `workspace` wrote before logs were kept apart by
@@ -4118,6 +4120,57 @@ fn log_settings(shell: State<'_, Shell>) -> LogSettings {
     }
 }
 
+/// The retentions the open workspace's host `host` asks for that are not
+/// approved on this computer, and an approved deleting by age that is
+/// held (#357), each with what it would delete now.
+#[tauri::command]
+fn retention_asks(
+    shell: State<'_, Shell>,
+    configs: State<'_, Configs>,
+    host: HostId,
+) -> Result<Vec<enodix_core::retention::RetentionAsk>, String> {
+    let guard = shell.workspace();
+    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    // `log_folder` takes no workspace lock.
+    let logs = shell.log_folder(Some(workspace));
+    Ok(enodix_core::retention::asks(
+        workspace,
+        &host,
+        &shell.approvals,
+        &configs.0,
+        &logs,
+    ))
+}
+
+/// Approves the open workspace's host `host` keeping `value` of `kind` on
+/// this computer (#357), as the user was asked.
+#[tauri::command]
+fn retention_approve(
+    shell: State<'_, Shell>,
+    host: HostId,
+    kind: enodix_core::approvals::RetentionKind,
+    value: u32,
+) -> Result<(), String> {
+    let guard = shell.workspace();
+    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    enodix_core::retention::approve(workspace, &host, kind, value, &shell.approvals)
+}
+
+/// The user said yes to deleting the `count` versions of `host` a held
+/// deleting by age of `days` would delete (#357); how many went.
+#[tauri::command]
+fn retention_delete_held(
+    shell: State<'_, Shell>,
+    configs: State<'_, Configs>,
+    host: HostId,
+    days: u32,
+    count: usize,
+) -> Result<usize, String> {
+    let guard = shell.workspace();
+    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    enodix_core::retention::delete_held(workspace, &host, days, count, &shell.approvals, &configs.0)
+}
+
 /// Approves the log folder the open workspace suggests, as the user was
 /// shown it (`path`): from then on, with no folder of the user's own, logs
 /// go there.
@@ -6776,6 +6829,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             host_login,
             log_settings,
             log_folder_approve,
+            retention_asks,
+            retention_approve,
+            retention_delete_held,
             log_file_name_preview,
             log_ticket_needed,
             login_address_accept,

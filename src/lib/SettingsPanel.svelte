@@ -27,7 +27,11 @@
     MAX_KEEPALIVE_MAX,
     MAX_PASTE_LINE_DELAY_MS,
     MAX_PASTE_WAIT_PROMPT_SECS,
+    approveRetention,
+    deleteHeldRetention,
+    retentionAsks,
     type Effective,
+    type RetentionAsk,
     type Interval,
     type EffectiveSettings,
     type Folder,
@@ -564,7 +568,8 @@
         "When a session log starts, files in the host's log folder last written " +
         "longer ago than this are deleted, but only files the log file name " +
         "template (or the default name) can have made, text and raw logs alike. " +
-        "0 keeps all (the default).",
+        "0 keeps all (the default). " +
+        "A value deletes nothing until you allow it on this computer.",
     },
     {
       key: "log_raw",
@@ -617,7 +622,8 @@
       note:
         "The most versions of the host's configuration its config history keeps; " +
         "older ones are deleted after each backup, never the newest. 0 keeps all " +
-        "(the default).",
+        "(the default). " +
+        "A value deletes nothing until you allow it on this computer.",
     },
     {
       key: "backup_keep_days",
@@ -629,7 +635,10 @@
       note:
         "Versions saved longer ago than this are deleted after each backup, " +
         "never the newest. 0 keeps all (the default). With both settings, a " +
-        "version goes when either says so.",
+        "version goes when either says so. Deleting by age stops, and says " +
+        "why, when it would delete more than half the versions at once or the " +
+        "newest is older than the days kept. " +
+        "A value deletes nothing until you allow it on this computer.",
     },
     {
       key: "environment",
@@ -890,6 +899,52 @@
   $effect(() => {
     if (part === "connection") void refreshPorts();
   });
+
+  // What the host's retention asks that is not approved on this computer
+  // (#357): asked under its setting until allowed; nothing is deleted
+  // meanwhile. Fetched again when what applies changes.
+  let asks = $state<RetentionAsk[]>([]);
+  let askError = $state<string | null>(null);
+  const retentionKey = $derived(
+    item.kind === "host" && effective
+      ? [
+          item.id,
+          effective.backup_keep_versions?.value,
+          effective.backup_keep_days?.value,
+          effective.log_keep_days?.value,
+        ].join("|")
+      : null,
+  );
+  async function refreshAsks(host: string) {
+    try {
+      asks = (await retentionAsks(host)) ?? [];
+      askError = null;
+    } catch (error) {
+      asks = [];
+      askError = String(error);
+    }
+  }
+  $effect(() => {
+    if (retentionKey === null || item.kind !== "host") {
+      asks = [];
+      return;
+    }
+    void refreshAsks(item.id);
+  });
+  async function allow(ask: RetentionAsk) {
+    if (item.kind !== "host") return;
+    try {
+      if (ask.held) {
+        await deleteHeldRetention(item.id, ask.value, ask.wouldDelete);
+      } else {
+        await approveRetention(item.id, ask.kind, ask.value);
+      }
+    } catch (error) {
+      askError = String(error);
+      return;
+    }
+    await refreshAsks(item.id);
+  }
 
   /** The serial line matters when it is the protocol or a port is set. */
   const serialUsed = $derived(
@@ -1167,6 +1222,36 @@
         {row.note}
       </p>
     {/if}
+    {#each asks.filter((ask) => ask.setting === row.key) as ask (`${ask.kind}-${ask.held}`)}
+      <div
+        class="note warn ask"
+        role="alert"
+        data-retention-ask={ask.setting}
+        data-retention-held={ask.held || undefined}
+        data-would-delete={ask.wouldDelete}
+      >
+        <p>{ask.question}</p>
+        {#if askError}
+          <p class="error" data-retention-error>{askError}</p>
+        {/if}
+        {#if ask.held}
+          <Button
+            size="compact"
+            data-retention-delete={ask.setting}
+            onclick={() => allow(ask)}
+            >Delete {ask.wouldDelete === 1
+              ? "it"
+              : `these ${ask.wouldDelete}`}</Button
+          >
+        {:else}
+          <Button
+            size="compact"
+            data-retention-allow={ask.setting}
+            onclick={() => allow(ask)}>Allow for this host</Button
+          >
+        {/if}
+      </div>
+    {/each}
   </div>
 {/snippet}
 
@@ -1175,8 +1260,10 @@
   inherits is behind a button.
 -->
 {#snippet rowsOf(rows: Row[], group: string, fold: boolean)}
+  <!-- A retention question (#357) is never folded away. -->
   {@const isSet = (row: Row) =>
     row.own(settings) !== "" ||
+    asks.some((ask) => ask.setting === row.key) ||
     (saved !== undefined && row.own(saved) !== row.own(settings))}
   {@const mine = fold ? rows.filter(isSet) : rows}
   {@const inherited = fold ? rows.filter((row) => !isSet(row)) : []}
@@ -1561,6 +1648,16 @@
   .note.warn {
     border-left-color: var(--warning);
     color: var(--text);
+  }
+
+  .note.ask {
+    display: grid;
+    gap: var(--space-1);
+    justify-items: start;
+  }
+
+  .note.ask p {
+    margin: 0;
   }
 
   .platform-match {

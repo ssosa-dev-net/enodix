@@ -7,7 +7,7 @@
 //! hand stay, whatever their age.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::LogNameTemplate;
 
@@ -23,11 +23,26 @@ pub(super) fn clean_up(
     now: chrono::DateTime<chrono::Local>,
     open: &[String],
 ) {
+    for path in past(folder, template, days, now, open) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// The files [`clean_up`] would delete now (#357 counts them for the
+/// question a retention not yet approved asks).
+pub(super) fn past(
+    folder: &Path,
+    template: &LogNameTemplate,
+    days: u32,
+    now: chrono::DateTime<chrono::Local>,
+    open: &[String],
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     let Some(cutoff) = now.checked_sub_signed(chrono::Duration::days(i64::from(days))) else {
-        return;
+        return found;
     };
     let Ok(entries) = fs::read_dir(folder) else {
-        return;
+        return found;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -50,7 +65,8 @@ pub(super) fn clean_up(
             continue;
         };
         if chrono::DateTime::<chrono::Local>::from(modified) < cutoff {
-            let _ = fs::remove_file(entry.path());
+            found.push(entry.path());
         }
     }
+    found
 }

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local, TimeZone};
+use enodix_core::approvals::{Approvals, RetentionKey, RetentionKind};
 use enodix_core::logging::{LogFolder, LogNameTemplate, SessionLog};
 use enodix_core::session::{
     CloseReason, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
@@ -783,7 +784,7 @@ fn the_defaults_start_a_new_file_at_midnight_and_at_100_mib_and_keep_everything(
 
 #[test]
 fn the_log_settings_are_inherited_like_the_other_log_settings() {
-    let (_temp, workspace) = workspace(&[
+    let (_temp, mut workspace) = workspace(&[
         (
             "Audit/_folder.yaml",
             "log_rotate_daily: false\nlog_max_size: 5\nlog_keep_days: 30\nlog_raw: true\n".into(),
@@ -795,7 +796,22 @@ fn the_log_settings_are_inherited_like_the_other_log_settings() {
                 .into(),
         ),
     ]);
-    let logs = LogFolder::new("unused");
+    // A workspace's retention deletes only once approved here (#357).
+    let approvals = Approvals::in_memory();
+    let logs = LogFolder::new("unused").with_approvals(approvals.clone());
+    workspace.ensure_id().unwrap();
+    let unapproved = logs
+        .host_log(&workspace, &HostId::new("Audit/a.yaml"))
+        .unwrap();
+    assert_eq!(unapproved.keep_days(), None);
+    approvals
+        .approve_retention(RetentionKey {
+            workspace: workspace.id().unwrap().into(),
+            host: "Audit/a.yaml".into(),
+            kind: RetentionKind::LogDays,
+            value: 30,
+        })
+        .unwrap();
     let a = logs
         .host_log(&workspace, &HostId::new("Audit/a.yaml"))
         .unwrap();
@@ -846,4 +862,73 @@ fn a_size_or_a_number_of_days_out_of_range_is_a_problem() {
     let workspace = Workspace::open(&root).unwrap();
 
     assert_eq!(workspace.problems().len(), 3, "{:?}", workspace.problems());
+}
+
+/// A workspace's `log_keep_days` deletes nothing until approved on this
+/// computer (#357), for that workspace and that value or a smaller one;
+/// what it would delete is counted for the question.
+#[test]
+fn a_workspace_log_retention_deletes_nothing_until_approved() {
+    let (_temp, mut workspace) =
+        workspace(&[("r1.yaml", "address: 10.0.0.1\nlog_keep_days: 7\n".into())]);
+    workspace.ensure_id().unwrap();
+    let id = HostId::new("r1.yaml");
+    let root = TempDir::new().unwrap();
+    let approvals = Approvals::in_memory();
+    // No approvals at all: never deletes.
+    assert_eq!(
+        LogFolder::new(root.path())
+            .host_log(&workspace, &id)
+            .unwrap()
+            .keep_days(),
+        None
+    );
+    let logs = LogFolder::new(root.path()).with_approvals(approvals.clone());
+    assert_eq!(logs.host_log(&workspace, &id).unwrap().keep_days(), None);
+    assert!(!logs.log_retention_approved(&workspace, &id, 7));
+    assert!(logs.log_retention_approved(&workspace, &id, 0));
+
+    let folder = logs.create_host_folder(&workspace, &id).unwrap();
+    let now = Local::now();
+    file_from(&folder, "2020-01-01_10-00-00.log", now, 2000);
+    file_from(&folder, "2020-01-01_10-00-00.raw", now, 2000);
+    file_from(&folder, "2026-01-01_10-00-00.log", now, 3);
+    file_from(&folder, "notes.txt", now, 2000);
+    assert_eq!(logs.logs_past(&workspace, &id, 7), 2);
+    assert_eq!(logs.logs_past(&workspace, &id, 1), 3);
+    assert_eq!(logs.logs_past(&workspace, &id, 0), 0);
+
+    let key = |value| RetentionKey {
+        workspace: workspace.id().unwrap().into(),
+        host: "r1.yaml".into(),
+        kind: RetentionKind::LogDays,
+        value,
+    };
+    // Another workspace's approval, another host's, another kind's, or a
+    // larger value do not cover it.
+    approvals
+        .approve_retention(RetentionKey {
+            host: "r2.yaml".into(),
+            ..key(1)
+        })
+        .unwrap();
+    approvals
+        .approve_retention(RetentionKey {
+            workspace: "another".into(),
+            ..key(1)
+        })
+        .unwrap();
+    approvals
+        .approve_retention(RetentionKey {
+            kind: RetentionKind::BackupDays,
+            ..key(1)
+        })
+        .unwrap();
+    approvals.approve_retention(key(30)).unwrap();
+    assert_eq!(logs.host_log(&workspace, &id).unwrap().keep_days(), None);
+    // 7 or less does.
+    approvals.approve_retention(key(5)).unwrap();
+    assert_eq!(logs.host_log(&workspace, &id).unwrap().keep_days(), Some(7));
+    assert!(logs.log_retention_approved(&workspace, &id, 30));
+    assert!(!logs.log_retention_approved(&workspace, &id, 4));
 }

@@ -10,7 +10,9 @@ mod support;
 use std::fs;
 use std::time::Duration;
 
-use enodix_core::approvals::{Approvals, ApproveError, LoginBackupKey, FILE_NAME};
+use enodix_core::approvals::{
+    Approvals, ApproveError, LoginBackupKey, RetentionKey, RetentionKind, FILE_NAME,
+};
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::{CredentialProfile, MemoryStore, Profiles};
 use enodix_core::job::{
@@ -658,4 +660,109 @@ fn approving_what_was_shown_refuses_a_definition_changed_since() {
     let now = reloaded.platform("mine").unwrap().digest();
     approvals.approve_shown(&reloaded, "MINE", &now).unwrap();
     assert!(approvals.platform_approved(&now));
+}
+
+/// A retention approval (#357) is kept in the approvals file, per
+/// workspace, host and kind; it covers its value and any larger one, and
+/// `allowed_retention` leaves out what it does not cover.
+#[test]
+fn a_retention_approval_is_kept_and_covers_only_as_much_deleting_of_one_host() {
+    let data = TempDir::new().unwrap();
+    let approvals = Approvals::in_data_folder(data.path());
+    let key = |kind, value| RetentionKey {
+        workspace: "ws-1".into(),
+        host: "Site/r1.yaml".into(),
+        kind,
+        value,
+    };
+    let approved = |approvals: &Approvals, ws, host, kind, value| {
+        approvals.retention_approved(ws, host, kind, value)
+    };
+    let versions = RetentionKind::BackupVersions;
+    assert!(approved(
+        &approvals,
+        Some("ws-1"),
+        "Site/r1.yaml",
+        versions,
+        0
+    ));
+    assert!(!approved(
+        &approvals,
+        Some("ws-1"),
+        "Site/r1.yaml",
+        versions,
+        5
+    ));
+    approvals.approve_retention(key(versions, 5)).unwrap();
+
+    // Read again from the file by a new handle.
+    let again = Approvals::in_data_folder(data.path());
+    assert!(approved(&again, Some("ws-1"), "Site/r1.yaml", versions, 5));
+    assert!(approved(&again, Some("ws-1"), "Site/r1.yaml", versions, 50));
+    assert!(!approved(&again, Some("ws-1"), "Site/r1.yaml", versions, 4));
+    // Another host of the workspace, another workspace, no id, another kind.
+    assert!(!approved(&again, Some("ws-1"), "Site/r2.yaml", versions, 5));
+    assert!(!approved(&again, Some("ws-2"), "Site/r1.yaml", versions, 5));
+    assert!(!approved(&again, None, "Site/r1.yaml", versions, 5));
+    assert!(!approved(
+        &again,
+        Some("ws-1"),
+        "Site/r1.yaml",
+        RetentionKind::BackupDays,
+        5
+    ));
+    let text = fs::read_to_string(data.path().join(FILE_NAME)).unwrap();
+    assert!(text.contains("\"backupVersions\""), "{text}");
+
+    let asked = enodix_core::configs::Retention::from_settings(3, 30);
+    assert_eq!(
+        again.allowed_retention("ws-1", "Site/r1.yaml", asked),
+        enodix_core::configs::Retention::from_settings(0, 0)
+    );
+    again.approve_retention(key(versions, 2)).unwrap();
+    again
+        .approve_retention(key(RetentionKind::BackupDays, 30))
+        .unwrap();
+    assert_eq!(
+        again.allowed_retention("ws-1", "Site/r1.yaml", asked),
+        asked
+    );
+    assert_eq!(
+        again.allowed_retention("ws-1", "Site/r2.yaml", asked),
+        enodix_core::configs::Retention::from_settings(0, 0)
+    );
+    // The approval of 2 replaced that of 5, which it covers.
+    let text = fs::read_to_string(data.path().join(FILE_NAME)).unwrap();
+    assert_eq!(text.matches("backupVersions").count(), 1, "{text}");
+
+    // An entry kept without a host covers no host.
+    fs::write(
+        data.path().join(FILE_NAME),
+        r#"{"retentions":[{"workspace":"ws-1","kind":"logDays","value":1}]}"#,
+    )
+    .unwrap();
+    assert!(!approved(
+        &again,
+        Some("ws-1"),
+        "Site/r1.yaml",
+        RetentionKind::LogDays,
+        7
+    ));
+
+    // A file that cannot be read approves nothing and is never overwritten.
+    fs::write(data.path().join(FILE_NAME), "not json").unwrap();
+    assert!(!approved(
+        &again,
+        Some("ws-1"),
+        "Site/r1.yaml",
+        RetentionKind::BackupDays,
+        30
+    ));
+    assert!(again
+        .approve_retention(key(RetentionKind::LogDays, 7))
+        .is_err());
+    assert_eq!(
+        fs::read_to_string(data.path().join(FILE_NAME)).unwrap(),
+        "not json"
+    );
 }

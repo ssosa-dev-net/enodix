@@ -1311,6 +1311,11 @@
               >
             {/if}
           </summary>
+          {#if live?.retention?.[host.id]}
+            <p class="retention" data-job-retention={host.id}>
+              {live.retention[host.id]}
+            </p>
+          {/if}
           <pre data-job-output={host.id}>{outputs[host.id] ?? ""}</pre>
         </details>
       {/each}
@@ -1660,6 +1665,13 @@
 
   .backup {
     color: var(--muted);
+  }
+
+  .retention {
+    margin: var(--space-1) 0;
+    padding-left: var(--space-1-5);
+    border-left: 2px solid var(--warning);
+    font-size: var(--text-xs);
   }
 
   .state.cancelled {
