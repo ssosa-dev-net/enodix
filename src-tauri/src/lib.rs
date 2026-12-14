@@ -5545,16 +5545,19 @@ fn session_transfer_cancel(manager: State<'_, SessionManager>, id: u64) -> Resul
         .map_err(|error| error.to_string())
 }
 
-/// Answers what the ZMODEM receive on the session `id` asks (#351): `yes`
-/// takes more files or the larger file, no stops or skips it.
+/// Answers the question `question` the ZMODEM receive on the session `id`
+/// asks (#351): `yes` takes more files or the larger file, no stops or
+/// skips it. An answer to another question than the one waiting is
+/// dropped.
 #[tauri::command]
 fn session_transfer_answer(
     manager: State<'_, SessionManager>,
     id: u64,
+    question: u64,
     yes: bool,
 ) -> Result<(), String> {
     manager
-        .answer_transfer(SessionId(id), yes)
+        .answer_transfer(SessionId(id), QuestionId(question), yes)
         .map_err(|error| error.to_string())
 }
 

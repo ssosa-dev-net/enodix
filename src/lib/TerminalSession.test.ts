@@ -3204,40 +3204,66 @@ describe("a ZMODEM receive's question", () => {
   const question = () =>
     document.querySelector<HTMLElement>("[data-transfer-question]");
 
-  test("is asked with yes and no, and each answer goes to the core", async () => {
+  test("is asked with yes and no, each answer naming its question", async () => {
     const tab = await openTab();
     await tab.connect();
     await shell.emit("session-transfer", {
       id: ID,
-      status: status({ question: { kind: "moreFiles", files: 2 } }),
+      status: status({ question: { kind: "moreFiles", id: 7, files: 2 } }),
     });
     await settle();
     expect(question()?.dataset.transferQuestion).toBe("moreFiles");
     expect(question()?.textContent).toContain("2 files");
+    // Held for a moment: a click meanwhile answers nothing.
+    expect(question()?.dataset.cardHeld).toBeDefined();
     question()!
       .querySelector<HTMLButtonElement>("[data-transfer-answer=yes]")!
       .click();
     await settle();
+    expect(shell.called("session_transfer_answer")).toEqual([]);
+    await pastCardHold();
+    const yes = question()!.querySelector<HTMLButtonElement>(
+      "[data-transfer-answer=yes]",
+    )!;
+    yes.dispatchEvent(
+      new MouseEvent("mousedown", { bubbles: true, detail: 1 }),
+    );
+    yes.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    await settle();
     expect(shell.called("session_transfer_answer")).toEqual([
-      { command: "session_transfer_answer", args: { id: ID, yes: true } },
+      {
+        command: "session_transfer_answer",
+        args: { id: ID, question: 7, yes: true },
+      },
     ]);
 
+    // The next question is a new card, held again.
     await shell.emit("session-transfer", {
       id: ID,
       status: status({
-        question: { kind: "larger", file: "big.bin", size: 4096, left: 1024 },
+        question: {
+          kind: "larger",
+          id: 8,
+          file: "big.bin",
+          size: 4096,
+          left: 1024,
+        },
       }),
     });
     await settle();
     expect(question()?.dataset.transferQuestion).toBe("larger");
+    expect(question()?.dataset.cardHeld).toBeDefined();
     expect(question()?.textContent).toContain("big.bin is 4.0 KiB");
-    question()!
-      .querySelector<HTMLButtonElement>("[data-transfer-answer=no]")!
-      .click();
+    await pastCardHold();
+    const no = question()!.querySelector<HTMLButtonElement>(
+      "[data-transfer-answer=no]",
+    )!;
+    no.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, detail: 1 }));
+    no.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
     await settle();
     expect(shell.called("session_transfer_answer").at(-1)).toEqual({
       command: "session_transfer_answer",
-      args: { id: ID, yes: false },
+      args: { id: ID, question: 8, yes: false },
     });
 
     // Answered (or ended): the question goes.

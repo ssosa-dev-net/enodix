@@ -13,10 +13,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use enodix_core::session::{
-    Announced, ModemProtocol, OutputOptions, ReceiveLimits, SerialParameters, SerialTarget,
-    SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget,
-    TerminalSize, TransferAction, TransferDirection, TransferQuestion, TransferRequest,
-    TransferState, TransferStatus, TransferTimeouts,
+    Announced, ModemProtocol, OutputOptions, QuestionId, ReceiveLimits, SerialParameters,
+    SerialTarget, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
+    SessionTarget, TerminalSize, TransferAction, TransferDirection, TransferQuestion,
+    TransferRequest, TransferState, TransferStatus, TransferTimeouts,
 };
 use support::serial::{VirtualDevice, VirtualSerialPorts};
 use support::zmodem::{
@@ -211,6 +211,11 @@ async fn device_saw(device: std::thread::JoinHandle<ZSeen>) -> ZSeen {
     tokio::task::spawn_blocking(move || device.join().expect("the device panicked"))
         .await
         .unwrap()
+}
+
+/// The id of the question `status` asks.
+fn asked_id(status: &TransferStatus) -> QuestionId {
+    status.question.as_ref().expect("a question").id()
 }
 
 /// The first status that asks the user something.
@@ -1016,7 +1021,10 @@ async fn a_receive_asks_before_taking_more_files() {
     let asked = until_asked(&mut console.events).await;
     assert_eq!(
         asked.question,
-        Some(TransferQuestion::MoreFiles { files: 2 })
+        Some(TransferQuestion::MoreFiles {
+            id: asked_id(&asked),
+            files: 2
+        })
     );
     assert_eq!((asked.files_done, asked.files_skipped), (1, 1));
     assert_eq!(asked.announced.map(|announced| announced.files), Some(4));
@@ -1024,7 +1032,10 @@ async fn a_receive_asks_before_taking_more_files() {
     // Held while the user thinks, longer than the device's patience for
     // one answer would allow without the session keeping it offering.
     tokio::time::sleep(QUICK.reply * 3).await;
-    console.manager.answer_transfer(console.id, true).unwrap();
+    console
+        .manager
+        .answer_transfer(console.id, asked_id(&asked), true)
+        .unwrap();
     let statuses = until_ended(&mut console.events).await;
     let last = statuses.last().unwrap();
     assert_eq!(last.state, TransferState::Done, "{last:?}");
@@ -1043,8 +1054,11 @@ async fn a_receive_asks_before_taking_more_files() {
     console
         .start_limited(TransferAction::Receive(inbox.clone()), false, QUICK, limits)
         .await;
-    until_asked(&mut console.events).await;
-    console.manager.answer_transfer(console.id, false).unwrap();
+    let asked = until_asked(&mut console.events).await;
+    console
+        .manager
+        .answer_transfer(console.id, asked_id(&asked), false)
+        .unwrap();
     let statuses = until_ended(&mut console.events).await;
     let last = statuses.last().unwrap();
     assert_eq!(last.state, TransferState::Cancelled { by_device: false });
@@ -1075,11 +1089,17 @@ async fn skipped_files_count_however_many() {
     let asked = until_asked(&mut console.events).await;
     assert_eq!(
         asked.question,
-        Some(TransferQuestion::MoreFiles { files: 120 })
+        Some(TransferQuestion::MoreFiles {
+            id: asked_id(&asked),
+            files: 120
+        })
     );
     assert_eq!(asked.files_skipped, 120);
     assert_eq!(asked.skipped.len(), 100);
-    console.manager.answer_transfer(console.id, true).unwrap();
+    console
+        .manager
+        .answer_transfer(console.id, asked_id(&asked), true)
+        .unwrap();
     let statuses = until_ended(&mut console.events).await;
     let last = statuses.last().unwrap();
     assert_eq!(last.state, TransferState::Done, "{last:?}");
@@ -1119,12 +1139,16 @@ async fn a_file_larger_than_the_total_left_is_asked_about() {
         assert_eq!(
             asked.question,
             Some(TransferQuestion::Larger {
+                id: asked_id(&asked),
                 file: "big.bin".into(),
-                size: 4000,
+                size: Some(4000),
                 left: 2000
             })
         );
-        console.manager.answer_transfer(console.id, yes).unwrap();
+        console
+            .manager
+            .answer_transfer(console.id, asked_id(&asked), yes)
+            .unwrap();
         let statuses = until_ended(&mut console.events).await;
         let last = statuses.last().unwrap();
         assert_eq!(last.state, TransferState::Done, "{last:?}");
@@ -1268,4 +1292,192 @@ async fn a_file_short_of_its_stated_size_is_not_saved_as_whole() {
         device_saw(device).await;
         console.settle().await;
     }
+}
+
+/// An answer names its question (#351): after a yes to more files, the
+/// file it lets in may at once be asked about (larger than the total
+/// left); that same yes again (a double click, a click before the new
+/// question showed) does not answer it.
+#[tokio::test]
+async fn a_second_yes_never_answers_the_next_question() {
+    let mut console = console().await;
+    let inbox = console.inbox();
+    let device = console.device(
+        ZRole::Send(vec![
+            ("a.txt".into(), b"a".to_vec()),
+            ("big.bin".into(), contents(8000, 3)),
+        ]),
+        ZFaults::default(),
+    );
+    console.offered().await;
+    let limits = ReceiveLimits {
+        files: 1,
+        bytes: 5000,
+        ..ReceiveLimits::default()
+    };
+    console
+        .start_limited(TransferAction::Receive(inbox.clone()), false, QUICK, limits)
+        .await;
+    let first = until_asked(&mut console.events).await;
+    assert!(matches!(
+        first.question,
+        Some(TransferQuestion::MoreFiles { .. })
+    ));
+    let stale = asked_id(&first);
+    console
+        .manager
+        .answer_transfer(console.id, stale, true)
+        .unwrap();
+    console
+        .manager
+        .answer_transfer(console.id, stale, true)
+        .unwrap();
+    let next = until_asked(&mut console.events).await;
+    assert!(
+        matches!(&next.question, Some(TransferQuestion::Larger { file, .. }) if file == "big.bin"),
+        "{next:?}"
+    );
+    assert_ne!(asked_id(&next), stale);
+    // Still asked, nothing of it written: the stale yes went nowhere.
+    tokio::time::sleep(QUICK.reply * 2).await;
+    assert_eq!(listing(&inbox), ["a.txt"]);
+    console
+        .manager
+        .answer_transfer(console.id, asked_id(&next), false)
+        .unwrap();
+    let statuses = until_ended(&mut console.events).await;
+    let last = statuses.last().unwrap();
+    assert_eq!(last.state, TransferState::Done, "{last:?}");
+    assert!(statuses
+        .iter()
+        .all(|status| status.limits.map(|l| l.bytes) == Some(5000)));
+    assert_eq!(last.files_skipped, 1);
+    assert_eq!(listing(&inbox), ["a.txt"]);
+    device_saw(device).await;
+}
+
+/// A question nobody answers ends the transfer once the start timeout has
+/// passed, and nothing more is written (#351).
+#[tokio::test]
+async fn a_question_nobody_answers_fails_the_transfer_in_time() {
+    let mut console = console().await;
+    let inbox = console.inbox();
+    let device = console.device(
+        ZRole::Send(vec![
+            ("a.txt".into(), b"a".to_vec()),
+            ("b.txt".into(), b"b".to_vec()),
+        ]),
+        ZFaults::default(),
+    );
+    console.offered().await;
+    let limits = ReceiveLimits {
+        files: 1,
+        ..ReceiveLimits::default()
+    };
+    console
+        .start_limited(TransferAction::Receive(inbox.clone()), false, QUICK, limits)
+        .await;
+    until_asked(&mut console.events).await;
+    let statuses = until_ended(&mut console.events).await;
+    let last = statuses.last().unwrap();
+    let TransferState::Failed { reason } = &last.state else {
+        panic!("{last:?}");
+    };
+    assert!(reason.contains("no answer"), "{reason}");
+    assert_eq!(last.question, None);
+    assert_eq!(listing(&inbox), ["a.txt"]);
+    assert_eq!(device_saw(device).await.ended, ZEnded::CancelledBySession);
+}
+
+/// While a question is asked, a device that offers another file or sends
+/// data unasked writes nothing (#351).
+#[tokio::test]
+async fn a_device_pushing_while_asked_writes_nothing() {
+    let mut console = console().await;
+    let inbox = console.inbox();
+    let device = console.device(
+        ZRole::Send(vec![
+            ("a.txt".into(), b"a".to_vec()),
+            ("b.txt".into(), b"b".to_vec()),
+        ]),
+        ZFaults {
+            intrude_while_held: true,
+            ..ZFaults::default()
+        },
+    );
+    console.offered().await;
+    let limits = ReceiveLimits {
+        files: 1,
+        ..ReceiveLimits::default()
+    };
+    console
+        .start_limited(TransferAction::Receive(inbox.clone()), false, QUICK, limits)
+        .await;
+    let asked = until_asked(&mut console.events).await;
+    // Several rounds of the device pushing.
+    tokio::time::sleep(QUICK.reply * 6).await;
+    assert_eq!(listing(&inbox), ["a.txt"]);
+    console
+        .manager
+        .answer_transfer(console.id, asked_id(&asked), false)
+        .unwrap();
+    let statuses = until_ended(&mut console.events).await;
+    let last = statuses.last().unwrap();
+    assert_eq!(last.state, TransferState::Cancelled { by_device: false });
+    assert_eq!(last.saved, vec![inbox.join("a.txt")]);
+    assert_eq!(listing(&inbox), ["a.txt"]);
+    device_saw(device).await;
+}
+
+/// A file of no stated size when the total is used up is asked about, not
+/// opened to fail the batch at its first block (#351).
+#[tokio::test]
+async fn an_unsized_file_with_nothing_left_is_asked_about() {
+    let mut console = console().await;
+    let inbox = console.inbox();
+    let device = console.device(
+        ZRole::Send(vec![
+            ("full.bin".into(), contents(1000, 1)),
+            ("more.bin".into(), contents(10, 2)),
+            ("last.bin".into(), contents(10, 3)),
+        ]),
+        ZFaults {
+            no_size: true,
+            ..ZFaults::default()
+        },
+    );
+    console.offered().await;
+    let limits = ReceiveLimits {
+        bytes: 1000,
+        ..ReceiveLimits::default()
+    };
+    console
+        .start_limited(TransferAction::Receive(inbox.clone()), false, QUICK, limits)
+        .await;
+    let asked = until_asked(&mut console.events).await;
+    assert_eq!(
+        asked.question,
+        Some(TransferQuestion::Larger {
+            id: asked_id(&asked),
+            file: "more.bin".into(),
+            size: None,
+            left: 0
+        })
+    );
+    console
+        .manager
+        .answer_transfer(console.id, asked_id(&asked), false)
+        .unwrap();
+    // Skipped; the next is asked about too.
+    let asked = until_asked(&mut console.events).await;
+    console
+        .manager
+        .answer_transfer(console.id, asked_id(&asked), true)
+        .unwrap();
+    let statuses = until_ended(&mut console.events).await;
+    let last = statuses.last().unwrap();
+    assert_eq!(last.state, TransferState::Done, "{last:?}");
+    assert_eq!(last.files_skipped, 1);
+    assert_eq!(listing(&inbox), ["full.bin", "last.bin"]);
+    device_saw(device).await;
 }

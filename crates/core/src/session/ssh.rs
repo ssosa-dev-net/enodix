@@ -1033,9 +1033,9 @@ async fn pump(
                         transfer.cancel();
                     }
                 }
-                Command::AnswerTransfer(yes) => {
+                Command::AnswerTransfer { question, yes } => {
                     if let Some(transfer) = &mut transfer {
-                        transfer.answer(yes, std::time::Instant::now());
+                        transfer.answer(question, yes, std::time::Instant::now());
                     }
                 }
                 Command::RefuseZmodem => {

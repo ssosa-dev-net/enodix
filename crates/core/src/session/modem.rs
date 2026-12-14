@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::SessionError;
+use super::{QuestionId, SessionError};
 
 mod zmodem;
 
@@ -174,17 +174,34 @@ pub const MAX_RECEIVE_FILES: usize = 10_000;
 
 /// What a ZMODEM receive asks the user, holding the device's next file
 /// until answered ([`super::SessionManager::answer_transfer`]): the device
-/// is kept waiting meanwhile, at most [`TransferTimeouts::start`].
+/// is kept waiting meanwhile, at most [`TransferTimeouts::start`]. Each
+/// question has an `id` of its own; an answer naming another (a second
+/// click, one made before the next question showed) is dropped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum TransferQuestion {
     /// The receive took (or skipped) `files`, its limit: take more? Yes
     /// takes as many again; no ends the transfer.
-    MoreFiles { files: usize },
+    MoreFiles { id: QuestionId, files: usize },
     /// The device says `file` is `size` bytes, more than the `left` of the
-    /// receive's total: take it? Yes takes it, and as much again as the
-    /// total first allowed; no skips the file.
-    Larger { file: String, size: u64, left: u64 },
+    /// receive's total, or states no size when nothing is `left`: take
+    /// it? Yes takes it, and as much again as the total first allowed; no
+    /// skips the file.
+    Larger {
+        id: QuestionId,
+        file: String,
+        size: Option<u64>,
+        left: u64,
+    },
+}
+
+impl TransferQuestion {
+    /// The question's id, which its answer names.
+    pub fn id(&self) -> QuestionId {
+        match self {
+            Self::MoreFiles { id, .. } | Self::Larger { id, .. } => *id,
+        }
+    }
 }
 
 /// What the device announced of its batch in a ZMODEM receive: the files
@@ -639,14 +656,15 @@ impl Transfer {
     }
 
     /// The user answers the question the transfer asks
-    /// ([`TransferStatus::question`]); nothing if it asks none.
-    pub(super) fn answer(&mut self, yes: bool, now: Instant) {
+    /// ([`TransferStatus::question`]) named `question`; nothing if it asks
+    /// none, or another.
+    pub(super) fn answer(&mut self, question: QuestionId, yes: bool, now: Instant) {
         if self.ended() {
             return;
         }
         let mut side = std::mem::replace(&mut self.side, Side::Send(Sender::new(Vec::new())));
         if let Side::ZmodemReceive(receiver) = &mut side {
-            receiver.answer(self, yes, now);
+            receiver.answer(self, question, yes, now);
         }
         self.side = side;
         self.close_if_ended();

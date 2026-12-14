@@ -679,9 +679,9 @@ pub(super) async fn run(
                         transfer.cancel();
                     }
                 }
-                Command::AnswerTransfer(yes) => {
+                Command::AnswerTransfer { question, yes } => {
                     if let Some(transfer) = &mut transfer {
-                        transfer.answer(yes, Instant::now());
+                        transfer.answer(question, yes, Instant::now());
                     }
                 }
                 Command::RefuseZmodem => {

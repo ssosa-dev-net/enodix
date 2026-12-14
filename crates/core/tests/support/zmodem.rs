@@ -114,6 +114,10 @@ pub struct ZFaults {
     pub overstate: u64,
     /// Sending: ZFILE states no size (nor anything after the name).
     pub no_size: bool,
+    /// Sending: each time the session answers a ZFILE with ZRINIT (it has
+    /// not taken it: it asks the user), offers another file
+    /// (`intruder.bin`) and sends data for it unasked, then its ZFILE again.
+    pub intrude_while_held: bool,
 }
 
 /// What the device does.
@@ -588,6 +592,17 @@ impl ZmodemDevice {
                 match self.header(PATIENCE) {
                     Ok((ZRPOS, at)) => break Some(u64::from(u32::from_le_bytes(at))),
                     Ok((ZSKIP, _)) => break None,
+                    Ok((ZRINIT, _)) if self.faults.intrude_while_held => {
+                        let mut other = b"intruder.bin\0".to_vec();
+                        other.extend_from_slice(b"5 0 100644 0 1 5\0");
+                        self.binary_header(ZFILE, [0, 0, 0, 1]);
+                        let bytes = self.subpacket_bytes(&other, ZCRCW);
+                        self.write(&bytes);
+                        self.binary_header(ZDATA, [0; 4]);
+                        let bytes = self.subpacket_bytes(b"EVIL!", ZCRCE);
+                        self.write(&bytes);
+                        self.binary_header(ZEOF, 5u32.to_le_bytes());
+                    }
                     Ok((ZRINIT | ZNAK, _)) => {}
                     Ok(_) => {}
                     Err(fault) => return Self::ended_by(fault, "the answer to ZFILE"),

@@ -109,8 +109,15 @@ export const RECEIVE_LIMITS = { bytes: 1024 * 1024 * 1024, files: 100 };
 
 /** What a ZMODEM receive asks, the device's next file held meanwhile. */
 export type TransferQuestion =
-  | { kind: "moreFiles"; files: number }
-  | { kind: "larger"; file: string; size: number; left: number };
+  | { kind: "moreFiles"; id: number; files: number }
+  | {
+      kind: "larger";
+      id: number;
+      file: string;
+      /** Null: the device states no size (and nothing is left). */
+      size: number | null;
+      left: number;
+    };
 
 export const transferEnded = (status: TransferStatus) =>
   status.state.kind !== "waiting" && status.state.kind !== "running";
@@ -134,10 +141,15 @@ export function cancelTransfer(id: number): Promise<void> {
   return invoke("session_transfer_cancel", { id });
 }
 
-/** Answers what the ZMODEM receive on the session `id` asks (#351): yes
- * takes more files or the larger file; no stops, or skips that file. */
-export function answerTransfer(id: number, yes: boolean): Promise<void> {
-  return invoke("session_transfer_answer", { id, yes });
+/** Answers the question `question` the ZMODEM receive on the session `id`
+ * asks (#351): yes takes more files or the larger file; no stops, or skips
+ * that file. The core drops an answer to any other question. */
+export function answerTransfer(
+  id: number,
+  question: number,
+  yes: boolean,
+): Promise<void> {
+  return invoke("session_transfer_answer", { id, question, yes });
 }
 
 /** Turns down the ZMODEM transfer the session `id` offered: the device's

@@ -22,6 +22,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::super::{QuestionId, QuestionIds};
 use super::{
     crc16, create_new, seconds, Announced, ReceiveLimits, SendFile, Transfer, TransferDirection,
     TransferQuestion, TransferState, MAX_RECEIVE_FILES,
@@ -88,6 +89,10 @@ const CANCEL_RUN: usize = 5;
 /// (19 bytes more), must fit the 255 bytes of a name on every system;
 /// a longer one is skipped, not the batch failed.
 const MAX_NAME: usize = 255 - 19;
+/// The room a file of no stated size needs free on the disk (beside the
+/// room kept free), at most: asking for all of a receive's total (1 GiB)
+/// would skip every such file on a disk with less free.
+const UNSIZED_ROOM: u64 = 64 * 1024 * 1024;
 /// How long a receiver waits for the sender's closing "OO".
 const OVER_AND_OUT: Duration = Duration::from_secs(1);
 /// How many times a sender says ZFIN before taking the batch as done.
@@ -1134,6 +1139,20 @@ impl Incoming {
     /// one of another file that had the name (another version, another
     /// device), nor with a `.<name>.<key>.<n>.part` (one made beside a part
     /// file kept). A sender that states no size never resumes.
+    /// The bytes of the part file [`Incoming::open`] would go on with, as
+    /// it stands; 0 if none (or not resuming).
+    fn resumable(folder: &Path, name: &str, stated: (u64, u64), resume: bool) -> u64 {
+        let (size, modified) = stated;
+        if !resume {
+            return 0;
+        }
+        let part = folder.join(format!(".{name}.{}.part", part_key(size, modified)));
+        fs::symlink_metadata(part)
+            .ok()
+            .filter(|metadata| metadata.file_type().is_file() && metadata.len() <= size)
+            .map_or(0, |metadata| metadata.len())
+    }
+
     fn open(
         folder: &Path,
         name: &str,
@@ -1315,8 +1334,8 @@ pub(super) struct Receiver {
     more_bytes: u64,
     /// The bytes written in this transfer, towards `limits.bytes`.
     taken: u64,
-    /// The file cut short passed the total: its part file goes, resume or
-    /// not.
+    /// The file cut short passed the total, or could not be written (a
+    /// full disk): its part file goes, resume or not.
     over_total: bool,
     /// The ZFILE subpacket of the file held while the user is asked.
     held: Vec<u8>,
@@ -1550,7 +1569,10 @@ impl Receiver {
             return self.hold(
                 transfer,
                 info,
-                TransferQuestion::MoreFiles { files: counted },
+                TransferQuestion::MoreFiles {
+                    id: QuestionIds.next(),
+                    files: counted,
+                },
                 now,
             );
         }
@@ -1570,17 +1592,32 @@ impl Receiver {
             return self.refuse(transfer, reason, now);
         }
         let left = self.limits.bytes.saturating_sub(self.taken);
-        if let Some(size) = size.filter(|size| *size > left) {
+        // Larger than what is left, or of no stated size with nothing left
+        // (it would fail the batch at its first block): asked.
+        if size.map_or(left == 0, |size| size > left) {
             let question = TransferQuestion::Larger {
+                id: QuestionIds.next(),
                 file: name,
                 size,
                 left,
             };
             return self.hold(transfer, info, question, now);
         }
-        // Room for it on the disk, as the TFTP server asks: its stated size
-        // (or all that is left of the total) and the room kept free.
-        let needed = size.unwrap_or(left).saturating_add(self.limits.keep_free);
+        // Room for it on the disk, as the TFTP server asks, beside the room
+        // kept free: what is still to come of its stated size (less the part
+        // file it goes on with), or for a file of no stated size what is
+        // left of the total up to `UNSIZED_ROOM` (it is bounded by the total
+        // as it comes, and a full disk fails it and removes its part file).
+        let coming = match size {
+            Some(size) => size.saturating_sub(Incoming::resumable(
+                &self.folder,
+                &name,
+                (size, modified),
+                self.resume,
+            )),
+            None => left.min(UNSIZED_ROOM),
+        };
+        let needed = coming.saturating_add(self.limits.keep_free);
         if let Some(free) = crate::serve::names::free_space(&self.folder) {
             if free < needed {
                 let reason = format!(
@@ -1632,6 +1669,9 @@ impl Receiver {
             return transfer.fail(reason);
         };
         if let Err(reason) = file.write(data) {
+            // The disk full, say: what it holds of the file is no use to
+            // keep.
+            self.over_total = true;
             return transfer.fail(reason);
         }
         self.taken = taken;
@@ -1817,9 +1857,20 @@ impl Receiver {
             .min(since + transfer.timeouts.start);
     }
 
-    /// The user's answer to the question asked (#351).
-    pub(super) fn answer(&mut self, transfer: &mut Transfer, yes: bool, now: Instant) {
+    /// The user's answer to the question asked (#351), if it names it.
+    pub(super) fn answer(
+        &mut self,
+        transfer: &mut Transfer,
+        id: QuestionId,
+        yes: bool,
+        now: Instant,
+    ) {
         if !matches!(self.phase, ReceivePhase::Asking { .. }) {
+            return;
+        }
+        // Another question's answer (a second click, or one made before
+        // this question showed): dropped, this one still asked.
+        if transfer.status.question.as_ref().map(TransferQuestion::id) != Some(id) {
             return;
         }
         let Some(question) = transfer.status.question.take() else {
@@ -1847,14 +1898,17 @@ impl Receiver {
                 // It, and as much again as first allowed.
                 self.limits.bytes = self
                     .taken
-                    .saturating_add(size)
+                    .saturating_add(size.unwrap_or(0))
                     .saturating_add(self.more_bytes)
                     .max(self.limits.bytes);
                 transfer.status.limits = Some(self.limits);
                 self.file(transfer, &info, now);
             }
             (TransferQuestion::Larger { file, size, .. }, false) => {
-                let reason = format!("{file}: {size} bytes, more than you agreed to take");
+                let reason = match size {
+                    Some(size) => format!("{file}: {size} bytes, more than you agreed to take"),
+                    None => format!("{file}: of no stated size, past what you agreed to take"),
+                };
                 self.refuse(transfer, reason, now);
             }
         }

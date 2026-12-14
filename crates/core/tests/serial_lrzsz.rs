@@ -271,7 +271,8 @@ async fn transfer_stopped(
                         panic!("asked unexpectedly: {status:?}");
                     };
                     tokio::time::sleep(wait).await;
-                    manager.answer_transfer(id, true).unwrap();
+                    let question = status.question.as_ref().unwrap().id();
+                    manager.answer_transfer(id, question, true).unwrap();
                 }
                 Some(SessionEvent::Transfer(status))
                     if !matches!(stop, Stop::Nobody | Stop::YesAfter(_))

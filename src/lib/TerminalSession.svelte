@@ -59,6 +59,7 @@
   import PasteConfirm from "./PasteConfirm.svelte";
   import StepsConfirm from "./StepsConfirm.svelte";
   import ModemTransfer from "./ModemTransfer.svelte";
+  import TransferQuestionCard from "./TransferQuestionCard.svelte";
   import {
     answerTransfer,
     cancelTransfer,
@@ -72,7 +73,6 @@
     baseName,
     type ModemProtocol,
     type TransferAction,
-    type TransferQuestion,
     type TransferStatus,
   } from "./modem";
   import { sizeText } from "./files";
@@ -690,18 +690,13 @@
     xterm?.focus();
   }
 
-  /** The user's answer to what the ZMODEM receive asks (#351). */
-  function answerQuestion(yes: boolean) {
+  /** The user's answer to the question `question` the ZMODEM receive
+   * asks (#351): the core drops one naming another question. */
+  function answerQuestion(question: number, yes: boolean) {
     const id = session?.id;
-    if (id !== undefined) void answerTransfer(id, yes).catch(() => {});
+    if (id !== undefined)
+      void answerTransfer(id, question, yes).catch(() => {});
     xterm?.focus();
-  }
-
-  /** What a ZMODEM receive asks, in words. */
-  function questionText(question: TransferQuestion): string {
-    if (question.kind === "moreFiles")
-      return `The device has sent ${question.files} files (skipped ones counted), as many as this receive takes without asking. Take more?`;
-    return `The device says ${question.file} is ${sizeText(question.size)}, more than the ${sizeText(question.left)} left of what this receive takes. Take it?`;
   }
 
   /** What the progress bar says of the transfer. */
@@ -2900,23 +2895,12 @@
       </div>
     {/if}
     {#if transfer?.question && transferRunning}
-      <div
-        class="transfer question"
-        role="alert"
-        data-transfer-question={transfer.question.kind}
-      >
-        <span class="reason">{questionText(transfer.question)}</span>
-        <button data-transfer-answer="yes" onclick={() => answerQuestion(true)}
-          >{transfer.question.kind === "moreFiles"
-            ? "Take more"
-            : "Take it"}</button
-        >
-        <button data-transfer-answer="no" onclick={() => answerQuestion(false)}
-          >{transfer.question.kind === "moreFiles"
-            ? "Stop here"
-            : "Skip it"}</button
-        >
-      </div>
+      {#key transfer.question.id}
+        <TransferQuestionCard
+          question={transfer.question}
+          onanswer={answerQuestion}
+        />
+      {/key}
     {/if}
     {#if transfer}
       <div

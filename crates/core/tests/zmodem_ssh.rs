@@ -148,13 +148,16 @@ async fn a_file_past_the_total_waits_for_the_users_yes() {
     assert_eq!(
         asked.question,
         Some(TransferQuestion::Larger {
+            id: asked.question.as_ref().unwrap().id(),
             file: "config.txt".into(),
-            size: 50_000,
+            size: Some(50_000),
             left: 10_000
         })
     );
     assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
-    manager.answer_transfer(id, true).unwrap();
+    manager
+        .answer_transfer(id, asked.question.as_ref().unwrap().id(), true)
+        .unwrap();
     let status = until_ended(&mut events).await;
     assert_eq!(status.state, TransferState::Done, "{status:?}");
     assert_eq!(

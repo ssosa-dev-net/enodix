@@ -1139,8 +1139,10 @@ sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
   *Stop here* after 100 files (skipped ones count), *Take it* or *Skip it*
   for a file the device says is larger than what is left. Each yes allows
   as much again. The device waits meanwhile; with no answer within a
-  minute the transfer stops. A file is skipped when the disk would not
-  keep 16 MiB free with it. A device that states no size and sends more
+  minute the transfer stops. The buttons wait half a second after a
+  question appears, so a double click on the one before cannot answer it.
+  A file is skipped when the disk would not keep 16 MiB free with what is
+  still to come of it (a file of no stated size needs up to 64 MiB). A device that states no size and sends more
   than the total ends the transfer, and what it sent of that file is
   removed even with the resume box ticked. When the device names how
   many files it sends, the bar counts them ("file 3 of 12").
