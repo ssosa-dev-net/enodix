@@ -625,7 +625,8 @@ fn certificate_problem(error: &rustls::Error) -> String {
             } else {
                 presented
                     .iter()
-                    .map(|name| plain_name(name))
+                    // The device's words, shown in the app's sentence (#345).
+                    .map(|name| super::device_text(plain_name(name), super::MAX_DEVICE_NAME, false))
                     .collect::<Vec<_>>()
                     .join(", ")
             };

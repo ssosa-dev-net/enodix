@@ -85,6 +85,10 @@ async fn a_key_with_no_passphrase_stored_asks_for_it_hidden_and_logs_in() {
 
     let prompt = next_prompt(&mut events).await;
     let ask = prompt.passphrase.clone().expect("a passphrase question");
+    assert_eq!(
+        prompt.device, None,
+        "the app asks it, not the device (#345)"
+    );
     assert_eq!(ask.key_file, key.display().to_string());
     assert_eq!((ask.attempt, ask.attempts, ask.wrong), (1, 3, false));
     assert!(!prompt.questions[0].echo, "the passphrase is hidden");

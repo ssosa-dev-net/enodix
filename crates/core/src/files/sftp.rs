@@ -99,6 +99,9 @@ pub enum FileError {
 }
 
 fn detail(message: &str) -> String {
+    // The device's words, in the app's sentence (#345).
+    let message =
+        crate::session::device_text(message, crate::session::MAX_DEVICE_INSTRUCTIONS, false);
     let message = message.trim();
     let bare = ["", "failure", "ok", "bad message", "operation unsupported"];
     if bare.contains(&message.to_lowercase().as_str()) {

@@ -1304,6 +1304,7 @@ async fn ask_passphrase(
                     attempts: PASSPHRASE_ATTEMPTS,
                     wrong,
                 }),
+                device: None,
             })
             .await
             .ok_or_else(|| unusable("no passphrase was given".into()))?;
@@ -1555,6 +1556,7 @@ async fn ask_password(prompter: &mut Prompter) -> Result<String, OpenError> {
                 echo: false,
             }],
             passphrase: None,
+            device: None,
         })
         .await
         .ok_or(OpenError::AuthenticationFailed)?;
@@ -1718,9 +1720,10 @@ async fn keyboard_interactive(
                         })
                         .collect(),
                     passphrase: None,
+                    device: None,
                 };
                 prompter
-                    .ask(prompt)
+                    .ask_for_device(prompt)
                     .await
                     .ok_or(OpenError::AuthenticationFailed)?
             }
@@ -2323,6 +2326,7 @@ async fn connect(
     prompter: &mut Prompter,
 ) -> Result<(Handle<Client>, NegotiatedAlgorithms, CommandGuard), OpenError> {
     let user = prompter.user_wait();
+    prompter.host = hop.host.to_owned();
     let progress = Progress::new(Step::At(match (hop.proxy, &via) {
         (Some(proxy), None) => ConnectStage::Proxy {
             proxy: proxy.to_string(),
@@ -2593,6 +2597,7 @@ async fn ask_login(username: &str, prompter: &mut Prompter) -> Result<(String, S
             instructions: String::new(),
             questions,
             passphrase: None,
+            device: None,
         })
         .await
         .ok_or(OpenError::AuthenticationFailed)?;

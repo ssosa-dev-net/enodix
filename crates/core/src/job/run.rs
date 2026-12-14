@@ -2263,10 +2263,15 @@ pub(crate) fn login_question_refused(prompt: &LoginPrompt) -> String {
     } else {
         questions.join(", ")
     };
-    let from = if prompt.name.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", prompt.name)
+    let jump_host = prompt
+        .device
+        .as_ref()
+        .and_then(|device| device.jump_host.as_deref());
+    let from = match (jump_host, prompt.name.is_empty()) {
+        (Some(jump_host), true) => format!(" (jump host {jump_host})"),
+        (Some(jump_host), false) => format!(" (jump host {jump_host}: {})", prompt.name),
+        (None, true) => String::new(),
+        (None, false) => format!(" ({})", prompt.name),
     };
     format!("the login asked {questions}{from}; a job never answers login questions")
 }

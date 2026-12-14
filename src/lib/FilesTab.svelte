@@ -302,6 +302,8 @@
       { text: "Username", echo: true },
       { text: "Password", echo: false },
     ],
+    // The app's own question (#345).
+    device: null,
   };
 
   let unlistenDrops: (() => void) | null = null;

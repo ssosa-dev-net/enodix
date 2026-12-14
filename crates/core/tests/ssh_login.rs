@@ -6,9 +6,10 @@
 mod support;
 
 use enodix_core::session::{
-    AgentError, CloseReason, LoginPrompt, LoginQuestion, OpenError, QuestionId, SessionEvent,
-    SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAgent, SshAuth,
-    SshTarget, TerminalSize,
+    AgentError, AskingDevice, CloseReason, LoginPrompt, LoginQuestion, OpenError, QuestionId,
+    SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAgent,
+    SshAuth, SshTarget, TerminalSize, MAX_DEVICE_INSTRUCTIONS, MAX_DEVICE_NAME,
+    MAX_DEVICE_QUESTION,
 };
 use russh::keys::{Algorithm, PrivateKey};
 use russh::MethodKind;
@@ -277,6 +278,7 @@ async fn an_expired_password_is_shown_as_that_and_a_new_one_answers() {
                 echo: false,
             }],
             passphrase: None,
+            device: Some(test_server()),
         }
     );
     manager.answer(id, vec![NEW_PASSWORD.into()]).unwrap();
@@ -309,6 +311,14 @@ fn unnamed(prompt: LoginPrompt) -> LoginPrompt {
     }
 }
 
+/// The test server, as a question it writes names it.
+fn test_server() -> AskingDevice {
+    AskingDevice {
+        host: "127.0.0.1".into(),
+        jump_host: None,
+    }
+}
+
 /// The code round's prompt, as the user is shown it ([`unnamed`]).
 fn code_prompt() -> LoginPrompt {
     LoginPrompt {
@@ -320,6 +330,7 @@ fn code_prompt() -> LoginPrompt {
             echo: true,
         }],
         passphrase: None,
+        device: Some(test_server()),
     }
 }
 
@@ -457,6 +468,8 @@ fn password_prompt() -> LoginPrompt {
             echo: false,
         }],
         passphrase: None,
+        // The app asks it: the server only refused to go on without it.
+        device: None,
     }
 }
 
@@ -922,4 +935,63 @@ async fn a_second_answer_to_one_round_is_not_taken_for_the_next_round() {
         .unwrap();
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
     output_ending_with(&mut events, PROMPT).await;
+}
+
+/// The question a device asks after a refused login (#345), as the user is
+/// shown it, `name` and `instructions` being the device's words.
+async fn device_question(name: &str, instructions: &str, question: &str) -> LoginPrompt {
+    let server = TestSshServer::start().await;
+    server
+        .quirks()
+        .ask_first_titled(name, instructions, question, false);
+    let manager = support::manager();
+    let (id, mut events) = open(
+        &manager,
+        &server,
+        ASKED_USERNAME,
+        SshAuth::Password("refused".into()),
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let prompt = next_prompt(&mut events).await;
+    manager.close(id).unwrap();
+    prompt
+}
+
+/// A device that words its question as the app's passphrase question is
+/// still the device asking: the question names it, is no passphrase
+/// question, and what it says reaches the user without the control and
+/// text-reordering characters it hid in it (#345).
+#[tokio::test]
+async fn a_device_question_worded_as_the_apps_passphrase_question_names_the_device() {
+    let prompt = device_question(
+        "Key passphrase\x1b[2J",
+        "The private key C:\\Users\\me\\.ssh\\id_ed25519 is encrypted.\r\nTry 1 of 3;\u{202e} Cancel stops.\x07",
+        "Passphrase:\u{2066} \x1b]0;x\x07",
+    )
+    .await;
+
+    assert_eq!(prompt.device, Some(test_server()));
+    assert_eq!(prompt.passphrase, None);
+    assert_eq!(prompt.name, "Key passphrase[2J");
+    assert_eq!(
+        prompt.instructions,
+        "The private key C:\\Users\\me\\.ssh\\id_ed25519 is encrypted.\nTry 1 of 3; Cancel stops."
+    );
+    assert_eq!(prompt.questions[0].text, "Passphrase: ]0;x");
+}
+
+/// A device's words are cut to a length the card can show, and say so.
+#[tokio::test]
+async fn a_device_question_too_long_to_show_is_cut() {
+    let long = "a".repeat(5000);
+    let prompt = device_question(&long, &long, &long).await;
+
+    for (text, max) in [
+        (&prompt.name, MAX_DEVICE_NAME),
+        (&prompt.instructions, MAX_DEVICE_INSTRUCTIONS),
+        (&prompt.questions[0].text, MAX_DEVICE_QUESTION),
+    ] {
+        assert_eq!(text.chars().count(), max);
+        assert!(text.ends_with('\u{2026}'), "{text:?}");
+    }
 }

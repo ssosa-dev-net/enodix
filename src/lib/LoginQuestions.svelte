@@ -23,11 +23,24 @@
 
   let { prompt, ready, banner = false, onanswer, oncancel }: Props = $props();
 
-  const ask = untrack(() => prompt.passphrase ?? null);
+  // Whose questions these are (#345). Only the app's own say so with a
+  // `device` of null; anything else is a server's, whose words are shown
+  // quoted under a line the app writes, never as the card's title.
+  const device = untrack(() =>
+    prompt.device === null
+      ? null
+      : (prompt.device ?? { host: "", jumpHost: null }),
+  );
+  const asker = device
+    ? device.jumpHost
+      ? `The jump host ${device.jumpHost}${device.host ? ` (${device.host})` : ""}`
+      : device.host || "The server"
+    : null;
+  const ask = untrack(() => (device ? null : (prompt.passphrase ?? null)));
   // A passphrase question has one field; its second answer is what to keep
   // of it, chosen with the two boxes below it (#121).
   const questions = untrack(() =>
-    prompt.passphrase ? prompt.questions.slice(0, 1) : prompt.questions,
+    ask ? prompt.questions.slice(0, 1) : prompt.questions,
   );
   let answers = $state(untrack(() => prompt.questions).map(() => ""));
   // A first try starts clean; a retry of the same key keeps the boxes.
@@ -55,19 +68,43 @@
   <form
     class="questions"
     data-login-prompt
+    class:from-app={!device}
     data-passphrase-prompt={ask ? "" : undefined}
+    data-app-question={device ? undefined : ""}
+    data-device-question={device ? "" : undefined}
     bind:this={form}
     onsubmit={submit}
-    aria-label="Login questions"
+    aria-label={device ? `Login questions from ${asker}` : "Login questions"}
   >
-    <h2>{prompt.name || "The server asks"}</h2>
+    {#if device}
+      <h2 data-login-asker>{asker} asks; your answer is sent to it.</h2>
+    {:else}
+      <p class="app-mark">This app asks</p>
+      <h2>{prompt.name || (ask ? "Key passphrase" : "Log in")}</h2>
+    {/if}
     {#if banner}
       <p class="banner-note" data-login-banner-above>
         The login banner is in the terminal above.
       </p>
     {/if}
-    {#if prompt.instructions}
+    {#if device}
+      {#if prompt.name.trim() || prompt.instructions.trim()}
+        <blockquote class="device-words" data-device-words>
+          {#if prompt.name.trim()}
+            <p class="device-name">{prompt.name.trim()}</p>
+          {/if}
+          {#if prompt.instructions.trim()}
+            <p class="instructions">{prompt.instructions.trim()}</p>
+          {/if}
+        </blockquote>
+      {/if}
+    {:else if prompt.instructions}
       <p class="instructions">{prompt.instructions}</p>
+    {/if}
+    {#if ask}
+      <p class="banner-note">
+        It opens the key on this computer and is never sent to the device.
+      </p>
     {/if}
     {#each questions as question, index (index)}
       <label>
@@ -147,6 +184,38 @@
     margin: 0;
     font-size: var(--text-md);
     font-weight: var(--weight-semibold);
+    overflow-wrap: anywhere;
+  }
+
+  /* The app's own questions (#345): a frame and a mark no server's words
+     can reach, which a server's card never has. */
+  .questions.from-app {
+    border: 2px solid var(--accent);
+  }
+
+  .app-mark {
+    margin: 0;
+    font-size: var(--text-xs);
+    font-weight: var(--weight-semibold);
+    color: var(--accent);
+  }
+
+  /* A server's own words, quoted under the line the app writes. */
+  .device-words {
+    margin: 0;
+    display: grid;
+    gap: var(--space-1);
+    padding: var(--space-2) var(--space-3);
+    border-left: 3px solid var(--border-strong);
+    background: var(--surface);
+    border-radius: var(--radius-sm);
+  }
+
+  .device-name {
+    margin: 0;
+    font-size: var(--text-sm);
+    font-weight: var(--weight-semibold);
+    overflow-wrap: anywhere;
   }
 
   .instructions {

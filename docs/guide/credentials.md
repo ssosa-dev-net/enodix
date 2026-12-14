@@ -90,6 +90,15 @@ what to do with a passphrase that opens the key:
 With neither box ticked the passphrase is used once. A remembered passphrase
 that stops opening the key (you changed it) is asked for again.
 
+The card for the passphrase is marked **This app asks** and has an accented
+frame. A question the device (or a jump host) asks during its login never
+has that mark: its card starts with a line naming the host, such as
+"10.0.0.1 asks; your answer is sent to it.", and shows the device's own
+words quoted below it. A card that names a host sends your answer to that
+host, whatever its words say: a device can call its question "Key
+passphrase" or say the vault is locked, so never type a passphrase or the
+vault's password into it.
+
 Jobs cannot ask. A host whose key is encrypted with no stored passphrase is
 **skipped** in the pre-flight list with that reason, unless you gave the
 passphrase in this run of the app (connect to the host once in a terminal
