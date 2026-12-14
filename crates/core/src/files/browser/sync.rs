@@ -726,7 +726,8 @@ impl FileBrowsers {
                 .iter()
                 .filter(|copy| copy.direction == direction)
                 .map(|copy| copy.size)
-                .sum()
+                // The device's sizes: saturate rather than wrap (#349).
+                .fold(0, u64::saturating_add)
         };
         let (up_bytes, down_bytes) = (bytes(Direction::Upload), bytes(Direction::Download));
         let not_enough_space = match browser.sftp.space(remote).await {
@@ -786,7 +787,11 @@ impl FileBrowsers {
             folders_down: found.make_local.len(),
             deletes,
             delete_count: found.deletes.len(),
-            delete_bytes: found.deletes.iter().map(|delete| delete.size).sum(),
+            delete_bytes: found
+                .deletes
+                .iter()
+                .map(|delete| delete.size)
+                .fold(0, u64::saturating_add),
             same: found.same,
             target_newer: found
                 .copies

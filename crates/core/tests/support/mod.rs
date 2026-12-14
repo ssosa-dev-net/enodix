@@ -3042,7 +3042,8 @@ impl Handler for ScriptedShell {
                     .unwrap()
                     .insert(self.connection, session.handle());
                 let server = sftp::FolderServer::new(root, self.sftp_quirks.clone());
-                russh_sftp::server::run(claimed.into_stream(), server).await;
+                let stream = sftp::Mangling::new(claimed.into_stream(), self.sftp_quirks.clone());
+                russh_sftp::server::run(stream, server).await;
             }
             ("sftp", sftp::SftpMode::CloseAtOnce, _) => {
                 self.channels.remove(&channel);
@@ -3355,6 +3356,9 @@ pub async fn output_batches_ending_with(
                     received.extend_from_slice(&bytes);
                     batches.push(bytes);
                 }
+                // A forward's count of connections changes as the device
+                // opens and ends them, between any two outputs (#349).
+                Some(SessionEvent::Forwards(_)) => {}
                 other => panic!("expected output, got {other:?}"),
             }
         }

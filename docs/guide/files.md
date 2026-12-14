@@ -712,6 +712,14 @@ Which device platforms and versions this was tried on is in the
   the files, and a folder the device refuses to make fails the files under
   it only. A synchronisation is a snapshot too: it compares first and acts
   on that.
+- **A folder of more than 100,000 entries cannot be listed** over SFTP: the
+  tab, a folder's transfer, Synchronise and the fetch job stop reading it
+  there and say the folder holds more than 100,000 entries; the connection
+  stays usable for other folders. A device that sends 10,000 answers to one
+  listing without ending it is stopped the same way, and so is a listing
+  with a name longer than 4,096 bytes or more than 32 MiB of names in all. Sizes the device states
+  are added without wrapping: a total too large to count shows as the
+  largest number the app can hold.
 - **The local pane moves files, not folders**: ticking is for files, and a
   folder is opened. A whole folder goes with Upload folder and a folder's
   Download. Nothing is dragged between the panes, and only one folder of

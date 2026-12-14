@@ -82,7 +82,14 @@ pub struct SftpQuirks {
     /// Names each listing holds besides its real files,
     /// whatever they are (a hostile device's), with whether each is a
     /// folder.
-    extra_entries: Mutex<Vec<(String, bool)>>,
+    extra_entries: Mutex<Vec<(String, bool, u64)>>,
+    /// Every listing goes on, after its real entries, with generated names
+    /// in batches of this many: up to the count given, or without end
+    /// (#349, a hostile device).
+    generated: Mutex<Option<(usize, Option<u64>, usize)>>,
+    /// The next listing answer (a NAME packet) goes out as another kind of
+    /// packet: a device answering with something other than asked.
+    mangle_next_listing: Arc<AtomicBool>,
     /// `stat` says files are this many bytes smaller than they are: a
     /// device that lies about a size.
     understate: Mutex<u64>,
@@ -102,6 +109,8 @@ impl Default for SftpQuirks {
             throttle: Mutex::new(None),
             space: Mutex::new(None),
             extra_entries: Mutex::new(Vec::new()),
+            generated: Mutex::new(None),
+            mangle_next_listing: Arc::new(AtomicBool::new(false)),
             understate: Mutex::new(0),
         }
     }
@@ -174,7 +183,44 @@ impl SftpQuirks {
         self.extra_entries
             .lock()
             .unwrap()
-            .push((name.to_owned(), folder));
+            .push((name.to_owned(), folder, 5));
+    }
+
+    /// Every listing also holds a file called `name` of `size` bytes,
+    /// whatever its real size: a device that lies about sizes.
+    pub fn list_also_sized(&self, name: &str, size: u64) {
+        self.extra_entries
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), false, size));
+    }
+
+    /// From now on every listing goes on with `total` generated names
+    /// (`name-<n>`), `batch` to an answer: a device listing a huge folder.
+    pub fn list_many(&self, total: u64, batch: usize) {
+        *self.generated.lock().unwrap() = Some((batch, Some(total), 0));
+    }
+
+    /// As [`Self::list_many`], each name padded to `name_len` bytes.
+    pub fn list_many_long(&self, total: u64, batch: usize, name_len: usize) {
+        *self.generated.lock().unwrap() = Some((batch, Some(total), name_len));
+    }
+
+    /// The next listing answer the server sends goes out as an ATTRS
+    /// packet instead of a NAME one.
+    pub fn answer_next_listing_wrongly(&self) {
+        self.mangle_next_listing.store(true, Ordering::SeqCst);
+    }
+
+    /// From now on every listing never ends: answer after answer of
+    /// `batch` generated names (0: empty answers), never the end.
+    pub fn list_without_end(&self, batch: usize) {
+        *self.generated.lock().unwrap() = Some((batch, None, 0));
+    }
+
+    /// Listings end with the folder's entries again.
+    pub fn list_normally(&self) {
+        *self.generated.lock().unwrap() = None;
     }
 
     /// From now on, each read and write is answered after `len / rate`
@@ -210,8 +256,17 @@ pub struct FolderServer {
 
 enum Open {
     File(fs::File),
-    /// A folder's entries, given out once.
-    Folder(Option<Vec<File>>),
+    /// A folder's entries, given out once, then generated ones if any.
+    Folder(Option<Vec<File>>, Option<Generated>),
+}
+
+/// Names a listing makes up as it goes: `batch` an answer, from `next`
+/// until `end` (never, for `None`).
+struct Generated {
+    name_len: usize,
+    batch: usize,
+    next: u64,
+    end: Option<u64>,
 }
 
 impl FolderServer {
@@ -416,24 +471,58 @@ impl russh_sftp::server::Handler for FolderServer {
             ));
         }
         {
-            for (name, is_folder) in self.quirks.extra_entries.lock().unwrap().iter() {
+            for (name, is_folder, size) in self.quirks.extra_entries.lock().unwrap().iter() {
                 let attrs = FileAttributes {
-                    size: Some(5),
+                    size: Some(*size),
                     permissions: Some(if *is_folder { 0o040755 } else { 0o100644 }),
                     ..FileAttributes::default()
                 };
                 files.push(File::new(name.as_str(), attrs));
             }
         }
-        let handle = self.handle(Open::Folder(Some(files)));
+        let generated = self
+            .quirks
+            .generated
+            .lock()
+            .unwrap()
+            .map(|(batch, end, name_len)| Generated {
+                name_len,
+                batch,
+                next: 0,
+                end,
+            });
+        let handle = self.handle(Open::Folder(Some(files), generated));
         Ok(Handle { id, handle })
     }
 
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
         match self.handles.get_mut(&handle) {
-            Some(Open::Folder(entries)) => match entries.take() {
-                Some(files) => Ok(Name { id, files }),
-                None => Err(StatusCode::Eof.into()),
+            Some(Open::Folder(entries, generated)) => match (entries.take(), generated) {
+                (Some(files), _) => Ok(Name { id, files }),
+                (None, Some(made)) if made.end.is_none_or(|end| made.next < end) => {
+                    let last = made.next.saturating_add(made.batch as u64);
+                    let last = made.end.map_or(last, |end| last.min(end));
+                    let attrs = FileAttributes {
+                        size: Some(1),
+                        permissions: Some(0o100644),
+                        ..FileAttributes::default()
+                    };
+                    let files = (made.next..last)
+                        .map(|n| {
+                            let mut name = format!("name-{n}");
+                            if made.name_len > 0 {
+                                name.push('-');
+                            }
+                            while name.len() < made.name_len {
+                                name.push('x');
+                            }
+                            File::new(name, attrs.clone())
+                        })
+                        .collect();
+                    made.next = last;
+                    Ok(Name { id, files })
+                }
+                (None, _) => Err(StatusCode::Eof.into()),
             },
             _ => Err(StatusCode::Failure.into()),
         }
@@ -598,5 +687,86 @@ impl russh_sftp::server::Handler for FolderServer {
             .map_err(|e| refusal(&e))?;
         file.write_all(&data).map_err(|e| refusal(&e))?;
         Ok(ok(id))
+    }
+}
+
+/// The server's side of the SFTP channel, which can send one listing
+/// answer as the wrong kind of packet
+/// ([`SftpQuirks::answer_next_listing_wrongly`]). russh-sftp's server writes
+/// each packet with one `write_all`, so a write starts at a packet.
+pub struct Mangling<S> {
+    inner: S,
+    quirks: Arc<SftpQuirks>,
+    /// Bytes left of the packet being written.
+    left: usize,
+}
+
+impl<S> Mangling<S> {
+    pub fn new(inner: S, quirks: Arc<SftpQuirks>) -> Self {
+        Self {
+            inner,
+            quirks,
+            left: 0,
+        }
+    }
+}
+
+/// `SSH_FXP_NAME` and `SSH_FXP_ATTRS`.
+const NAME: u8 = 104;
+const ATTRS: u8 = 105;
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Mangling<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Mangling<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let starts = self.left == 0 && buf.len() >= 5;
+        let mangle =
+            starts && buf[4] == NAME && self.quirks.mangle_next_listing.load(Ordering::SeqCst);
+        let changed = mangle.then(|| {
+            let mut changed = buf.to_vec();
+            changed[4] = ATTRS;
+            changed
+        });
+        let out = changed.as_deref().unwrap_or(buf);
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, out);
+        if let std::task::Poll::Ready(Ok(written)) = polled {
+            if starts {
+                let length = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                self.left = 4 + length;
+                if mangle && written > 4 {
+                    self.quirks
+                        .mangle_next_listing
+                        .store(false, Ordering::SeqCst);
+                }
+            }
+            self.left = self.left.saturating_sub(written);
+        }
+        polled
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

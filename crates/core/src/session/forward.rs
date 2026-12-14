@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::ssh::DeviceConnection;
@@ -338,6 +338,10 @@ pub struct ForwardStatus {
     /// does not allow forwarding, the destination refused, ...), if one
     /// could not.
     pub last_failure: Option<String>,
+    /// For a remote forward that listens: how many connections it carries
+    /// now, at most [`REMOTE_CONNECTIONS_MAX`] (#349).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connections: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -390,9 +394,18 @@ struct Requested {
     /// The port the device listens on: the one asked for, or the one it
     /// picked for port 0 (0 until it said which).
     port: u32,
-    /// Where its channels go to be carried.
-    channels: mpsc::UnboundedSender<Forwarded>,
+    /// Where its channels go to be carried, each with its place among the
+    /// [`REMOTE_CONNECTIONS_MAX`] it may carry at once.
+    channels: mpsc::UnboundedSender<(Forwarded, OwnedSemaphorePermit)>,
+    /// Its places for connections (#349).
+    places: Arc<Semaphore>,
 }
+
+/// The most connections one remote forward carries at once (#349): each is
+/// a task, a socket to its service and up to [`DEFAULT_BUFFER_LIMIT`] of
+/// the device's bytes, and the device decides how many it opens. Further
+/// channels are refused until one ends.
+pub const REMOTE_CONNECTIONS_MAX: usize = 16;
 
 /// A `forwarded-tcpip` channel the device opened, not yet answered.
 pub(super) struct Forwarded {
@@ -444,6 +457,7 @@ impl Forwards {
                 spec: forward.spec(),
                 state: ForwardState::Stopped,
                 last_failure: None,
+                connections: None,
             };
             let mut task = None;
             if forward.is_remote() {
@@ -519,6 +533,7 @@ impl Forwards {
             forward: forward.clone(),
             port: u32::from(forward.port),
             channels,
+            places: Arc::new(Semaphore::new(REMOTE_CONNECTIONS_MAX)),
         });
         let address = forward.remote_bind_address();
         match device
@@ -543,6 +558,7 @@ impl Forwards {
                     address: forward.bind.to_string(),
                     port: u16::try_from(port).unwrap_or(forward.port),
                 };
+                status.connections = Some(0);
             }
             Err(reason) => {
                 self.inner()
@@ -569,27 +585,57 @@ impl Forwards {
 
     /// A `forwarded-tcpip` channel the device opened for a connection it
     /// took on `address` port `port`: given to the remote forward listening
-    /// there, if this session requested one; else handed back (`Some`), to
-    /// refuse.
+    /// there, if this session requested one and it carries fewer than
+    /// [`REMOTE_CONNECTIONS_MAX`]; else handed back with the reason to
+    /// refuse it.
     pub(super) fn forwarded(
         &self,
         forwarded: Forwarded,
         address: &str,
         port: u32,
-    ) -> Option<Forwarded> {
-        let inner = self.inner();
+    ) -> Option<(Forwarded, russh::ChannelOpenFailure)> {
+        let mut inner = self.inner();
         let Some(requested) = inner
             .requested
             .iter()
             .find(|r| r.port != 0 && r.port == port && r.forward.names_bind(address))
         else {
-            return Some(forwarded);
+            return Some((
+                forwarded,
+                russh::ChannelOpenFailure::AdministrativelyProhibited,
+            ));
+        };
+        let Ok(place) = requested.places.clone().try_acquire_owned() else {
+            let name = requested.forward.name.clone();
+            let reason = format!(
+                "the device opened more than {REMOTE_CONNECTIONS_MAX} connections at once: \
+                 the others were refused"
+            );
+            Self::note_failure(&mut inner, &name, reason);
+            // As many as it may carry already (#349).
+            return Some((forwarded, russh::ChannelOpenFailure::ResourceShortage));
         };
         requested
             .channels
-            .send(forwarded)
+            .send((forwarded, place))
             .err()
-            .map(|refused| refused.0)
+            .map(|refused| {
+                (
+                    refused.0 .0,
+                    russh::ChannelOpenFailure::AdministrativelyProhibited,
+                )
+            })
+    }
+
+    /// The forward `name` carries `open` connections now.
+    fn carrying(&self, name: &str, open: usize) {
+        let mut inner = self.inner();
+        if let Some(slot) = inner.slots.iter_mut().find(|s| s.status.name == name) {
+            if slot.status.is_listening() && slot.status.connections != Some(open) {
+                slot.status.connections = Some(open);
+                Self::report(&inner);
+            }
+        }
     }
 
     /// Stops the forward `name`: it listens no more, and the connections it
@@ -632,6 +678,7 @@ impl Forwards {
         let mut inner = self.inner();
         if let Some(slot) = inner.slots.iter_mut().find(|s| s.status.name == name) {
             slot.status.state = ForwardState::Stopped;
+            slot.status.connections = None;
         }
         Self::report(&inner);
         true
@@ -667,6 +714,7 @@ impl Forwards {
         let mut inner = self.inner();
         if let Some(slot) = inner.slots.iter_mut().find(|s| s.status.name == name) {
             slot.task = None;
+            slot.status.connections = None;
             slot.status.state = ForwardState::Failed { reason };
             Self::report(&inner);
         }
@@ -674,10 +722,18 @@ impl Forwards {
 
     /// A connection through `name` could not be carried, and why.
     fn failed(&self, name: &str, reason: String) {
-        let mut inner = self.inner();
+        Self::note_failure(&mut self.inner(), name, reason);
+    }
+
+    /// Notes why a connection through `name` failed; reported only when
+    /// the reason changes, so a device failing thousands of connections
+    /// the same way sends one change, not thousands.
+    fn note_failure(inner: &mut Inner, name: &str, reason: String) {
         if let Some(slot) = inner.slots.iter_mut().find(|s| s.status.name == name) {
-            slot.status.last_failure = Some(reason);
-            Self::report(&inner);
+            if slot.status.last_failure.as_deref() != Some(reason.as_str()) {
+                slot.status.last_failure = Some(reason);
+                Self::report(inner);
+            }
         }
     }
 }
@@ -823,30 +879,51 @@ async fn carry(
 /// `target` (the address approved, never looked up again), until aborted;
 /// aborting it ends the connections it carries too.
 async fn serve_remote(
-    mut channels: mpsc::UnboundedReceiver<Forwarded>,
+    mut channels: mpsc::UnboundedReceiver<(Forwarded, OwnedSemaphorePermit)>,
     name: String,
     target: Vec<SocketAddr>,
     timeout: std::time::Duration,
     forwards: std::sync::Weak<Forwards>,
 ) {
     let mut carried = JoinSet::new();
+    // Count changes are reported at most every COUNT_EVERY, the latest
+    // then: a device opening and ending connections fast sends a few
+    // reports a second, not two per connection.
+    let mut due: Option<tokio::time::Instant> = None;
+    let changed = |due: &mut Option<tokio::time::Instant>| {
+        due.get_or_insert_with(|| tokio::time::Instant::now() + COUNT_EVERY);
+    };
     loop {
         tokio::select! {
             next = channels.recv() => {
-                let Some(forwarded) = next else { return };
+                // Its place goes with the connection, freed when it ends.
+                let Some((forwarded, place)) = next else { return };
                 let (name, target, forwards) = (name.clone(), target.clone(), forwards.clone());
                 carried.spawn(async move {
+                    let _place = place;
                     if let Err(reason) = carry_back(forwarded, &target, timeout).await {
                         if let Some(forwards) = forwards.upgrade() {
                             forwards.failed(&name, reason);
                         }
                     }
                 });
+                changed(&mut due);
             }
-            Some(_) = carried.join_next(), if !carried.is_empty() => {}
+            Some(_) = carried.join_next(), if !carried.is_empty() => changed(&mut due),
+            () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)),
+                if due.is_some() =>
+            {
+                due = None;
+                if let Some(forwards) = forwards.upgrade() {
+                    forwards.carrying(&name, carried.len());
+                }
+            }
         }
     }
 }
+
+/// How often at most a remote forward's count of connections is reported.
+const COUNT_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Connects to `target` for one connection the device took, then carries
 /// it; the device's channel is refused if that fails.

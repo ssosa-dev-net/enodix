@@ -14,6 +14,11 @@ export type ForwardStatus = {
   spec: string;
   /** Why the last connection through it could not be carried, if one. */
   lastFailure: string | null;
+  /**
+   * A listening remote forward's connections open now (at most 16, #349);
+   * absent for the others.
+   */
+  connections?: number;
 } & (
   | { state: "listening"; address: string; port: number }
   | { state: "failed"; reason: string }
@@ -87,4 +92,16 @@ export function forwardAddress(status: ForwardStatus): string | null {
     ? `[${status.address}]`
     : status.address;
   return `${address}:${status.port}`;
+}
+
+/**
+ * How many connections a remote forward carries now, in words (`2
+ * connections open`); `null` when the core did not say (not a listening
+ * remote forward).
+ */
+export function connectionsText(status: ForwardStatus): string | null {
+  if (status.connections === undefined) return null;
+  return status.connections === 1
+    ? "1 connection open"
+    : `${status.connections} connections open`;
 }

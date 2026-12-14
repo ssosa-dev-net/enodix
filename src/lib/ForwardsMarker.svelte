@@ -4,6 +4,7 @@
   import { onMount } from "svelte";
   import Button from "./Button.svelte";
   import {
+    connectionsText,
     forwardAddress,
     forwardTarget,
     forwards,
@@ -44,10 +45,12 @@
       const where = forwardAddress(status);
       const target = forwardTarget(status.spec);
       const to = target ? `${target.host} port ${target.port}` : "";
+      const connections = connectionsText(status);
       const kind = status.spec.startsWith("D")
         ? `SOCKS5 proxy on ${where}`
         : status.spec.startsWith("R")
-          ? `The device's ${where} reaches ${to} from this computer`
+          ? `The device's ${where} reaches ${to} from this computer` +
+            (connections ? ` (${connections})` : "")
           : `${where} reaches ${to}`;
       return status.lastFailure
         ? `${kind}. Last failure: ${status.lastFailure}`
@@ -134,6 +137,7 @@
                 <li
                   data-forward-row={forward.name}
                   data-forward-state={forward.state}
+                  data-forward-connections={forward.connections}
                 >
                   <span class="name">{forward.name}</span>
                   <code class="spec">{forward.spec}</code>

@@ -641,3 +641,20 @@ async fn names_that_differ_only_in_how_an_accent_is_written_are_one_name_and_lef
     assert!(plan.deletes.is_empty());
     assert_eq!(plan.skipped.len(), 2, "{plan:?}");
 }
+
+#[tokio::test]
+async fn sizes_a_device_states_add_up_without_wrapping() {
+    // Two files of 2^63 bytes each: their sum does not fit in 64 bits.
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let (server, browsers, id) = connected(remote.path()).await;
+    server.sftp_quirks().list_also_sized("huge-1", 1 << 63);
+    server.sftp_quirks().list_also_sized("huge-2", 1 << 63);
+    let down = plan(&browsers, id, local.path(), SyncMode::Down, false).await;
+    assert_eq!(down.down_count, 2);
+    assert_eq!(down.down_bytes, u64::MAX);
+    // Mirroring up deletes them: their sizes add up the same way.
+    let up = plan(&browsers, id, local.path(), SyncMode::Up, true).await;
+    assert_eq!(up.delete_count, 2);
+    assert_eq!(up.delete_bytes, u64::MAX);
+}

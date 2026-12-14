@@ -224,7 +224,8 @@ impl Walk {
                 "the folder holds more than {FOLDER_MAX_FILES} files: send it in parts"
             )));
         }
-        self.bytes += size;
+        // Sizes are the device's word: two of 2^63 bytes must not wrap (#349).
+        self.bytes = self.bytes.saturating_add(size);
         self.files.push(file);
         Ok(())
     }
@@ -768,7 +769,7 @@ impl FileBrowsers {
             match watch.outcome().await {
                 Outcome::Done(done) => {
                     summary.done += 1;
-                    summary.bytes += done.bytes;
+                    summary.bytes = summary.bytes.saturating_add(done.bytes);
                     if let Some(sync) = &sync {
                         self.stamp(sync, index).await;
                     }
