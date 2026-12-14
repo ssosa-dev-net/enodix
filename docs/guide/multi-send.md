@@ -103,7 +103,8 @@ that lists the sessions) when any of them is a production host, when the text
 holds control characters, and for a line break unless you turned **Ask before
 pasting more than one line** off; a line sent to one session asks only on a
 production host. The bar with **Stop** appears for a paste of several lines,
-and Stop, or a key typed in a terminal, stops every session's part.
+and Stop, or a key typed in a terminal, stops every session's part, in
+every window.
 
 ## Production devices
 

@@ -309,8 +309,8 @@ pub struct AddressChanges {
     /// ([`super::Profiles::accept_address`]).
     pub host: HostId,
     pub changes: Vec<AddressChange>,
-    /// Said to a command-line user (#344): the yes is given in the app,
-    /// which `enodix-cli` cannot do yet.
+    /// Said to a command-line user (#344): the yes is given in the app or
+    /// with `enodix-cli logins accept` (#387).
     #[serde(skip)]
     pub command_line: bool,
 }
@@ -324,10 +324,83 @@ impl fmt::Display for AddressChanges {
             said.join("; ")
         )?;
         if self.command_line {
-            f.write_str(" on this computer: enodix-cli cannot confirm it yet")?;
+            f.write_str(" on this computer or with enodix-cli logins accept")?;
         }
         Ok(())
     }
+}
+
+/// The digest of a listing of the logins that wait for a yes (#387), from
+/// [`super::Profiles::logins_waiting`]: `enodix-cli logins list` prints it,
+/// and `enodix-cli logins accept --expect-digest` confirms only a listing
+/// that has it, so a yes given with nobody at a terminal names exactly what
+/// was listed. It covers the workspace's folder and credential scope and,
+/// in order, every field of every change (where the login went and would
+/// go, the way, the profile or proxy login, what it was when first seen):
+/// a change made after the listing, or another listing, has another one.
+/// A SHA-256, in hex.
+pub fn logins_digest(workspace: &Workspace, changes: &[AddressChange]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut field = |text: &str| {
+        hash.update((text.len() as u64).to_le_bytes());
+        hash.update(text.as_bytes());
+    };
+    let none = "\0none";
+    let place = |field: &mut dyn FnMut(&str), place: &LoginPlace| {
+        field(&place.address);
+        field(&place.port.to_string());
+        field(place.via.as_deref().unwrap_or(none));
+        field(if place.tls { "tls" } else { "clear" });
+    };
+    let way = |way: LoginWay| match way {
+        LoginWay::Ssh => "ssh",
+        LoginWay::Telnet => "telnet",
+        LoginWay::Serial => "serial",
+        LoginWay::Proxy => "proxy",
+    };
+    field("enodix logins digest 1");
+    field(&resolved_path(workspace.root()).to_string_lossy());
+    field(&workspace.credential_scope());
+    field(&changes.len().to_string());
+    for change in changes {
+        field("\0change");
+        field(change.host.as_str());
+        field(&change.name);
+        field(&change.profile);
+        field(way(change.way));
+        field(change.was_way.map_or(none, way));
+        match &change.was {
+            Some(was) => place(&mut field, was),
+            None => field("\0never"),
+        }
+        place(&mut field, &change.now);
+        field(change.was_profile.as_deref().unwrap_or(none));
+        field(if change.profile_changed {
+            "profile changed"
+        } else {
+            "same profile"
+        });
+        field(if change.was_sighted {
+            "sighted"
+        } else {
+            "logged in"
+        });
+        field(if change.jump_host {
+            "jump host"
+        } else {
+            "host"
+        });
+        field(if change.sends_secret {
+            "secret"
+        } else {
+            "no secret"
+        });
+    }
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Whether a workspace may use the credential profiles stored under its

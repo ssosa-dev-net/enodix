@@ -150,6 +150,23 @@ export function forgetPaste(token: string) {
 }
 
 /**
+ * Stops the paste of `token` in flight (#353): the core sends none of its
+ * lines not yet sent, to any session, gives up a line of it waiting for
+ * room, and forgets its plan. Every window hears of it (`onPasteStopped`).
+ */
+export function stopPasteInCore(token: string) {
+  return invoke<void>("paste_stop", { token });
+}
+
+/** Calls `stopped` with the token of each paste stopped, in any window;
+ * resolves to the function that stops listening. */
+export function onPasteStopped(stopped: (token: string) => void) {
+  return listen<{ token: string }>("paste-stopped", (event) =>
+    stopped(event.payload.token),
+  );
+}
+
+/**
  * Which of the tabs about to join the multi-send group the user confirms
  * first (the core decides: production ones).
  */

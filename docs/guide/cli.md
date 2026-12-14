@@ -48,6 +48,23 @@ session: none in an SSH session or WSL, and it says so), or from the vault
 after asking its master password on the terminal. A password is never taken from the command line or the
 environment, and nothing is written to disk.
 
+For many hosts at once, name each with `--host`:
+
+```powershell
+enodix-cli credentials C:\Work\inventory --host Europe/Madrid/core-r1.yaml --host Europe/Madrid/core-r2.yaml
+```
+
+It prints `{"format": 1, "hosts": [...]}`: one entry per host, in the order
+given and once each, with `host` and either `login` (what the one-host form
+prints) or `refused` (why, as the one-host form says it), the other `null`.
+Each host is checked by itself, as the one-host form checks it: a host file
+this computer has not seen, or one whose address, port, way, proxy or
+profile changed, is refused until you confirm it (see below), while the
+other hosts still get their logins, and the exit status stays 0. The app is
+asked once, and the vault's master password typed once, for the whole run.
+An unknown host, a host outside a script job's, or a store that cannot be
+read (the app said no, its vault is locked) exits with 1 and prints nothing.
+
 ## Open tunnels to hosts behind jump hosts
 
 `tunnel` opens a port on `127.0.0.1` for each host behind jump hosts,
@@ -327,6 +344,130 @@ vault, and a timer cannot type its master password, so the run is refused
 with the reason.
 
 The app itself keeps no schedule yet: the system's scheduler runs it.
+
+## Confirm waiting logins and mark proxy logins
+
+Some approvals keep a stored login from going where a workspace edit sends
+it. The app gives them in its card of the logins that wait for a yes and in
+its Credentials view. On a computer that runs only `enodix-cli` or the
+Python package (an automation host with no desktop), these commands give
+the same approvals:
+
+- **A login waiting for a yes.** This covers a host file this computer has
+  not seen, a host whose address, port, proxy, way of logging in (SSH,
+  telnet, serial) or profile changed, TLS turned off, a place kept by
+  0.8.1 or before (which did not record the profile), and the first use of
+  a proxy login at a proxy. Until
+  it is confirmed, `run`, `backup`, `credentials` and `tunnel` refuse that
+  host, and say so.
+- **A named secret marked as a proxy login.** Only a marked secret is ever
+  sent to the proxy a host names in `proxy_login`.
+
+```powershell
+enodix-cli logins list C:\Work\inventory
+enodix-cli logins list C:\Work\inventory --profile lab --json
+enodix-cli logins accept C:\Work\inventory
+enodix-cli logins accept C:\Work\inventory --expect-digest 5be0...91
+enodix-cli proxy-login list C:\Work\inventory
+enodix-cli proxy-login mark C:\Work\inventory corp-proxy
+enodix-cli proxy-login unmark C:\Work\inventory corp-proxy
+```
+
+`logins list` prints each login that waits as the app's card says it (for
+example `r1 was 10.0.0.1 and is now 203.0.113.9`, or `evil at 203.0.113.9
+is new on this computer: ...`), then the listing's **digest**. A control
+character or an invisible one (a zero-width space, a right-to-left mark) in
+a host id, name, address or profile is shown as `\u{202e}`, and a
+backslash as `\\`, so a name cannot hide what it is or pass for an escaped
+character. The host id is shown before each line. `--profile <name>` and `--proxy-login <secret>` (each
+repeated) narrow the listing to those profiles and proxy logins; `--json`
+prints it as JSON:
+
+```json
+{
+  "format": 1,
+  "workspace": { "root": "C:\\\\Work\\\\inventory", "id": "inventory" },
+  "waiting": [
+    {
+      "host": "site/evil.yaml", "name": "evil", "way": "ssh",
+      "profile": "lab", "proxy_login": null, "jump_host": false,
+      "was": null, "was_way": null, "was_profile": null,
+      "was_sighted": false, "profile_changed": false,
+      "now": { "address": "203.0.113.9", "port": 22, "via": null, "tls": false },
+      "text": "evil at 203.0.113.9 is new on this computer: ..."
+    }
+  ],
+  "digest": "5be0...91"
+}
+```
+
+Every string the workspace or a device decides (`workspace.root` and
+`id`, `host`, `name`, `profile`, `proxy_login`, `was_profile`, the
+places' `address` and `via`, `text`) is escaped in the JSON the same way:
+`"site/ev\\u{202e}il.yaml"` is a host file name holding a right-to-left
+mark, and the path `C:\Work\inventory` is `C:\\Work\\inventory` once
+escaped (`"C:\\\\Work\\\\inventory"` in the JSON text). `way` is `ssh`,
+`telnet`, `serial` or `proxy`. A proxy login's first use
+has `"way": "proxy"`, `"host": null`, its secret in `proxy_login` and the
+proxy in `now.address`. `was` is where the login went before (or, with
+`was_sighted`, what the host was when this computer first saw it); `null`
+means never.
+
+`logins accept` confirms the listing and nothing else:
+
+- On a terminal it shows the logins that wait there (not on standard
+  output, which may be redirected) and asks you to type `yes`. Any other
+  answer confirms nothing.
+- With nobody to ask (a scheduled task, a pipe, an SSH command with no
+  terminal) it takes only `--expect-digest <digest>`, the digest that
+  `logins list` printed, with the same `--profile` and `--proxy-login`. It
+  is refused if anything changed since: a host edited, added or removed, or
+  another listing given. There is no option that confirms whatever waits.
+  The digest binds the yes to a listing, not to a person: whoever runs it
+  should have read that listing. A program that runs as your user can list
+  and accept too, as it can write the app's data folder; keeping such code
+  off the host is not something these commands can do.
+- A login that changed between the listing and the yes is never confirmed;
+  it is named and still waits (exit 1).
+
+It prints `confirmed N logins` and exits 0, or exits 1 with the reason.
+
+`proxy-login list` lists the workspace's named secrets, which of them are
+proxy logins, and the hosts that name each one with their proxy (`--json`:
+`{"format": 1, "secrets": [{"name", "proxy_login", "used_by": [{"host",
+"proxy"}]}]}`, escaped as above). `proxy-login mark` shows the hosts and proxies that would
+get the secret and asks on the terminal. With nobody to ask, it needs
+`--yes`, which marks only the one secret named on the command line. Mark a
+secret only if it was made to log in to that proxy. Its first use at each
+proxy still waits for `logins accept`. `proxy-login unmark` takes the mark
+away, and marking it again asks again before its next use.
+
+These commands:
+
+- work only for a workspace folder approved on this computer, as in the
+  app. Listing writes no approval, and ties the workspace to no folder.
+  The first `logins accept` or `proxy-login mark` that writes an approval
+  for a workspace id with no approved folder yet makes its folder the
+  approved one, as the app does when it first opens it. After that a copy
+  elsewhere with the same id is refused here, and so are `run`, `backup`,
+  `credentials` and `tunnel` from it (approve it in the app). A host that
+  checks the workspace out at a new path for each build should give its
+  approvals from the path it keeps;
+- are refused in a script job, and while the app runs on this computer:
+  give the approvals there, or close it first (the two would write the
+  same file);
+- read the logins as `credentials` does when the app is closed: from the
+  keychain, or from the vault after asking its master password on the
+  terminal. With a vault and no terminal, nothing can be listed or
+  confirmed.
+
+On a headless host, after a `git pull` that adds or changes hosts, list
+what waits, read it, and confirm it, by hand or with the digest you read:
+
+```sh
+enodix-cli logins list ~/inventory
+enodix-cli logins accept ~/inventory     # asks
+```
 
 ## Remove every saved login
 

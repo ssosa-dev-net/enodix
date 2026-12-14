@@ -367,12 +367,16 @@ fn hidden(c: char) -> bool {
 }
 
 /// `text` for a terminal or a log: each control character and each
-/// invisible or text-reordering one as `\u{..}`. Names and server texts come
-/// from another system, so anything printed of them goes through this.
+/// invisible or text-reordering one as `\u{..}`, and a backslash doubled,
+/// so `\u{202e}` typed as text never passes for an escaped character
+/// (#387). Names and server texts come from another system, so anything
+/// printed of them goes through this.
 pub fn visible(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for c in text.chars() {
-        if hidden(c) {
+        if c == '\\' {
+            shown.push_str("\\\\");
+        } else if hidden(c) {
             shown.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
             shown.push(c);

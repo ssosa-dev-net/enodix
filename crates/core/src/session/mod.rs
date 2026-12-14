@@ -2899,6 +2899,31 @@ impl SessionManager {
         }
     }
 
+    /// Resolves once the input written to the session `id` before this
+    /// call has been handed on to the device (to its transport's writer:
+    /// the SSH channel's window, the telnet socket, the serial port), or
+    /// dropped because the connection ended (#353). A paste waits for this
+    /// after each line, so that its lines not yet sent stay with the paste,
+    /// where a stop drops them, rather than in the session's queue. An
+    /// unknown or closed session resolves at once.
+    pub fn input_handed_on(
+        &self,
+        id: SessionId,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let queue = {
+            let sessions = self.inner.sessions();
+            open_session(&sessions, id)
+                .ok()
+                .map(|session| session.input.clone())
+        };
+        let taken = queue.as_ref().map(|queue| queue.taken());
+        async move {
+            if let (Some(queue), Some(taken)) = (queue, taken) {
+                queue.handed_on(taken).await;
+            }
+        }
+    }
+
     /// Writes the same input to each of `sessions`, in their order, as
     /// typed in a tab of the multi-send group: one session's failure never
     /// stops the others. A session that is unknown, closed or still

@@ -17,6 +17,7 @@ use enodix_core::job::script::{ScriptTargets, TARGETS_VARIABLE};
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::workspace::{folder_kind, FolderKind, Workspace};
 
+mod approvals;
 mod credentials;
 mod jobs;
 mod netbox;
@@ -32,6 +33,7 @@ fn usage() -> String {
 Usage:
   {NAME} inventory <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
   {NAME} credentials <workspace folder> <host id>
+  {NAME} credentials <workspace folder> --host <id>...
   {NAME} secret <workspace folder> <name>
   {NAME} tunnel <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
                 [--port <number>...]
@@ -44,6 +46,13 @@ Usage:
   {NAME} backup <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
                 [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]]
                 [--allow-skipped] [--json]
+  {NAME} logins list <workspace folder> [--profile <name>...] [--proxy-login <secret>...]
+                [--json]
+  {NAME} logins accept <workspace folder> [--profile <name>...] [--proxy-login <secret>...]
+                [--expect-digest <digest>]
+  {NAME} proxy-login list <workspace folder> [--json]
+  {NAME} proxy-login mark <workspace folder> <secret> [--yes]
+  {NAME} proxy-login unmark <workspace folder> <secret>
   {NAME} clear-keychain --yes
   {NAME} --approval-from-stdin <command> <arguments>
   {NAME} --help | --version
@@ -56,7 +65,15 @@ inventory   prints the workspace's hosts as JSON, each with the settings that
             and into the JSON's \"problems\"; they do not stop the export.
 credentials prints, as JSON, the login of the credential profile a host
             uses: username, then password, private key file and passphrase,
-            or nothing for the SSH agent; and any enable secret.
+            or nothing for the SSH agent; and any enable secret. With
+            --host (repeated) it answers for many hosts in one run, as JSON
+            {{\"format\": 1, \"hosts\": [...]}}: for each host (in the order
+            given, once each) \"host\", and either \"login\" (what the
+            one-host form prints) or \"refused\" (why, as the one-host form
+            says it), the other null. Each host is checked by itself: one
+            refused does not stop the others, and the exit status is 0. An
+            unknown host, or a store that cannot be read, is status 1 and
+            prints nothing.
 secret      prints, as JSON, the value of the workspace's named secret.
 tunnel      opens a loopback tunnel to each host behind jump hosts (in the
             same limits as inventory), through its jump chain as {PRODUCT}
@@ -116,6 +133,28 @@ backup      backs up the configuration of the hosts in the limit (all of
                  whole with {PRODUCT}'s runs (not changed by --allow-skipped)
             The first that applies, in the order 1, 4, 3. --plan exits 0
             (or 1 when the digest differs).
+logins      the stored logins that wait for a yes before they go anywhere
+            (as {PRODUCT}'s card of them shows them): a host file this
+            computer has not seen, a changed address, port, proxy, way
+            (SSH, telnet, serial), TLS turned off or another profile, and a
+            proxy login's first use at a proxy. Until confirmed, run,
+            backup, credentials and tunnel refuse them. list prints them
+            (control and invisible characters as \\u{{..}}; --json: as JSON)
+            and the digest of the listing; --profile and --proxy-login
+            (repeated) narrow it. accept confirms them: it shows them on the
+            terminal and asks; with nobody to ask it takes only
+            --expect-digest, the digest list printed for the same
+            narrowing, and refuses if anything changed since. A login that
+            changed after it was listed is never confirmed.
+proxy-login lists the workspace's named secrets and which are proxy logins
+            (only a marked one is ever sent to a proxy), and the hosts that
+            name each; mark marks one, after showing the hosts and proxies
+            that name it and asking on the terminal (with nobody to ask,
+            --yes); unmark takes the mark away. Its first use at each proxy
+            still waits for logins accept.
+            logins and proxy-login are only for a workspace folder approved
+            on this computer, never in a script job, and are refused while
+            {PRODUCT} runs here (give these approvals in it).
 clear-keychain
             removes every credential profile and named secret {PRODUCT}
             keeps in the system keychain, of every workspace, and says how
@@ -199,6 +238,8 @@ fn run(args: &[String]) -> Result<(), Failure> {
         Some("run") => jobs::run(&args[1..]),
         Some("backup") => jobs::backup(&args[1..]),
         Some("clear-keychain") => credentials::clear_keychain(&args[1..]),
+        Some("logins") => approvals::logins(&args[1..]),
+        Some("proxy-login") => approvals::proxy_login(&args[1..]),
         Some(other) => Err(Failure::Usage(format!("unknown command {other:?}"))),
     }
 }

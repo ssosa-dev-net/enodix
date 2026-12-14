@@ -7,7 +7,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use enodix_core::session::INPUT_ROOM;
 use tauri::ipc::InvokeResponse;
 
 use serde_json::{json, Value};
@@ -306,7 +305,23 @@ fn other_kinds_of_wrong_paste_send_nothing() {
     let other = plan(&app, session.id + 1000, "other-session\n", Value::Null);
     session.send_with(b"other-session\r", "pasted", other["token"].clone());
     let unanswered = plan(&app, session.id, "unanswered\n", Value::Null);
-    session.send_with(b"unanswered\r", "pasted", unanswered["token"].clone());
+    // Answered as refused, with why (#353): the window ends the paste
+    // there and says so.
+    let answer = app.call(
+        "session_input",
+        json!({
+            "id": session.id,
+            "data": b"unanswered\r",
+            "origin": "pasted",
+            "paste": null,
+            "token": unanswered["token"],
+        }),
+    );
+    assert_eq!(answer["kind"], "refused", "{answer}");
+    assert!(
+        answer["reason"].as_str().unwrap().contains("not said yes"),
+        "{answer}"
+    );
     let single = plan(&app, session.id, "wrong-kind\n", Value::Null);
     app.call("paste_approve", json!({ "token": single["token"] }));
     session.send_with(b"wrong-kind\r", "group-paste", single["token"].clone());
@@ -427,11 +442,12 @@ fn an_x10_mouse_report_that_reads_as_nel_is_sent() {
     session.close();
 }
 
-/// A pasted line waits in the shell while the session holds a megabyte of
-/// input the device has not taken (#98). A window closing the session
-/// tells the shell first (`session_paste_stop`): the line waiting, and the
-/// next one with no room, are answered as not sent at once, so the close
-/// queued behind them goes, and the session closes.
+/// A pasted line waits in the shell until it is handed on to the device
+/// (#98, #353), so a device that takes input slowly holds the paste back.
+/// A window closing the session tells the shell first
+/// (`session_paste_stop`): the line waiting is answered at once (it is on
+/// its way), and the next one is not sent, so the close queued behind them
+/// goes, and the session closes.
 #[test]
 fn a_pasted_line_waits_for_room_and_closing_the_session_stops_the_paste() {
     let server = block_on(TestSshServer::start());
@@ -469,11 +485,9 @@ fn a_pasted_line_waits_for_room_and_closing_the_session_stops_the_paste() {
             break;
         }
     }
-    let Some((index, answered, next)) = held else {
+    let Some((_, answered, next)) = held else {
         panic!("every pasted line was answered at once: none waited for room");
     };
-    // Not before the session held a megabyte.
-    assert!(index * 1000 >= INPUT_ROOM, "held at line {index}");
 
     let sent = |answer: InvokeResponse| match answer {
         InvokeResponse::Ok(body) => body.deserialize::<Value>().unwrap(),
@@ -484,7 +498,11 @@ fn a_pasted_line_waits_for_room_and_closing_the_session_stops_the_paste() {
     let answer = answered
         .recv_timeout(Duration::from_secs(5))
         .expect("the held line was still waiting after the stop");
-    assert_eq!(sent(answer), false, "the held line was sent");
+    assert_eq!(
+        sent(answer),
+        json!({ "kind": "sent" }),
+        "the held line was in the session already"
+    );
     // The next line, queued before the close: not sent, and not held.
     let line = planned["lines"][next].as_str().unwrap().replace('\n', "\r");
     let answer = app.call(
@@ -497,10 +515,88 @@ fn a_pasted_line_waits_for_room_and_closing_the_session_stops_the_paste() {
             "token": planned["token"],
         }),
     );
-    assert_eq!(answer, false);
+    assert_eq!(answer, json!({ "kind": "stopped" }));
     session.close();
     assert_eq!(session.closed()["state"], "closed");
     assert!(closing.elapsed() < Duration::from_secs(5));
+}
+
+/// A paste stopped in flight (#353, the bar's Stop or a key typed): the
+/// line waiting to be handed on is answered at once (it is on its way),
+/// and no later line of it goes out, while the session stays open.
+#[test]
+fn a_stopped_paste_gives_up_the_line_waiting_and_sends_nothing_more() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let session = connect(&app, &root);
+
+    let text = format!("{}\n", "x".repeat(999)).repeat(4000);
+    let planned = plan(&app, session.id, &text, Value::Null);
+    assert_eq!(
+        app.call("paste_approve", json!({ "token": planned["token"] })),
+        true
+    );
+    server.quirks().read_input_slowly(Duration::from_secs(60));
+
+    let line_of = |index: usize| {
+        planned["lines"][index]
+            .as_str()
+            .unwrap()
+            .replace('\n', "\r")
+    };
+    let input = |index: usize| {
+        json!({
+            "id": session.id,
+            "data": line_of(index).as_bytes(),
+            "origin": "pasted",
+            "paste": null,
+            "token": planned["token"],
+        })
+    };
+    let mut held = None;
+    for index in 0..planned["lines"].as_array().unwrap().len() {
+        let answered = app.invoke_later("session_input", input(index));
+        if answered.recv_timeout(Duration::from_secs(2)).is_err() {
+            held = Some((answered, index + 1));
+            break;
+        }
+    }
+    let Some((answered, next)) = held else {
+        panic!("every pasted line was answered at once: none waited for room");
+    };
+
+    let stopping = Instant::now();
+    app.call("paste_stop", json!({ "token": planned["token"] }));
+    let answer = answered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the held line was still waiting after the stop");
+    match answer {
+        InvokeResponse::Ok(body) => {
+            assert_eq!(
+                body.deserialize::<Value>().unwrap(),
+                json!({ "kind": "sent" }),
+                "not sent"
+            );
+        }
+        InvokeResponse::Err(error) => panic!("session_input failed: {}", error.0),
+    }
+    // Later lines of the paste: not sent, and not held.
+    assert_eq!(
+        app.call("session_input", input(next)),
+        json!({ "kind": "stopped" })
+    );
+    assert_eq!(
+        app.call("session_input", input(next + 1)),
+        json!({ "kind": "stopped" })
+    );
+    assert!(stopping.elapsed() < Duration::from_secs(5));
+    // The plan is forgotten: it cannot be approved again.
+    assert_eq!(
+        app.call("paste_approve", json!({ "token": planned["token"] })),
+        false
+    );
+    session.close();
 }
 
 // --- Waiting for the prompt between lines (#115) ---
