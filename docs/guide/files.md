@@ -716,7 +716,8 @@ Which device platforms and versions this was tried on is in the
   tab, a folder's transfer, Synchronise and the fetch job stop reading it
   there and say the folder holds more than 100,000 entries; the connection
   stays usable for other folders. A device that sends 10,000 answers to one
-  listing without ending it is stopped the same way. Sizes the device states
+  listing without ending it is stopped the same way, and so is a listing
+  with a name longer than 4,096 bytes or more than 32 MiB of names in all. Sizes the device states
   are added without wrapping: a total too large to count shows as the
   largest number the app can hold.
 - **The local pane moves files, not folders**: ticking is for files, and a

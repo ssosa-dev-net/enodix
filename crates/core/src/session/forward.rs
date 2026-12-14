@@ -886,10 +886,12 @@ async fn serve_remote(
     forwards: std::sync::Weak<Forwards>,
 ) {
     let mut carried = JoinSet::new();
-    let count = |carried: &JoinSet<()>| {
-        if let Some(forwards) = forwards.upgrade() {
-            forwards.carrying(&name, carried.len());
-        }
+    // Count changes are reported at most every COUNT_EVERY, the latest
+    // then: a device opening and ending connections fast sends a few
+    // reports a second, not two per connection.
+    let mut due: Option<tokio::time::Instant> = None;
+    let changed = |due: &mut Option<tokio::time::Instant>| {
+        due.get_or_insert_with(|| tokio::time::Instant::now() + COUNT_EVERY);
     };
     loop {
         tokio::select! {
@@ -905,12 +907,23 @@ async fn serve_remote(
                         }
                     }
                 });
-                count(&carried);
+                changed(&mut due);
             }
-            Some(_) = carried.join_next(), if !carried.is_empty() => count(&carried),
+            Some(_) = carried.join_next(), if !carried.is_empty() => changed(&mut due),
+            () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)),
+                if due.is_some() =>
+            {
+                due = None;
+                if let Some(forwards) = forwards.upgrade() {
+                    forwards.carrying(&name, carried.len());
+                }
+            }
         }
     }
 }
+
+/// How often at most a remote forward's count of connections is reported.
+const COUNT_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Connects to `target` for one connection the device took, then carries
 /// it; the device's channel is refused if that fails.

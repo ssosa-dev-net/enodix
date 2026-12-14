@@ -581,3 +581,49 @@ async fn a_remote_forward_carries_at_most_its_limit_of_connections_at_once() {
     assert_eq!(line(&mut stream).await, "still here");
     closed(&manager, id, &mut events).await;
 }
+
+#[tokio::test]
+async fn connections_opened_and_ended_fast_are_reported_a_few_times_not_each() {
+    let server = TestSshServer::start().await;
+    let service = TcpService::echo("local service").await;
+    let lab = lab_with(&server, &format!("  web: R 8080:{}\n", service.port()));
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab);
+    remote_question(&mut events).await;
+    manager
+        .decide_remote_forward(id, RemoteForwardDecision::OpenThisSession)
+        .unwrap();
+    logged_in(&mut events).await.expect("the forwards reported");
+
+    // Sixty connections, each opened and ended at once, below the limit.
+    for _ in 0..60 {
+        let channel = server.open_forwarded("localhost", 8080).await.unwrap();
+        channel.close().await.unwrap();
+    }
+    // Then what was reported meanwhile, over a second.
+    let mut reports = 0;
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match events.next().await {
+                Some(SessionEvent::Forwards(_)) => reports += 1,
+                Some(SessionEvent::Output(bytes)) => events.acknowledge(bytes.len()),
+                Some(_) => {}
+                None => panic!("the session ended"),
+            }
+        }
+    })
+    .await;
+    // Without coalescing this is two a connection (120).
+    assert!(reports <= 20, "{reports} reports");
+    assert_eq!(service.accepted(), 60);
+    // The count settles back to none.
+    tokio::time::timeout(WAIT, async {
+        while manager.forwards(id).unwrap()[0].connections != Some(0) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no connection left");
+    closed(&manager, id, &mut events).await;
+}

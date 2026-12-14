@@ -51,6 +51,13 @@ pub const LIST_MAX_ENTRIES: usize = 100_000;
 /// ([`FileError::EndlessListing`]).
 pub const LIST_MAX_BATCHES: usize = 10_000;
 
+/// The longest name a listing may hold, in bytes (#349): a device's packet
+/// may be 256 KiB, so the entry cap alone does not bound what is held.
+pub const LIST_MAX_NAME: usize = 4096;
+
+/// The most bytes of names one listing may hold in all (#349).
+pub const LIST_MAX_NAME_BYTES: usize = 32 * 1024 * 1024;
+
 /// Why a device has no SFTP ([`StartError::NoSftp`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum NoSftp {
@@ -115,6 +122,10 @@ pub enum FileError {
     /// listing without ending it (#349).
     #[error("the device did not end the listing of {path} after {batches} batches")]
     EndlessListing { path: String, batches: usize },
+    /// The listing holds a name longer than [`LIST_MAX_NAME`] bytes, or
+    /// more than [`LIST_MAX_NAME_BYTES`] of names in all (#349).
+    #[error("the folder {path} lists {what}, more than the app reads")]
+    ListingTooLarge { path: String, what: String },
 }
 
 fn detail(message: &str) -> String {
@@ -504,7 +515,7 @@ impl Sftp {
     /// Synchronise and the fetch job use.
     pub async fn list(&self, path: &str) -> Result<Vec<RemoteEntry>, FileError> {
         let shared = &self.shared;
-        let failed = |error| shared.failed(error, path, || format!("list {path}"));
+        let failed = |error| self.list_failed(error, path);
         let router = &shared.router;
         let opened = shared
             .guard(router.request(Packet::OpenDir(OpenDir {
@@ -519,27 +530,39 @@ impl Sftp {
             _ => return Err(failed(SftpError::UnexpectedPacket)),
         };
         let listed = self.read_listing(path, &handle).await;
-        // Closed whatever happened, unless the connection is gone.
-        if !matches!(
-            listed,
-            Err(FileError::ConnectionLost | FileError::SessionEnded | FileError::TimedOut { .. })
-        ) {
-            let _ = shared
-                .guard(router.request(Packet::Close(Close {
-                    id: router.id(),
-                    handle,
-                })))
-                .await;
-        }
+        // Closed whatever happened, without waiting for the answer: a
+        // device that never gives it delays nothing.
+        router.send(Packet::Close(Close {
+            id: router.id(),
+            handle,
+        }));
         listed
+    }
+
+    /// A failed listing request in the app's words: an answer that is not
+    /// SFTP's, or not the kind asked for, is the device's doing, not the
+    /// end of the session.
+    fn list_failed(&self, error: SftpError, path: &str) -> FileError {
+        match error {
+            SftpError::UnexpectedPacket => FileError::Refused {
+                action: format!("list {path}"),
+                message: "its answer was not a listing".into(),
+            },
+            error => self.shared.failed(error, path, || format!("list {path}")),
+        }
     }
 
     /// The entries of the open folder `handle`, batch by batch.
     async fn read_listing(&self, path: &str, handle: &str) -> Result<Vec<RemoteEntry>, FileError> {
         let shared = &self.shared;
-        let failed = |error| shared.failed(error, path, || format!("list {path}"));
+        let failed = |error| self.list_failed(error, path);
         let router = &shared.router;
         let mut entries = Vec::new();
+        let mut name_bytes = 0usize;
+        let too_large = |what: String| FileError::ListingTooLarge {
+            path: path.to_owned(),
+            what,
+        };
         for _ in 0..LIST_MAX_BATCHES {
             let batch = shared
                 .guard(router.request(Packet::ReadDir(ReadDir {
@@ -565,6 +588,18 @@ impl Sftp {
                         path: path.to_owned(),
                         limit: LIST_MAX_ENTRIES,
                     });
+                }
+                if file.filename.len() > LIST_MAX_NAME {
+                    return Err(too_large(format!(
+                        "a name longer than {LIST_MAX_NAME} bytes"
+                    )));
+                }
+                name_bytes += file.filename.len();
+                if name_bytes > LIST_MAX_NAME_BYTES {
+                    return Err(too_large(format!(
+                        "more than {} MiB of names",
+                        LIST_MAX_NAME_BYTES / (1024 * 1024)
+                    )));
                 }
                 entries.push(RemoteEntry::new(file.filename, &file.attrs));
             }

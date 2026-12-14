@@ -86,7 +86,10 @@ pub struct SftpQuirks {
     /// Every listing goes on, after its real entries, with generated names
     /// in batches of this many: up to the count given, or without end
     /// (#349, a hostile device).
-    generated: Mutex<Option<(usize, Option<u64>)>>,
+    generated: Mutex<Option<(usize, Option<u64>, usize)>>,
+    /// The next listing answer (a NAME packet) goes out as another kind of
+    /// packet: a device answering with something other than asked.
+    mangle_next_listing: Arc<AtomicBool>,
     /// `stat` says files are this many bytes smaller than they are: a
     /// device that lies about a size.
     understate: Mutex<u64>,
@@ -107,6 +110,7 @@ impl Default for SftpQuirks {
             space: Mutex::new(None),
             extra_entries: Mutex::new(Vec::new()),
             generated: Mutex::new(None),
+            mangle_next_listing: Arc::new(AtomicBool::new(false)),
             understate: Mutex::new(0),
         }
     }
@@ -194,13 +198,24 @@ impl SftpQuirks {
     /// From now on every listing goes on with `total` generated names
     /// (`name-<n>`), `batch` to an answer: a device listing a huge folder.
     pub fn list_many(&self, total: u64, batch: usize) {
-        *self.generated.lock().unwrap() = Some((batch, Some(total)));
+        *self.generated.lock().unwrap() = Some((batch, Some(total), 0));
+    }
+
+    /// As [`Self::list_many`], each name padded to `name_len` bytes.
+    pub fn list_many_long(&self, total: u64, batch: usize, name_len: usize) {
+        *self.generated.lock().unwrap() = Some((batch, Some(total), name_len));
+    }
+
+    /// The next listing answer the server sends goes out as an ATTRS
+    /// packet instead of a NAME one.
+    pub fn answer_next_listing_wrongly(&self) {
+        self.mangle_next_listing.store(true, Ordering::SeqCst);
     }
 
     /// From now on every listing never ends: answer after answer of
     /// `batch` generated names (0: empty answers), never the end.
     pub fn list_without_end(&self, batch: usize) {
-        *self.generated.lock().unwrap() = Some((batch, None));
+        *self.generated.lock().unwrap() = Some((batch, None, 0));
     }
 
     /// Listings end with the folder's entries again.
@@ -248,6 +263,7 @@ enum Open {
 /// Names a listing makes up as it goes: `batch` an answer, from `next`
 /// until `end` (never, for `None`).
 struct Generated {
+    name_len: usize,
     batch: usize,
     next: u64,
     end: Option<u64>,
@@ -469,7 +485,8 @@ impl russh_sftp::server::Handler for FolderServer {
             .generated
             .lock()
             .unwrap()
-            .map(|(batch, end)| Generated {
+            .map(|(batch, end, name_len)| Generated {
+                name_len,
                 batch,
                 next: 0,
                 end,
@@ -491,7 +508,16 @@ impl russh_sftp::server::Handler for FolderServer {
                         ..FileAttributes::default()
                     };
                     let files = (made.next..last)
-                        .map(|n| File::new(format!("name-{n}"), attrs.clone()))
+                        .map(|n| {
+                            let mut name = format!("name-{n}");
+                            if made.name_len > 0 {
+                                name.push('-');
+                            }
+                            while name.len() < made.name_len {
+                                name.push('x');
+                            }
+                            File::new(name, attrs.clone())
+                        })
                         .collect();
                     made.next = last;
                     Ok(Name { id, files })
@@ -661,5 +687,86 @@ impl russh_sftp::server::Handler for FolderServer {
             .map_err(|e| refusal(&e))?;
         file.write_all(&data).map_err(|e| refusal(&e))?;
         Ok(ok(id))
+    }
+}
+
+/// The server's side of the SFTP channel, which can send one listing
+/// answer as the wrong kind of packet
+/// ([`SftpQuirks::answer_next_listing_wrongly`]). russh-sftp's server writes
+/// each packet with one `write_all`, so a write starts at a packet.
+pub struct Mangling<S> {
+    inner: S,
+    quirks: Arc<SftpQuirks>,
+    /// Bytes left of the packet being written.
+    left: usize,
+}
+
+impl<S> Mangling<S> {
+    pub fn new(inner: S, quirks: Arc<SftpQuirks>) -> Self {
+        Self {
+            inner,
+            quirks,
+            left: 0,
+        }
+    }
+}
+
+/// `SSH_FXP_NAME` and `SSH_FXP_ATTRS`.
+const NAME: u8 = 104;
+const ATTRS: u8 = 105;
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Mangling<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Mangling<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let starts = self.left == 0 && buf.len() >= 5;
+        let mangle =
+            starts && buf[4] == NAME && self.quirks.mangle_next_listing.load(Ordering::SeqCst);
+        let changed = mangle.then(|| {
+            let mut changed = buf.to_vec();
+            changed[4] = ATTRS;
+            changed
+        });
+        let out = changed.as_deref().unwrap_or(buf);
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, out);
+        if let std::task::Poll::Ready(Ok(written)) = polled {
+            if starts {
+                let length = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                self.left = 4 + length;
+                if mangle && written > 4 {
+                    self.quirks
+                        .mangle_next_listing
+                        .store(false, Ordering::SeqCst);
+                }
+            }
+            self.left = self.left.saturating_sub(written);
+        }
+        polled
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

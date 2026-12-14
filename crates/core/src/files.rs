@@ -61,7 +61,7 @@ pub use scp::{
 };
 pub use sftp::{
     EntryKind, FileError, NoSftp, RemoteEntry, RemoteReader, RemoteWriter, Sftp, Space, StartError,
-    LIST_MAX_BATCHES, LIST_MAX_ENTRIES,
+    LIST_MAX_BATCHES, LIST_MAX_ENTRIES, LIST_MAX_NAME, LIST_MAX_NAME_BYTES,
 };
 pub(crate) use transfer::hash_file;
 pub use transfer::{

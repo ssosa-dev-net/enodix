@@ -3042,7 +3042,8 @@ impl Handler for ScriptedShell {
                     .unwrap()
                     .insert(self.connection, session.handle());
                 let server = sftp::FolderServer::new(root, self.sftp_quirks.clone());
-                russh_sftp::server::run(claimed.into_stream(), server).await;
+                let stream = sftp::Mangling::new(claimed.into_stream(), self.sftp_quirks.clone());
+                russh_sftp::server::run(stream, server).await;
             }
             ("sftp", sftp::SftpMode::CloseAtOnce, _) => {
                 self.channels.remove(&channel);

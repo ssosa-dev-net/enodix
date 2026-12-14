@@ -96,8 +96,20 @@ impl Router {
         }
         let mut answer = answered.await.map_err(|_| ended())?;
         drop(forget);
-        Packet::try_from(&mut answer)
-            .map_err(|error| SftpError::UnexpectedBehavior(error.to_string()))
+        // Not SFTP: the device's doing, the session goes on.
+        Packet::try_from(&mut answer).map_err(|_| SftpError::UnexpectedPacket)
+    }
+
+    /// Sends `packet` (whose id came from [`Self::id`]) without waiting for
+    /// its answer, which is dropped when it comes. Nothing is sent once
+    /// the device's side has ended.
+    pub(super) fn send(&self, packet: Packet) {
+        if self.lock().is_none() {
+            return;
+        }
+        if let Ok(bytes) = Bytes::try_from(packet) {
+            let _ = self.send.send(bytes);
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<HashMap<u32, oneshot::Sender<Bytes>>>> {
