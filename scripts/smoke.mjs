@@ -4445,6 +4445,10 @@ async function vault({ app, devtools, evaluate, step }) {
     ),
   );
   step("the Credentials view marked a missing profile and set it up");
+  // vault-r1 was written on disk while the workspace was open: with its
+  // profile set up, its stored login waits for a yes (#343), unless the
+  // workspace was first noted after the file came.
+  await sendWaitingLogins(evaluate, "vault-r1");
 
   // Turning the vault on asks for the password twice, with the warning.
   await clickOn("[data-open-preferences]");
