@@ -638,6 +638,13 @@ describe("what a connecting session waits for (#413)", () => {
       "asking ssh which algorithms it supports",
     );
 
+    // The wait over, it says only that it connects (a host-key question
+    // or a login may follow before it is connected).
+    tab.events.waiting(null);
+    await settle();
+    expect(status().textContent).toBe("Connecting…");
+    expect(status().dataset.sessionWaiting).toBeUndefined();
+
     tab.events.connected();
     await settle();
     expect(status().textContent).toBe("Connected");

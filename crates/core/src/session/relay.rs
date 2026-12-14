@@ -109,7 +109,7 @@ impl Reported {
                 self.state = Some(state.clone());
                 self.waiting = None;
             }
-            SessionEvent::Waiting(what) => self.waiting = Some(what.clone()),
+            SessionEvent::Waiting(what) => self.waiting = what.clone(),
             SessionEvent::Algorithms(algorithms) => self.algorithms = Some(algorithms.clone()),
             SessionEvent::LogFailed(failure) => self.log_failure = Some(failure.clone()),
             SessionEvent::Backup(outcome) => self.backup = Some(outcome.clone()),

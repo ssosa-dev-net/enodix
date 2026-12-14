@@ -106,8 +106,9 @@ export function sessionEvents(channels: SessionChannels) {
     connected() {
       channels.onState.onmessage({ state: "connected" });
     },
-    /** Still connecting, waiting for `waiting` (#413). */
-    waiting(waiting: string) {
+    /** Still connecting, waiting for `waiting`, or no longer waiting
+     * (`null`) (#413). */
+    waiting(waiting: string | null) {
       channels.onState.onmessage({ state: "connecting", waiting });
     },
     /** Where the backup on login stands (`LoginBackupOutcome`). */

@@ -199,15 +199,8 @@ pub async fn ask_client_algorithms_within(
         };
     };
     let file = ClientFile::of(&path);
-    if let Some(file) = &file {
-        let answers = ANSWERS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((seen, answer)) = answers.as_ref().and_then(|answers| answers.get(&path)) {
-            if seen == file {
-                return answer.clone();
-            }
-        }
+    if let Some(answer) = kept_answer(&path, file.as_ref()) {
+        return answer;
     }
     let ask = |what: &'static str| query(&path, what, limit);
     let (cipher, mac, kex, key) = tokio::join!(ask("cipher"), ask("mac"), ask("kex"), ask("key"));
@@ -233,6 +226,27 @@ pub async fn ask_client_algorithms_within(
             .insert(path, (file, answer.clone()));
     }
     answer
+}
+
+/// The answer kept for the client (`program`, else
+/// [`SYSTEM_SSH_PROGRAM`]) by an earlier [`ask_client_algorithms`] of this
+/// run, if its file is still the one that gave it: asking it again would
+/// not run the client. `None` when it would.
+pub fn kept_client_algorithms(program: Option<&str>) -> Option<ClientAlgorithms> {
+    let path = find_program(program.unwrap_or(SYSTEM_SSH_PROGRAM))?;
+    let file = ClientFile::of(&path);
+    kept_answer(&path, file.as_ref())
+}
+
+/// The answer kept for the client at `path`, if `file` is what it looked
+/// like when it gave it.
+fn kept_answer(path: &Path, file: Option<&ClientFile>) -> Option<ClientAlgorithms> {
+    let file = file?;
+    let answers = ANSWERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (seen, answer) = answers.as_ref()?.get(path)?;
+    (seen == file).then(|| answer.clone())
 }
 
 /// `ssh -Q what` of the client at `program`: its list, or why there is
@@ -328,6 +342,10 @@ pub struct SystemSshTarget {
 /// What a system ssh tab says it waits for while the client is asked what
 /// it knows ([`super::SessionEvent::Waiting`], #413).
 pub const WAITING_FOR_CLIENT: &str = "asking ssh which algorithms it supports";
+
+/// What the tab says, once, when something is typed while the client is
+/// asked: nothing typed then reaches the client (#413).
+pub const TYPED_WHILE_ASKING: &str = "what is typed before ssh starts is not sent";
 
 /// The system's ssh client for `host`, with the outdated algorithms
 /// allowed and the host key checked against the app's (see the module's
@@ -848,16 +866,27 @@ pub(super) async fn run(
     link: &mut Link,
 ) -> CloseReason {
     if target.client.is_none() {
+        target.client = kept_client_algorithms(Some(&target.program));
+    }
+    if target.client.is_none() {
         // Asked here, in the tab that exists already, rather than before
         // it (#413): a client slow to start the first time can take up to
-        // `QUERY_LIMIT`. Closing the tab drops the questions, which ends
-        // the clients still running (`kill_on_drop`).
-        link.report(super::SessionEvent::Waiting(WAITING_FOR_CLIENT.into()));
-        let (_prompter, _asker, replies) = link.askers();
+        // `QUERY_LIMIT`. Said only when the client is really asked (a kept
+        // answer is not), and no longer once it has answered. Closing the
+        // tab drops the questions, which ends the clients still running
+        // (`kill_on_drop`; a `.cmd` wrapper's own children are not).
+        link.report(super::SessionEvent::Waiting(Some(
+            WAITING_FOR_CLIENT.into(),
+        )));
+        let (prompter, _asker, replies) = link.askers();
         let asked = tokio::select! {
             asked = ask_client_algorithms(Some(&target.program)) => asked,
-            () = link.close_requested(&replies) => return CloseReason::ClosedLocally,
+            () = link.close_requested_noting_input(
+                &replies,
+                Some((&prompter, TYPED_WHILE_ASKING)),
+            ) => return CloseReason::ClosedLocally,
         };
+        link.report(super::SessionEvent::Waiting(None));
         target.client = Some(asked);
     }
     let prepared = match prepare(&target, &known_hosts, link).await {

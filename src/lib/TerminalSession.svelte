@@ -2647,9 +2647,13 @@
                   status = state;
                   if (state.state === "closed") onMoveClosed?.();
                   // Open again however it reconnected: pastes go again.
-                  // Not for what it waits for (#413): that comes after
-                  // the connecting state, perhaps after a close was asked.
-                  if (state.state === "connecting" && !state.waiting)
+                  // Not for what it waits for (#413), or its end: that
+                  // comes after the connecting state, perhaps after a
+                  // close was asked.
+                  if (
+                    state.state === "connecting" &&
+                    state.waiting === undefined
+                  )
                     closing = false;
                   if (state.state !== "connecting") {
                     prompt = null;
@@ -3018,7 +3022,7 @@
       role="status"
       title={statusText}
       data-session-waiting={status.state === "connecting"
-        ? status.waiting
+        ? (status.waiting ?? undefined)
         : undefined}>{statusText}</span
     >
     <button

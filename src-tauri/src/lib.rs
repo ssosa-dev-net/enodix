@@ -846,12 +846,15 @@ impl From<Size> for TerminalSize {
 // variant would only add noise.
 #[allow(clippy::large_enum_variant)]
 enum StateMessage {
-    /// Connecting; `waiting`: what it waits for, in plain words, when it
-    /// said (#413: the system ssh tab asking its client).
+    /// Connecting. `waiting` (#413: the system ssh tab asking its client)
+    /// is left out of a change of state; it is what the session now waits
+    /// for, in plain words, or `null` once that wait is over, and then the
+    /// state itself is not new (the interface keeps what it had, such as a
+    /// close asked for).
     #[serde(rename_all = "camelCase")]
     Connecting {
         #[serde(skip_serializing_if = "Option::is_none")]
-        waiting: Option<String>,
+        waiting: Option<Option<String>>,
     },
     /// Connected; `agent_forwarded`: whether this connection forwards the
     /// SSH agent (settled before it connected; the header's badge).

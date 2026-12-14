@@ -20012,17 +20012,6 @@ async function screensOf080({
         ),
       10_000,
     );
-    // Seen only while the client is asked (often a moment): when it is,
-    // the status line says what for.
-    const waitingFor = await evaluate(
-      `document.querySelector(${JSON.stringify(shown("[data-session-waiting]"))})?.textContent ?? null`,
-    );
-    if (
-      waitingFor !== null &&
-      waitingFor !== "Connecting: asking ssh which algorithms it supports…"
-    ) {
-      fail(`the waiting system ssh tab says ${JSON.stringify(waitingFor)}`);
-    }
     await until(
       "the Insecure marker",
       async () => (await text(shown("[data-insecure]"))).trim() === "Insecure",
@@ -20040,6 +20029,8 @@ async function screensOf080({
     // exit status.
     if (systemSshRuns()) {
       const systemCard = shown("[data-host-key=first-use]");
+      // The client is asked what it supports first (up to 30 s a query the
+      // first time in a run, #408), then fetches the key (up to 15 s).
       await until(
         "the stand-in's host key asked about in the system ssh tab",
         async () =>
@@ -20051,8 +20042,15 @@ async function screensOf080({
               `the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
             ),
           ),
-        30_000,
+        75_000,
       );
+      // The wait for the client's answer is over: the tab no longer says
+      // it is asking (#413).
+      if (await exists(shown("[data-session-waiting]"))) {
+        fail(
+          `the system ssh tab still says ${JSON.stringify(await status())} while it asks about the key`,
+        );
+      }
       const asked = await text(systemCard);
       if (!asked.includes("ssh-rsa") || !asked.includes("SHA256:")) {
         fail(
