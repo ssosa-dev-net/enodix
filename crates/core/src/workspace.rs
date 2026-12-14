@@ -60,6 +60,7 @@ mod jobs;
 mod jumps;
 mod kind;
 mod moves;
+mod no_replace;
 mod patterns;
 mod platforms;
 mod reach;
@@ -2552,43 +2553,12 @@ fn put_text(root: &Path, file: &str, text: &str, put: Put) -> Result<(), EditErr
     fs::write(&temporary, text)
         .and_then(|()| match put {
             Put::Replace => fs::rename(&temporary, &path),
-            Put::New => rename_new(&temporary, &path),
+            Put::New => no_replace::rename_new(&temporary, &path),
         })
         .map_err(|error| {
             let _ = fs::remove_file(&temporary);
             io_error(file)(error)
         })
-}
-
-/// Renames `from` to `to` if nothing is at `to`; fails with
-/// [`io::ErrorKind::AlreadyExists`] otherwise. One step on Windows
-/// (`MoveFileExW` without its replace flag); on Unix, where a rename always
-/// replaces, a hard link (which never does) then the old name removed.
-#[cfg(windows)]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    let wide = |path: &Path| -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
-    let (from, to) = (wide(from), wide(to));
-    // SAFETY: both are NUL-terminated wide strings that outlive the call.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    fs::hard_link(from, to)?;
-    // The file is in place: a temporary left behind is hidden and written
-    // over by the next save.
-    let _ = fs::remove_file(from);
-    Ok(())
 }
 
 /// The built-in roles with those of the workspace's roles file, if it has
