@@ -56,6 +56,7 @@
     class:changed
     bind:this={card}
     data-card-held={hold.held || undefined}
+    {@attach hold.guard}
     role={changed ? "alert" : "dialog"}
     aria-label={changed
       ? "Host key changed"

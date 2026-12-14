@@ -76,6 +76,7 @@
     class="card"
     bind:this={card}
     data-card-held={hold.held || undefined}
+    {@attach hold.guard}
     role="dialog"
     aria-label="Open a remote forward?"
     data-remote-question={question.forward}

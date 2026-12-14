@@ -161,3 +161,85 @@ test("the button that keeps an approval says it is this forward on this host (#3
     "Always open this forward on r1",
   );
 });
+
+const press = (element: Element | null, type: string, detail: number) =>
+  element?.dispatchEvent(
+    new MouseEvent(type, { bubbles: true, cancelable: true, detail }),
+  );
+
+test("a click whose press began before the card was there, or as a double-click's second, approves nothing (#350)", async () => {
+  const ondecide = vi.fn();
+  shown = mount(RemoteForwardCheck, {
+    target,
+    props: { question, ready: true, ondecide },
+  });
+  flushSync();
+  // Pressed as the card appears (the double-click's second press, made on
+  // the card before or on this one in its first moment), released later.
+  press(decision("alwaysOpen"), "mousedown", 1);
+  await pastCardHold();
+  press(decision("alwaysOpen"), "mouseup", 1);
+  press(decision("alwaysOpen"), "click", 1);
+  expect(ondecide).not.toHaveBeenCalled();
+
+  // After the hold, the second click of a run: a double-click, whatever
+  // the system's double-click time.
+  press(decision("alwaysOpen"), "mousedown", 2);
+  press(decision("alwaysOpen"), "click", 2);
+  expect(ondecide).not.toHaveBeenCalled();
+
+  // A press made on the card once it could be read acts.
+  press(decision("openThisSession"), "mousedown", 1);
+  press(decision("openThisSession"), "click", 1);
+  expect(ondecide).toHaveBeenCalledExactlyOnceWith("openThisSession");
+});
+
+const key = (
+  element: Element | Document | null,
+  type: string,
+  init: KeyboardEventInit,
+) => {
+  const event = new KeyboardEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    ...init,
+  });
+  element?.dispatchEvent(event);
+  return event;
+};
+
+test("a key held down from the card before, or repeating, answers nothing (#350)", async () => {
+  const ondecide = vi.fn();
+  shown = mount(RemoteForwardCheck, {
+    target,
+    props: { question, ready: true, ondecide },
+  });
+  flushSync();
+  // Escape and Enter go down while the card is held (on the card before).
+  key(document.body, "keydown", { key: "Escape", code: "Escape" });
+  key(document.body, "keydown", { key: "Enter", code: "Enter" });
+  await pastCardHold();
+  flushSync();
+  await tick();
+  const card = target.querySelector("[data-remote-question]");
+  expect(document.activeElement).toBe(decision("doNotOpen"));
+  // Still down: its repeats, on the focused button, do nothing.
+  for (const name of ["Escape", "Enter"]) {
+    const repeat = key(decision("doNotOpen"), "keydown", {
+      key: name,
+      code: name,
+      repeat: true,
+    });
+    expect(repeat.defaultPrevented).toBe(true);
+  }
+  expect(ondecide).not.toHaveBeenCalled();
+  // Released, then pressed again: that one counts.
+  key(card, "keyup", { key: "Escape", code: "Escape" });
+  key(card, "keyup", { key: "Enter", code: "Enter" });
+  const fresh = key(decision("doNotOpen"), "keydown", {
+    key: "Escape",
+    code: "Escape",
+  });
+  expect(fresh.defaultPrevented).toBe(true);
+  expect(ondecide).toHaveBeenCalledExactlyOnceWith("doNotOpen");
+});
