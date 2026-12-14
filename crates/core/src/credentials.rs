@@ -54,7 +54,7 @@ pub use agent::{
 pub use keychain::{CopiedEntries, KeychainStore, RemovedEntries};
 pub use locker::{Moment, VaultLocker, MAX_IDLE_LOCK_MINUTES};
 pub use places::{
-    AddressChange, AddressChanges, FolderAccess, LoginPlace, LoginPlaces, LoginWay,
+    logins_digest, AddressChange, AddressChanges, FolderAccess, LoginPlace, LoginPlaces, LoginWay,
     FILE_NAME as LOGIN_PLACES_FILE,
 };
 pub(crate) use secrets::validate_name as validate_secret_name;
@@ -660,8 +660,8 @@ pub struct Profiles<'a> {
     /// [`Self::logins_waiting`] runs: each read once from the store.
     memo: Mutex<Option<BTreeMap<String, Option<LegProfile>>>>,
     /// Read by a command-line user ([`Self::for_command_line`]): what a
-    /// refusal asks for is said as done in the app, which the command line
-    /// cannot do (#344).
+    /// refusal asks for is said as done in the app or with the
+    /// `enodix-cli` command that does it (#344, #387).
     command_line: bool,
 }
 
@@ -717,6 +717,48 @@ pub(crate) fn sightings(workspace: &Workspace, ids: &[HostId]) -> Vec<Sighting> 
                     .credential_profile
                     .as_ref()
                     .map(|named| named.value.trim().to_owned()),
+            })
+        })
+        .collect()
+}
+
+/// A host that would send the named secret to a proxy (#387): its first
+/// hop goes through `proxy` and names the secret as its `proxy_login`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProxyLoginUse {
+    pub host: HostId,
+    /// The proxy, as the host's `proxy` setting gives it.
+    pub proxy: String,
+}
+
+/// The hosts of `workspace` that would send the named secret `secret`
+/// (ignoring case) to a proxy, once it is marked as a proxy login: what
+/// the user is shown before marking it from the command line (#387).
+pub fn proxy_login_uses(workspace: &Workspace, secret: &str) -> Vec<ProxyLoginUse> {
+    fn walk(folder: &Folder, ids: &mut Vec<HostId>) {
+        ids.extend(folder.hosts.iter().map(|host| host.id.clone()));
+        for child in &folder.folders {
+            walk(child, ids);
+        }
+    }
+    let mut ids = Vec::new();
+    walk(workspace.tree(), &mut ids);
+    let secret = secret.trim().to_lowercase();
+    ids.into_iter()
+        .filter_map(|id| {
+            let host = workspace.resolve_host(&id)?;
+            let first = workspace.first_hop(&host);
+            let named = first
+                .settings
+                .proxy_login
+                .as_ref()?
+                .value
+                .trim()
+                .to_lowercase();
+            let proxy = first.proxy_address()?;
+            (named == secret).then(|| ProxyLoginUse {
+                host: id,
+                proxy: proxy.to_string(),
             })
         })
         .collect()
@@ -781,9 +823,9 @@ impl<'a> Profiles<'a> {
     }
 
     /// These profiles as `enodix-cli` uses them (#344): a refusal that
-    /// waits on something only the app can do (marking a secret as a
-    /// proxy login, confirming where a login goes) says so, and that the
-    /// command line cannot do it.
+    /// waits on the user (marking a secret as a proxy login, confirming
+    /// where a login goes) names the app and the `enodix-cli` command that
+    /// gives it (#387).
     pub fn for_command_line(mut self) -> Self {
         self.command_line = true;
         self
@@ -1185,7 +1227,7 @@ impl<'a> Profiles<'a> {
         // (a NetBox token, a script's key) would go wherever it says.
         if !self.marked_proxy_login(name) {
             let what = if self.command_line {
-                "It must be marked as a proxy login in the app on this computer (its Credentials view), only if it was made to log in to that proxy: enodix-cli cannot mark it yet"
+                "Mark it as a proxy login on this computer, in the app (its Credentials view) or with enodix-cli proxy-login mark, only if it was made to log in to that proxy"
             } else {
                 "Mark it in the Credentials view's Secrets only if it was made to log in to that proxy"
             };

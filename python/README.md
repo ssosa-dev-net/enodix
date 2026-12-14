@@ -146,6 +146,42 @@ without the running app unlocked, a vault is refused at once, saying so:
 unattended runs against a vault that is not unlocked in the running app are
 deliberately impossible.
 
+### Approvals on a computer without the app
+
+Some logins wait for your yes before they are handed out: a host file this
+computer has not seen (a `git pull` that adds hosts), a host whose address,
+port, proxy, way of logging in, TLS or profile changed, and the first use
+of a proxy login at a proxy. A named secret goes to a proxy only once it
+is marked as a proxy login. Until then `enodix-cli` refuses that host's
+login (and its tunnel), with the reason, which names the command to run.
+
+The app gives these approvals in its card of the logins that wait and in
+its Credentials view. On a host that runs only the package (a Linux
+automation server with no desktop), give them with `enodix-cli`, as the
+same user, in a terminal on that host (an SSH session will do):
+
+```sh
+enodix-cli logins list ~/inventory          # what waits, and its digest
+enodix-cli logins accept ~/inventory        # shows it again and asks
+enodix-cli proxy-login mark ~/inventory corp-proxy
+```
+
+For a pipeline with nobody at a terminal, read `logins list` yourself and
+give the digest it printed: `enodix-cli logins accept ~/inventory
+--expect-digest <digest>` confirms exactly that listing, and is refused if
+anything changed since. The package never confirms anything by itself.
+The digest ties the yes to a listing, not to a person: a program running as
+the same user could list and accept as well, as it could write the app's
+data folder, so such code is outside what this protects against.
+
+The first approval written for a workspace (`logins accept`, `proxy-login
+mark`) makes the folder it was given from the workspace's approved one on
+this computer; listing ties it to nothing. If your pipeline checks the
+workspace out at a new path for each build, give approvals and run your
+scripts from one path you keep: another checkout of the same workspace is
+then refused until it is approved in the app. See
+[Confirm waiting logins and mark proxy logins](../docs/guide/cli.md#confirm-waiting-logins-and-mark-proxy-logins).
+
 ### Host keys and who gets the login
 
 The headless binary gives each host the keys the app trusts for its address

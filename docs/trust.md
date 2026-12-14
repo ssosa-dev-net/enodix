@@ -793,7 +793,10 @@ A workspace's writer chooses the proxy and names the secret, so:
   its choosing. The mark is kept on this computer (in the app's data
   folder, beside where logins went), never in the workspace; deleting the
   secret removes it, and a secret given the same name later is not marked.
-  Mark a secret only if it was made to log in to a proxy.
+  Mark a secret only if it was made to log in to a proxy. On a computer
+  without the app, `enodix-cli proxy-login mark` marks it after showing
+  the hosts and proxies that name it and asking on the terminal (with
+  nobody to ask, only with `--yes` and the secret's name).
 - **A proxy login's first use at a proxy waits for your yes**, in the pane
   or in the bottom notice's "The proxy login …" group, naming the proxy.
   It is then remembered by its secret's name with that proxy: sent to
@@ -1435,7 +1438,16 @@ check imports nothing before it has taken that folder off Python's path.
   address's key is not trusted yet). A host new to this computer (a file
   a pull added) asks before its first stored password, and a host edited
   outside the app since this computer first saw it asks like a moved one;
-  confirm in the app (the pane, or the card at the bottom of the window).
+  confirm in the app (the pane, or the card at the bottom of the window),
+  or, on a computer without it, with `enodix-cli logins accept`, which
+  shows the same list (control and invisible characters made visible) and
+  asks on the terminal, or with nobody to ask takes only the digest of the
+  exact list it confirms (no option confirms whatever waits). The digest
+  binds a yes to a listing, not to a person: a program running as your
+  user can list and accept as well, as it can write the app's data
+  folder, so same-user code is outside what this protects against. It is
+  refused while the app runs (detected by the app's credential agent), in
+  a script job, and at a folder not approved on this computer.
   A typed password
   goes where you typed it; reconnecting by hand later with the same typed
   password asks first when the address changed. Confirming keeps only the

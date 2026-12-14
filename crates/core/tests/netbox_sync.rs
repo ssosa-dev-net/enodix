@@ -931,3 +931,15 @@ async fn a_slug_the_workspaces_own_platform_answers_to_is_kept() {
     // A slug only a built-in one answers to still finds it.
     assert_eq!(platform("Site A/p2.yaml").as_deref(), Some("eos"));
 }
+
+/// What is printed of another system's text shows its control and
+/// invisible characters as `\u{..}`, and doubles a backslash, so the text
+/// `\u{202e}` never passes for an escaped right-to-left mark (#387).
+#[test]
+fn visible_text_cannot_pass_for_an_escaped_character() {
+    use enodix_core::import::netbox::visible;
+    assert_eq!(visible("ev\u{202E}il"), "ev\\u{202e}il");
+    assert_eq!(visible("ev\\u{202e}il"), "ev\\\\u{202e}il");
+    assert_eq!(visible("a\tb\u{200B}"), "a\\u{9}b\\u{200b}");
+    assert_eq!(visible("José"), "José");
+}
