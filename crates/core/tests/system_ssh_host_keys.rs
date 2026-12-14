@@ -415,10 +415,10 @@ async fn a_key_that_could_not_be_fetched_leaves_the_client_nothing_to_accept() {
 async fn a_client_that_could_not_be_asked_is_said_in_the_tab() {
     let client = stand_in::StandIn::new();
     let mut target = client.target(None);
-    target.client = ClientAlgorithms {
+    target.client = Some(ClientAlgorithms {
         unasked: Some("ssh -Q kex did not answer within 30 s".into()),
         ..ClientAlgorithms::default()
-    };
+    });
     let data = TempDir::new().unwrap();
     let (_manager, _id, mut events) = open(known_hosts_with(&data, ""), target).await;
     let (output, _) = output_until_closed(&mut events, Duration::from_secs(10)).await;

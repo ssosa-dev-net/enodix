@@ -3055,6 +3055,7 @@ impl<'a> Conversation<'a> {
                 | SessionEvent::ZmodemOffer(_)
                 | SessionEvent::ZmodemOfferClosed
                 | SessionEvent::LoginAnswered(_)
+                | SessionEvent::Waiting(_)
                 | SessionEvent::AgentForwarding(_)
                 | SessionEvent::RemoteForward(_) => {}
                 SessionEvent::Output(bytes) => session.received.extend_from_slice(&bytes),

@@ -763,6 +763,10 @@ pub(super) async fn session_attach(
             .map(StateMessage::from)
             .map(|state| match state {
                 StateMessage::Connected { .. } => StateMessage::Connected { agent_forwarded },
+                // What it still waits for (#413), said to the window before.
+                StateMessage::Connecting { .. } => StateMessage::Connecting {
+                    waiting: reported.waiting.clone().map(Some),
+                },
                 other => other,
             }),
         algorithms: reported.algorithms,

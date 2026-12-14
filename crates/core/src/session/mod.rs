@@ -117,11 +117,11 @@ pub use serial::{
 pub(crate) use ssh::JumpConnections;
 pub use system_ssh::{
     ask_client_algorithms, ask_client_algorithms_within, filter_known_algorithms, find_program,
-    find_program_in, host_key_alias, legacy_options, private_folders_root,
-    private_folders_root_from, sweep_stale, system_ssh_target, ClientAlgorithms, SystemSshHost,
-    SystemSshJumps, SystemSshTarget, FALLBACK_HOST_KEY_ALIAS, KNOWN_HOSTS_FILE, NO_IDENTITY_FILE,
-    PRIVATE_FOLDER_LOCK, PRIVATE_FOLDER_PREFIX, QUERY_LIMIT, SCANNED_FILE, SYSTEM_SSH_PROGRAM,
-    SYSTEM_SSH_WARNING,
+    find_program_in, host_key_alias, kept_client_algorithms, legacy_options, private_folders_root,
+    private_folders_root_from, sweep_stale, system_ssh_target, system_ssh_target_asking,
+    ClientAlgorithms, SystemSshHost, SystemSshJumps, SystemSshTarget, FALLBACK_HOST_KEY_ALIAS,
+    KNOWN_HOSTS_FILE, NO_IDENTITY_FILE, PRIVATE_FOLDER_LOCK, PRIVATE_FOLDER_PREFIX, QUERY_LIMIT,
+    SCANNED_FILE, SYSTEM_SSH_PROGRAM, SYSTEM_SSH_WARNING, TYPED_WHILE_ASKING, WAITING_FOR_CLIENT,
 };
 
 /// Identifies one session within its [`SessionManager`].
@@ -711,6 +711,12 @@ pub enum SessionEvent {
     /// from the host's credential profile (#131): sent after each answer,
     /// saying which questions were answered so far. Never the secret.
     LoginAnswered(LoginAnswered),
+    /// While connecting, what the session waits for before it can go on,
+    /// in plain words ("asking ssh which algorithms it supports", #413),
+    /// and `None` once that wait is over. It stands until then, or until
+    /// the next [`SessionEvent::State`]. Closing the session stops the
+    /// wait.
+    Waiting(Option<String>),
 }
 
 /// Names one question a session or file connection asks its owner (a
@@ -3725,6 +3731,17 @@ impl Link {
     /// opened. Input typed meanwhile is dropped; resizes are remembered;
     /// answers to login prompts and host-key decisions go to `replies`.
     async fn close_requested(&mut self, replies: &Replies) {
+        self.close_requested_noting_input(replies, None).await;
+    }
+
+    /// [`Link::close_requested`] that says, once, with `note` in the pane
+    /// through `prompter`, that what is typed is not sent (#413: the
+    /// system ssh tab asking its client before it starts).
+    async fn close_requested_noting_input(
+        &mut self,
+        replies: &Replies,
+        mut note: Option<(&Prompter, &str)>,
+    ) {
         loop {
             match self.command().await {
                 Command::Close => return,
@@ -3735,9 +3752,13 @@ impl Link {
                 Command::HostKey(decision) => {
                     let _ = replies.decisions.send(decision);
                 }
+                Command::Write(_) => {
+                    if let Some((prompter, text)) = note.take() {
+                        prompter.notice(text);
+                    }
+                }
                 // Not connected: a second channel cannot open yet.
-                Command::Write(_)
-                | Command::AgentForwarding(_)
+                Command::AgentForwarding(_)
                 | Command::RemoteForward(_)
                 | Command::Break
                 | Command::OpenChannel { .. }

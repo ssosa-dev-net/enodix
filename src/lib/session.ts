@@ -129,7 +129,14 @@ export interface TerminalSize {
 }
 
 export type SessionState =
-  | { state: "connecting" }
+  | {
+      state: "connecting";
+      /** Left out of a change of state. Otherwise what it now waits for,
+       * in plain words (#413: the system ssh tab asking its client which
+       * algorithms it supports), or null once that wait is over: the
+       * state itself is not new then. */
+      waiting?: string | null;
+    }
   | {
       state: "connected";
       /** Whether this connection forwards the SSH agent (settled before it

@@ -410,8 +410,26 @@ fn the_system_ssh_tab_opens_and_runs_the_systems_client() {
         session.opened
     );
     assert_eq!(session.opened["record"]["host"], "old-r1.yaml");
-    app.workspace_answers();
-    session.connected();
+    // #413: the tab is there before the client is asked what it knows.
+    // Asked (not kept from an earlier tab of this run), it says so, and
+    // says when the answer is in, before it connects.
+    assert_eq!(session.next_state(), json!({ "state": "connecting" }));
+    let next = session.next_state();
+    if next["waiting"].is_string() {
+        assert_eq!(
+            next,
+            json!({ "state": "connecting", "waiting": enodix_core::session::WAITING_FOR_CLIENT })
+        );
+        assert_eq!(
+            session.next_state(),
+            json!({ "state": "connecting", "waiting": null })
+        );
+        app.workspace_answers();
+        session.connected();
+    } else {
+        assert_eq!(next["state"], "connected", "{next}");
+        app.workspace_answers();
+    }
     session.output_showing(&format!("port {port}"));
     // The client ends, and with it the tab's session.
     let closed = session.closed();

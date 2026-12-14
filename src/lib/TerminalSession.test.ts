@@ -620,6 +620,38 @@ describe("every paste goes through the paste path", () => {
   });
 });
 
+describe("what a connecting session waits for (#413)", () => {
+  const status = () => document.querySelector<HTMLElement>("[role=status]")!;
+
+  test("the status line says it until the session goes on", async () => {
+    const tab = await openTab({ transport: "local" });
+    await tab.answerOpen();
+    expect(status().textContent).toBe("Connecting…");
+    expect(status().dataset.sessionWaiting).toBeUndefined();
+
+    tab.events.waiting("asking ssh which algorithms it supports");
+    await settle();
+    expect(status().textContent).toBe(
+      "Connecting: asking ssh which algorithms it supports…",
+    );
+    expect(status().dataset.sessionWaiting).toBe(
+      "asking ssh which algorithms it supports",
+    );
+
+    // The wait over, it says only that it connects (a host-key question
+    // or a login may follow before it is connected).
+    tab.events.waiting(null);
+    await settle();
+    expect(status().textContent).toBe("Connecting…");
+    expect(status().dataset.sessionWaiting).toBeUndefined();
+
+    tab.events.connected();
+    await settle();
+    expect(status().textContent).toBe("Connected");
+    expect(status().dataset.sessionWaiting).toBeUndefined();
+  });
+});
+
 describe("the backup on login's question (#89)", () => {
   const question = {
     name: "edge-1",
