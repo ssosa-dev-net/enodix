@@ -61,11 +61,14 @@ const MAX_COLUMNS: usize = 4096;
 const MAX_PARAMETERS: usize = 256;
 
 /// The per-user folder all session logs go to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct LogFolder {
     root: PathBuf,
     app: Option<String>,
     template: LogNameTemplate,
+    /// Where a workspace's `log_keep_days` is looked up before it may
+    /// delete logs (#357); none: it never does.
+    approvals: Option<crate::approvals::Approvals>,
 }
 
 impl LogFolder {
@@ -74,7 +77,43 @@ impl LogFolder {
             root: root.into(),
             app: None,
             template: LogNameTemplate::default(),
+            approvals: None,
         }
+    }
+
+    /// The same folder, a host's `log_keep_days` deleting its old logs only
+    /// once `approvals` hold that value for the workspace (#357). Without
+    /// approvals, a workspace's retention deletes nothing.
+    #[must_use]
+    pub fn with_approvals(mut self, approvals: crate::approvals::Approvals) -> Self {
+        self.approvals = Some(approvals);
+        self
+    }
+
+    /// Whether `days` of `log_keep_days` may delete logs of `workspace`'s
+    /// host `id`: 0 deletes nothing; another value only once approved for
+    /// that host.
+    pub fn log_retention_approved(&self, workspace: &Workspace, id: &HostId, days: u32) -> bool {
+        days == 0
+            || self.approvals.as_ref().is_some_and(|approvals| {
+                approvals.retention_approved(
+                    workspace.id(),
+                    id.as_str(),
+                    crate::approvals::RetentionKind::LogDays,
+                    days,
+                )
+            })
+    }
+
+    /// How many of the files in the log folder of `workspace`'s host `id`
+    /// that `days` of `log_keep_days` would delete now (#357): what a
+    /// retention not yet approved asks to delete.
+    pub fn logs_past(&self, workspace: &Workspace, id: &HostId, days: u32) -> usize {
+        let Some(folder) = self.host_folder(workspace, id).filter(|_| days > 0) else {
+            return 0;
+        };
+        let open = live_names(&folder);
+        retention::past(&folder, &self.template, days, chrono::Local::now(), &open).len()
     }
 
     /// The same folder's settings, logging below `root` instead (the user's
@@ -179,7 +218,11 @@ impl LogFolder {
                     0 => None,
                     mib => Some(u64::from(mib) << 20),
                 })
-                .with_keep_days(Some(resolved.settings.log_keep_days.value))
+                // Only a retention approved on this computer deletes (#357).
+                .with_keep_days(
+                    Some(resolved.settings.log_keep_days.value)
+                        .filter(|days| self.log_retention_approved(workspace, id, *days)),
+                )
                 .with_raw(resolved.settings.log_raw.value)
                 .with_actions(resolved.settings.log_actions.value),
         )

@@ -1624,6 +1624,13 @@ async function mouseClickElement(evaluate, element, what, options) {
  * the look and the click, as it would under a user's mouse.
  */
 async function settled(evaluate, element, what) {
+  // A question card takes no answer for a moment after it appears (#350):
+  // wait it out, as a user's click after reading it does.
+  const held = `!!(${element})?.closest("[data-card-held]")`;
+  for (let tries = 0; await evaluate(held); tries++) {
+    if (tries === 100) fail(`${what} stayed on a held card`);
+    await sleep(40);
+  }
   let last = await reachableElement(evaluate, element, what);
   for (let tries = 0; tries < 20; tries++) {
     await sleep(40);
@@ -11222,6 +11229,32 @@ async function jobs({
     ) {
       fail("the setting does not say where it does not apply");
     }
+    // A workspace's retention deletes nothing until allowed on this
+    // computer (#357): each value is asked about under its setting.
+    for (const setting of [
+      "backup_keep_versions",
+      "backup_keep_days",
+      "log_keep_days",
+    ]) {
+      const ask = `${HOST_EDITOR} [data-retention-ask="${setting}"]`;
+      await until(`the retention question of ${setting}`, () => exists(ask));
+      await clickOn(`${HOST_EDITOR} [data-retention-allow="${setting}"]`);
+      await until(
+        `the retention question of ${setting} gone once allowed`,
+        async () => !(await exists(ask)),
+      );
+    }
+    {
+      const kept = readFileSync(join(appData, "approvals.json"), "utf8");
+      for (const kind of ["backupVersions", "backupDays", "logDays"]) {
+        if (!kept.includes(kind)) {
+          fail(`the retention ${kind} was not approved: ${kept}`);
+        }
+      }
+    }
+    step(
+      "the host editor asks before a workspace's retention deletes history or logs, and Allow approves it on this computer",
+    );
     await closeHostEditor(evaluate);
     const loginBackup = `${SHOWN_SESSION} [data-login-backup]`;
     const backupMarker = () =>
@@ -19426,6 +19459,11 @@ async function screensOf080({
       evaluate,
       `${SHOWN_SESSION} [data-decision=openThisSession]`,
     );
+    // The kept approval is this forward on this host, and says so (#350).
+    const always = await text(`${SHOWN_SESSION} [data-decision=alwaysOpen]`);
+    if (!/^Always open this forward on \S/.test(always.trim())) {
+      fail(`the remote forward's always button says ${JSON.stringify(always)}`);
+    }
     await screenshot("remote-forward-question");
     await until("the safe answer focused", () =>
       evaluate(`document.activeElement?.dataset.decision === "doNotOpen"`),
@@ -20130,10 +20168,41 @@ async function telnet({
 
   await sessionAction(evaluate, "disconnect", SHOWN_SESSION, 0).catch(() => {});
   await click("New connection").catch(() => {});
+  // Local echo on (#357): the header says so, and the password typed at
+  // the device's password question is not echoed.
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\nlocal_echo: on\n`,
+  );
+  await until("the telnet host in the tree", () => exists(hostRow));
+  await doubleClick(hostRow);
+  await loginPrompt();
+  await until("the local echo marker", () =>
+    exists(`${SHOWN_SESSION} [data-local-echo]`),
+  );
+  await type(`${USERNAME}\r`);
+  await until("the password prompt", async () =>
+    (await screen()).includes("Password:"),
+  );
+  await type(`${PASSWORD}\r`);
+  await until("the telnet device's prompt", async () =>
+    (await screen()).includes("test-telnet>"),
+  );
+  if ((await screen()).includes(PASSWORD)) {
+    fail("local echo showed the password typed at the password question");
+  }
+  step(
+    "local echo on says so in the header and does not echo a password typed at the device's password question",
+  );
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+
   writeFileSync(
     hostFile,
     `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\n`,
   );
+  // The live reload takes the file in (a burst waits at most 1.5 s).
+  await sleep(2000);
   await until("the telnet host in the tree", () => exists(hostRow));
 
   // Double-click: no credentials prompt; the device asks in the terminal.

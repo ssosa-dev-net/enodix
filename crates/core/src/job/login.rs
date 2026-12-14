@@ -545,6 +545,7 @@ impl WhenConnected for LoginBackup {
             let host_id = backup.host.id.clone();
             let masking = super::masking_of(&backup.host.work);
             let (store, workspace) = (backup.store.clone(), backup.workspace.clone());
+            let approvals = backup.gate.approvals().clone();
             let result = super::run::back_up_on_login(
                 session.manager(),
                 backup.host,
@@ -552,6 +553,7 @@ impl WhenConnected for LoginBackup {
                 (backup.store, backup.workspace),
                 backup.command_timeout,
                 session.logins_as_of(),
+                approvals,
             )
             .await;
             let outcome = match (result.backup, result.state) {

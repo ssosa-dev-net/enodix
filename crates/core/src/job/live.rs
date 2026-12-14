@@ -95,7 +95,7 @@ impl LiveJob {
             JobEvent::Output { host, text } => {
                 self.outputs.entry(host.clone()).or_default().push_str(text);
             }
-            JobEvent::Backup { host, outcome } => {
+            JobEvent::Backup { host, outcome, .. } => {
                 self.backups.insert(host.clone(), outcome.clone());
             }
             JobEvent::GitStore { outcome } => {

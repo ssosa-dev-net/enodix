@@ -96,6 +96,70 @@ impl Retention {
     }
 }
 
+/// What [`ConfigStore::prune`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pruned {
+    /// The versions removed, newest first.
+    pub removed: Vec<String>,
+    /// Why deleting by age removed nothing this time, if it was held.
+    pub held: Option<PruneHeld>,
+}
+
+/// Why [`ConfigStore::prune`] held deleting by age (#357): it would have
+/// removed too much at once for a pass to be trusted. Nothing was removed
+/// for its age; what the number of versions removes still goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PruneHeld {
+    /// The newest version is older than the days kept (a clock ahead, or a
+    /// configuration unchanged that long): every older version would go.
+    #[serde(rename_all = "camelCase")]
+    NewestTooOld {
+        newest_days: i64,
+        keep_days: u32,
+        would_remove: usize,
+    },
+    /// The pass would remove more than half of the host's versions.
+    #[serde(rename_all = "camelCase")]
+    TooMany {
+        would_remove: usize,
+        versions: usize,
+        keep_days: u32,
+    },
+}
+
+impl PruneHeld {
+    /// Why, in the user's words.
+    pub fn explanation(&self) -> String {
+        let versions = |n: usize| {
+            if n == 1 {
+                "1 version".to_string()
+            } else {
+                format!("{n} versions")
+            }
+        };
+        match self {
+            Self::NewestTooOld {
+                newest_days,
+                keep_days,
+                would_remove,
+            } => format!(
+                "Nothing deleted by age: the newest version is {newest_days} days old, more than the {keep_days} days kept, so the clock may be ahead; deleting by age would remove {}.",
+                versions(*would_remove)
+            ),
+            Self::TooMany {
+                would_remove,
+                versions: all,
+                keep_days,
+            } => format!(
+                "Nothing deleted by age: keeping {keep_days} days would remove {} of {all} at once, more than half; the clock may be wrong.",
+                versions(*would_remove)
+            ),
+        }
+    }
+}
+
 /// A kept version of a host's configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigVersion {
@@ -561,9 +625,43 @@ impl ConfigStore {
     /// those beyond the newest `keep_versions`, and those saved more than
     /// `keep_days` days before now, never the newest, and nothing at all
     /// for a retention that keeps everything. Only files named like a
-    /// version are considered; the ids removed, newest first. A backup
-    /// calls it after keeping a version.
+    /// version are considered. A backup calls it after keeping a version,
+    /// with only the retention the user approved
+    /// ([`crate::approvals::Approvals::allowed_retention`], #357).
+    ///
+    /// Deleting by age is held (nothing removed for `keep_days`, said in
+    /// [`Pruned::held`]) when it would remove versions while the newest is
+    /// older than `keep_days` itself (a clock ahead, or a configuration
+    /// unchanged that long), or more than half of the host's versions (and
+    /// more than one) in one pass ([`PruneHeld`]).
     pub fn prune(
+        &self,
+        workspace: &str,
+        host: &HostId,
+        retention: Retention,
+    ) -> Result<Pruned, ConfigError> {
+        if retention.keeps_everything() {
+            return Ok(Pruned::default());
+        }
+        let folder = self.host_folder(workspace, host)?;
+        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let (doomed, held) = self.pass(&folder, retention, true)?;
+        let mut removed = Vec::new();
+        for id in doomed {
+            let path = version_path(&folder, &id);
+            match fs::remove_file(&path) {
+                Ok(()) => removed.push(id),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(&path)(error)),
+            }
+        }
+        Ok(Pruned { removed, held })
+    }
+
+    /// The versions of `host` that `retention` would remove now, newest
+    /// first, deleting nothing: what a retention not yet approved asks
+    /// to delete (#357). The holds of [`Self::prune`] are not applied.
+    pub fn prune_preview(
         &self,
         workspace: &str,
         host: &HostId,
@@ -573,24 +671,51 @@ impl ConfigStore {
             return Ok(Vec::new());
         }
         let folder = self.host_folder(workspace, host)?;
+        Ok(self.pass(&folder, retention, false)?.0)
+    }
+
+    /// Why [`Self::prune`] would hold deleting by age for `host` now, if
+    /// it would; deletes nothing (#357).
+    pub fn prune_held(
+        &self,
+        workspace: &str,
+        host: &HostId,
+        retention: Retention,
+    ) -> Result<Option<PruneHeld>, ConfigError> {
+        if retention.keeps_everything() {
+            return Ok(None);
+        }
+        let folder = self.host_folder(workspace, host)?;
+        Ok(self.pass(&folder, retention, true)?.1)
+    }
+
+    /// Removes what `retention` removes from `host`'s history now, holds
+    /// ignored, once the user said yes to deleting exactly `expected`
+    /// versions (#357): if the pass would remove another number (the
+    /// history changed since the question), nothing is removed and the
+    /// number now is the error.
+    pub fn prune_confirmed(
+        &self,
+        workspace: &str,
+        host: &HostId,
+        retention: Retention,
+        expected: usize,
+    ) -> Result<Result<Vec<String>, usize>, ConfigError> {
+        if retention.keeps_everything() {
+            return Ok(if expected == 0 {
+                Ok(Vec::new())
+            } else {
+                Err(0)
+            });
+        }
+        let folder = self.host_folder(workspace, host)?;
         let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = (self.clock.0)();
-        let cutoff = retention
-            .keep_days
-            .map(|days| now - chrono::Duration::days(i64::from(days)));
+        let (doomed, _) = self.pass(&folder, retention, false)?;
+        if doomed.len() != expected {
+            return Ok(Err(doomed.len()));
+        }
         let mut removed = Vec::new();
-        let named: Vec<_> = version_entries(&folder)?
-            .into_iter()
-            .filter(|(id, _)| split_id(id).is_some())
-            .collect();
-        for (place, (id, at)) in named.into_iter().enumerate().skip(1) {
-            let too_many = retention
-                .keep_versions
-                .is_some_and(|keep| place >= keep.max(1) as usize);
-            let too_old = cutoff.is_some_and(|cutoff| at < cutoff);
-            if !(too_many || too_old) {
-                continue;
-            }
+        for id in doomed {
             let path = version_path(&folder, &id);
             match fs::remove_file(&path) {
                 Ok(()) => removed.push(id),
@@ -598,7 +723,66 @@ impl ConfigStore {
                 Err(error) => return Err(io_error(&path)(error)),
             }
         }
-        Ok(removed)
+        Ok(Ok(removed))
+    }
+
+    /// The versions in `folder` a pass of `retention` removes, newest
+    /// first, and (with `hold`) why deleting by age was held.
+    fn pass(
+        &self,
+        folder: &Path,
+        retention: Retention,
+        hold: bool,
+    ) -> Result<(Vec<String>, Option<PruneHeld>), ConfigError> {
+        let now = (self.clock.0)();
+        let named: Vec<_> = version_entries(folder)?
+            .into_iter()
+            .filter(|(id, _)| split_id(id).is_some())
+            .collect();
+        let mut by_count = Vec::new();
+        let mut by_age = Vec::new();
+        for (place, (id, at)) in named.iter().enumerate().skip(1) {
+            let too_many = retention
+                .keep_versions
+                .is_some_and(|keep| place >= keep.max(1) as usize);
+            let too_old = retention.keep_days.is_some_and(|days| {
+                now.checked_sub_signed(chrono::Duration::days(i64::from(days)))
+                    .is_some_and(|cutoff| *at < cutoff)
+            });
+            if too_many {
+                by_count.push(id.clone());
+            } else if too_old {
+                by_age.push(id.clone());
+            }
+        }
+        let held = match (retention.keep_days, named.first()) {
+            (Some(keep_days), Some((_, newest))) if hold && !by_age.is_empty() => {
+                let newest_age = (now - *newest).num_days();
+                if newest_age > i64::from(keep_days) {
+                    Some(PruneHeld::NewestTooOld {
+                        newest_days: newest_age,
+                        keep_days,
+                        would_remove: by_age.len(),
+                    })
+                } else if by_age.len() > 1 && by_age.len() * 2 > named.len() {
+                    Some(PruneHeld::TooMany {
+                        would_remove: by_age.len(),
+                        versions: named.len(),
+                        keep_days,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if held.is_none() {
+            by_count.extend(by_age);
+        }
+        // Newest first, as the versions are listed.
+        let order = |id: &String| named.iter().position(|(named, _)| named == id);
+        by_count.sort_by_key(order);
+        Ok((by_count, held))
     }
 
     /// Those of `hosts` (in that order) that have kept versions in

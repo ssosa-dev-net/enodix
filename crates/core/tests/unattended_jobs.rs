@@ -11,7 +11,8 @@ use enodix_core::credentials::{
 };
 use enodix_core::inventory::{ExportError, Limit};
 use enodix_core::job::{
-    self, JobPlan, JobStep, JobTarget, PlanError, SkipReason, Unattended, UnattendedError,
+    self, JobPlan, JobSettings, JobStep, JobTarget, PlanError, SkipReason, Unattended,
+    UnattendedError,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use tempfile::TempDir;
@@ -476,4 +477,201 @@ fn a_host_variable_that_moves_a_file_changes_the_digest() {
     fs::write(&r1, format!("{HOST}site: bilbao\n")).unwrap();
     assert_ne!(digest(&send), sent);
     assert_ne!(digest(&fetch), fetched);
+}
+
+/// The review digest covers everything that decides where and how a host
+/// is reached and logged in to (#362): a teammate who changes any of it
+/// changes the digest, so `--expect-digest` refuses the run. Each case is
+/// one change to the host `Site/r1.yaml` (or its jump host, or the job's
+/// settings); every digest differs from every other.
+#[test]
+fn every_way_a_host_is_reached_changes_the_digest() {
+    let lab = Lab::new();
+    let all = Unattended {
+        production: true,
+        guarded: true,
+        guard_outside_production: true,
+    };
+    let hello = JobStep::Snippet {
+        name: "Hello".into(),
+        answers: Default::default(),
+        carry_on: false,
+    };
+    let r1 = lab.workspace.root().join("Site/r1.yaml");
+    let r3 = lab.workspace.root().join("Other/r3.yaml");
+    let digest = |host: &str, jump: &str, settings: Option<&JobSettings>| {
+        fs::write(&r1, host).unwrap();
+        fs::write(&r3, format!("{HOST}{jump}")).unwrap();
+        let workspace = Workspace::open(lab.workspace.root()).unwrap();
+        let plan = job::plan_unattended(
+            &workspace,
+            &Profiles::new(&lab.store, &workspace),
+            &JobTarget::Hosts {
+                ids: vec![HostId::new("Site/r1.yaml")],
+            },
+            &hello,
+            settings,
+            &all,
+        )
+        .unwrap();
+        assert_eq!(ids(&plan), ["Site/r1.yaml"], "{host}: {:?}", plan.skipped);
+        plan.review_digest()
+    };
+    let telnet = format!("{HOST}protocol: telnet\nanswer_login: true\n");
+    let port = if cfg!(windows) {
+        "COM3"
+    } else {
+        "/dev/ttyUSB0"
+    };
+    let serial = format!("{HOST}protocol: serial\nanswer_login: true\nserial:\n  port: {port}\n");
+    let quiet = JobSettings {
+        quiet_timeout: Some(42),
+        ..JobSettings::default()
+    };
+    let longest = JobSettings {
+        command_timeout: Some(42),
+        ..JobSettings::default()
+    };
+    let cases: Vec<(&str, String, &str, Option<&JobSettings>)> = vec![
+        ("ssh", HOST.into(), "", None),
+        ("ssh port", format!("{HOST}port: 2222\n"), "", None),
+        (
+            "ssh address",
+            HOST.replace("192.0.2.1", "192.0.2.2"),
+            "",
+            None,
+        ),
+        ("legacy", format!("{HOST}legacy_crypto: true\n"), "", None),
+        (
+            "forwarding",
+            format!("{HOST}agent_forwarding: true\n"),
+            "",
+            None,
+        ),
+        (
+            "connect timeout",
+            format!("{HOST}connect_timeout: 30\n"),
+            "",
+            None,
+        ),
+        ("keepalive", format!("{HOST}keepalive: off\n"), "", None),
+        (
+            "keepalive max",
+            format!("{HOST}keepalive_max: 5\n"),
+            "",
+            None,
+        ),
+        (
+            "proxy",
+            format!("{HOST}proxy: socks5://192.0.2.9:1080\n"),
+            "",
+            None,
+        ),
+        (
+            "http proxy",
+            format!("{HOST}proxy: http://192.0.2.9:1080\n"),
+            "",
+            None,
+        ),
+        (
+            "jump",
+            format!("{HOST}jump_host: Other/r3.yaml\n"),
+            "",
+            None,
+        ),
+        (
+            "jump port",
+            format!("{HOST}jump_host: Other/r3.yaml\n"),
+            "port: 2200\n",
+            None,
+        ),
+        (
+            "jump timeout",
+            format!("{HOST}jump_host: Other/r3.yaml\n"),
+            "connect_timeout: 30\n",
+            None,
+        ),
+        (
+            "jump legacy",
+            format!("{HOST}jump_host: Other/r3.yaml\n"),
+            "legacy_crypto: true\n",
+            None,
+        ),
+        ("quiet timeout", HOST.into(), "", Some(&quiet)),
+        ("longest command", HOST.into(), "", Some(&longest)),
+        ("telnet", telnet.clone(), "", None),
+        ("telnet port", format!("{telnet}port: 2323\n"), "", None),
+        (
+            "telnet tls",
+            format!("{telnet}telnet_tls: true\n"),
+            "",
+            None,
+        ),
+        (
+            "telnet tls same port",
+            format!("{telnet}telnet_tls: true\nport: 23\n"),
+            "",
+            None,
+        ),
+        (
+            "telnet timeout",
+            format!("{telnet}connect_timeout: 30\n"),
+            "",
+            None,
+        ),
+        (
+            "telnet enter",
+            format!("{telnet}enter_sends: cr\n"),
+            "",
+            None,
+        ),
+        (
+            "telnet proxy",
+            format!("{telnet}proxy: socks5://192.0.2.9:1080\n"),
+            "",
+            None,
+        ),
+        (
+            "telnet jump",
+            format!("{telnet}jump_host: Other/r3.yaml\n"),
+            "",
+            None,
+        ),
+        (
+            "telnet jump port",
+            format!("{telnet}jump_host: Other/r3.yaml\n"),
+            "port: 2200\n",
+            None,
+        ),
+        ("telnet quiet timeout", telnet.clone(), "", Some(&quiet)),
+        ("serial", serial.clone(), "", None),
+        (
+            "serial baud",
+            format!("{serial}  baud_rate: 115200\n"),
+            "",
+            None,
+        ),
+        (
+            "serial parity",
+            format!("{serial}  parity: even\n"),
+            "",
+            None,
+        ),
+        ("serial bits", format!("{serial}  data_bits: 7\n"), "", None),
+        ("serial stop", format!("{serial}  stop_bits: 2\n"), "", None),
+        (
+            "serial flow",
+            format!("{serial}  flow_control: hardware\n"),
+            "",
+            None,
+        ),
+    ];
+    let mut seen: std::collections::HashMap<String, &str> = Default::default();
+    for (name, host, jump, settings) in &cases {
+        let first = digest(host, jump, *settings);
+        assert_eq!(digest(host, jump, *settings), first, "{name}: stable");
+        if let Some(other) = seen.insert(first, name) {
+            panic!("{name} has the same digest as {other}");
+        }
+    }
 }

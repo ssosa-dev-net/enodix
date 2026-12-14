@@ -4,6 +4,7 @@
 
 import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { pastCardHold } from "../test/shell";
 import HostKeyCheck from "./HostKeyCheck.svelte";
 import type { HostKeyQuestion } from "./session";
 
@@ -37,6 +38,8 @@ async function show(asked: HostKeyQuestion) {
     target,
     props: { question: asked, ready: true, ondecide },
   });
+  flushSync();
+  await pastCardHold();
   flushSync();
   await tick();
   return ondecide;
@@ -279,4 +282,47 @@ test("an anti-idle text of one space is shown as a space, in the singular", asyn
   expect(target.textContent?.replace(/\s+/g, " ")).toContain(
     "after every second",
   );
+});
+
+test("Enter held down from the card before never takes Trust once (#350)", async () => {
+  const ondecide = vi.fn();
+  shown = mount(HostKeyCheck, {
+    target,
+    props: {
+      question: { ...question, cannotRemember: "it is asked each time" },
+      ready: true,
+      ondecide,
+    },
+  });
+  flushSync();
+  const enter = (init: KeyboardEventInit) => {
+    const event = new KeyboardEvent("keydown", {
+      key: "Enter",
+      code: "Enter",
+      bubbles: true,
+      cancelable: true,
+      ...init,
+    });
+    (document.activeElement ?? document.body).dispatchEvent(event);
+    return event;
+  };
+  enter({});
+  await pastCardHold();
+  flushSync();
+  await tick();
+  expect(document.activeElement).toBe(decision("trustOnce"));
+  // The key repeats on the focused button: the button never sees it, so
+  // the browser does not press it.
+  const pressed = vi.fn();
+  decision("trustOnce")!.addEventListener("keydown", pressed);
+  expect(enter({ repeat: true }).defaultPrevented).toBe(true);
+  expect(enter({}).defaultPrevented).toBe(true);
+  expect(pressed).not.toHaveBeenCalled();
+  expect(ondecide).not.toHaveBeenCalled();
+  // Released and pressed again, it reaches the button.
+  document.activeElement!.dispatchEvent(
+    new KeyboardEvent("keyup", { key: "Enter", code: "Enter", bubbles: true }),
+  );
+  expect(enter({}).defaultPrevented).toBe(false);
+  expect(pressed).toHaveBeenCalledOnce();
 });

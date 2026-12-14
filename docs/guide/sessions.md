@@ -726,6 +726,12 @@ number after it, or the default `YYYY-MM-DD_HH-MM-SS`, ending in `.log` or
 left alone. Mind that a template that is only `{host}` can make any
 `something.log`.
 
+A number of days set in the workspace (by you or by whoever changes its files)
+deletes nothing until you allow it on this computer: the host's settings ask
+under **Keep logs (days)**, with how many log files it would delete now, and
+**Allow for this host** approves that value (or a larger one) for that host
+only. Every other host asks for itself.
+
 **Raw log** (`log_raw`, off unless set) also writes everything the device
 sent, byte for byte, control sequences included, to a file with the same name
 and the extension `.raw` beside the text log. For a host whose encoding is not
@@ -982,13 +988,15 @@ forward is listed as not open, with why.
   never asked to listen.
 - **Open for this session**: this tab opens it, its reconnects too, until it
   is closed.
-- **Always open for this host**: from now on it opens without asking. This
+- **Always open this forward on** *host*: from now on it opens without asking. This
   is kept in the app's data folder (`remote_forwards.json`), never in the  workspace, and covers only that forward exactly as written (both ends),
   with the addresses its service resolved to, of that host of that workspace
   at that address and port.
 
 Connecting without it also holds for the tab until it is closed. A host with
-several remote forwards asks about each in turn. Once open, it is listed
+several remote forwards asks about each in turn. Each new question takes no
+answer for half a second after it appears, so the second click of a
+double-click on the one before never answers it unseen. Once open, it is listed
 under **Forwarding n** with the device's address and port. The app accepts
 only the connections the device sends for a forward it asked for; any other
 the device tries to send is refused. A remote forward carries at most **16
@@ -1198,6 +1206,13 @@ set on a folder like the others:
   host, never echoes: a raw port does not negotiate, and its device echoes.
   Turn it `on` for a raw port that does not echo, and `off` for a telnet device
   that echoes without saying so, if you see everything twice.
+  With `on`, the session header says **Local echo**, and what you type while
+  the device's last line asks for a password (`Password:`, a line ending in
+  `password ...:` or `passphrase:`, or the platform's password questions) is
+  neither shown nor logged; only the line end is. Any other secret you type
+  is shown and logged as typed, and so is a password the device asks for in
+  other words. In `auto`, a device (or someone in the middle) that never
+  offers to echo gets the same treatment.
 
 Both apply to the next connection.
 

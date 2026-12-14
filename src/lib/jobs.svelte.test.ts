@@ -1,0 +1,49 @@
+// A running job's events as the Jobs tab keeps them: a backup's word on
+// its host's retention (#357) is kept per host, live only.
+
+import { expect, test } from "vitest";
+import { apply, type LiveJob } from "./jobs.svelte";
+
+function job(): LiveJob {
+  return {
+    id: 1,
+    workspace: "",
+    run: "r",
+    label: "Site",
+    target: { kind: "folder", path: "Site" },
+    plan: {} as LiveJob["plan"],
+    states: {},
+    outputs: {},
+    backups: {},
+    gitStore: null,
+    exits: {},
+    progress: {},
+    bytes: {},
+    fetched: {},
+    file: null,
+    finished: false,
+    events: 0,
+  };
+}
+
+test("a backup's retention note is kept for its host", () => {
+  const live = job();
+  apply(live, {
+    kind: "backup",
+    host: "Site/r1.yaml",
+    outcome: { kind: "saved", version: "v1" },
+    retention: "The workspace asks to keep only 1 version: not approved",
+  });
+  apply(live, {
+    kind: "backup",
+    host: "Site/r2.yaml",
+    outcome: { kind: "saved", version: "v1" },
+  });
+  expect(live.backups["Site/r1.yaml"]).toEqual({
+    kind: "saved",
+    version: "v1",
+  });
+  expect(live.retention).toEqual({
+    "Site/r1.yaml": "The workspace asks to keep only 1 version: not approved",
+  });
+});

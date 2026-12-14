@@ -793,15 +793,25 @@
     }
   }
 
-  function decideAgentForwarding(decision: AgentForwardingDecision) {
-    session?.decideAgentForwarding(decision);
-    agentQuestion = null;
+  /** Answers the agent forwarding question `asked`, the one its card
+   * showed: the answer names it (#350). */
+  function decideAgentForwarding(
+    asked: AgentForwardingQuestion,
+    decision: AgentForwardingDecision,
+  ) {
+    session?.decideAgentForwarding(asked.id, decision);
+    if (agentQuestion?.question.id === asked.id) agentQuestion = null;
     xterm?.focus();
   }
 
-  function decideRemoteForward(decision: RemoteForwardDecision) {
-    session?.decideRemoteForward(decision);
-    remoteQuestion = null;
+  /** Answers the remote forward question `asked`, the one its card showed:
+   * the answer names it and its forward (#350). */
+  function decideRemoteForward(
+    asked: RemoteForwardQuestion,
+    decision: RemoteForwardDecision,
+  ) {
+    session?.decideRemoteForward(asked, decision);
+    if (remoteQuestion?.question.id === asked.id) remoteQuestion = null;
     xterm?.focus();
   }
 
@@ -2527,6 +2537,15 @@
         {loginAnswered.enable ? "Login and enable answered" : "Login answered"}
       </span>
     {/if}
+    {#if session?.record.localEcho}
+      <span
+        class="marker unencrypted"
+        data-local-echo
+        title="Local echo is on: this app shows what you type, as the host's settings say. What you type while the device's last line asks for a password is neither shown nor logged; any other secret you type is"
+      >
+        Local echo
+      </span>
+    {/if}
     {#if session && !session.encrypted}
       <span
         class="marker unencrypted"
@@ -3007,19 +3026,21 @@
     {/if}
     {#if agentQuestion}
       {#key agentQuestion.key}
+        {@const asked = agentQuestion.question}
         <AgentForwardingCheck
-          question={agentQuestion.question}
+          question={asked}
           ready={session !== null}
-          ondecide={decideAgentForwarding}
+          ondecide={(decision) => decideAgentForwarding(asked, decision)}
         />
       {/key}
     {/if}
     {#if remoteQuestion}
       {#key remoteQuestion.key}
+        {@const asked = remoteQuestion.question}
         <RemoteForwardCheck
-          question={remoteQuestion.question}
+          question={asked}
           ready={session !== null}
-          ondecide={decideRemoteForward}
+          ondecide={(decision) => decideRemoteForward(asked, decision)}
         />
       {/key}
     {/if}

@@ -78,14 +78,46 @@ class VersionWarning(UserWarning):
     may still work; the message says what to install."""
 
 
+#: The headless binary's exit statuses. ``run`` and ``backup`` use all of
+#: them; the other commands only the first three.
+EXIT_OK = 0
+#: Refused or failed (for ``run`` and ``backup``: a host failed or was
+#: cancelled, nothing could run, the git store failed, the digest differs).
+EXIT_FAILED = 1
+#: A command line the binary does not understand.
+EXIT_USAGE = 2
+#: ``run`` or ``backup``: every host that ran finished, but hosts were left
+#: out (skipped); ``--allow-skipped`` makes it ``EXIT_OK``.
+EXIT_SKIPPED = 3
+#: ``run`` or ``backup``: every host that ran finished, but the run could
+#: not be kept whole with the app's runs.
+EXIT_NOT_KEPT = 4
+
+#: What each exit status means, as :attr:`CliFailed.kind` names it.
+_KINDS = {
+    EXIT_FAILED: "failed",
+    EXIT_USAGE: "usage",
+    EXIT_SKIPPED: "skipped",
+    EXIT_NOT_KEPT: "not_kept",
+}
+
+
 class CliFailed(EnodixError):
     """The headless binary refused or failed. ``status`` is its exit
-    status, ``reason`` what it said."""
+    status, ``reason`` what it said, ``kind`` what the status means:
+    ``"failed"``, ``"usage"``, ``"skipped"`` (hosts left out of a run whose
+    other hosts finished), ``"not_kept"`` (a run that finished but could
+    not be kept whole) or ``"unknown"`` (a status this package does not
+    know)."""
 
     def __init__(self, message: str, status: int, reason: str) -> None:
         super().__init__(message)
         self.status = status
         self.reason = reason
+
+    @property
+    def kind(self) -> str:
+        return _KINDS.get(self.status, "unknown")
 
 
 def _executable(name: str) -> str:

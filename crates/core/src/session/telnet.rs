@@ -171,6 +171,12 @@ pub(super) async fn run(
     let mut probes = Probes::default();
     let mut idle = AntiIdleTimer::new(target.anti_idle.as_ref());
     let mut login = link.login_watch();
+    // What is typed at a password question is never echoed here (#357).
+    let mut secret = (target.line.local_echo != LocalEcho::Off).then(|| {
+        login_answer::SecretQuestion::new(
+            link.login_answers.as_ref().map(|answers| &answers.patterns),
+        )
+    });
     let reason = loop {
         // Ended once done, and at a lock of the vault (#355).
         if login.as_ref().is_some_and(|watch| !watch.watching()) || link.login_locked() {
@@ -205,7 +211,7 @@ pub(super) async fn run(
                                 watch.interrupted();
                             }
                             let (bytes, held) = input.into_parts();
-                            let (encoded, _echo) = telnet.input(&bytes);
+                            let (encoded, _echo) = telnet.input(&bytes, false);
                             let _ = to_device.send(Out {
                                 bytes: encoded,
                                 reply: 0,
@@ -225,7 +231,7 @@ pub(super) async fn run(
                     .and_then(|watch| watch.due(std::time::Instant::now()));
                 if let Some((answer, answered)) = due {
                     let bytes = link.login_input(&answer);
-                    let (encoded, echo) = telnet.input(&bytes);
+                    let (encoded, echo) = telnet.input(&bytes, false);
                     let _ = to_device.send(Out {
                         bytes: encoded,
                         reply: 0,
@@ -257,7 +263,8 @@ pub(super) async fn run(
                     if let Some(watch) = &mut login {
                         watch.typed(&bytes);
                     }
-                    let (encoded, echo) = telnet.input(&bytes);
+                    let hidden = secret.as_ref().is_some_and(login_answer::SecretQuestion::asked);
+                    let (encoded, echo) = telnet.input(&bytes, hidden);
                     let _ = to_device.send(Out {
                         bytes: encoded,
                         reply: 0,
@@ -311,6 +318,9 @@ pub(super) async fn run(
                         if !data.is_empty() {
                             watch.output(&data, std::time::Instant::now());
                         }
+                    }
+                    if let Some(secret) = &mut secret {
+                        secret.output(&data);
                     }
                     if !data.is_empty() && !link.output(data) {
                         break CloseReason::ClosedLocally;
@@ -897,8 +907,9 @@ impl Telnet {
     }
 
     /// Typed input: the bytes to send the device, and what to echo to the
-    /// terminal while the device does not echo itself.
-    fn input(&mut self, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    /// terminal while the device does not echo itself. `hidden`: typed at a
+    /// password question (#357), so only line ends are echoed.
+    fn input(&mut self, bytes: &[u8], hidden: bool) -> (Vec<u8>, Vec<u8>) {
         let mut encoded = Vec::with_capacity(bytes.len() + 2);
         let mut echo = Vec::new();
         let local_echo = match self.line.local_echo {
@@ -929,20 +940,20 @@ impl Telnet {
                 }
                 IAC if !self.raw => {
                     encoded.extend_from_slice(&[IAC, IAC]);
-                    if local_echo {
+                    if local_echo && !hidden {
                         echo.push(byte);
                     }
                 }
                 // Backspace and delete rub the last character out.
                 0x08 | 0x7f => {
                     encoded.push(byte);
-                    if local_echo {
+                    if local_echo && !hidden {
                         echo.extend_from_slice(b"\x08 \x08");
                     }
                 }
                 _ => {
                     encoded.push(byte);
-                    if local_echo && self.echoes(byte) {
+                    if local_echo && self.echoes(byte) && !hidden {
                         echo.push(byte);
                     }
                 }

@@ -41,6 +41,9 @@ export interface LiveJob {
   outputs: Record<string, string>;
   /** What a config backup kept, per host. */
   backups: Record<string, SaveOutcome>;
+  /** Why a backup did not delete all its host's retention asks (#357),
+   * per host; live only. */
+  retention?: Record<string, string>;
   /** What writing a backup run to the git store did, when one is named. */
   gitStore: GitOutcome | null;
   /** A script's exit status, once it ended with one. */
@@ -103,13 +106,17 @@ export function liveJob(run: string): LiveJob | undefined {
   );
 }
 
-function apply(job: LiveJob, event: JobEvent) {
+/** Takes a running job's `event` into `job` (exported for its tests). */
+export function apply(job: LiveJob, event: JobEvent) {
   if (event.kind === "state") {
     job.states[event.host] = event.state;
   } else if (event.kind === "output") {
     job.outputs[event.host] = (job.outputs[event.host] ?? "") + event.text;
   } else if (event.kind === "backup") {
     job.backups[event.host] = event.outcome;
+    if (event.retention) {
+      job.retention = { ...job.retention, [event.host]: event.retention };
+    }
     noteBackup();
   } else if (event.kind === "gitStore") {
     job.gitStore = event.outcome;
