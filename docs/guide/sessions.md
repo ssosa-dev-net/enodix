@@ -720,13 +720,24 @@ secrets. [Trust](../trust.md) lists where every file is kept.
 Each log starts with a few `#` lines that say what it is: the host's name and
 id, its address and port, the protocol, the jump hosts, the user name on the
 device, your operating system user and the computer's name, the app and its
-version, and the start time with its zone. A system ssh tab's log says
+version, and the start time with its zone. The user is the account the app
+runs as, asked of the system (`DOMAIN\user` on Windows); only if the system
+does not say is it taken from the environment (`USERNAME`, `USER`), and the
+line then says `(from the environment: the system did not say)`. A system ssh tab's log says
 `Protocol: system ssh` and has a `Client:` line naming the system's ssh client
 and saying it is insecure. It ends with the end time and why
 the session ended: closed by you (or when the app quit), closed by the device, or lost. Never a
-password or a key. A reconnection starts a new file with its own header. If
-the disk is too slow and the end of a log is given up when the session closes,
-the footer may be missing. Turn the header and footer off for a host or a
+password or a key. A reconnection starts a new file with its own header.
+
+If the disk or share is too slow to keep up, or a write fails, the log gives
+up: the session goes on, says **Not logging**, and the rest of it is not
+logged. The log then has no footer; instead its last line says so, as soon
+as the disk answers again: `§ --- the log gave up at <time>: <why>; <n>
+bytes of output waiting to be written were dropped, and nothing after them
+is in this log ---`. A log the disk had not finished writing when the
+session closed (it waits 3 seconds) is also listed under **Today** in the
+Jobs view, with its file, as a session log not closed; if the disk never
+answers, that file just stops. Turn the header and footer off for a host or a
 folder with the **Log header and footer** setting (`log_header`).
 
 A session that runs for days does not make one huge file. A log starts a new
@@ -766,13 +777,25 @@ written, the session goes on and says "Not logging", as for any log.
 
 When snippet steps run in a session, or you confirm a paste (to one session
 or to several), the log gets a line of its own saying so, for example
-`--- snippet Upgrade, steps 1 to 7, started ---` and `--- paste of 12 lines
-confirmed ---`, so you can tell what you sent from what the device showed. The
-text sent is not repeated there. Turn these lines off for a host or a folder
+`§ --- snippet Upgrade, steps 1 to 7, started ---` and `§ --- paste of 12
+lines confirmed ---`, so you can tell what you sent from what the device
+showed. The text sent is not repeated there. Every line the app writes into
+the middle of a log starts with `§`; a line of the device's that starts with
+`§` gets a space in front in the text log (the raw log keeps it as sent), so
+a device cannot print a line that passes for one of these. The header and
+the footer are the first and the last lines of the file. Turn these lines off for a host or a folder
 with the **Log what the app did** setting (`log_actions`, on by default).
 Job runs say who ran them in their own `run.yaml`: the operating system
 user, the computer, the app version, each host's start and end, and a digest
 of the lines it was sent.
+
+What these records are: attribution, not evidence. They say which account
+on which computer the app ran as when it did something, so that operators
+sharing a workspace can tell their work apart. They are plain files in your
+own folders (`run.yaml`, the `.activity` day files, the logs), which you and
+any script job you run can change or delete, so they do not prove to anyone
+else what happened. Making logs tamper-evident and collecting them elsewhere
+is planned separately.
 
 **Log timestamps** puts the time before each line; **Log time zone**
 (`log_time_zone`) chooses how: **Local time** (as before),

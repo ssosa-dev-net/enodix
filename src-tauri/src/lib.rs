@@ -6623,7 +6623,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // What was done from this computer, for the day's list (#153).
             let activity = ActivityLog::new(runs.clone()).with_app_version(&version);
             app.manage(StepRuns::new().with_activity(activity.clone()));
-            app.manage(activity);
+            app.manage(activity.clone());
             // Runs kept before secret answers were left out are cleaned
             // of them, once (#94).
             app.manage(RunsCleaned(Mutex::new(runs.clean_secret_answers_once())));
@@ -6716,10 +6716,13 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 data_folder,
                 app_state: Mutex::new(()),
                 log_preferences: Mutex::new(log_preferences),
-                logs: LogFolder::new(log_folder).with_app(
-                    &product_name(app.handle()),
-                    &app.package_info().version.to_string(),
-                ),
+                // A log that could not be closed is listed in Today (#363).
+                logs: LogFolder::new(log_folder)
+                    .with_app(
+                        &product_name(app.handle()),
+                        &app.package_info().version.to_string(),
+                    )
+                    .with_activity(activity),
                 credentials,
                 workspace: Mutex::new(None),
                 watcher: Mutex::new(None),

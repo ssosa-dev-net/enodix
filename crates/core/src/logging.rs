@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 
+mod machine;
 mod migrate;
 mod retention;
 mod root;
@@ -41,10 +42,21 @@ pub use migrate::Migrated;
 pub use root::{approve_suggestion, choose_root, LogFolderSuggestion, LogRoot, LogRootSource};
 pub use template::{LogNameTemplate, NameValues, DEFAULT_TEMPLATE, FIELDS};
 
+pub(crate) use machine::this_machine;
 use template::numbered;
 
+use crate::activity::ActivityLog;
 use crate::session::{CloseReason, JumpHost, SessionTarget};
 use crate::workspace::{forbidden_in_file_names, is_device_name, HostId, LogTimeZone, Workspace};
+
+/// What starts every line the app writes into the middle of a text log (#363):
+/// the notes of what it did (`§ --- paste of 12 lines confirmed ---`) and
+/// the line saying the log gave up. A line of the device's that starts
+/// with it gets a space in front in the text log (never in the raw log), so
+/// a device cannot print a line that passes for the app's. The header and
+/// the footer need none: they are the file's first and last lines, where
+/// the device's output never is.
+pub const APP_MARK: char = '\u{a7}';
 
 /// The folder below the log folder for workspace hosts' logs.
 pub(crate) const WORKSPACES: &str = "workspaces";
@@ -69,6 +81,8 @@ pub struct LogFolder {
     /// Where a workspace's `log_keep_days` is looked up before it may
     /// delete logs (#357); none: it never does.
     approvals: Option<crate::approvals::Approvals>,
+    /// Where a log that could not be closed is listed (#363).
+    activity: Option<ActivityLog>,
 }
 
 impl LogFolder {
@@ -78,7 +92,17 @@ impl LogFolder {
             app: None,
             template: LogNameTemplate::default(),
             approvals: None,
+            activity: None,
         }
+    }
+
+    /// The same folder, its logs that could not be closed (the disk or
+    /// share did not finish writing them in time, or closing failed)
+    /// listed in `activity`, the day's list (#363).
+    #[must_use]
+    pub fn with_activity(mut self, activity: ActivityLog) -> Self {
+        self.activity = Some(activity);
+        self
     }
 
     /// The same folder, a host's `log_keep_days` deleting its old logs only
@@ -239,6 +263,7 @@ impl LogFolder {
     fn log(&self, folder: PathBuf) -> SessionLog {
         let mut log = SessionLog::new(folder);
         log.app.clone_from(&self.app);
+        log.activity.clone_from(&self.activity);
         log
     }
 }
@@ -288,6 +313,8 @@ pub struct SessionLog {
     /// Whether the log takes the notes the app writes of what it did in
     /// the session: a snippet's steps, a confirmed paste (#153).
     actions: bool,
+    /// Where the log is listed if it cannot be closed (#363).
+    activity: Option<ActivityLog>,
 }
 
 /// Where notes for a connection's log are handed in (#153): the logger
@@ -311,7 +338,8 @@ impl LogNotes {
     }
 
     /// Writes `text` as a line of its own into the log, after the line the
-    /// device left unfinished, never taken for output. `false`: the
+    /// device left unfinished, never taken for output, behind
+    /// [`APP_MARK`] (#363). `false`: the
     /// connection has no log that takes notes (not logged, the setting off,
     /// the log not started, or it gave up).
     pub(crate) fn note(&self, text: &str) -> bool {
@@ -323,7 +351,7 @@ impl LogNotes {
         let Some((shared, stamped)) = shared else {
             return false;
         };
-        let text = format!("{}\n", one_line(text));
+        let text = format!("{APP_MARK} {}\n", one_line(text));
         let mut queue = shared.lock();
         if queue.abandoned || queue.closed {
             return false;
@@ -408,6 +436,7 @@ impl SessionLog {
             raw: false,
             clock: None,
             actions: true,
+            activity: None,
         }
     }
 
@@ -528,7 +557,7 @@ impl SessionLog {
     }
 
     /// The same log, with or without the notes of what the app did in the
-    /// session ("--- paste of 12 lines confirmed ---", #153). On by
+    /// session ("§ --- paste of 12 lines confirmed ---", #153, #363). On by
     /// default.
     #[must_use]
     pub fn with_actions(mut self, actions: bool) -> Self {
@@ -723,6 +752,34 @@ struct Shared {
     /// The name of the text file being written (it changes when a new file
     /// starts).
     name: Mutex<String>,
+    /// Why and when the log gave up, and what it dropped (#363).
+    gave_up: Mutex<Option<GaveUp>>,
+    /// The log was listed as not closed in the day's activity (once).
+    listed: AtomicBool,
+}
+
+/// A log that gave up: the line the file gets about it (#363).
+#[derive(Debug, Clone)]
+struct GaveUp {
+    at: chrono::DateTime<chrono::Local>,
+    reason: String,
+    /// The output waiting to be written then, in bytes, that was dropped.
+    dropped: usize,
+}
+
+impl GaveUp {
+    fn line(&self, zone: LogTimeZone) -> String {
+        let dropped = match self.dropped {
+            0 => "nothing after this is in this log".to_owned(),
+            1 => "1 byte of output waiting to be written was dropped, and nothing after it is in this log".to_owned(),
+            n => format!("{n} bytes of output waiting to be written were dropped, and nothing after them is in this log"),
+        };
+        format!(
+            "{APP_MARK} --- the log gave up at {}: {}; {dropped} ---\n",
+            moment(self.at, zone),
+            one_line(&self.reason),
+        )
+    }
 }
 
 impl Shared {
@@ -746,9 +803,24 @@ impl Shared {
         self.ready.notify_all();
     }
 
-    fn abandon(&self) {
+    /// Gives the log up at `at` for `reason` (the first reason given
+    /// stays): what is queued is dropped and counted.
+    fn abandon(&self, at: chrono::DateTime<chrono::Local>, reason: &str) {
         let dropped = {
             let mut queue = self.lock();
+            if !queue.abandoned {
+                let output = queue
+                    .messages
+                    .iter()
+                    .filter(|message| !message.raw)
+                    .map(|message| message.bytes.len())
+                    .sum();
+                *self.gave_up.lock().unwrap_or_else(PoisonError::into_inner) = Some(GaveUp {
+                    at,
+                    reason: reason.to_owned(),
+                    dropped: output,
+                });
+            }
             queue.abandoned = true;
             TOTAL_QUEUED.fetch_sub(queue.bytes, Ordering::AcqRel);
             queue.bytes = 0;
@@ -972,6 +1044,8 @@ impl Logger {
             }),
             ready: Condvar::new(),
             name: Mutex::new(name.clone()),
+            gave_up: Mutex::new(None),
+            listed: AtomicBool::new(false),
         });
         register(&log.folder, &shared);
         let (done, finished) = oneshot::channel();
@@ -1093,7 +1167,7 @@ impl Logger {
             path: self.path(),
             reason: reason.into(),
         });
-        self.shared.abandon();
+        self.shared.abandon(self.log.now(), reason);
     }
 
     /// Waits until everything queued is written, with the unfinished last
@@ -1111,7 +1185,11 @@ impl Logger {
         self.shared.close();
         if let Some(done) = self.done.take() {
             if tokio::time::timeout(FINISH_LIMIT, done).await.is_err() {
-                self.give_up("it was not finished writing when the session closed");
+                let reason = "it was not finished writing when the session closed";
+                self.give_up(reason);
+                // Off the runtime: the day's list may be on a slow disk too.
+                let (log, shared, path) = (self.log.clone(), self.shared.clone(), self.path());
+                thread::spawn(move || list_not_closed(&log, &shared, &path, reason));
             }
         }
     }
@@ -1127,23 +1205,37 @@ impl Drop for Logger {
 impl Writer {
     fn run(mut self) {
         let shared = self.shared.clone();
-        if let Err(failure) = self.begin() {
-            self.reporter.report(failure);
-            shared.abandon();
-            return;
-        }
-        while let Some(message) = shared.next() {
-            if let Err(failure) = self.handle(&message) {
-                // The rest is dropped; the session finds out.
-                self.reporter.report(failure);
-                shared.abandon();
-                return;
+        let mut result = self.begin();
+        if result.is_ok() {
+            while let Some(message) = shared.next() {
+                if let Err(failure) = self.handle(&message) {
+                    result = Err(failure);
+                    break;
+                }
             }
         }
-        let rest = self.plain.finish();
-        let at = self.log.timestamps.then(|| self.log.now());
-        let result = self.write_text(&rest, at).and_then(|()| self.close());
         if let Err(failure) = result {
+            // The rest is dropped; the session finds out.
+            shared.abandon(self.log.now(), &failure.reason);
+            self.reporter.report(failure);
+        }
+        let rest = device_text(&self.plain.finish());
+        let at = self.log.timestamps.then(|| self.log.now());
+        let mut result = self.write_text(&rest, at);
+        // A log that gave up says so where it stops (#363): when the write
+        // it was in returns, or at once. Tried even after a failed write:
+        // a full disk may have room again.
+        let gave_up = shared
+            .gave_up
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(gave_up) = gave_up {
+            let line = self.write_text(&gave_up.line(self.log.zone), at);
+            result = result.and(line);
+        }
+        if let Err(failure) = result.and_then(|()| self.close()) {
+            list_not_closed(&self.log, &shared, &self.path(), &failure.reason);
             self.reporter.report(failure);
         }
     }
@@ -1162,7 +1254,7 @@ impl Writer {
     fn handle(&mut self, message: &Message) -> Result<(), LogFailure> {
         if message.raw {
             // After the line the device left unfinished.
-            let rest = self.plain.finish();
+            let rest = device_text(&self.plain.finish());
             let at = self.log.timestamps.then(|| self.log.now());
             let text = String::from_utf8_lossy(&message.bytes).into_owned();
             // A note of the app's (#153) is stamped as the lines are.
@@ -1178,7 +1270,7 @@ impl Writer {
             raw.write(message.received.as_deref().unwrap_or(&message.bytes))
                 .map_err(|error| LogFailure::new(&path, &error))?;
         }
-        let lines = self.plain.push(&message.bytes);
+        let lines = device_text(&self.plain.push(&message.bytes));
         self.write_text(&lines, message.stamped.then_some(message.at))
     }
 
@@ -1284,6 +1376,42 @@ impl Writer {
         self.text
             .write(text.as_bytes())
             .map_err(|error| LogFailure::new(&path, &error))
+    }
+}
+
+/// Lines of the device's, made so that none starts with [`APP_MARK`]: one
+/// that does gets a space in front (#363).
+fn device_text(lines: &str) -> String {
+    if !lines.contains(APP_MARK) {
+        return lines.to_owned();
+    }
+    lines
+        .split_inclusive('\n')
+        .map(|line| {
+            if line.starts_with(APP_MARK) {
+                format!(" {line}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect()
+}
+
+/// Lists `log`'s file `path` in the day's activity as not closed, for
+/// `reason`, once, if the log has a list (#363).
+fn list_not_closed(log: &SessionLog, shared: &Shared, path: &Path, reason: &str) {
+    let Some(activity) = &log.activity else {
+        return;
+    };
+    if shared.listed.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let session = match &log.host {
+        Some((name, _)) => name.clone(),
+        None => log.label.clone(),
+    };
+    if let Err(error) = activity.log_not_closed(&session, path, reason) {
+        eprintln!("the day's activity could not be written: {error}");
     }
 }
 
@@ -1421,31 +1549,6 @@ impl LogDetails {
     }
 }
 
-/// The operating system user and the computer's name, from what every
-/// system sets (the environment, then the files that hold the
-/// name), looked up once.
-pub(crate) fn this_machine() -> &'static (String, String) {
-    static MACHINE: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
-    MACHINE.get_or_init(|| {
-        let var = |names: &[&str]| {
-            names
-                .iter()
-                .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
-        };
-        let user = var(&["USERNAME", "USER", "LOGNAME"]).unwrap_or_else(|| "unknown".into());
-        let computer = var(&["COMPUTERNAME", "HOSTNAME"])
-            .or_else(|| {
-                ["/proc/sys/kernel/hostname", "/etc/hostname"]
-                    .iter()
-                    .find_map(|file| fs::read_to_string(file).ok())
-                    .map(|name| name.trim().to_owned())
-                    .filter(|name| !name.is_empty())
-            })
-            .unwrap_or_else(|| "unknown".into());
-        (one_line(&user), one_line(&computer))
-    })
-}
-
 /// The first lines of a log: `#` lines, then a blank one.
 fn header(
     details: &LogDetails,
@@ -1471,8 +1574,25 @@ fn header(
     if let Some(username) = &details.username {
         lines.push(format!("# Device user: {username}"));
     }
-    let (user, computer) = log.machine.as_ref().unwrap_or_else(|| this_machine());
-    lines.push(format!("# Operating system user: {user}"));
+    let (user, computer, from_environment) = match &log.machine {
+        Some((user, computer)) => (user.as_str(), computer.as_str(), false),
+        None => {
+            let machine = this_machine();
+            (
+                machine.user.as_str(),
+                machine.computer.as_str(),
+                machine.user_from_environment,
+            )
+        }
+    };
+    if from_environment {
+        // Anyone starting the app can set it (#363).
+        lines.push(format!(
+            "# Operating system user: {user} (from the environment: the system did not say)"
+        ));
+    } else {
+        lines.push(format!("# Operating system user: {user}"));
+    }
     lines.push(format!("# Computer: {computer}"));
     let app = log
         .app

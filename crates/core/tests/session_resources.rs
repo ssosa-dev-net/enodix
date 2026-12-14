@@ -160,8 +160,16 @@ async fn fifty_sessions_opened_and_closed_in_a_row_leave_nothing_behind() {
     let folder = LogFolder::new(logs.path());
     let manager = support::manager();
     // One session first, so that what lives once per process (the runtime's
-    // threads, russh's) is there before counting.
-    let (id, mut events) = open(&manager, &server).await;
+    // threads, russh's, what the system keeps open once the log header has
+    // asked it who the user is, #363) is there before counting.
+    let (id, mut events) = manager.open_logged(
+        SessionTarget::Ssh(server.target()),
+        SIZE,
+        Some(folder.quick_log("first")),
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, PROMPT).await;
     manager.close(id).unwrap();
     output_until_closed(&mut events, WAIT).await;
     wait_until(

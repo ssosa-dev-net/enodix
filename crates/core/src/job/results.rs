@@ -92,26 +92,35 @@ pub struct StoredRun {
 
 /// Who ran something, as the operating system and the app say (#153): what
 /// a record of a run, a snippet's steps or a group paste holds so that it
-/// can be told apart from another operator's on a shared workspace.
+/// can be told apart from another operator's on a shared workspace. It is
+/// attribution, not evidence: the files it is kept in can be changed by the
+/// user and by any script job (#363).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operator {
-    /// The operating system user.
+    /// The operating system account the app runs as, asked of the system
+    /// (`DOMAIN\user` on Windows, #363).
     pub user: String,
     /// The computer's name.
     pub computer: String,
     /// The app's version.
     pub app_version: String,
+    /// The system did not say who the user is, so `user` is what the
+    /// environment said, which whoever starts the app can set (#363).
+    /// Written only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_from_environment: bool,
 }
 
 impl Operator {
     /// This operating system user on this computer, running the app
     /// `app_version`.
     pub fn here(app_version: &str) -> Self {
-        let (user, computer) = crate::logging::this_machine();
+        let machine = crate::logging::this_machine();
         Self {
-            user: user.clone(),
-            computer: computer.clone(),
+            user: machine.user.clone(),
+            computer: machine.computer.clone(),
             app_version: app_version.to_string(),
+            user_from_environment: machine.user_from_environment,
         }
     }
 }

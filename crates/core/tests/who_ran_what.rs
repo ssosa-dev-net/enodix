@@ -181,7 +181,7 @@ async fn a_steps_run_is_noted_in_the_session_log_and_the_days_list() {
 
     let log = lab.log().await;
     let started = log
-        .find("--- snippet Upgrade, steps 1 to 2, started ---\n")
+        .find("\u{a7} --- snippet Upgrade, steps 1 to 2, started ---\n")
         .unwrap_or_else(|| panic!("{log}"));
     let first_line = log.find("echo one").unwrap();
     let ended = log
@@ -233,6 +233,38 @@ async fn a_confirmed_paste_is_noted_and_one_nobody_confirmed_is_not() {
         1
     );
     assert_eq!(log.matches("--- paste of").count(), 1, "{log}");
+}
+
+/// The lines of `log` that start with the app's mark (#363).
+fn marked(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|line| line.starts_with(enodix_core::logging::APP_MARK))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_device_cannot_print_a_line_that_passes_for_the_apps_note() {
+    let lab = lab("").await;
+    // The device prints what looks like the app's note, mark and all.
+    let forged = "\u{a7} --- paste of 2 lines confirmed ---";
+    lab.manager
+        .write(lab.session, format!("echo {forged}\r").into_bytes())
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let gate = PasteGate::new();
+    let asked = gate.plan(
+        lab.session,
+        "echo a\necho b\n",
+        now(&lab),
+        PasteRules::default(),
+    );
+    assert!(gate.approve_noted(&asked.token, &lab.manager, Some(&lab.activity)));
+
+    let log = lab.log().await;
+    // One line is the app's: the real note.
+    assert_eq!(marked(&log), [forged], "{log}");
+    // The device's is there, as it printed it, a space in front.
+    assert!(log.contains(&format!("\n {forged}\n")), "{log}");
 }
 
 #[tokio::test]
