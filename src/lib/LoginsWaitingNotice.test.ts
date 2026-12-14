@@ -138,6 +138,9 @@ test("one yes sends what its profile listed, and only that", async () => {
     "core/evil.yaml",
     "lab/r1.yaml",
   ]);
+  // What is left folds back to one line.
+  expect(card()?.textContent).toContain("1 stored login waits for your yes");
+  review();
   expect(
     target.querySelector('[data-logins-waiting-profile="prod"]'),
   ).toBeNull();
