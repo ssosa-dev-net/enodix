@@ -7,7 +7,7 @@
 
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import type { LoginPrompt } from "./session";
+  import type { AskingDevice, LoginPrompt } from "./session";
 
   interface Props {
     /** The server's questions; a new prompt needs a new component. */
@@ -31,11 +31,22 @@
       ? null
       : (prompt.device ?? { host: "", jumpHost: null }),
   );
-  const asker = device
-    ? device.jumpHost
-      ? `The jump host ${device.jumpHost}${device.host ? ` (${device.host})` : ""}`
-      : device.host || "The server"
-    : null;
+  /** A server as the card names it, from what the app knows of it. */
+  const named = (server: AskingDevice) =>
+    server.jumpHost
+      ? `The jump host ${server.jumpHost}${server.host ? ` (${server.host})` : ""}`
+      : server.host || "The server";
+  const asker = device ? named(device) : null;
+  // Where the answers go: the server, for its own questions and for the
+  // login the app asks for it; nowhere for a key's passphrase.
+  const sentTo = untrack(
+    () => device ?? (prompt.passphrase ? null : (prompt.sentTo ?? null)),
+  );
+  // Named on the Send button too, beside the fields, so the host is in
+  // view wherever the card has been scrolled to.
+  const sendLabel = sentTo
+    ? `Send to ${sentTo.jumpHost || sentTo.host || "the server"}`
+    : "Send";
   const ask = untrack(() => (device ? null : (prompt.passphrase ?? null)));
   // A passphrase question has one field; its second answer is what to keep
   // of it, chosen with the two boxes below it (#121).
@@ -51,8 +62,13 @@
   let save = $state(kept?.save ?? false);
   let form: HTMLFormElement;
 
-  // The terminal has focus; take it, so the user can type at once.
-  onMount(() => form.querySelector("input")?.focus());
+  // The terminal has focus; take it, so the user can type at once. The
+  // card is not scrolled to the field: its top, which names who asks,
+  // stays in view (#345).
+  onMount(() => {
+    form.querySelector("input")?.focus({ preventScroll: true });
+    if (form.parentElement) form.parentElement.scrollTop = 0;
+  });
 
   function submit(event: SubmitEvent) {
     event.preventDefault();
@@ -81,6 +97,11 @@
     {:else}
       <p class="app-mark">This app asks</p>
       <h2>{prompt.name || (ask ? "Key passphrase" : "Log in")}</h2>
+      {#if sentTo}
+        <p class="banner-note" data-login-sent-to>
+          Your answer is sent to {named(sentTo)}.
+        </p>
+      {/if}
     {/if}
     {#if banner}
       <p class="banner-note" data-login-banner-above>
@@ -108,7 +129,14 @@
     {/if}
     {#each questions as question, index (index)}
       <label>
-        {question.text.trim()}
+        {#if device}
+          <!-- The server's words, quoted as its instructions are. -->
+          <span class="device-words device-label" data-device-label
+            >{question.text.trim()}</span
+          >
+        {:else}
+          {question.text.trim()}
+        {/if}
         <input
           name={`answer-${index}`}
           type={question.echo ? "text" : "password"}
@@ -136,17 +164,20 @@
     {/if}
     <div class="actions">
       <button type="button" onclick={oncancel}>Cancel</button>
-      <button type="submit" disabled={!ready}>Send</button>
+      <button type="submit" disabled={!ready} data-login-send
+        >{sendLabel}</button
+      >
     </div>
   </form>
 </div>
 
 <style>
+  /* The card is centred by its margins, which give way when it is taller
+     than the pane: its top, naming who asks, can always be scrolled to. */
   .overlay {
     position: absolute;
     inset: 0;
     display: grid;
-    place-items: center;
     padding: var(--space-6);
     background: var(--backdrop);
     overflow: auto;
@@ -155,7 +186,6 @@
   /* The banner stays readable above the card, and the terminal behind
      scrolls (#134). */
   .overlay.below-banner {
-    align-items: end;
     background: transparent;
     pointer-events: none;
   }
@@ -171,6 +201,7 @@
   }
 
   .questions {
+    margin: auto;
     width: min(22rem, 100%);
     display: grid;
     gap: var(--space-3);
@@ -185,6 +216,18 @@
     font-size: var(--text-md);
     font-weight: var(--weight-semibold);
     overflow-wrap: anywhere;
+  }
+
+  .overlay.below-banner .questions {
+    margin: auto auto 0;
+  }
+
+  /* A server's card keeps the line naming it in view as it scrolls. */
+  h2[data-login-asker] {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--dialog);
   }
 
   /* The app's own questions (#345): a frame and a mark no server's words
@@ -209,6 +252,14 @@
     border-left: 3px solid var(--border-strong);
     background: var(--surface);
     border-radius: var(--radius-sm);
+    /* Marks that draw past the text stay inside the quote. */
+    overflow: hidden;
+  }
+
+  .device-label {
+    font-size: var(--text-xs);
+    color: var(--text);
+    overflow-wrap: anywhere;
   }
 
   .device-name {

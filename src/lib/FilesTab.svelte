@@ -2062,6 +2062,7 @@
         prompt={{
           ...LOGIN_PROMPT,
           name: `Log in to ${name}`,
+          sentTo: { host: name },
           instructions: phase.why ?? "",
         }}
         ready={true}

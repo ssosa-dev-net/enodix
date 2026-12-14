@@ -484,6 +484,9 @@ pub struct ServerQuirks {
     first_question: Mutex<Option<(String, bool)>>,
     /// The name and instructions of that question ([`Self::ask_first_titled`]).
     first_title: Mutex<Option<(String, String)>>,
+    /// How many times that question is asked in its one round
+    /// ([`Self::ask_first_times`]); 0 is once.
+    first_times: AtomicUsize,
     interactive_answers: Mutex<Vec<String>>,
     /// The group-exchange group sent whatever the client asks (none:
     /// russh's own choice), and the sizes the last client asked for.
@@ -541,6 +544,12 @@ impl ServerQuirks {
     pub fn ask_first_titled(&self, name: &str, instructions: &str, question: &str, echo: bool) {
         self.ask_first(question, echo);
         *self.first_title.lock().unwrap() = Some((name.to_owned(), instructions.to_owned()));
+    }
+
+    /// From now on, [`ASKED_USERNAME`]'s one round asks its question
+    /// `times` times over, as a device asking too much at once (#345).
+    pub fn ask_first_times(&self, times: usize) {
+        self.first_times.store(times, Ordering::SeqCst);
     }
 
     /// The answers [`ASKED_USERNAME`]'s question got, oldest first; taken.
@@ -2677,10 +2686,11 @@ impl Handler for ScriptedShell {
                     .unwrap()
                     .clone()
                     .unwrap_or_default();
+                let times = self.quirks.first_times.load(Ordering::SeqCst).max(1);
                 return Ok(Auth::Partial {
                     name: name.into(),
                     instructions: instructions.into(),
-                    prompts: vec![(question.into(), echo)].into(),
+                    prompts: vec![(question.into(), echo); times].into(),
                 });
             };
             let answers: Vec<String> = answers

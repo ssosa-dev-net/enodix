@@ -90,14 +90,23 @@ what to do with a passphrase that opens the key:
 With neither box ticked the passphrase is used once. A remembered passphrase
 that stops opening the key (you changed it) is asked for again.
 
-The card for the passphrase is marked **This app asks** and has an accented
-frame. A question the device (or a jump host) asks during its login never
-has that mark: its card starts with a line naming the host, such as
-"10.0.0.1 asks; your answer is sent to it.", and shows the device's own
-words quoted below it. A card that names a host sends your answer to that
-host, whatever its words say: a device can call its question "Key
-passphrase" or say the vault is locked, so never type a passphrase or the
-vault's password into it.
+The app's own questions are marked **This app asks** and have an accented
+frame: the key's passphrase (it opens the key on this computer and is never
+sent anywhere), the vault's master password when a terminal or the window
+asks for it (it stays on this computer), and the login the app asks for
+when a host has no stored one (the card says "Your answer is sent to
+<host>", and its button reads **Send to <host>**).
+
+A question the device (or a jump host) asks during its login never has that
+mark or frame. Its card starts with a line naming the host, such as
+"10.0.0.1 asks; your answer is sent to it.", which stays in view as the card
+scrolls; the device's own words are quoted below it, labels included, and
+the button reads **Send to 10.0.0.1**. Whatever the quoted words say, the
+answer goes to that host: a device can call its question "Key passphrase" or
+say the vault is locked, so never type a passphrase or the vault's password
+into a card that names a host as the one asking. The app shows at most a few
+lines of a device's instructions, and a device that asks more than 16
+questions in one round fails the login.
 
 Jobs cannot ask. A host whose key is encrypted with no stored passphrase is
 **skipped** in the pre-flight list with that reason, unless you gave the

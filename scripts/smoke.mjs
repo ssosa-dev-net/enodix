@@ -4657,6 +4657,8 @@ async function lockWhileRunning({ current, step }) {
   await type("\r");
   const paneCard = `${SHOWN_SESSION} [data-vault-unlock-card]`;
   await until("the master password asked in the pane", () => shown(paneCard));
+  if (!(await shown(`${paneCard}[data-app-question]`)))
+    fail("the master password card is not marked as the app's question");
   await giveMaster(paneCard);
   await until(
     "the reconnected session",
@@ -18293,6 +18295,12 @@ async function agentAndKeyboardInteractive({
     fail("the device's words are not quoted under the app's line");
   if (await exists(`${loginPrompt}[data-app-question]`))
     fail("the device's question is framed as the app's");
+  if (
+    (await text(`${loginPrompt} [data-login-send]`)).trim() !==
+      "Send to 127.0.0.1" ||
+    !(await exists(`${loginPrompt} [data-device-label]`))
+  )
+    fail("the device's question does not name the host at its fields");
   await screenshot("login-question");
   for (const control of ["[name=answer-0]", "button[type=submit]"])
     await reachable(evaluate, `${loginPrompt} ${control}`);

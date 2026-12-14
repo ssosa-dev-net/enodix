@@ -875,6 +875,12 @@ pub struct LoginPrompt {
     /// ([`device_text`] tidied), never to be shown as the app's. `None` for
     /// the app's own questions (a key's passphrase, the login it asks for).
     pub device: Option<AskingDevice>,
+    /// Where the answers go when they leave this computer (#345): the
+    /// server being logged in to, for its own questions and for the login
+    /// the app asks for it alike. `None` for a key's passphrase, which
+    /// never leaves.
+    #[serde(rename = "sentTo")]
+    pub sent_to: Option<AskingDevice>,
 }
 
 /// The server that wrote a login question (#345), named by the app: never
@@ -897,16 +903,38 @@ pub const MAX_DEVICE_INSTRUCTIONS: usize = 600;
 /// The longest text of one of a server's login questions.
 pub const MAX_DEVICE_QUESTION: usize = 120;
 
+/// The most lines a server's instructions are shown with ([`device_text`]):
+/// the card's first line, naming the host, stays in view above them.
+pub const MAX_DEVICE_LINES: usize = 8;
+/// The most questions a server may ask in one keyboard-interactive round
+/// (#345); a round with more fails the login, saying so.
+pub const MAX_DEVICE_QUESTIONS: usize = 16;
+/// The most combining marks kept on one character of a server's words: a
+/// run of them draws over the lines around it.
+const MAX_COMBINING_MARKS: usize = 2;
+
 /// `text` a server sent, as the user is shown it beside the app's own words
-/// (#345): line ends made `\n` and kept only when `lines`, every other
-/// control character dropped, and so is each character that shows as
-/// nothing or reorders the text around it ([`crate::platform::invisible`]);
-/// then cut to `max` characters, an ellipsis saying it was. Blanks are
-/// kept: the interface trims what it shows.
+/// (#345): every control character dropped (line ends kept as `\n` when
+/// `lines`, made blanks otherwise), and so is each character that shows as
+/// nothing or reorders the text around it ([`crate::platform::invisible`])
+/// and each combining mark past [`MAX_COMBINING_MARKS`] on one character.
+/// With `lines`, runs of blank lines become one, blank lines at either end
+/// go, and only [`MAX_DEVICE_LINES`] lines are kept. Then cut to `max`
+/// characters. A cut ends in an ellipsis. Blanks at either end of the
+/// text are kept: the interface trims what it shows.
 pub fn device_text(text: &str, max: usize, lines: bool) -> String {
     let mut kept = String::with_capacity(text.len().min(max * 4));
     let mut chars = text.chars().peekable();
+    let mut marks = 0;
     while let Some(c) = chars.next() {
+        if combining_mark(c) {
+            marks += 1;
+            if marks <= MAX_COMBINING_MARKS {
+                kept.push(c);
+            }
+            continue;
+        }
+        marks = 0;
         match c {
             '\r' if chars.peek() == Some(&'\n') => {}
             '\r' | '\n' if lines => kept.push('\n'),
@@ -915,13 +943,49 @@ pub fn device_text(text: &str, max: usize, lines: bool) -> String {
             c => kept.push(c),
         }
     }
-    if kept.chars().count() <= max {
+    let mut cut_lines = false;
+    if lines {
+        let mut shown: Vec<&str> = Vec::new();
+        for line in kept.split('\n') {
+            let blank = line.trim().is_empty();
+            if blank && shown.last().is_none_or(|last| last.trim().is_empty()) {
+                continue;
+            }
+            shown.push(if blank { "" } else { line });
+        }
+        while shown.last().is_some_and(|last| last.is_empty()) {
+            shown.pop();
+        }
+        if shown.len() > MAX_DEVICE_LINES {
+            shown.truncate(MAX_DEVICE_LINES);
+            while shown.last().is_some_and(|last| last.is_empty()) {
+                shown.pop();
+            }
+            cut_lines = true;
+        }
+        kept = shown.join("\n");
+    }
+    if kept.chars().count() <= max && !cut_lines {
         return kept;
     }
     let mut cut: String = kept.chars().take(max.saturating_sub(1)).collect();
     cut.truncate(cut.trim_end().len());
     cut.push('\u{2026}');
     cut
+}
+
+/// Whether `c` is a combining mark of the blocks that hold only them (the
+/// ones a run of marks to draw over other lines is made of).
+fn combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
 }
 
 /// The passphrase of an encrypted private key being asked for (#121).
@@ -3771,6 +3835,7 @@ impl Prompter {
             };
         }
         prompt.device = None;
+        prompt.sent_to = prompt.passphrase.is_none().then(|| self.asking());
         self.send(prompt).await
     }
 
@@ -3779,17 +3844,25 @@ impl Prompter {
     /// otherwise, and the prompt names the server, so that nothing it says
     /// can pass for the app's own question.
     async fn ask_for_device(&mut self, mut prompt: LoginPrompt) -> Option<Vec<String>> {
+        // The caller refuses a longer round before asking.
+        debug_assert!(prompt.questions.len() <= MAX_DEVICE_QUESTIONS);
         prompt.name = device_text(&prompt.name, MAX_DEVICE_NAME, false);
         prompt.instructions = device_text(&prompt.instructions, MAX_DEVICE_INSTRUCTIONS, true);
         for question in &mut prompt.questions {
             question.text = device_text(&question.text, MAX_DEVICE_QUESTION, false);
         }
         prompt.passphrase = None;
-        prompt.device = Some(AskingDevice {
+        prompt.device = Some(self.asking());
+        prompt.sent_to = Some(self.asking());
+        self.send(prompt).await
+    }
+
+    /// The server being logged in to, as the app names it.
+    fn asking(&self) -> AskingDevice {
+        AskingDevice {
             host: self.host.clone(),
             jump_host: self.jump_host.clone(),
-        });
-        self.send(prompt).await
+        }
     }
 
     async fn send(&mut self, mut prompt: LoginPrompt) -> Option<Vec<String>> {

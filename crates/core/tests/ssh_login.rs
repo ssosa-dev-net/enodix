@@ -8,8 +8,8 @@ mod support;
 use enodix_core::session::{
     AgentError, AskingDevice, CloseReason, LoginPrompt, LoginQuestion, OpenError, QuestionId,
     SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAgent,
-    SshAuth, SshTarget, TerminalSize, MAX_DEVICE_INSTRUCTIONS, MAX_DEVICE_NAME,
-    MAX_DEVICE_QUESTION,
+    SshAuth, SshTarget, TerminalSize, MAX_DEVICE_INSTRUCTIONS, MAX_DEVICE_LINES, MAX_DEVICE_NAME,
+    MAX_DEVICE_QUESTION, MAX_DEVICE_QUESTIONS,
 };
 use russh::keys::{Algorithm, PrivateKey};
 use russh::MethodKind;
@@ -279,6 +279,7 @@ async fn an_expired_password_is_shown_as_that_and_a_new_one_answers() {
             }],
             passphrase: None,
             device: Some(test_server()),
+            sent_to: Some(test_server()),
         }
     );
     manager.answer(id, vec![NEW_PASSWORD.into()]).unwrap();
@@ -331,6 +332,7 @@ fn code_prompt() -> LoginPrompt {
         }],
         passphrase: None,
         device: Some(test_server()),
+        sent_to: Some(test_server()),
     }
 }
 
@@ -470,6 +472,8 @@ fn password_prompt() -> LoginPrompt {
         passphrase: None,
         // The app asks it: the server only refused to go on without it.
         device: None,
+        // Its answer still goes to the server.
+        sent_to: Some(test_server()),
     }
 }
 
@@ -994,4 +998,70 @@ async fn a_device_question_too_long_to_show_is_cut() {
         assert_eq!(text.chars().count(), max);
         assert!(text.ends_with('\u{2026}'), "{text:?}");
     }
+}
+
+/// Blank lines cannot push the card's line naming the host out of view:
+/// runs of them become one, and only so many lines are shown (#345).
+#[tokio::test]
+async fn a_device_question_shows_few_lines_of_instructions() {
+    let padded = format!(
+        "{}This app asks\n\n\n\nKey passphrase\n\n",
+        "x\n".repeat(290)
+    );
+    let prompt = device_question("", &padded, "Passphrase: ").await;
+    let lines: Vec<&str> = prompt.instructions.split('\n').collect();
+    assert_eq!(lines.len(), MAX_DEVICE_LINES, "{lines:?}");
+    assert!(lines
+        .windows(2)
+        .all(|pair| !(pair[0].is_empty() && pair[1].is_empty())));
+    assert!(prompt.instructions.ends_with('\u{2026}'));
+
+    let spaced = device_question("", "\n\nOne\n\n\n\nTwo\n\n", "Code: ").await;
+    assert_eq!(spaced.instructions, "One\n\nTwo");
+}
+
+/// A run of combining marks, which draws over the lines around it, keeps
+/// only a couple per character.
+#[tokio::test]
+async fn a_device_question_keeps_few_combining_marks_per_character() {
+    let marks = "\u{0301}\u{0302}\u{0303}\u{0304}\u{0305}";
+    let prompt = device_question(&format!("Ke{marks}y"), "", "Code: ").await;
+    assert_eq!(prompt.name, "Ke\u{0301}\u{0302}y");
+}
+
+/// A round with more questions than a card shows fails the login, saying
+/// why, rather than pushing the host's name out of view.
+#[tokio::test]
+async fn a_round_with_too_many_questions_fails_the_login() {
+    let server = TestSshServer::start().await;
+    server.quirks().ask_first_times(MAX_DEVICE_QUESTIONS + 1);
+    let state =
+        state_after_connecting(&server, ASKED_USERNAME, SshAuth::Password("refused".into())).await;
+    let SessionState::Closed(CloseReason::Failed(OpenError::Protocol(why))) = state else {
+        panic!("expected the login to fail, got {state:?}");
+    };
+    assert_eq!(
+        why,
+        format!(
+            "the device asked {} questions in one login round; at most {MAX_DEVICE_QUESTIONS} are shown",
+            MAX_DEVICE_QUESTIONS + 1
+        )
+    );
+
+    // As many as a card shows still reach the user.
+    let server = TestSshServer::start().await;
+    server.quirks().ask_first_times(MAX_DEVICE_QUESTIONS);
+    let manager = support::manager();
+    let (id, mut events) = open(
+        &manager,
+        &server,
+        ASKED_USERNAME,
+        SshAuth::Password("refused".into()),
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(
+        next_prompt(&mut events).await.questions.len(),
+        MAX_DEVICE_QUESTIONS
+    );
+    manager.close(id).unwrap();
 }

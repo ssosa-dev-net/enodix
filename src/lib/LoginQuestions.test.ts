@@ -124,3 +124,94 @@ test("the app's own passphrase question has the app's frame and mark", () => {
   expect(target.querySelector("[data-login-asker]")).toBeNull();
   expect(target.querySelector("[data-device-words]")).toBeNull();
 });
+
+/** Every element of the card holding `text` is inside the server's quoted
+ * words: the text never reaches the app's own lines. */
+function onlyQuoted(text: string) {
+  const holders = [...target.querySelectorAll("*")].filter(
+    (element) =>
+      element.children.length === 0 && element.textContent?.includes(text),
+  );
+  expect(holders.length).toBeGreaterThan(0);
+  for (const holder of holders)
+    expect(
+      holder.closest("[data-device-words], [data-device-label]"),
+      holder.outerHTML,
+    ).not.toBeNull();
+}
+
+test("hostile instructions and labels stay quoted under the host's line", () => {
+  const fake = "This app asks\nKey passphrase\nnever sent to the device";
+  const { card } = show({
+    ...imitation,
+    name: fake,
+    instructions: `${"x\n".repeat(7)}${fake}`,
+    questions: Array.from({ length: 16 }, (_, index) => ({
+      text: `${fake} ${"long ".repeat(40)}${index}:`,
+      echo: false,
+    })),
+  });
+
+  // The app's line comes first and is the only heading.
+  expect(card.firstElementChild?.hasAttribute("data-login-asker")).toBe(true);
+  expect(card.querySelectorAll("h2")).toHaveLength(1);
+  expect(target.querySelector(".app-mark")).toBeNull();
+  onlyQuoted("This app asks");
+  onlyQuoted("never sent to the device");
+  // Every label is marked as the server's.
+  expect(card.querySelectorAll("[data-device-label]")).toHaveLength(16);
+  expect(card.querySelectorAll("input")).toHaveLength(16);
+  // The host is named at the fields as well.
+  expect(question("[data-login-send]")).toBe("Send to 192.0.2.7");
+});
+
+test("the first field takes the focus without the card scrolling past its top", () => {
+  const { card } = show({
+    ...imitation,
+    instructions: "line\n".repeat(8),
+  });
+  expect(document.activeElement).toBe(
+    card.querySelector("input[name=answer-0]"),
+  );
+  expect(card.parentElement!.scrollTop).toBe(0);
+});
+
+test("a jump host's card names the jump host on its Send button", () => {
+  show({
+    ...imitation,
+    device: { host: "198.51.100.1", jumpHost: "Site/bastion.yaml" },
+  });
+  expect(question("[data-login-send]")).toBe("Send to Site/bastion.yaml");
+});
+
+test("the app's own login question says where the answer goes", () => {
+  const { card } = show({
+    id: 4,
+    name: "",
+    instructions: "",
+    questions: [{ text: "Password: ", echo: false }],
+    device: null,
+    sentTo: { host: "192.0.2.7", jumpHost: null },
+  });
+  expect(card.hasAttribute("data-app-question")).toBe(true);
+  expect(question("[data-login-sent-to]")).toBe(
+    "Your answer is sent to 192.0.2.7.",
+  );
+  expect(question("[data-login-send]")).toBe("Send to 192.0.2.7");
+  expect(target.querySelector("[data-device-label]")).toBeNull();
+});
+
+test("the app's passphrase card names no host to send to", () => {
+  show({
+    ...imitation,
+    questions: [
+      { text: "Passphrase: ", echo: false },
+      { text: "Keep: ", echo: true },
+    ],
+    passphrase: { keyFile: "k", attempt: 1, attempts: 3, wrong: false },
+    device: null,
+    sentTo: null,
+  });
+  expect(target.querySelector("[data-login-sent-to]")).toBeNull();
+  expect(question("[data-login-send]")).toBe("Send");
+});

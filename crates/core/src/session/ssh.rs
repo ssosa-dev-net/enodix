@@ -1305,6 +1305,7 @@ async fn ask_passphrase(
                     wrong,
                 }),
                 device: None,
+                sent_to: None,
             })
             .await
             .ok_or_else(|| unusable("no passphrase was given".into()))?;
@@ -1557,6 +1558,7 @@ async fn ask_password(prompter: &mut Prompter) -> Result<String, OpenError> {
             }],
             passphrase: None,
             device: None,
+            sent_to: None,
         })
         .await
         .ok_or(OpenError::AuthenticationFailed)?;
@@ -1702,6 +1704,17 @@ async fn keyboard_interactive(
             {
                 vec![password.take().unwrap_or_default().to_owned()]
             }
+            // More than a card can show beside the line naming the host
+            // (#345): no device needs that many in one round.
+            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. }
+                if prompts.len() > super::MAX_DEVICE_QUESTIONS =>
+            {
+                return Err(OpenError::Protocol(format!(
+                    "the device asked {} questions in one login round; at most {} are shown",
+                    prompts.len(),
+                    super::MAX_DEVICE_QUESTIONS
+                )));
+            }
             KeyboardInteractiveAuthResponse::InfoRequest {
                 name,
                 instructions,
@@ -1721,6 +1734,7 @@ async fn keyboard_interactive(
                         .collect(),
                     passphrase: None,
                     device: None,
+                    sent_to: None,
                 };
                 prompter
                     .ask_for_device(prompt)
@@ -2598,6 +2612,7 @@ async fn ask_login(username: &str, prompter: &mut Prompter) -> Result<(String, S
             questions,
             passphrase: None,
             device: None,
+            sent_to: None,
         })
         .await
         .ok_or(OpenError::AuthenticationFailed)?;

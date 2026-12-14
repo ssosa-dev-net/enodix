@@ -212,6 +212,10 @@ export interface LoginPrompt {
    * under a line the app writes. `null` only for the app's own questions;
    * a prompt that does not say is shown as a server's. */
   device?: AskingDevice | null;
+  /** Where the answers go when they leave this computer (#345): the
+   * server, for its own questions and the login the app asks for it;
+   * `null` for a key's passphrase. */
+  sentTo?: AskingDevice | null;
 }
 
 /** The server that wrote a login question, as the app names it (#345). */
