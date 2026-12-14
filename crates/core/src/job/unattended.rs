@@ -34,13 +34,14 @@ use crate::configs::GitOutcome;
 use crate::credentials::Profiles;
 use crate::guard;
 use crate::inventory::{self, ExportError, Limit};
-use crate::session::SessionManager;
+use crate::session::{JumpHost, Keepalive, Proxy, SessionManager, SshAgent, SshAuth, SshTarget};
 use crate::workspace::{Environment, HostId, Workspace};
 
 use super::results::{ResultsError, RunStore};
 use super::{
-    check, plan, saved_job_problem, start, target_hosts, JobEvent, JobOptions, JobPlan, JobReport,
-    JobSettings, JobStep, JobTarget, PlanError, SkipReason, SkippedHost, StartError,
+    check, plan, saved_job_problem, start, target_hosts, Console, ConsoleTarget, JobEvent,
+    JobOptions, JobPlan, JobReport, JobSettings, JobStep, JobTarget, PlanError, SkipReason,
+    SkippedHost, StartError,
 };
 
 /// Why a run stopped by the user (Ctrl+C) was cancelled, as its kept run
@@ -272,9 +273,15 @@ impl JobPlan {
     /// (without secret-looking answers), and for each host that runs, in
     /// order, its id and address, every line as pre-flight shows it
     /// (secrets hidden), where a file goes or comes from and how an upload
-    /// is checked (the command, the path in place), its transport, serial
-    /// port, credential profile and username, every jump host and port on
-    /// its way, its error patterns and pager pattern; for a file job the
+    /// is checked (the command, the path in place), its transport, TLS or
+    /// clear, serial port and line parameters, credential profile and
+    /// username, every leg of its way (#362: the device's address and port
+    /// for SSH and telnet alike, each jump host's address, port, login
+    /// kind and timeout, the proxy or proxy command), the kind of login
+    /// (password, key file, agent; never the secret), legacy algorithms,
+    /// agent forwarding, the connect, keepalive, quiet and longest-command
+    /// timeouts, the patterns a telnet or serial login is answered at,
+    /// its error patterns and pager pattern; for a file job the
     /// file's name, size, modification time and pinned SHA-256
     /// ([`Self::pin_file`]). A SHA-256, in hex.
     /// A teammate's change to the snippet, the saved job, a host's
@@ -287,7 +294,9 @@ impl JobPlan {
             hash.update((text.len() as u64).to_le_bytes());
             hash.update(text.as_bytes());
         };
-        field("enodix review digest 1");
+        // 2 (#362): every leg of the way, TLS, the serial line, the proxy and
+        // the timeouts; an approval of a version 1 digest no longer matches.
+        field("enodix review digest 2");
         let step = crate::workspace::without_secret_answers(&self.step);
         field(&serde_json::to_string(&step).expect("a step serialises"));
         if let Some(file) = &self.file {
@@ -317,6 +326,7 @@ impl JobPlan {
             field(&serde_json::to_string(&host.verification).expect("it serialises"));
             // How it is reached and logged in to.
             field(&format!("{:?}", host.protocol));
+            field(if host.tls { "tls" } else { "clear" });
             field(host.serial_port.as_deref().unwrap_or("\0none"));
             field(host.work.profile.as_deref().unwrap_or("\0none"));
             let username = host
@@ -330,6 +340,25 @@ impl JobPlan {
                 field(place.jump_host.as_deref().unwrap_or("\0device"));
                 field(&place.host);
                 field(&place.port.to_string());
+            }
+            // Every leg of the way exactly as the session opens it (#362):
+            // the device's port and TLS for telnet, the serial line, the
+            // proxy, the logins (never their secrets) and the timeouts.
+            match &host.work.target {
+                Some(target) => ssh_target_fields(target, &mut field),
+                None => field("\0no ssh"),
+            }
+            match &host.work.console {
+                Some(console) => console_fields(console, &mut field),
+                None => field("\0no console"),
+            }
+            match &host.timeouts {
+                Some(timeouts) => {
+                    field("\0timeouts");
+                    field(&timeouts.quiet.seconds.to_string());
+                    field(&timeouts.longest.seconds.to_string());
+                }
+                None => field("\0no timeouts"),
             }
             field(host.work.error_patterns.as_deref().unwrap_or("\0none"));
             field(host.work.pace.pager.as_deref().unwrap_or("\0none"));
@@ -345,6 +374,162 @@ impl JobPlan {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+}
+
+/// What [`JobPlan::review_digest`] takes of an SSH target: where the
+/// device is and every jump host and the proxy on the way, how each logs
+/// in (the kind of login, the key file or agent, never a secret), the
+/// legacy algorithms, agent forwarding and the timeouts.
+fn ssh_target_fields(target: &SshTarget, field: &mut impl FnMut(&str)) {
+    field("\0ssh");
+    field(&target.host);
+    field(&target.port.to_string());
+    field(&target.username);
+    auth_fields(&target.auth, field);
+    field(bool_text(target.legacy_crypto));
+    field(bool_text(target.agent_forwarding));
+    field(&target.connect_timeout.as_millis().to_string());
+    field(&match target.keepalive {
+        Keepalive::PerConnectTimeout => "per connect timeout".to_string(),
+        Keepalive::Off => "off".to_string(),
+        Keepalive::Every(every) => every.as_millis().to_string(),
+    });
+    field(&target.keepalive_max.to_string());
+    jump_host_fields(&target.jump_hosts, field);
+    proxy_fields(target.proxy.as_ref(), field);
+}
+
+/// What [`JobPlan::review_digest`] takes of a telnet or serial console:
+/// the telnet device's address, port, TLS (and the authorities it
+/// trusts), line options, jump hosts and proxy, or the serial port and its
+/// line parameters; the login it answers (profile, username, the patterns
+/// it answers at, never the password) and the line that logs out.
+fn console_fields(console: &Console, field: &mut impl FnMut(&str)) {
+    match &console.target {
+        ConsoleTarget::Telnet(telnet) => {
+            field("\0telnet");
+            field(&telnet.host);
+            field(&telnet.port.to_string());
+            field(&telnet.connect_timeout.as_millis().to_string());
+            match &telnet.tls {
+                Some(tls) => {
+                    field("tls");
+                    let ca = tls.ca_file.as_ref().map(|path| path.to_string_lossy());
+                    field(ca.as_deref().unwrap_or("\0system authorities"));
+                }
+                None => field("clear"),
+            }
+            field(&format!("{:?}", telnet.line.enter_sends));
+            field(&format!("{:?}", telnet.line.local_echo));
+            jump_host_fields(&telnet.jump_hosts, field);
+            proxy_fields(telnet.proxy.as_ref(), field);
+        }
+        ConsoleTarget::Serial(serial) => {
+            let line = &serial.parameters;
+            field("\0serial");
+            field(&serial.port);
+            field(&line.baud_rate.to_string());
+            field(&line.data_bits.to_string());
+            field(&format!("{:?}", line.parity));
+            field(&line.stop_bits.to_string());
+            field(&format!("{:?}", line.flow_control));
+        }
+    }
+    match console.origin.login_answers() {
+        Some(answers) => {
+            field("\0answers");
+            field(&answers.profile);
+            field(&answers.username);
+            let patterns = &answers.patterns;
+            field(&patterns.username);
+            field(&patterns.password);
+            field(&patterns.prompt);
+            field(patterns.privilege_command.as_deref().unwrap_or("\0none"));
+            field(patterns.privilege_prompt.as_deref().unwrap_or("\0none"));
+        }
+        None => field("\0no answers"),
+    }
+    field(console.logout.as_deref().unwrap_or("\0none"));
+}
+
+fn jump_host_fields(jump_hosts: &[JumpHost], field: &mut impl FnMut(&str)) {
+    for jump in jump_hosts {
+        field("\0jump");
+        field(&jump.name);
+        field(&jump.host);
+        field(&jump.port.to_string());
+        field(&jump.username);
+        auth_fields(&jump.auth, field);
+        field(bool_text(jump.legacy_crypto));
+        field(&jump.connect_timeout.as_millis().to_string());
+    }
+    field("\0jumps end");
+}
+
+/// The kind of login and what it names (a key file, an agent, a key in
+/// it), never a password or passphrase.
+fn auth_fields(auth: &SshAuth, field: &mut impl FnMut(&str)) {
+    let agent_text = |agent: &SshAgent| match agent {
+        SshAgent::System => "system".to_string(),
+        SshAgent::At(path) => format!("at {}", path.to_string_lossy()),
+        SshAgent::Pageant => "pageant".to_string(),
+    };
+    match auth {
+        SshAuth::Password(_) => field("password"),
+        SshAuth::PrivateKey { key_file, .. } => {
+            field("key");
+            field(&key_file.to_string_lossy());
+        }
+        SshAuth::Agent(agent) => {
+            field("agent");
+            field(&agent_text(agent));
+        }
+        SshAuth::AgentKey(agent, choice) => {
+            field("agent key");
+            field(&agent_text(agent));
+            field(&choice.key);
+            field(bool_text(choice.only));
+        }
+        SshAuth::Prompt => field("prompt"),
+    }
+}
+
+/// The proxy the first hop goes through: its kind, address, port and the
+/// login's secret name and username (never its password), or the proxy
+/// command's program and arguments.
+fn proxy_fields(proxy: Option<&Proxy>, field: &mut impl FnMut(&str)) {
+    match proxy {
+        None => field("\0direct"),
+        Some(Proxy::Server { address, login }) => {
+            field("\0proxy");
+            field(address.kind.scheme());
+            field(&address.host);
+            field(&address.port.to_string());
+            match login {
+                Some(login) => {
+                    field(&login.secret);
+                    field(&login.username);
+                }
+                None => field("\0no login"),
+            }
+        }
+        Some(Proxy::Command(command)) => {
+            field("\0proxy command");
+            field(&command.spec.program);
+            for arg in &command.spec.args {
+                field(arg);
+            }
+            field("\0args end");
+        }
+    }
+}
+
+fn bool_text(value: bool) -> &'static str {
+    if value {
+        "yes"
+    } else {
+        "no"
     }
 }
 
