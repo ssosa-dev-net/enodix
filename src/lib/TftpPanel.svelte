@@ -8,6 +8,7 @@
     ENDED_TEXT,
     followTftp,
     listening,
+    notAnsweredText,
     outcomeText,
     refreshTftp,
     startTftp,
@@ -15,6 +16,7 @@
     tftp,
     tftpOffer,
     timeLeft,
+    typedAddresses,
     type TftpOffer,
   } from "./tftp.svelte";
 
@@ -31,6 +33,7 @@
   let minutes = $state("30");
   let allowWrite = $state(false);
   let anyAddress = $state(false);
+  let also = $state("");
   let error = $state<string | null>(null);
   let busy = $state(false);
   let now = $state(Date.now());
@@ -55,6 +58,12 @@
   const running = $derived(listening(tftp.status) ? tftp.status : null);
   const last = $derived(tftp.status);
   const loopbackChosen = $derived(address === "127.0.0.1" || address === "::1");
+  const answered = $derived(
+    (offer?.devices ?? []).filter((device) => device.reach.kind === "direct"),
+  );
+  const notAnswered = $derived(
+    (offer?.devices ?? []).filter((device) => device.reach.kind !== "direct"),
+  );
 
   async function browse() {
     const picked = await open({
@@ -96,6 +105,7 @@
         minutes: chosenMinutes,
         allowWrite,
         anyAddress,
+        also: anyAddress ? [] : typedAddresses(also),
       });
     } catch (reason) {
       error = String(reason);
@@ -161,10 +171,11 @@
           {#if running.peers === null}
             Answers any address that reaches it.
           {:else if running.peers.length === 0}
-            Answers the devices of open sessions: none open now, so no one.
+            Answers the devices of open sessions reached straight: none now, so
+            no one.
           {:else}
             Answers only {running.peers.join(", ")}{running.peersFollowSessions
-              ? " (the devices of open sessions)"
+              ? " (the devices of open sessions reached straight, and the addresses typed)"
               : ""}.
           {/if}
         </p>
@@ -261,13 +272,43 @@
         </label>
         {#if !anyAddress}
           <p class="note" data-tftp-devices>
-            {#if offer && offer.devices.length > 0}
-              Answers {offer.devices.join(", ")}, and any device whose session
-              opens while it runs.
+            {#if answered.length > 0}
+              Answers {answered
+                .map((device) =>
+                  device.reach.kind === "direct" &&
+                  device.reach.address !== device.host
+                    ? `${device.host} (${device.reach.address})`
+                    : device.host,
+                )
+                .join(", ")}, at the address this computer is connected to, and
+              any device reached straight whose session opens while it runs.
             {:else}
-              No session to a device is open: it answers no one until one opens.
+              No session reaches a device straight: it answers only the
+              addresses typed below.
             {/if}
           </p>
+          {#if notAnswered.length > 0}
+            <p class="note" data-tftp-not-answered>
+              Not answered by themselves, as the address they send from is not
+              known here: {notAnswered
+                .map(
+                  (device) =>
+                    `${device.host} (${notAnsweredText(device.reach)})`,
+                )
+                .join(", ")}. Type the address the device sends from to answer
+              it.
+            </p>
+          {/if}
+          <label>
+            Also answer these addresses
+            <input
+              name="tftp-also"
+              placeholder="192.0.2.1, 2001:db8::1"
+              bind:value={also}
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </label>
         {/if}
         <label class="tick">
           <input

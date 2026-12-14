@@ -57,7 +57,9 @@ const OFFER: TftpOffer = {
     { address: "127.0.0.1", interface: "Loopback", facesADevice: false },
   ],
   suggested: "192.0.2.10",
-  devices: ["192.0.2.1"],
+  devices: [
+    { host: "192.0.2.1", reach: { kind: "direct", address: "192.0.2.1" } },
+  ],
   port: 69,
   minutes: 30,
   maxMinutes: 120,
@@ -162,6 +164,7 @@ test("the panel offers the address facing a device and starts for the open sessi
     minutes: 30,
     allowWrite: false,
     anyAddress: false,
+    also: [],
   });
   expect(target.querySelector("[data-tftp-form]")).toBeNull();
   expect(
@@ -171,6 +174,45 @@ test("the panel offers the address facing a device and starts for the open sessi
   expect(target.querySelector("[data-tftp-peers]")?.textContent).toContain(
     "192.0.2.1",
   );
+});
+
+test("a device reached through a jump host or a proxy is said not answered, and a typed address is sent (#352)", async () => {
+  const shell = fakeShell();
+  shell.answer("tftp_offer", () => ({
+    ...OFFER,
+    devices: [
+      { host: "r1", reach: { kind: "direct", address: "192.0.2.1" } },
+      { host: "10.9.9.9", reach: { kind: "jumpHost" } },
+      { host: "far.example", reach: { kind: "proxy" } },
+    ],
+  }));
+  shell.answer("tftp_start", () => running());
+  shown = mount(TftpPanel, { target, props: { onclose: () => {} } });
+  await settle();
+
+  const devices = target
+    .querySelector("[data-tftp-devices]")
+    ?.textContent?.replace(/\s+/g, " ");
+  expect(devices).toContain("r1 (192.0.2.1)");
+  expect(devices).not.toContain("10.9.9.9");
+  const not = target
+    .querySelector("[data-tftp-not-answered]")
+    ?.textContent?.replace(/\s+/g, " ");
+  expect(not).toContain("10.9.9.9 (through a jump host)");
+  expect(not).toContain("far.example (through a proxy)");
+
+  const folder = target.querySelector<HTMLInputElement>("[name=tftp-folder]")!;
+  folder.value = "C:\\images";
+  folder.dispatchEvent(new Event("input"));
+  const also = target.querySelector<HTMLInputElement>("[name=tftp-also]")!;
+  also.value = " 10.9.9.9,  2001:db8::1 ";
+  also.dispatchEvent(new Event("input"));
+  target.querySelector<HTMLButtonElement>("[data-tftp-start]")!.click();
+  await settle();
+  expect(shell.called("tftp_start")[0].args).toMatchObject({
+    anyAddress: false,
+    also: ["10.9.9.9", "2001:db8::1"],
+  });
 });
 
 test("the panel refuses a time limit past the longest and warns of loopback", async () => {

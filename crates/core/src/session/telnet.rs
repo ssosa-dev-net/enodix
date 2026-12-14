@@ -45,6 +45,7 @@
 //!   notices only a link that drops packets (no acknowledgement comes),
 //!   and only while the session is reading.
 
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -138,10 +139,11 @@ pub(super) async fn run(
         connected = connect(&target, &known_hosts, &approvals, prompter, asker) => connected,
         () = link.close_requested(&replies) => return CloseReason::ClosedLocally,
     };
-    let (mut reader, writer, jumps) = match connected {
+    let (mut reader, writer, jumps, address) = match connected {
         Ok(connected) => connected,
         Err(error) => return CloseReason::Failed(error),
     };
+    link.reached(address);
 
     // Input is written by its own task, so reading goes on while the
     // device is slow to take input, and the other way round.
@@ -329,14 +331,16 @@ pub(super) async fn run(
 /// Opens the connection to the device: directly, or through the jump hosts
 /// (whose host keys and logins are checked and asked as for SSH), the last
 /// of which opens it; over TLS if the target says so ([`tls`]). The jump
-/// connections are kept while it is in use.
+/// connections are kept while it is in use. Also the address the device's
+/// socket is connected to, when this computer connects straight to it
+/// (#352).
 async fn connect(
     target: &TelnetTarget,
     known_hosts: &KnownHosts,
     approvals: &crate::approvals::Approvals,
     prompter: super::Prompter,
     asker: super::HostKeyAsker,
-) -> Result<(Reader, Writer, Option<JumpConnections>), OpenError> {
+) -> Result<(Reader, Writer, Option<JumpConnections>, Option<IpAddr>), OpenError> {
     let asker = Arc::new(tokio::sync::Mutex::new(asker));
     let jumps = if target.jump_hosts.is_empty() {
         None
@@ -353,8 +357,9 @@ async fn connect(
         )
     };
     let Some(options) = &target.tls else {
-        let (reader, writer) = tokio::io::split(open(target, jumps.as_ref(), &asker).await?);
-        return Ok((Box::new(reader), Box::new(writer), jumps));
+        let (stream, address) = open(target, jumps.as_ref(), &asker).await?;
+        let (reader, writer) = tokio::io::split(stream);
+        return Ok((Box::new(reader), Box::new(writer), jumps, address));
     };
     let trust = tls::Trust::of(
         options,
@@ -365,7 +370,7 @@ async fn connect(
         &asker,
     )
     .await?;
-    let stream = open(target, jumps.as_ref(), &asker).await?;
+    let (stream, address) = open(target, jumps.as_ref(), &asker).await?;
     let question = match tls::handshake(
         stream,
         &target.host,
@@ -376,7 +381,7 @@ async fn connect(
     )
     .await
     {
-        Ok(stream) => return Ok(split(stream, jumps)),
+        Ok(stream) => return Ok(split(stream, jumps, address)),
         Err(tls::Failure::Failed(error)) => return Err(error),
         Err(tls::Failure::Untrusted(question)) => question,
     };
@@ -393,7 +398,7 @@ async fn connect(
     }
     // The refused handshake ended that connection: a new one, accepting
     // exactly the certificate the user saw.
-    let stream = open(target, jumps.as_ref(), &asker).await?;
+    let (stream, address) = open(target, jumps.as_ref(), &asker).await?;
     match tls::handshake(
         stream,
         &target.host,
@@ -404,7 +409,7 @@ async fn connect(
     )
     .await
     {
-        Ok(stream) => Ok(split(stream, jumps)),
+        Ok(stream) => Ok(split(stream, jumps, address)),
         Err(tls::Failure::Failed(error)) => Err(error),
         Err(tls::Failure::Untrusted(again)) => Err(OpenError::Tls(format!(
             "the device presented another certificate ({}) when connected again than the one \
@@ -414,23 +419,26 @@ async fn connect(
     }
 }
 
-/// The TLS connection's two halves, with the jump connections it uses.
+/// The TLS connection's two halves, with the jump connections it uses and
+/// the device's address.
 fn split(
     stream: tls::TlsStream,
     jumps: Option<JumpConnections>,
-) -> (Reader, Writer, Option<JumpConnections>) {
+    address: Option<IpAddr>,
+) -> (Reader, Writer, Option<JumpConnections>, Option<IpAddr>) {
     let (reader, writer) = tokio::io::split(stream);
-    (Box::new(reader), Box::new(writer), jumps)
+    (Box::new(reader), Box::new(writer), jumps, address)
 }
 
 /// A byte stream to the device: a TCP connection (through the proxy, if
 /// any), a proxy command's (asked about through `asker`), or the channel
-/// the last of `jumps` opens to it.
+/// the last of `jumps` opens to it; with the address its socket is
+/// connected to when that goes straight to the device (#352).
 async fn open(
     target: &TelnetTarget,
     jumps: Option<&JumpConnections>,
     asker: &tls::SharedAsker,
-) -> Result<tls::BoxedStream, OpenError> {
+) -> Result<(tls::BoxedStream, Option<IpAddr>), OpenError> {
     let Some(jumps) = jumps else {
         let carried = super::proxy::open(
             target.proxy.as_ref(),
@@ -446,12 +454,13 @@ async fn open(
             // For a link that drops packets, if the probe cannot be used.
             let _ = tcp::keep_alive(socket, target.connect_timeout);
         }
-        return Ok(carried.boxed());
+        let address = carried.device_address(target.proxy.as_ref());
+        return Ok((carried.boxed(), address));
     };
     let channel = jumps
         .forward(&target.host, target.port, target.connect_timeout)
         .await?;
-    Ok(Box::new(channel.into_stream()))
+    Ok((Box::new(channel.into_stream()), None))
 }
 
 /// How long the end of a forwarded channel waits for a jump connection to

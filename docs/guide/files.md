@@ -546,11 +546,16 @@ palette (Ctrl+K) opens its panel:
   device never reaches it.
 - **Port**: 69, TFTP's own, unless you change it.
 - **Minutes**: how long it listens, 30 unless you change it, at most 120.
-  It stops by itself then.
+  It stops by itself then, and also if the computer sleeps.
 - **Answer any address**: off by default. Off, it answers only the
-  devices of the sessions open in the app (SSH, telnet, raw TCP, system
-  ssh), and a device whose session opens while it runs; a closed
-  session's device is no longer answered. Any other address gets no reply
+  devices of the SSH, telnet and raw TCP sessions open in the app that
+  this computer connects to straight, at the address the connection is
+  connected to, and a device whose session opens while it runs; a closed
+  session's device is no longer answered. A session through a jump host,
+  a proxy or the system's ssh client answers nothing by itself: the panel
+  lists it as not answered, as the address the device sends from is not
+  known here. Type that address under **Also answer these addresses**
+  (IP addresses, separated by commas). Any other address gets no reply
   at all.
 - **Let devices send files**: off by default, so it is read only. On, a
   device can send a file into the folder (or a folder in it that exists);

@@ -42,19 +42,6 @@ pub fn address_facing(device: IpAddr) -> Option<IpAddr> {
     (!local.is_unspecified()).then_some(local)
 }
 
-/// The addresses `host` (an address or a name) stands for; none if it
-/// does not resolve.
-pub async fn resolve_host(host: &str) -> Vec<IpAddr> {
-    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if let Ok(address) = host.parse::<IpAddr>() {
-        return vec![address];
-    }
-    match tokio::net::lookup_host((host, 0)).await {
-        Ok(found) => found.map(|socket| socket.ip()).collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
 fn is_ipv6_link_local(address: IpAddr) -> bool {
     match address {
         IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,

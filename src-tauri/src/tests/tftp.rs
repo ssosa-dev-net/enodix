@@ -103,6 +103,43 @@ fn a_server_limited_to_the_open_sessions_answers_no_one_without_them() {
     app.call("tftp_stop", json!({}));
 }
 
+/// An address the user typed is answered beside the open sessions'
+/// devices (#352); a name, which would be looked up here, is refused.
+#[test]
+fn a_typed_address_is_answered_and_a_name_refused() {
+    let app = TestApp::start();
+    let folder = TempDir::new().unwrap();
+    std::fs::write(folder.path().join("r1.cfg"), b"hostname r1\n").unwrap();
+    let start = |also: serde_json::Value| {
+        app.invoke(
+            "tftp_start",
+            json!({
+                "folder": folder.path(),
+                "address": "127.0.0.1",
+                "port": 0,
+                "minutes": 1,
+                "allowWrite": false,
+                "anyAddress": false,
+                "also": also,
+            }),
+        )
+    };
+    let refused = start(json!(["router.example"])).unwrap_err().to_string();
+    assert!(
+        refused.contains("router.example is not an IP address"),
+        "{refused}"
+    );
+
+    let status = start(json!([" 127.0.0.1 ", ""])).unwrap();
+    assert_eq!(status["peers"], json!(["127.0.0.1"]));
+    let address: std::net::SocketAddr = status["address"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        block_on(tftp::get(address, "r1.cfg")).unwrap(),
+        b"hostname r1\n"
+    );
+    app.call("tftp_stop", json!({}));
+}
+
 #[test]
 fn two_starts_at_once_give_one_server() {
     let app = TestApp::start();
