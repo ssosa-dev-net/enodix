@@ -463,3 +463,69 @@ async fn the_default_is_three_over_sftp_and_one_over_scp() {
     scp.connect(HOST, Link::from(files_at(&server).await));
     assert_eq!(scp.parallel(HOST), 1);
 }
+
+/// SCP connections whose first attempt panics, as a fault in the code
+/// handling a device's bytes would; the later ones connect.
+struct PanicsOnce {
+    inner: Files,
+    calls: AtomicUsize,
+}
+
+impl Connect for PanicsOnce {
+    fn connect(&self) -> Connecting<'_> {
+        Box::pin(async move {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("a fault on the device's bytes");
+            }
+            match &self.inner {
+                Files::Scp(scp) => Connect::connect(scp).await,
+                Files::Sftp { .. } => unreachable!("an SCP-only server"),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_transfer_that_panics_fails_with_a_reason_and_the_hosts_queue_goes_on() {
+    let server = TestSshServer::start().await;
+    let remote = TempDir::new().unwrap();
+    server.serve_scp(remote.path());
+    let transfers = Transfers::new();
+    transfers.connect(
+        HOST,
+        Link::scp(PanicsOnce {
+            inner: files_at(&server).await,
+            calls: AtomicUsize::new(0),
+        }),
+    );
+    // SCP's one at a time: the second waits behind the one that panics.
+    assert_eq!(transfers.parallel(HOST), 1);
+    let local = TempDir::new().unwrap();
+    let (_, first) = transfers.add(
+        HOST,
+        Transfer::upload(local_file(&local, "a.bin", b"a"), "/a.bin"),
+    );
+    let (_, second) = transfers.add(
+        HOST,
+        Transfer::upload(local_file(&local, "b.bin", b"b"), "/b.bin"),
+    );
+
+    match tokio::time::timeout(WAIT, first.outcome()).await.unwrap() {
+        Outcome::Failed { error, partial } => {
+            let said = format!("{error}; {partial}");
+            assert!(said.contains("fault in the app"), "{said}");
+            assert!(said.contains("a fault on the device's bytes"), "{said}");
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    all_done(vec![second]).await;
+    assert_eq!(fs::read(remote.path().join("b.bin")).unwrap(), b"b");
+    assert!(!transfers.busy(HOST), "nothing left running");
+
+    // And later ones still run.
+    let (_, third) = transfers.add(
+        HOST,
+        Transfer::upload(local_file(&local, "c.bin", b"c"), "/c.bin"),
+    );
+    all_done(vec![third]).await;
+}
