@@ -161,7 +161,7 @@ jobs:
               control=$(manifest_path Microsoft.WindowsTerminal)
               control_code=$(answer "$control") || true
               if [ "$control_code" != 200 ]; then
-                echo "winget-pkgs answered $control_code for $control, which is surely there: the path rule or the repository has changed, so the 404 for $path says nothing"
+                echo "winget-pkgs answered ${control_code:-nothing} for $control, a package that is surely there, so the 404 for $path cannot be trusted (a refused request or rate limit, a changed path rule or a moved repository): fix that, or run the job again"
                 exit 1
               fi
               echo "exists=false" >> "$GITHUB_OUTPUT"

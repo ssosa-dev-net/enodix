@@ -1358,6 +1358,50 @@ fn broken_ansible_yaml_with_a_bracketed_line_is_still_a_yaml_error() {
 }
 
 #[test]
+fn ini_lines_that_only_look_like_yaml_are_still_ini() {
+    let (_temp, _root, ws) = workspace();
+    for (text, hosts) in [
+        // A bracketed IPv6 host with a port is a host line, not a flow list.
+        (
+            "[routers]\n[2001:db8::1]:22 ansible_user=x\nr2 ansible_host=10.0.0.2\n",
+            &["[2001:db8::1]:22", "r2"][..],
+        ),
+        // A comment with a colon in it is a comment, as Ansible reads it.
+        ("r1   # site: lab\n", &["r1"][..]),
+        ("[web]\nw1\n[all:children]\nweb  # note: x\n", &["w1"][..]),
+        // A comment right after a section header, or after a tab.
+        ("[web]# c\nw1\n[db]\t# c\nd1\n", &["w1", "d1"][..]),
+    ] {
+        let inventory = NornirInventory::parse_ansible(text)
+            .unwrap_or_else(|error| panic!("{text:?}: {error}"));
+        let preview = NornirImport {
+            inventory,
+            target: "Empty".into(),
+            group_folders: None,
+        }
+        .preview(&ws)
+        .unwrap();
+        let names: Vec<&str> = preview.hosts.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, hosts, "{text:?}");
+    }
+    // The headers with a comment right after them are groups.
+    let inventory = NornirInventory::parse_ansible("[web]# c\nw1\n[db]\t# c\nd1\n").unwrap();
+    let preview = NornirImport {
+        inventory,
+        target: "Empty".into(),
+        group_folders: None,
+    }
+    .preview(&ws)
+    .unwrap();
+    let tags: Vec<Vec<String>> = preview
+        .hosts
+        .iter()
+        .map(|host| host.host.as_ref().unwrap().tags.clone())
+        .collect();
+    assert_eq!(tags, [vec!["web".to_string()], vec!["db".to_string()]]);
+}
+
+#[test]
 fn a_top_level_yaml_list_is_refused_with_what_the_file_should_be() {
     for text in ["- r1\n- r2\n", "- name: r1\n  ansible_host: 10.0.0.1\n"] {
         let error = NornirInventory::parse_ansible(text).unwrap_err();
