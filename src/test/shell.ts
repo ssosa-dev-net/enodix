@@ -175,7 +175,20 @@ export function opened(id: number) {
  * takes none for `CARD_HOLD_MS` after it appears), then lets the page
  * catch up. */
 export async function pastCardHold() {
-  await new Promise<void>((resolve) => setTimeout(resolve, CARD_HOLD_MS));
+  // The card's hold starts when it mounts, which may be after this is
+  // called: wait for the cards on the page to say they are no longer held,
+  // not for a fixed time.
+  await settle();
+  const giveUp = performance.now() + 10 * CARD_HOLD_MS;
+  const card = "[data-host-key], [data-agent-question], [data-remote-question]";
+  while (
+    !document.querySelector(card) ||
+    document.querySelector("[data-card-held]")
+  ) {
+    if (performance.now() > giveUp)
+      throw new Error("a question card stayed held");
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  }
   await settle();
 }
 
