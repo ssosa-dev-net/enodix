@@ -1571,6 +1571,7 @@ backup_keep_versions: 2
     let ws = id(&workspace).to_string();
     let keep = |value| RetentionKey {
         workspace: ws.clone(),
+        host: "Site/r1.yaml".into(),
         kind: RetentionKind::BackupVersions,
         value,
     };
@@ -1763,14 +1764,21 @@ fn a_host_lists_the_retentions_it_asks_for_until_they_are_approved() {
         asks[0].question
     );
 
-    retention::approve(&workspace, RetentionKind::BackupVersions, 2, &approvals).unwrap();
-    retention::approve(&workspace, RetentionKind::LogDays, 3, &approvals).unwrap();
+    retention::approve(
+        &workspace,
+        &r1,
+        RetentionKind::BackupVersions,
+        2,
+        &approvals,
+    )
+    .unwrap();
+    retention::approve(&workspace, &r1, RetentionKind::LogDays, 3, &approvals).unwrap();
     let left: Vec<_> = retention::asks(&workspace, &r1, &approvals, &configs, &logs)
         .into_iter()
         .map(|ask| ask.kind)
         .collect();
     assert_eq!(left, [RetentionKind::BackupDays]);
-    // r2 keeps all its versions: only the days are asked.
+    // r2 keeps all its versions; r1's approvals are not its own.
     let r2: Vec<_> = retention::asks(
         &workspace,
         &HostId::new("Site/r2.yaml"),
@@ -1781,5 +1789,135 @@ fn a_host_lists_the_retentions_it_asks_for_until_they_are_approved() {
     .into_iter()
     .map(|ask| ask.kind)
     .collect();
-    assert_eq!(r2, [RetentionKind::BackupDays]);
+    assert_eq!(r2, [RetentionKind::BackupDays, RetentionKind::LogDays]);
+}
+
+/// A retention approved on one host (#357) does not reach another host
+/// that a later change of a folder gives the same value: that host asks for
+/// itself, with its own count, and its backups delete nothing meanwhile.
+#[test]
+fn a_retention_approved_on_one_host_does_not_cover_another_a_folder_reaches() {
+    let temp = TempDir::new().unwrap();
+    let workspace = workspace(
+        &temp,
+        &[
+            (
+                "Site/r1.yaml",
+                "address: 10.0.0.1\nbackup_keep_versions: 3\n".into(),
+            ),
+            ("Site/r2.yaml", "address: 10.0.0.2\n".into()),
+        ],
+    );
+    let ws = id(&workspace).to_string();
+    let (r1, r2) = (HostId::new("Site/r1.yaml"), HostId::new("Site/r2.yaml"));
+    let configs = ConfigStore::new(temp.path().join("configs"));
+    for n in 0..6 {
+        configs
+            .save(&ws, &r2, &format!("hostname r2-{n}\n"), None)
+            .unwrap();
+    }
+    let logs = enodix_core::logging::LogFolder::new(temp.path().join("logs"));
+    let approvals = enodix_core::approvals::Approvals::in_memory();
+    // r1 is near empty: nothing would go; the user allows it there.
+    let asks = retention::asks(&workspace, &r1, &approvals, &configs, &logs);
+    assert_eq!(asks[0].would_delete, 0);
+    retention::approve(
+        &workspace,
+        &r1,
+        RetentionKind::BackupVersions,
+        3,
+        &approvals,
+    )
+    .unwrap();
+    assert!(retention::asks(&workspace, &r1, &approvals, &configs, &logs).is_empty());
+
+    // A pull sets 3 on the folder: r2 now resolves to it and asks itself.
+    fs::write(
+        workspace.root().join("Site/_folder.yaml"),
+        "backup_keep_versions: 3\n",
+    )
+    .unwrap();
+    let workspace = Workspace::open(workspace.root()).unwrap();
+    let asks = retention::asks(&workspace, &r2, &approvals, &configs, &logs);
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    assert_eq!(
+        (
+            asks[0].kind,
+            asks[0].value,
+            asks[0].would_delete,
+            asks[0].held
+        ),
+        (RetentionKind::BackupVersions, 3, 3, false)
+    );
+    // Its backups delete nothing until then.
+    let allowed = approvals.allowed_retention(&ws, r2.as_str(), Retention::from_settings(3, 0));
+    assert!(allowed.keeps_everything());
+}
+
+/// A long history (#357): an approved deleting by age that would remove
+/// more than half at once is held on every pass; the host's settings ask
+/// once more with the exact count, and a yes to that count deletes them.
+#[test]
+fn a_held_deleting_by_age_is_asked_once_more_and_goes_after_the_yes() {
+    let temp = TempDir::new().unwrap();
+    let workspace = workspace(
+        &temp,
+        &[(
+            "Site/r1.yaml",
+            "address: 10.0.0.1\nbackup_keep_days: 2\n".into(),
+        )],
+    );
+    let ws = id(&workspace).to_string();
+    let r1 = HostId::new("Site/r1.yaml");
+    let at = std::sync::Arc::new(std::sync::Mutex::new(
+        Utc.with_ymd_and_hms(2026, 3, 1, 12, 0, 0).unwrap(),
+    ));
+    let configs = clocked(&temp.path().join("configs"), &at);
+    // Forty days of history, one version a day.
+    for day in 0..40 {
+        *at.lock().unwrap() =
+            Utc.with_ymd_and_hms(2026, 3, 1, 12, 0, 0).unwrap() + chrono::Duration::days(day);
+        configs
+            .save(&ws, &r1, &format!("hostname r1-{day}\n"), None)
+            .unwrap();
+    }
+    let logs = enodix_core::logging::LogFolder::new(temp.path().join("logs"));
+    let approvals = enodix_core::approvals::Approvals::in_memory();
+    retention::approve(&workspace, &r1, RetentionKind::BackupDays, 2, &approvals).unwrap();
+    let allowed = approvals.allowed_retention(&ws, r1.as_str(), Retention::from_settings(0, 2));
+    assert_eq!(allowed, Retention::from_settings(0, 2));
+
+    // Held, pass after pass.
+    for _ in 0..3 {
+        let pruned = configs.prune(&ws, &r1, allowed).unwrap();
+        assert!(pruned.removed.is_empty());
+        assert!(matches!(pruned.held, Some(PruneHeld::TooMany { .. })));
+    }
+    // Asked once more, with the exact count.
+    let asks = retention::asks(&workspace, &r1, &approvals, &configs, &logs);
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    let ask = &asks[0];
+    assert!(ask.held);
+    assert_eq!(
+        (ask.kind, ask.value, ask.would_delete),
+        (RetentionKind::BackupDays, 2, 37)
+    );
+    assert!(
+        ask.question.contains("would delete 37 versions"),
+        "{}",
+        ask.question
+    );
+
+    // A yes to another count, or another value, deletes nothing.
+    assert!(retention::delete_held(&workspace, &r1, 2, 36, &approvals, &configs).is_err());
+    assert!(retention::delete_held(&workspace, &r1, 3, 37, &approvals, &configs).is_err());
+    assert_eq!(configs.versions(&ws, &r1).unwrap().len(), 40);
+    // The yes to what was shown deletes them; the next pass holds nothing.
+    assert_eq!(
+        retention::delete_held(&workspace, &r1, 2, 37, &approvals, &configs),
+        Ok(37)
+    );
+    assert_eq!(configs.versions(&ws, &r1).unwrap().len(), 3);
+    assert_eq!(configs.prune(&ws, &r1, allowed).unwrap().held, None);
+    assert!(retention::asks(&workspace, &r1, &approvals, &configs, &logs).is_empty());
 }

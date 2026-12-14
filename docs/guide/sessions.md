@@ -729,8 +729,8 @@ left alone. Mind that a template that is only `{host}` can make any
 A number of days set in the workspace (by you or by whoever changes its files)
 deletes nothing until you allow it on this computer: the host's settings ask
 under **Keep logs (days)**, with how many log files it would delete now, and
-**Allow on this computer** approves that value (or a larger one) for the
-workspace.
+**Allow for this host** approves that value (or a larger one) for that host
+only. Every other host asks for itself.
 
 **Raw log** (`log_raw`, off unless set) also writes everything the device
 sent, byte for byte, control sequences included, to a file with the same name

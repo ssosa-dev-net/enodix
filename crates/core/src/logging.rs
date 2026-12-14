@@ -91,12 +91,14 @@ impl LogFolder {
     }
 
     /// Whether `days` of `log_keep_days` may delete logs of `workspace`'s
-    /// hosts: 0 deletes nothing; another value only once approved.
-    pub fn log_retention_approved(&self, workspace: &Workspace, days: u32) -> bool {
+    /// host `id`: 0 deletes nothing; another value only once approved for
+    /// that host.
+    pub fn log_retention_approved(&self, workspace: &Workspace, id: &HostId, days: u32) -> bool {
         days == 0
             || self.approvals.as_ref().is_some_and(|approvals| {
                 approvals.retention_approved(
                     workspace.id(),
+                    id.as_str(),
                     crate::approvals::RetentionKind::LogDays,
                     days,
                 )
@@ -219,7 +221,7 @@ impl LogFolder {
                 // Only a retention approved on this computer deletes (#357).
                 .with_keep_days(
                     Some(resolved.settings.log_keep_days.value)
-                        .filter(|days| self.log_retention_approved(workspace, *days)),
+                        .filter(|days| self.log_retention_approved(workspace, id, *days)),
                 )
                 .with_raw(resolved.settings.log_raw.value)
                 .with_actions(resolved.settings.log_actions.value),

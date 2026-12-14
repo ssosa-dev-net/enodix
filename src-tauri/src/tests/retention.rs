@@ -43,7 +43,7 @@ fn a_retention_not_approved_is_asked_about_until_it_is() {
 
     app.call(
         "retention_approve",
-        json!({ "kind": "backupVersions", "value": 1 }),
+        json!({ "host": "r1.yaml", "kind": "backupVersions", "value": 1 }),
     );
     let asks = app.call("retention_asks", json!({ "host": "r1.yaml" }));
     assert_eq!(asks.as_array().unwrap().len(), 1, "{asks}");

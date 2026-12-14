@@ -674,6 +674,58 @@ impl ConfigStore {
         Ok(self.pass(&folder, retention, false)?.0)
     }
 
+    /// Why [`Self::prune`] would hold deleting by age for `host` now, if
+    /// it would; deletes nothing (#357).
+    pub fn prune_held(
+        &self,
+        workspace: &str,
+        host: &HostId,
+        retention: Retention,
+    ) -> Result<Option<PruneHeld>, ConfigError> {
+        if retention.keeps_everything() {
+            return Ok(None);
+        }
+        let folder = self.host_folder(workspace, host)?;
+        Ok(self.pass(&folder, retention, true)?.1)
+    }
+
+    /// Removes what `retention` removes from `host`'s history now, holds
+    /// ignored, once the user said yes to deleting exactly `expected`
+    /// versions (#357): if the pass would remove another number (the
+    /// history changed since the question), nothing is removed and the
+    /// number now is the error.
+    pub fn prune_confirmed(
+        &self,
+        workspace: &str,
+        host: &HostId,
+        retention: Retention,
+        expected: usize,
+    ) -> Result<Result<Vec<String>, usize>, ConfigError> {
+        if retention.keeps_everything() {
+            return Ok(if expected == 0 {
+                Ok(Vec::new())
+            } else {
+                Err(0)
+            });
+        }
+        let folder = self.host_folder(workspace, host)?;
+        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let (doomed, _) = self.pass(&folder, retention, false)?;
+        if doomed.len() != expected {
+            return Ok(Err(doomed.len()));
+        }
+        let mut removed = Vec::new();
+        for id in doomed {
+            let path = version_path(&folder, &id);
+            match fs::remove_file(&path) {
+                Ok(()) => removed.push(id),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(&path)(error)),
+            }
+        }
+        Ok(Ok(removed))
+    }
+
     /// The versions in `folder` a pass of `retention` removes, newest
     /// first, and (with `hold`) why deleting by age was held.
     fn pass(

@@ -39,7 +39,7 @@
 //!
 //! A seventh: a retention a workspace sets that deletes what this computer
 //! keeps (#357): `backup_keep_versions`, `backup_keep_days` and
-//! `log_keep_days` ([`RetentionKey`]). This computer's own choice is to
+//! `log_keep_days` ([`RetentionKey`], per host). This computer's own choice is to
 //! keep everything; a workspace may keep more than an approved value, never
 //! less without a new approval, and until then nothing is deleted.
 //!
@@ -203,15 +203,20 @@ impl RetentionKind {
     }
 }
 
-/// A retention the user approved for a workspace (#357): deleting what
-/// this computer keeps down to `value` versions or days. It covers that
-/// value and any larger one (which keeps more), in this workspace (by id)
-/// only: a smaller value, or the same files opened as another workspace,
-/// ask again.
+/// A retention the user approved for one host of a workspace (#357):
+/// deleting what this computer keeps of that host down to `value` versions
+/// or days. It covers that value and any larger one (which keeps more), for
+/// this host (by id) of this workspace (by id) only: another host (one a
+/// folder's value newly reaches included), a moved host, a smaller value,
+/// or the same files opened as another workspace, ask again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionKey {
     /// The workspace's id (`_workspace.yaml`).
     pub workspace: String,
+    /// The host's id in that workspace. An entry kept without one reads as
+    /// `""`, which matches no host.
+    #[serde(default)]
+    pub host: String,
     pub kind: RetentionKind,
     /// The versions or days kept, at least 1.
     pub value: u32,
@@ -467,13 +472,14 @@ impl Approvals {
     }
 
     /// Whether a workspace's retention of `value` versions or days of
-    /// `kind` may delete what this computer keeps (#357): 0 (keep all)
-    /// always may; otherwise only once the user approved that value or a
-    /// smaller one for this workspace. A workspace with no id has no
-    /// approvals.
+    /// `kind` may delete what this computer keeps of its host `host`
+    /// (#357): 0 (keep all) always may; otherwise only once the user
+    /// approved that value or a smaller one for this host. A workspace with
+    /// no id has no approvals.
     pub fn retention_approved(
         &self,
         workspace: Option<&str>,
+        host: &str,
         kind: RetentionKind,
         value: u32,
     ) -> bool {
@@ -483,7 +489,7 @@ impl Approvals {
         let Some(workspace) = workspace else {
             return false;
         };
-        covered(&self.kept(), workspace, kind, value)
+        covered(&self.kept(), workspace, host, kind, value)
     }
 
     /// Approves deleting down to `key`'s value from now on (and any larger
@@ -493,10 +499,11 @@ impl Approvals {
             return Ok(());
         }
         self.update(|kept| {
-            if !covered(kept, &key.workspace, key.kind, key.value) {
+            if !covered(kept, &key.workspace, &key.host, key.kind, key.value) {
                 // An approval of a larger value is covered by this one.
                 kept.retentions.retain(|old| {
                     !(old.workspace == key.workspace
+                        && old.host == key.host
                         && old.kind == key.kind
                         && old.value > key.value)
                 });
@@ -505,16 +512,17 @@ impl Approvals {
         })
     }
 
-    /// `retention` with what is not approved for `workspace` left out
-    /// (kept for ever): what a backup may delete.
+    /// `retention` with what is not approved for `workspace`'s host `host`
+    /// left out (kept for ever): what a backup of it may delete.
     pub fn allowed_retention(
         &self,
         workspace: &str,
+        host: &str,
         retention: crate::configs::Retention,
     ) -> crate::configs::Retention {
         let kept = self.kept();
         let allowed = |kind, value: Option<u32>| {
-            value.filter(|value| covered(&kept, workspace, kind, *value))
+            value.filter(|value| covered(&kept, workspace, host, kind, *value))
         };
         crate::configs::Retention {
             keep_versions: allowed(RetentionKind::BackupVersions, retention.keep_versions),
@@ -551,10 +559,10 @@ fn trusted(source: PlatformSource, definition: &PlatformDefinition, kept: &Kept)
     kept.platforms.iter().any(|p| p.digest == digest)
 }
 
-fn covered(kept: &Kept, workspace: &str, kind: RetentionKind, value: u32) -> bool {
-    kept.retentions
-        .iter()
-        .any(|kept| kept.workspace == workspace && kept.kind == kind && kept.value <= value)
+fn covered(kept: &Kept, workspace: &str, host: &str, kind: RetentionKind, value: u32) -> bool {
+    kept.retentions.iter().any(|kept| {
+        kept.workspace == workspace && kept.host == host && kept.kind == kind && kept.value <= value
+    })
 }
 
 fn read(file: &Path) -> io::Result<Kept> {

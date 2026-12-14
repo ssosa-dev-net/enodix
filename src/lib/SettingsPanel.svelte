@@ -28,6 +28,7 @@
     MAX_PASTE_LINE_DELAY_MS,
     MAX_PASTE_WAIT_PROMPT_SECS,
     approveRetention,
+    deleteHeldRetention,
     retentionAsks,
     type Effective,
     type RetentionAsk,
@@ -933,7 +934,11 @@
   async function allow(ask: RetentionAsk) {
     if (item.kind !== "host") return;
     try {
-      await approveRetention(ask.kind, ask.value);
+      if (ask.held) {
+        await deleteHeldRetention(item.id, ask.value, ask.wouldDelete);
+      } else {
+        await approveRetention(item.id, ask.kind, ask.value);
+      }
     } catch (error) {
       askError = String(error);
       return;
@@ -1217,22 +1222,34 @@
         {row.note}
       </p>
     {/if}
-    {#each asks.filter((ask) => ask.setting === row.key) as ask (ask.kind)}
+    {#each asks.filter((ask) => ask.setting === row.key) as ask (`${ask.kind}-${ask.held}`)}
       <div
         class="note warn ask"
         role="alert"
         data-retention-ask={ask.setting}
+        data-retention-held={ask.held || undefined}
         data-would-delete={ask.wouldDelete}
       >
         <p>{ask.question}</p>
         {#if askError}
           <p class="error" data-retention-error>{askError}</p>
         {/if}
-        <Button
-          size="compact"
-          data-retention-allow={ask.setting}
-          onclick={() => allow(ask)}>Allow on this computer</Button
-        >
+        {#if ask.held}
+          <Button
+            size="compact"
+            data-retention-delete={ask.setting}
+            onclick={() => allow(ask)}
+            >Delete {ask.wouldDelete === 1
+              ? "it"
+              : `these ${ask.wouldDelete}`}</Button
+          >
+        {:else}
+          <Button
+            size="compact"
+            data-retention-allow={ask.setting}
+            onclick={() => allow(ask)}>Allow for this host</Button
+          >
+        {/if}
       </div>
     {/each}
   </div>

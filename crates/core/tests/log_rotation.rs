@@ -807,6 +807,7 @@ fn the_log_settings_are_inherited_like_the_other_log_settings() {
     approvals
         .approve_retention(RetentionKey {
             workspace: workspace.id().unwrap().into(),
+            host: "Audit/a.yaml".into(),
             kind: RetentionKind::LogDays,
             value: 30,
         })
@@ -884,8 +885,8 @@ fn a_workspace_log_retention_deletes_nothing_until_approved() {
     );
     let logs = LogFolder::new(root.path()).with_approvals(approvals.clone());
     assert_eq!(logs.host_log(&workspace, &id).unwrap().keep_days(), None);
-    assert!(!logs.log_retention_approved(&workspace, 7));
-    assert!(logs.log_retention_approved(&workspace, 0));
+    assert!(!logs.log_retention_approved(&workspace, &id, 7));
+    assert!(logs.log_retention_approved(&workspace, &id, 0));
 
     let folder = logs.create_host_folder(&workspace, &id).unwrap();
     let now = Local::now();
@@ -899,11 +900,18 @@ fn a_workspace_log_retention_deletes_nothing_until_approved() {
 
     let key = |value| RetentionKey {
         workspace: workspace.id().unwrap().into(),
+        host: "r1.yaml".into(),
         kind: RetentionKind::LogDays,
         value,
     };
-    // Another workspace's approval, another kind's, or a larger value do
-    // not cover it.
+    // Another workspace's approval, another host's, another kind's, or a
+    // larger value do not cover it.
+    approvals
+        .approve_retention(RetentionKey {
+            host: "r2.yaml".into(),
+            ..key(1)
+        })
+        .unwrap();
     approvals
         .approve_retention(RetentionKey {
             workspace: "another".into(),
@@ -921,6 +929,6 @@ fn a_workspace_log_retention_deletes_nothing_until_approved() {
     // 7 or less does.
     approvals.approve_retention(key(5)).unwrap();
     assert_eq!(logs.host_log(&workspace, &id).unwrap().keep_days(), Some(7));
-    assert!(logs.log_retention_approved(&workspace, 30));
-    assert!(!logs.log_retention_approved(&workspace, 4));
+    assert!(logs.log_retention_approved(&workspace, &id, 30));
+    assert!(!logs.log_retention_approved(&workspace, &id, 4));
 }

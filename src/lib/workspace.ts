@@ -580,6 +580,9 @@ export interface RetentionAsk {
   value: number;
   /** How many config versions or log files it would delete now. */
   wouldDelete: number;
+  /** Approved, but deleting by age is held: the yes asked is to delete
+   * `wouldDelete` versions now (`deleteHeldRetention`). */
+  held: boolean;
   /** The question, in the user's words. */
   question: string;
 }
@@ -590,10 +593,20 @@ export function retentionAsks(host: string) {
   return invoke<RetentionAsk[]>("retention_asks", { host });
 }
 
-/** Approves the open workspace's retention of `value` of `kind` on this
- * computer, as the user was asked. */
-export function approveRetention(kind: RetentionKind, value: number) {
-  return invoke<void>("retention_approve", { kind, value });
+/** Approves the open workspace's host `host` keeping `value` of `kind` on
+ * this computer, as the user was asked (another host asks for itself). */
+export function approveRetention(
+  host: string,
+  kind: RetentionKind,
+  value: number,
+) {
+  return invoke<void>("retention_approve", { host, kind, value });
+}
+
+/** Deletes the `count` versions of `host` a held deleting by age of `days`
+ * would delete, as the user was shown; refused if that changed. */
+export function deleteHeldRetention(host: string, days: number, count: number) {
+  return invoke<number>("retention_delete_held", { host, days, count });
 }
 
 /** A platform definition as the workspace lists it. */

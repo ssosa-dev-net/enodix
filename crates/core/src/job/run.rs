@@ -804,7 +804,10 @@ fn retention_note(
         ));
     }
     if let Some(held) = held {
-        notes.push(held.explanation());
+        notes.push(format!(
+            "{} The host's settings ask whether to delete them.",
+            held.explanation()
+        ));
     }
     (!notes.is_empty()).then(|| notes.join(" "))
 }
@@ -1416,10 +1419,10 @@ impl HostRunner {
         // Only what the user approved on this computer deletes (#357). The
         // version is kept whatever happens here; a history that cannot be
         // pruned is only left longer.
-        let allowed = self
-            .options
-            .approvals
-            .allowed_retention(workspace, backup.retention);
+        let allowed =
+            self.options
+                .approvals
+                .allowed_retention(workspace, host.id.as_str(), backup.retention);
         let pruned = store.prune(workspace, &host.id, allowed).ok();
         let retention = retention_note(
             backup.retention,
