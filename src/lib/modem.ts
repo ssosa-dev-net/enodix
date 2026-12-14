@@ -88,11 +88,36 @@ export interface TransferStatus {
   retries: number;
   /** The files written, receiving. */
   saved: string[];
-  /** ZMODEM: files refused or skipped, each as `name: why`. */
+  /** ZMODEM: files refused or skipped, each as `name: why` (the first
+   * 100). */
   skipped: string[];
+  /** How many files were refused or skipped, however many (#351). */
+  filesSkipped?: number;
   /** ZMODEM receiving with resume: part files kept to go on with. */
   kept: string[];
+  /** ZMODEM receiving: the limits as they stand (#351). */
+  limits?: { bytes: number; files: number; keepFree: number } | null;
+  /** ZMODEM receiving: what the device said its batch holds. */
+  announced?: { files: number; bytes: number } | null;
+  /** ZMODEM receiving: what the user is asked now. */
+  question?: TransferQuestion | null;
 }
+
+/** What a ZMODEM receive takes before it asks again (#351): the core's
+ * `ReceiveLimits`, which the form shows and every receive sends. */
+export const RECEIVE_LIMITS = { bytes: 1024 * 1024 * 1024, files: 100 };
+
+/** What a ZMODEM receive asks, the device's next file held meanwhile. */
+export type TransferQuestion =
+  | { kind: "moreFiles"; id: number; files: number }
+  | {
+      kind: "larger";
+      id: number;
+      file: string;
+      /** Null: the device states no size (and nothing is left). */
+      size: number | null;
+      left: number;
+    };
 
 export const transferEnded = (status: TransferStatus) =>
   status.state.kind !== "waiting" && status.state.kind !== "running";
@@ -107,13 +132,24 @@ export function startTransfer(
 ): Promise<void> {
   return invoke("session_transfer_start", {
     id,
-    request: { protocol, action, resume },
+    request: { protocol, action, resume, limits: RECEIVE_LIMITS },
   });
 }
 
 /** Stops the transfer running on the session `id`. */
 export function cancelTransfer(id: number): Promise<void> {
   return invoke("session_transfer_cancel", { id });
+}
+
+/** Answers the question `question` the ZMODEM receive on the session `id`
+ * asks (#351): yes takes more files or the larger file; no stops, or skips
+ * that file. The core drops an answer to any other question. */
+export function answerTransfer(
+  id: number,
+  question: number,
+  yes: boolean,
+): Promise<void> {
+  return invoke("session_transfer_answer", { id, question, yes });
 }
 
 /** Turns down the ZMODEM transfer the session `id` offered: the device's

@@ -373,28 +373,21 @@ pub fn existing_locally(folder: &Path, names: &[String]) -> Vec<String> {
 /// unless the name cannot be one file there. A device names files as it
 /// likes: on Unix a backslash or a colon is an ordinary character, while on
 /// Windows `..\x`, `C:x` or `\\server\share` would leave `into` or name
-/// another computer. Refused on every system, the same as a log's name:
-/// control characters, `/ \ : * ? " < > |`, Windows' device names, a
-/// trailing dot or space (Windows drops it), and anything that is not one
-/// plain name.
+/// another computer. Refused on every system by the one rule for a name a
+/// device gives ([`crate::names::plain_file_name`], ZMODEM's and the TFTP
+/// server's too, #351).
 fn local_path(into: &Path, name: &str) -> Result<PathBuf, BrowseError> {
-    let refused = || {
-        bad_name(&format!(
-            "{name} cannot be a file here: rename it on the device first (a local \
-             name cannot hold control characters or / \\ : * ? \" < > |, be a \
-             Windows device name such as CON, or end in a dot or a space)"
-        ))
-    };
-    if name.chars().any(crate::workspace::forbidden_in_file_names)
-        || crate::workspace::is_device_name(name)
-        || name.ends_with(['.', ' '])
-    {
-        return Err(refused());
+    if let Err(why) = crate::names::plain_file_name(name) {
+        return Err(bad_name(&format!(
+            "{name} cannot be a file here ({why}): rename it on the device first"
+        )));
     }
     let mut parts = Path::new(name).components();
     match (parts.next(), parts.next()) {
         (Some(std::path::Component::Normal(_)), None) => Ok(into.join(name)),
-        _ => Err(refused()),
+        _ => Err(bad_name(&format!(
+            "{name} cannot be a file here: rename it on the device first"
+        ))),
     }
 }
 

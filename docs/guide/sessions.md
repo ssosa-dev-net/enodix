@@ -720,13 +720,25 @@ secrets. [Trust](../trust.md) lists where every file is kept.
 Each log starts with a few `#` lines that say what it is: the host's name and
 id, its address and port, the protocol, the jump hosts, the user name on the
 device, your operating system user and the computer's name, the app and its
-version, and the start time with its zone. A system ssh tab's log says
+version, and the start time with its zone. The user is the account the app
+runs as, asked of the system (`DOMAIN\user` on Windows) as the app starts;
+only if the system does not say, or has not answered yet, is it taken from
+the environment (`USERNAME`, `USER`), and the line then says `(from the
+environment: the system did not say)`. A system ssh tab's log says
 `Protocol: system ssh` and has a `Client:` line naming the system's ssh client
 and saying it is insecure. It ends with the end time and why
 the session ended: closed by you (or when the app quit), closed by the device, or lost. Never a
-password or a key. A reconnection starts a new file with its own header. If
-the disk is too slow and the end of a log is given up when the session closes,
-the footer may be missing. Turn the header and footer off for a host or a
+password or a key. A reconnection starts a new file with its own header.
+
+If the disk or share is too slow to keep up, or a write fails, the log gives
+up: the session goes on, says **Not logging**, and the rest of it is not
+logged. The log then has no footer; instead its last line says so, as soon
+as the disk answers again: `§ --- the log gave up at <time>: <why>; <n>
+bytes of output waiting to be written were dropped, and nothing after them
+is in this log ---`. A log the disk had not finished writing when the
+session closed (it waits 3 seconds) is also listed under **Today** in the
+Jobs view, with its file, as a session log not closed; if the disk never
+answers, that file just stops. Turn the header and footer off for a host or a
 folder with the **Log header and footer** setting (`log_header`).
 
 A session that runs for days does not make one huge file. A log starts a new
@@ -766,13 +778,25 @@ written, the session goes on and says "Not logging", as for any log.
 
 When snippet steps run in a session, or you confirm a paste (to one session
 or to several), the log gets a line of its own saying so, for example
-`--- snippet Upgrade, steps 1 to 7, started ---` and `--- paste of 12 lines
-confirmed ---`, so you can tell what you sent from what the device showed. The
-text sent is not repeated there. Turn these lines off for a host or a folder
+`§ --- snippet Upgrade, steps 1 to 7, started ---` and `§ --- paste of 12
+lines confirmed ---`, so you can tell what you sent from what the device
+showed. The text sent is not repeated there. Every line the app writes into
+the middle of a log starts with `§`; a line of the device's that starts with
+`§` gets a space in front in the text log (the raw log keeps it as sent), so
+a device cannot print a line that passes for one of these. The header and
+the footer are the first and the last lines of the file. Turn these lines off for a host or a folder
 with the **Log what the app did** setting (`log_actions`, on by default).
 Job runs say who ran them in their own `run.yaml`: the operating system
 user, the computer, the app version, each host's start and end, and a digest
 of the lines it was sent.
+
+What these records are: attribution, not evidence. They say which account
+on which computer the app ran as when it did something, so that operators
+sharing a workspace can tell their work apart. They are plain files in your
+own folders (`run.yaml`, the `.activity` day files, the logs), which you and
+any script job you run can change or delete, so they do not prove to anyone
+else what happened. Making logs tamper-evident and collecting them elsewhere
+is planned separately.
 
 **Log timestamps** puts the time before each line; **Log time zone**
 (`log_time_zone`) chooses how: **Local time** (as before),
@@ -1135,9 +1159,11 @@ sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
 - **File names stay in the folder.** A name the device gives is used only
   if it is a plain file name: one with a folder in it (`/`, `\`, `..`), a
   drive (`C:`), a Windows device name (`NUL`, `COM1`), control characters
-  or `<>:"|?*`, invisible characters (such as one that turns text right to
-  left, so that `exe.pdf` shows), a trailing dot or blank, or more than
-  236 bytes is skipped, and the bar lists it; the other files still
+  or `<>:"|?*`, invisible or blank-looking characters (such as one that
+  turns text right to left, so that `exe.pdf` shows), a leading blank, a
+  trailing dot or blank, or more than 236 bytes is skipped (the TFTP
+  server and the Files tab use the same rule), and the bar lists it; the
+  other files still
   come. A file never replaces one already there: `config.txt` becomes
   `config (2).txt`. A device that asks to run a command on your computer
   (ZMODEM can) has the transfer cancelled.
@@ -1154,6 +1180,23 @@ sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
   again from where it stands, up to 10 times in a row; a device that
   stops for 10 seconds at a time, or does not start within a minute, ends
   it with the reason. **Cancel** sends the device the cancel bytes.
+- **How much a device may write.** A receive takes up to 100 files and
+  1 GiB, then asks under the terminal before it takes more: *Take more* or
+  *Stop here* after 100 files (skipped ones count), *Take it* or *Skip it*
+  for a file the device says is larger than what is left. Each yes allows
+  as much again. The device waits meanwhile; with no answer within a
+  minute the transfer stops. The buttons wait half a second after a
+  question appears, so a double click on the one before cannot answer it.
+  A file is skipped when the disk would not keep 16 MiB free with what is
+  still to come of it (a file of no stated size needs up to 64 MiB). A device that states no size and sends more
+  than the total ends the transfer, and what it sent of that file is
+  removed even with the resume box ticked. When the device names how
+  many files it sends, the bar counts them ("file 3 of 12").
+- **A file shorter than the device said** is never saved under its name
+  as if complete: with the resume box ticked it stays a part file to go
+  on with, otherwise it is removed, and the bar lists it among the
+  skipped files. The bar counts every skipped file, and names the first
+  hundred.
 - **Limits.** Files of up to 4 GiB (ZMODEM's own). Not over telnet or
   raw TCP sessions.
 

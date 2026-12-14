@@ -36,7 +36,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::platform::invisible;
-use crate::workspace::{forbidden_in_file_names, is_device_name};
 
 /// The longest file name a request may give, in bytes.
 pub(crate) const MAX_NAME: usize = 255;
@@ -136,15 +135,9 @@ fn parts(name: &str) -> Result<Vec<&str>, NameRefusal> {
         if part.is_empty() || *part == "." {
             return Err(NameRefusal::Invalid("an empty part"));
         }
-        if part.chars().any(forbidden_in_file_names) {
-            return Err(NameRefusal::Invalid("a character Windows does not allow"));
-        }
-        if part.ends_with(['.', ' ']) {
-            return Err(NameRefusal::Invalid("a part that ends in a dot or a space"));
-        }
-        if is_device_name(part) {
-            return Err(NameRefusal::Invalid("a name Windows keeps for a device"));
-        }
+        // The one rule for a name a device gives (#351): ZMODEM's and the
+        // Files tab's too.
+        crate::names::plain_file_name(part).map_err(NameRefusal::Invalid)?;
         if part.to_ascii_lowercase().ends_with(PARTIAL_SUFFIX) {
             return Err(NameRefusal::Invalid("an upload that is not whole yet"));
         }
@@ -855,6 +848,12 @@ mod tests {
             "a*",
             "a\u{202E}gpj.exe",
             "a\u{200B}b",
+            // The one rule for device names (#351): blank-looking ones and
+            // a leading blank too.
+            "\u{3164}",
+            "a/\u{2800}.cfg",
+            "\u{0600}a",
+            " lead.cfg",
             "r1.cfg.enodix-partial",
             "R1.CFG.ENODIX-PARTIAL",
         ] {

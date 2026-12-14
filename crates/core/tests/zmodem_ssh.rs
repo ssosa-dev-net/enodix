@@ -9,9 +9,9 @@ use std::fs;
 use std::time::Duration;
 
 use enodix_core::session::{
-    ModemProtocol, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
-    SessionTarget, TerminalSize, TransferAction, TransferDirection, TransferError, TransferRequest,
-    TransferState, TransferStatus, TransferTimeouts,
+    ModemProtocol, ReceiveLimits, SessionEvent, SessionEvents, SessionId, SessionManager,
+    SessionState, SessionTarget, TerminalSize, TransferAction, TransferDirection, TransferError,
+    TransferQuestion, TransferRequest, TransferState, TransferStatus, TransferTimeouts,
 };
 use support::zmodem::ZEnded;
 use support::{next_state, output_ending_with, TestSshServer, PROMPT, WAIT};
@@ -65,6 +65,7 @@ fn request(action: TransferAction) -> TransferRequest {
         action,
         timeouts: TransferTimeouts::default(),
         resume: false,
+        limits: ReceiveLimits::default(),
     }
 }
 
@@ -109,6 +110,63 @@ async fn receives_what_sz_sends_once_the_user_says_yes() {
     // The shell is back.
     output_ending_with(&mut events, PROMPT).await;
     assert_eq!(seen_once(&server).await[0].ended, ZEnded::Done(Vec::new()));
+}
+
+/// A file larger than the receive's total waits for the user's answer
+/// over SSH too (#351): yes takes it.
+#[tokio::test]
+async fn a_file_past_the_total_waits_for_the_users_yes() {
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let (id, mut events) = open_shell(&manager, &server).await;
+    let folder = tempfile::tempdir().unwrap();
+
+    manager
+        .write(id, b"sz config.txt 50000\r".to_vec())
+        .unwrap();
+    offered(&mut events).await;
+    let request = TransferRequest {
+        limits: ReceiveLimits {
+            bytes: 10_000,
+            ..ReceiveLimits::default()
+        },
+        ..request(TransferAction::Receive(folder.path().into()))
+    };
+    manager.start_transfer(id, request).await.unwrap();
+    let asked = tokio::time::timeout(WAIT, async {
+        loop {
+            match events.next().await {
+                Some(SessionEvent::Transfer(status)) if status.question.is_some() => return status,
+                Some(SessionEvent::Output(bytes)) => events.acknowledge(bytes.len()),
+                Some(_) => {}
+                None => panic!("the session ended"),
+            }
+        }
+    })
+    .await
+    .expect("nothing was asked");
+    assert_eq!(
+        asked.question,
+        Some(TransferQuestion::Larger {
+            id: asked.question.as_ref().unwrap().id(),
+            file: "config.txt".into(),
+            size: Some(50_000),
+            left: 10_000
+        })
+    );
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+    manager
+        .answer_transfer(id, asked.question.as_ref().unwrap().id(), true)
+        .unwrap();
+    let status = until_ended(&mut events).await;
+    assert_eq!(status.state, TransferState::Done, "{status:?}");
+    assert_eq!(
+        fs::metadata(folder.path().join("config.txt"))
+            .unwrap()
+            .len(),
+        50_000
+    );
+    output_ending_with(&mut events, PROMPT).await;
 }
 
 #[tokio::test]

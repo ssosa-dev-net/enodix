@@ -160,7 +160,9 @@ async fn fifty_sessions_opened_and_closed_in_a_row_leave_nothing_behind() {
     let folder = LogFolder::new(logs.path());
     let manager = support::manager();
     // One session first, so that what lives once per process (the runtime's
-    // threads, russh's) is there before counting.
+    // threads, russh's) is there before counting; and what the system keeps
+    // open once asked who the user is (#363).
+    assert!(enodix_core::logging::wait_for_operator_lookup(WAIT));
     let (id, mut events) = open(&manager, &server).await;
     manager.close(id).unwrap();
     output_until_closed(&mut events, WAIT).await;

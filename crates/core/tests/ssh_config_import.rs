@@ -5,6 +5,7 @@
 
 mod support;
 
+use std::collections::HashMap;
 use std::fs;
 
 use enodix_core::credentials::{AuthDraft, AuthSummary, MemoryStore, ProfileDraft, Profiles};
@@ -647,6 +648,7 @@ Match host *.corp exec \"true\"
             (Some(4), "ProxyCommand".to_string()),
             (Some(5), "Compression".to_string()),
             (Some(10), "Match".to_string()),
+            (Some(4), "r1: ProxyCommand".to_string()),
         ]
     );
     let reason = |name: &str| {
@@ -970,28 +972,359 @@ Host app
     );
 
     let names: Vec<&str> = preview.hosts.iter().map(|h| h.name.as_str()).collect();
-    assert_eq!(
-        names,
-        ["inc-a", "inc-b", "deep", "extra1", "main1", "app", "other"]
-    );
+    // `other` is a Host of a file included inside `Host app`: ssh reads
+    // that file only for `app`, so `ssh other` never sees 10.7.7.7. So for
+    // `deep`, in a file included inside `Host inc-b`.
+    assert_eq!(names, ["inc-a", "inc-b", "extra1", "main1", "app"]);
     // A host of an included file says where it is.
     assert_eq!(preview.hosts[0].file.as_deref(), Some("conf.d/a.conf"));
-    assert_eq!(preview.hosts[4].file, None);
+    assert_eq!(preview.hosts[3].file, None);
+    assert!(preview.skipped.iter().any(|e| e.name == "nested: deep"));
+    let other = preview
+        .skipped
+        .iter()
+        .find(|e| e.name == "app.conf: other")
+        .expect("other is listed");
+    assert_eq!(other.line, Some(2));
+    assert!(other
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("included inside Host app"));
 
     let report = job.run(&mut ws, &[]).unwrap();
     assert_eq!(report.files, preview.included);
-    // The block `app` goes on after the included file, which has its own Host.
+    // The block `app` goes on after the included file, which has its own
+    // Host; the file's lines before that Host are `app`'s.
     let app = ws.host(&id("Empty/app.yaml")).unwrap();
     assert_eq!(
         (app.address.as_str(), app.settings.port),
         ("10.9.9.9", Some(2200))
     );
-    let other = ws.host(&id("Empty/other.yaml")).unwrap();
-    assert_eq!(
-        (other.address.as_str(), other.settings.port),
-        ("10.7.7.7", None)
+    assert!(ws.host(&id("Empty/other.yaml")).is_none());
+    assert!(read(&root, "Empty/inc-a.yaml").contains("address: 10.1.0.1"));
+}
+
+#[test]
+fn an_include_inside_a_host_block_applies_only_to_the_names_of_that_block() {
+    let (_temp, dir) = ssh_folder(&[
+        (
+            "config",
+            "\
+Host bastion
+    HostName 192.0.2.10
+    Include b.conf
+
+Host gw
+    HostName 192.0.2.1
+
+Host r1
+    HostName 10.0.0.1
+
+Host *.lab
+    Include lab.conf
+",
+        ),
+        (
+            "b.conf",
+            "\
+Host *
+    ProxyJump gw
+    User root
+    LocalForward 8080 127.0.0.1:80
+",
+        ),
+        (
+            "lab.conf",
+            "\
+Host core.lab
+    HostName 10.5.0.1
+Host edge
+    HostName 10.5.0.2
+",
+        ),
+    ]);
+    let (_workspace_temp, _root, mut ws) = workspace();
+    let job = SshConfigImport::new(read_ssh(&dir), "Empty");
+    let preview = job.preview(&ws).unwrap();
+    let host = |name: &str| {
+        preview
+            .hosts
+            .iter()
+            .find(|h| h.name == name)
+            .unwrap_or_else(|| panic!("{name} is previewed"))
+    };
+    // bastion takes what its Include gives.
+    let bastion = host("bastion");
+    let settings = &bastion.host.as_ref().unwrap().settings;
+    assert_eq!(settings.jump_host.as_deref(), Some("Empty/gw.yaml"));
+    assert_eq!(settings.forwards.len(), 1);
+    assert_eq!(bastion.username.as_deref(), Some("root"));
+    // The others never see the `Host *` of b.conf.
+    for name in ["gw", "r1"] {
+        let entry = host(name);
+        let settings = &entry.host.as_ref().unwrap().settings;
+        assert_eq!(settings.jump_host, None, "{name}");
+        assert!(settings.forwards.is_empty(), "{name}");
+        assert_eq!(entry.username, None, "{name}");
+    }
+    // A Host of an included file is a host where the including block takes
+    // its name.
+    assert_eq!(host("core.lab").host.as_ref().unwrap().address, "10.5.0.1");
+    assert!(preview.hosts.iter().all(|h| h.name != "edge"));
+    assert!(
+        preview
+            .skipped
+            .iter()
+            .any(|e| e.name == "lab.conf: edge"
+                && e.reason.as_deref().unwrap().contains("Host *.lab"))
     );
-    assert!(read(&root, "Empty/deep.yaml").contains("address: 10.2.0.1"));
+    let report = job.run(&mut ws, &[]).unwrap();
+    assert_eq!(
+        created(&report),
+        [
+            "Empty/bastion.yaml",
+            "Empty/gw.yaml",
+            "Empty/r1.yaml",
+            "Empty/core.lab.yaml"
+        ]
+    );
+}
+
+#[test]
+fn a_proxyjump_with_a_token_is_refused_with_why() {
+    let (_temp, _root, ws) = workspace();
+    let preview = import("Host r1\n    ProxyJump %h-gw\n", "Empty")
+        .preview(&ws)
+        .unwrap();
+    let names: Vec<&str> = preview.hosts.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, ["r1"], "no host named after the token");
+    let r1 = preview.hosts[0].host.as_ref().unwrap();
+    assert_eq!(r1.settings.jump_host, None);
+    let entry = preview
+        .skipped
+        .iter()
+        .find(|e| e.name == "r1: ProxyJump %h-gw")
+        .expect("the ProxyJump is listed");
+    assert!(entry
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("uses a token, which the import does not expand"));
+}
+
+#[test]
+fn the_first_of_proxycommand_and_proxyjump_decides_how_a_host_is_reached() {
+    let (_temp, _root, ws) = workspace();
+    let config = "\
+Host gw
+    ProxyJump none
+
+Host by-command
+    ProxyCommand nc -X 5 -x proxy:1080 %h %p
+
+Host direct
+    ProxyCommand none
+
+Host jumps
+    ProxyJump gw
+
+Host *
+    ProxyJump gw
+    ProxyCommand nc relay 22
+";
+    let preview = import(config, "Empty").preview(&ws).unwrap();
+    let jump = |name: &str| {
+        preview
+            .hosts
+            .iter()
+            .find(|h| h.name == name)
+            .and_then(|h| h.host.as_ref())
+            .unwrap_or_else(|| panic!("{name} is imported"))
+            .settings
+            .jump_host
+            .clone()
+    };
+    // Its own ProxyCommand comes first: the wildcard ProxyJump is not used.
+    assert_eq!(jump("by-command"), None);
+    // `ProxyCommand none` first: reached directly, as ssh does.
+    assert_eq!(jump("direct"), None);
+    // A ProxyJump first wins over the wildcard ProxyCommand.
+    assert_eq!(jump("jumps").as_deref(), Some("Empty/gw.yaml"));
+    assert_eq!(jump("gw"), None);
+    let listed: Vec<&str> = preview
+        .skipped
+        .iter()
+        .filter(|e| e.name.ends_with(": ProxyCommand"))
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(listed, ["by-command: ProxyCommand"]);
+    let entry = preview
+        .skipped
+        .iter()
+        .find(|e| e.name == "by-command: ProxyCommand")
+        .unwrap();
+    assert_eq!(entry.line, Some(5));
+    assert!(entry
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("reached by a command"));
+}
+
+/// What `ssh -G -F <config> <name>` prints, as `keyword -> values` (the
+/// keywords it may give several times joined by newlines); `None` when no
+/// OpenSSH client is there to ask.
+fn ssh_g(config: &std::path::Path, name: &str) -> Option<HashMap<String, String>> {
+    let output = std::process::Command::new("ssh")
+        .arg("-G")
+        .arg("-F")
+        .arg(config)
+        .arg(name)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    assert!(
+        output.status.success(),
+        "ssh -G {name}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut values: HashMap<String, String> = HashMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let (keyword, value) = line.split_once(' ').unwrap_or((line, ""));
+        values
+            .entry(keyword.to_string())
+            .and_modify(|v| {
+                v.push('\n');
+                v.push_str(value);
+            })
+            .or_insert_with(|| value.to_string());
+    }
+    Some(values)
+}
+
+/// How the `ssh` here must write `dir` in an `Include` to read a file in
+/// it: as Windows writes it (`C:/...`), or as an MSYS build such as Git's
+/// does (`/c/...`); `None` when there is no `ssh`, or neither works.
+fn ssh_include_folder(dir: &std::path::Path) -> Option<String> {
+    let native = dir.to_string_lossy().replace('\\', "/");
+    let mut candidates = vec![native.clone()];
+    let bytes = native.as_bytes();
+    if bytes.len() > 2 && bytes[1] == b':' {
+        candidates.push(format!("/{}{}", native[..1].to_lowercase(), &native[2..]));
+    }
+    fs::write(dir.join("probe.conf"), "User probe-user\n").unwrap();
+    let probe = dir.join("probe");
+    let found = candidates.into_iter().find_map(|folder| {
+        fs::write(&probe, format!("Include \"{folder}/probe.conf\"\n")).unwrap();
+        let user = ssh_g(&probe, "x")?.remove("user");
+        (user.as_deref() == Some("probe-user")).then_some(folder)
+    });
+    fs::remove_file(dir.join("probe.conf")).unwrap();
+    fs::remove_file(&probe).unwrap();
+    found
+}
+
+#[test]
+fn includes_inside_host_blocks_resolve_as_ssh_g_does() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join(".ssh");
+    fs::create_dir_all(&dir).unwrap();
+    // Absolute paths: `ssh -F` reads relative ones below the real ~/.ssh.
+    let Some(folder) = ssh_include_folder(&dir) else {
+        eprintln!("no OpenSSH client (ssh) here: the comparison with ssh -G is not run");
+        return;
+    };
+    let native = dir.to_string_lossy().replace('\\', "/");
+    fs::write(
+        dir.join("b.conf"),
+        "User topuser\nHost *\n    ProxyJump gw\n    User root\n    LocalForward 8080 127.0.0.1:80\nHost other\n    Port 9999\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lab.conf"),
+        "Port 2200\nHost core.lab\n    HostName 10.5.0.1\nHost edge\n    HostName 10.5.0.2\n",
+    )
+    .unwrap();
+    // The same config twice: its Includes written for the import, and for
+    // the ssh here (an MSYS build writes `C:` as `/c`).
+    let text = |folder: &str| {
+        format!(
+            "\
+Host bastion
+    HostName 192.0.2.10
+    Include \"{folder}/b.conf\"
+    Port 2022
+
+Host gw
+    HostName 192.0.2.1
+    ProxyJump none
+
+Host other
+    HostName 10.0.0.2
+
+Host cmd
+    ProxyCommand nc relay 22
+
+Host *.lab
+    Include \"{folder}/lab.conf\"
+
+Host *
+    ProxyJump gw
+",
+        )
+    };
+    fs::write(dir.join("config"), text(&native)).unwrap();
+    let for_ssh = dir.join("config.ssh");
+    fs::write(&for_ssh, text(&folder)).unwrap();
+    // The user ssh gives a name no line sets.
+    let default_user = ssh_g(&for_ssh, "gw").unwrap()["user"].clone();
+
+    let (_workspace_temp, _root, ws) = workspace();
+    let config = SshConfig::read_in(&dir.join("config"), &dir).unwrap();
+    let preview = SshConfigImport::new(config, "Empty").preview(&ws).unwrap();
+    let imported: Vec<&str> = preview.hosts.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(imported, ["bastion", "gw", "other", "cmd", "core.lab"]);
+    for entry in &preview.hosts {
+        let name = entry.name.as_str();
+        let host = entry.host.as_ref().unwrap();
+        let ssh = ssh_g(&for_ssh, name).unwrap();
+        assert_eq!(host.address, ssh["hostname"], "{name}: hostname");
+        assert_eq!(
+            host.settings.port.unwrap_or(22).to_string(),
+            ssh["port"],
+            "{name}: port"
+        );
+        assert_eq!(
+            entry.username.as_deref().unwrap_or(&default_user),
+            ssh["user"],
+            "{name}: user"
+        );
+        let jump = host
+            .settings
+            .jump_host
+            .as_deref()
+            .map(|id| id.trim_start_matches("Empty/").trim_end_matches(".yaml"));
+        assert_eq!(
+            jump,
+            ssh.get("proxyjump").map(String::as_str),
+            "{name}: proxyjump"
+        );
+        assert_eq!(
+            host.settings.forwards.len(),
+            ssh.get("localforward").map_or(0, |v| v.lines().count()),
+            "{name}: forwards"
+        );
+        if ssh.contains_key("proxycommand") {
+            assert!(
+                preview
+                    .skipped
+                    .iter()
+                    .any(|e| e.name == format!("{name}: ProxyCommand")),
+                "{name} is listed as reached by a command"
+            );
+        }
+    }
 }
 
 fn files_reason(files: &[ReportEntry], name: &str) -> Option<String> {
@@ -1032,7 +1365,9 @@ fn an_include_cycle_is_read_once_and_said() {
         .unwrap()
         .contains("cycle"));
     let names: Vec<&str> = preview.hosts.iter().map(|h| h.name.as_str()).collect();
-    assert_eq!(names, ["h1", "h2", "main"]);
+    // h2 is in a file included inside `Host h1`: not a host of its own.
+    assert_eq!(names, ["h1", "main"]);
+    assert!(preview.skipped.iter().any(|e| e.name == "two: h2"));
 }
 
 #[test]

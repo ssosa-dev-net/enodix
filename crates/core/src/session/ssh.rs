@@ -1033,6 +1033,11 @@ async fn pump(
                         transfer.cancel();
                     }
                 }
+                Command::AnswerTransfer { question, yes } => {
+                    if let Some(transfer) = &mut transfer {
+                        transfer.answer(question, yes, std::time::Instant::now());
+                    }
+                }
                 Command::RefuseZmodem => {
                     if transfer.is_none()
                         && starting.is_none()

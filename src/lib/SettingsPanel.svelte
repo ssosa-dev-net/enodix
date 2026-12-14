@@ -594,7 +594,7 @@
       note:
         "Writes a line into the session log when snippet steps run in the session " +
         "and when a paste you confirmed goes out, for example " +
-        "'--- paste of 12 lines confirmed ---'. Has no effect while logging is off.",
+        "'§ --- paste of 12 lines confirmed ---'. Has no effect while logging is off.",
     },
     {
       key: "backup_on_login",

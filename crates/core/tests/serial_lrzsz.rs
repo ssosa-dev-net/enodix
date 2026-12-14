@@ -28,8 +28,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use enodix_core::session::{
-    ModemProtocol, SerialParameters, SerialTarget, SessionEvent, SessionManager, SessionState,
-    SessionTarget, TerminalSize, TransferAction, TransferRequest, TransferState, TransferTimeouts,
+    ModemProtocol, ReceiveLimits, SerialParameters, SerialTarget, SessionEvent, SessionManager,
+    SessionState, SessionTarget, TerminalSize, TransferAction, TransferRequest, TransferState,
+    TransferTimeouts,
 };
 use support::{known_hosts, next_state, WAIT};
 
@@ -157,6 +158,9 @@ impl Drop for Pair {
 enum Stop {
     /// Nobody: it runs to its end.
     Nobody,
+    /// Nobody, but the receive takes one file before it asks for more
+    /// (#351): the user says yes after this long, `sz` kept waiting.
+    YesAfter(Duration),
     /// The user, with the Cancel button.
     Here,
     /// The device: it sends the cancel bytes, as a real one does. (lrzsz
@@ -239,6 +243,13 @@ async fn transfer_stopped(
                 action,
                 timeouts: TransferTimeouts::default(),
                 resume,
+                limits: match stop {
+                    Stop::YesAfter(_) => ReceiveLimits {
+                        files: 1,
+                        ..ReceiveLimits::default()
+                    },
+                    _ => ReceiveLimits::default(),
+                },
             },
         )
         .await
@@ -255,8 +266,16 @@ async fn transfer_stopped(
                 Some(SessionEvent::Transfer(status)) if status.state.ended() => {
                     return status.state
                 }
+                Some(SessionEvent::Transfer(status)) if status.question.is_some() => {
+                    let Stop::YesAfter(wait) = stop else {
+                        panic!("asked unexpectedly: {status:?}");
+                    };
+                    tokio::time::sleep(wait).await;
+                    let question = status.question.as_ref().unwrap().id();
+                    manager.answer_transfer(id, question, true).unwrap();
+                }
                 Some(SessionEvent::Transfer(status))
-                    if stop != Stop::Nobody
+                    if !matches!(stop, Stop::Nobody | Stop::YesAfter(_))
                         && !stopped
                         && status.state == TransferState::Running
                         && status.blocks >= 5 =>
@@ -267,7 +286,7 @@ async fn transfer_stopped(
                         Stop::There => {
                             canceller.write_all(&[0x18; 8]).unwrap();
                         }
-                        Stop::Nobody => {}
+                        Stop::Nobody | Stop::YesAfter(_) => {}
                     }
                 }
                 Some(SessionEvent::Output(bytes)) => events.acknowledge(bytes.len()),
@@ -282,7 +301,7 @@ async fn transfer_stopped(
             "the transfer did not end in time: {program} {args:?} as {protocol:?},              last seen {last:?}"
         )
     });
-    if stop == Stop::Nobody {
+    if matches!(stop, Stop::Nobody | Stop::YesAfter(_)) {
         let status = lrzsz.wait().unwrap();
         let said = fs::read_to_string(said.path()).unwrap_or_default();
         let said: Vec<&str> = said
@@ -775,4 +794,32 @@ async fn zmodem_resumes_a_receive_from_lrzsz_sz() {
     assert_eq!(state, TransferState::Done);
     assert_eq!(fs::read(inbox.join("image.bin")).unwrap(), data);
     assert!(!part.exists());
+}
+
+/// A receive that asks the user before the next file (#351) keeps `sz`
+/// offering it for longer than its ten seconds of patience, and takes the
+/// file once the user says yes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs lrzsz"]
+async fn zmodem_keeps_lrzsz_sz_waiting_while_the_user_is_asked() {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let data = image();
+    fs::write(folder.join("image.bin"), &data).unwrap();
+    fs::write(folder.join("notes.txt"), b"hello\n").unwrap();
+    let inbox = folder.join("inbox");
+    fs::create_dir(&inbox).unwrap();
+    let state = transfer_stopped(
+        folder,
+        ModemProtocol::Zmodem,
+        TransferAction::Receive(inbox.clone()),
+        "sz",
+        &["notes.txt", "image.bin"],
+        Stop::YesAfter(Duration::from_secs(15)),
+        false,
+    )
+    .await;
+    assert_eq!(state, TransferState::Done);
+    assert_eq!(fs::read(inbox.join("notes.txt")).unwrap(), b"hello\n");
+    assert_eq!(fs::read(inbox.join("image.bin")).unwrap(), data);
 }

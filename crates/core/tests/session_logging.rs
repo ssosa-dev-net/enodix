@@ -9,7 +9,9 @@ mod support;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use enodix_core::logging::{LogFolder, PlainText, SessionLog};
+use enodix_core::activity::{ActivityKind, ActivityLog};
+use enodix_core::job::results::RunStore;
+use enodix_core::logging::{LogFolder, PlainText, SessionLog, APP_MARK};
 use enodix_core::session::{
     CloseReason, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
     SessionTarget, TerminalSize,
@@ -560,6 +562,57 @@ async fn closed_despite_the_disk(
     .expect("a hung disk kept the session from closing")
 }
 
+/// The day's list kept in `root`'s `jobs` folder.
+fn activity_in(root: &Path) -> ActivityLog {
+    ActivityLog::new(RunStore::new(root.join("jobs")))
+}
+
+/// Today's activity kept in `root`, once it lists something (it is
+/// written off the session's thread).
+async fn listed_today(root: &Path) -> Vec<enodix_core::activity::ActivityEntry> {
+    let mut today = Vec::new();
+    for _ in 0..100 {
+        today = activity_in(root).day(&ActivityLog::today()).unwrap();
+        if !today.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    today
+}
+
+/// The one log file below `root`, once it holds `wanted` (its thread may
+/// still be writing it).
+async fn log_once_it_holds(root: &Path, wanted: &str) -> String {
+    let mut text = String::new();
+    for _ in 0..100 {
+        let logs: Vec<String> = files_below(root)
+            .into_iter()
+            .filter(|name| name.ends_with(".log"))
+            .collect();
+        assert!(logs.len() <= 1, "{logs:?}");
+        if let Some(name) = logs.first() {
+            text = fs::read_to_string(root.join(name)).unwrap();
+            if text.contains(wanted) {
+                return text;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no log holds {wanted:?}: {text}");
+}
+
+/// The line a log that gave up ends with (#363), checked for its parts.
+fn gave_up_line(log: &str) -> &str {
+    let line = log.lines().last().unwrap_or_default();
+    assert!(
+        line.starts_with(&format!("{APP_MARK} --- the log gave up at ")),
+        "{line}"
+    );
+    assert!(line.ends_with(" ---"), "{line}");
+    line
+}
+
 /// A session to `r1.yaml` logging through `disk`, connected.
 async fn open_on_disk(
     disk: impl FnOnce(SessionLog) -> SessionLog,
@@ -573,7 +626,8 @@ async fn open_on_disk(
     let server = TestSshServer::start().await;
     let (temp, workspace) = workspace(&[("r1.yaml", host(&server, ""))]);
     let log_root = TempDir::new().unwrap();
-    let logs = LogFolder::new(log_root.path());
+    // The day's list beside the logs, for a log that cannot be closed.
+    let logs = LogFolder::new(log_root.path()).with_activity(activity_in(log_root.path()));
     let manager = support::manager();
     let id = HostId::new("r1.yaml");
     let target = workspace
@@ -622,12 +676,42 @@ async fn a_hung_disk_does_not_hold_the_session_back_and_ends_the_log() {
     );
     assert_eq!(failures.len(), 1, "{failures:?}");
     gate.open();
+
+    // Once the disk answers, the log says where it gave up, why and how
+    // much it dropped, instead of looking like a log that ended (#363).
+    let log = log_once_it_holds(_folders.2.path(), "the log gave up").await;
+    let line = gave_up_line(&log);
+    assert!(
+        line.contains("the disk or share is too slow to keep up"),
+        "{line}"
+    );
+    let dropped: u64 = line
+        .split("; ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no count: {line}"));
+    assert!(dropped > 0, "{line}");
+    assert!(
+        line.contains(
+            "bytes of output waiting to be written were dropped, and nothing after them is in this log"
+        ),
+        "{line}"
+    );
+    // No footer: the session's end was not logged.
+    assert!(!log.contains("# Ended: "), "{log}");
+    // It was closed once the disk answered: not listed as a log that could
+    // not be closed.
+    let today = activity_in(_folders.2.path())
+        .day(&ActivityLog::today())
+        .unwrap();
+    assert!(today.is_empty(), "{today:?}");
 }
 
 #[tokio::test]
 async fn a_disk_that_never_finishes_writing_does_not_keep_the_session_from_closing() {
     let gate = Gate::default();
-    let (_server, _folders, manager, id, mut events) = open_on_disk(|log| gate.disk(log)).await;
+    let (_server, folders, manager, id, mut events) = open_on_disk(|log| gate.disk(log)).await;
     let mut failures = Vec::new();
     output_and_failures(&mut events, PROMPT, &mut failures).await;
     assert!(failures.is_empty(), "{failures:?}");
@@ -646,7 +730,37 @@ async fn a_disk_that_never_finishes_writing_does_not_keep_the_session_from_closi
         "{}",
         failures[0]
     );
+
+    // Listed in today's activity as a log that could not be closed (#363).
+    let root = folders.2.path();
+    let today = listed_today(root).await;
+    assert_eq!(today.len(), 1, "{today:?}");
+    assert_eq!(today[0].kind, ActivityKind::Log);
+    assert_eq!(
+        today[0].what,
+        "session log not closed: it was not finished writing when the session closed"
+    );
+    assert_eq!(today[0].hosts, ["r1"]);
+    let file = today[0].outcome.clone().unwrap();
+    assert!(file.ends_with(".log"), "{file}");
+    assert!(today[0].operator.is_some());
+
+    // When the write it was in returns, the file says it gave up.
     gate.open();
+    let log = log_once_it_holds(root, "the log gave up").await;
+    assert_eq!(fs::read_to_string(&file).unwrap(), log);
+    let line = gave_up_line(&log);
+    assert!(
+        line.contains("it was not finished writing when the session closed"),
+        "{line}"
+    );
+    assert!(!log.contains("# Ended: "), "{log}");
+    // Listed once.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        activity_in(root).day(&ActivityLog::today()).unwrap().len(),
+        1
+    );
 }
 
 #[tokio::test]

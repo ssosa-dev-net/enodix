@@ -4519,6 +4519,7 @@ async fn session_reconnect(
     configs: State<'_, Configs>,
     relays: State<'_, SessionRelays>,
     records: State<'_, SessionRecords>,
+    stops: State<'_, PasteStops>,
     id: u64,
     size: Size,
     on_output: Channel<InvokeResponseBody>,
@@ -4535,6 +4536,9 @@ async fn session_reconnect(
 ) -> Result<Reconnected, ReconnectFailure> {
     let window = calling_window(&window)?;
     let session = SessionId(id);
+    // The new connection is not being closed: a stop for the old one,
+    // handled after its close, ends here (#353 follow-up).
+    stops.done(id);
     let failed = |error: enodix_core::session::SessionError| error.to_string();
     // Read before the login is: a lock meanwhile refuses to keep it (#96).
     let logins_as_of = manager.logins_generation();
@@ -5657,6 +5661,22 @@ fn session_transfer_cancel(manager: State<'_, SessionManager>, id: u64) -> Resul
         .map_err(|error| error.to_string())
 }
 
+/// Answers the question `question` the ZMODEM receive on the session `id`
+/// asks (#351): `yes` takes more files or the larger file, no stops or
+/// skips it. An answer to another question than the one waiting is
+/// dropped.
+#[tauri::command]
+fn session_transfer_answer(
+    manager: State<'_, SessionManager>,
+    id: u64,
+    question: u64,
+    yes: bool,
+) -> Result<(), String> {
+    manager
+        .answer_transfer(SessionId(id), QuestionId(question), yes)
+        .map_err(|error| error.to_string())
+}
+
 /// Turns down the ZMODEM transfer the session `id` offered (#135): the
 /// device's `sz` or `rz` is told to stop.
 #[tauri::command]
@@ -6360,6 +6380,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
     } = start;
     builder
         .setup(move |app| {
+            // Who the user is, asked of the system off the main thread: a
+            // record made before it answers uses the environment's answer,
+            // marked, never waiting (#363).
+            enodix_core::logging::start_operator_lookup();
             // The app's identifier, defined once (`tauri.conf.json`): its
             // data folders and its keychain entries are named after it.
             let identifier = app.config().identifier.clone();
@@ -6655,7 +6679,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // What was done from this computer, for the day's list (#153).
             let activity = ActivityLog::new(runs.clone()).with_app_version(&version);
             app.manage(StepRuns::new().with_activity(activity.clone()));
-            app.manage(activity);
+            app.manage(activity.clone());
             // Runs kept before secret answers were left out are cleaned
             // of them, once (#94).
             app.manage(RunsCleaned(Mutex::new(runs.clean_secret_answers_once())));
@@ -6748,10 +6772,13 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 data_folder,
                 app_state: Mutex::new(()),
                 log_preferences: Mutex::new(log_preferences),
-                logs: LogFolder::new(log_folder).with_app(
-                    &product_name(app.handle()),
-                    &app.package_info().version.to_string(),
-                ),
+                // A log that could not be closed is listed in Today (#363).
+                logs: LogFolder::new(log_folder)
+                    .with_app(
+                        &product_name(app.handle()),
+                        &app.package_info().version.to_string(),
+                    )
+                    .with_activity(activity),
                 credentials,
                 workspace: Mutex::new(None),
                 watcher: Mutex::new(None),
@@ -7019,6 +7046,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_break,
             session_transfer_start,
             session_transfer_cancel,
+            session_transfer_answer,
             session_zmodem_refuse,
             session_forwards,
             forwards_list,

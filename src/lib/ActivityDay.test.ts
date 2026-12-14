@@ -94,6 +94,27 @@ test("the day's entries are listed as the core gives them, with who did them", a
   );
 });
 
+test("a log that could not be closed is listed with its file, and a user name from the environment is marked", async () => {
+  shell.answer("activity_day", () => [
+    {
+      at: "2026-12-02T11:00:00.000+01:00",
+      kind: "log",
+      operator: { ...operator, user_from_environment: true },
+      what: "session log not closed: it was not finished writing when the session closed",
+      hosts: ["r1"],
+      outcome: "C:/logs/r1/2026-12-02_10-00-00.log",
+    },
+  ]);
+  await open();
+  expect(rows()[0].dataset.activityKind).toBe("log");
+  const who = rows()[0].querySelector("[data-activity-who]")?.textContent;
+  expect(who).toContain("Session log");
+  expect(who).toContain("ana@NOC-7 (user name from the environment)");
+  expect(rows()[0].querySelector("[data-activity-outcome]")?.textContent).toBe(
+    "C:/logs/r1/2026-12-02_10-00-00.log",
+  );
+});
+
 test("an empty day says what the list is for", async () => {
   shell.answer("activity_day", () => []);
   await open();

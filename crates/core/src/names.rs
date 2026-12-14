@@ -31,3 +31,41 @@ pub(crate) fn same_name(a: &str, b: &str) -> bool {
 pub(crate) fn same_trimmed_name(a: &str, b: &str) -> bool {
     same_name(a.trim(), b.trim())
 }
+
+/// Why a device's `name` cannot be one plain file name on every system,
+/// if it cannot (#351): the one rule for a name a device gives a file
+/// written here, whether by ZMODEM, the TFTP server (each part of its
+/// path) or the Files tab. Refused: an empty name, `.` and `..`, a `/` or
+/// `\` (a path), a `:` (a drive or an NTFS stream), control characters
+/// and `* ? " < > |`, a character that shows as nothing or turns the text
+/// around ([`crate::platform::invisible`]), a name that starts with a
+/// blank or ends in a dot or a blank (Windows drops those), and Windows'
+/// device names (`NUL.txt`, `COM3`).
+pub(crate) fn plain_file_name(name: &str) -> Result<(), &'static str> {
+    use crate::workspace::{forbidden_in_file_names, is_device_name};
+    if name.is_empty() {
+        return Err("no name");
+    }
+    if name == "." || name == ".." {
+        return Err("not a file name");
+    }
+    if name.contains(['/', '\\']) {
+        return Err("a path, not a plain file name");
+    }
+    if name.contains(':') {
+        return Err("a drive or a stream, not a plain file name");
+    }
+    if name.chars().any(forbidden_in_file_names) {
+        return Err("characters a file name cannot have");
+    }
+    if name.chars().any(crate::platform::invisible) {
+        return Err("a character that shows as nothing or turns the text around");
+    }
+    if name.ends_with(['.', ' ']) || name.starts_with(' ') {
+        return Err("a name that starts with a blank or ends in a dot or blank");
+    }
+    if is_device_name(name) {
+        return Err("a device name on Windows");
+    }
+    Ok(())
+}

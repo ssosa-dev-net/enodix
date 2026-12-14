@@ -159,7 +159,11 @@ it, and the terminals in tabs and split panes.
   refresh button looks again (steps and pastes are not announced). Job
   runs write nothing to a session log; steps and pastes write a note there
   only when the session is logged and **Log what the app did**
-  (`log_actions`) is on (see Session logs in [Sessions](sessions.md)).
+  (`log_actions`) is on (see Session logs in [Sessions](sessions.md)). A
+  session log the disk had not finished writing when its session closed is
+  listed too ("Session log", with its file), as it may be missing its end.
+  The user is the account the app runs as, asked of the system; a name the
+  system did not give (taken from the environment) is marked so.
 - **Send a file to many hosts**: **Send file…** sits beside Run snippet
   and Run script (a folder's or host's details sheet, the tree's context
   menu, a saved filter's actions) and opens a job tab with a pre-flight
