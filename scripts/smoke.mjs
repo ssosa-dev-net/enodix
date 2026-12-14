@@ -21441,6 +21441,26 @@ async function editInventory({
   );
   step("a platform definition added a guarded command, and reset removed it");
 
+  // Secret patterns (#346): what the form adds to the masking is written
+  // as the difference, and reset takes it away again.
+  await clickOn(`${platformRow("eos")} [data-platform-action=edit]`);
+  await until("the eos form", formOpen);
+  await fillForm(
+    { "platform-secret-patterns": "auth-token (\\S+)" },
+    platformForm,
+  );
+  await until("the secret pattern in the platforms file", () =>
+    /eos:\n {2}secret_patterns: .*auth-token \(\\S\+\)/.test(
+      contents(platformsFile) ?? "",
+    ),
+  );
+  await clickOn(`${platformRow("eos")} [data-platform-action=reset]`);
+  await until(
+    "the secret pattern gone with the reset",
+    () => !contents(platformsFile)?.includes("eos:"),
+  );
+  step("a platform definition added a secret pattern, and reset removed it");
+
   // A pattern that cannot be used is refused, and the file stays.
   const before = contents(platformsFile);
   await clickOn(`${platformsDialog} [data-platform-action=new]`);

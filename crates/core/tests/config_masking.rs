@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use enodix_core::configs::{mask_secrets, ConfigStore, SaveOutcome, MASK};
+use enodix_core::configs::{mask_config, mask_secrets, ConfigStore, MaskRules, SaveOutcome, MASK};
 use enodix_core::workspace::HostId;
 use tempfile::TempDir;
 
@@ -263,6 +263,461 @@ fn a_keyword_after_a_type_or_a_level_is_the_secret() {
     );
 }
 
+// #346: the forms two reviews found masking let through.
+
+#[test]
+fn snmp_hosts_in_a_vrf_mask_the_community_not_the_vrf() {
+    masks(
+        "snmp-server host 10.0.0.1 vrf MGMT version 2c S3cretComm",
+        "snmp-server host 10.0.0.1 vrf MGMT version 2c <masked>",
+    );
+    masks(
+        "snmp-server host 10.0.0.1 vrf MGMT informs version 2c S3cretComm udp-port 162",
+        "snmp-server host 10.0.0.1 vrf MGMT informs version 2c <masked> udp-port 162",
+    );
+    masks(
+        "snmp-server host 10.0.0.1 vrf MGMT version 3 priv ops",
+        "snmp-server host 10.0.0.1 vrf MGMT version 3 priv ops",
+    );
+}
+
+#[test]
+fn a_type_with_a_letter_is_a_type_and_its_cipher_is_masked() {
+    // EOS prints type 8a (AES) for its keys.
+    masks(
+        "tacacs-server key 8a xL2r9WQkTiRNs6mZ1oYc0w==",
+        "tacacs-server key 8a <masked>",
+    );
+    masks(
+        "radius-server host 10.0.0.9 vrf MGMT key 8a 4bXk2Pzq7Ro9vUfW1Hy3sA==",
+        "radius-server host 10.0.0.9 vrf MGMT key 8a <masked>",
+    );
+    masks(
+        "   neighbor 10.0.0.2 password 8a 9jK2l3Mn4oP5qR6s7tU8vw==",
+        "   neighbor 10.0.0.2 password 8a <masked>",
+    );
+    // `key` alone in a server block, whatever its type.
+    masks("   key 8a 0zX1cV2bN3mA4sD5fG6h==", "   key 8a <masked>");
+    masks("   key 8 $8$aBcD$eFgHiJkLmN", "   key 8 <masked>");
+    masks(" key 6 KLMNOPQRSTUVWX", " key 6 <masked>");
+}
+
+#[test]
+fn clear_text_runs_to_the_end_of_the_line() {
+    masks(
+        "username admin password 0 My Pass Phrase",
+        "username admin password 0 <masked>",
+    );
+    masks(
+        "username admin privilege 15 secret 0 two words",
+        "username admin privilege 15 secret 0 <masked>",
+    );
+    masks("enable password My Pass", "enable password <masked>");
+    masks(" password line pass word", " password <masked>");
+    masks(
+        "tacacs-server key 0 shared key text",
+        "tacacs-server key 0 <masked>",
+    );
+    // FRR's vtysh passwords.
+    masks("password zebra", "password <masked>");
+    masks("enable password zebra", "enable password <masked>");
+    // Not a password: the keyword words stay.
+    masks("password encryption aes", "password encryption aes");
+    masks("password strength-check", "password strength-check");
+}
+
+#[test]
+fn private_keys_between_begin_and_end_become_one_mark() {
+    // NX-OS, EOS and Linux print PEM blocks as they are.
+    let text = "hostname r1\n\
+crypto key import rsa k1 pem\n\
+-----BEGIN RSA PRIVATE KEY-----\n\
+MIIEpAIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun\n\
+VTLw7onLRnrq0/IzW7yWR7QkrmBL7jTKEn5u+qKhbwKfBstIs+bMY2Zkp18gnTxK\n\
+-----END RSA PRIVATE KEY-----\n\
+interface Ethernet1\n";
+    let expected = "hostname r1\n\
+crypto key import rsa k1 pem\n\
+-----BEGIN RSA PRIVATE KEY-----\n\
+<masked>\n\
+-----END RSA PRIVATE KEY-----\n\
+interface Ethernet1\n";
+    masks(text, expected);
+
+    // Indented and with CRLF, an OpenSSH key and a certificate.
+    let text = "  -----BEGIN OPENSSH PRIVATE KEY-----\r\n  b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\r\n  AAAAC3NzaC1lZDI1NTE5AAAAIGx==\r\n  -----END OPENSSH PRIVATE KEY-----\r\n-----BEGIN CERTIFICATE-----\r\nMIIBszCCAVmgAwIBAgIUeM\r\n-----END CERTIFICATE-----\r\n";
+    masks(
+        text,
+        "  -----BEGIN OPENSSH PRIVATE KEY-----\r\n  <masked>\r\n  -----END OPENSSH PRIVATE KEY-----\r\n-----BEGIN CERTIFICATE-----\r\n<masked>\r\n-----END CERTIFICATE-----\r\n",
+    );
+}
+
+#[test]
+fn junos_certificates_and_keys_in_quotes_are_masked() {
+    let text = "set security pki local-certificate web certificate \"-----BEGIN CERTIFICATE-----\n\
+MIIDdzCCAl+gAwIBAgIEbVYt0zANBgkqhkiG9w0BAQsFADBsMRAwDgYDVQQGEwdV\n\
+-----END CERTIFICATE-----\n\"\n\
+set security pki local-certificate web private-key \"-----BEGIN PRIVATE KEY-----\n\
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n\
+-----END PRIVATE KEY-----\n\"\n\
+set system host-name vmx1\n";
+    let masked = mask_secrets(text);
+    assert!(!masked.contains("MII"), "{masked}");
+    assert!(masked.contains("set system host-name vmx1\n"), "{masked}");
+    assert!(masked.contains("-----BEGIN PRIVATE KEY-----\n<masked>\n-----END PRIVATE KEY-----"));
+    assert_eq!(mask_secrets(&masked), masked);
+}
+
+#[test]
+fn a_block_with_no_end_is_masked_to_the_end() {
+    masks(
+        "hostname r1\n-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIIr\nhostname cut\n",
+        "hostname r1\n-----BEGIN EC PRIVATE KEY-----\n<masked>",
+    );
+}
+
+#[test]
+fn ios_certificate_chains_in_hex_become_one_mark() {
+    let text = "crypto pki certificate chain TP-self-signed-4108271926\n\
+ certificate self-signed 01\n\
+  3082032E 30820216 A0030201 02020101 300D0609 2A864886 F70D0101 05050030\n\
+  30312E30 2C060355 04031325 494F532D 53656C66 2D536967 6E65642D 43657274\n\
+  B5A3\n\
+  \tquit\n\
+crypto key pubkey-chain rsa\n\
+ named-key peer1\n\
+  key-string\n\
+   30820122 300D0609 2A864886 F70D0101 01050003 82010F00 3082010A 02820101\n\
+   00C7E8A4\n\
+  quit\n\
+!\n";
+    let expected = "crypto pki certificate chain TP-self-signed-4108271926\n\
+ certificate self-signed 01\n\
+  <masked>\n\
+  \tquit\n\
+crypto key pubkey-chain rsa\n\
+ named-key peer1\n\
+  key-string\n\
+   <masked>\n\
+  quit\n\
+!\n";
+    masks(text, expected);
+}
+
+#[test]
+fn hsrp_and_vrrp_authentication() {
+    masks(
+        " standby 1 authentication s3cret",
+        " standby 1 authentication <masked>",
+    );
+    masks(
+        " standby 1 authentication text s3cret",
+        " standby 1 authentication text <masked>",
+    );
+    masks(
+        " standby 1 authentication md5 key-string 7 0822455D0A16",
+        " standby 1 authentication md5 key-string 7 <masked>",
+    );
+    masks(
+        " standby 1 authentication md5 key-chain HSRP",
+        " standby 1 authentication md5 key-chain HSRP",
+    );
+    masks(
+        " vrrp 10 authentication text s3cret",
+        " vrrp 10 authentication text <masked>",
+    );
+    // NX-OS, inside `vrrp 10`; EOS.
+    masks(
+        "    authentication text s3cret",
+        "    authentication text <masked>",
+    );
+    masks(
+        "   vrrp 10 peer authentication text s3cret",
+        "   vrrp 10 peer authentication text <masked>",
+    );
+}
+
+#[test]
+fn key_chains_macsec_and_private_keys() {
+    masks(
+        "  key-octet-string 7 075C70181C5A4B5744 cryptographic-algorithm aes-256-cmac",
+        "  key-octet-string 7 <masked> cryptographic-algorithm aes-256-cmac",
+    );
+    masks("  key-string 8a 1a2B3c4D5e", "  key-string 8a <masked>");
+    masks("   key 1", "   key 1");
+    // EOS MACsec: `key <ckn> 7 <cak>`.
+    masks(
+        "      key 1234abcd 7 0822455D0A160822455D0A16",
+        "      key 1234abcd 7 <masked>",
+    );
+    // Junos MACsec and private keys.
+    masks(
+        "set security macsec connectivity-association CA1 pre-shared-key cak \"$9$Abc.dEF\"",
+        "set security macsec connectivity-association CA1 pre-shared-key cak <masked>",
+    );
+    masks(
+        "set security pki local-certificate c1 private-key \"$9$q.5QAp0IhrlvLEc\"",
+        "set security pki local-certificate c1 private-key <masked>",
+    );
+    // WireGuard: VyOS, wg-quick, Junos-like `private-key`.
+    masks(
+        "set interfaces wireguard wg0 private-key 'yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk='",
+        "set interfaces wireguard wg0 private-key <masked>",
+    );
+    masks(
+        "PrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=",
+        "PrivateKey = <masked>",
+    );
+    masks(
+        "PresharedKey = /UwcSPg38hW/D9Y3tcS1FOV0K1wuURMbS0sesJEP5ak=",
+        "PresharedKey = <masked>",
+    );
+    masks(
+        "set interfaces wireguard wg0 peer site2 preshared-key 'abcd'",
+        "set interfaces wireguard wg0 peer site2 preshared-key <masked>",
+    );
+    // VyOS `pki`: base64 DER on one line.
+    masks(
+        "set pki certificate web private key 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASC'",
+        "set pki certificate web private key <masked>",
+    );
+    masks(
+        "set pki ca root certificate 'MIIDdzCCAl+gAwIBAgIEbVYt0zANBgkq'",
+        "set pki ca root certificate <masked>",
+    );
+}
+
+#[test]
+fn sr_linux_secrets() {
+    masks(
+        "/system aaa server-group tacacs1 server 10.0.0.5 tacacs secret-key $aes1$AW0bv4tFtxl9U28=$ZlJYn6Fqv1oxbmW8b0bXQQ==",
+        "/system aaa server-group tacacs1 server 10.0.0.5 tacacs secret-key <masked>",
+    );
+    masks(
+        "/system aaa authentication admin-user password $y$j9T$9uE1/Hq8nVo0YyNmX7ZgG.$",
+        "/system aaa authentication admin-user password <masked>",
+    );
+    masks(
+        "/system snmp access-group SNMPv2-RO community-entry RO-Community community $aes1$AWAh3Ri0=$Gm2s",
+        "/system snmp access-group SNMPv2-RO community-entry RO-Community community <masked>",
+    );
+    masks(
+        "/network-instance default protocols bgp group g1 authentication keychain k1",
+        "/network-instance default protocols bgp group g1 authentication keychain k1",
+    );
+}
+
+#[test]
+fn a_login_in_a_url_is_masked() {
+    masks(
+        " path ftp://backup:Hunter2@10.0.0.9/configs/",
+        " path ftp://backup:<masked>@10.0.0.9/configs/",
+    );
+    masks(
+        "copy running-config scp://admin:p4ss@192.0.2.1/r1.cfg",
+        "copy running-config scp://admin:<masked>@192.0.2.1/r1.cfg",
+    );
+    masks(
+        "ip http client source-interface Gi1 https://example.com:8443/x",
+        "ip http client source-interface Gi1 https://example.com:8443/x",
+    );
+}
+
+#[test]
+fn what_the_rules_miss_the_check_masks_and_reports() {
+    // No rule knows IKEv2's `authentication local pre-share key x`: the
+    // check finds the value after `key`.
+    let text = "crypto ikev2 profile P1\n authentication local pre-share key cisco123\n authentication remote pre-share\n";
+    let masked = mask_config(text, &MaskRules::default());
+    assert_eq!(
+        masked.text,
+        "crypto ikev2 profile P1\n authentication local pre-share key <masked>\n authentication remote pre-share\n"
+    );
+    assert_eq!(masked.may_hold_secret, vec![2]);
+
+    // A type and a long cipher, and a hash, after a word no rule knows.
+    let masked = mask_config(
+        "foo bar 7 0822455D0A16084F\nvendor-thing $6$salt$hash\n",
+        &MaskRules::default(),
+    );
+    assert_eq!(masked.text, "foo bar 7 <masked>\nvendor-thing <masked>\n");
+    assert_eq!(masked.may_hold_secret, vec![1]);
+
+    // Masked text checks clean.
+    let again = mask_config(&masked.text, &MaskRules::default());
+    assert!(again.may_hold_secret.is_empty());
+}
+
+#[test]
+fn a_platform_adds_its_own_rules() {
+    let rules = MaskRules::with_pattern(Some(r"auth-token (\S+)")).unwrap();
+    assert_eq!(
+        mask_config("cloud agent auth-token AbC123 region eu\n", &rules).text,
+        "cloud agent auth-token <masked> region eu\n"
+    );
+    // No group: the whole match.
+    let rules = MaskRules::with_pattern(Some(r"tok_[A-Za-z0-9]+")).unwrap();
+    assert_eq!(mask_config("x tok_abc y\n", &rules).text, "x <masked> y\n");
+    assert!(MaskRules::with_pattern(Some("(")).is_err());
+    assert!(MaskRules::with_pattern(Some("  ")).is_ok());
+}
+
+/// Real-looking configurations of each built-in platform: none of the
+/// secrets they hold is left, every other line reads as it was, and
+/// nothing is reported (the rules know every secret in them).
+#[test]
+fn a_sample_of_each_built_in_platform() {
+    let samples: [(&str, &str, &[&str]); 6] = [
+        (
+            "ios",
+            "Building configuration...\n\
+hostname r1\n\
+enable secret 9 $9$nhEmQVczB7dqsO$X.HsgL6x1il0RxkOSSvyQYwucySCt7qFm4v7pqCxkKM\n\
+username admin privilege 15 password 0 My Pass Phrase\n\
+aaa new-model\n\
+interface GigabitEthernet1\n\
+ description uplink to core (password reset 2024)\n\
+ ip address 10.0.0.1 255.255.255.0\n\
+ standby 1 ip 10.0.0.254\n\
+ standby 1 authentication HsRpKey\n\
+ ip ospf message-digest-key 1 md5 7 0822455D0A16\n\
+router bgp 65000\n\
+ neighbor 10.0.0.2 password 7 060506324F41\n\
+tacacs server T1\n\
+ address ipv4 10.0.0.5\n\
+ key 7 104D000A0618\n\
+snmp-server community Publ1cC0mm RO\n\
+snmp-server host 10.0.0.1 vrf MGMT version 2c S3cretComm\n\
+crypto isakmp key 6 IsakmpK3y address 203.0.113.1\n\
+key chain KC\n\
+ key 1\n\
+  key-string 7 0822455D0A1608\n\
+line vty 0 4\n\
+ password 7 05080F1C2243\n\
+ login\n\
+end\n",
+            &[
+                "nhEmQVczB7", "My Pass", "HsRpKey", "0822455D0A16", "060506324F41",
+                "104D000A0618", "Publ1cC0mm", "S3cretComm", "IsakmpK3y", "05080F1C2243",
+            ],
+        ),
+        (
+            "nxos",
+            "!Command: show running-config\n\
+feature tacacs+\n\
+username admin password 5 $5$KHJMpS6o$z8Qb5aUl7G6ZmFZ/hz.GP3qyd3Y2.CqjbxW4V3Gm0dC  role network-admin\n\
+password strength-check\n\
+tacacs-server host 10.0.0.5 key 7 \"WtIlHb4u\"\n\
+radius-server host 10.0.0.6 key 7 \"Fewhg123\" authentication accounting\n\
+snmp-server user ops network-operator auth md5 0x1a2b3c4d5e6f priv 0x6f5e4d3c2b1a localizedkey\n\
+snmp-server community NxComm group network-operator\n\
+interface Vlan10\n\
+  vrrp 10\n\
+    authentication text VrrpTxt\n\
+router ospf 1\n\
+interface Ethernet1/1\n\
+  ip ospf authentication-key 3 0822455D0A16abcd\n",
+            &[
+                "KHJMpS6o", "WtIlHb4u", "Fewhg123", "0x1a2b3c4d5e6f", "0x6f5e4d3c2b1a",
+                "NxComm", "VrrpTxt", "0822455D0A16abcd",
+            ],
+        ),
+        (
+            "eos",
+            "! Command: show running-config\n\
+username admin privilege 15 role network-admin secret sha512 $6$Ab9xYz$Q1w2e3r4t5y6u7i8o9p0\n\
+enable password sha512 $6$Ena$Bl3\n\
+tacacs-server key 8a xL2r9WQkTiRNs6mZ1oYc0w==\n\
+radius-server host 10.0.0.9 vrf MGMT key 8a 4bXk2Pzq7Ro9vUfW1Hy3sA==\n\
+snmp-server community EosComm ro\n\
+snmp-server host 10.0.0.1 vrf MGMT version 2c EosTrap\n\
+router bgp 65000\n\
+   neighbor 10.0.0.2 password 8a 9jK2l3Mn4oP5qR6s7tU8vw==\n\
+interface Vlan10\n\
+   vrrp 10 peer authentication text EosVrrp\n\
+mac security\n\
+   profile MS1\n\
+      key 1234abcd 7 0822455D0A160822455D0A16\n\
+management api http-commands\n\
+   no shutdown\n",
+            &[
+                "Ab9xYz", "Ena$Bl3", "xL2r9WQk", "4bXk2Pzq", "EosComm", "EosTrap", "9jK2l3Mn",
+                "EosVrrp", "0822455D0A160822455D0A16",
+            ],
+        ),
+        (
+            "junos",
+            "set system host-name vmx1\n\
+set system root-authentication encrypted-password \"$6$9xK2$Qe1hJunos\"\n\
+set system login user ops authentication encrypted-password \"$1$abc$JunosUser\"\n\
+set system tacplus-server 10.0.0.5 secret \"$9$JunosTac\"\n\
+set snmp community JunosComm authorization read-only\n\
+set protocols bgp group ibgp authentication-key \"$9$JunosBgp\"\n\
+set security ike policy p1 pre-shared-key ascii-text \"$9$JunosPsk\"\n\
+set security macsec connectivity-association CA1 pre-shared-key cak \"$9$JunosCak\"\n\
+set security authentication-key-chains key-chain KC key 0 secret \"$9$JunosKc\"\n\
+set policy-options community BLACKHOLE members 65535:666\n",
+            &[
+                "Qe1hJunos", "JunosUser", "JunosTac", "JunosComm", "JunosBgp", "JunosPsk",
+                "JunosCak", "JunosKc",
+            ],
+        ),
+        (
+            "srlinux",
+            "/system aaa authentication admin-user password $y$j9T$SrlAdmin\n\
+/system aaa server-group tacacs1 server 10.0.0.5 tacacs secret-key $aes1$SrlTac=$x==\n\
+/system snmp access-group SNMPv2-RO community-entry RO-Community community $aes1$SrlComm=$y==\n\
+/system tls server-profile web key $aes1$SrlKey=$z==\n\
+/network-instance mgmt type ip-vrf\n",
+            &["SrlAdmin", "SrlTac", "SrlComm", "SrlKey"],
+        ),
+        (
+            "frr",
+            "frr version 10.2.1\n\
+hostname frr1\n\
+password zebra\n\
+enable password zebra2\n\
+key chain KC\n\
+ key 1\n\
+  key-string FrrKeyString\n\
+interface eth1\n\
+ ip ospf authentication-key FrrOspf\n\
+ ip ospf message-digest-key 1 md5 FrrMd5\n\
+router bgp 65000\n\
+ neighbor 10.0.0.2 password FrrBgp\n\
+line vty\n",
+            &["zebra", "FrrKeyString", "FrrOspf", "FrrMd5", "FrrBgp"],
+        ),
+    ];
+    for (platform, text, secrets) in samples {
+        let masked = mask_config(text, &MaskRules::default());
+        for secret in secrets {
+            assert!(
+                !masked.text.contains(secret),
+                "{platform}: {secret} left in\n{}",
+                masked.text
+            );
+        }
+        assert!(
+            masked.may_hold_secret.is_empty(),
+            "{platform}: reported {:?}\n{}",
+            masked.may_hold_secret,
+            masked.text
+        );
+        assert_eq!(
+            masked.text.lines().count(),
+            text.lines().count(),
+            "{platform}: lines added or dropped"
+        );
+        for (line, kept) in text.lines().zip(masked.text.lines()) {
+            if !line.contains(char::is_numeric) && !secrets.iter().any(|s| line.contains(s)) {
+                assert_eq!(line, kept, "{platform}: a line without a secret changed");
+            }
+        }
+        assert_eq!(mask_secrets(&masked.text), masked.text, "{platform}: twice");
+    }
+}
+
 fn host() -> HostId {
     HostId::new("Site/r1.yaml")
 }
@@ -280,7 +735,13 @@ fn a_masked_copy_hides_secrets_and_the_kept_version_does_not_change() {
     let to = TempDir::new().unwrap();
 
     let copy = store
-        .export_masked("ws", &host(), &version, to.path(), true)
+        .export_masked(
+            "ws",
+            &host(),
+            &version,
+            to.path(),
+            Some(&MaskRules::default()),
+        )
         .unwrap();
     assert_eq!(
         fs::read_to_string(copy).unwrap(),
@@ -311,11 +772,11 @@ fn the_text_for_the_clipboard_is_masked_when_asked() {
     };
 
     let real = store
-        .read_for_export("ws", &host(), &version, false)
+        .read_for_export("ws", &host(), &version, None)
         .unwrap();
     assert_eq!(real, CONFIG);
     let masked = store
-        .read_for_export("ws", &host(), &version, true)
+        .read_for_export("ws", &host(), &version, Some(&MaskRules::default()))
         .unwrap();
     assert!(!masked.contains("$1$abc") && !masked.contains("public"));
 }

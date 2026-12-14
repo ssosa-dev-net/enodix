@@ -639,7 +639,10 @@
       </span>
 
       <span></span>
-      <label class="check">
+      <label
+        class="check"
+        title="A best effort: the known commands and forms of the built-in platforms, and each platform's secret patterns. Read a masked file before you share it."
+      >
         <input
           type="checkbox"
           name="preference-config-git-mask"
@@ -653,7 +656,10 @@
       </label>
 
       <span></span>
-      <label class="check">
+      <label
+        class="check"
+        title="A best effort: the known commands and forms of the built-in platforms, and each platform's secret patterns. Read a masked file before you share it."
+      >
         <input
           type="checkbox"
           name="preference-config-export-mask"

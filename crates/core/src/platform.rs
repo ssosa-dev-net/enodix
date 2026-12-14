@@ -100,6 +100,14 @@ pub struct PlatformDefinition {
     /// console logged in ([`logout_command`]).
     #[serde(default)]
     pub logout_command: Option<String>,
+    /// A pattern for secrets the built-in masking rules do not know, on
+    /// this platform's hosts (#346): on every line of a configuration that
+    /// leaves the app masked (the git store, a masked copy), the text of
+    /// its first capture group, or of the whole match if it has none, is
+    /// replaced by `<masked>` ([`crate::configs::MaskRules`]). Only adds:
+    /// the built-in rules always apply.
+    #[serde(default)]
+    pub secret_patterns: Option<String>,
 }
 
 impl PlatformDefinition {
@@ -151,6 +159,7 @@ impl PlatformDefinition {
             (USERNAME_PROMPT, &self.username_prompt),
             (PASSWORD_PROMPT_KEY, &self.password_prompt),
             (LOGOUT_COMMAND, &self.logout_command),
+            (SECRET_PATTERNS, &self.secret_patterns),
         ] {
             if let Some(value) = value {
                 field(key, value);
@@ -246,6 +255,7 @@ impl PlatformDefinition {
             (PAGER_PATTERN, &self.pager_pattern),
             (USERNAME_PROMPT, &self.username_prompt),
             (PASSWORD_PROMPT_KEY, &self.password_prompt),
+            (SECRET_PATTERNS, &self.secret_patterns),
         ] {
             if let Some(pattern) = pattern {
                 if let Err(error) = check_pattern(pattern) {
@@ -290,6 +300,7 @@ pub(crate) const GUARDED_COMMANDS: &str = "guarded_commands";
 pub(crate) const USERNAME_PROMPT: &str = "username_prompt";
 pub(crate) const PASSWORD_PROMPT_KEY: &str = "password_prompt";
 pub(crate) const LOGOUT_COMMAND: &str = "logout_command";
+pub(crate) const SECRET_PATTERNS: &str = "secret_patterns";
 
 /// The most seconds a timeout may be: a day.
 pub const MAX_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
@@ -433,6 +444,7 @@ impl BuiltInPlatform {
             password_prompt: text(self.password_prompt),
             // Supplied in code (`logout_command()`), never in the definition.
             logout_command: None,
+            secret_patterns: None,
         }
     }
 }

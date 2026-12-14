@@ -537,6 +537,12 @@ export interface PlatformDefinition {
    * job on a serial console (#134): closing the port does not log out.
    */
   logoutCommand?: string | null;
+  /**
+   * A pattern for secrets the built-in masking rules miss (#346): the text
+   * of its first group, or the whole match, is masked on every line of a
+   * configuration that leaves the app masked. Only adds.
+   */
+  secretPatterns?: string | null;
 }
 
 /**

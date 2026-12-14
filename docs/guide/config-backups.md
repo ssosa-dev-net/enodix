@@ -119,25 +119,55 @@ like the real one: `enable secret 5 <masked>`,
   configurations saved or copied from the history**, cleared as it starts,
   because there you usually ask for the real thing).
 
-Both are in **Preferences**, for this computer. The versions the app keeps are
+Both are in **Preferences**, for this computer, and both are a best effort
+(see below; the boxes say so when you point at them). The versions the app keeps are
 never changed, and the history window shows and compares the real text, so a
 changed password still shows as a change there. In a masked file or
 repository a changed password alone is no change: it makes no new commit.
 
-What is masked, on Cisco IOS, IOS XE and NX-OS, Arista EOS and Junos: the
-value after `password` and `secret` (types 0, 5, 7, 8, 9 and `sha512`),
-`enable`, `username` and line passwords, BGP and OSPF passwords and keys,
-`key-string`, `authentication-key`, `message-digest-key`, SNMP community
-strings and SNMPv3 keys, TACACS+ and RADIUS `key`, pre-shared keys (`crypto
-isakmp key`, `pre-shared-key`), Junos `encrypted-password`, `ascii-text` and
-any `$1$`, `$5$`, `$6$`, `$8$`, `$9$` hash. Description, remark and comment
-lines are left alone.
+Masking is a best effort: a list of known commands and forms, checked
+after the fact, not a guarantee. It covers every built-in platform (Cisco
+IOS and IOS XE, NX-OS, Arista EOS, Junos in `set` and braces form, Nokia
+SR Linux and FRR), whatever the host's platform says, plus the private keys
+of WireGuard and VyOS. What is masked:
 
-The rules are a list of known commands, not a guarantee. A secret in a
-command they do not know, in a banner, or in free text stays, and so does
-the Junos `community public {` of the braces form. Read a masked file before
-you share it. Export of a job run's output is not a configuration and is not
-masked.
+- the value after `password` and `secret` and their types (`0`, `5`, `7`,
+  `8`, `8a`, `9`, `sha512`): `enable`, `username` and line passwords, BGP
+  and OSPF passwords; after type `0` (clear text) and in a bare `enable
+  password` or `password` line, the rest of the line, so a password with
+  spaces goes whole;
+- `key-string`, `key-octet-string`, `authentication-key`,
+  `message-digest-key`, HSRP `standby <n> authentication`, VRRP
+  `authentication text`, SNMP community strings (an SNMP host in a `vrf`
+  too) and SNMPv3 keys, TACACS+ and RADIUS `key` (a `key` line alone in a
+  server block too), pre-shared keys (`crypto isakmp key`,
+  `pre-shared-key`, MACsec `cak`), `private-key`, `secret-key`,
+  `preshared-key`, WireGuard's `PrivateKey`, Junos `encrypted-password` and
+  `ascii-text`, any `<word>-password` or `-secret`, and a password in a URL
+  (`ftp://user:<masked>@host/`);
+- any hash: `$1$`, `$5$`, `$6$`, `$8$`, `$9$`, `$y$`, `$2b$`, SR Linux
+  `$aes1$`;
+- blocks of several lines: everything between a `-----BEGIN ...-----` line
+  and its `-----END ...-----` line (private keys, certificates, static keys)
+  and an IOS certificate or key in hexadecimal (up to its `quit`) become one
+  `<masked>` line. A block with no end is masked to the end of the file.
+  These are the only lines a masked file does not keep one for one;
+- whatever a host's platform adds with `secret_patterns` (see
+  [`_platforms.yaml`](inventory.md#_platformsyaml)).
+
+Description, remark and comment lines are left alone.
+
+After the rules, a check reads every line again. A hash form, a type
+followed by a long cipher (`7 0822455D0A16...`), or a `password`, `secret`,
+`key` (or on an SNMP line, `community`) word still followed by an unmasked
+value is masked as well, and for the git store the run's result says which
+lines of which files **may hold a secret**: the rules may be missing a
+command there, worth a look and, if it is one, a `secret_patterns` entry.
+
+A secret in a command none of this knows, in a banner, or in free text
+stays, and so does the Junos `community public {` of the braces form. Read a
+masked file before you share it. Export of a job run's output is not a
+configuration and is not masked.
 
 ## Keep fewer versions
 

@@ -31,7 +31,8 @@
     | "guardedCommands"
     | "usernamePrompt"
     | "passwordPrompt"
-    | "logoutCommand";
+    | "logoutCommand"
+    | "secretPatterns";
   const FIELDS: readonly {
     key: Field;
     id: string;
@@ -160,6 +161,14 @@
       placeholder: "optional, built in: exit on ios, eos and nxos",
       note: "Sent at the end of a job on a host reached on a serial console: closing the port does not log out of the console. Left blank, the built-in platforms ios, eos and nxos use exit (to clear it, write logout_command: '' in the platforms file); with none, the job says it left the console logged in.",
     },
+    {
+      key: "secretPatterns",
+      id: "secret-patterns",
+      label: "Secret patterns",
+      mono: true,
+      placeholder: "optional, e.g. auth-token (\\S+)",
+      note: "More secrets to mask when a configuration leaves the app masked (the git store, a masked copy): on every line, the text of the first group in brackets, or the whole match, becomes <masked>. Only adds to the built-in rules.",
+    },
   ];
 
   /** A definition as the form edits it: every value as text. */
@@ -209,6 +218,7 @@
         usernamePrompt: definition.usernamePrompt ?? "",
         passwordPrompt: definition.passwordPrompt ?? "",
         logoutCommand: definition.logoutCommand ?? "",
+        secretPatterns: definition.secretPatterns ?? "",
       },
     };
   }
@@ -238,6 +248,7 @@
       usernamePrompt: value(form.values.usernamePrompt),
       passwordPrompt: value(form.values.passwordPrompt),
       logoutCommand: value(form.values.logoutCommand),
+      secretPatterns: value(form.values.secretPatterns),
     };
   }
 

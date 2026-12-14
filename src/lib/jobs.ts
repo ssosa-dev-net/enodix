@@ -397,7 +397,15 @@ export interface FetchedFile {
 
 /** What writing a backup run to the git store did (#163). */
 export type GitOutcome =
-  | { kind: "committed"; commit: string; hosts: number; files: string[] }
+  | {
+      kind: "committed";
+      commit: string;
+      hosts: number;
+      files: string[];
+      /** Lines the masking check found a value on that the rules had
+       * left (#346): masked too, but worth a look. */
+      mayHoldSecret?: { file: string; lines: number[] }[];
+    }
   | { kind: "unchanged"; hosts: number }
   | { kind: "failed"; reason: string };
 
@@ -406,9 +414,18 @@ export function gitOutcomeText(outcome: GitOutcome): string {
   if (outcome.kind === "failed")
     return `The git store was not updated: ${outcome.reason}`;
   const hosts = `${outcome.hosts} host${outcome.hosts === 1 ? "" : "s"}`;
-  return outcome.kind === "committed"
-    ? `Committed ${outcome.commit} to the git store: ${outcome.files.length} of ${hosts} changed.`
-    : `Nothing to commit to the git store: ${hosts} unchanged.`;
+  if (outcome.kind !== "committed")
+    return `Nothing to commit to the git store: ${hosts} unchanged.`;
+  const text = `Committed ${outcome.commit} to the git store: ${outcome.files.length} of ${hosts} changed.`;
+  const flagged = outcome.mayHoldSecret ?? [];
+  if (flagged.length === 0) return text;
+  const where = flagged
+    .map(
+      ({ file, lines }) =>
+        `${file} line${lines.length === 1 ? "" : "s"} ${lines.join(", ")}`,
+    )
+    .join("; ");
+  return `${text} May hold a secret (masked by the check, worth a look): ${where}.`;
 }
 
 export type JobEvent =
