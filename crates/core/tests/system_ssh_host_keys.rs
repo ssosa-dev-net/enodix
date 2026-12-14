@@ -57,6 +57,7 @@ fn host_at(host: &str, port: u16) -> SystemSshHost {
         port,
         username: Some("admin".into()),
         identity_file: None,
+        agent_key: None,
         jumps: None,
     }
 }
@@ -676,6 +677,7 @@ async fn a_key_file_the_client_would_misread_ends_the_tab_before_it_starts() {
         missing.path().join("no-such-ssh").to_str(),
         &SystemSshHost {
             identity_file: Some(missing.path().join("${HOME}").join("id_rsa")),
+            agent_key: None,
             ..host_at("10.0.0.7", 22)
         },
         Vec::new(),
@@ -878,6 +880,7 @@ async fn an_old_devices_key_is_asked_about_and_then_accepted_by_the_installed_cl
             port: device.port(),
             username: Some("admin".into()),
             identity_file: Some(keys.path().join("no_such_key")),
+            agent_key: None,
             jumps: None,
         },
         vec![(

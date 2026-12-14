@@ -42,9 +42,15 @@ A profile has a name, a username and one way to log in:
   agent does not hold it, the login fails at once, without reaching the
   device. A failed login says how many keys were tried.
 
-  Scripts and the Python bridge (Nornir, Netmiko) do not follow the key you
-  pick: their library tries every key the agent holds, so **Only this key**
-  does not hold there.
+  The key you pick holds outside the app's own SSH too. A host opened with
+  the system's ssh client is given the key's public half (`-i`, with
+  `IdentitiesOnly=yes` for **Only this key**), so OpenSSH asks the agent
+  for that key alone, or first. Scripts and the Python bridge (Nornir,
+  Netmiko, NAPALM's Netmiko-based drivers, host enrichment) give paramiko
+  that key alone, or first; scrapli gets it alone with **Only this key**.
+  With **Only this key** and a key the agent does not hold, those hosts get
+  no login, as in the app. Scripts are given the key itself, never a
+  certificate the agent holds for it.
 
 Any profile can also have an **Enable secret**, for devices that ask for a
 second password when you go into privileged mode. Jobs use it to answer that

@@ -118,8 +118,14 @@ What you get:
     `napalm` connection options, the key file and its passphrase
     (`use_keys`/`key_file`/`passphrase`, `auth_private_key`/
     `auth_private_key_passphrase`, `optional_args`);
-  - an agent profile sets only `username`: the library uses your SSH agent
-    itself (Netmiko and NAPALM get `allow_agent`);
+  - an agent profile sets `username`, and the library uses your SSH agent
+    itself (Netmiko and NAPALM get `allow_agent`). If the profile names a
+    key, Netmiko and NAPALM get that key as `pkey` (signed by the agent):
+    with **Only this key** alone (`allow_agent` and `use_keys` false),
+    otherwise first; scrapli, with **Only this key**, gets its public half
+    as `auth_private_key` with `IdentitiesOnly=yes`. **Only this key** with
+    a key the agent does not hold gives the host no login
+    (`enodix.login_withheld` says why);
   - an enable secret goes to those options too (`secret`,
     `auth_secondary`).
 

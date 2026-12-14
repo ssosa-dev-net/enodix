@@ -119,9 +119,10 @@ pub use system_ssh::{
     ask_client_algorithms, ask_client_algorithms_within, filter_known_algorithms, find_program,
     find_program_in, host_key_alias, kept_client_algorithms, legacy_options, private_folders_root,
     private_folders_root_from, sweep_stale, system_ssh_target, system_ssh_target_asking,
-    ClientAlgorithms, SystemSshHost, SystemSshJumps, SystemSshTarget, FALLBACK_HOST_KEY_ALIAS,
-    KNOWN_HOSTS_FILE, NO_IDENTITY_FILE, PRIVATE_FOLDER_LOCK, PRIVATE_FOLDER_PREFIX, QUERY_LIMIT,
-    SCANNED_FILE, SYSTEM_SSH_PROGRAM, SYSTEM_SSH_WARNING, TYPED_WHILE_ASKING, WAITING_FOR_CLIENT,
+    ClientAlgorithms, SystemSshHost, SystemSshJumps, SystemSshTarget, AGENT_KEY_FILE,
+    FALLBACK_HOST_KEY_ALIAS, KNOWN_HOSTS_FILE, NO_IDENTITY_FILE, PRIVATE_FOLDER_LOCK,
+    PRIVATE_FOLDER_PREFIX, QUERY_LIMIT, SCANNED_FILE, SYSTEM_SSH_PROGRAM, SYSTEM_SSH_WARNING,
+    TYPED_WHILE_ASKING, WAITING_FOR_CLIENT,
 };
 
 /// Identifies one session within its [`SessionManager`].

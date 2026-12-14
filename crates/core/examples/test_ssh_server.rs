@@ -2,7 +2,7 @@
 //! tried by hand without a real device:
 //!
 //! ```text
-//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--telnet-tls <port>] [--telnet-tls-ca <port> <CA file>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>]
+//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--telnet-tls <port>] [--telnet-tls-ca <port> <CA file>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>] [--named-key-agent <pipe or socket>] [--keys-tried <file>]
 //! ```
 //!
 //! Port 0 (for any of them) takes a free one; the lines printed name it.
@@ -58,6 +58,14 @@
 //! client never logs in.
 //! With `--encrypted-key`, the first server's client key is written to the
 //! file, encrypted with the passphrase `key phrase` (#121).
+//! With `--named-key-agent`, an SSH agent at the given named pipe or Unix
+//! socket holds two keys (#262): first a key no server accepts, then the
+//! client key of the `--device` server (else the first server's). The
+//! credential agent's profiles `agent-only` (that key's fingerprint, only
+//! this key), `agent-first` (its fingerprint without `SHA256:`, first) and
+//! `agent-decoy` (the decoy's fingerprint, only this key) name them. With `--keys-tried`, the fingerprints of the keys
+//! clients tried on that same server are written to the file, one per
+//! line, each time one more is tried.
 //! With `--small-group-device`, a server with the same logins that does
 //! only the Diffie-Hellman group exchange and sends a 1024-bit group
 //! listens on the given port: the app refuses the group even with the
@@ -80,7 +88,7 @@ const DEVICE_HOSTNAME: &str = "lab-r1";
 
 fn usage() -> ! {
     eprintln!(
-        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--telnet-tls <port>] [--telnet-tls-ca <port> <CA file>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>]"
+        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--telnet-tls <port>] [--telnet-tls-ca <port> <CA file>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>] [--named-key-agent <pipe or socket>] [--keys-tried <file>]"
     );
     std::process::exit(2);
 }
@@ -102,9 +110,15 @@ async fn main() {
     let mut unsupported_port = None;
     let mut small_group_port = None;
     let mut encrypted_key = None;
+    let mut named_key_agent: Option<String> = None;
+    let mut keys_tried_file: Option<std::path::PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--agent" {
+        if arg == "--named-key-agent" {
+            named_key_agent = Some(args.next().unwrap_or_else(|| usage()));
+        } else if arg == "--keys-tried" {
+            keys_tried_file = Some(args.next().unwrap_or_else(|| usage()).into());
+        } else if arg == "--agent" {
             agent_path = Some(args.next().unwrap_or_else(|| usage()));
         } else if arg == "--old-device" {
             let port = args.next().unwrap_or_else(|| usage());
@@ -296,9 +310,28 @@ async fn main() {
         }
         None => None,
     };
-    let _credential_agent = credential_agent.map(|(folder, scope)| {
-        serve_credentials(&folder, &scope, device.as_ref().unwrap_or(&server))
-    });
+    // The key no server accepts, which `--named-key-agent` holds first.
+    let decoy = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+        .expect("a new key");
+    let accepting = device.as_ref().unwrap_or(&server);
+    let _named_key_agent = match named_key_agent {
+        Some(path) => {
+            let accepted = accepting.client_key().clone();
+            let agent = support::agent::TestAgent::start_at(
+                path.clone().into(),
+                &[decoy.clone(), accepted],
+            )
+            .await;
+            if agent.is_none() {
+                eprintln!("something already listens at {path}");
+                std::process::exit(1);
+            }
+            agent
+        }
+        None => None,
+    };
+    let _credential_agent = credential_agent
+        .map(|(folder, scope)| serve_credentials(&folder, &scope, accepting, decoy.public_key()));
     println!(
         "test SSH server listening on 127.0.0.1:{} (username {:?} or {:?}, password {:?}, code {:?})",
         server.port(),
@@ -367,7 +400,25 @@ async fn main() {
             file.display()
         );
     }
-    std::future::pending::<()>().await;
+    match keys_tried_file {
+        // Written whenever a client has tried one more key.
+        Some(file) => {
+            let mut written = None;
+            loop {
+                let tried = accepting.quirks().keys_tried();
+                if written != Some(tried.len()) {
+                    let text: String = tried.iter().map(|key| format!("{key}\n")).collect();
+                    let next = file.with_extension("writing");
+                    if std::fs::write(&next, text).is_ok() && std::fs::rename(&next, &file).is_ok()
+                    {
+                        written = Some(tried.len());
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
 }
 
 /// What the `--unsupported-device` stand-in offers: legacy algorithms the
@@ -396,6 +447,7 @@ fn serve_credentials(
     folder: &std::path::Path,
     scope: &str,
     server: &support::TestSshServer,
+    decoy: &russh::keys::PublicKey,
 ) -> enodix_core::credentials::AgentServer {
     use enodix_core::credentials::{
         AgentEndpoint, AgentServer, CredentialProfile, CredentialStore, MemoryStore, ProfileAuth,
@@ -435,6 +487,38 @@ fn serve_credentials(
             },
             enable_secret: None,
         },
+        // The keys `--named-key-agent` holds (#262).
+        CredentialProfile {
+            name: "agent-only".into(),
+            username: support::USERNAME.into(),
+            auth: ProfileAuth::Agent {
+                key: Some(fingerprint(server.client_key().public_key())),
+                only_this_key: true,
+            },
+            enable_secret: None,
+        },
+        CredentialProfile {
+            name: "agent-first".into(),
+            username: support::USERNAME.into(),
+            auth: ProfileAuth::Agent {
+                key: Some(
+                    fingerprint(server.client_key().public_key())
+                        .trim_start_matches("SHA256:")
+                        .to_owned(),
+                ),
+                only_this_key: false,
+            },
+            enable_secret: None,
+        },
+        CredentialProfile {
+            name: "agent-decoy".into(),
+            username: support::USERNAME.into(),
+            auth: ProfileAuth::Agent {
+                key: Some(fingerprint(decoy)),
+                only_this_key: true,
+            },
+            enable_secret: None,
+        },
     ];
     let store = MemoryStore::new();
     for profile in &profiles {
@@ -462,6 +546,11 @@ fn serve_credentials(
     });
     println!("credential agent: {described}");
     agent
+}
+
+/// A key's `SHA256:` fingerprint, as the agent lists it.
+fn fingerprint(key: &russh::keys::PublicKey) -> String {
+    key.fingerprint(russh::keys::HashAlg::Sha256).to_string()
 }
 
 /// What the agent answers a program outside a job (this test) once the
