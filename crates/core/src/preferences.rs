@@ -673,6 +673,12 @@ impl Preferences {
         self
     }
 
+    /// What the key `chord` (as written in the keymap) pastes, if it is a
+    /// mapping in force whose text is sent as a paste (#374, #375).
+    pub fn mapped_paste(&self, chord: &str) -> Option<keymap::MappedPaste> {
+        keymap::MappedPaste::of(self.keymap_resolved.get(chord)?)
+    }
+
     /// Every action's key now: its own if the user moved it, else its
     /// default. A yielding action ([`YIELDING_ACTIONS`]) whose default the
     /// user's snippet key or another moved action holds has no key, and is

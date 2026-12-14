@@ -42,11 +42,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use super::{
-    plan_guarded_group_paste, plan_guarded_paste, GroupPastePlan, PastePlan, PasteRules,
+    plan_group_text, plan_guarded_paste, plan_mapped_paste, GroupPastePlan, PastePlan, PasteRules,
     PasteSafety,
 };
 use crate::activity::{paste_text, ActivityLog};
 use crate::guard::CommandGuard;
+use crate::keymap::MappedPaste;
 use crate::session::{Encoding, SessionId, SessionManager, SessionRecords};
 use crate::workspace::Workspace;
 
@@ -195,6 +196,8 @@ struct Grant {
     /// A plan whose text the device's encoding cannot hold (#112): never
     /// approved, so none of its lines goes out, whatever the window says.
     refused: bool,
+    /// Planned as the text of a key the user mapped (#374).
+    mapped_key: bool,
     made: Instant,
 }
 
@@ -231,7 +234,29 @@ impl PasteGate {
         now: SessionNow,
         rules: PasteRules,
     ) -> GatedPastePlan {
-        let mut plan = plan_guarded_paste(text, &now.safety, rules, &now.guard);
+        let plan = plan_guarded_paste(text, &now.safety, rules, &now.guard);
+        self.keep_one(session, plan, now)
+    }
+
+    /// Plans the text of a key the user mapped (#374, #375) for `session`,
+    /// as [`Self::plan`] does, but with `plan_mapped_paste`: the
+    /// control characters the user wrote in the mapping ask nothing by
+    /// themselves, and the plan is marked [`PastePlan::mapped_key`] (the
+    /// window sends its lines without the bracketed-paste markers). Every
+    /// other question stands, and its lines pass [`Self::pasted`] as any
+    /// paste's do.
+    pub fn plan_mapped(
+        &self,
+        session: SessionId,
+        mapped: &MappedPaste,
+        now: SessionNow,
+        rules: PasteRules,
+    ) -> GatedPastePlan {
+        let plan = plan_mapped_paste(mapped.text(), &now.safety, rules, &now.guard);
+        self.keep_one(session, plan, now)
+    }
+
+    fn keep_one(&self, session: SessionId, mut plan: PastePlan, now: SessionNow) -> GatedPastePlan {
         controls_once_encoded(&mut plan, &now.safety);
         let refused = !plan.unencodable.is_empty();
         let token = self.keep(
@@ -239,8 +264,17 @@ impl PasteGate {
             None,
             !plan.confirm,
             refused,
+            plan.mapped_key,
         );
         GatedPastePlan { plan, token }
+    }
+
+    /// Whether the plan of `token` is the text of a key the user mapped
+    /// ([`Self::plan_mapped`], [`Self::plan_group_mapped`]): its lines go
+    /// out without the bracketed-paste markers (#374). `false` for a token
+    /// not known.
+    pub fn is_mapped_key(&self, token: &PasteToken) -> bool {
+        self.lock().get(token).is_some_and(|grant| grant.mapped_key)
     }
 
     /// Plans a group paste for the group's `members` as the core has them
@@ -256,7 +290,28 @@ impl PasteGate {
         rules: PasteRules,
         revision: u64,
     ) -> GatedGroupPastePlan {
-        self.plan_many(members, rules, Some(revision))
+        self.plan_many(members, rules, Some(revision), false)
+    }
+
+    /// Plans the text of a key the user mapped (#374, #375) for the group's
+    /// `members` at its `revision`, as [`Self::plan_group`] does with
+    /// [`Self::plan_mapped`]'s rule for each member: each session, whether
+    /// it receives the text (a member left out still counts for the
+    /// question), and the session now.
+    pub fn plan_group_mapped(
+        &self,
+        members: &[(SessionId, bool, SessionNow)],
+        mapped: &MappedPaste,
+        rules: PasteRules,
+        revision: u64,
+    ) -> GatedGroupPastePlan {
+        let members: Vec<(SessionId, Option<&str>, SessionNow)> = members
+            .iter()
+            .map(|(session, receives, now)| {
+                (*session, receives.then_some(mapped.text()), now.clone())
+            })
+            .collect();
+        self.plan_many(&members, rules, Some(revision), true)
     }
 
     /// Plans one text for several sessions that are not the multi-send
@@ -276,7 +331,7 @@ impl PasteGate {
             .iter()
             .map(|(session, text, now)| (*session, Some(*text), now.clone()))
             .collect();
-        self.plan_many(&members, rules, None)
+        self.plan_many(&members, rules, None, false)
     }
 
     fn plan_many(
@@ -284,13 +339,14 @@ impl PasteGate {
         members: &[(SessionId, Option<&str>, SessionNow)],
         rules: PasteRules,
         revision: Option<u64>,
+        mapped_key: bool,
     ) -> GatedGroupPastePlan {
         let common = members.iter().find_map(|(_, text, _)| *text).unwrap_or("");
         let all: Vec<(&str, PasteSafety, &CommandGuard)> = members
             .iter()
             .map(|(_, text, now)| (text.unwrap_or(common), now.safety, &now.guard))
             .collect();
-        let asked = plan_guarded_group_paste(&all, rules);
+        let asked = plan_group_text(&all, rules, mapped_key);
         let sending: Vec<&(SessionId, Option<&str>, SessionNow)> = members
             .iter()
             .filter(|(_, text, _)| text.is_some())
@@ -299,7 +355,7 @@ impl PasteGate {
             .iter()
             .map(|(_, text, now)| (text.unwrap_or(""), now.safety, &now.guard))
             .collect();
-        let mut plan = plan_guarded_group_paste(&texts, rules);
+        let mut plan = plan_group_text(&texts, rules, mapped_key);
         for (member, (_, _, now)) in plan.members.iter_mut().zip(&sending) {
             controls_once_encoded(member, &now.safety);
         }
@@ -315,7 +371,7 @@ impl PasteGate {
             .zip(&plan.members)
             .map(|((session, _, now), member)| (*session, (member.lines.clone(), now.clone())))
             .collect();
-        let token = self.keep(sessions, revision, !plan.confirm, refused);
+        let token = self.keep(sessions, revision, !plan.confirm, refused, mapped_key);
         GatedGroupPastePlan { plan, token }
     }
 
@@ -500,6 +556,7 @@ impl PasteGate {
         group_revision: Option<u64>,
         approved: bool,
         refused: bool,
+        mapped_key: bool,
     ) -> PasteToken {
         let token = PasteToken::new();
         let mut grants = self.lock();
@@ -523,6 +580,7 @@ impl PasteGate {
                 group_revision,
                 approved: approved && !refused,
                 refused,
+                mapped_key,
                 made: Instant::now(),
             },
         );
@@ -602,15 +660,17 @@ pub fn is_typing(data: &[u8]) -> bool {
     if data.len() > MAX_TYPED_BYTES {
         return false;
     }
-    if matches!(
-        data,
-        b"\r" | b"\n" | b"\r\n" | b"\x1b\r" | b"\x1b\n" | b"\x1bOM"
-    ) {
+    // One Enter alone ([`super::ENTER`]), CR or LF with an Escape before
+    // it (Alt+Enter).
+    let enter = |bytes: &[u8]| super::ENTER.iter().any(|e| e.as_bytes() == bytes);
+    if enter(data) || (data.first() == Some(&0x1b) && matches!(&data[1..], b"\r" | b"\n")) {
         return true;
     }
     let nel = data.windows(2).any(|pair| pair == [0xc2, 0x85]);
-    let keypad_enter = data.windows(3).any(|three| three == b"\x1bOM");
-    !(nel || keypad_enter || data.iter().any(|byte| matches!(byte, b'\r' | b'\n')))
+    let has_enter = super::ENTER
+        .iter()
+        .any(|e| data.windows(e.len()).any(|part| part == e.as_bytes()));
+    !(nel || has_enter)
 }
 
 /// Whether `data` is one or more old-style (X10) mouse reports, as the

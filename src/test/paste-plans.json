@@ -2,6 +2,7 @@
   {
     "encoding": "utf-8",
     "environment": null,
+    "key": false,
     "plan": {
       "confirm": false,
       "controls": false,
@@ -10,6 +11,7 @@
       "lines": [
         "show version"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "show version",
       "unencodable": "",
@@ -21,6 +23,7 @@
   {
     "encoding": "utf-8",
     "environment": "production",
+    "key": false,
     "plan": {
       "confirm": false,
       "controls": false,
@@ -29,6 +32,7 @@
       "lines": [
         "show version"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "show version",
       "unencodable": "",
@@ -40,6 +44,7 @@
   {
     "encoding": "utf-8",
     "environment": null,
+    "key": false,
     "plan": {
       "confirm": true,
       "controls": false,
@@ -49,6 +54,7 @@
         "show version\n",
         "show clock\n"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "show version\nshow clock\n",
       "unencodable": "",
@@ -60,6 +66,7 @@
   {
     "encoding": "utf-8",
     "environment": null,
+    "key": false,
     "plan": {
       "confirm": true,
       "controls": false,
@@ -69,6 +76,7 @@
         "conf t\n",
         "end\n"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "conf t\nend\n",
       "unencodable": "",
@@ -80,6 +88,7 @@
   {
     "encoding": "utf-8",
     "environment": null,
+    "key": false,
     "plan": {
       "confirm": true,
       "controls": false,
@@ -96,6 +105,7 @@
         "conf t\n",
         "reload\n"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "conf t\nreload\n",
       "unencodable": "",
@@ -107,6 +117,7 @@
   {
     "encoding": "utf-8",
     "environment": "production",
+    "key": false,
     "plan": {
       "confirm": true,
       "controls": false,
@@ -123,6 +134,7 @@
         "conf t\n",
         "reload\n"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "conf t\nreload\n",
       "unencodable": "",
@@ -134,6 +146,7 @@
   {
     "encoding": "utf-8",
     "environment": null,
+    "key": false,
     "plan": {
       "confirm": false,
       "controls": false,
@@ -142,6 +155,7 @@
       "lines": [
         "show run\n"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "show run\n",
       "unencodable": "",
@@ -153,6 +167,7 @@
   {
     "encoding": "utf-8",
     "environment": null,
+    "key": false,
     "plan": {
       "confirm": true,
       "controls": false,
@@ -168,6 +183,7 @@
       "lines": [
         "reload\n"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "reload\n",
       "unencodable": "",
@@ -179,6 +195,7 @@
   {
     "encoding": "utf-8",
     "environment": "production",
+    "key": false,
     "plan": {
       "confirm": true,
       "controls": false,
@@ -194,6 +211,7 @@
       "lines": [
         "reload\n"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "reload\n",
       "unencodable": "",
@@ -205,6 +223,7 @@
   {
     "encoding": "utf-8",
     "environment": "production",
+    "key": false,
     "plan": {
       "confirm": true,
       "controls": true,
@@ -220,6 +239,7 @@
       "lines": [
         "reload\r"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "reload^M\n",
       "unencodable": "",
@@ -231,6 +251,7 @@
   {
     "encoding": "utf-8",
     "environment": null,
+    "key": false,
     "plan": {
       "confirm": true,
       "controls": true,
@@ -239,6 +260,7 @@
       "lines": [
         "show version\u001b[2K\b\b\b"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "show version^[[2K^H^H^H",
       "unencodable": "",
@@ -250,6 +272,7 @@
   {
     "encoding": "utf-8",
     "environment": null,
+    "key": false,
     "plan": {
       "confirm": true,
       "controls": true,
@@ -259,6 +282,7 @@
         "show ver\r",
         "reload"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "show ver^M\nreload",
       "unencodable": "",
@@ -270,6 +294,7 @@
   {
     "encoding": "utf-8",
     "environment": null,
+    "key": false,
     "plan": {
       "confirm": true,
       "controls": true,
@@ -278,6 +303,7 @@
       "lines": [
         "show ver‮sion"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "show ver\\u{202e}sion",
       "unencodable": "",
@@ -289,6 +315,7 @@
   {
     "encoding": "utf-8",
     "environment": "production",
+    "key": false,
     "plan": {
       "confirm": true,
       "controls": true,
@@ -305,6 +332,7 @@
         "ok\n",
         "reload\n"
       ],
+      "mappedKey": false,
       "markerRemoved": true,
       "shown": "ok\nreload\n",
       "unencodable": "",
@@ -316,6 +344,7 @@
   {
     "encoding": "iso-8859-1",
     "environment": null,
+    "key": false,
     "plan": {
       "confirm": false,
       "controls": false,
@@ -324,6 +353,7 @@
       "lines": [
         "show run\n"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "show run\n",
       "unencodable": "",
@@ -335,6 +365,7 @@
   {
     "encoding": "cp437",
     "environment": null,
+    "key": false,
     "plan": {
       "confirm": true,
       "controls": true,
@@ -343,6 +374,7 @@
       "lines": [
         "x​‮y\n"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "x\\u{200b}\\u{202e}\\u{9d}y\n",
       "unencodable": "​‮",
@@ -354,6 +386,7 @@
   {
     "encoding": "iso-8859-1",
     "environment": null,
+    "key": false,
     "plan": {
       "confirm": false,
       "controls": false,
@@ -362,6 +395,7 @@
       "lines": [
         "description café € 日\n"
       ],
+      "mappedKey": false,
       "markerRemoved": false,
       "shown": "description café € 日\n",
       "unencodable": "€日",
@@ -369,5 +403,96 @@
       "waitPromptSecs": 0
     },
     "text": "description café € 日\n"
+  },
+  {
+    "encoding": "utf-8",
+    "environment": null,
+    "key": true,
+    "plan": {
+      "confirm": false,
+      "controls": false,
+      "guarded": [],
+      "lineDelayMs": 0,
+      "lines": [
+        "show version\n"
+      ],
+      "mappedKey": true,
+      "markerRemoved": false,
+      "shown": "show version\n",
+      "unencodable": "",
+      "unencodableShown": "",
+      "waitPromptSecs": 0
+    },
+    "text": "show version\n"
+  },
+  {
+    "encoding": "utf-8",
+    "environment": null,
+    "key": true,
+    "plan": {
+      "confirm": false,
+      "controls": true,
+      "guarded": [],
+      "lineDelayMs": 0,
+      "lines": [
+        "\u0015show ip int br\n"
+      ],
+      "mappedKey": true,
+      "markerRemoved": false,
+      "shown": "^Ushow ip int br\n",
+      "unencodable": "",
+      "unencodableShown": "",
+      "waitPromptSecs": 0
+    },
+    "text": "\u0015show ip int br\n"
+  },
+  {
+    "encoding": "utf-8",
+    "environment": "production",
+    "key": true,
+    "plan": {
+      "confirm": true,
+      "controls": true,
+      "guarded": [],
+      "lineDelayMs": 0,
+      "lines": [
+        "\u0015show ip int br\n"
+      ],
+      "mappedKey": true,
+      "markerRemoved": false,
+      "shown": "^Ushow ip int br\n",
+      "unencodable": "",
+      "unencodableShown": "",
+      "waitPromptSecs": 0
+    },
+    "text": "\u0015show ip int br\n"
+  },
+  {
+    "encoding": "utf-8",
+    "environment": null,
+    "key": true,
+    "plan": {
+      "confirm": true,
+      "controls": true,
+      "guarded": [
+        {
+          "command": "rel[oad]",
+          "line": "reload",
+          "number": 1,
+          "source": "everywhere"
+        }
+      ],
+      "lineDelayMs": 0,
+      "lines": [
+        "\u0015reload\n"
+      ],
+      "mappedKey": true,
+      "markerRemoved": false,
+      "shown": "^Ureload\n",
+      "unencodable": "",
+      "unencodableShown": "",
+      "waitPromptSecs": 0
+    },
+    "text": "\u0015reload\n"
   }
 ]

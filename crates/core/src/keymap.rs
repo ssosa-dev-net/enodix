@@ -79,6 +79,29 @@ pub struct ResolvedKey {
     pub problem: Option<String>,
 }
 
+/// The text a key the user mapped pastes (#374, #375), as only the
+/// user's own preferences give it ([`crate::preferences::Preferences::mapped_paste`]).
+/// Planned with [`crate::paste::PasteGate::plan_mapped`], the control
+/// characters the user wrote in it ask nothing by themselves, and the
+/// plan says to send its lines without the bracketed-paste markers; every
+/// other question of a paste stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappedPaste(String);
+
+impl MappedPaste {
+    pub(crate) fn of(resolved: &ResolvedKey) -> Option<Self> {
+        if resolved.problem.is_some() {
+            return None;
+        }
+        resolved.paste.clone().map(Self)
+    }
+
+    /// The text, as [`ResolvedKey::paste`] has it.
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Reads the escapes of a string mapping into the text it types:
 /// `\r \n \t \e \a \b \f \v \0`, `\\`, `\^`, `\xNN` (a byte, so the bytes
 /// together must be UTF-8), and `^X` notation (`^C` is 0x03, `^[` is Escape,
@@ -183,13 +206,10 @@ pub fn typed_chunks(text: &str) -> Vec<String> {
     let mut rest = text;
     let mut current = String::new();
     while !rest.is_empty() {
-        let token = ["\x1bOM", "\r\n", "\r", "\n"]
-            .iter()
-            .find(|token| rest.starts_with(**token));
-        match token {
+        match crate::paste::enter_at(rest) {
             Some(token) => {
                 // An Escape right before a line break goes with it.
-                let escape = current.ends_with('\x1b') && *token != "\x1bOM";
+                let escape = current.ends_with('\x1b') && token != "\x1bOM";
                 if escape {
                     current.pop();
                 }
@@ -199,7 +219,7 @@ pub fn typed_chunks(text: &str) -> Vec<String> {
                 chunks.push(if escape {
                     format!("\x1b{token}")
                 } else {
-                    (*token).to_string()
+                    token.to_string()
                 });
                 rest = &rest[token.len()..];
             }

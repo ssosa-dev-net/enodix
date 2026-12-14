@@ -42,6 +42,30 @@
     stopPasteHere(token);
     void stopPasteInCore(token).catch(() => {});
   }
+
+  /** A paste of a tab's own being planned or sent, as Ctrl+C typed while
+   * keys wait for it cancels it (#376): its lines not sent yet are not. */
+  interface PasteCancel {
+    cancelled: boolean;
+    /** The plan's token, once it has one. */
+    token?: string;
+  }
+  /** A paste typed keys wait for (#376). */
+  interface Hold {
+    done: boolean;
+    /** Sent whole. */
+    sent: boolean;
+    /** Ctrl+C can cancel it (a group paste's hold cannot). */
+    cancellable: boolean;
+    cancel(): void;
+  }
+  /** Keys held longer than this are said on the terminal (#376). */
+  const HELD_NOTE_MS = 1000;
+  /** How long a group paste's keys wait for the tab's own part to arrive
+   * once the paste was handed to the members; then they are dropped. */
+  const OWN_PART_WAIT_MS = 10_000;
+  /** How long a part's outcome is kept for a wait that comes later. */
+  const OWN_PART_KEPT_MS = 120_000;
 </script>
 
 <script lang="ts">
@@ -56,7 +80,13 @@
   import ForwardsMarker from "./ForwardsMarker.svelte";
   import MultiSendWaiting from "./MultiSendWaiting.svelte";
   import { isRawKey } from "./keyBindings";
-  import { isTyping, terminalInput, type TerminalInput } from "./terminalInput";
+  import type { HandedOn } from "./groupPaste";
+  import {
+    isTyping,
+    terminalInput,
+    type Input,
+    type TerminalInput,
+  } from "./terminalInput";
   import { unserializedModes } from "./handover";
   import { giveKeys } from "./keys";
   import { typedLetter } from "./keyBindings";
@@ -185,9 +215,15 @@
     /**
      * Takes a paste (or snippet text) made here while the tab is in the
      * multi-send group: the group's paste is planned and confirmed once for
-     * every member, then sent to each with `pasteLines` (#36).
+     * every member, then sent to each with `pasteLines` (#36). `key`: the
+     * chord of the mapped key that pastes it (#374). Resolves to the
+     * plan's token once it was handed to the members (null: it was not),
+     * and whether this tab is one: typed keys wait for its part (#376).
      */
-    ongrouppaste: (text: string) => void;
+    ongrouppaste: (
+      text: string,
+      key?: string,
+    ) => Promise<HandedOn | null> | void;
     /** Shown in the header, such as `user@host:port`. */
     title: string;
     /** The host's address, if the title does not show it; null: none. */
@@ -1238,7 +1274,11 @@
   /** Sends text as pasted (set up on mount); see `sendText`. `alone`: the
    * paste was begun for this tab alone (outside the group), whatever the
    * tab is now. */
-  let pasteText: (text: string, alone?: boolean) => void = () => {};
+  let pasteText: (
+    text: string,
+    alone?: boolean,
+    key?: string,
+  ) => void = () => {};
   /** Types keys into the session (set up on mount); see `typeKeys`. */
   let typeChunks: (chunks: string[]) => void = () => {};
   /** Pastes lines into this session alone (set up on mount). */
@@ -1247,6 +1287,7 @@
     lineDelayMs: number,
     token: string,
     group: boolean,
+    mappedKey: boolean,
   ) => Promise<void> = async () => {};
 
   /**
@@ -1262,14 +1303,18 @@
    * this session alone (the plan's own kind), do not stop when the tab is
    * not in the group, and Stop or a typed key stops every session's part
    * together, as for a group.
+   *
+   * `mappedKey` (#374): the plan is a mapped key's, as the core says: the
+   * lines go out without the bracketed-paste markers.
    */
   export function pasteLines(
     lines: string[],
     lineDelayMs: number,
     token: string,
     group = true,
+    mappedKey = false,
   ): Promise<void> {
-    return sendLines(lines, lineDelayMs, token, group);
+    return sendLines(lines, lineDelayMs, token, group, mappedKey);
   }
 
   /** The core's id for the session, once it has opened. */
@@ -1309,12 +1354,16 @@
    * other text, one command and its Enter included (#341):
    * the way a snippet's text goes, through `pasteText` and so the paste
    * gates (the plan, the group's plan when the tab is a member, the question
-   * on a production host or a multi-line paste). Only while connected;
-   * returns whether it was taken.
+   * on a production host or a multi-line paste). `key` is the chord: the
+   * core plans the text as that key's when the user's keymap maps it to
+   * this very text (#375: the control characters the user wrote in it ask
+   * nothing by themselves), and its lines then go out without the
+   * bracketed-paste markers, so that a CLI with bracketed paste on runs
+   * the line (#374). Only while connected; returns whether it was taken.
    */
-  export function pasteKeys(text: string): boolean {
+  export function pasteKeys(text: string, key?: string): boolean {
     if (!session || status.state !== "connected") return false;
-    pasteText(text);
+    pasteText(text, false, key);
     return true;
   }
 
@@ -1814,20 +1863,31 @@
         terminal.write(`\r\n\x1b[2mPaste not sent: ${why}\x1b[0m\r\n`);
     };
     const closed = "the session is closed (Enter opens it again).";
-    const sendPaste = async (text: string) => {
+    /** Plans, asks about and sends `text`; resolves to whether every line
+     * of it was sent. `key`: the mapped key's chord (#374, #375). */
+    const sendPaste = async (
+      text: string,
+      key: string | undefined,
+      cancel: PasteCancel,
+    ) => {
       // A session that ended takes nothing (and asks nothing).
       if (ended()) return dropped(closed);
+      const cancelled = (token: string) => {
+        void forgetPaste(token);
+        dropped("Ctrl+C was typed while it was on its way.");
+      };
       const rules = untrack(() => safety);
       // Planned by the core for this session (its own record of the host),
       // with the token every line goes out with (#116). A paste the core
       // cannot plan is not sent (it may need asking).
       const id = session?.id;
       if (id === undefined) return dropped(closed);
-      const plan = await planPaste(text, rules, id);
+      const plan = await planPaste(text, rules, id, key);
       if (ended()) {
         void forgetPaste(plan.token);
         return dropped(closed);
       }
+      if (cancel.cancelled) return cancelled(plan.token);
       // The device's encoding would turn each of these into `?`, which is
       // the help key on most network command lines. The core refuses the
       // plan's lines too (its token can never be approved).
@@ -1847,17 +1907,23 @@
           void forgetPaste(plan.token);
           return dropped(closed);
         }
+        if (cancel.cancelled) return cancelled(plan.token);
         // A plan left open too long is gone from the core: say so.
         if (!(await approvePaste(plan.token)))
           return dropped("it waited too long; paste again.");
       }
-      await pasteEach(
+      return await pasteEach(
         plan.lines,
         plan.lineDelayMs,
         false,
         plan.token,
         plan.waitPromptSecs,
         pasteName(plan.shown),
+        false,
+        // A mapped key's line, as the core planned it, goes as the key
+        // would type it (#374): a CLI with bracketed paste on runs it.
+        !plan.mappedKey,
+        cancel,
       );
     };
     /** What the bar calls a paste: its first line, as the core shows it. */
@@ -1871,7 +1937,10 @@
     /**
      * Sends the lines to this session (never fanned out, #123); `group`:
      * this member's part of a group paste, which stops once its tab is no
-     * longer a member.
+     * longer a member. `bracketed` false: without the bracketed-paste
+     * markers (a mapped key's line, #374). `cancel`: Ctrl+C typed while
+     * keys were held behind it (#376), which stops it as Stop does.
+     * Resolves to true once every line was sent.
      */
     const pasteEach = async (
       lines: string[],
@@ -1881,7 +1950,10 @@
       waitPromptSecs = 0,
       name = "",
       together = group,
-    ) => {
+      bracketed = true,
+      cancel: PasteCancel = { cancelled: false },
+    ): Promise<boolean | void> => {
+      cancel.token = token;
       // One id for the paste: the core refuses all of it or none.
       const id = newPasteId();
       const sessionId = session?.id;
@@ -1960,6 +2032,7 @@
               await nap(lineDelayMs);
             }
           }
+          if (cancel.cancelled) run.stopped = true;
           if (run.stopped) return stoppedAt("stopped", stoppedText(index));
           // A session that ended (or a terminal gone) takes no more lines.
           if (ended())
@@ -1974,7 +2047,7 @@
           pasteToken = token;
           pasteSending = undefined;
           try {
-            input?.paste(line);
+            input?.paste(line, bracketed);
           } finally {
             pastingGroup = false;
             pasteId = undefined;
@@ -2006,6 +2079,7 @@
           }
           if (pasteRun) pasteRun = { ...pasteRun, sent: index + 1 };
         }
+        return true;
       } finally {
         if (shows) {
           pasteRun = null;
@@ -2021,37 +2095,198 @@
       }
     };
     let pasting: Promise<void> = Promise.resolve();
-    /** Queues `send`, counted in `pastes` until it is done (#84: a paste
-     * in flight is never cut short by a move). */
-    const queuePaste = (send: () => Promise<void>) => {
-      pastes += 1;
-      pasting = pasting
-        .then(send)
-        .catch(() => {})
-        .finally(() => (pastes -= 1));
-      return pasting;
+    // Typed input that waits for a paste of this tab (#376): a paste is
+    // planned over IPC before its first line goes, so a key typed
+    // meanwhile (a mapped key typed right after a mapped line) would
+    // overtake it. From the moment a paste is taken until it is sent (for
+    // a group paste: until this tab's own part of it is sent), a typed key
+    // is held, with the pastes it waits for; it goes once they are over,
+    // in order, so F5, x, F5 sends line, x, line. If one of them was not
+    // sent whole (cancelled, refused, stopped, the session closed) the
+    // keys behind it are dropped and the terminal says so. A key typed
+    // while a paste's bar shows still stops it (#115). Keys held for more
+    // than `HELD_NOTE_MS` are said on the terminal, and Ctrl+C typed while
+    // keys are held cancels the pastes they wait for (their lines not sent
+    // yet), as a key does while the bar shows.
+    const holds = new Set<Hold>();
+    let held: { piece: Input; waits: Hold[] }[] = [];
+    let heldNoted = false;
+    let heldTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Sends a piece of input on (set up below with the input). */
+    let sendInput: (piece: Input) => void = () => {};
+    const releaseHeld = () => {
+      let dropped = 0;
+      while (held.length > 0 && held[0].waits.every((hold) => hold.done)) {
+        const { piece, waits } = held.shift()!;
+        if (disposed) continue;
+        if (ended() || waits.some((hold) => !hold.sent)) dropped += 1;
+        else sendInput(piece);
+      }
+      if (dropped > 0 && !disposed)
+        noteReconnect(
+          `--- not sent: ${dropped === 1 ? "a key" : `${dropped} keys`} typed while a paste was on its way, as the paste was not sent whole ---`,
+        );
+      if (held.length === 0) {
+        clearTimeout(heldTimer);
+        heldTimer = undefined;
+        heldNoted = false;
+      }
     };
+    /** Holds `piece` behind every paste on its way now. */
+    const hold = (piece: Input) => {
+      held.push({ piece, waits: [...holds] });
+      if (heldTimer === undefined && !heldNoted)
+        heldTimer = setTimeout(() => {
+          heldTimer = undefined;
+          if (held.length === 0 || disposed) return;
+          heldNoted = true;
+          // A group paste's hold has no cancel: say only that keys wait.
+          const cancellable = held.every(({ waits }) =>
+            waits.every((each) => each.cancellable),
+          );
+          noteReconnect(
+            cancellable
+              ? "--- keys waiting for the paste (Ctrl+C cancels it) ---"
+              : "--- keys waiting for the paste ---",
+          );
+        }, HELD_NOTE_MS);
+      // Ctrl+C cancels what the keys wait for; it goes after them if the
+      // paste went anyway.
+      if (piece.data === "\x03")
+        for (const each of held.at(-1)!.waits) each.cancel();
+    };
+    /** Holds typed input until `work` is over; `work` resolves to whether
+     * the paste was sent whole. */
+    const holdFor = (work: Promise<boolean>, cancel?: PasteCancel) => {
+      const each: Hold = {
+        done: false,
+        sent: false,
+        cancellable: cancel !== undefined,
+        cancel: () => {
+          if (!cancel || cancel.cancelled) return;
+          cancel.cancelled = true;
+          if (cancel.token !== undefined)
+            void stopPasteEverywhere(cancel.token);
+        },
+      };
+      holds.add(each);
+      void work
+        .then(
+          (sent) => {
+            // A paste the cancel came too late for was sent: the keys
+            // behind it (the Ctrl+C too) go after it. `sendPaste` and
+            // `pasteEach` say false when the cancel stopped something.
+            each.sent = sent;
+          },
+          () => {},
+        )
+        .finally(() => {
+          each.done = true;
+          holds.delete(each);
+          releaseHeld();
+        });
+    };
+    /** Queues `send`, counted in `pastes` until it is done (#84: a paste
+     * in flight is never cut short by a move); typed input waits for it
+     * (#376). */
+    const queuePaste = (
+      send: (cancel: PasteCancel) => Promise<boolean | void>,
+    ) => {
+      pastes += 1;
+      const cancel: PasteCancel = { cancelled: false };
+      const step = pasting
+        .then(() => send(cancel))
+        .then(
+          (sent) => sent === true,
+          () => false,
+        );
+      holdFor(step, cancel);
+      pasting = step.then(() => {}).finally(() => (pastes -= 1));
+      return { done: pasting, sent: step };
+    };
+    // This tab's own part of a group paste it began (#376), by the plan's
+    // token: the group paste is over for its keys once that part is sent.
+    const ownParts = new Map<
+      string,
+      {
+        arrived: boolean;
+        sent?: boolean;
+        done?: (sent: boolean) => void;
+        timer?: ReturnType<typeof setTimeout>;
+      }
+    >();
+    const ownPart = (token: string) => {
+      let part = ownParts.get(token);
+      if (!part) {
+        part = { arrived: false };
+        ownParts.set(token, part);
+        // Forgotten after a while whatever happens.
+        setTimeout(() => ownParts.delete(token), OWN_PART_KEPT_MS);
+      }
+      return part;
+    };
+    /** Resolves once this tab's part of the group paste `token` is sent
+     * (true) or ends short (false); false too if it never arrives. */
+    const ownPartSent = (token: string) =>
+      new Promise<boolean>((resolve) => {
+        const part = ownPart(token);
+        if (part.sent !== undefined) return resolve(part.sent);
+        part.done = resolve;
+        if (!part.arrived)
+          part.timer = setTimeout(() => {
+            part.done = undefined;
+            resolve(false);
+          }, OWN_PART_WAIT_MS);
+      });
     typeChunks = (chunks) => {
       for (const chunk of chunks) terminal.input(chunk, true);
     };
-    pasteText = (text: string, alone = false) => {
+    pasteText = (text: string, alone = false, key?: string) => {
       if (text === "") return;
       // A member's paste is the group's: planned once for every member.
       // Decided here, once: a paste begun outside the group stays this
       // tab's if the tab joins meanwhile (its lines never fan out, #123).
       if (!alone && untrack(() => groupSize) !== null) {
-        if (!ended()) ongrouppaste(text);
+        if (!ended()) {
+          const handed = ongrouppaste(text, key);
+          if (handed instanceof Promise)
+            holdFor(
+              handed.then((sent) =>
+                sent === null
+                  ? false
+                  : sent.own
+                    ? ownPartSent(sent.token)
+                    : true,
+              ),
+            );
+        }
         return;
       }
-      void queuePaste(() => sendPaste(text));
+      void queuePaste((cancel) => sendPaste(text, key, cancel));
     };
-    sendLines = (lines, lineDelayMs, token, group) => {
+    sendLines = (lines, lineDelayMs, token, group, mappedKey) => {
       partQueued(token);
-      return queuePaste(() =>
-        pasteEach(lines, lineDelayMs, group, token, 0, "", true).finally(() =>
-          partDone(token),
-        ),
+      const part = ownPart(token);
+      part.arrived = true;
+      clearTimeout(part.timer);
+      const queued = queuePaste((cancel) =>
+        pasteEach(
+          lines,
+          lineDelayMs,
+          group,
+          token,
+          0,
+          "",
+          true,
+          !mappedKey,
+          cancel,
+        ).finally(() => partDone(token)),
       );
+      void queued.sent.then((sent) => {
+        part.sent = sent;
+        part.done?.(sent);
+      });
+      return queued.done;
     };
     const paste = async () => {
       try {
@@ -2235,7 +2470,8 @@
     // reaches the group only as a group paste (each member's lines through
     // its own terminal); the terminal's replies and mouse reports depend on
     // this terminal's screen and go to this session only.
-    input = terminalInput(terminal, ({ data, binary, origin }) => {
+    input = terminalInput(terminal, (piece) => {
+      const { data, binary, origin } = piece;
       // Text marked typed that is no typing (an input method's commit of
       // several lines, a long one) is a paste (#187): planned and asked
       // about, never sent as typed (the core would refuse it).
@@ -2249,6 +2485,15 @@
         stopPasteNow();
         return;
       }
+      // A key typed while a paste is planned or on its way goes after it
+      // (#376).
+      if (origin === "typed" && !binary && holds.size > 0) {
+        hold(piece);
+        return;
+      }
+      sendInput(piece);
+    });
+    sendInput = ({ data, binary, origin }: Input) => {
       // A closed session keeps its scrollback; Enter reconnects it.
       if (status.state === "closed") {
         // Any key stops the automatic tries; Enter reconnects at once.
@@ -2287,7 +2532,7 @@
         // The paste waits for the shell's answer before its next line.
         if (origin === "pasted" && paste !== undefined) pasteSending = answered;
       } else unsent.push(() => void send());
-    });
+    };
     // For the smoke test, which checks where input came from.
     Object.assign(container, { input });
     terminalSize = size();

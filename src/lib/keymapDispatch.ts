@@ -23,8 +23,9 @@ export type Dispatch =
    * typed into the session as a key, in one write. */
   | { kind: "type"; chunks: string[] }
   /** A line break and other text, even one command and its Enter (#341):
-   * pasted, through the paste gates. */
-  | { kind: "paste"; text: string }
+   * pasted, through the paste gates. `chord`: the key, for the core to
+   * find the mapping in the user's keymap (#374, #375). */
+  | { kind: "paste"; text: string; chord: string }
   | { kind: "snippet"; name: string }
   | { kind: "break" }
   /** One of the app's actions, run as its own key would. */
@@ -58,7 +59,7 @@ export function dispatchMapped(
   if (action.kind === "send") {
     const found = resolved[mapped.chord];
     return found.paste !== null
-      ? { kind: "paste", text: found.paste }
+      ? { kind: "paste", text: found.paste, chord: mapped.chord }
       : { kind: "type", chunks: found.chunks };
   }
   if (action.kind === "snippet") return { kind: "snippet", name: action.name };

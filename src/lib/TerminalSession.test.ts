@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import TerminalSession from "./TerminalSession.svelte";
 import { groupView } from "./groupState.svelte";
 import { markRawKey } from "./keyBindings";
+import type { HandedOn } from "./groupPaste";
 import { preferences } from "./preferences.svelte";
 import type { PasteSafety } from "./workspace";
 import plans from "../test/paste-plans.json";
@@ -27,6 +28,7 @@ import {
 
 const PLANS = plans as {
   text: string;
+  key: boolean;
   environment: PasteSafety["environment"];
   encoding: string;
   plan: { lines: string[]; confirm: boolean; shown: string; controls: boolean };
@@ -64,9 +66,13 @@ beforeEach(() => {
   shell.answer("paste_plan", (args) => {
     const text = args.text as string;
     const safety = args.safety as PasteSafety;
+    // A mapped key's plan (#374, #375) is its own case: the core plans the
+    // text as the key's (the tests' keymap maps every key asked to it).
+    const key = args.key !== undefined && args.key !== null;
     const found = PLANS.find(
       (each) =>
         each.text === text &&
+        each.key === key &&
         each.environment === safety.environment &&
         each.encoding === safety.encoding,
     );
@@ -111,7 +117,14 @@ interface Terminal {
     run(): void;
   }[];
   typeKeys(chunks: string[]): boolean;
-  pasteKeys(text: string): boolean;
+  pasteKeys(text: string, key?: string): boolean;
+  pasteLines(
+    lines: string[],
+    lineDelayMs: number,
+    token: string,
+    group?: boolean,
+    mappedKey?: boolean,
+  ): Promise<void>;
   sendBreakKey(): boolean;
   moveRefusal(): string | null;
   handOver(): Promise<{ id: number; snapshot: string } | null>;
@@ -125,7 +138,10 @@ interface Terminal {
 async function openTab(
   props: {
     groupSize?: number | null;
-    ongrouppaste?: (text: string) => void;
+    ongrouppaste?: (
+      text: string,
+      key?: string,
+    ) => Promise<HandedOn | null> | void;
     safety?: PasteSafety;
     shown?: boolean;
     focused?: boolean;
@@ -579,7 +595,7 @@ describe("every paste goes through the paste path", () => {
     const groupPastes: string[] = [];
     const tab = await openTab({
       groupSize: 2,
-      ongrouppaste: (text) => groupPastes.push(text),
+      ongrouppaste: (text) => void groupPastes.push(text),
     });
     await tab.connect();
     clipboard = TWO_LINES;
@@ -594,7 +610,7 @@ describe("every paste goes through the paste path", () => {
     const groupPastes: string[] = [];
     const tab = await openTab({
       groupSize: 2,
-      ongrouppaste: (text) => groupPastes.push(text),
+      ongrouppaste: (text) => void groupPastes.push(text),
     });
     await tab.connect();
     tab.terminal.sendText("show run\n");
@@ -847,7 +863,7 @@ describe("the card shows what is sent", () => {
     const tab = await openTab({
       safety: PRODUCTION,
       groupSize: 2,
-      ongrouppaste: (text) => groupPastes.push(text),
+      ongrouppaste: (text) => void groupPastes.push(text),
     });
     await tab.connect();
     clipboard = "reload\n";
@@ -3125,7 +3141,7 @@ describe("a mapped text with a line break is pasted (#101, #341)", () => {
     const grouped: string[] = [];
     const tab = await openTab({
       groupSize: 2,
-      ongrouppaste: (text) => grouped.push(text),
+      ongrouppaste: (text) => void grouped.push(text),
     });
     await tab.connect();
 
@@ -3173,7 +3189,7 @@ describe("a mapped text with a line break is pasted (#101, #341)", () => {
     const grouped: string[] = [];
     const tab = await openTab({
       groupSize: 2,
-      ongrouppaste: (text) => grouped.push(text),
+      ongrouppaste: (text) => void grouped.push(text),
     });
     await tab.connect();
 
@@ -3189,6 +3205,448 @@ describe("a mapped text with a line break is pasted (#101, #341)", () => {
     expect(tab.terminal.pasteKeys(TWO)).toBe(false);
     await tab.connect();
     expect(shell.called("paste_plan")).toEqual([]);
+  });
+});
+
+/** What the terminal shows now, line by line. */
+function screenNow() {
+  const xterm = (
+    document.querySelector(".terminal") as unknown as {
+      xterm: {
+        buffer: {
+          active: {
+            length: number;
+            getLine(i: number): { translateToString(t: boolean): string };
+          };
+        };
+      };
+    }
+  ).xterm;
+  const out: string[] = [];
+  for (let i = 0; i < xterm.buffer.active.length; i++)
+    out.push(xterm.buffer.active.getLine(i)!.translateToString(true));
+  return out.join("\n");
+}
+
+describe("a mapped line on a CLI with bracketed paste on (#374, #375)", () => {
+  // bash, vtysh, sr_cli turn bracketed paste on: a bracketed line lands on
+  // the command line and is not run. A mapped key's line the core planned
+  // as the key's goes as the key would type it.
+  test("it goes without the bracketed-paste markers, and runs", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output("\x1b[?2004h");
+
+    expect(tab.terminal.pasteKeys("show version\n", "F5")).toBe(true);
+    await settle();
+
+    expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
+      { id: ID, text: "show version\n", safety: SAFE, key: "F5" },
+    ]);
+    expect(question()).toBeNull();
+    expect(pasted().map((each) => each.text)).toEqual(["show version\r"]);
+  });
+
+  test("a paste from the clipboard right after it is still bracketed", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output("\x1b[?2004h");
+
+    tab.terminal.pasteKeys("show version\n", "F5");
+    await settle();
+    clipboard = "show version";
+    tab.press({ key: "v", code: "KeyV", ctrlKey: true });
+    await settle();
+
+    expect(pasted().map((each) => each.text)).toEqual([
+      "show version\r",
+      "\x1b[200~show version\x1b[201~",
+    ]);
+  });
+
+  test("the same text with no key, as any paste, stays bracketed", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output("\x1b[?2004h");
+
+    tab.terminal.pasteKeys("show run\n");
+    await settle();
+
+    expect(pasted().map((each) => each.text)).toEqual([
+      "\x1b[200~show run\r\x1b[201~",
+    ]);
+  });
+
+  // #375: the Ctrl-U the user wrote in the mapping asks nothing on a lab
+  // host; production still asks, and then the line goes unbracketed too.
+  test("a Ctrl-U the user wrote asks nothing on a lab host", async () => {
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("\x15show ip int br\n", "F5");
+    await settle();
+
+    expect(question()).toBeNull();
+    expect(pasted().map((each) => each.text)).toEqual(["\x15show ip int br\r"]);
+  });
+
+  test("on production it still asks, showing the control character", async () => {
+    const tab = await openTab({ safety: PRODUCTION });
+    await tab.connect();
+    await tab.output("\x1b[?2004h");
+
+    tab.terminal.pasteKeys("\x15show ip int br\n", "F5");
+    await settle();
+
+    expect(question()).not.toBeNull();
+    expect(document.querySelector("[data-paste-text]")!.textContent).toBe(
+      "^Ushow ip int br\n",
+    );
+    expect(pasted()).toEqual([]);
+    await answerQuestion("send");
+    expect(pasted().map((each) => each.text)).toEqual(["\x15show ip int br\r"]);
+  });
+
+  test("the guard names the line as the device runs it", async () => {
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("\x15reload\n", "F5");
+    await settle();
+
+    expect(question()).not.toBeNull();
+    expect(
+      document.querySelector("[data-guarded-line='1']")?.textContent,
+    ).toContain("reload");
+    await answerQuestion("cancel");
+    expect(pasted()).toEqual([]);
+  });
+
+  test("in the multi-send group the key goes with the text, for one plan", async () => {
+    const grouped: [string, string | undefined][] = [];
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: (text, key) => {
+        grouped.push([text, key]);
+      },
+    });
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show version\n", "F5");
+
+    expect(grouped).toEqual([["show version\n", "F5"]]);
+    expect(shell.called("paste_plan")).toEqual([]);
+  });
+
+  test("a member's lines of a mapped key's group paste go unbracketed", async () => {
+    const tab = await openTab({ groupSize: 2 });
+    await tab.connect();
+    await tab.output("\x1b[?2004h");
+
+    await tab.terminal.pasteLines(
+      ["show version\n"],
+      0,
+      "group-token",
+      true,
+      true,
+    );
+    await tab.terminal.pasteLines(["show run\n"], 0, "group-token-2", true);
+
+    expect(
+      sent()
+        .filter((each) => each.origin === "group-paste")
+        .map((each) => each.text),
+    ).toEqual(["show version\r", "\x1b[200~show run\r\x1b[201~"]);
+  });
+});
+
+describe("keys typed while a paste is planned (#376)", () => {
+  /** The core's plan of `text`, answered when the test says. */
+  function slowPlan() {
+    const plans: Array<() => void> = [];
+    shell.answer("paste_plan", (args) => {
+      planned += 1;
+      const token = `token-${planned}`;
+      const text = args.text as string;
+      const lines = text.split(/(?<=\n)/);
+      return new Promise((resolve) =>
+        plans.push(() =>
+          resolve({
+            lines,
+            confirm:
+              args.safety === null
+                ? false
+                : (args.safety as PasteSafety).environment === "production",
+            lineDelayMs: 0,
+            waitPromptSecs: 0,
+            shown: text,
+            controls: false,
+            markerRemoved: false,
+            unencodable: "",
+            unencodableShown: "",
+            guarded: [],
+            mappedKey: args.key !== undefined,
+            token,
+          }),
+        ),
+      );
+    });
+    return {
+      answer: async () => {
+        plans.shift()!();
+        await settle();
+      },
+    };
+  }
+
+  const inOrder = () =>
+    sent()
+      .filter((each) => each.origin === "typed" || each.origin === "pasted")
+      .map((each) => each.text);
+
+  test("a key typed before the paste's plan comes goes after the paste", async () => {
+    const core = slowPlan();
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("term len 0\n", "F5");
+    await settle();
+    tab.terminal.typeKeys(["show "]);
+    await settle();
+    expect(inOrder()).toEqual([]);
+
+    await core.answer();
+    expect(inOrder()).toEqual(["term len 0\r", "show "]);
+  });
+
+  test("keys typed behind two pastes each go after the paste before them", async () => {
+    const core = slowPlan();
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("term len 0\n", "F5");
+    tab.terminal.typeKeys(["a"]);
+    tab.terminal.pasteKeys("show clock\n", "F6");
+    tab.terminal.typeKeys(["b"]);
+    await settle();
+    await core.answer();
+    expect(inOrder()).toEqual(["term len 0\r", "a"]);
+    await core.answer();
+    expect(inOrder()).toEqual(["term len 0\r", "a", "show clock\r", "b"]);
+  });
+
+  test("a paste cancelled drops the keys held behind it and says so", async () => {
+    const core = slowPlan();
+    const tab = await openTab({ safety: PRODUCTION });
+    await tab.connect();
+
+    tab.terminal.pasteKeys("reload\n", "F5");
+    await settle();
+    tab.terminal.typeKeys(["y"]);
+    await settle();
+    await core.answer();
+    expect(question()).not.toBeNull();
+    await answerQuestion("cancel");
+
+    expect(inOrder()).toEqual([]);
+    expect(screenNow()).toContain(
+      "--- not sent: a key typed while a paste was on its way",
+    );
+  });
+
+  test("typing goes straight on once no paste is on its way", async () => {
+    const core = slowPlan();
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show clock\n", "F5");
+    await settle();
+    await core.answer();
+    tab.terminal.typeKeys(["x"]);
+    await settle();
+
+    expect(inOrder()).toEqual(["show clock\r", "x"]);
+  });
+
+  test("in the group, a key waits until the paste is handed on when the tab gets none of it", async () => {
+    let handOn = (_handed: HandedOn | null) => {};
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: () =>
+        new Promise<HandedOn | null>((resolve) => {
+          handOn = resolve;
+        }),
+    });
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show clock\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    await settle();
+    expect(inOrder()).toEqual([]);
+
+    handOn({ token: "group", own: false });
+    await settle();
+    expect(inOrder()).toEqual(["x"]);
+  });
+
+  // Review of #376: the tab's own part comes by event, possibly after the
+  // shell answered: its keys wait for that part's lines.
+  test("in the group, a key waits for the tab's own part of the paste", async () => {
+    let handOn = (_handed: HandedOn | null) => {};
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: () =>
+        new Promise<HandedOn | null>((resolve) => {
+          handOn = resolve;
+        }),
+    });
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show clock\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    handOn({ token: "group", own: true });
+    await settle();
+    expect(sent().map((each) => each.text)).toEqual([]);
+
+    await tab.terminal.pasteLines(["show clock\n"], 0, "group", true, true);
+    await settle();
+    expect(sent().map((each) => each.text)).toEqual(["show clock\r", "x"]);
+  });
+
+  test("a group paste called off drops the keys behind it", async () => {
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: () => Promise.resolve(null),
+    });
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show clock\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    await settle();
+
+    expect(sent()).toEqual([]);
+    expect(screenNow()).toContain("--- not sent: a key typed");
+  });
+
+  // Review of #376: a key waits for the pastes before it, not after.
+  test("F5, a key, F5 sends line, key, line", async () => {
+    const core = slowPlan();
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("term len 0\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    tab.terminal.pasteKeys("show clock\n", "F6");
+    await settle();
+    await core.answer();
+    expect(inOrder()).toEqual(["term len 0\r", "x"]);
+    await core.answer();
+    expect(inOrder()).toEqual(["term len 0\r", "x", "show clock\r"]);
+  });
+
+  test("keys held for a while are said on the terminal", async () => {
+    const core = slowPlan();
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show clock\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    await settle();
+    expect(screenNow()).not.toContain("keys waiting for the paste");
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    expect(screenNow()).toContain("keys waiting for the paste");
+
+    await core.answer();
+    expect(inOrder()).toEqual(["show clock\r", "x"]);
+  });
+
+  test("Ctrl+C typed while keys wait cancels the paste still being planned", async () => {
+    const core = slowPlan();
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("reload in 5\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    tab.terminal.typeKeys(["\x03"]);
+    await settle();
+    await core.answer();
+
+    expect(inOrder()).toEqual([]);
+    expect(shell.called("paste_forget")).toHaveLength(1);
+    expect(screenNow()).toContain("Paste not sent: Ctrl+C was typed");
+    expect(screenNow()).toContain("--- not sent: 2 keys typed");
+  });
+
+  // Re-review of #376: a line already written when Ctrl+C is held runs on
+  // the device, so the Ctrl+C must reach it after the line.
+  test("Ctrl+C held behind a line that was written anyway goes after it", async () => {
+    const answers: Array<(answer: unknown) => void> = [];
+    shell.answer("session_input", (args) =>
+      args.origin === "pasted"
+        ? new Promise((resolve) => answers.push(resolve))
+        : SENT,
+    );
+    // The core had already handed the line on: the stop comes too late.
+    shell.answer("paste_stop", () => {
+      answers.splice(0).forEach((answer) => answer(SENT));
+    });
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show version\n", "F5");
+    await settle();
+    tab.terminal.typeKeys(["\x03"]);
+    await settle();
+
+    expect(inOrder()).toEqual(["show version\r", "\x03"]);
+    expect(screenNow()).not.toContain("--- not sent:");
+  });
+
+  test("in the group, keys behind a paste whose own part never comes are dropped after a while", async () => {
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: () => Promise.resolve({ token: "lost", own: true }),
+    });
+    await tab.connect();
+    // Only the tab's own timers: `settle` would wait on fake ones.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      tab.terminal.pasteKeys("show clock\n", "F5");
+      tab.terminal.typeKeys(["x"]);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(screenNow()).toContain("--- keys waiting for the paste ---");
+      expect(screenNow()).not.toContain("Ctrl+C cancels it");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(screenNow()).toContain("--- not sent: a key typed");
+    } finally {
+      vi.useRealTimers();
+    }
+    await settle();
+    expect(sent()).toEqual([]);
+  });
+
+  test("Ctrl+C typed while a pasted line is stuck stops it in the core", async () => {
+    const answers: Array<(answer: unknown) => void> = [];
+    shell.answer("session_input", (args) =>
+      args.origin === "pasted"
+        ? new Promise((resolve) => answers.push(resolve))
+        : SENT,
+    );
+    shell.answer("paste_stop", () => {
+      answers.splice(0).forEach((answer) => answer(STOPPED));
+    });
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show version\n", "F5");
+    await settle();
+    expect(pasted()).toHaveLength(1);
+    tab.terminal.typeKeys(["\x03"]);
+    await settle();
+
+    expect(shell.called("paste_stop")).toHaveLength(1);
+    expect(sent().filter((each) => each.origin === "typed")).toEqual([]);
+    expect(screenNow()).toContain("Paste stopped: 0 of 1 line was sent.");
   });
 });
 

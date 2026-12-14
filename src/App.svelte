@@ -2562,8 +2562,8 @@
       // A line with its Enter is a paste (#341): the paste path and its
       // gates (production, the guard, the group's one question).
       if (mapped.kind === "paste") {
-        const text = mapped.text;
-        return () => void terminals[tab!]?.pasteKeys(text);
+        const { text, chord } = mapped;
+        return () => void terminals[tab!]?.pasteKeys(text, chord);
       }
       if (mapped.kind === "snippet") {
         const name = mapped.name;
@@ -2864,7 +2864,7 @@
                 ontogglegroup={() => toggleGroup(tab)}
                 onendgroup={() =>
                   void edit({ kind: "endGroup" }, undefined, false)}
-                ongrouppaste={(text) => groupPaste.paste(tab, text)}
+                ongrouppaste={(text, key) => groupPaste.paste(tab, text, key)}
                 title={session.title}
                 address={session.address}
                 jumpHost={session.jumpHost}

@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use enodix_core::guard::CommandGuard;
-use enodix_core::keymap::{decode_escapes, needs_paste, typed_chunks, KeyAction, MAX_SEND_BYTES};
+use enodix_core::keymap::{
+    decode_escapes, needs_paste, typed_chunks, KeyAction, MappedPaste, MAX_SEND_BYTES,
+};
 use enodix_core::paste::{is_typing, PasteGate, PasteRefused, PasteRules, PasteSafety, SessionNow};
 use enodix_core::preferences::Preferences;
 use enodix_core::session::SessionId;
@@ -520,4 +522,268 @@ fn a_mapping_counts_the_bytes_of_its_text_as_written() {
     assert_eq!(bytes("F6"), 4);
     assert_eq!(bytes("F7"), 0);
     assert_eq!(bytes("F8"), 0);
+}
+
+/// The preferences' mapped paste of `chord`, which must be one.
+fn mapped(preferences: &Preferences, chord: &str) -> MappedPaste {
+    preferences
+        .mapped_paste(chord)
+        .unwrap_or_else(|| panic!("{chord} is no mapped paste"))
+}
+
+// #375: a control character the user wrote in their own mapping (Ctrl-U to
+// clear a half-typed line, Ctrl-C, an Escape) asks nothing by itself on a
+// lab host, as before #341 when the line was typed. The plan still says
+// it holds controls, and its lines pass the gate as any paste's.
+#[test]
+fn a_control_character_written_in_a_mapping_asks_nothing_by_itself() {
+    let preferences = with_keymap(&[
+        ("F5", send("^Ushow ip int br\\r")),
+        ("F6", send("^Cend\\r")),
+        ("F7", send("\\eshow clock\\r")),
+        ("F8", send("show ver\\x7f\\x7fversion\\r")),
+    ]);
+    let gate = PasteGate::new();
+    for (chord, line) in [
+        ("F5", "\x15show ip int br\r"),
+        ("F6", "\x03end\r"),
+        ("F7", "\x1bshow clock\r"),
+        ("F8", "show ver\x7f\x7fversion\r"),
+    ] {
+        let planned = gate.plan_mapped(
+            SessionId(1),
+            &mapped(&preferences, chord),
+            lab(),
+            PasteRules::default(),
+        );
+        assert!(!planned.plan.confirm, "{chord}: {:?}", planned.plan);
+        assert!(planned.plan.controls, "{chord}");
+        assert!(planned.plan.mapped_key, "{chord}");
+        assert!(gate.is_mapped_key(&planned.token), "{chord}");
+        gate.pasted(
+            Some(&planned.token),
+            SessionId(1),
+            line.as_bytes(),
+            None,
+            lab(),
+        )
+        .unwrap();
+    }
+}
+
+// #375: what the mapping does not settle still asks. The same text from
+// the clipboard is no mapping; production asks for any line break; a
+// character that cannot be seen or reorders text is not one the user
+// writes with an escape.
+#[test]
+fn a_mapping_with_a_control_character_still_asks_where_a_paste_must() {
+    let preferences = with_keymap(&[
+        ("F5", send("^Ushow ip int br\\r")),
+        ("F6", send("show\\xe2\\x80\\x8b ver\\r")),
+        ("F7", send("show\\xc2\\x9b ver\\r")),
+    ]);
+    let gate = PasteGate::new();
+    let f5 = mapped(&preferences, "F5");
+
+    let pasted = gate.plan(SessionId(1), f5.text(), lab(), PasteRules::default());
+    assert!(pasted.plan.confirm, "the clipboard's copy asks");
+    assert!(!pasted.plan.mapped_key);
+    assert!(!gate.is_mapped_key(&pasted.token));
+
+    let production = gate.plan_mapped(SessionId(1), &f5, production(), PasteRules::OFF);
+    assert!(production.plan.confirm, "production asks");
+
+    for chord in ["F6", "F7"] {
+        let planned = gate.plan_mapped(
+            SessionId(1),
+            &mapped(&preferences, chord),
+            lab(),
+            PasteRules::default(),
+        );
+        assert!(planned.plan.confirm, "{chord}: {:?}", planned.plan);
+    }
+}
+
+// #375 (and #342's blinding case): the command guard reads a line as the
+// device runs it. Ctrl-U or Ctrl-C before `reload` clears the line and
+// runs `reload`; a rubbed-out character is gone. A mapped line asks for
+// it outside production too (the default rules), and the question names
+// the line as run, with no control character in it.
+#[test]
+fn the_guard_reads_a_mapped_line_as_the_device_runs_it() {
+    let preferences = with_keymap(&[
+        ("F5", send("^Ureload\\r")),
+        ("F6", send("show ver^Creload\\r")),
+        ("F7", send("relx\\boad\\r")),
+        ("F8", send("\\ereload\\r")),
+        ("F9", send("show ver^Wreload\\r")),
+    ]);
+    let gate = PasteGate::new();
+    for chord in ["F5", "F6", "F7", "F8", "F9"] {
+        let planned = gate.plan_mapped(
+            SessionId(1),
+            &mapped(&preferences, chord),
+            lab(),
+            PasteRules::default(),
+        );
+        assert!(planned.plan.confirm, "{chord}: {:?}", planned.plan);
+        assert_eq!(planned.plan.guarded.len(), 1, "{chord}");
+        assert_eq!(planned.plan.guarded[0].command, "rel[oad]", "{chord}");
+        assert!(
+            !planned.plan.guarded[0].line.chars().any(|c| c.is_control()),
+            "{chord}: {:?}",
+            planned.plan.guarded[0].line
+        );
+        assert_eq!(
+            gate.pasted(
+                Some(&planned.token),
+                SessionId(1),
+                planned.plan.lines[0].replace('\n', "\r").as_bytes(),
+                None,
+                lab()
+            ),
+            Err(PasteRefused::NotApproved),
+            "{chord}"
+        );
+    }
+    // A pasted line is read the same way.
+    let pasted = gate.plan(SessionId(1), "\x15reload\n", lab(), PasteRules::default());
+    assert_eq!(pasted.plan.guarded[0].line, "reload");
+}
+
+// #375: in the multi-send group the mapped line with Ctrl-U is still one
+// plan for every member; a production member asks for all of them, and
+// with lab members only it asks nothing.
+#[test]
+fn a_mapped_line_with_a_control_character_in_the_group_is_one_plan() {
+    let preferences = with_keymap(&[("F5", send("^Ushow clock\\r"))]);
+    let f5 = mapped(&preferences, "F5");
+    let gate = PasteGate::new();
+
+    let labs = gate.plan_group_mapped(
+        &[(SessionId(1), true, lab()), (SessionId(2), true, lab())],
+        &f5,
+        PasteRules {
+            confirm_multi_line: false,
+            ..PasteRules::default()
+        },
+        3,
+    );
+    assert!(!labs.plan.confirm, "{:?}", labs.plan);
+    assert!(gate.is_mapped_key(&labs.token));
+    for member in [SessionId(1), SessionId(2)] {
+        gate.pasted(
+            Some(&labs.token),
+            member,
+            b"\x15show clock\r",
+            Some(3),
+            lab(),
+        )
+        .unwrap();
+    }
+
+    let mixed = gate.plan_group_mapped(
+        &[
+            (SessionId(1), true, lab()),
+            (SessionId(2), false, production()),
+        ],
+        &f5,
+        PasteRules::OFF,
+        4,
+    );
+    assert!(
+        mixed.plan.confirm,
+        "the production member left out still asks"
+    );
+    assert_eq!(mixed.plan.members.len(), 1);
+}
+
+// Only a string mapping in force that is sent as a paste is a mapped paste:
+// not one that types, nor one with a problem, nor another kind.
+#[test]
+fn only_a_mapping_in_force_sent_as_a_paste_is_a_mapped_paste() {
+    let preferences = with_keymap(&[
+        ("F5", send("show clock\\r")),
+        ("F6", send("show clock")),
+        ("Ctrl+V", send("x\\r")),
+        ("F7", KeyAction::Break),
+        ("F8", send("x\\q\\r")),
+    ]);
+    assert_eq!(
+        preferences.mapped_paste("F5").map(|m| m.text().to_string()),
+        Some("show clock\n".to_string())
+    );
+    for chord in ["F6", "Ctrl+V", "F7", "F8", "F9"] {
+        assert!(preferences.mapped_paste(chord).is_none(), "{chord}");
+    }
+}
+
+// #375 review: keypad Enter (`ESC O M`) ends a line like any Enter. A
+// mapping `reload\eOM` is a paste of a line with its Enter: production
+// asks, and the guard names `reload` on any host.
+#[test]
+fn keypad_enter_in_a_mapping_is_a_line_break_for_every_question() {
+    let preferences = with_keymap(&[("F5", send("reload\\eOM")), ("F6", send("show clock\\eOM"))]);
+    let gate = PasteGate::new();
+    let f5 = mapped(&preferences, "F5");
+
+    let on_production = gate.plan_mapped(SessionId(1), &f5, production(), PasteRules::OFF);
+    assert!(on_production.plan.confirm, "{:?}", on_production.plan);
+    assert_eq!(on_production.plan.lines, ["reload\x1bOM"]);
+    assert!(on_production.plan.has_line_break());
+
+    let lab_plan = gate.plan_mapped(SessionId(1), &f5, lab(), PasteRules::default());
+    assert!(lab_plan.plan.confirm, "{:?}", lab_plan.plan);
+    assert_eq!(lab_plan.plan.guarded.len(), 1);
+    assert_eq!(lab_plan.plan.guarded[0].line, "reload");
+
+    // Any line with its Enter on production asks, a harmless one too.
+    let f6 = mapped(&preferences, "F6");
+    let harmless = gate.plan_mapped(SessionId(1), &f6, production(), PasteRules::OFF);
+    assert!(harmless.plan.confirm);
+    // The line goes as the terminal pastes it, keypad Enter as it is.
+    let lab_f6 = gate.plan_mapped(SessionId(1), &f6, lab(), PasteRules::default());
+    assert!(!lab_f6.plan.confirm, "{:?}", lab_f6.plan);
+    gate.pasted(
+        Some(&lab_f6.token),
+        SessionId(1),
+        b"show clock\x1bOM",
+        None,
+        lab(),
+    )
+    .unwrap();
+}
+
+// #375 review: a control key that runs the line on some command lines
+// (`^O` in readline, `^Z` in IOS configuration mode) on a line with no
+// Enter: the guard still names a guarded command there, and production
+// counts every control character the mapping holds.
+#[test]
+fn a_guarded_line_ended_by_a_control_key_still_asks() {
+    let preferences = with_keymap(&[
+        ("F5", send("x\\rsudo reboot^O")),
+        ("F6", send("x\\rreload^Z")),
+        ("F7", send("show clock\\r^Z")),
+    ]);
+    let gate = PasteGate::new();
+    let rules = PasteRules {
+        confirm_multi_line: false,
+        confirm_line_break: false,
+        guard_outside_production: true,
+    };
+    for (chord, line) in [("F5", "sudo reboot"), ("F6", "reload")] {
+        let planned = gate.plan_mapped(SessionId(1), &mapped(&preferences, chord), lab(), rules);
+        assert!(planned.plan.confirm, "{chord}: {:?}", planned.plan);
+        assert_eq!(planned.plan.guarded.len(), 1, "{chord}");
+        assert_eq!(planned.plan.guarded[0].line, line, "{chord}");
+    }
+    // On production the control character itself asks, whatever the rules.
+    let planned = gate.plan_mapped(
+        SessionId(1),
+        &mapped(&preferences, "F7"),
+        production(),
+        PasteRules::OFF,
+    );
+    assert!(planned.plan.confirm);
+    assert!(planned.plan.controls);
 }
