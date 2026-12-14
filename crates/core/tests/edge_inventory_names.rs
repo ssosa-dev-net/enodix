@@ -102,17 +102,37 @@ fn every_name_windows_reserves_is_refused_on_every_system() {
     assert_eq!(files(temp.path()).len(), 7);
 }
 
-/// Windows and Linux: a name longer than a file system takes is refused
-/// with the file system's reason, and nothing is written.
+/// Windows and Linux: a name longer than a file name can be is refused up
+/// front by the name rule (245 bytes, so that the hidden `.<name>.yaml.tmp`
+/// a host is first written to fits the 255 every system takes), not by the
+/// file system, and nothing is written.
 #[test]
 fn a_name_too_long_for_the_file_system_is_refused_and_writes_nothing() {
     let (temp, mut workspace) = empty_workspace();
-    let long = "r".repeat(300);
-    let error = workspace.create_host("", &long, "10.0.0.1").unwrap_err();
-    assert!(matches!(error, EditError::Io { .. }), "{error}");
-    let error = workspace.create_folder("", &long).unwrap_err();
-    assert!(matches!(error, EditError::Io { .. }), "{error}");
+    // Plain letters, and two-byte ones past the limit in bytes only.
+    for long in ["r".repeat(246), "r".repeat(300), "é".repeat(123)] {
+        let error = workspace.create_host("", &long, "10.0.0.1").unwrap_err();
+        assert!(
+            matches!(error, EditError::InvalidName { .. }),
+            "{}: {error}",
+            long.len()
+        );
+        let message = error.to_string();
+        assert!(message.contains("too long for a file name"), "{message}");
+        assert!(
+            message.len() < 300,
+            "the name is not shown whole: {message}"
+        );
+        let error = workspace.create_folder("", &long).unwrap_err();
+        assert!(matches!(error, EditError::InvalidName { .. }), "{error}");
+    }
     assert_eq!(files(temp.path()), ["_workspace.yaml"]);
+    // The longest name the rule takes is a file on every system.
+    workspace
+        .create_host("", &"r".repeat(245), "10.0.0.1")
+        .unwrap();
+    workspace.create_folder("", &"f".repeat(245)).unwrap();
+    assert_eq!(files(temp.path()).len(), 3);
 }
 
 /// Windows (past the old 260-character path limit) and Linux.

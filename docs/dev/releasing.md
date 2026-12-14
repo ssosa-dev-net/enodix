@@ -353,8 +353,11 @@ is open.
 Until the package is in winget (its first version accepted, see below) the
 winget job looks for `manifests/s/ssosa-dev-net/enodix/` in
 `microsoft/winget-pkgs`, finds nothing and ends green with a notice (and the
-same text in the run's summary), without Komac. Any other answer from GitHub
-fails it. Once the first version is accepted, run Distribute again for each
+same text in the run's summary), without Komac. It takes that 404 as "not
+there yet" only after the same path rule finds
+`manifests/m/Microsoft/WindowsTerminal/`: if the rule or the repository
+changed, the job fails instead of staying green for ever. Any other answer
+from GitHub, or none within 30 seconds, fails it. Once the first version is accepted, run Distribute again for each
 version that was missed (winget only). Nothing the user reads (README,
 `docs/guide/install.md`) may tell people to install with winget before that.
 

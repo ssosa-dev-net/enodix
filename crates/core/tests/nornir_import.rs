@@ -1030,6 +1030,78 @@ set-port:
 }
 
 #[test]
+fn plugins_that_disagree_on_the_transport_are_noted() {
+    let (_temp, root, mut ws) = workspace();
+    let hosts = "\
+mixed:
+  hostname: 10.0.0.1
+  connection_options:
+    napalm:
+      extras: { transport: telnet }
+    netmiko:
+      extras: { device_type: cisco_ios }
+agreed:
+  hostname: 10.0.0.2
+  connection_options:
+    napalm:
+      extras: { transport: telnet }
+    netmiko:
+      extras: { device_type: cisco_ios_telnet }
+";
+    let report = import(hosts, None, None, "Empty")
+        .run(&mut ws, &[])
+        .unwrap();
+    // The first named still wins, as before; the host says what it lost.
+    assert_eq!(
+        read(&root, "Empty/mixed.yaml"),
+        "address: 10.0.0.1\nprotocol: telnet\n"
+    );
+    let notes: Vec<_> = entries(&report.skipped)
+        .into_iter()
+        .filter(|(_, _, reason)| {
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("disagree"))
+        })
+        .collect();
+    assert_eq!(
+        notes,
+        [(
+            Some(1),
+            "host mixed: connection_options".to_string(),
+            Some(
+                "the connection plugins disagree on the transport (napalm: Telnet, netmiko: \
+                 SSH); Telnet is imported, the first named: check the host's protocol"
+                    .to_string()
+            )
+        )]
+    );
+}
+
+#[test]
+fn a_name_too_long_for_a_file_fails_its_host_or_group_up_front() {
+    let (_temp, root, mut ws) = workspace();
+    let long = "g".repeat(300);
+    let hosts = format!(
+        "{long}:\n  hostname: 10.0.0.1\nshort:\n  hostname: 10.0.0.2\n  groups: [{long}]\n"
+    );
+    let groups = format!("{long}: {{}}\n");
+    let mut job = import(&hosts, Some(&groups), None, "Empty");
+    job.group_folders = Some(GroupFolder::First);
+    let preview = job.preview(&ws).unwrap();
+    for host in &preview.hosts {
+        let PreviewOutcome::Fail { reason } = &host.outcome else {
+            panic!("{} should fail: {:?}", host.name, host.outcome);
+        };
+        assert!(reason.contains("too long"), "{reason}");
+    }
+    let report = job.run(&mut ws, &[]).unwrap();
+    assert!(created(&report).is_empty());
+    assert_eq!(report.failed.len(), 2);
+    assert!(!files(&root).iter().any(|file| file.contains("ggg")));
+}
+
+#[test]
 fn an_ansible_ini_inventory_goes_the_same_path() {
     let (_temp, root, mut ws) = workspace();
     let text = "\
@@ -1245,6 +1317,62 @@ fn ansible_yaml_that_does_not_parse_is_an_error_not_an_ini_file() {
     .preview(&ws)
     .unwrap();
     assert_eq!(preview.hosts[0].name, "r1");
+}
+
+#[test]
+fn broken_ansible_yaml_with_a_bracketed_line_is_still_a_yaml_error() {
+    for text in [
+        // A flow list on a line of its own looks like an INI section.
+        "all:\n  hosts:\n    r1:\n      tags:\n        [a, b]\n    r2: {unclosed\n",
+        "[a, b]\nall:\n  hosts: {r1\n",
+        "all:\n  vars:\n    x: 1\n[web]\nr1\n",
+    ] {
+        let error = NornirInventory::parse_ansible(text).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                NornirError::Yaml {
+                    file: NornirFile::Ansible,
+                    ..
+                }
+            ),
+            "{text:?}: {error}"
+        );
+    }
+    // A real INI inventory, sections and all, is still read.
+    let inventory = NornirInventory::parse_ansible(
+        "[web]   # front ends\nweb1 ansible_host=10.0.0.1 note=\"a: b\"\n\
+         [web:vars]\nansible_port=2222\n[all:children]\nweb\n",
+    )
+    .unwrap();
+    let (_temp, _root, ws) = workspace();
+    let preview = NornirImport {
+        inventory,
+        target: "Empty".into(),
+        group_folders: None,
+    }
+    .preview(&ws)
+    .unwrap();
+    assert_eq!(preview.hosts.len(), 1);
+    assert_eq!(preview.hosts[0].name, "web1");
+}
+
+#[test]
+fn a_top_level_yaml_list_is_refused_with_what_the_file_should_be() {
+    for text in ["- r1\n- r2\n", "- name: r1\n  ansible_host: 10.0.0.1\n"] {
+        let error = NornirInventory::parse_ansible(text).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                NornirError::NotAMapping {
+                    file: NornirFile::Ansible
+                }
+            ),
+            "{text:?}: {error}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("a list of hosts is neither"), "{message}");
+    }
 }
 
 #[test]

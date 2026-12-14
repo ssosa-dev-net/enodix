@@ -370,6 +370,16 @@ pub(crate) fn check_import_name(name: &str) -> Result<&str, String> {
     check_name(name).map_err(|error| error.to_string())
 }
 
+/// What one import's writes share: the settings of the folders it may
+/// create, and what it has done so far (the listings of the folders it
+/// looked in, the folders it created, whether it wrote anything).
+struct ImportWrite<'a> {
+    folder_settings: &'a [(String, Settings)],
+    listings: HashMap<String, Entries>,
+    created_folders: Vec<String>,
+    wrote: bool,
+}
+
 impl Workspace {
     /// Writes imported hosts, then reloads once (if anything was written).
     /// A new host whose file name is taken on disk meanwhile is not
@@ -387,27 +397,22 @@ impl Workspace {
         folder_settings: &[(String, Settings)],
     ) -> Written {
         let mut outcomes = Vec::with_capacity(writes.len());
-        let mut created_folders = Vec::new();
-        let mut listings: HashMap<String, Entries> = HashMap::new();
-        let mut wrote = false;
+        let mut state = ImportWrite {
+            folder_settings,
+            listings: HashMap::new(),
+            created_folders: Vec::new(),
+            wrote: false,
+        };
         for write in writes {
             let outcome = match write {
                 HostWrite::New {
                     folder,
                     name,
                     values,
-                } => self.write_new(
-                    &folder,
-                    &name,
-                    &values,
-                    folder_settings,
-                    &mut listings,
-                    &mut created_folders,
-                    &mut wrote,
-                ),
+                } => self.write_new(&folder, &name, &values, &mut state),
                 HostWrite::Update { id, values } => match self.write_update(&id, &values) {
                     Ok(changed) => {
-                        wrote |= changed;
+                        state.wrote |= changed;
                         WriteOutcome::Updated(id)
                     }
                     Err(error) => WriteOutcome::Failed(error.to_string()),
@@ -417,34 +422,29 @@ impl Workspace {
         }
         // The files are written either way; the tree shows them on the
         // next refresh.
-        let reload_error = if wrote {
+        let reload_error = if state.wrote {
             self.reload().err().map(|error| error.to_string())
         } else {
             None
         };
         Written {
             outcomes,
-            created_folders,
+            created_folders: state.created_folders,
             reload_error,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn write_new(
         &self,
         folder: &str,
         name: &str,
         values: &ImportedValues,
-        folder_settings: &[(String, Settings)],
-        listings: &mut HashMap<String, Entries>,
-        created_folders: &mut Vec<String>,
-        wrote: &mut bool,
+        state: &mut ImportWrite<'_>,
     ) -> WriteOutcome {
-        if let Err(error) =
-            self.ensure_folders(folder, folder_settings, listings, created_folders, wrote)
-        {
+        if let Err(error) = self.ensure_folders(folder, state) {
             return WriteOutcome::Failed(error.to_string());
         }
+        let listings = &mut state.listings;
         if !listings.contains_key(folder) {
             match Entries::read(&self.root.join(folder)) {
                 Ok(entries) => listings.insert(folder.to_string(), entries),
@@ -473,8 +473,8 @@ impl Workspace {
             }
             Err(error) => return WriteOutcome::Failed(error.to_string()),
         }
-        *wrote = true;
-        let entries = listings.get_mut(folder).expect("listed above");
+        state.wrote = true;
+        let entries = state.listings.get_mut(folder).expect("listed above");
         entries
             .names
             .insert(names::folded(&file_name), file_name.clone());
@@ -483,14 +483,7 @@ impl Workspace {
     }
 
     /// Creates the folders of `path` that are not there yet.
-    fn ensure_folders(
-        &self,
-        path: &str,
-        folder_settings: &[(String, Settings)],
-        listings: &mut HashMap<String, Entries>,
-        created_folders: &mut Vec<String>,
-        wrote: &mut bool,
-    ) -> Result<(), EditError> {
+    fn ensure_folders(&self, path: &str, state: &mut ImportWrite<'_>) -> Result<(), EditError> {
         if path.is_empty() || self.root.join(path).is_dir() {
             return Ok(());
         }
@@ -500,9 +493,10 @@ impl Workspace {
             let dir = self.root.join(&next);
             if !dir.is_dir() {
                 fs::create_dir(&dir).map_err(io_error(&next))?;
-                *wrote = true;
-                created_folders.push(next.clone());
-                if let Some((_, settings)) = folder_settings.iter().find(|(path, _)| *path == next)
+                state.wrote = true;
+                state.created_folders.push(next.clone());
+                if let Some((_, settings)) =
+                    state.folder_settings.iter().find(|(path, _)| *path == next)
                 {
                     let mut document = Mapping::new();
                     super::settings::apply_settings(
@@ -515,8 +509,8 @@ impl Workspace {
                         self.create_file(&join(&next, super::FOLDER_SETTINGS_FILE), &document)?;
                     }
                 }
-                listings.insert(next.clone(), Entries::default());
-                if let Some(parent) = listings.get_mut(&current) {
+                state.listings.insert(next.clone(), Entries::default());
+                if let Some(parent) = state.listings.get_mut(&current) {
                     parent.names.insert(names::folded(name), name.to_string());
                 }
             }

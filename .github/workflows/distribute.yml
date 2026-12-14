@@ -132,27 +132,44 @@ jobs:
       # first version has been accepted (a pull request by hand, "Once,
       # before the first distribution" in docs/dev/releasing.md) the job says
       # so and ends green, instead of failing on every release; run it again
-      # for the missed versions once the package is there.
+      # for the missed versions once the package is there. A 404 counts as
+      # "not there yet" only when the same path rule finds a package that is
+      # surely in winget: a wrong rule (or a moved repository) would answer
+      # 404 for ever and keep the job green without a pull request.
       - name: Is the package in winget?
         id: package
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
         run: |
-          path="manifests/$(echo "${WINGET_ID:0:1}" | tr A-Z a-z)/${WINGET_ID%%.*}/${WINGET_ID#*.}"
-          code=$(curl -s -o /dev/null -w '%{http_code}' \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/microsoft/winget-pkgs/contents/$path")
+          # manifests/<first letter, lower case>/<publisher>/<package>
+          manifest_path() {
+            echo "manifests/$(echo "${1:0:1}" | tr A-Z a-z)/${1%%.*}/${1#*.}"
+          }
+          answer() {
+            curl -s -o /dev/null -w '%{http_code}' --max-time 30 --retry 2 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/microsoft/winget-pkgs/contents/$1"
+          }
+          path=$(manifest_path "$WINGET_ID")
+          code=$(answer "$path") || true
           case "$code" in
             200) echo "exists=true" >> "$GITHUB_OUTPUT" ;;
             404)
+              # A package that has been in winget for years.
+              control=$(manifest_path Microsoft.WindowsTerminal)
+              control_code=$(answer "$control") || true
+              if [ "$control_code" != 200 ]; then
+                echo "winget-pkgs answered $control_code for $control, which is surely there: the path rule or the repository has changed, so the 404 for $path says nothing"
+                exit 1
+              fi
               echo "exists=false" >> "$GITHUB_OUTPUT"
               message="$WINGET_ID is not in winget yet (nothing at $path in microsoft/winget-pkgs): no pull request for $VERSION. Run this workflow again for it once the first version has been accepted."
               echo "::notice title=winget skipped::$message"
               echo "$message" >> "$GITHUB_STEP_SUMMARY"
               ;;
-            *) echo "winget-pkgs answered $code for $path"; exit 1 ;;
+            *) echo "winget-pkgs answered ${code:-nothing} for $path"; exit 1 ;;
           esac
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.package.outputs.exists == 'true'
@@ -162,7 +179,7 @@ jobs:
       - name: Komac ${{ env.KOMAC_VERSION }}
         if: steps.package.outputs.exists == 'true'
         run: |
-          curl -fsSL -o komac.tar.gz \
+          curl -fsSL --max-time 300 --retry 2 -o komac.tar.gz \
             "https://github.com/russellbanks/Komac/releases/download/v$KOMAC_VERSION/komac-$KOMAC_VERSION-x86_64-unknown-linux-gnu.tar.gz"
           echo "$KOMAC_SHA256  komac.tar.gz" | sha256sum --check --strict
           mkdir komac

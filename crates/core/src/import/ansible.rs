@@ -84,13 +84,16 @@ impl NornirInventory {
     }
 }
 
-/// Whether text that is not YAML is an INI inventory: it has a `[section]`
-/// line, or no line of it is a YAML `key: value`.
+/// Whether text that is not YAML is an INI inventory: no line of it is
+/// YAML's (a `key:` or `key: value`, a `- item`, a flow `{...}` or
+/// `[a, b]`). A bracketed line alone does not make it INI: broken YAML can
+/// hold a flow list, and is then refused with its YAML error instead of
+/// being read as hosts named after its lines.
 fn looks_like_ini(text: &str) -> bool {
     let lines = || {
         text.lines()
             .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with(';'))
     };
     let yaml_key = |line: &str| {
         line.find(':').is_some_and(|at| {
@@ -99,7 +102,15 @@ fn looks_like_ini(text: &str) -> bool {
                 && (line[at + 1..].is_empty() || line[at + 1..].starts_with(' '))
         })
     };
-    lines().any(|line| line.starts_with('[') && line.ends_with(']')) || !lines().any(yaml_key)
+    let yaml_item = |line: &str| line == "-" || line.starts_with("- ");
+    // An INI section is `[name]`, `[name:vars]` or `[name:children]`, with
+    // at most a comment after it; group names have no comma.
+    let flow = |line: &str| {
+        let line = line.split(" #").next().unwrap_or_default().trim_end();
+        line.starts_with('{')
+            || (line.starts_with('[') && (!line.ends_with(']') || line.contains(',')))
+    };
+    !lines().any(|line| yaml_key(line) || yaml_item(line) || flow(line))
 }
 
 /// A host being collected.
@@ -253,7 +264,13 @@ impl Builder {
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
-            if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            // A section header may have a comment after it.
+            let bare = if line.starts_with('[') {
+                line.split(" #").next().unwrap_or_default().trim_end()
+            } else {
+                line
+            };
+            if let Some(header) = bare.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                 let header = header.trim();
                 section = match header.rsplit_once(':') {
                     Some((group, "vars")) => Section::Vars(group.trim().to_string()),
