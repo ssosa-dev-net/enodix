@@ -39,6 +39,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 use super::{
     plan_guarded_group_paste, plan_guarded_paste, GroupPastePlan, PastePlan, PasteRules,
@@ -174,6 +175,8 @@ pub enum PasteRefused {
         "text marked typed holds a line break with other text, or is longer than typing: it is a paste"
     )]
     NotTyping,
+    #[error("the paste was stopped")]
+    Stopped,
 }
 
 /// One session's lines of a plan, and how many have gone out.
@@ -200,6 +203,11 @@ struct Grant {
 #[derive(Default)]
 pub struct PasteGate {
     grants: Mutex<HashMap<PasteToken, Grant>>,
+    /// Pastes stopped in flight (#353), and when: their lines not yet sent
+    /// are refused ([`PasteRefused::Stopped`]) for [`PASTE_TOKEN_LIFETIME`].
+    stopped: Mutex<HashMap<PasteToken, Instant>>,
+    /// Wakes whoever waits on a paste ([`Self::until_stopped`]).
+    stops: Notify,
 }
 
 impl fmt::Debug for PasteGate {
@@ -391,6 +399,43 @@ impl PasteGate {
         self.lock().remove(token);
     }
 
+    /// Stops the paste of `token` in flight (#353): its plan is forgotten,
+    /// and none of its lines not yet sent goes out, to any session (every
+    /// member of a group paste, whichever window shows it). Such a line is
+    /// refused as [`PasteRefused::Stopped`], and a wait for it
+    /// ([`Self::until_stopped`]) ends at once. What the bar's Stop, a key
+    /// typed during the paste and closing the session call. Stopping a
+    /// token again, or one already sent or never given, does no harm.
+    pub fn stop(&self, token: &PasteToken) {
+        self.lock().remove(token);
+        {
+            let mut stopped = self.stopped_lock();
+            stopped.retain(|_, at| at.elapsed() < PASTE_TOKEN_LIFETIME);
+            stopped.insert(token.clone(), Instant::now());
+        }
+        self.stops.notify_waiters();
+    }
+
+    /// Whether the paste of `token` was stopped ([`Self::stop`]).
+    pub fn is_stopped(&self, token: &PasteToken) -> bool {
+        self.stopped_lock().contains_key(token)
+    }
+
+    /// Resolves once the paste of `token` is stopped: a line of it that
+    /// waits (for room in the session, say) gives up then.
+    pub async fn until_stopped(&self, token: &PasteToken) {
+        loop {
+            let stopped = self.stops.notified();
+            tokio::pin!(stopped);
+            // Registered before looking, so a stop in between wakes it.
+            stopped.as_mut().enable();
+            if self.is_stopped(token) {
+                return;
+            }
+            stopped.await;
+        }
+    }
+
     /// Whether a pasted write of `data` to `session`, with `token`, may go
     /// out; it then counts as that session's next line. `group` is the
     /// multi-send group's revision now, for a line of a group paste, and
@@ -405,6 +450,9 @@ impl PasteGate {
         now: SessionNow,
     ) -> Result<(), PasteRefused> {
         let token = token.ok_or(PasteRefused::NoToken)?;
+        if self.is_stopped(token) {
+            return Err(PasteRefused::Stopped);
+        }
         let mut grants = self.lock();
         let grant = grants.get_mut(token).ok_or(PasteRefused::Unknown)?;
         if !grant.approved {
@@ -483,6 +531,10 @@ impl PasteGate {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PasteToken, Grant>> {
         self.grants.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stopped_lock(&self) -> std::sync::MutexGuard<'_, HashMap<PasteToken, Instant>> {
+        self.stopped.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

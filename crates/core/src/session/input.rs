@@ -7,9 +7,11 @@
 //! the queue until the transport has handed them on and drops it. A
 //! writer that does not wait is refused past [`MAX_INPUT_QUEUED`]; a
 //! paste waits for [`INPUT_ROOM`] before each line, so it arrives whole
-//! however slow the device.
+//! however slow the device. A paste also waits until each line is handed
+//! on ([`InputQueue::handed_on`], #353), so that what is not sent yet is
+//! not in the queue but with the paste, where a stop drops it.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::Notify;
@@ -27,6 +29,11 @@ pub const INPUT_ROOM: usize = 1024 * 1024;
 pub(super) struct InputQueue {
     held: AtomicUsize,
     room: Notify,
+    /// How many pieces were taken, and how many of them were handed on
+    /// (or dropped with the connection).
+    taken: AtomicU64,
+    handed: AtomicU64,
+    handed_on: Notify,
 }
 
 impl InputQueue {
@@ -47,6 +54,7 @@ impl InputQueue {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    self.taken.fetch_add(1, Ordering::AcqRel);
                     return Ok(Input {
                         bytes,
                         held: Held(Some((self.clone(), size))),
@@ -76,11 +84,35 @@ impl InputQueue {
         }
     }
 
+    /// How many pieces the queue has taken so far: what
+    /// [`Self::handed_on`] waits for.
+    pub(super) fn taken(&self) -> u64 {
+        self.taken.load(Ordering::Acquire)
+    }
+
+    /// Resolves once `taken` pieces have been handed on (or dropped, the
+    /// connection gone): the input given before [`Self::taken`] said
+    /// `taken` has left the queue. The transports hand input on in order.
+    pub(super) async fn handed_on(&self, taken: u64) {
+        loop {
+            let notified = self.handed_on.notified();
+            tokio::pin!(notified);
+            // Registered before looking, so a release in between wakes it.
+            notified.as_mut().enable();
+            if self.handed.load(Ordering::Acquire) >= taken {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     fn release(&self, size: usize) {
         let before = self.held.fetch_sub(size, Ordering::AcqRel);
         if before >= INPUT_ROOM && before - size < INPUT_ROOM {
             self.room.notify_waiters();
         }
+        self.handed.fetch_add(1, Ordering::AcqRel);
+        self.handed_on.notify_waiters();
     }
 }
 
@@ -170,6 +202,31 @@ mod tests {
         assert_eq!(bytes, b"abcd");
         drop(held);
         assert_eq!(queue.held(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_wait_for_a_piece_to_be_handed_on_ends_once_it_and_those_before_it_are() {
+        let queue = Arc::new(InputQueue::default());
+        let first = queue.hold(b"a".to_vec()).unwrap();
+        let second = queue.hold(b"b".to_vec()).unwrap();
+        let taken = queue.taken();
+        // Taken later: not waited for.
+        let third = queue.hold(b"c".to_vec()).unwrap();
+        let waiting = {
+            let queue = queue.clone();
+            tokio::spawn(async move { queue.handed_on(taken).await })
+        };
+        drop(first);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        drop(second);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(third);
+        // Nothing left to wait for: at once.
+        queue.handed_on(queue.taken()).await;
     }
 
     #[tokio::test]

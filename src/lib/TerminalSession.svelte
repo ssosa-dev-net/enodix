@@ -1,15 +1,28 @@
 <script module lang="ts">
+  import { stopPasteInCore } from "./paste";
+
   /**
-   * The members of a group paste in this window share its stop: Stop, or a
-   * key typed in any member's terminal, stops every member's part (the
-   * group plan's token names it). A part that has not begun yet finds the
-   * token stopped and sends nothing.
+   * The parts of a paste in this window (each member's of a group paste,
+   * each session's of a paste to the sessions shown) share its stop, named
+   * by the plan's token: Stop, or a key typed in any member's terminal,
+   * stops every part. A part that has not begun yet finds the token
+   * stopped and sends nothing.
    */
-  const groupStops = new Map<string, Set<() => void>>();
-  const groupStopped = new Set<string>();
-  function stopGroupPaste(token: string) {
-    groupStopped.add(token);
-    for (const stop of [...(groupStops.get(token) ?? [])]) stop();
+  const pasteStops = new Map<string, Set<() => void>>();
+  const pastesStopped = new Set<string>();
+  /** Ends the parts of the paste `token` that this window is sending. */
+  function stopPasteHere(token: string) {
+    pastesStopped.add(token);
+    for (const stop of [...(pasteStops.get(token) ?? [])]) stop();
+  }
+  /**
+   * Stops the paste `token` (#353): in the core, which sends none of its
+   * lines not yet sent to any session and tells every window, and here at
+   * once.
+   */
+  function stopPasteEverywhere(token: string) {
+    stopPasteHere(token);
+    void stopPasteInCore(token).catch(() => {});
   }
 </script>
 
@@ -87,6 +100,7 @@
     approvePaste,
     forgetPaste,
     onInputRefused,
+    onPasteStopped,
     pasteWaitBegin,
     pasteWaitEnd,
     pasteWaitLine,
@@ -468,8 +482,15 @@
   );
   /** Why the last paste ended before its last line, until dismissed. */
   let pasteEnded = $state<{ kind: string; message: string } | null>(null);
-  /** Stops the paste being sent now (set while one is). */
+  /** Stops the paste being sent now (set while one is): every part of it,
+   * in the core too (#353). */
   let stopPasteNow: () => void = () => {};
+  /** Stops this session's part of the paste being sent now: the whole
+   * paste unless it is a part of one to several sessions. */
+  let stopOwnPaste: () => void = () => {};
+  /** Set from a close by the user until the session opens again: a paste
+   * sends no more lines (#353). */
+  let closing = false;
 
   /** The Stop button of a paste in flight. */
   function stopPaste() {
@@ -821,13 +842,12 @@
     xterm?.focus();
   }
 
-  /** Closes the session; says how many pasted lines it left unsent (#98). */
+  /** Closes the session. A paste being sent stops there (#98, #353) and
+   * says how far it got. */
   async function closeSession() {
-    const dropped = (await session?.close()) ?? 0;
-    if (dropped > 0)
-      xterm?.write(
-        `\r\n\x1b[2mPaste stopped: ${dropped} ${dropped === 1 ? "line was" : "lines were"} not sent.\x1b[0m\r\n`,
-      );
+    closing = true;
+    stopOwnPaste();
+    await session?.close();
   }
 
   function cancelLogin() {
@@ -918,6 +938,7 @@
   function reconnect(automatic = false, confirmed: AddressChange[] = []) {
     if (!session || status.state !== "closed") return;
     const reconnecting = session;
+    closing = false;
     status = { state: "connecting" };
     prompt = null;
     hostKey = null;
@@ -1739,7 +1760,7 @@
         };
       });
     // Read afresh after each wait (the session may end meanwhile).
-    const ended = () => disposed || status.state === "closed";
+    const ended = () => disposed || closing || status.state === "closed";
     /** Says on the terminal why a paste was not sent (#112): a paste that
      * goes nowhere without a word looks as if it worked. */
     const dropped = (why: string) => {
@@ -1846,17 +1867,21 @@
       if (shows) {
         pasteEnded = null;
         pasteRun = { name, lines: lines.length, sent: 0, waiting: false };
-        if (together) {
-          // Every member's part stops together.
-          const stops = groupStops.get(token) ?? new Set<() => void>();
-          stops.add(stopHere);
-          groupStops.set(token, stops);
-          if (groupStopped.has(token)) run.stopped = true;
-          stopPasteNow = () => stopGroupPaste(token);
-        } else {
-          stopPasteNow = stopHere;
-        }
+        // Every part stops together, in every window (#353): the core
+        // holds the stop, and says it to the windows.
+        const stops = pasteStops.get(token) ?? new Set<() => void>();
+        stops.add(stopHere);
+        pasteStops.set(token, stops);
+        // A part of a paste already stopped (another member's Stop) sends
+        // nothing; a paste of its own has a token of its own.
+        if (together && pastesStopped.has(token)) run.stopped = true;
+        stopPasteNow = () => stopPasteEverywhere(token);
+        // Closing this member ends its own part only.
+        stopOwnPaste = together ? stopHere : stopPasteNow;
       }
+      /** What a paste stopped before line `index` (from 0) says. */
+      const stoppedText = (index: number) =>
+        `Paste stopped: ${index} of ${lines.length} ${lines.length === 1 ? "line was" : "lines were"} sent.`;
       /** Says a paste ended early, on the bar and the terminal. */
       const stoppedAt = (kind: string, message: string) => {
         if (!disposed) {
@@ -1889,11 +1914,7 @@
               await nap(lineDelayMs);
             }
           }
-          if (run.stopped)
-            return stoppedAt(
-              "stopped",
-              `Paste stopped: ${index} of ${lines.length} lines were sent.`,
-            );
+          if (run.stopped) return stoppedAt("stopped", stoppedText(index));
           // A session that ended (or a terminal gone) takes no more lines.
           if (ended())
             return dropped(
@@ -1905,6 +1926,7 @@
           pastingGroup = group;
           pasteId = id;
           pasteToken = token;
+          pasteSending = undefined;
           try {
             input?.paste(line);
           } finally {
@@ -1912,17 +1934,32 @@
             pasteId = undefined;
             pasteToken = undefined;
           }
+          // The next line is handed over only once the shell has answered
+          // this one (#353): a device that takes lines slowly keeps the
+          // paste here, shown in the bar, where Stop and a key typed reach
+          // what is not sent yet, whatever the line delay.
+          const answered = pasteSending as Promise<boolean> | undefined;
+          pasteSending = undefined;
+          const went = answered ? await answered : true;
+          if (!went) {
+            // Not sent: stopped here or in another window, the session
+            // closing, or refused by the core (which says why).
+            if (!run.stopped && ended() && !closing)
+              return dropped(
+                `${closed} Lines from ${index + 1} on were not sent.`,
+              );
+            return stoppedAt("stopped", stoppedText(index));
+          }
           if (pasteRun) pasteRun = { ...pasteRun, sent: index + 1 };
         }
       } finally {
         if (shows) {
           pasteRun = null;
           stopPasteNow = () => {};
-          if (together) {
-            const stops = groupStops.get(token);
-            stops?.delete(stopHere);
-            if (stops?.size === 0) groupStops.delete(token);
-          }
+          stopOwnPaste = () => {};
+          const stops = pasteStops.get(token);
+          stops?.delete(stopHere);
+          if (stops?.size === 0) pasteStops.delete(token);
         }
         if (watching && sessionId !== undefined)
           void pasteWaitEnd(sessionId).catch(() => {});
@@ -2110,6 +2147,8 @@
     let pasteId: number | undefined;
     /** The plan's token the pasted line going out now carries (#116). */
     let pasteToken: string | undefined;
+    /** The shell's answer for the pasted line just handed over (#353). */
+    let pasteSending: Promise<boolean> | undefined;
     /** Stops listening for input the core did not send. */
     let disposeRefused = () => {};
     const encoder = new TextEncoder();
@@ -2124,7 +2163,13 @@
       if (refused.id === session?.id)
         noteReconnect(`--- not sent: ${refused.reason} ---`);
     });
-    disposeRefused = () => void stopRefused.then((unlisten) => unlisten());
+    // A paste stopped in another window (a group paste's members shown
+    // there) or by the core ends its parts here at once (#353).
+    const stopHeard = onPasteStopped(stopPasteHere);
+    disposeRefused = () => {
+      void stopRefused.then((unlisten) => unlisten());
+      void stopHeard.then((unlisten) => unlisten());
+    };
 
     // Every input goes to the shell with its origin (#34, #123), which
     // routes it: only typed keys fan out to the multi-send group. A paste
@@ -2163,21 +2208,26 @@
       const group = origin === "pasted" && pastingGroup;
       const paste = pasteId;
       const token = origin === "pasted" ? pasteToken : undefined;
-      const send = () => {
+      const send = (): Promise<boolean> | undefined => {
         // Only a connected session shares (input while connecting is
         // dropped by the core anyway, and must not reach the other members).
-        if (status.state !== "connected") session?.write(bytes);
-        else if (group) session?.input(bytes, "group-paste", paste, token);
-        else
-          session?.input(
-            bytes,
-            origin,
-            origin === "pasted" ? paste : undefined,
-            token,
-          );
+        if (status.state !== "connected") {
+          session?.write(bytes);
+          return undefined;
+        }
+        if (group) return session?.input(bytes, "group-paste", paste, token);
+        return session?.input(
+          bytes,
+          origin,
+          origin === "pasted" ? paste : undefined,
+          token,
+        );
       };
-      if (session) send();
-      else unsent.push(send);
+      if (session) {
+        const answered = send();
+        // The paste waits for the shell's answer before its next line.
+        if (origin === "pasted" && paste !== undefined) pasteSending = answered;
+      } else unsent.push(() => void send());
     });
     // For the smoke test, which checks where input came from.
     Object.assign(container, { input });
@@ -2290,6 +2340,8 @@
                   stateSeen = true;
                   status = state;
                   if (state.state === "closed") onMoveClosed?.();
+                  // Open again however it reconnected: pastes go again.
+                  if (state.state === "connecting") closing = false;
                   if (state.state !== "connecting") {
                     prompt = null;
                     hostKey = null;
