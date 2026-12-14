@@ -603,6 +603,8 @@ impl<'a> Resolver<'a> {
             },
             tags: groups,
             custom,
+            sync: None,
+            rename: false,
         })
     }
 
