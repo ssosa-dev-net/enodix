@@ -305,7 +305,23 @@ fn other_kinds_of_wrong_paste_send_nothing() {
     let other = plan(&app, session.id + 1000, "other-session\n", Value::Null);
     session.send_with(b"other-session\r", "pasted", other["token"].clone());
     let unanswered = plan(&app, session.id, "unanswered\n", Value::Null);
-    session.send_with(b"unanswered\r", "pasted", unanswered["token"].clone());
+    // Answered as refused, with why (#353): the window ends the paste
+    // there and says so.
+    let answer = app.call(
+        "session_input",
+        json!({
+            "id": session.id,
+            "data": b"unanswered\r",
+            "origin": "pasted",
+            "paste": null,
+            "token": unanswered["token"],
+        }),
+    );
+    assert_eq!(answer["kind"], "refused", "{answer}");
+    assert!(
+        answer["reason"].as_str().unwrap().contains("not said yes"),
+        "{answer}"
+    );
     let single = plan(&app, session.id, "wrong-kind\n", Value::Null);
     app.call("paste_approve", json!({ "token": single["token"] }));
     session.send_with(b"wrong-kind\r", "group-paste", single["token"].clone());
@@ -484,7 +500,7 @@ fn a_pasted_line_waits_for_room_and_closing_the_session_stops_the_paste() {
         .expect("the held line was still waiting after the stop");
     assert_eq!(
         sent(answer),
-        true,
+        json!({ "kind": "sent" }),
         "the held line was in the session already"
     );
     // The next line, queued before the close: not sent, and not held.
@@ -499,7 +515,7 @@ fn a_pasted_line_waits_for_room_and_closing_the_session_stops_the_paste() {
             "token": planned["token"],
         }),
     );
-    assert_eq!(answer, false);
+    assert_eq!(answer, json!({ "kind": "stopped" }));
     session.close();
     assert_eq!(session.closed()["state"], "closed");
     assert!(closing.elapsed() < Duration::from_secs(5));
@@ -557,13 +573,23 @@ fn a_stopped_paste_gives_up_the_line_waiting_and_sends_nothing_more() {
         .expect("the held line was still waiting after the stop");
     match answer {
         InvokeResponse::Ok(body) => {
-            assert_eq!(body.deserialize::<Value>().unwrap(), true, "not sent");
+            assert_eq!(
+                body.deserialize::<Value>().unwrap(),
+                json!({ "kind": "sent" }),
+                "not sent"
+            );
         }
         InvokeResponse::Err(error) => panic!("session_input failed: {}", error.0),
     }
     // Later lines of the paste: not sent, and not held.
-    assert_eq!(app.call("session_input", input(next)), false);
-    assert_eq!(app.call("session_input", input(next + 1)), false);
+    assert_eq!(
+        app.call("session_input", input(next)),
+        json!({ "kind": "stopped" })
+    );
+    assert_eq!(
+        app.call("session_input", input(next + 1)),
+        json!({ "kind": "stopped" })
+    );
     assert!(stopping.elapsed() < Duration::from_secs(5));
     // The plan is forgotten: it cannot be approved again.
     assert_eq!(

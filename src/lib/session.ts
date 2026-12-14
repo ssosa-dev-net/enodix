@@ -408,18 +408,16 @@ export interface Session {
    * typed, the shell sends it to every member of the multi-send group if
    * this session's tab is in it; a group paste's line only to this session
    * and only while its tab is a member; anything else to this session
-   * only. Resolves once the shell has answered it. A pasted line is
-   * answered once it is handed on to the device, or at once when its paste
-   * is stopped or the session is being closed (it is on its way): true;
-   * false when it was not sent (its paste stopped, the session closing,
-   * or the core refused it, #353).
+   * only. Resolves once the shell has answered it (#353): a pasted line
+   * once the connection took it (handed on), or at once when its paste is
+   * stopped or the session is being closed (it is on its way).
    */
   input(
     data: Uint8Array,
     origin: SessionInputOrigin,
     paste?: number,
     token?: string,
-  ): Promise<boolean>;
+  ): Promise<LineAnswer>;
   /** Input for this session alone (the terminal's replies, mouse reports). */
   write(data: Uint8Array): void;
   /** Sends a break on the line (serial sessions only). */
@@ -837,44 +835,62 @@ const isPasted = (args: Record<string, unknown>) =>
   args.origin === "pasted" || args.origin === "group-paste";
 
 /**
+ * How a line of input went, as the shell answers it (#353): sent; not
+ * sent because its paste was stopped or the session is being closed; or
+ * refused by the core, and why.
+ */
+export type LineAnswer =
+  { kind: "sent" } | { kind: "stopped" } | { kind: "refused"; reason: string };
+
+const SENT: LineAnswer = { kind: "sent" };
+
+/** The shell's answer as a `LineAnswer` (anything else: it was sent). */
+function lineAnswer(answer: unknown): LineAnswer {
+  const kind = (answer as { kind?: unknown } | null)?.kind;
+  if (kind === "stopped") return { kind };
+  if (kind === "refused")
+    return { kind, reason: String((answer as { reason?: unknown }).reason) };
+  return SENT;
+}
+
+/**
  * Sends input to the session `id` (`session_input`, `session_write`) one
  * call at a time: the next goes only when the shell has answered the one
  * before. A call per key, each its own request to the shell, can be handled
  * out of the order they were made in, and on a device that is `l0i0n0es`
  * for `lines`. The calls of one session keep the order they were made in,
  * whatever their origin, so the multi-send group's members too get a typed
- * line in order. Resolves to whether a pasted line went out (#353): the
- * shell answers `false` for one it did not send (its paste stopped, the
- * session being closed with no room for it, #98, or refused); other input
- * resolves to true once answered.
+ * line in order. Resolves to how the shell answered it (#353); other
+ * input than a pasted line resolves as sent once answered.
  */
 function sendInOrder(
   id: number,
   command: string,
   args: Record<string, unknown>,
-): Promise<boolean> {
+): Promise<LineAnswer> {
   const connection = connections.get(id) ?? 0;
   const pasted = isPasted(args);
-  const start = (): Promise<boolean> => {
+  const start = (): Promise<LineAnswer> => {
     // Queued for a connection that has ended: never sent to the next.
     if ((connections.get(id) ?? 0) !== connection) return dropped();
-    if (!pasted) return invoke(command, { id, ...args }).then(() => true);
-    return invoke<boolean | null>(command, { id, ...args }).then(
-      (sent) => sent !== false,
-    );
+    if (!pasted) return invoke(command, { id, ...args }).then(() => SENT);
+    return invoke<unknown>(command, { id, ...args }).then(lineAnswer);
   };
-  const dropped = () => {
+  const dropped = (): Promise<LineAnswer> => {
     if (pasted) droppedPasted.set(id, (droppedPasted.get(id) ?? 0) + 1);
-    return Promise.resolve(false);
+    return Promise.resolve({
+      kind: "refused",
+      reason: "the connection it was for ended",
+    });
   };
   // Nothing in flight: the call goes at once.
   const previous = writing.get(id);
   const answered = previous ? previous.then(start) : start();
   // A call that failed did not send its input.
-  const result = answered.then(
-    (sent) => sent,
-    () => false,
-  );
+  const result = answered.catch((error: unknown): LineAnswer => ({
+    kind: "refused",
+    reason: String(error),
+  }));
   const call = result
     .then(() => {})
     .finally(() => {

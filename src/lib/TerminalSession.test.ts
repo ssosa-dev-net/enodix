@@ -246,6 +246,10 @@ function sent() {
 }
 
 const pasted = () => sent().filter((each) => each.origin === "pasted");
+/** How the shell answers a line (#353). */
+const SENT = { kind: "sent" };
+const STOPPED = { kind: "stopped" };
+const answerOf = (sent: boolean) => (sent ? SENT : STOPPED);
 const question = () => document.querySelector("[data-paste-confirm]");
 
 async function answerQuestion(button: "send" | "cancel") {
@@ -1948,16 +1952,16 @@ describe("what a tab tells the page (#106)", () => {
 // device that never reads, until it is told the session is being closed
 // (`session_paste_stop`): then it answers the line waiting (it is in the
 // session, on its way), and every pasted line after it as not sent
-// (`false`).
+// (`stopped`).
 describe("a paste the device does not take does not hold a close back", () => {
   /** Holds each pasted line until `session_paste_stop`. */
   function deviceNotReading() {
     const held: Array<(sent: boolean) => void> = [];
     let stopping = false;
     shell.answer("session_input", (args) => {
-      if (args.origin !== "pasted") return true;
-      if (stopping) return false;
-      return new Promise<boolean>((done) => held.push(done));
+      if (args.origin !== "pasted") return SENT;
+      if (stopping) return STOPPED;
+      return new Promise<boolean>((done) => held.push(done)).then(answerOf);
     });
     shell.answer("session_paste_stop", () => {
       stopping = true;
@@ -2563,6 +2567,26 @@ describe("a paste in flight", () => {
     expect(bar()).toBeNull();
   });
 
+  test("a stopped group paste is forgotten here once no part of it is left (#353)", async () => {
+    const tab = await openTab({ groupSize: 2 });
+    await tab.connect();
+    const members = tab.terminal as unknown as {
+      pasteLines(l: string[], d: number, t: string): Promise<void>;
+    };
+    const part = members.pasteLines(THREE, 5000, "group-gone");
+    await settle();
+    bar()!.querySelector<HTMLButtonElement>("[data-paste-stop]")!.click();
+    await part;
+    await settle();
+    expect(members_sent()).toHaveLength(1);
+    // Nothing of it is kept: a part named by the same token later (the
+    // stand-in shell reuses it) is not taken for a stopped one here.
+    const later = members.pasteLines(["one\n", "two\n"], 0, "group-gone");
+    await later;
+    await settle();
+    expect(members_sent()).toHaveLength(3);
+  });
+
   test("a part of a paste to the sessions shown goes out as this session's own paste, and Stop stops every part (#119)", async () => {
     // Not in the group: its lines are not group lines, and the tab need
     // not be a member.
@@ -2622,9 +2646,9 @@ describe("a paste in flight", () => {
       let stopped = false;
       shell.answer("session_input", (args) => {
         if (args.origin !== "pasted" && args.origin !== "group-paste")
-          return true;
-        if (stopped) return false;
-        return new Promise<boolean>((done) => held.push(done));
+          return SENT;
+        if (stopped) return STOPPED;
+        return new Promise<boolean>((done) => held.push(done)).then(answerOf);
       });
       shell.answer("paste_stop", () => {
         stopped = true;
@@ -2706,13 +2730,50 @@ describe("a paste in flight", () => {
       expect(screenText()).toContain("Paste stopped: 1 of 3 lines were sent.");
     });
 
-    test("a line the core did not send ends the paste there", async () => {
+    test("a line of a paste stopped elsewhere ends the paste there", async () => {
       // Stopped in the core by another window before this one heard.
-      shell.answer("session_input", (args) => args.origin !== "pasted");
+      shell.answer("session_input", (args) =>
+        args.origin === "pasted" ? STOPPED : SENT,
+      );
       await pasteThree(0);
       expect(pasted()).toHaveLength(1);
       expect(bar()).toBeNull();
       expect(screenText()).toContain("Paste stopped: 0 of 3 lines were sent.");
+    });
+
+    test("a line the core refused ends the paste and says so, not as a stop", async () => {
+      let lines = 0;
+      shell.answer("session_input", (args) => {
+        if (args.origin !== "pasted") return SENT;
+        lines += 1;
+        return lines === 2
+          ? { kind: "refused", reason: "the session holds too much input" }
+          : SENT;
+      });
+      await pasteThree(0);
+      expect(pasted()).toHaveLength(2);
+      expect(bar()).toBeNull();
+      // The terminal wraps it: the whole of it is in the bar.
+      expect(screenText()).toContain("Paste ended: line 2 was refused");
+      expect(screenText()).not.toContain("Paste stopped");
+      // The bar says it until dismissed: nobody pressed Stop.
+      expect(ended()!.dataset.pasteEnded).toBe("refused");
+      expect(ended()!.textContent).toContain(
+        "Paste ended: line 2 was refused (the session holds too much input); 1 of 3 lines were sent.",
+      );
+    });
+
+    test("closing the tab stops its paste in the core", async () => {
+      slowDevice();
+      shell.answer("session_discard", () => {});
+      await pasteThree(0);
+      unmount(component!);
+      component = null;
+      await settle();
+      expect(shell.called("paste_stop").map((call) => call.args)).toEqual([
+        { token: "token-wait" },
+      ]);
+      expect(pasted()).toHaveLength(1);
     });
 
     test("Disconnect stops the paste in the core", async () => {

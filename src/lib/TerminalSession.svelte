@@ -10,6 +10,24 @@
    */
   const pasteStops = new Map<string, Set<() => void>>();
   const pastesStopped = new Set<string>();
+  /** The parts of a paste to several sessions queued here and not over. */
+  const partsQueued = new Map<string, number>();
+  /** Forgets the paste `token` here once no part of it is left. */
+  function forgetPasteHere(token: string) {
+    if (!pasteStops.has(token) && !partsQueued.has(token))
+      pastesStopped.delete(token);
+  }
+  /** A part of the paste `token` is queued here (#353). */
+  function partQueued(token: string) {
+    partsQueued.set(token, (partsQueued.get(token) ?? 0) + 1);
+  }
+  /** A part of the paste `token` is over. */
+  function partDone(token: string) {
+    const left = (partsQueued.get(token) ?? 1) - 1;
+    if (left > 0) partsQueued.set(token, left);
+    else partsQueued.delete(token);
+    forgetPasteHere(token);
+  }
   /** Ends the parts of the paste `token` that this window is sending. */
   function stopPasteHere(token: string) {
     pastesStopped.add(token);
@@ -132,6 +150,7 @@
     logTicketNeeded,
     type HostKeyDecision,
     type HostKeyQuestion,
+    type LineAnswer,
     type LoginAnswered,
     type LoginPrompt,
     type LoginBackupOutcome,
@@ -1938,17 +1957,25 @@
           // this one (#353): a device that takes lines slowly keeps the
           // paste here, shown in the bar, where Stop and a key typed reach
           // what is not sent yet, whatever the line delay.
-          const answered = pasteSending as Promise<boolean> | undefined;
+          const answered = pasteSending as Promise<LineAnswer> | undefined;
           pasteSending = undefined;
-          const went = answered ? await answered : true;
-          if (!went) {
+          const answer: LineAnswer = answered
+            ? await answered
+            : { kind: "sent" };
+          if (answer.kind !== "sent") {
             // Not sent: stopped here or in another window, the session
-            // closing, or refused by the core (which says why).
+            // closed or closing, or refused by the core.
             if (!run.stopped && ended() && !closing)
               return dropped(
                 `${closed} Lines from ${index + 1} on were not sent.`,
               );
-            return stoppedAt("stopped", stoppedText(index));
+            if (run.stopped || answer.kind === "stopped")
+              return stoppedAt("stopped", stoppedText(index));
+            // Nobody stopped it: the core would not take the line.
+            return stoppedAt(
+              "refused",
+              `Paste ended: line ${index + 1} was refused (${answer.reason}); ${index} of ${lines.length} ${lines.length === 1 ? "line was" : "lines were"} sent.`,
+            );
           }
           if (pasteRun) pasteRun = { ...pasteRun, sent: index + 1 };
         }
@@ -1960,6 +1987,7 @@
           const stops = pasteStops.get(token);
           stops?.delete(stopHere);
           if (stops?.size === 0) pasteStops.delete(token);
+          forgetPasteHere(token);
         }
         if (watching && sessionId !== undefined)
           void pasteWaitEnd(sessionId).catch(() => {});
@@ -1990,10 +2018,14 @@
       }
       void queuePaste(() => sendPaste(text));
     };
-    sendLines = (lines, lineDelayMs, token, group) =>
-      queuePaste(() =>
-        pasteEach(lines, lineDelayMs, group, token, 0, "", true),
+    sendLines = (lines, lineDelayMs, token, group) => {
+      partQueued(token);
+      return queuePaste(() =>
+        pasteEach(lines, lineDelayMs, group, token, 0, "", true).finally(() =>
+          partDone(token),
+        ),
       );
+    };
     const paste = async () => {
       try {
         pasteText(await navigator.clipboard.readText());
@@ -2148,7 +2180,7 @@
     /** The plan's token the pasted line going out now carries (#116). */
     let pasteToken: string | undefined;
     /** The shell's answer for the pasted line just handed over (#353). */
-    let pasteSending: Promise<boolean> | undefined;
+    let pasteSending: Promise<LineAnswer> | undefined;
     /** Stops listening for input the core did not send. */
     let disposeRefused = () => {};
     const encoder = new TextEncoder();
@@ -2208,7 +2240,7 @@
       const group = origin === "pasted" && pastingGroup;
       const paste = pasteId;
       const token = origin === "pasted" ? pasteToken : undefined;
-      const send = (): Promise<boolean> | undefined => {
+      const send = (): Promise<LineAnswer> | undefined => {
         // Only a connected session shares (input while connecting is
         // dropped by the core anyway, and must not reach the other members).
         if (status.state !== "connected") {
@@ -2437,6 +2469,9 @@
       );
 
     return () => {
+      // A paste still in flight here goes no further (#353): its own, in
+      // the core too; a part of a paste to several sessions, here.
+      stopOwnPaste();
       disposed = true;
       ticketQuestion?.answer(undefined);
       pasteQuestion?.answer(false);

@@ -5274,10 +5274,9 @@ fn session_decide_host_key(
 /// A pasted line waits until the session has room for input (#98): a
 /// device that takes input slowly holds the rest of the paste back here,
 /// and the interface sends the next line only once this one is answered.
-/// Once the session is being closed (`session_paste_stop`), a pasted line
-/// with no room is not sent. Answered whether it went out to `id`:
-/// `false` for a line not sent (the session closing, its paste stopped
-/// (#353), or refused), so the window stops the paste there.
+/// Once the session is being closed (`session_paste_stop`), no pasted line
+/// is sent. Answered how the line went ([`LineAnswer`]): a line not sent
+/// ends the paste there in the window, which says why (#353).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn session_input(
@@ -5295,7 +5294,7 @@ async fn session_input(
     origin: InputOrigin,
     paste: Option<u64>,
     token: Option<PasteToken>,
-) -> Result<bool, String> {
+) -> Result<LineAnswer, String> {
     // A paste goes only to `id` (`Windows::input_targets`). Waited for
     // before the checks below, so they see the session as it is when the
     // line goes. A session gone ends the wait, and the checks refuse. A
@@ -5314,12 +5313,12 @@ async fn session_input(
             None => stops.room(&manager, id).await,
         };
         if !room {
-            return Ok(false);
+            return Ok(LineAnswer::Stopped);
         }
     }
     let pasted = matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste);
     let stop = token.clone();
-    let went = session_input_now(
+    let answer = session_input_now(
         &app,
         &shell,
         &manager,
@@ -5339,7 +5338,7 @@ async fn session_input(
     // a stop drops it, instead of in the session's queue, where nothing
     // could. A stop of the paste, or the session being closed, ends the
     // wait (the line itself is on its way: it was sent).
-    if went && pasted {
+    if answer == LineAnswer::Sent && pasted {
         let handed_on = manager.input_handed_on(SessionId(id));
         match &stop {
             Some(token) => tokio::select! {
@@ -5353,7 +5352,20 @@ async fn session_input(
             },
         }
     }
-    Ok(went)
+    Ok(answer)
+}
+
+/// How a line of input went (#353), as `session_input` answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum LineAnswer {
+    /// It went to the session (a pasted line: handed on, or on its way).
+    Sent,
+    /// Not sent: its paste was stopped, or the session is being closed.
+    Stopped,
+    /// Not sent: the core refused it, for `reason` (also said in the
+    /// terminal, `paste-refused`).
+    Refused { reason: String },
 }
 
 /// The sessions a window is closing (#98): their pasted lines stop waiting
@@ -5451,8 +5463,7 @@ struct PasteStopped {
     token: PasteToken,
 }
 
-/// [`session_input`] once a pasted line has room: whether it went out to
-/// `id`.
+/// [`session_input`] once a pasted line has room: how it went.
 #[allow(clippy::too_many_arguments)]
 fn session_input_now(
     app: &AppHandle,
@@ -5468,7 +5479,7 @@ fn session_input_now(
     origin: InputOrigin,
     paste: Option<u64>,
     token: Option<PasteToken>,
-) -> bool {
+) -> LineAnswer {
     // A paste goes out only as the core planned it, with its token, while
     // the session is as it was planned (#116); text marked typed that
     // holds several lines, or is longer than typing, is no typing (#187).
@@ -5493,16 +5504,18 @@ fn session_input_now(
     if let Err(refused) = admitted {
         // Said to the user in the session's terminal, not only logged; a
         // stopped paste's window says that itself (#353).
-        if refused != PasteRefused::Stopped {
-            let _ = app.emit(
-                PASTE_REFUSED_EVENT,
-                PasteNotSent {
-                    id,
-                    reason: refused.to_string(),
-                },
-            );
+        if refused == PasteRefused::Stopped {
+            return LineAnswer::Stopped;
         }
-        return false;
+        let reason = refused.to_string();
+        let _ = app.emit(
+            PASTE_REFUSED_EVENT,
+            PasteNotSent {
+                id,
+                reason: reason.clone(),
+            },
+        );
+        return LineAnswer::Refused { reason };
     }
     let targets = tabs.lock().input_targets(SessionId(id), origin);
     // The user's input stops a snippet's steps running on a target, which
@@ -5522,20 +5535,21 @@ fn session_input_now(
     let recorded = targets.contains(&SessionId(id));
     // Backspace and Delete send what each target's host wants (#100).
     let pasted = matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste);
-    let mut went = true;
+    let mut answer = LineAnswer::Sent;
     for (targets, data) in records.route_input(&targets, origin, &data) {
         let fanout = manager.write_to_sessions(&targets, &data);
         // A pasted line refused because the device takes no input (#98):
         // said in the session's terminal, as a refused paste is.
         if pasted && fanout.full.contains(&SessionId(id)) {
-            went = false;
+            let reason = enodix_core::session::SessionError::InputFull.to_string();
             let _ = app.emit(
                 PASTE_REFUSED_EVENT,
                 PasteNotSent {
                     id,
-                    reason: enodix_core::session::SessionError::InputFull.to_string(),
+                    reason: reason.clone(),
                 },
             );
+            answer = LineAnswer::Refused { reason };
         }
     }
     if recorded {
@@ -5545,7 +5559,7 @@ fn session_input_now(
     if origin == InputOrigin::Typed {
         group::GroupWaiting::announce(app, manager, &group);
     }
-    went
+    answer
 }
 
 /// Sent to every window when input for a session was not sent (#116): a
