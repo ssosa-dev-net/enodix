@@ -1107,10 +1107,7 @@ impl LabRun {
         let scope = self.workspace.credential_scope();
         for profile in self.store.list(&scope).map_err(|error| error.0)? {
             let profile = if profile.name == device.name {
-                CredentialProfile {
-                    enable_secret: Some(secret.into()),
-                    ..profile
-                }
+                profile.with_enable_secret(secret)
             } else {
                 profile
             };

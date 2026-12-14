@@ -325,16 +325,39 @@ or off.
   again. **Unlock** in the status line types the master password again.
   A session, job plan or Files tab whose login was being read when the
   lock came is refused rather than kept, and a backup on login waiting
-  for your answer does not run: it says the vault is locked. The record of a started job,
+  for your answer does not run: it says the vault is locked. A session
+  or a Files tab waiting for you (its host-key card, a key passphrase, a
+  login question) with a stored login to send afterwards ends at the
+  lock, saying the vault was locked: answering the card afterwards sends
+  nothing. A telnet or serial session that answers the device's login
+  questions answers none after a lock. A key
+  passphrase you give after the lock, or while the vault stays locked,
+  opens the key for that login only and is not remembered, whatever you
+  chose. Remembered key passphrases are also forgotten when the vault is
+  off: when the computer locks or sleeps (with the option on) and after
+  the idle minutes. The record of a started job,
   kept to show it until its tab closes, never holds its logins. A job
   running when the vault is locked keeps going on the hosts it has
   connected to; the logins of its hosts still waiting their turn (passwords,
   key passphrases, enable secrets, telnet and serial login answers) are
   wiped, and those hosts fail without connecting, saying the vault was
   locked: run the job again once it is unlocked.
+- **Copies wiped as they are let go:** every copy of a profile, a
+  secret or a login the app makes in memory (each lookup's, the
+  Credentials view's list, a session's target, a jump host's) is
+  overwritten when it is dropped, not only let go; a lookup that needs
+  only a profile's name, username or key file copies no password (with
+  the keychain the entry is read whole, and that copy is wiped). A telnet
+  or serial session's login answers are wiped once its login watch ends
+  (30 seconds at most after it connects, or at a lock), not kept for the
+  connection.
 - **What locking does not reach:**
   - A connection that is open holds the login it logged in with until it
-    ends; that copy is let go then, not overwritten.
+    ends; that copy is wiped then. Some copies cannot be wiped by the app:
+    what the SSH library (russh) keeps of a password while it sends it and
+    of a decrypted private key once it is loaded, the operating system's
+    and the keychain's own buffers, and the text the interface had while
+    you typed it (a JavaScript string). These are let go, not overwritten.
   - A job running when the vault is locked finishes the hosts it has
     already connected to. Such a host keeps its own copy of its login
     (an enable secret it has still to type included) until it finishes;
@@ -351,10 +374,13 @@ or off.
     which the app follows; `loginctl lock-session` and lockers that go
     through logind send its `Lock` signal, also followed; sleep is
     `PrepareForSleep`. A desktop without logind, or a screen locker that
-    tells it nothing, locks nothing; the app writes "the computer locking
-    or sleeping is not watched" to its error output when it cannot listen,
-    and listens again if the system bus restarts. On macOS the app does not
-    lock with the computer.
+    tells it nothing, locks nothing. When the app cannot listen (no system
+    bus or logind yet as it starts, a sandbox, a container, no logind
+    session: then only sleep is heard), Preferences, Security says so
+    beside **Lock when the computer locks or sleeps**, and offers the lock
+    after minutes without input instead; the app tries again every few
+    seconds, from the start and whenever the system bus restarts. On macOS
+    the app does not lock with the computer, and says so there.
   - The vault locks when the session locks, not when the screen saver
     starts or the screen goes dark: if your system shows a screen saver
     first and locks only some minutes later (or never), the vault waits
@@ -372,7 +398,9 @@ or off.
   - Right after you log in, Windows can refuse the session's notifications
     for a moment (an app started with the login comes before the service
     that sends them): the app asks again every 2 seconds for 2 minutes,
-    and hears sleep meanwhile.
+    then every 30 seconds for as long as it is refused, and hears sleep
+    meanwhile. Until it is heard, Preferences, Security says so beside the
+    option.
 - The file roams with a roaming Windows profile, as the rest of the data
   folder does (it is in `%APPDATA%`). It is encrypted, so that is a copy of
   the encrypted file, not of the passwords.

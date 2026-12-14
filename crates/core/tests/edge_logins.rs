@@ -330,7 +330,7 @@ fn ask_agent(folder: &Path, workspace: Workspace) -> String {
         let answer = Profiles::new(&agent, &workspace).host_profile(&HostId::new("r1.yaml"));
         let _ = sender.send(
             answer
-                .map(|profile| profile.username)
+                .map(|profile| profile.username.clone())
                 .map_err(|e| e.to_string()),
         );
     });

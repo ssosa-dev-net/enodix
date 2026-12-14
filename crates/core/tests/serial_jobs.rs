@@ -40,10 +40,7 @@ fn console_host(port: &str, extra: &str) -> String {
 
 /// The profile `lab` with the console's enable secret.
 fn enabling() -> CredentialProfile {
-    CredentialProfile {
-        enable_secret: Some(ENABLE_SECRET.into()),
-        ..profile("lab", USERNAME)
-    }
+    profile("lab", USERNAME).with_enable_secret(ENABLE_SECRET)
 }
 
 fn serial_manager(ports: &VirtualSerialPorts) -> SessionManager {
@@ -303,12 +300,9 @@ async fn a_refused_console_login_fails_the_host_without_a_logout() {
     let ports = VirtualSerialPorts::new();
     let console = TestConsole::start(ports.add("COM3", "USB Serial Port"));
     let lab = lab(&[("sw1.yaml", console_host("COM3", ""))]);
-    lab.put(CredentialProfile {
-        auth: ProfileAuth::Password {
-            password: "wrong".into(),
-        },
-        ..enabling()
-    });
+    lab.put(enabling().with_auth(ProfileAuth::Password {
+        password: "wrong".into(),
+    }));
     let plan = lab.plan(&folder(""), &snippet("Show clock"));
     let options = JobOptions {
         command_timeout: Duration::from_secs(2),
@@ -357,13 +351,10 @@ fn pre_flight_leaves_out_consoles_a_job_cannot_log_in_to() {
     assert_eq!(plan.hosts[0].serial_port.as_deref(), Some("COM4"));
 
     // A key or agent profile has no password to answer with.
-    lab.put(CredentialProfile {
-        auth: ProfileAuth::Agent {
-            key: None,
-            only_this_key: false,
-        },
-        ..profile("lab", USERNAME)
-    });
+    lab.put(profile("lab", USERNAME).with_auth(ProfileAuth::Agent {
+        key: None,
+        only_this_key: false,
+    }));
     let plan = lab.plan(&folder(""), &snippet("Show clock"));
     assert!(plan.hosts.is_empty());
     assert!(plan.skipped.iter().any(|host| host.reason

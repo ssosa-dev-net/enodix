@@ -131,6 +131,26 @@ impl ProfileAuth {
 }
 
 impl CredentialProfile {
+    /// This profile with `username`. A profile wipes its secrets when
+    /// dropped, so it cannot be built from another with `..` (#355).
+    pub fn with_username(mut self, username: impl Into<String>) -> Self {
+        self.username = username.into();
+        self
+    }
+
+    /// This profile logging in with `auth`, the old one wiped.
+    pub fn with_auth(mut self, auth: ProfileAuth) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    /// This profile with the enable secret `secret`, the old one wiped.
+    pub fn with_enable_secret(mut self, secret: impl Into<String>) -> Self {
+        zeroize::Zeroize::zeroize(&mut self.enable_secret);
+        self.enable_secret = Some(secret.into());
+        self
+    }
+
     /// Overwrites the secrets in memory (a vault does it on drop).
     pub(crate) fn wipe(&mut self) {
         use zeroize::Zeroize;
@@ -140,6 +160,27 @@ impl CredentialProfile {
             ProfileAuth::Agent { .. } => {}
         }
         self.enable_secret.zeroize();
+    }
+}
+
+impl Drop for CredentialProfile {
+    /// Every copy (a lookup's, a list's) is overwritten in memory when
+    /// dropped, not only let go (#355); its auth wipes itself.
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.enable_secret);
+    }
+}
+
+impl Drop for ProfileAuth {
+    /// The password or passphrase is overwritten in memory when dropped
+    /// (#355).
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        match self {
+            Self::Password { password } => password.zeroize(),
+            Self::PrivateKey { passphrase, .. } => passphrase.zeroize(),
+            Self::Agent { .. } => {}
+        }
     }
 }
 
@@ -188,6 +229,18 @@ pub trait CredentialStore: Send + Sync {
     fn list(&self, scope: &str) -> Result<Vec<CredentialProfile>, StoreError>;
     /// The profile called `name` (ignoring case), if there is one.
     fn get(&self, scope: &str, name: &str) -> Result<Option<CredentialProfile>, StoreError>;
+    /// Every profile kept for `scope` without its secrets, for a lookup
+    /// that needs no more (#355). A store that must decode a whole entry to
+    /// read it (the keychain) wipes the decoded copy; one that holds its
+    /// profiles in memory (the vault) copies no secret.
+    fn summaries(&self, scope: &str) -> Result<Vec<ProfileSummary>, StoreError> {
+        Ok(self.list(scope)?.iter().map(ProfileSummary::from).collect())
+    }
+    /// The profile called `name` (ignoring case) without its secrets, as
+    /// [`Self::summaries`].
+    fn summary(&self, scope: &str, name: &str) -> Result<Option<ProfileSummary>, StoreError> {
+        Ok(self.get(scope, name)?.as_ref().map(ProfileSummary::from))
+    }
     /// Keeps `profile`, replacing the one of the same name (ignoring case).
     fn put(&self, scope: &str, profile: &CredentialProfile) -> Result<(), StoreError>;
     /// Removes the profile called `name` (ignoring case); `false` if there
@@ -780,9 +833,9 @@ impl<'a> Profiles<'a> {
 
     /// The stored profiles, by name ignoring case.
     pub fn list(&self) -> Result<Vec<ProfileSummary>, ProfileError> {
-        let mut profiles = self.store.list(&self.scope)?;
+        let mut profiles = self.store.summaries(&self.scope)?;
         profiles.sort_by_cached_key(|profile| (profile.name.to_lowercase(), profile.name.clone()));
-        Ok(profiles.iter().map(ProfileSummary::from).collect())
+        Ok(profiles)
     }
 
     /// The profile called `name` (ignoring case, and Unicode form: a host
@@ -794,6 +847,23 @@ impl<'a> Profiles<'a> {
             return Ok(None);
         }
         self.stored_profile(name)
+    }
+
+    /// [`Self::profile`] without its secrets, for a lookup that needs no
+    /// more (#355): no copy of a password is made for it.
+    pub fn profile_summary(&self, name: &str) -> Result<Option<ProfileSummary>, ProfileError> {
+        if !self.approved {
+            return Ok(None);
+        }
+        let name = name.trim();
+        if let Some(profile) = self.store.summary(&self.scope, name)? {
+            return Ok(Some(profile));
+        }
+        let composed = names::composed(name);
+        if composed == name {
+            return Ok(None);
+        }
+        Ok(self.store.summary(&self.scope, &composed)?)
     }
 
     fn stored_profile(&self, name: &str) -> Result<Option<CredentialProfile>, ProfileError> {
@@ -813,7 +883,7 @@ impl<'a> Profiles<'a> {
     pub fn missing(&self) -> Result<Vec<String>, ProfileError> {
         let stored: BTreeSet<String> = self
             .store
-            .list(&self.scope)?
+            .summaries(&self.scope)?
             .into_iter()
             .map(|profile| names::folded(&profile.name))
             .collect();
@@ -1003,7 +1073,7 @@ impl<'a> Profiles<'a> {
                         profile: profile.name.clone(),
                     }))),
                 ),
-                profile: profile.name,
+                profile: profile.name.clone(),
             },
             None => HostLogin::NotSetUp {
                 profile: name.value.clone(),
@@ -1236,12 +1306,13 @@ impl<'a> Profiles<'a> {
             ),
             proxy,
         });
+        // Never a secret: only what the profile says, not its password.
         let profile = match host.settings.credential_profile.as_ref() {
-            Some(named) => self.profile(&named.value)?,
+            Some(named) => self.profile_summary(&named.value)?,
             None => None,
         };
         let identity_file = profile.as_ref().and_then(|profile| match &profile.auth {
-            ProfileAuth::PrivateKey { key_file, .. } => Some(key_file.clone()),
+            AuthSummary::PrivateKey { key_file, .. } => Some(key_file.clone()),
             _ => None,
         });
         Ok(SystemSshHost {
@@ -1312,7 +1383,7 @@ impl<'a> Profiles<'a> {
                 scope: self.scope.clone(),
                 profile: p.name.clone(),
             };
-            (p.username, p.auth.ssh_auth(Some(Box::new(owner))))
+            (p.username.clone(), p.auth.ssh_auth(Some(Box::new(owner))))
         });
         let target = jump.ssh_target_with(username, auth);
         Ok(JumpHost {

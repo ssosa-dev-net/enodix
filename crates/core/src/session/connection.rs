@@ -11,8 +11,8 @@ use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 pub(crate) use super::ssh::SubsystemRefusal;
 use super::ssh::{self, Connected};
 use super::{
-    HostKeyAsker, HostKeyDecision, HostKeyQuestion, LoginPrompt, NegotiatedAlgorithms, OpenError,
-    Prompter, QuestionId, QuestionIds, Reply, SessionEvent, SshTarget, UserWait,
+    HostKeyAsker, HostKeyDecision, HostKeyQuestion, LockGate, LoginPrompt, NegotiatedAlgorithms,
+    OpenError, Prompter, QuestionId, QuestionIds, Reply, SessionEvent, SshTarget, UserWait,
 };
 use crate::known_hosts::KnownHosts;
 
@@ -141,12 +141,28 @@ impl FileConnection {
         known_hosts: KnownHosts,
         moves: Vec<crate::credentials::AddressChange>,
     ) -> Opening {
+        Self::open_gated(target, known_hosts, moves, None)
+    }
+
+    /// [`Self::open_moved`], whose waits for the user end at a lock of the
+    /// vault when `gate` is given (#355): the opening then fails with
+    /// [`OpenError::VaultLocked`], and the stored login it holds is not
+    /// sent.
+    pub(crate) fn open_gated(
+        target: SshTarget,
+        known_hosts: KnownHosts,
+        moves: Vec<crate::credentials::AddressChange>,
+        gate: Option<LockGate>,
+    ) -> Opening {
         let (events_tx, events) = mpsc::unbounded_channel();
         let (asked_tx, mut asked) = mpsc::unbounded_channel();
         let (answers_tx, answers) = mpsc::unbounded_channel();
         let (decisions_tx, decisions) = mpsc::unbounded_channel();
         let (notices_tx, mut notices) = mpsc::unbounded_channel();
-        let user = UserWait::default();
+        let user = UserWait {
+            gate: gate.clone(),
+            ..UserWait::default()
+        };
         let ids = QuestionIds;
         let mut prompter = Prompter {
             events: asked_tx.clone(),
@@ -200,6 +216,9 @@ impl FileConnection {
                     known_hosts,
                     channel: Arc::new(Semaphore::new(1)),
                 }),
+                Err(_) if gate.as_ref().is_some_and(LockGate::was_hit) => {
+                    OpeningEvent::Failed(OpenError::VaultLocked)
+                }
                 Err(error) => OpeningEvent::Failed(error),
             });
         });

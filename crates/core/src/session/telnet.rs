@@ -178,7 +178,8 @@ pub(super) async fn run(
         )
     });
     let reason = loop {
-        if login.as_ref().is_some_and(|watch| !watch.watching()) {
+        // Ended once done, and at a lock of the vault (#355).
+        if login.as_ref().is_some_and(|watch| !watch.watching()) || link.login_locked() {
             login = None;
         }
         let login_due = login.as_ref().and_then(login_answer::LoginWatch::deadline);
@@ -221,6 +222,10 @@ pub(super) async fn run(
                 }
             }
             () = login_answer::until(login_due), if login_due.is_some() => {
+                // Never an answer after a lock of the vault (#355).
+                if link.login_locked() {
+                    login = None;
+                }
                 let due = login
                     .as_mut()
                     .and_then(|watch| watch.due(std::time::Instant::now()));

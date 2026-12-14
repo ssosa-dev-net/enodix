@@ -313,14 +313,19 @@ it starts, locks the vault when you lock the computer (Windows+L) or it goes
 to sleep or hibernates, on Windows and on Linux (through logind, which GNOME,
 KDE and most desktops tell when they lock; on a system without it the app
 cannot tell). It locks when the computer locks, not when a screen saver
-starts. On macOS it does not lock with the computer yet. Locking wipes the master key and the profiles and secrets read
+starts. On macOS it does not lock with the computer yet. When the app cannot
+hear the computer lock (macOS, a Linux system without logind, Windows
+refusing its notifications just after you log in), a note beside the option
+says so and offers **Lock after 15 minutes** without input instead. Locking wipes the master key and the profiles and secrets read
 from the vault from the app's memory, and drops the passwords it keeps to log
 in again later: for session reconnects (telnet and serial login answers and
 the backup on login too; a reconnect made after the lock backs up nothing), for
 the job pre-flights on screen
 (plan the job again), and for Files tabs on devices with SCP only (the tab
 offers **Unlock**). Scripts are told the vault is locked. Your open sessions
-stay connected. When a session ends, its reconnect asks for the master
+stay connected. A session waiting for you when the vault locks (its host-key
+card or key passphrase) ends if it would send a stored login afterwards, and
+a key passphrase given after a lock is not remembered. When a session ends, its reconnect asks for the master
 password first if its login is a stored profile, and asks for the password
 again if you typed it. **Unlock** in the status line (or **Unlock the vault**
 in the palette) types the master password again.

@@ -446,7 +446,7 @@ devices:
     assert!(error.contains("JUMP"), "{error}");
     let lab = Lab::parse(text, &env_with(&[("JUMP", "pw")])).unwrap();
     assert!(matches!(
-        lab.jump_host.unwrap().auth,
+        &lab.jump_host.unwrap().auth,
         ProfileAuth::Password { password } if password == "pw"
     ));
 

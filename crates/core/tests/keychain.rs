@@ -122,7 +122,7 @@ fn profiles_are_written_read_listed_and_deleted() {
         .list(SCOPE_A)
         .unwrap()
         .into_iter()
-        .map(|p| p.name)
+        .map(|p| p.name.clone())
         .collect();
     names.sort();
     assert_eq!(names, ["Backbone Key", "lab-admin"]);
@@ -233,7 +233,7 @@ fn two_workspaces_with_a_profile_of_the_same_name_do_not_collide_in_the_keychain
         Profiles::new(store, workspace)
             .profile("core")
             .unwrap()
-            .map(|profile| profile.username)
+            .map(|profile| profile.username.clone())
     };
     assert_eq!(username(&acme).as_deref(), Some("acme-admin"));
     assert_eq!(username(&globex).as_deref(), Some("globex-admin"));
@@ -618,8 +618,8 @@ fn use_the_keychain(store: &KeychainStore, rounds: usize) {
             println!("{REFUSED} {what}: {error}");
         }
     };
-    let password = |profile: Option<CredentialProfile>| match profile.map(|p| p.auth) {
-        Some(ProfileAuth::Password { password }) => password,
+    let password = |profile: Option<CredentialProfile>| match profile.as_ref().map(|p| &p.auth) {
+        Some(ProfileAuth::Password { password }) => password.clone(),
         Some(_) => "another kind of login".into(),
         None => "nothing".into(),
     };

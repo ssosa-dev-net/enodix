@@ -10,7 +10,7 @@ import VaultSection from "./VaultSection.svelte";
 import VaultUnlockCard from "./VaultUnlockCard.svelte";
 import { preferences, type Preferences } from "./preferences.svelte";
 import { followUserInput, INPUT_REPORT_MS } from "./userInput";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
 import type { VaultStatus } from "./vault";
 
 let target: HTMLElement;
@@ -159,4 +159,97 @@ test("locking when the computer locks or sleeps is on as it starts and can be tu
       ),
   ).toEqual([false]);
   expect(preferences.current.vaultLockWithComputer).toBe(false);
+});
+
+/** The Security section with the vault unlocked and what the shell says
+ * it watches of the computer. */
+async function securityWith(watch: unknown) {
+  shell.answer("vault_status", () => "unlocked");
+  shell.answer("vault_keychain", () => true);
+  shell.answer("computer_watch_status", () => watch);
+  shell.answer(
+    "preferences_save",
+    (args) => (args as { preferences: Preferences }).preferences,
+  );
+  shown = mount(VaultSection, { target });
+  await settle();
+  flushSync();
+}
+
+const watchNote = () =>
+  target.querySelector<HTMLElement>("[data-computer-watch]");
+
+test("the option says when the computer locking is not heard, and offers the idle lock (#355)", async () => {
+  preferences.current.vaultLockWithComputer = true;
+  preferences.current.vaultLockMinutes = 0;
+  await securityWith({
+    locking: false,
+    sleeping: true,
+    problem: "Windows refused its notifications",
+  });
+  expect(watchNote()!.dataset.computerWatch).toBe("sleep-only");
+  expect(watchNote()!.textContent).toContain(
+    "Windows refused its notifications",
+  );
+
+  target
+    .querySelector<HTMLButtonElement>("[data-computer-watch-idle]")!
+    .click();
+  await settle();
+  flushSync();
+  expect(
+    shell
+      .called("preferences_save")
+      .map(
+        (call) =>
+          (call.args as { preferences: Preferences }).preferences
+            .vaultLockMinutes,
+      ),
+  ).toEqual([15]);
+  expect(target.querySelector("[data-computer-watch-idle]")).toBeNull();
+  expect(watchNote()!.textContent).toContain("15");
+});
+
+test("nothing is said while the computer is watched, and a change is followed (#355)", async () => {
+  preferences.current.vaultLockWithComputer = true;
+  await securityWith({ locking: true, sleeping: true, problem: null });
+  expect(watchNote()).toBeNull();
+
+  await shell.emit("computer-watch-changed", {
+    locking: false,
+    sleeping: false,
+    problem: "no system bus",
+  });
+  await settle();
+  flushSync();
+  expect(watchNote()!.dataset.computerWatch).toBe("none");
+
+  // Turned off, the option needs nothing heard.
+  target
+    .querySelector<HTMLInputElement>("[name=vault-lock-with-computer]")!
+    .click();
+  await settle();
+  flushSync();
+  expect(watchNote()).toBeNull();
+});
+
+test("a change that comes before the first answer is not undone by it (#355)", async () => {
+  preferences.current.vaultLockWithComputer = true;
+  const first = pending<unknown>();
+  await securityWith(undefined);
+  unmount(shown!);
+  shown = null;
+  shell.answer("computer_watch_status", () => first.promise);
+  shown = mount(VaultSection, { target });
+  await settle();
+  await shell.emit("computer-watch-changed", {
+    locking: false,
+    sleeping: false,
+    problem: "no system bus",
+  });
+  await settle();
+  first.resolve({ locking: true, sleeping: true, problem: null });
+  await settle();
+  flushSync();
+  expect(watchNote()!.dataset.computerWatch).toBe("none");
 });

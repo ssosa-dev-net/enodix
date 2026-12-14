@@ -1281,6 +1281,8 @@ async fn ask_passphrase(
     let mut wrong = false;
     for attempt in 1..=PASSPHRASE_ATTEMPTS {
         let lead = if wrong { "Wrong passphrase. " } else { "" };
+        // A lock of the vault while the card waits: nothing is remembered.
+        let as_of = passphrase::generation();
         let mut answers = prompter
             .ask(LoginPrompt {
                 id: QuestionId::default(),
@@ -1316,8 +1318,12 @@ async fn ask_passphrase(
         let opened = load_secret_key(key_file, Some(given.as_str()));
         let result = match opened {
             Ok(key) => {
-                if keep != passphrase::Keep::Once {
-                    passphrase::remember(key_file, &given);
+                if keep != passphrase::Keep::Once
+                    && !passphrase::remember_as_of(key_file, &given, as_of)
+                {
+                    prompter.notice(
+                        "the vault was locked, so the passphrase is not remembered: it opens the key for this login only",
+                    );
                 }
                 if keep == passphrase::Keep::Profile {
                     // Not being able to save is no failure of the login:

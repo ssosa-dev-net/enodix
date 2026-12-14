@@ -92,7 +92,8 @@ pub use output::{OutputOptions, SessionEvents};
 use output_watch::Watchers;
 pub use output_watch::{OutputSignal, OutputWatch, WATCH_LIMIT};
 pub use passphrase::{
-    forget_key_passphrases, key_needing_passphrase, on_save_key_passphrase, PASSPHRASE_ATTEMPTS,
+    forget_key_passphrases, hold_remembering, key_needing_passphrase, on_save_key_passphrase,
+    remembers_key_passphrases, resume_remembering, PASSPHRASE_ATTEMPTS,
 };
 pub(crate) use proxy::open_unattended as open_first_hop_unattended;
 pub use proxy::{
@@ -276,6 +277,17 @@ impl SessionTarget {
         anti_idle.and_then(|anti_idle| anti_idle.send.as_mut())
     }
 
+    /// Whether it holds a stored login a lock of the vault must stop
+    /// (#355): a password, a passphrase, a proxy's password, or a key read
+    /// from a credential profile ([`KeyOwner`]).
+    fn holds_stored_login(&mut self) -> bool {
+        self.holds_secret()
+            || self
+                .logins()
+                .into_iter()
+                .any(|auth| matches!(auth, SshAuth::PrivateKey { owner: Some(_), .. }))
+    }
+
     fn logins(&mut self) -> Vec<&mut SshAuth> {
         let (auth, jumps) = match self {
             Self::Ssh(target) => (Some(&mut target.auth), &mut target.jump_hosts),
@@ -289,6 +301,28 @@ impl SessionTarget {
 }
 
 impl SshTarget {
+    /// [`SessionTarget::holds_stored_login`] of this target (#355).
+    pub(crate) fn holds_stored_login(&self) -> bool {
+        let stored = |auth: &SshAuth| {
+            matches!(
+                auth,
+                SshAuth::Password(_)
+                    | SshAuth::PrivateKey {
+                        passphrase: Some(_),
+                        ..
+                    }
+                    | SshAuth::PrivateKey { owner: Some(_), .. }
+            )
+        };
+        stored(&self.auth)
+            || self.jump_hosts.iter().any(|jump| stored(&jump.auth))
+            || self
+                .proxy
+                .as_ref()
+                .and_then(Proxy::login)
+                .is_some_and(ProxyLogin::holds_password)
+    }
+
     /// Its passwords and key passphrases (the jump hosts' too) overwritten
     /// in memory, where they are (#96).
     pub(crate) fn wipe(&mut self) {
@@ -333,6 +367,14 @@ impl TelnetTarget {
                         }
                 )
             })
+    }
+}
+
+impl Drop for SshAuth {
+    /// Every copy of a login (a target's, a jump host's, a reconnect's) is
+    /// overwritten in memory when dropped, not only let go (#355).
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 
@@ -1187,6 +1229,11 @@ pub enum OpenError {
         proxy: String,
         failure: ProxyFailure,
     },
+    /// The vault was locked while the session waited for the user (a
+    /// host-key or passphrase card, a login question) with a stored login
+    /// to send afterwards (#355): it ends instead, and sends nothing.
+    #[error("the vault was locked while the login waited for you: unlock it and connect again")]
+    VaultLocked,
 }
 
 /// The step of opening a session at which the device (or the jump host
@@ -1600,6 +1647,9 @@ struct Inner {
     /// How many times the kept logins were dropped
     /// ([`SessionManager::forget_logins`]).
     logins_forgotten: AtomicU64,
+    /// The same count, for the sessions waiting for the user to follow
+    /// (#355: a lock ends a wait with a stored login behind it).
+    locks: watch::Sender<u64>,
     output: OutputOptions,
     /// The host keys SSH sessions trust without asking.
     known_hosts: KnownHosts,
@@ -1843,6 +1893,7 @@ impl SessionManager {
                 next_id: AtomicU64::new(0),
                 next_connection: AtomicU64::new(1),
                 logins_forgotten: AtomicU64::new(0),
+                locks: watch::channel(0).0,
                 output: options,
                 known_hosts,
                 serial_ports,
@@ -2430,7 +2481,9 @@ impl SessionManager {
     /// sessions held one.
     pub fn forget_logins(&self) -> usize {
         let mut sessions = self.inner.sessions();
-        self.inner.logins_forgotten.fetch_add(1, Ordering::SeqCst);
+        let generation = self.inner.logins_forgotten.fetch_add(1, Ordering::SeqCst) + 1;
+        // Sessions waiting for the user with a stored login end (#355).
+        self.inner.locks.send_replace(generation);
         let held = sessions
             .values_mut()
             .map(|entry| {
@@ -2631,6 +2684,10 @@ impl SessionManager {
             _ => None,
         };
         let logins_as_of = self.logins_generation();
+        // A connection that would send a stored login once the user has
+        // answered a card ends if the vault locks meanwhile (#355).
+        let lock_gate = (entry.target.holds_stored_login() || login_answers.is_some())
+            .then(|| LockGate::new(self.inner.locks.subscribe(), logins_as_of));
         let when_connected = entry.options.when_connected.clone().map(|hook| {
             let manager = manager.clone();
             Box::new(move |events: &mpsc::UnboundedSender<SessionEvent>| {
@@ -2668,6 +2725,7 @@ impl SessionManager {
                 step_runs,
                 moves,
                 login_answers,
+                lock_gate,
             };
             link.state(SessionState::Connecting);
             let raw = matches!(target, SessionTarget::Raw(_));
@@ -2733,6 +2791,11 @@ impl SessionManager {
                 SessionTarget::SystemSsh(target) => {
                     system_ssh::run(target, known_hosts, &mut link).await
                 }
+            };
+            let reason = if link.lock_gate.as_ref().is_some_and(LockGate::was_hit) {
+                CloseReason::Failed(OpenError::VaultLocked)
+            } else {
+                reason
             };
             // Mark the session closed before announcing it, so that nobody
             // who has seen `Closed` can still reach it, and anybody can
@@ -3484,15 +3547,87 @@ struct Link {
     /// What a telnet or serial session answers the device's login
     /// questions with (#131), if its host's settings say so.
     login_answers: Option<LoginAnswers>,
+    /// Ends the waits for the user if the vault locks meanwhile, when the
+    /// connection holds a stored login (#355).
+    lock_gate: Option<LockGate>,
+}
+
+/// What ends a session's waits for the user when the vault locks (#355):
+/// its connection holds a stored login it would send once the user has
+/// answered, so a card answered after the lock must not lead to it.
+#[derive(Clone)]
+pub(crate) struct LockGate {
+    /// [`SessionManager::logins_generation`], as it changes.
+    locks: watch::Receiver<u64>,
+    /// The generation the connection's login was read at.
+    as_of: u64,
+    /// Set when a lock ended a wait: the session ends as
+    /// [`OpenError::VaultLocked`].
+    hit: Arc<AtomicBool>,
+}
+
+impl LockGate {
+    /// A gate that `locks` (a count of locks, as it changes) closes once it
+    /// is no longer `as_of`.
+    pub(crate) fn new(locks: watch::Receiver<u64>, as_of: u64) -> Self {
+        Self {
+            locks,
+            as_of,
+            hit: Arc::default(),
+        }
+    }
+
+    /// Whether the vault was locked since the login was read.
+    pub(crate) fn locked(&self) -> bool {
+        *self.locks.borrow() != self.as_of
+    }
+
+    /// Returns once the vault locks (never, if the manager is gone).
+    async fn lock(&self) {
+        let mut locks = self.locks.clone();
+        let as_of = self.as_of;
+        if locks.wait_for(|now| *now != as_of).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// `waiting` (a wait for the user), ended with `None` if the vault
+    /// locks first, or was locked already.
+    async fn until_lock<T>(
+        &self,
+        waiting: impl std::future::Future<Output = Option<T>>,
+    ) -> Option<T> {
+        if self.locked() {
+            self.hit.store(true, Ordering::SeqCst);
+            return None;
+        }
+        tokio::select! {
+            answer = waiting => answer,
+            () = self.lock() => {
+                self.hit.store(true, Ordering::SeqCst);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn was_hit(&self) -> bool {
+        self.hit.load(Ordering::SeqCst)
+    }
 }
 
 impl Link {
     /// A watch of this connection's first output for the device's login
-    /// questions, if the session answers them (#131).
-    fn login_watch(&self) -> Option<login_answer::LoginWatch> {
-        self.login_answers
-            .clone()
-            .map(login_answer::LoginWatch::new)
+    /// questions, if the session answers them (#131). The answers move
+    /// into it: once the watch ends (30 s at most) they are wiped, not
+    /// kept for the life of the connection (#355).
+    /// Whether the vault was locked since this connection's login was
+    /// read: its login watch answers nothing more (#355).
+    fn login_locked(&self) -> bool {
+        self.lock_gate.as_ref().is_some_and(LockGate::locked)
+    }
+
+    fn login_watch(&mut self) -> Option<login_answer::LoginWatch> {
+        self.login_answers.take().map(login_answer::LoginWatch::new)
     }
 
     /// `answer` as input in the device's encoding, counted against no
@@ -3582,7 +3717,10 @@ impl Link {
     ) -> (Prompter, HostKeyAsker, Replies) {
         let (answers_tx, answers) = mpsc::unbounded_channel();
         let (decisions_tx, decisions) = mpsc::unbounded_channel();
-        let user = UserWait::default();
+        let user = UserWait {
+            gate: self.lock_gate.clone(),
+            ..UserWait::default()
+        };
         let ids = QuestionIds;
         let prompter = Prompter {
             events: events.clone(),
@@ -3801,16 +3939,23 @@ impl Link {
             }
         }
         self.events.send(question).ok()?;
-        loop {
-            let command = self.command().await;
-            if let Some(answer) = answer(&command) {
-                return Some(answer);
+        let gate = self.lock_gate.clone();
+        let waiting = async {
+            loop {
+                let command = self.command().await;
+                if let Some(answer) = answer(&command) {
+                    return Some(answer);
+                }
+                match command {
+                    Command::Close => return None,
+                    Command::Resize(size) => self.size = size,
+                    _ => {}
+                }
             }
-            match command {
-                Command::Close => return None,
-                Command::Resize(size) => self.size = size,
-                _ => {}
-            }
+        };
+        match gate {
+            Some(gate) => gate.until_lock(waiting).await,
+            None => waiting.await,
         }
     }
 
@@ -3964,22 +4109,30 @@ struct Prompter {
 /// questions or decide on a host key) rather than for the network: the
 /// connect timeout stops meanwhile. Shared by the session's askers.
 #[derive(Clone)]
-struct UserWait(Arc<watch::Sender<bool>>);
+struct UserWait {
+    flag: Arc<watch::Sender<bool>>,
+    /// Ends the wait if the vault locks (#355); `None`: nothing does.
+    gate: Option<LockGate>,
+}
 
 impl Default for UserWait {
     fn default() -> Self {
-        Self(Arc::new(watch::channel(false).0))
+        Self {
+            flag: Arc::new(watch::channel(false).0),
+            gate: None,
+        }
     }
 }
 
 impl UserWait {
     /// Follows whether the user is being waited for.
     fn subscribe(&self) -> watch::Receiver<bool> {
-        self.0.subscribe()
+        self.flag.subscribe()
     }
 
-    /// Runs `waiting` (which waits for the user) with the flag set.
-    async fn during<T>(&self, waiting: impl std::future::Future<Output = T>) -> T {
+    /// Runs `waiting` (which waits for the user) with the flag set; `None`
+    /// if the vault locks first, when the session holds a stored login.
+    async fn during<T>(&self, waiting: impl std::future::Future<Output = Option<T>>) -> Option<T> {
         /// Clears the flag however `waiting` ends, dropped included.
         struct Clear<'a>(&'a watch::Sender<bool>);
         impl Drop for Clear<'_> {
@@ -3987,9 +4140,12 @@ impl UserWait {
                 self.0.send_replace(false);
             }
         }
-        self.0.send_replace(true);
-        let _clear = Clear(&self.0);
-        waiting.await
+        self.flag.send_replace(true);
+        let _clear = Clear(&self.flag);
+        match &self.gate {
+            Some(gate) => gate.until_lock(waiting).await,
+            None => waiting.await,
+        }
     }
 }
 
