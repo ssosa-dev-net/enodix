@@ -109,8 +109,10 @@ What you get:
   Custom fields whose names say they hold a secret are never exported (they
   are listed in `withheld`). Filter as usual:
   `nr.filter(F(tags__contains="core"))`, `nr.filter(site="MAD")`.
-- **Logins** come from each host's credential profile, read once per
-  profile:
+- **Logins** come from each host's credential profile, checked for each
+  host by itself (one run of `enodix-cli credentials --host ...` for many
+  hosts; never one host's answer reused for another host of the same
+  profile):
   - a password profile sets `username` and `password`;
   - a key profile sets `username` and, in the `netmiko`, `scrapli` and
     `napalm` connection options, the key file and its passphrase
@@ -121,9 +123,15 @@ What you get:
   - an enable secret goes to those options too (`secret`,
     `auth_secondary`).
 
-  A host without a profile has no login. A profile that is not set up on
-  this computer stops the load and names the host: set it up, limit the
-  inventory, or load with `credentials: False`.
+  A host without a profile has no login. **A host whose login is refused
+  stops the load**: a host that waits for your yes (see "Approvals on a
+  computer without the app" below: a host file this computer has not seen,
+  a changed address or profile), or a profile that is not set up on this
+  computer. Nothing is loaded rather than an inventory that quietly lacks a
+  host or gives it no login: the error, `enodix.LoginsRefused` (an
+  `EnodixError`), names every refused host and why, and its `refused` maps
+  each host id to the reason. Confirm the login, set the profile up, limit
+  the inventory to other hosts, or load with `credentials: False`.
 
 Credentials come from the running app (unlocked) like from an SSH agent.
 While the app runs it decides what it gives: a script it runs as a job
@@ -451,6 +459,8 @@ import enodix
 token = enodix.secret(r"C:\Work\inventory", "netbox-token")  # a named secret
 export = enodix.inventory(r"C:\Work\inventory", filter="Edge")  # the binary's JSON
 login = enodix.credentials(r"C:\Work\inventory", "Madrid/core-r1.yaml")
+# Many hosts, each checked by itself: host id -> {"login", "refused"}
+answers = enodix.host_credentials(r"C:\Work\inventory", ["Madrid/core-r1.yaml", "Madrid/core-r2.yaml"])
 with enodix.tunnels(r"C:\Work\inventory", folder="Madrid") as opened:
     print(opened.hosts)  # host id -> address, port, known_hosts (or error)
 ```

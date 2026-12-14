@@ -21,10 +21,11 @@ use std::sync::OnceLock;
 use enodix_core::app_state::resolved_path;
 use enodix_core::credentials::{
     vault_file, vault_missing, vault_record_file, AgentApproval, AgentEndpoint, AgentStore,
-    CredentialStore, HostCredentials, KeychainStore, LoginPlaces, NamedSecret, Profiles,
-    RemovedEntries, Secrets, StoreError, Vault, VaultError, VaultStatus,
+    CredentialStore, HostCredentials, KeychainStore, LoginPlaces, NamedSecret, ProfileError,
+    Profiles, RemovedEntries, Secrets, StoreError, Vault, VaultError, VaultStatus,
 };
 use enodix_core::data_folders::{name_in_use, NameFolders, NameInUse, FORMER_IDENTIFIERS};
+use enodix_core::inventory::Limit;
 use enodix_core::job::script::ScriptTargets;
 use enodix_core::workspace::{HostId, Workspace};
 use zeroize::Zeroize;
@@ -101,8 +102,12 @@ const FORMER_KEYCHAIN_PREFIXES_VARIABLE: &str = "ENODIX_FORMER_KEYCHAIN_PREFIXES
 /// How many times a wrong master password may be typed.
 const PASSWORD_ATTEMPTS: usize = 3;
 
-/// `credentials <workspace> <host id>`.
+/// `credentials <workspace> <host id>`, or the batched form
+/// `credentials <workspace> --host <id>...` ([`hosts`], #395).
 pub fn host(args: &[String]) -> Result<(), Failure> {
+    if batched(args) {
+        return hosts(args);
+    }
     let [root, id] = two_arguments(args, "a host id")?;
     let workspace = open_workspace(root)?;
     let id = HostId::new(id.replace('\\', "/"));
@@ -126,6 +131,114 @@ pub fn host(args: &[String]) -> Result<(), Failure> {
         &HostCredentials::new(id, profile),
         approval_to_print(&store),
     )
+}
+
+/// Whether `args` are the batched form: a `--host` among the options.
+fn batched(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| *arg != END_OF_OPTIONS)
+        .any(|arg| crate::option_and_value(arg).0 == "--host")
+}
+
+/// One host's answer in the batched form: its login, or why it is refused.
+#[derive(serde::Serialize)]
+struct HostAnswer {
+    host: HostId,
+    login: Option<HostCredentials>,
+    refused: Option<String>,
+}
+
+/// What the batched form prints (format 1).
+#[derive(serde::Serialize)]
+struct HostAnswers {
+    format: u32,
+    hosts: Vec<HostAnswer>,
+}
+
+/// `credentials <workspace> --host <id>...` (#395): each host's login,
+/// checked for that host as `credentials <workspace> <host id>` checks it
+/// (its own login place, way and profile, #343; its proxy, #344), in one
+/// run: one store opened, one question in the app, one master password.
+/// A host the check refuses is answered with the reason (`refused`), and
+/// the others are still answered. An unknown host, one outside the script
+/// job's, or a store that cannot be read fails the whole run (status 1)
+/// before anything is printed.
+fn hosts(args: &[String]) -> Result<(), Failure> {
+    let ([root], limit) = crate::arguments_and_limit(args, ["workspace folder"])?;
+    let Limit::Hosts(given) = limit else {
+        return Err(Failure::Usage(
+            "credentials takes --host only, not --folder or --filter".into(),
+        ));
+    };
+    let workspace = open_workspace(root)?;
+    let mut ids: Vec<HostId> = Vec::with_capacity(given.len());
+    for id in given {
+        let id = HostId::new(id.replace('\\', "/"));
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let unknown: Vec<String> = ids
+        .iter()
+        .filter(|id| workspace.resolve_host(id).is_none())
+        .map(ToString::to_string)
+        .collect();
+    if !unknown.is_empty() {
+        return Err(Failure::Error(format!(
+            "there is no host {}",
+            unknown.join(", ")
+        )));
+    }
+    if let Some(targets) = crate::job_scope(&workspace)? {
+        let outside: Vec<String> = ids
+            .iter()
+            .filter(|id| !targets.allows(id))
+            .map(ToString::to_string)
+            .collect();
+        match outside.as_slice() {
+            [] => {}
+            [one] => {
+                return Err(Failure::Error(format!(
+                    "the host {one} is not among the hosts of the job this script runs in"
+                )))
+            }
+            _ => {
+                return Err(Failure::Error(format!(
+                    "the hosts {} are not among the hosts of the job this script runs in",
+                    outside.join(", ")
+                )))
+            }
+        }
+    }
+    let store = open_store()?;
+    let places = LoginPlaces::in_data_folder(&data_folder()?);
+    let profiles = Profiles::new(store.store(), &workspace)
+        .for_command_line()
+        .with_places(places);
+    let mut answers = HostAnswers {
+        format: 1,
+        hosts: Vec::with_capacity(ids.len()),
+    };
+    for id in ids {
+        let answer = match profiles.host_profile(&id) {
+            Ok(profile) => HostAnswer {
+                login: Some(HostCredentials::new(id.clone(), profile)),
+                host: id,
+                refused: None,
+            },
+            // The store itself failed (the app said no, its vault locked):
+            // no host's check, so nothing is answered, and nobody is asked
+            // once per host.
+            Err(error @ ProfileError::Store(_)) => return Err(Failure::Error(error.to_string())),
+            Err(error) => HostAnswer {
+                host: id,
+                login: None,
+                refused: Some(error.to_string()),
+            },
+        };
+        answers.hosts.push(answer);
+    }
+    print_secret(&answers, approval_to_print(&store))
 }
 
 /// `secret <workspace> <name>`.
