@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from . import Tunnels, credentials, inventory, tunnels
-from ._agent_key import AgentKeys, login_options as agent_login_options
+from ._agent_key import AgentKeyRefused, AgentKeys, login_options as agent_login_options
 from ._tunnel import behind as _behind, direct_host_keys, host_key_options
 
 #: The variable naming the file the facts go to.
@@ -101,7 +101,14 @@ def driver_arguments(
         if auth.get("passphrase"):
             optional["passphrase"] = auth["passphrase"]
     elif kind == "agent":
-        # The key the profile names, alone or first (#262).
+        # The key the profile names, alone or first (#262). Only the drivers
+        # that log in through Netmiko read it; the others (PyEZ, ncclient)
+        # would offer every agent key and ``~/.ssh`` key themselves.
+        if auth.get("only_this_key") and (auth.get("key") or "").strip() and driver not in NETMIKO_DRIVERS:
+            raise AgentKeyRefused(
+                f"its profile allows only one SSH agent key, and NAPALM's {driver} driver cannot be "
+                "held to one key"
+            )
         optional.update(agent_login_options(auth, agent_keys)["paramiko"])
     if login.get("enable_secret"):
         optional["secret"] = login["enable_secret"]

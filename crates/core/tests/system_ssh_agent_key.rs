@@ -95,8 +95,20 @@ fn a_profile_that_names_no_agent_key_gives_no_identity() {
 
 /// An installed client that can reach the test agent, or `None` (the test
 /// then says it is skipped). On Windows only the Windows OpenSSH client:
-/// another on the `PATH` (Git's) cannot open the agent's named pipe.
+/// another on the `PATH` (Git's) cannot open the agent's named pipe. On
+/// Linux CI (`CI` set), where OpenSSH is installed, a missing client fails
+/// the test rather than skipping it unseen.
 fn installed_client() -> Option<String> {
+    let found = find_client();
+    if found.is_none() && cfg!(target_os = "linux") && std::env::var_os("CI").is_some() {
+        panic!(
+            "no ssh client on the PATH of a Linux CI runner: the real client test must run there"
+        );
+    }
+    found
+}
+
+fn find_client() -> Option<String> {
     if cfg!(windows) {
         let windows = std::path::Path::new(r"C:\Windows\System32\OpenSSH\ssh.exe");
         return windows

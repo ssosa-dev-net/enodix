@@ -26,7 +26,14 @@ named pipe is taken on Windows too (as the app does; paramiko itself only
 knows Pageant and the Windows OpenSSH agent there). The keys are listed once
 per :class:`AgentKeys`; each signature opens a connection of its own, so the
 threads of a Nornir run never share one. An OpenSSH certificate the agent
-holds is not chosen (only plain keys are).
+holds is never chosen (only plain keys are), so a name that only a
+certificate's comment matches picks nothing here, where the app's own SSH
+would take the certificate's key: with "only this key" such a host gets no
+login (it fails closed).
+
+Only Netmiko, NAPALM's Netmiko-based drivers and scrapli can be held to one
+key; with "only this key" every other plugin (NAPALM on junos, iosxr,
+iosxr_netconf, nxos or eos over eAPI, ncclient, paramiko) gets no login.
 """
 
 from __future__ import annotations

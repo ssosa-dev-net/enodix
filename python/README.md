@@ -125,7 +125,9 @@ What you get:
     otherwise first; scrapli, with **Only this key**, gets its public half
     as `auth_private_key` with `IdentitiesOnly=yes`. **Only this key** with
     a key the agent does not hold gives the host no login
-    (`enodix.login_withheld` says why);
+    (`enodix.login_withheld` says why), and other plugins (NAPALM drivers
+    that do not go through Netmiko among them) get none. A key is picked
+    by its fingerprint or comment, never a certificate's comment;
   - an enable secret goes to those options too (`secret`,
     `auth_secondary`).
 

@@ -424,7 +424,7 @@ def build_inventory(
     if agent_refused:
         LOG.warning(
             "%d host(s) log in with an SSH agent key that is the only one their profile "
-            "allows, and could not have it, so they were given NO login: %s",
+            "allows, and it cannot be used, so they were given NO login: %s",
             len(agent_refused),
             "; ".join(agent_refused),
         )
@@ -536,13 +536,16 @@ def _host(
     # "Only this key" with a key the agent does not hold: no login (#262).
     agent_refusal: Optional[str] = None
     try:
-        username, password, extras = _login(login, agent_keys)
+        username, password, extras = _login(login, agent_keys, ssh)
     except AgentKeyRefused as error:
         agent_refusal = str(error)
         username, password, extras = None, None, {}
     options: Dict[str, ConnectionOptions] = {}
     granted: List[str] = []
     unchecked: List[str] = []
+    # "Only this key": the plugins that cannot be held to it get no login.
+    only_key = ssh and login is not None and _only_this_key(login)
+    only_key_withheld: List[str] = []
     host_username: Optional[str] = None
     host_password: Optional[str] = None
     if login is None or cut_off or agent_refusal is not None:
@@ -570,6 +573,10 @@ def _host(
             )
             if not checks and plugin not in allowed:
                 continue
+            if only_key and not _honours_one_key(plugin, settings.get("platform")):
+                # It would offer the agent's other keys (#262): no login.
+                only_key_withheld.append(plugin)
+                continue
             values = dict(extras.get(plugin, {}))
             if checks:
                 values.update(key_options[plugin])
@@ -577,6 +584,18 @@ def _host(
                 unchecked.append(plugin)
             options[plugin] = _plugin_options(plugin, username, password, values)
             granted.append(plugin)
+    if only_key_withheld:
+        LOG.warning(
+            "%s logs in with only one SSH agent key, which %s cannot be held to: %s given no login",
+            exported["id"],
+            ", ".join(only_key_withheld),
+            "it is" if len(only_key_withheld) == 1 else "they are",
+        )
+        if not granted and agent_refusal is None:
+            agent_refusal = (
+                f"its profile allows only one SSH agent key, which {', '.join(only_key_withheld)} "
+                "cannot be held to"
+            )
     data["enodix"]["login_plugins"] = granted
     data["enodix"]["unchecked_plugins"] = unchecked
     data["enodix"]["login_withheld"] = (
@@ -631,15 +650,33 @@ def _plugin_options(
     )
 
 
+def _only_this_key(login: Mapping[str, Any]) -> bool:
+    """Whether ``login`` is an agent login held to the one key it names."""
+    auth = login.get("auth") or {}
+    return auth.get("kind") == "agent" and bool((auth.get("key") or "").strip()) and bool(auth.get("only_this_key"))
+
+
+def _honours_one_key(plugin: str, platform: Optional[str]) -> bool:
+    """Whether ``plugin`` can be held to one agent key (#262): Netmiko and
+    scrapli, and NAPALM on its Netmiko-based drivers (the others, PyEZ and
+    ncclient among them, read no ``pkey`` and use the whole agent and
+    ``~/.ssh`` keys themselves)."""
+    if plugin == "napalm":
+        return platform in NAPALM_CHECKED_DRIVERS
+    return plugin in ("netmiko", "scrapli")
+
+
 def _login(
     login: Optional[Mapping[str, Any]],
     agent_keys: Optional[AgentKeys] = None,
+    ssh: bool = True,
 ) -> "tuple[Optional[str], Optional[str], Dict[str, Dict[str, Any]]]":
     """Username, password and each library's connection extras for a
     login (``napalm``'s go into its ``optional_args``). An agent login that
     names a key gets it (:func:`enodix._agent_key.login_options`, #262);
     raises :class:`enodix._agent_key.AgentKeyRefused` when it allows only
-    that key and the agent does not hold it."""
+    that key and the agent does not hold it. Not over telnet or serial
+    (``ssh`` false), where no key is used."""
     if not login:
         return None, None, {}
     auth = login["auth"]
@@ -657,7 +694,7 @@ def _login(
             netmiko["passphrase"] = auth["passphrase"]
             scrapli["auth_private_key_passphrase"] = auth["passphrase"]
             napalm["passphrase"] = auth["passphrase"]
-    elif auth["kind"] == "agent":
+    elif auth["kind"] == "agent" and ssh:
         # The key the profile names, alone or first (#262).
         agent = _agent_login_options(auth, agent_keys)
         netmiko.update(agent["paramiko"])

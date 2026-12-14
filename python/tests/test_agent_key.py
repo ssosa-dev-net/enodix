@@ -133,6 +133,43 @@ class AgentKeyLogins(BridgeTest):
         self.assertIn(host, "\n".join(logged.output))
         self.assertEqual(self.server.keys_tried(), [])
 
+    def test_only_the_plugins_held_to_one_key_get_a_login(self) -> None:
+        # NAPALM on a driver that does not go through Netmiko (here junos,
+        # PyEZ) reads no pkey and would offer every key: even allowed by
+        # the user, it gets no login; Netmiko and scrapli still do.
+        self.trust_device()
+        name = "devices/r-junos.yaml"
+        self.workspace.write(name, "address: 127.0.0.1\nplatform: junos\ncredential_profile: agent-only\n")
+        from enodix.nornir import EnodixInventory
+
+        with self.assertLogs("enodix", "WARNING") as logged:
+            inventory = EnodixInventory(
+                str(self.workspace.root), hosts=[name], allow_unchecked_host_keys={name: ["napalm"]}
+            ).load()
+        data = inventory.hosts[name]["enodix"]
+        self.assertNotIn("napalm", data["login_plugins"])
+        self.assertIn("netmiko", data["login_plugins"])
+        self.assertIn("scrapli", data["login_plugins"])
+        self.assertNotIn("napalm", inventory.hosts[name].connection_options)
+        self.assertTrue(any("napalm" in line and name in line for line in logged.output), logged.output)
+
+    def test_a_telnet_host_keeps_its_username_whatever_the_agent_holds(self) -> None:
+        # No key is used over telnet: "only this key" refuses nothing there.
+        name = "devices/t-agent.yaml"
+        self.workspace.write(name, "address: 192.0.2.7\nprotocol: telnet\ncredential_profile: agent-only\n")
+        nowhere = (
+            r"\\.\pipe\enodix-test-no-agent-here"
+            if os.name == "nt"
+            else str(self.workspace.data / "no-agent.sock")
+        )
+        from enodix.nornir import EnodixInventory
+
+        with mock.patch.dict(os.environ, {SSH_AUTH_SOCK: nowhere}):
+            inventory = EnodixInventory(str(self.workspace.root), hosts=[name]).load()
+        host = inventory.hosts[name]
+        self.assertEqual(host.username, self.server.profile("agent-only")["username"])
+        self.assertIsNone(host["enodix"]["login_withheld"])
+
     def test_enrichment_gives_napalm_the_named_key_alone(self) -> None:
         host = {"address": "127.0.0.1", "settings": {"port": self.server.device_port}}
         login = {"username": "u", "auth": dict(self.server.profile("agent-only")["auth"]), "enable_secret": None}
@@ -169,6 +206,21 @@ class Choosing(unittest.TestCase):
         self.assertEqual(
             login_options({"kind": "agent"})["paramiko"], {"allow_agent": True}
         )
+
+    def test_enrichment_refuses_only_this_key_on_drivers_that_ignore_it(self) -> None:
+        host = {"address": "10.0.0.1", "settings": {"port": 22}}
+        only = {"username": "u", "auth": {"kind": "agent", "key": "SHA256:x", "only_this_key": True}}
+        for driver in ("junos", "iosxr", "iosxr_netconf", "nxos"):
+            with self.subTest(driver=driver):
+                with self.assertRaises(AgentKeyRefused) as refused:
+                    enrich.driver_arguments(host, only, driver)
+                self.assertIn(driver, str(refused.exception))
+        # Without "only" they keep the whole agent.
+        first = {"username": "u", "auth": {"kind": "agent", "key": "SHA256:x"}}
+        keys = AgentKeys()
+        keys._keys = []
+        optional = enrich.driver_arguments(host, first, "junos", agent_keys=keys)["optional_args"]
+        self.assertTrue(optional["allow_agent"])
 
     def test_only_a_key_not_held_is_refused_and_otherwise_the_whole_agent(self) -> None:
         keys = AgentKeys()
