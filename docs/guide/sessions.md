@@ -825,8 +825,13 @@ through it only behind a jump host (the app connects the jump hosts);
 without one it is refused.
 
 A proxy that wants a login gets it from a named secret: store
-`username:password` as a secret in the Credentials view's **Secrets**, and
-name it in the host's **Proxy login** setting. The login is never written
+`username:password` as a secret in the Credentials view's **Secrets**, tick
+**A proxy login** as you add it (or the **Proxy** box beside an existing
+one), and name it in the host's **Proxy login** setting. A secret not
+marked so is never sent to a proxy, so a workspace cannot have a token you
+keep for scripts sent to a proxy it names. The login goes only when the
+proxy asks for it: an HTTP proxy is first asked without it, and sent the
+Basic login only after it answers that it wants one. The login is never written
 in the workspace, and a proxy setting with one in it
 (`socks5://user:pass@proxy:1080`) is refused. **Both kinds of proxy are
 sent the login unencrypted** (SOCKS5's username and password, and HTTP's
@@ -836,8 +841,9 @@ stays encrypted end to end through the proxy. Use a login that is only for
 the proxy, and a proxy on a network you trust.
 
 As with a host whose address changed, the app asks before a stored login
-goes somewhere new: a proxy login sent to another proxy than it went to
-before (from whichever host), and a host's stored password, or a telnet
+goes somewhere new: a proxy login's first use at a proxy, a proxy login
+sent to another proxy than it went to before (from whichever host), and a
+host's stored password, or a telnet
 login answered from its profile, about to go through a proxy (or another
 proxy) it did not go through before. Nothing is sent until you confirm.
 
@@ -863,7 +869,10 @@ command.
 
 The command never runs in a shell: the app splits it into a program and its
 arguments itself, so `|`, `&`, `;`, `<`, `>`, `(`, `)`, `$`, a backquote,
-`^` and `!` are refused. Put an argument with spaces in double or single
+`^` and `!` are refused. It is written in plain ASCII: any other character
+(an invisible or bidirectional one, a no-break space, an accented or
+look-alike letter) is refused, so the approval card shows exactly what
+runs. Put an argument with spaces in double or single
 quotes (`"C:\Program Files\relay\relay.exe" %h %p`); there are no escapes,
 so a Windows path's backslashes stay as written. The program is a full path
 or a bare name found on the `PATH` (never the current folder); a program

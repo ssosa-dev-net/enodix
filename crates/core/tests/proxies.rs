@@ -101,10 +101,33 @@ fn device_host(server: &TestSshServer, extra: &str) -> String {
     )
 }
 
+/// The login places of a user who marked the secret [`SECRET`] as a proxy
+/// login in the Credentials view (#344).
+fn marking(workspace: &Workspace) -> LoginPlaces {
+    let places = LoginPlaces::in_memory();
+    places
+        .mark_proxy_login(&workspace.credential_scope(), SECRET, true)
+        .unwrap();
+    places
+}
+
+/// The target of the host `id`, for a user who marked the proxy login and
+/// said yes to its first use at the proxy (#344).
 fn profile_target(store: &MemoryStore, workspace: &Workspace, id: &str) -> SshTarget {
-    Profiles::new(store, workspace)
-        .profile_target(&HostId::new(id))
-        .unwrap()
+    let profiles = Profiles::new(store, workspace).with_places(marking(workspace));
+    let id = HostId::new(id);
+    match profiles.profile_target(&id) {
+        Err(ProfileError::AddressChanged(changes)) => {
+            // Only the proxy login's first use is asked about.
+            for change in &changes.changes {
+                assert_eq!(change.way, LoginWay::Proxy, "{change}");
+                assert_eq!(change.was, None, "{change}");
+            }
+            profiles.accept_address(&id, &changes.changes).unwrap();
+            profiles.profile_target(&id).unwrap()
+        }
+        target => target.unwrap(),
+    }
 }
 
 /// Opens `target`; the manager is kept with the events, as dropping it
@@ -233,8 +256,9 @@ async fn the_proxy_login_from_a_named_secret_gets_through() {
 
         let (_manager, mut events) = open(target).await;
         connected(&mut events).await;
+        // An HTTP proxy is asked without it first (#344).
         assert_eq!(
-            proxy.asked()[0].login,
+            proxy.asked().last().unwrap().login,
             Some((PROXY_USER.to_owned(), PROXY_PASSWORD.to_owned())),
             "{kind:?}"
         );
@@ -296,17 +320,24 @@ async fn a_proxy_login_secret_that_is_missing_or_malformed_is_refused_before_con
         ),
     )]);
     let id = HostId::new("r1.yaml");
+    // Refused once the proxy login's first use was said yes to.
+    let refused = |store: &MemoryStore| {
+        let profiles = Profiles::new(store, &workspace).with_places(marking(&workspace));
+        match profiles.profile_target(&id).unwrap_err() {
+            ProfileError::AddressChanged(changes) => {
+                profiles.accept_address(&id, &changes.changes).unwrap();
+                profiles.profile_target(&id).unwrap_err()
+            }
+            error => error,
+        }
+    };
     let missing = store(&workspace, None);
-    let error = Profiles::new(&missing, &workspace)
-        .profile_target(&id)
-        .unwrap_err();
+    let error = refused(&missing);
     assert!(matches!(error, ProfileError::Invalid(_)), "{error:?}");
     assert!(error.to_string().contains("not stored"), "{error}");
 
     let malformed = store(&workspace, Some("no-colon-here"));
-    let error = Profiles::new(&malformed, &workspace)
-        .profile_target(&id)
-        .unwrap_err();
+    let error = refused(&malformed);
     assert!(error.to_string().contains("username:password"), "{error}");
     assert!(!error.to_string().contains("no-colon-here"), "{error}");
 }
@@ -448,8 +479,10 @@ async fn a_jump_host_behind_a_proxy() {
 
     let (_manager, mut events) = open(target).await;
     connected(&mut events).await;
+    // Asked twice: without the login, then with it once it asked (#344).
     let asked: Vec<String> = proxy.asked().into_iter().map(|a| a.target).collect();
-    assert_eq!(asked, [format!("{BASTION}:{}", bastion.port())]);
+    let at = format!("{BASTION}:{}", bastion.port());
+    assert_eq!(asked, [at.clone(), at]);
     assert_eq!(bastion.forwarded(), 1, "the bastion reached the router");
 }
 
@@ -959,10 +992,33 @@ async fn a_proxy_login_going_to_another_proxy_asks_first() {
         ("r2.yaml", "address: 10.0.0.2\n".into()),
     ]);
     let store = store(&workspace, Some(&format!("{PROXY_USER}:{PROXY_PASSWORD}")));
-    let places = LoginPlaces::in_memory();
+    let places = marking(&workspace);
     let profiles = Profiles::new(&store, &workspace).with_places(places.clone());
+    // Its first use waits too (#344): the workspace chose the proxy.
+    let r1 = HostId::new("r1.yaml");
+    let first = waiting(
+        profiles
+            .prompted_target(&r1, USERNAME.into(), PASSWORD.into())
+            .unwrap_err(),
+    );
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].way, LoginWay::Proxy);
+    assert_eq!(first[0].was, None);
+    assert_eq!(
+        first[0].to_string(),
+        format!(
+            "the proxy login {SECRET} has not gone to a proxy from this computer before and would now go to the proxy {}",
+            corporate.url()
+        )
+    );
+    assert_eq!(corporate.connections(), 0);
+    // The bottom card lists it once, apart from any profile.
+    let listed = profiles.logins_waiting().unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].way, LoginWay::Proxy);
+    profiles.accept_address(&r1, &first).unwrap();
     let first = profiles
-        .prompted_target(&HostId::new("r1.yaml"), USERNAME.into(), PASSWORD.into())
+        .prompted_target(&r1, USERNAME.into(), PASSWORD.into())
         .unwrap();
     let (_manager, mut events) = open(first).await;
     connected(&mut events).await;
@@ -1007,4 +1063,176 @@ async fn a_proxy_login_going_to_another_proxy_asks_first() {
         stranger.asked()[0].login,
         Some((PROXY_USER.to_owned(), PROXY_PASSWORD.to_owned()))
     );
+}
+
+/// A secret the user did not mark as a proxy login (#344), such as a
+/// NetBox token kept for scripts, is never sent to the proxy a hostile
+/// edit names for it, even when it reads as `username:password`: refused
+/// before anything connects, with the reason, and not listed among the
+/// logins waiting for a yes (a yes cannot be given to it). Marked in the
+/// Credentials view, it goes, after a yes to its first use.
+#[tokio::test]
+async fn an_unrelated_secret_named_as_the_proxy_login_is_not_sent() {
+    const TOKEN: &str = "netbox";
+    const VALUE: &str = "api:0123456789abcdef";
+    let server = TestSshServer::start().await;
+    let evil = TestProxy::http().await;
+    behind(&evil, DEVICE, &server);
+    let (_temp, workspace) = workspace(&[
+        ("_snippets.yaml", "Show: \"show hostname\"\n".into()),
+        (
+            "Site/_folder.yaml",
+            format!("proxy: {}\nproxy_login: {TOKEN}\n", evil.url()),
+        ),
+        ("Site/r1.yaml", device_host(&server, "platform: frr\n")),
+    ]);
+    let store = store(&workspace, None);
+    let places = LoginPlaces::in_memory();
+    let secrets = Secrets::new(&store, &workspace).with_places(&places, &workspace);
+    secrets.add(TOKEN, VALUE).unwrap();
+    let profiles = Profiles::new(&store, &workspace).with_places(places.clone());
+    let id = HostId::new("Site/r1.yaml");
+
+    let refused = profiles.profile_target(&id).unwrap_err();
+    let said = refused.to_string();
+    assert!(matches!(refused, ProfileError::Invalid(_)), "{refused:?}");
+    assert!(
+        said.contains(&format!(
+            "the proxy login is the secret {TOKEN}, which is not marked as a proxy login on this computer"
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("0123456789abcdef"), "{said}");
+    assert!(profiles.proxy(&id).is_err());
+    assert!(profiles.logins_waiting().unwrap().is_empty());
+    // A job skips the host, with the reason.
+    let step = JobStep::Snippet {
+        name: "Show".into(),
+        answers: Default::default(),
+        carry_on: false,
+    };
+    let plan = enodix_core::job::plan(
+        &workspace,
+        &profiles,
+        &JobTarget::Folder { path: "".into() },
+        &step,
+    )
+    .unwrap();
+    assert!(plan.hosts.is_empty(), "{:?}", plan.hosts);
+    assert!(
+        plan.skipped[0]
+            .message
+            .contains("not marked as a proxy login"),
+        "{:?}",
+        plan.skipped
+    );
+    assert_eq!(evil.connections(), 0, "the proxy was reached");
+    assert!(secrets.proxy_logins().unwrap().is_empty());
+
+    // Marked, its first use asks; then it goes.
+    secrets.mark_proxy_login("NetBox", true).unwrap();
+    assert_eq!(secrets.proxy_logins().unwrap(), [TOKEN]);
+    let first = waiting(profiles.profile_target(&id).unwrap_err());
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].way, LoginWay::Proxy);
+    profiles.accept_address(&id, &first).unwrap();
+    let (_manager, mut events) = open(profiles.profile_target(&id).unwrap()).await;
+    connected(&mut events).await;
+
+    // Unmarked again, it is refused again; marked once more, its first
+    // use asks again.
+    secrets.mark_proxy_login(TOKEN, false).unwrap();
+    assert!(profiles.profile_target(&id).is_err());
+    secrets.mark_proxy_login(TOKEN, true).unwrap();
+    waiting(profiles.profile_target(&id).unwrap_err());
+}
+
+/// Deleting a marked secret forgets the mark: another secret given its
+/// name later is not a proxy login until marked. Marking needs the secret
+/// stored, and somewhere to keep the mark.
+#[test]
+fn a_deleted_secret_is_no_longer_a_proxy_login() {
+    let (_temp, workspace) = workspace(&[("r1.yaml", "address: 10.0.0.1\n".into())]);
+    let store = MemoryStore::new();
+    let places = LoginPlaces::in_memory();
+    let secrets = Secrets::new(&store, &workspace).with_places(&places, &workspace);
+    assert!(
+        secrets.mark_proxy_login(SECRET, true).is_err(),
+        "not stored"
+    );
+    secrets.add(SECRET, "alice:pw").unwrap();
+    secrets.mark_proxy_login(SECRET, true).unwrap();
+    assert!(places.is_proxy_login(&workspace.credential_scope(), "CORP-proxy"));
+    secrets.delete(SECRET).unwrap();
+    assert!(!places.is_proxy_login(&workspace.credential_scope(), SECRET));
+    secrets.add(SECRET, "bob:pw").unwrap();
+    assert!(secrets.proxy_logins().unwrap().is_empty());
+    // Without login places, nothing can be marked.
+    assert!(Secrets::new(&store, &workspace)
+        .mark_proxy_login(SECRET, true)
+        .is_err());
+}
+
+/// An HTTP proxy is sent the proxy login only once it asked for a Basic
+/// one (#344), never with the first request: a proxy that asks for none
+/// never sees it, and one that asks for another kind (Negotiate) is not
+/// sent it at all.
+#[tokio::test]
+async fn an_http_proxy_gets_the_login_only_when_it_asks_for_it() {
+    let server = TestSshServer::start().await;
+    let host = |proxy: &TestProxy| {
+        device_host(
+            &server,
+            &format!("proxy: {}\nproxy_login: {SECRET}\n", proxy.url()),
+        )
+    };
+    let secret = format!("{PROXY_USER}:{PROXY_PASSWORD}");
+
+    // No login asked for: none sent.
+    let open_proxy = TestProxy::http().await;
+    behind(&open_proxy, DEVICE, &server);
+    let (_temp, workspace) = workspace(&[("r1.yaml", host(&open_proxy))]);
+    let store = store(&workspace, Some(&secret));
+    let (_manager, mut events) = open(profile_target(&store, &workspace, "r1.yaml")).await;
+    connected(&mut events).await;
+    let asked = open_proxy.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].login, None, "the login went unasked");
+
+    // Asked for: first without, then with it, on a connection of its own.
+    let asking = TestProxy::http().await;
+    asking.require_login(PROXY_USER, PROXY_PASSWORD);
+    behind(&asking, DEVICE, &server);
+    let (_temp, workspace) = self::workspace(&[("r1.yaml", host(&asking))]);
+    let store = self::store(&workspace, Some(&secret));
+    let (_manager, mut events) = open(profile_target(&store, &workspace, "r1.yaml")).await;
+    connected(&mut events).await;
+    let logins: Vec<_> = asking.asked().into_iter().map(|a| a.login).collect();
+    assert_eq!(
+        logins,
+        [
+            None,
+            Some((PROXY_USER.to_owned(), PROXY_PASSWORD.to_owned()))
+        ]
+    );
+    assert_eq!(asking.connections(), 2);
+
+    // Another kind asked for: the Basic login is not sent.
+    let negotiating = TestProxy::http().await;
+    negotiating.require_login(PROXY_USER, PROXY_PASSWORD);
+    negotiating.challenge("Negotiate");
+    behind(&negotiating, DEVICE, &server);
+    let (_temp, workspace) = self::workspace(&[("r1.yaml", host(&negotiating))]);
+    let store = self::store(&workspace, Some(&secret));
+    let (_manager, mut events) = open(profile_target(&store, &workspace, "r1.yaml")).await;
+    let error = failure(&mut events).await;
+    match proxy_failure(&error, &negotiating) {
+        ProxyFailure::LoginUnusable { secret, reason } => {
+            assert_eq!(secret, SECRET);
+            assert!(reason.contains("Basic"), "{reason}");
+        }
+        other => panic!("expected the login unusable, got {other:?}"),
+    }
+    let logins: Vec<_> = negotiating.asked().into_iter().map(|a| a.login).collect();
+    assert_eq!(logins, [None]);
 }

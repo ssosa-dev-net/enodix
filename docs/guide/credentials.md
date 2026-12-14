@@ -256,6 +256,15 @@ Under **Secrets** in the Credentials view, click the plus, give it a **Secret
 name** and a **Value**, and **Save**. Only the names are shown afterwards; the
 pencil replaces a value and the trash can deletes the secret.
 
+A secret that logs in to a proxy (`username:password`, named by a host's
+**Proxy login** setting) must be marked as one: tick **A proxy login** when
+adding it, or the **Proxy** box beside it in the list. Only a marked secret
+is ever sent to a proxy; leave tokens and keys kept for scripts unmarked, so
+a workspace that names one as a proxy login (a pulled change, say) gets a
+refusal rather than your token. The mark is kept on this computer, and
+deleting the secret removes it. The first time a proxy login would go to a
+proxy, the app asks first, naming the proxy.
+
 ## Where they are kept
 
 By default profiles and secrets go into **Windows Credential Manager**, for

@@ -33,11 +33,34 @@
     }
   }
 
-  const profiles = $derived([...new Set(changes.map((each) => each.profile))]);
+  const names = (proxy: boolean) => [
+    ...new Set(
+      changes
+        .filter((each) => (each.way === "proxy") === proxy)
+        .map((each) => each.profile),
+    ),
+  ];
+  // What would be sent: profiles' passwords, and proxy logins (#344).
+  const sent = $derived(
+    [
+      ...(names(false).length > 0
+        ? [
+            `The stored password of the credential profile ${names(false).join(", ")}`,
+          ]
+        : []),
+      ...(names(true).length > 0
+        ? [`the proxy login ${names(true).join(", ")}`]
+        : []),
+    ]
+      .join(" and ")
+      .replace(/^t/, "T"),
+  );
   const heading = $derived(
     changes.every((each) => each.was && !each.profileChanged && !each.wasWay)
       ? "The address changed since the last login"
-      : "Where the stored login goes changed since the last login",
+      : changes.every((each) => each.way === "proxy" && !each.was)
+        ? "A proxy login would go to a proxy for the first time"
+        : "Where the stored login goes changed since the last login",
   );
 </script>
 
@@ -58,11 +81,10 @@
       {/each}
     </ul>
     <p>
-      The stored password of the credential profile {profiles.join(", ")} would go
-      where it has not gone from this computer before. The workspace's files say where
-      a host is, which profile it logs in with and how, so a changed file (a pull,
-      another workspace) can send a password to another machine, or in clear. Send
-      it there only if you know why this changed.
+      {sent} would go where it has not gone from this computer before. The workspace's
+      files say where a host is, which profile it logs in with and how, so a changed
+      file (a pull, another workspace) can send a password to another machine, or
+      in clear. Send it there only if you know why this changed.
     </p>
     <div class="actions">
       <button data-address-check="stop" onclick={onstop}>Stop</button>

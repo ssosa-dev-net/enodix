@@ -5,6 +5,11 @@
 //! Listing gives names only. [`Secrets::get`] reads a value for the
 //! consumers that need one (the script bridge, integrations); the
 //! interface never calls it. `Debug` of a [`SecretValue`] hides it.
+//!
+//! A secret is sent to a proxy (a host's `proxy_login`) only once the user
+//! marked it as a proxy login on this computer ([`Secrets::mark_proxy_login`],
+//! #344): whoever writes the workspace must not be able to have a token
+//! kept for scripts sent to a proxy of their choosing.
 
 use std::fmt;
 
@@ -69,6 +74,9 @@ pub struct Secrets<'a> {
     /// The workspace's folder may use the secrets stored under its
     /// identifier ([`LoginPlaces::folder_access`]).
     approved: bool,
+    /// Where the marks of proxy logins are kept (#344); none: no secret
+    /// can be marked.
+    places: Option<LoginPlaces>,
 }
 
 impl<'a> Secrets<'a> {
@@ -77,6 +85,7 @@ impl<'a> Secrets<'a> {
             store,
             scope: workspace.credential_scope(),
             approved: true,
+            places: None,
         }
     }
 
@@ -86,6 +95,7 @@ impl<'a> Secrets<'a> {
     /// refused ([`SecretError::FolderNotApproved`]).
     pub fn with_places(mut self, places: &LoginPlaces, workspace: &Workspace) -> Self {
         self.approved = places.folder_access(workspace).approved();
+        self.places = Some(places.clone());
         self
     }
 
@@ -125,6 +135,9 @@ impl<'a> Secrets<'a> {
         }
         self.store
             .put_secret(&self.scope, name, &SecretValue::new(value))?;
+        // A mark left by a secret of that name deleted elsewhere is not
+        // this one's (#344).
+        self.unmark(name)?;
         Ok(name.into())
     }
 
@@ -149,10 +162,74 @@ impl<'a> Secrets<'a> {
         self.refuse_unapproved()?;
         let name = name.trim();
         if self.store.delete_secret(&self.scope, name)? {
-            Ok(())
+            // Another secret given this name later is not a proxy login
+            // until marked (#344).
+            self.unmark(name)
         } else {
             Err(SecretError::NotFound(name.into()))
         }
+    }
+
+    /// The stored secrets marked as proxy logins on this computer (#344),
+    /// by their stored names. None without [`Self::with_places`].
+    pub fn proxy_logins(&self) -> Result<Vec<String>, SecretError> {
+        let Some(places) = &self.places else {
+            return Ok(Vec::new());
+        };
+        let marked = places.proxy_logins(&self.scope);
+        Ok(self
+            .list()?
+            .into_iter()
+            .filter(|name| marked.contains(&name.to_lowercase()))
+            .collect())
+    }
+
+    /// Marks the stored secret called `name` (ignoring case) as a proxy
+    /// login, or (`on` false) no longer (#344). Only a marked secret is
+    /// sent to the proxy a host's `proxy_login` names it for; one made for
+    /// anything else (a NetBox token, a script's key) never is. Refused
+    /// without [`Self::with_places`] (nowhere to keep it), and while the
+    /// workspace's folder is not approved.
+    pub fn mark_proxy_login(&self, name: &str, on: bool) -> Result<(), SecretError> {
+        self.refuse_unapproved()?;
+        let name = name.trim();
+        let Some(places) = &self.places else {
+            return Err(SecretError::Invalid(
+                "a proxy login can only be marked in the app".into(),
+            ));
+        };
+        if on
+            && !self
+                .list()?
+                .iter()
+                .any(|stored| stored.to_lowercase() == name.to_lowercase())
+        {
+            return Err(SecretError::NotFound(name.into()));
+        }
+        places
+            .mark_proxy_login(&self.scope, name, on)
+            .map_err(|error| {
+                SecretError::Invalid(format!(
+                    "whether {name} is a proxy login could not be kept: {error}"
+                ))
+            })
+    }
+
+    /// Forgets any mark of `name` as a proxy login.
+    fn unmark(&self, name: &str) -> Result<(), SecretError> {
+        let Some(places) = &self.places else {
+            return Ok(());
+        };
+        if !places.is_proxy_login(&self.scope, name) {
+            return Ok(());
+        }
+        places
+            .mark_proxy_login(&self.scope, name, false)
+            .map_err(|error| {
+                SecretError::Invalid(format!(
+                    "{name} could not be unmarked as a proxy login: {error}"
+                ))
+            })
     }
 }
 

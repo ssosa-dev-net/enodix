@@ -18048,6 +18048,33 @@ async function credentialProfiles({
     ),
   );
   await clickOn(`${secretForm} [data-secret-action=cancel]`);
+  // A proxy login (#344): marked when added, the list says so; unmarked
+  // in the list, it no longer is; deleted after.
+  await clickOn(`${profilesDialog} [data-secret-new]`);
+  await until("the secret form", () =>
+    exists(`${secretForm} [name=secret-proxy-login]`),
+  );
+  await clickOn(`${secretForm} [name=secret-proxy-login]`);
+  await fillForm(
+    { "secret-name": "smoke-proxy", "secret-value": "smoke:proxy-pw" },
+    secretForm,
+  );
+  await until("the proxy login listed as one", () =>
+    exists(`${secretRow("smoke-proxy")}[data-secret-proxy-login=true]`),
+  );
+  await clickOn(`${secretRow("smoke-proxy")} [data-secret-proxy-toggle]`);
+  await until("the proxy login unmarked", () =>
+    exists(`${secretRow("smoke-proxy")}[data-secret-proxy-login=false]`),
+  );
+  await clickOn(`${secretRow("smoke-proxy")} [data-secret-delete]`);
+  await until("the secret delete confirmation", () =>
+    exists(`${profilesDialog} [data-secret-action=delete]`),
+  );
+  await clickOn(`${profilesDialog} [data-secret-action=delete]`);
+  await until(
+    "the proxy login gone",
+    async () => !(await exists(secretRow("smoke-proxy"))),
+  );
   await screenshot("secrets");
   await clickOn(`${secretRow("lab-login")} [data-secret-delete]`);
   await until("the secret delete confirmation", () =>
@@ -18065,9 +18092,16 @@ async function credentialProfiles({
   }
   await showSideView(evaluate, "hosts");
   await showDetails(evaluate);
-  step("a named secret was added, replaced and deleted; only its name shown");
+  step(
+    "a named secret was added, replaced and deleted; only its name shown; a proxy login marked and unmarked",
+  );
 
-  for (const secret of [PASSWORD, "en4ble-s3cret", ...secretValues]) {
+  for (const secret of [
+    PASSWORD,
+    "en4ble-s3cret",
+    "proxy-pw",
+    ...secretValues,
+  ]) {
     if (everyFile().includes(secret)) fail(`a secret was written to a file`);
   }
   step("no secret was written to the workspace or the app's data folder");

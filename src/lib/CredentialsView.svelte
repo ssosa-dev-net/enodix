@@ -32,6 +32,7 @@
     deleteProfile,
     deleteSecret,
     followProfiles,
+    markProxyLogin,
     profiles,
     refreshProfiles,
   } from "./profiles.svelte";
@@ -113,6 +114,16 @@
   async function removeSecret(name: string) {
     error = await deleteSecret(name);
     mode = { kind: "list" };
+  }
+
+  /** Whether the secret `name` is marked as a proxy login (#344). */
+  const proxyLogin = (name: string) =>
+    view.proxy_logins.some(
+      (marked) => marked.toLowerCase() === name.toLowerCase(),
+    );
+
+  async function markProxy(name: string, on: boolean) {
+    error = await markProxyLogin(name, on);
   }
 
   // Escape inside a form goes back to the lists (a form's own Escape, such
@@ -338,8 +349,27 @@
       </h3>
       <ul data-secrets>
         {#each view.secrets as name (name)}
-          <li data-secret={name}>
-            <span class="text"><strong>{name}</strong></span>
+          {@const proxy = proxyLogin(name)}
+          <li data-secret={name} data-secret-proxy-login={proxy}>
+            <span class="text"
+              ><strong>{name}</strong>{#if proxy}<small
+                  >Proxy login: sent to the proxy a host names</small
+                >{/if}</span
+            >
+            <label
+              class="proxy"
+              title="Only a secret marked as a proxy login is sent to the proxy a host's settings name. Leave tokens and keys kept for scripts unmarked."
+            >
+              <input
+                type="checkbox"
+                data-secret-proxy-toggle
+                checked={proxy}
+                aria-label={`${name} is a proxy login`}
+                onchange={(event) =>
+                  markProxy(name, event.currentTarget.checked)}
+              />
+              Proxy
+            </label>
             <IconButton
               icon={Pencil}
               size="compact"
@@ -581,6 +611,15 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .proxy {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    color: var(--muted);
+    font-size: var(--text-xs);
   }
 
   .setup {

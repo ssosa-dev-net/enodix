@@ -13,6 +13,11 @@
 //! session itself is not exposed by that (SSH encrypts it end to end), but
 //! the proxy login can be read by anyone on the way to the proxy
 //! (`docs/trust.md`). It goes only to the proxy: the device never sees it.
+//! It goes only when the proxy asks for it (#344): SOCKS5 sends it when the
+//! proxy chooses the username and password method; HTTP first asks without
+//! it and sends a Basic login, on a new connection, only after a `407`
+//! offering Basic. Only a secret the user marked as a proxy login is ever
+//! one ([`crate::credentials::Secrets::mark_proxy_login`]).
 //!
 //! A host's `proxy_command` setting (#127, part 2) has a local program
 //! carry the first hop instead ([`super::proxy_command`]); [`open`] makes
@@ -551,8 +556,8 @@ async fn connect(
             }));
         }
     }
-    let work = async {
-        let mut socket = tcp::connect(&address.host, address.port, timeout)
+    let reach = || async {
+        tcp::connect(&address.host, address.port, timeout)
             .await
             .map_err(|error| match error {
                 OpenError::NameNotResolved { .. } => failed(ProxyFailure::NameNotResolved),
@@ -561,12 +566,49 @@ async fn connect(
                 OpenError::TimedOut { .. } => timed_out(),
                 OpenError::Connect(reason) => failed(ProxyFailure::Unreachable(reason)),
                 other => other,
-            })?;
-        let handshake = match address.kind {
-            ProxyKind::Socks5 => socks5(&mut socket, login, host, port).await,
-            ProxyKind::HttpConnect => http_connect(&mut socket, login, host, port).await,
-        };
-        handshake.map_err(failed)?;
+            })
+    };
+    let work = async {
+        let mut socket = reach().await?;
+        match address.kind {
+            ProxyKind::Socks5 => socks5(&mut socket, login, host, port)
+                .await
+                .map_err(failed)?,
+            // The login goes to an HTTP proxy only once it asked for a
+            // Basic one (#344), on a connection of its own: never before.
+            ProxyKind::HttpConnect => {
+                match http_connect(&mut socket, None, host, port)
+                    .await
+                    .map_err(failed)?
+                {
+                    HttpAnswer::Connected => {}
+                    HttpAnswer::LoginAsked { basic } => {
+                        let Some(login) = login else {
+                            return Err(failed(ProxyFailure::LoginNeeded));
+                        };
+                        if !basic {
+                            return Err(failed(ProxyFailure::LoginUnusable {
+                            secret: login.secret.clone(),
+                            reason: "the proxy does not ask for an HTTP Basic login, the only kind sent".into(),
+                        }));
+                        }
+                        drop(socket);
+                        socket = reach().await?;
+                        match http_connect(&mut socket, Some(login), host, port)
+                            .await
+                            .map_err(failed)?
+                        {
+                            HttpAnswer::Connected => {}
+                            HttpAnswer::LoginAsked { .. } => {
+                                return Err(failed(ProxyFailure::LoginRefused {
+                                    secret: login.secret.clone(),
+                                }))
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(socket)
     };
     match tokio::time::timeout(timeout, work).await {
@@ -749,15 +791,24 @@ fn socks5_reply(code: u8) -> String {
     }
 }
 
-/// The HTTP `CONNECT` request for `host:port` and its answer, up to the
-/// end of the response head (read a byte at a time, so that nothing the
-/// device sends after it is taken).
+/// How an HTTP proxy answered a `CONNECT` request.
+enum HttpAnswer {
+    /// The tunnel is open.
+    Connected,
+    /// It answered 407: it wants a login, of the HTTP Basic kind if
+    /// `basic` (its `Proxy-Authenticate` offers it).
+    LoginAsked { basic: bool },
+}
+
+/// The HTTP `CONNECT` request for `host:port` (with `login`, if given) and
+/// its answer, up to the end of the response head (read a byte at a time,
+/// so that nothing the device sends after it is taken).
 async fn http_connect(
     socket: &mut TcpStream,
     login: Option<&ProxyLogin>,
     host: &str,
     port: u16,
-) -> Result<(), ProxyFailure> {
+) -> Result<HttpAnswer, ProxyFailure> {
     let bad = |reason: String| ProxyFailure::BadReply {
         kind: "HTTP",
         reason,
@@ -834,19 +885,35 @@ async fn http_connect(
     };
     let reason = shown(words.next().unwrap_or_default().trim());
     match code {
-        200..=299 => Ok(()),
-        407 => match login {
-            Some(login) => Err(ProxyFailure::LoginRefused {
-                secret: login.secret.clone(),
-            }),
-            None => Err(ProxyFailure::LoginNeeded),
-        },
+        200..=299 => Ok(HttpAnswer::Connected),
+        407 => Ok(HttpAnswer::LoginAsked {
+            basic: offers_basic(&head),
+        }),
         _ => Err(ProxyFailure::TargetFailed {
             host: host.to_owned(),
             port,
             reason: format!("it answered {code} {reason}").trim_end().to_owned(),
         }),
     }
+}
+
+/// Whether an HTTP response head's `Proxy-Authenticate` headers offer the
+/// Basic scheme (RFC 9110: challenges separated by commas, each starting
+/// with its scheme's name).
+fn offers_basic(head: &str) -> bool {
+    head.lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("proxy-authenticate"))
+        .flat_map(|(_, value)| value.split(','))
+        .any(|challenge| {
+            let scheme = challenge
+                .trim()
+                .split([' ', '\t'])
+                .next()
+                .unwrap_or_default();
+            // A parameter (`realm="x"`) of the challenge before is no scheme.
+            !scheme.contains('=') && scheme.eq_ignore_ascii_case("basic")
+        })
 }
 
 /// Text from the proxy as shown in a failure: printable, and not long.

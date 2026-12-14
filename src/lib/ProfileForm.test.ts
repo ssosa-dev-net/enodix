@@ -42,6 +42,7 @@ beforeEach(() => {
     profiles: [],
     missing: [],
     secrets: [],
+    proxy_logins: [],
     needs_vault: false,
     no_keychain: null,
   }));

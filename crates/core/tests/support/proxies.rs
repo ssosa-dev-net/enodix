@@ -40,6 +40,9 @@ struct State {
     asked: Mutex<Vec<Asked>>,
     /// The username and password it requires, if it requires one.
     login: Mutex<Option<(String, String)>>,
+    /// What an HTTP proxy's 407 offers in `Proxy-Authenticate` (Basic
+    /// unless told otherwise).
+    challenge: Mutex<Option<String>>,
     connections: AtomicUsize,
 }
 
@@ -87,6 +90,12 @@ impl TestProxy {
     /// From now on, a client must log in as `username` with `password`.
     pub fn require_login(&self, username: &str, password: &str) {
         *self.state.login.lock().unwrap() = Some((username.into(), password.into()));
+    }
+
+    /// From now on, an HTTP proxy's 407 offers `challenge` (such as
+    /// `Negotiate`) in its `Proxy-Authenticate` header instead of Basic.
+    pub fn challenge(&self, challenge: &str) {
+        *self.state.challenge.lock().unwrap() = Some(challenge.into());
     }
 
     /// `name` resolves, at the proxy, to `port` of the loopback address.
@@ -265,9 +274,18 @@ async fn http(mut client: TcpStream, state: &State) -> std::io::Result<()> {
     });
     let required = state.login.lock().unwrap().clone();
     if required.is_some() && login != required {
+        let challenge = state
+            .challenge
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "Basic realm=\"test\"".into());
         client
             .write_all(
-                b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\n\r\n",
+                format!(
+                    "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: {challenge}\r\nContent-Length: 0\r\n\r\n"
+                )
+                .as_bytes(),
             )
             .await?;
         return Ok(());

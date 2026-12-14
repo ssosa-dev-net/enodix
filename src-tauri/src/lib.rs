@@ -1387,6 +1387,8 @@ struct ProfilesView {
     missing: Vec<String>,
     /// The names of the workspace's named secrets (never their values).
     secrets: Vec<String>,
+    /// Those the user marked as proxy logins on this computer (#344).
+    proxy_logins: Vec<String>,
     /// Nothing can be stored until the vault is turned on: the system has
     /// no keychain the app can use (Linux).
     needs_vault: bool,
@@ -1422,6 +1424,7 @@ fn with_profiles<E: std::fmt::Display>(
         profiles: profiles.list().map_err(text)?,
         missing: profiles.missing().map_err(text)?,
         secrets: secrets.list().map_err(|error| error.to_string())?,
+        proxy_logins: secrets.proxy_logins().map_err(|error| error.to_string())?,
         needs_vault: shell.credentials.needs_vault(),
         no_keychain: keychain_absence(&shell.credentials),
     })
@@ -1704,25 +1707,50 @@ async fn profile_delete(app: AppHandle, name: String) -> Result<ProfilesView, St
     .await?
 }
 
-/// Adds a named secret (`replace` false) or replaces the value of the one
-/// called `name`. The value is never sent back.
+/// Adds a named secret (`replace` false), marked as a proxy login if
+/// `proxy_login` (#344), or replaces the value of the one called `name`.
+/// The value is never sent back.
 #[tauri::command]
 async fn secret_save(
     app: AppHandle,
     name: String,
     value: String,
     replace: bool,
+    proxy_login: Option<bool>,
 ) -> Result<ProfilesView, String> {
     off_main(app, move |shell| {
         with_profiles(shell, |_, secrets| {
             if replace {
                 secrets.replace(&name, &value)
             } else {
-                secrets.add(&name, &value).map(drop)
+                let name = secrets.add(&name, &value)?;
+                if proxy_login == Some(true) {
+                    secrets.mark_proxy_login(&name, true)?;
+                }
+                Ok(())
             }
         })
     })
     .await?
+}
+
+/// Marks the named secret `name` as a proxy login, or no longer (#344):
+/// only a marked secret is sent to the proxy a host names it for.
+#[tauri::command]
+async fn secret_proxy_login(
+    app: AppHandle,
+    name: String,
+    proxy_login: bool,
+) -> Result<ProfilesView, String> {
+    let view = off_main(app.clone(), move |shell| {
+        with_profiles(shell, |_, secrets| {
+            secrets.mark_proxy_login(&name, proxy_login)
+        })
+    })
+    .await??;
+    // The logins waiting for a yes change with it.
+    let _ = app.emit(PROFILES_CHANGED_EVENT, ());
+    Ok(view)
 }
 
 #[tauri::command]
@@ -6745,6 +6773,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             profile_delete,
             agent_keys,
             secret_save,
+            secret_proxy_login,
             secret_delete,
             host_login,
             log_settings,

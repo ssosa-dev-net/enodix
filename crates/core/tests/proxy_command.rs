@@ -724,6 +724,62 @@ fn network_and_relative_paths_are_refused_from_the_text() {
         .is_some());
 }
 
+/// A proxy command is plain ASCII (#344), as a remote forward's host: an
+/// invisible (U+200B), bidirectional (U+202E) or look-alike character in
+/// the program or an argument is refused when the workspace is read, and
+/// the refusal names it by its code point, never showing it as it is (a
+/// U+202E would reorder the text around it). The host is not loaded, so
+/// no approval card ever shows such a command.
+#[test]
+fn invisible_and_bidirectional_characters_in_a_proxy_command_are_refused() {
+    let refused = [
+        ("rlo.yaml", "ssh -W %h:%p bastion\u{202E}exe.lim", "U+202E"),
+        ("zero-width.yaml", "ss\u{200B}h -W %h:%p bastion", "U+200B"),
+        ("space.yaml", "ssh -W %h:%p\u{00A0}bastion", "U+00A0"),
+        (
+            "isolate.yaml",
+            "ssh -W %h:%p \"\u{2066}bastion\u{2069}\"",
+            "U+2066",
+        ),
+        ("look-alike.yaml", "ssh -W %h:%p b\u{0430}stion", "U+0430"),
+    ];
+    for (_, command, code) in &refused {
+        let error = ProxyCommandSpec::parse(command).unwrap_err();
+        assert!(error.contains(code), "{error}");
+        assert!(error.contains("plain ASCII"), "{error}");
+        let hidden = command.chars().find(|c| !c.is_ascii()).unwrap();
+        if !hidden.is_alphanumeric() {
+            assert!(!error.contains(hidden), "{error:?}");
+        }
+    }
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("unicode");
+    fs::create_dir_all(&root).unwrap();
+    for (file, command, _) in &refused {
+        fs::write(
+            root.join(file),
+            format!("address: 10.0.0.1\nproxy_command: '{command}'\n"),
+        )
+        .unwrap();
+    }
+    let workspace = Workspace::open(&root).unwrap();
+    let problems: Vec<String> = workspace
+        .problems()
+        .iter()
+        .map(|problem| format!("{problem:?}"))
+        .collect();
+    assert_eq!(problems.len(), refused.len(), "{problems:?}");
+    for (file, _, code) in &refused {
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains(file) && problem.contains(code)),
+            "{file}: {problems:?}"
+        );
+        assert!(workspace.resolve_host(&HostId::new(*file)).is_none());
+    }
+}
+
 /// A workspace whose `log_folder` is on a share (`\\server\share`) never
 /// makes the app look at it while checking a command against the
 /// workspace's folders: looking would send this user's Windows login to
