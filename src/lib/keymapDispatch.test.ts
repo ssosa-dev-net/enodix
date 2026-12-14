@@ -80,10 +80,12 @@ describe("a mapped key", () => {
 
   // #341: one command and its Enter is a stored line, so it is pasted
   // through the gates (production, the guard, the group's one question).
+  // #374, #375: with its key, for the core to find the mapping.
   test("one command and its Enter is a paste, never typed", () => {
     expect(dispatch(press(terminal, "F12"))).toEqual({
       kind: "paste",
       text: "reload\n",
+      chord: "F12",
     });
   });
 
@@ -91,6 +93,7 @@ describe("a mapped key", () => {
     expect(dispatch(press(terminal, "F6"))).toEqual({
       kind: "paste",
       text: "conf t\nreload\n",
+      chord: "F6",
     });
   });
 

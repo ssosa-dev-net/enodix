@@ -32,6 +32,12 @@ export interface PastePlan {
   /** The lines, sent with their line break, that run a command the
    * command guard knows (#120): when it asks, the question names them. */
   guarded: GuardHit[];
+  /** The text is the user's own mapping of a key, as the core found it in
+   * the keymap (#374, #375): the control characters written in it asked
+   * nothing by themselves, and its lines go out without the
+   * bracketed-paste markers, so that a CLI with bracketed paste on runs
+   * the line as it ran the key typed. */
+  mappedKey: boolean;
   /** What every line goes out with: the core sends no pasted line without
    * its plan's token, nor before the yes when the plan asks (#116). */
   token: string;
@@ -110,8 +116,9 @@ export interface GroupPastePlan {
 export function planGroupPaste(
   tab: number,
   members: { session: number; text: string }[],
+  key?: string,
 ): Promise<GroupPastePlan> {
-  return invoke<GroupPastePlan>("paste_plan_group", { tab, members });
+  return invoke<GroupPastePlan>("paste_plan_group", { tab, members, key });
 }
 
 /** How one text goes out to several sessions that are not the multi-send
@@ -177,13 +184,17 @@ export function joinConfirmations(
 }
 
 /** How `text` is pasted into the session `id` (the core takes its safety
- * from its own record of the host; `safety` is what the window shows). */
+ * from its own record of the host; `safety` is what the window shows).
+ * `key`: the chord of the mapped key that pastes `text` (#374, #375); the
+ * core plans it as that key's only if the user's keymap maps it to this
+ * very text. */
 export function planPaste(
   text: string,
   safety: PasteSafety,
   id: number,
+  key?: string,
 ): Promise<PastePlan> {
-  return invoke<PastePlan>("paste_plan", { id, text, safety });
+  return invoke<PastePlan>("paste_plan", { id, text, safety, key });
 }
 
 /** How a wait for the prompt after a pasted line ended (the core's words). */

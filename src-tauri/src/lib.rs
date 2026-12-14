@@ -5853,7 +5853,13 @@ fn preferences_zoom(
 /// How `text` is pasted into the session `id`: its lines, whether the user
 /// confirms it first, and the token its lines go out with (#116). The
 /// safety is the core's record of the session's host, not the window's.
+///
+/// `key`: the chord of the mapped key that pastes `text` (#374, #375). When
+/// the user's keymap maps it to exactly this text, it is planned as a
+/// mapped key (`PasteGate::plan_mapped`); otherwise as any paste, so a
+/// window cannot make other text one.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn paste_plan(
     shell: State<'_, Shell>,
     preferred: State<'_, UserPreferences>,
@@ -5862,15 +5868,38 @@ fn paste_plan(
     gate: State<'_, PasteGate>,
     id: u64,
     text: String,
+    key: Option<String>,
 ) -> GatedPastePlan {
-    let rules = preferred.lock().paste_rules();
+    let (rules, mapped) = {
+        let preferences = preferred.lock();
+        (
+            preferences.paste_rules(),
+            mapped_paste_of(&preferences, key.as_deref(), [text.as_str()]),
+        )
+    };
     let now = SessionNow::of(
         &manager,
         &records,
         SessionId(id),
         shell.workspace().as_ref(),
     );
-    gate.plan(SessionId(id), &text, now, rules)
+    match mapped {
+        Some(mapped) => gate.plan_mapped(SessionId(id), &mapped, now, rules),
+        None => gate.plan(SessionId(id), &text, now, rules),
+    }
+}
+
+/// The paste of the mapped key `key` (#374, #375), if the user's keymap
+/// maps it to a paste whose text is each of `texts` (at least one).
+fn mapped_paste_of<'a>(
+    preferences: &Preferences,
+    key: Option<&str>,
+    texts: impl IntoIterator<Item = &'a str>,
+) -> Option<enodix_core::keymap::MappedPaste> {
+    let mapped = preferences.mapped_paste(key?)?;
+    let mut texts = texts.into_iter().peekable();
+    texts.peek()?;
+    texts.all(|text| text == mapped.text()).then_some(mapped)
 }
 
 /// One member's text of a paste to the multi-send group: its session and
@@ -5886,7 +5915,8 @@ struct GroupPasteMember {
 /// the core has them now (#116), each the text the window gives it (a
 /// member it gives none still counts for the question); one confirmation
 /// for all, one token for all their lines. Refused if the tab is no
-/// longer a member.
+/// longer a member. `key`: as for `paste_plan`, the mapped key whose text
+/// every member is given (#374, #375).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn paste_plan_group(
@@ -5899,8 +5929,19 @@ fn paste_plan_group(
     gate: State<'_, PasteGate>,
     tab: TabId,
     members: Vec<GroupPasteMember>,
+    key: Option<String>,
 ) -> Result<GatedGroupPastePlan, String> {
-    let rules = preferred.lock().paste_rules();
+    let (rules, mapped) = {
+        let preferences = preferred.lock();
+        (
+            preferences.paste_rules(),
+            mapped_paste_of(
+                &preferences,
+                key.as_deref(),
+                members.iter().map(|member| member.text.as_str()),
+            ),
+        )
+    };
     let calling = calling_window(&window)?;
     let group = tabs
         .lock()
@@ -5926,7 +5967,16 @@ fn paste_plan_group(
             (*session, text, now)
         })
         .collect();
-    Ok(gate.plan_group(&planned, rules, group.revision))
+    Ok(match mapped {
+        Some(mapped) => {
+            let receiving: Vec<(SessionId, bool, SessionNow)> = planned
+                .into_iter()
+                .map(|(session, text, now)| (session, text.is_some(), now))
+                .collect();
+            gate.plan_group_mapped(&receiving, &mapped, rules, group.revision)
+        }
+        None => gate.plan_group(&planned, rules, group.revision),
+    })
 }
 
 /// How one text is pasted into several sessions that are not the

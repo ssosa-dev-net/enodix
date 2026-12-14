@@ -467,16 +467,26 @@ connection, so it reconnects by itself; one the device closes does not.
     through the same checks as any paste, so a production host asks first,
     the command guard names a line such as `reload`, it reaches the
     multi-send group only as the group's paste (one question, naming the
-    members), and a key you type meanwhile stops it. When it stops a
-    snippet's steps, none of it is sent, its Enter included.
+    members), and a key you type while its lines are going stops it. When it
+    stops a snippet's steps, none of it is sent, its Enter included.
     - Every line break of a mapped line is sent as Enter (CR), as a paste's
       are: `\n` and `\r\n` reach the device as CR too.
-    - A mapped line that also holds a control character (`^U` before the
-      command, an Escape) asks before it is sent on every host, lab ones
-      included, as a paste with control characters does.
-    - Like any paste, a command line that turned bracketed paste on (bash,
-      vtysh, SR Linux) puts the line on its command line without running
-      it.
+    - A control character you wrote in the mapping (`^U` before the
+      command to clear a half-typed line, `^C`, an Escape) does not ask by
+      itself: you wrote it, as you wrote its Enter. The question still
+      comes where it would for the line pasted: on a production host, for
+      several lines when you ask for that, and for a command the guard
+      knows, which it finds behind `^U`, `^C`, an Escape or a rubbed-out
+      character (`^Ureload\r` names `reload`). Characters you cannot see
+      or that reorder text (zero-width, right-to-left) always ask.
+    - The line is sent without the bracketed-paste markers, as the key
+      would type it, so a command line that turned bracketed paste on
+      (bash, vtysh, SR Linux) runs it instead of leaving it on the line.
+    - A key you type while a mapped line (or any paste) is still being
+      checked waits and goes after it, so F5 then a quick typed key never
+      reaches the device as the key first. If the paste is not sent (you
+      cancel it, it is refused or stopped), the keys typed behind it are
+      not sent either, and the terminal says so.
   - **A snippet** goes the way the snippet key does (a snippet with steps runs
     its steps, with their checks).
   - **Where it works.** In a connected terminal. A key pressed in a text field
@@ -636,12 +646,17 @@ format ...`); a command your workspace adds is matched as written, even
 then.
 
 The guard checks only lines that a paste, a snippet or the command window
-sends, each line whole. It does not see:
+sends, each line whole. A line with control characters in it is read the
+ways the device may take them: `^U` or `^C` clearing what came before,
+backspace or `^?` rubbing out a character, `^W` a word, each character
+dropped. It does not see:
 
 - what you type: keys are yours, and only a paste is checked;
 - a line pasted with no line break: it runs nothing until you press
   Enter, and pressing Enter is typing;
 - a command split over two pastes, or over two lines;
+- a line edited with keys that move the cursor (`^A`, an Escape and a
+  letter) and then text typed in the middle;
 - a form shorter than the app's: the shortest forms were written from
   memory of each platform's parser and were not checked on a device, so a
   device may accept a shorter one;

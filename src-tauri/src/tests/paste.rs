@@ -702,3 +702,85 @@ fn a_host_that_does_not_wait_for_the_prompt_begins_nothing() {
     );
     session.close();
 }
+
+// --- A mapped key (#374, #375) ---
+
+/// Saves the user's keymap: each chord to the text it sends, as written in
+/// Preferences.
+fn map_keys(app: &TestApp, keys: &[(&str, &str)]) {
+    let mut preferences = app.call("preferences_get", json!({}));
+    preferences["keymap"] = keys
+        .iter()
+        .map(|(chord, text)| (chord.to_string(), json!({ "kind": "send", "text": text })))
+        .collect::<serde_json::Map<String, Value>>()
+        .into();
+    app.call("preferences_save", json!({ "preferences": preferences }));
+}
+
+fn plan_key(app: &TestApp, id: u64, text: &str, key: &str) -> Value {
+    app.call(
+        "paste_plan",
+        json!({ "id": id, "text": text, "safety": Value::Null, "key": key }),
+    )
+}
+
+// The core plans a mapped key from the user's own keymap: the Ctrl-U the
+// user wrote asks nothing on a lab host, and the line goes out without
+// the bracketed-paste markers. The same text from the window with no key,
+// with a key mapped to something else, or with a key not mapped, is any
+// paste, and its control character asks.
+#[test]
+fn a_mapped_key_is_planned_from_the_users_keymap_never_from_the_windows_word() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    map_keys(&app, &[("F5", "^Umapped-line\\r"), ("F6", "other\\r")]);
+    let text = "\u{15}mapped-line\n";
+
+    let planned = plan_key(&app, session.id, text, "F5");
+    assert_eq!(planned["confirm"], false, "{planned}");
+    assert_eq!(planned["mappedKey"], true, "{planned}");
+    assert_eq!(planned["controls"], true, "{planned}");
+    session.send_with(b"\x15mapped-line\r", "pasted", planned["token"].clone());
+    session.output_showing("mapped-line");
+
+    for (key, why) in [
+        (None, "no key"),
+        (Some("F6"), "another text"),
+        (Some("F7"), "no mapping"),
+    ] {
+        let planned = app.call(
+            "paste_plan",
+            json!({ "id": session.id, "text": text, "safety": Value::Null, "key": key }),
+        );
+        assert_eq!(planned["confirm"], true, "{why}: {planned}");
+        assert_eq!(planned["mappedKey"], false, "{why}: {planned}");
+        app.call("paste_forget", json!({ "token": planned["token"] }));
+    }
+    session.close();
+}
+
+// A mapped key on a production host still asks, and its guarded line is
+// named as the device runs it (Ctrl-U then `reload`); nothing goes out
+// before the yes.
+#[test]
+fn a_mapped_key_on_production_still_asks_and_the_guard_reads_past_ctrl_u() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "environment: production\n");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    map_keys(&app, &[("F5", "^Ureload-ish\\r"), ("F6", "^Ureload\\r")]);
+
+    let planned = plan_key(&app, session.id, "\u{15}reload-ish\n", "F5");
+    assert_eq!(planned["confirm"], true, "{planned}");
+    assert_eq!(planned["mappedKey"], true, "{planned}");
+    session.send_with(b"\x15reload-ish\r", "pasted", planned["token"].clone());
+    let shown = after_marker(&mut session, "marker-one");
+    assert!(!shown.contains("reload-ish"), "{shown}");
+
+    let guarded = plan_key(&app, session.id, "\u{15}reload\n", "F6");
+    assert_eq!(guarded["guarded"][0]["line"], "reload", "{guarded}");
+    app.call("paste_forget", json!({ "token": guarded["token"] }));
+    session.close();
+}

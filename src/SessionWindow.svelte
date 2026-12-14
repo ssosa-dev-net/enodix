@@ -1206,7 +1206,7 @@
             groupSize={inGroup(tab) ? layout.groupSize : null}
             ontogglegroup={() => void toggleGroup(tab)}
             onendgroup={() => void edit({ kind: "endGroup" }, undefined, false)}
-            ongrouppaste={(text) => groupPaste.paste(tab, text)}
+            ongrouppaste={(text, key) => groupPaste.paste(tab, text, key)}
             title={record.title}
             address={record.address}
             jumpHost={record.jumpHost}

@@ -57,7 +57,9 @@
 //! split over two pastes. Abbreviations shorter than the shortest form
 //! given. The shortest forms were written from memory of the platforms'
 //! parsers and have not been checked on a device (#354): some may be
-//! longer than what a device accepts. Aliases (`alias exec r reload`), macros, EEM applets,
+//! longer than what a device accepts. A line edited with keys that move
+//! the cursor and then text typed in the middle (a line with control
+//! characters is otherwise read as the device may run it, #375). Aliases (`alias exec r reload`), macros, EEM applets,
 //! scripts on the device, and commands written inside quotes or another
 //! shell's syntax (`bash -c "reboot"`, `'reboot'`, `r\eboot`). A command split over
 //! two lines. A configuration change that cuts the device off (an ACL, `shutdown` on
@@ -372,22 +374,89 @@ impl CommandGuard {
     }
 
     /// Each of `lines` that runs a guarded command, numbered from 1 in the
-    /// order given.
+    /// order given. A line with control characters in it is read as the
+    /// device may run it ([`readings`], #375): `^U` (or `^C`) then
+    /// `reload` runs `reload`. The hit then names the line as read, with no
+    /// control character in it.
     pub fn check<'a>(&self, lines: impl IntoIterator<Item = &'a str>) -> Vec<GuardHit> {
         lines
             .into_iter()
             .enumerate()
             .filter_map(|(index, line)| {
-                let command = self.matching(line)?;
+                let (read, command) = readings(line)
+                    .into_iter()
+                    .find_map(|read| Some((read.clone(), self.matching(&read)?)))?;
                 Some(GuardHit {
                     number: index + 1,
-                    line: line.trim().to_string(),
+                    line: read.trim().to_string(),
                     command: command.command.clone(),
                     source: command.source,
                 })
             })
             .collect()
     }
+}
+
+/// The ways a device may read `line` (#375). A line with no control
+/// character is read as it is. One with some is read every way a command
+/// line could take them, so that the guard sees what runs whichever way
+/// the device edits the line:
+///
+/// - edited: `^U` and `^C` drop what came before them (kill the line,
+///   abandon it), `^H` and DEL rub out a character, `^W` a word, Escape
+///   goes with the character after it (a meta key), any other control
+///   character is dropped;
+/// - each control character dropped and nothing else (a device that takes
+///   them as nothing);
+/// - what follows each control character, the rest dropped (a device on
+///   which it ends or clears the line, Escape included).
+///
+/// What cannot be read (keys that move the cursor, then text typed in
+/// the middle) is not caught: the guard's limits say so.
+fn readings(line: &str) -> Vec<String> {
+    let control = |c: char| crate::paste::is_control(c);
+    if !line.chars().any(control) {
+        return vec![line.to_string()];
+    }
+    let mut edited = String::new();
+    let mut characters = line.chars();
+    while let Some(c) = characters.next() {
+        match c {
+            '\u{15}' | '\u{3}' => edited.clear(),
+            '\u{8}' | '\u{7f}' => {
+                edited.pop();
+            }
+            '\u{17}' => {
+                while edited.ends_with([' ', '\t']) {
+                    edited.pop();
+                }
+                while edited
+                    .chars()
+                    .last()
+                    .is_some_and(|c| !matches!(c, ' ' | '\t'))
+                {
+                    edited.pop();
+                }
+            }
+            '\u{1b}' => {
+                characters.next();
+            }
+            c if control(c) => {}
+            c => edited.push(c),
+        }
+    }
+    let mut readings = vec![edited, line.chars().filter(|&c| !control(c)).collect()];
+    for (at, c) in line.char_indices() {
+        if control(c) {
+            let rest: String = line[at + c.len_utf8()..]
+                .chars()
+                .filter(|&c| !control(c))
+                .collect();
+            readings.push(rest);
+        }
+    }
+    readings.dedup();
+    readings
 }
 
 /// The parts of `line` cut at `;`, `&` and `|`, each with whether a single
