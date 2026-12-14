@@ -59,8 +59,9 @@
 //! With `--encrypted-key`, the first server's client key is written to the
 //! file, encrypted with the passphrase `key phrase` (#121).
 //! With `--named-key-agent`, an SSH agent at the given named pipe or Unix
-//! socket holds two keys (#262): first a key no server accepts, then the
-//! client key of the `--device` server (else the first server's). The
+//! socket holds two keys (#262), listed in no fixed order: a key no server
+//! accepts and the client key of the `--device` server (else the first
+//! server's). The
 //! credential agent's profiles `agent-only` (that key's fingerprint, only
 //! this key), `agent-first` (its fingerprint without `SHA256:`, first) and
 //! `agent-decoy` (the decoy's fingerprint, only this key) name them. With `--keys-tried`, the fingerprints of the keys
@@ -310,7 +311,7 @@ async fn main() {
         }
         None => None,
     };
-    // The key no server accepts, which `--named-key-agent` holds first.
+    // The key no server accepts, which `--named-key-agent` holds too.
     let decoy = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
         .expect("a new key");
     let accepting = device.as_ref().unwrap_or(&server);

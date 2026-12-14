@@ -6,8 +6,9 @@
 //! The arguments are read here on every platform. Where an `ssh` is
 //! installed, the real client logs in to an in-process test server through
 //! an in-process test agent (never the user's: the client's
-//! `SSH_AUTH_SOCK` names the test agent) that holds a decoy key before the
-//! accepted one, and the server tells which keys it was offered.
+//! `SSH_AUTH_SOCK` names the test agent) that holds a decoy key and the
+//! accepted one (listed in no fixed order), and the server tells which keys
+//! it was offered.
 
 mod support;
 
@@ -212,8 +213,6 @@ async fn the_installed_client_offers_only_the_named_agent_key() {
     };
     let server = TestSshServer::start().await;
     let decoy = decoy();
-    // The decoy first: a client offering the agent's keys in order would
-    // try it before the accepted one.
     let agent = TestAgent::start(&[decoy.clone(), server.client_key().clone()]).await;
     let accepted = fingerprint(server.client_key());
     let target = real_target(&program, &server, &agent, &accepted, true);
@@ -224,6 +223,29 @@ async fn the_installed_client_offers_only_the_named_agent_key() {
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
     output_until(&manager, id, &mut events, PROMPT).await;
     assert_eq!(server.quirks().keys_tried(), vec![accepted]);
+    manager.close(id).unwrap();
+}
+
+/// The lockout case: the named key is refused, and the accepted key the
+/// agent also holds is never offered (whatever order the agent lists them
+/// in); the client goes on to ask for the password instead.
+#[tokio::test]
+async fn the_installed_client_never_offers_another_agent_key_when_the_named_one_is_refused() {
+    let Some(program) = installed_client() else {
+        eprintln!("skipped: no ssh client on the PATH");
+        return;
+    };
+    let server = TestSshServer::start().await;
+    let decoy = decoy();
+    let agent = TestAgent::start(&[decoy.clone(), server.client_key().clone()]).await;
+    let target = real_target(&program, &server, &agent, &fingerprint(&decoy), true);
+
+    let manager = SessionManager::new(trusting(&server));
+    let (id, mut events) = manager.open(SessionTarget::SystemSsh(target), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_until(&manager, id, &mut events, b"assword:").await;
+    assert_eq!(server.quirks().keys_tried(), vec![fingerprint(&decoy)]);
     manager.close(id).unwrap();
 }
 

@@ -3,10 +3,10 @@ inventory) and NAPALM's arguments (host enrichment) offer that key alone
 with "only this key", or first without it, and a host whose only allowed
 key the agent does not hold gets no login.
 
-The test server's SSH agent (``--named-key-agent``) holds a decoy key first,
-then the device's; ``SSH_AUTH_SOCK`` points at it for each test, so the
-user's own agent is never asked. The device writes the fingerprints of the
-keys clients tried (``--keys-tried``)."""
+The test server's SSH agent (``--named-key-agent``) holds a decoy key and
+the device's (listed in no fixed order); ``SSH_AUTH_SOCK`` points at it
+for each test, so the user's own agent is never asked. The device writes
+the fingerprints of the keys clients tried (``--keys-tried``)."""
 
 from __future__ import annotations
 
@@ -64,11 +64,12 @@ class AgentKeyLogins(BridgeTest):
         time.sleep(0.3)
         return self.server.keys_tried()
 
-    def test_the_agent_lists_the_decoy_before_the_device_key(self) -> None:
-        # What the tests below rely on: without the named key, a client
-        # would offer the decoy first.
-        listed = [fingerprint(blob) for blob, _ in AgentKeys().listed()]
-        self.assertEqual(listed, [self.decoy_key, self.device_key])
+    def test_the_agent_holds_the_decoy_and_the_device_key(self) -> None:
+        # What the tests below rely on. The test agent lists its keys in no
+        # fixed order, so the test that names the decoy is the one that
+        # shows the device key is never offered.
+        listed = sorted(fingerprint(blob) for blob, _ in AgentKeys().listed())
+        self.assertEqual(listed, sorted([self.decoy_key, self.device_key]))
 
     def test_only_this_key_offers_that_key_alone(self) -> None:
         host = self.host_with("agent-only")
