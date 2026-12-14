@@ -1723,11 +1723,9 @@ async fn secret_save(
             if replace {
                 secrets.replace(&name, &value)
             } else {
-                let name = secrets.add(&name, &value)?;
-                if proxy_login == Some(true) {
-                    secrets.mark_proxy_login(&name, true)?;
-                }
-                Ok(())
+                secrets
+                    .add_as(&name, &value, proxy_login == Some(true))
+                    .map(drop)
             }
         })
     })

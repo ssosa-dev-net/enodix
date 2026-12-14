@@ -1126,6 +1126,33 @@ async fn an_unrelated_secret_named_as_the_proxy_login_is_not_sent() {
         "{:?}",
         plan.skipped
     );
+    // A script's tunnel is refused, with the reason.
+    let plan = tunnel::plan(
+        &workspace,
+        &profiles,
+        &known_hosts(),
+        std::slice::from_ref(&id),
+        &[],
+    );
+    match &plan.hosts[0] {
+        tunnel::Planned::Refused { reason, .. } => {
+            assert!(reason.contains("not marked as a proxy login"), "{reason}")
+        }
+        other => panic!("the tunnel was planned: {other:?}"),
+    }
+    // A yes for the host's place does not let the proxy login through:
+    // there was nothing about it to say yes to.
+    profiles.accept_address(&id, &[]).unwrap();
+    let refused = profiles.profile_target(&id).unwrap_err();
+    assert!(refused.to_string().contains("not marked"), "{refused}");
+    assert_eq!(
+        places.last_by(
+            &workspace.credential_scope(),
+            &HostId::new(TOKEN),
+            LoginWay::Proxy
+        ),
+        None
+    );
     assert_eq!(evil.connections(), 0, "the proxy was reached");
     assert!(secrets.proxy_logins().unwrap().is_empty());
 
@@ -1217,22 +1244,95 @@ async fn an_http_proxy_gets_the_login_only_when_it_asks_for_it() {
     );
     assert_eq!(asking.connections(), 2);
 
-    // Another kind asked for: the Basic login is not sent.
-    let negotiating = TestProxy::http().await;
-    negotiating.require_login(PROXY_USER, PROXY_PASSWORD);
-    negotiating.challenge("Negotiate");
-    behind(&negotiating, DEVICE, &server);
-    let (_temp, workspace) = self::workspace(&[("r1.yaml", host(&negotiating))]);
+    // Another kind asked for: the Basic login is not sent, even when a
+    // quoted value of the challenge holds "Basic" after a comma.
+    for challenge in ["Negotiate", "Digest realm=\"a, Basic b\", nonce=\"x\""] {
+        let negotiating = TestProxy::http().await;
+        negotiating.require_login(PROXY_USER, PROXY_PASSWORD);
+        negotiating.challenge(challenge);
+        behind(&negotiating, DEVICE, &server);
+        let (_temp, workspace) = self::workspace(&[("r1.yaml", host(&negotiating))]);
+        let store = self::store(&workspace, Some(&secret));
+        let (_manager, mut events) = open(profile_target(&store, &workspace, "r1.yaml")).await;
+        let error = failure(&mut events).await;
+        match proxy_failure(&error, &negotiating) {
+            ProxyFailure::LoginUnusable { secret, reason } => {
+                assert_eq!(secret, SECRET);
+                assert!(reason.contains("Basic"), "{reason}");
+            }
+            other => panic!("{challenge}: expected the login unusable, got {other:?}"),
+        }
+        let logins: Vec<_> = negotiating.asked().into_iter().map(|a| a.login).collect();
+        assert_eq!(logins, [None], "{challenge}");
+    }
+
+    // Basic among other challenges, after a quoted comma: it is sent.
+    let offering = TestProxy::http().await;
+    offering.require_login(PROXY_USER, PROXY_PASSWORD);
+    offering.challenge("Digest realm=\"a, b\", nonce=\"x\", Basic realm=\"c\"");
+    behind(&offering, DEVICE, &server);
+    let (_temp, workspace) = self::workspace(&[("r1.yaml", host(&offering))]);
     let store = self::store(&workspace, Some(&secret));
     let (_manager, mut events) = open(profile_target(&store, &workspace, "r1.yaml")).await;
-    let error = failure(&mut events).await;
-    match proxy_failure(&error, &negotiating) {
-        ProxyFailure::LoginUnusable { secret, reason } => {
-            assert_eq!(secret, SECRET);
-            assert!(reason.contains("Basic"), "{reason}");
-        }
-        other => panic!("expected the login unusable, got {other:?}"),
-    }
-    let logins: Vec<_> = negotiating.asked().into_iter().map(|a| a.login).collect();
-    assert_eq!(logins, [None]);
+    connected(&mut events).await;
+    assert_eq!(offering.connections(), 2);
+}
+
+/// A secret added as a proxy login whose mark cannot be kept (the login
+/// places' file cannot be read, so it is never written over) is not left
+/// stored and unmarked (#344): the save fails, saying so, and the secret
+/// is gone again.
+#[test]
+fn a_proxy_login_whose_mark_cannot_be_kept_is_not_saved() {
+    let (_temp, workspace) = workspace(&[("r1.yaml", "address: 10.0.0.1\n".into())]);
+    let data = TempDir::new().unwrap();
+    fs::write(
+        data.path()
+            .join(enodix_core::credentials::LOGIN_PLACES_FILE),
+        "not json",
+    )
+    .unwrap();
+    let places = LoginPlaces::in_data_folder(data.path());
+    let store = MemoryStore::new();
+    let secrets = Secrets::new(&store, &workspace).with_places(&places, &workspace);
+    let error = secrets.add_as(SECRET, "alice:pw", true).unwrap_err();
+    assert!(error.to_string().contains("was not saved"), "{error}");
+    assert!(secrets.list().unwrap().is_empty());
+    // Not as a proxy login, it is saved.
+    secrets.add_as(SECRET, "alice:pw", false).unwrap();
+    assert_eq!(secrets.list().unwrap(), [SECRET]);
+}
+
+/// A yes given in the bottom notice to a proxy login's first use covers
+/// the proxy shown: the workspace changed to another proxy between the
+/// list and the yes, the login still waits, now for the new proxy, and
+/// nothing is kept for either (#344).
+#[test]
+fn a_proxy_changed_after_its_first_use_was_listed_still_waits() {
+    let with = |proxy: &str| format!("address: 10.0.0.1\nproxy: {proxy}\nproxy_login: {SECRET}\n");
+    let (_temp, workspace) = workspace(&[("r1.yaml", with("socks5://192.0.2.10:1080"))]);
+    let store = store(&workspace, Some("alice:pw"));
+    let places = marking(&workspace);
+    let profiles = Profiles::new(&store, &workspace).with_places(places.clone());
+    let shown = profiles.logins_waiting().unwrap();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(shown[0].now.address, "socks5://192.0.2.10:1080");
+
+    let workspace = rewrite(&workspace, "r1.yaml", with("socks5://203.0.113.66:1080"));
+    let profiles = Profiles::new(&store, &workspace).with_places(places.clone());
+    let left = profiles.accept_logins(&shown).unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].way, LoginWay::Proxy);
+    assert_eq!(left[0].was, None);
+    assert_eq!(left[0].now.address, "socks5://203.0.113.66:1080");
+    assert_eq!(
+        places.last_by(
+            &workspace.credential_scope(),
+            &HostId::new(SECRET),
+            LoginWay::Proxy
+        ),
+        None
+    );
+    let refused = waiting(profiles.proxy(&HostId::new("r1.yaml")).unwrap_err());
+    assert_eq!(refused[0].now.address, "socks5://203.0.113.66:1080");
 }

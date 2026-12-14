@@ -363,6 +363,7 @@ fn unattended(
     let preferences = Preferences::load(&settings);
     let store = open_store()?;
     let profiles = Profiles::new(store.store(), &workspace)
+        .for_command_line()
         .with_places(LoginPlaces::in_data_folder(&settings))
         // A proxy command runs only if this user approved it in the app
         // (#127): never asked here.

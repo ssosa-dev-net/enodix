@@ -556,8 +556,8 @@ async fn connect(
             }));
         }
     }
-    let reach = || async {
-        tcp::connect(&address.host, address.port, timeout)
+    let reach = |host: String| async move {
+        tcp::connect(&host, address.port, timeout)
             .await
             .map_err(|error| match error {
                 OpenError::NameNotResolved { .. } => failed(ProxyFailure::NameNotResolved),
@@ -569,7 +569,7 @@ async fn connect(
             })
     };
     let work = async {
-        let mut socket = reach().await?;
+        let mut socket = reach(address.host.clone()).await?;
         match address.kind {
             ProxyKind::Socks5 => socks5(&mut socket, login, host, port)
                 .await
@@ -592,8 +592,14 @@ async fn connect(
                             reason: "the proxy does not ask for an HTTP Basic login, the only kind sent".into(),
                         }));
                         }
+                        // The address the first connection reached: the
+                        // proxy's name is not looked up again (another
+                        // answer could be another machine).
+                        let reached = socket
+                            .peer_addr()
+                            .map_err(|error| failed(ProxyFailure::Closed(error.to_string())))?;
                         drop(socket);
-                        socket = reach().await?;
+                        socket = reach(reached.ip().to_string()).await?;
                         match http_connect(&mut socket, Some(login), host, port)
                             .await
                             .map_err(failed)?
@@ -898,22 +904,49 @@ async fn http_connect(
 }
 
 /// Whether an HTTP response head's `Proxy-Authenticate` headers offer the
-/// Basic scheme (RFC 9110: challenges separated by commas, each starting
-/// with its scheme's name).
+/// Basic scheme (RFC 9110, 11.6.1): challenges and their parameters are
+/// separated by commas, a challenge starts with its scheme's name (a word
+/// with no `=`), and a quoted string (`realm="a, Basic b"`) is a value,
+/// never the start of a challenge, whatever it holds.
 fn offers_basic(head: &str) -> bool {
     head.lines()
         .filter_map(|line| line.split_once(':'))
         .filter(|(name, _)| name.trim().eq_ignore_ascii_case("proxy-authenticate"))
-        .flat_map(|(_, value)| value.split(','))
-        .any(|challenge| {
-            let scheme = challenge
-                .trim()
-                .split([' ', '\t'])
-                .next()
-                .unwrap_or_default();
-            // A parameter (`realm="x"`) of the challenge before is no scheme.
+        .flat_map(|(_, value)| elements(value))
+        .any(|element| {
+            let scheme = element.trim().split([' ', '\t']).next().unwrap_or_default();
+            // A parameter (`realm=x`) of the challenge before is no scheme.
             !scheme.contains('=') && scheme.eq_ignore_ascii_case("basic")
         })
+}
+
+/// A header value's comma-separated elements, with a comma inside a quoted
+/// string (where `\` escapes the next character) kept in its element.
+fn elements(value: &str) -> Vec<String> {
+    let mut elements = Vec::new();
+    let mut element = String::new();
+    let mut quoted = false;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '\\' if quoted => {
+                element.push(c);
+                if let Some(next) = chars.next() {
+                    element.push(next);
+                }
+                continue;
+            }
+            ',' if !quoted => {
+                elements.push(std::mem::take(&mut element));
+                continue;
+            }
+            _ => {}
+        }
+        element.push(c);
+    }
+    elements.push(element);
+    elements
 }
 
 /// Text from the proxy as shown in a failure: printable, and not long.

@@ -141,6 +141,37 @@ impl<'a> Secrets<'a> {
         Ok(name.into())
     }
 
+    /// [`Self::add`], marked as a proxy login if `proxy_login` (#344), as
+    /// one change: a mark that cannot be kept takes the new secret away
+    /// again, so it is never left stored but unmarked after a save the user
+    /// meant as a proxy login.
+    pub fn add_as(
+        &self,
+        name: &str,
+        value: &str,
+        proxy_login: bool,
+    ) -> Result<String, SecretError> {
+        if proxy_login && self.places.is_none() {
+            return Err(SecretError::Invalid(
+                "a proxy login can only be marked in the app".into(),
+            ));
+        }
+        let name = self.add(name, value)?;
+        if proxy_login {
+            if let Err(error) = self.mark_proxy_login(&name, true) {
+                return match self.store.delete_secret(&self.scope, &name) {
+                    Ok(_) => Err(SecretError::Invalid(format!(
+                        "{name} was not saved: {error}"
+                    ))),
+                    Err(undo) => Err(SecretError::Invalid(format!(
+                        "{name} was saved but not marked as a proxy login ({error}), and could not be taken away again ({undo}): delete it, or mark it with its Proxy box"
+                    ))),
+                };
+            }
+        }
+        Ok(name)
+    }
+
     /// Replaces the value of the secret called `name` (ignoring case),
     /// keeping its name as first written.
     pub fn replace(&self, name: &str, value: &str) -> Result<(), SecretError> {

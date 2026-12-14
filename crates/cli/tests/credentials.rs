@@ -426,6 +426,12 @@ fn a_new_host_file_or_a_changed_profile_gets_no_stored_password() {
         &setup.run(&["credentials", ws, "site/evil.yaml"]),
         "evil at 203.0.113.9 is new on this computer: the login of the profile LAB has not gone to it from here before",
     );
+    // Said as a command-line user reads it: the yes is given in the app
+    // (#344).
+    refused(
+        &setup.run(&["credentials", ws, "site/evil.yaml"]),
+        "so its stored login is not sent there until you confirm it in the app on this computer: enodix-cli cannot confirm it yet",
+    );
 
     fs::write(
         setup.workspace.join("site/r1.yaml"),

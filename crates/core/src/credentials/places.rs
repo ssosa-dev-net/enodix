@@ -309,6 +309,10 @@ pub struct AddressChanges {
     /// ([`super::Profiles::accept_address`]).
     pub host: HostId,
     pub changes: Vec<AddressChange>,
+    /// Said to a command-line user (#344): the yes is given in the app,
+    /// which `enodix-cli` cannot do yet.
+    #[serde(skip)]
+    pub command_line: bool,
 }
 
 impl fmt::Display for AddressChanges {
@@ -318,7 +322,11 @@ impl fmt::Display for AddressChanges {
             f,
             "{}, so its stored login is not sent there until you confirm it in the app",
             said.join("; ")
-        )
+        )?;
+        if self.command_line {
+            f.write_str(" on this computer: enodix-cli cannot confirm it yet")?;
+        }
+        Ok(())
     }
 }
 

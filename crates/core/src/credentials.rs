@@ -606,6 +606,10 @@ pub struct Profiles<'a> {
     /// The profiles' [`LegProfile`]s by folded name, while
     /// [`Self::logins_waiting`] runs: each read once from the store.
     memo: Mutex<Option<BTreeMap<String, Option<LegProfile>>>>,
+    /// Read by a command-line user ([`Self::for_command_line`]): what a
+    /// refusal asks for is said as done in the app, which the command line
+    /// cannot do (#344).
+    command_line: bool,
 }
 
 /// What a leg needs of a profile: no secret.
@@ -710,6 +714,7 @@ impl<'a> Profiles<'a> {
             approved: true,
             approvals: None,
             memo: Mutex::new(None),
+            command_line: false,
         }
     }
 
@@ -719,6 +724,15 @@ impl<'a> Profiles<'a> {
     /// approved (#131); else by the defaults.
     pub fn with_approvals(mut self, approvals: crate::approvals::Approvals) -> Self {
         self.approvals = Some(approvals);
+        self
+    }
+
+    /// These profiles as `enodix-cli` uses them (#344): a refusal that
+    /// waits on something only the app can do (marking a secret as a
+    /// proxy login, confirming where a login goes) says so, and that the
+    /// command line cannot do it.
+    pub fn for_command_line(mut self) -> Self {
+        self.command_line = true;
         self
     }
 
@@ -966,6 +980,7 @@ impl<'a> Profiles<'a> {
         let waiting = self.waiting(host, own, protocol != Protocol::Serial)?;
         if !waiting.is_empty() {
             return Ok(HostLogin::Moved(AddressChanges {
+                command_line: self.command_line,
                 host: host.host.id.clone(),
                 changes: waiting,
             }));
@@ -1099,14 +1114,24 @@ impl<'a> Profiles<'a> {
         // (#344): the workspace names the proxy and the secret, so any other
         // (a NetBox token, a script's key) would go wherever it says.
         if !self.marked_proxy_login(name) {
+            let what = if self.command_line {
+                "It must be marked as a proxy login in the app on this computer (its Credentials view), only if it was made to log in to that proxy: enodix-cli cannot mark it yet"
+            } else {
+                "Mark it in the Credentials view's Secrets only if it was made to log in to that proxy"
+            };
             return Err(ProfileError::Invalid(format!(
-                "{}: the proxy login is the secret {name}, which is not marked as a proxy login on this computer, so it is not sent to the proxy {address}. Mark it in the Credentials view's Secrets only if it was made to log in to that proxy",
+                "{}: the proxy login is the secret {name}, which is not marked as a proxy login on this computer, so it is not sent to the proxy {address}. {what}",
                 first.host.id
             )));
         }
         let mut value = self.store.get_secret(&self.scope, name)?.ok_or_else(|| {
+            let what = if self.command_line {
+                "add it in the app on this computer (its Credentials view)"
+            } else {
+                "add it in the Credentials view's Secrets"
+            };
             ProfileError::Invalid(format!(
-                "{}: the proxy login is the secret {name}, which is not stored on this computer: add it in the Credentials view's Secrets, as username:password",
+                "{}: the proxy login is the secret {name}, which is not stored on this computer: {what}, as username:password",
                 first.host.id
             ))
         })?;
@@ -1355,6 +1380,7 @@ impl<'a> Profiles<'a> {
         });
         if unseen {
             return Err(ProfileError::AddressChanged(AddressChanges {
+                command_line: self.command_line,
                 host: id.clone(),
                 changes: now,
             }));
@@ -1754,6 +1780,7 @@ impl<'a> Profiles<'a> {
             .collect();
         if !waiting.is_empty() {
             return Err(ProfileError::AddressChanged(AddressChanges {
+                command_line: self.command_line,
                 host: id.clone(),
                 changes: waiting,
             }));
