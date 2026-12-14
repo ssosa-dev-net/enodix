@@ -3,13 +3,13 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 
 use serde_norway::{Mapping, Value};
 
 use super::{
-    check_name, io_error, join, updated_document, write_mapping, yaml_stem, CustomField, EditError,
-    Host, HostId, Settings, Workspace, HOST_EXTENSION,
+    check_name, create_mapping, io_error, join, updated_document, write_mapping, yaml_stem,
+    CustomField, EditError, Host, HostId, Settings, Workspace, HOST_EXTENSION,
 };
 use crate::import::{SyncClears, SyncMark};
 use crate::names;
@@ -525,22 +525,11 @@ impl Workspace {
         Ok(())
     }
 
-    /// Writes a new file, failing if one is there already.
+    /// Writes a new file, failing if one is there already: whole beside
+    /// it first, then put in place, so nothing reads it part written
+    /// (#412).
     fn create_file(&self, file: &str, document: &Mapping) -> Result<(), EditError> {
-        let text = serde_norway::to_string(document).map_err(|error| EditError::Io {
-            file: file.to_string(),
-            source: io::Error::other(error),
-        })?;
-        let path = self.root.join(file);
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(io_error(file))?;
-        out.write_all(text.as_bytes()).map_err(|error| {
-            drop(fs::remove_file(&path));
-            io_error(file)(error)
-        })
+        create_mapping(&self.root, file, document)
     }
 
     /// Gives the existing host `id` the imported values; returns whether its

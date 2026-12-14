@@ -1963,3 +1963,97 @@ fn a_reason_is_never_longer_than_the_cap() {
         other => panic!("{other:?}"),
     }
 }
+
+// --- Whole host files (#412) -----------------------------------------------
+
+#[test]
+fn an_imported_host_file_is_never_seen_part_written() {
+    // #412: each new host is written whole beside its file, then put in
+    // place. A reader that keeps reading the folder during the import (the
+    // watcher, another window, the headless binary) never finds one of them
+    // empty or cut short.
+    let (_temp, root, mut workspace) = workspace();
+    let folder = root.join("Empty");
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = {
+        let folder = folder.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            // Each host is read as soon as its file is there, the moment a
+            // file written in place is most likely still empty.
+            let mut seen = Vec::new();
+            for n in 0..200 {
+                let name = format!("edge-{n}.yaml");
+                loop {
+                    if let Ok(text) = std::fs::read_to_string(folder.join(&name)) {
+                        seen.push((name, text));
+                        break;
+                    }
+                    if done.load(std::sync::atomic::Ordering::Relaxed) {
+                        return seen;
+                    }
+                }
+            }
+            seen
+        })
+    };
+    let mut csv = String::from("name,address,vendor,owner\n");
+    for n in 0..200 {
+        csv.push_str(&format!("edge-{n},192.0.2.{},Juniper,noc\n", n % 250));
+    }
+    let job = import(
+        &csv,
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            field(HostField::Vendor),
+            custom("owner"),
+        ],
+        "Empty",
+    );
+    let report = job.run(&mut workspace, &[]).unwrap();
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let seen = reader.join().unwrap();
+    assert_eq!(report.created.len(), 200, "{report:?}");
+    assert!(!seen.is_empty(), "the reader saw no host file");
+    for (name, text) in seen {
+        assert!(
+            text.starts_with("address: 192.0.2.")
+                && text.ends_with("vendor: Juniper\ncustom:\n  owner: noc\n"),
+            "{name} was read as {text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_host_whose_file_cannot_be_written_fails_its_row_and_leaves_nothing() {
+    // #412: when a new host's file cannot be written, its row fails and
+    // nothing of it is left beside the other hosts; the next row imports.
+    let (_temp, root, mut workspace) = workspace();
+    // A folder where the file is first written makes that write fail.
+    std::fs::create_dir(root.join("Empty/.r1.yaml.tmp")).unwrap();
+    let job = import(
+        "name,address\nr1,10.0.0.1\nr2,10.0.0.2\n",
+        vec![field(HostField::Name), field(HostField::Address)],
+        "Empty",
+    );
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(created(&report), ["Empty/r2.yaml"]);
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(report.failed[0].name, "r1");
+    assert!(!root.join("Empty/r1.yaml").exists());
+    assert!(workspace.host(&HostId::new("Empty/r1.yaml")).is_none());
+    assert_eq!(read(&root, "Empty/r2.yaml"), "address: 10.0.0.2\n");
+    assert_eq!(
+        files(&root)
+            .into_iter()
+            .filter(|f| f.starts_with("Empty/"))
+            .collect::<Vec<_>>(),
+        [
+            "Empty/",
+            "Empty/.gitkeep",
+            "Empty/.r1.yaml.tmp/",
+            "Empty/r2.yaml"
+        ]
+    );
+}
