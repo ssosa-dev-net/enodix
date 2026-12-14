@@ -146,6 +146,33 @@ without the running app unlocked, a vault is refused at once, saying so:
 unattended runs against a vault that is not unlocked in the running app are
 deliberately impossible.
 
+### Approvals on a computer without the app
+
+Some logins wait for your yes before they are handed out: a host file this
+computer has not seen (a `git pull` that adds hosts), a host whose address,
+port, proxy, way of logging in, TLS or profile changed, and the first use
+of a proxy login at a proxy. A named secret goes to a proxy only once it
+is marked as a proxy login. Until then `enodix-cli` refuses that host's
+login (and its tunnel), with the reason, which names the command to run.
+
+The app gives these approvals in its card of the logins that wait and in
+its Credentials view. On a host that runs only the package (a Linux
+automation server with no desktop), give them with `enodix-cli`, as the
+same user, in a terminal on that host (an SSH session will do):
+
+```sh
+enodix-cli logins list ~/inventory          # what waits, and its digest
+enodix-cli logins accept ~/inventory        # shows it again and asks
+enodix-cli proxy-login mark ~/inventory corp-proxy
+```
+
+For a pipeline with nobody at a terminal, read `logins list` yourself and
+give the digest it printed: `enodix-cli logins accept ~/inventory
+--expect-digest <digest>` confirms exactly that listing, and is refused if
+anything changed since. There is no "yes to all", and the package never
+confirms anything by itself. See
+[Confirm waiting logins and mark proxy logins](../docs/guide/cli.md#confirm-waiting-logins-and-mark-proxy-logins).
+
 ### Host keys and who gets the login
 
 The headless binary gives each host the keys the app trusts for its address

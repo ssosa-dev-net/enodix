@@ -586,10 +586,10 @@ fn hosts_that_cannot_be_tunnelled_are_listed_with_why() {
 
 /// A proxy login the command line cannot send says what it waits for, as
 /// a command-line user reads it (#344): a secret not marked as a proxy
-/// login must be marked in the app, and a proxy login's first use
-/// confirmed in the app, on this computer; enodix-cli cannot do either.
+/// login must be marked, and a proxy login's first use confirmed, on this
+/// computer: in the app or with enodix-cli (#387).
 #[test]
-fn a_proxy_login_it_cannot_send_says_what_the_app_must_do() {
+fn a_proxy_login_it_cannot_send_says_what_must_be_done() {
     let proxy_port = closed_port();
     let host = |secret: &str| {
         format!(
@@ -623,7 +623,7 @@ fn a_proxy_login_it_cannot_send_says_what_the_app_must_do() {
     );
     assert!(
         reason.contains(
-            "It must be marked as a proxy login in the app on this computer (its Credentials view), only if it was made to log in to that proxy: enodix-cli cannot mark it yet"
+            "Mark it as a proxy login on this computer, in the app (its Credentials view) or with enodix-cli proxy-login mark, only if it was made to log in to that proxy"
         ),
         "{reason}"
     );
@@ -638,7 +638,7 @@ fn a_proxy_login_it_cannot_send_says_what_the_app_must_do() {
     );
     assert!(
         reason.ends_with(
-            "until you confirm it in the app on this computer: enodix-cli cannot confirm it yet"
+            "until you confirm it in the app on this computer or with enodix-cli logins accept"
         ),
         "{reason}"
     );

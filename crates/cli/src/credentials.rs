@@ -274,7 +274,7 @@ fn two_arguments<'a>(args: &'a [String], second: &str) -> Result<[&'a str; 2], F
     }
 }
 
-fn open_workspace(root: &str) -> Result<Workspace, Failure> {
+pub(crate) fn open_workspace(root: &str) -> Result<Workspace, Failure> {
     Workspace::open(resolved_path(Path::new(root)))
         .map_err(|error| Failure::Error(error.to_string()))
 }
@@ -409,9 +409,36 @@ pub(crate) fn open_store() -> Result<Opened, Failure> {
             VaultStatus::Missing => return Err(vault_is_missing(&vault_file(&data))),
         }
     }
-    let vault = vault_file(&data);
+    stored_here(&data, app_locked).map(Opened::Here)
+}
+
+/// The store read here, the app not running (#387): an approval given from
+/// the command line is written to the same file the app writes, so it is
+/// given only while the app is closed (else the two could lose each
+/// other's change), and the app is never asked for the profiles.
+pub(crate) fn open_store_here() -> Result<Box<dyn CredentialStore>, Failure> {
+    refuse_while_the_app_runs()?;
+    stored_here(&data_folder()?, false)
+}
+
+/// Refused while the app runs for this data folder (#387): it gives these
+/// approvals itself, and both would write `login-places.json`.
+pub(crate) fn refuse_while_the_app_runs() -> Result<(), Failure> {
+    let agent = AgentStore::connect(&AgentEndpoint::for_data_folder(&data_folder()?))
+        .map_err(|error| Failure::Error(error.to_string()))?;
+    if agent.is_some() {
+        return Err(Failure::Error(format!(
+            "{PRODUCT} is running on this computer: give this approval there (the card of the logins that wait for a yes, or the Credentials view), or close it first; nothing was changed"
+        )));
+    }
+    Ok(())
+}
+
+/// The vault (asking for its master password) or the keychain.
+fn stored_here(data: &Path, app_locked: bool) -> Result<Box<dyn CredentialStore>, Failure> {
+    let vault = vault_file(data);
     if Vault::exists(&vault) {
-        return Ok(Opened::Here(Box::new(unlock(&vault, app_locked)?)));
+        return Ok(Box::new(unlock(&vault, app_locked)?));
     }
     // The vault was on and its file is gone (#98): the keychain is not
     // read in its place.
@@ -424,7 +451,7 @@ pub(crate) fn open_store() -> Result<Opened, Failure> {
             "no credentials are stored: {PRODUCT} has no keychain here ({reason}), so it keeps them only in its vault, which is not turned on (Preferences, Security)"
         )));
     }
-    Ok(Opened::Here(Box::new(keychain())))
+    Ok(Box::new(keychain()))
 }
 
 /// Why nothing is read while the vault's file is missing.
@@ -470,14 +497,14 @@ fn unlock(vault: &Path, app_locked: bool) -> Result<Vault, Failure> {
 /// started without one, such as a scheduled task's, may still have a hidden
 /// console nobody can type into; a pseudo console has a window of its own).
 #[cfg(windows)]
-fn has_terminal() -> bool {
+pub(crate) fn has_terminal() -> bool {
     // SAFETY: no arguments; it returns null when there is no window.
     !unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null()
 }
 
 /// Whether someone can be asked: a controlling terminal.
 #[cfg(not(windows))]
-fn has_terminal() -> bool {
+pub(crate) fn has_terminal() -> bool {
     std::fs::File::open("/dev/tty").is_ok()
 }
 
@@ -489,7 +516,7 @@ fn has_terminal() -> bool {
 /// which no screen shows: its console has a window, and nobody will ever
 /// type into it.
 #[cfg(windows)]
-fn seen_by_someone() -> bool {
+pub(crate) fn seen_by_someone() -> bool {
     pseudo_console() || on_a_shown_window_station()
 }
 
@@ -540,7 +567,7 @@ fn on_a_shown_window_station() -> bool {
 
 /// A terminal is someone's.
 #[cfg(not(windows))]
-fn seen_by_someone() -> bool {
+pub(crate) fn seen_by_someone() -> bool {
     true
 }
 

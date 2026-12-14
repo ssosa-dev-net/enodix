@@ -405,7 +405,7 @@ fn it_says_what_is_missing() {
 /// A host file this computer has not seen (a pulled change adding it)
 /// does not get a stored password handed out (#343), nor does a host whose
 /// profile changed: both are refused with the reason, until the user says
-/// yes in the app.
+/// yes in the app or with `logins accept`.
 #[test]
 fn a_new_host_file_or_a_changed_profile_gets_no_stored_password() {
     let setup = Setup::new();
@@ -427,10 +427,10 @@ fn a_new_host_file_or_a_changed_profile_gets_no_stored_password() {
         "evil at 203.0.113.9 is new on this computer: the login of the profile LAB has not gone to it from here before",
     );
     // Said as a command-line user reads it: the yes is given in the app
-    // (#344).
+    // or with enodix-cli (#344, #387).
     refused(
         &setup.run(&["credentials", ws, "site/evil.yaml"]),
-        "so its stored login is not sent there until you confirm it in the app on this computer: enodix-cli cannot confirm it yet",
+        "so its stored login is not sent there until you confirm it in the app on this computer or with enodix-cli logins accept",
     );
 
     fs::write(
