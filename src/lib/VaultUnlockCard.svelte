@@ -60,11 +60,16 @@
     tabindex="-1"
     aria-label="The vault is locked"
     data-vault-unlock-card
+    data-app-question
     {onkeydown}
   >
     <form onsubmit={submit}>
+      <!-- The app's own question, framed and marked as the passphrase
+           card is: no device's question has these (#345). -->
+      <p class="app-mark">This app asks</p>
       <h2><LockKeyhole size={16} aria-hidden="true" /> The vault is locked</h2>
       <p data-vault-unlock-reason>{reason}</p>
+      <p>The master password stays on this computer.</p>
       <input
         bind:this={input}
         bind:value={password}
@@ -117,8 +122,14 @@
     box-sizing: border-box;
     padding: var(--space-4);
     background: var(--dialog);
-    border: 1px solid var(--border);
+    border: 2px solid var(--accent);
     border-radius: var(--radius-lg);
+  }
+
+  p.app-mark {
+    font-size: var(--text-xs);
+    font-weight: var(--weight-semibold);
+    color: var(--accent);
   }
 
   form {

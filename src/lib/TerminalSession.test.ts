@@ -1561,6 +1561,7 @@ describe("the login's questions are answered by their id (#98)", () => {
         attempts: 3,
         wrong: true,
       },
+      device: null,
     });
     await settle();
     const form = document.querySelector<HTMLFormElement>(
@@ -1598,6 +1599,7 @@ describe("the login's questions are answered by their id (#98)", () => {
           { text: "Keep: ", echo: true },
         ],
         passphrase: { keyFile: "k", attempt: 1, attempts: 3, wrong: false },
+        device: null,
       });
     const send = async (remember: boolean) => {
       const form = document.querySelector<HTMLFormElement>(
@@ -1648,6 +1650,7 @@ describe("the login's questions are answered by their id (#98)", () => {
           attempts: 3,
           wrong: attempt > 1,
         },
+        device: null,
       });
     const form = () =>
       document.querySelector<HTMLFormElement>("[data-login-prompt]")!;

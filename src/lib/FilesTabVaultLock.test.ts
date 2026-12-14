@@ -81,6 +81,9 @@ test("a lock offers Unlock, and the tab connects again once unlocked", async () 
   flushSync();
 
   const card = target.querySelector("[data-vault-unlock-card]")!;
+  // The app's own question, marked as such (#345).
+  expect(card.hasAttribute("data-app-question")).toBe(true);
+  expect(card.querySelector(".app-mark")?.textContent).toBe("This app asks");
   const password = card.querySelector<HTMLInputElement>(
     "[name=vault-unlock-card-password]",
   )!;

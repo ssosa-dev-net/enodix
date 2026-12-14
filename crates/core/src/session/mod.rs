@@ -869,6 +869,123 @@ pub struct LoginPrompt {
     /// once, `"session"` remember it until the app closes, `"profile"`
     /// save it in the profile).
     pub passphrase: Option<PassphraseAsk>,
+    /// Set when a server wrote these questions (a keyboard-interactive
+    /// request, #345): who asks, as the app names it. `name`,
+    /// `instructions` and the question texts are then the server's words
+    /// ([`device_text`] tidied), never to be shown as the app's. `None` for
+    /// the app's own questions (a key's passphrase, the login it asks for).
+    pub device: Option<AskingDevice>,
+    /// Where the answers go when they leave this computer (#345): the
+    /// server being logged in to, for its own questions and for the login
+    /// the app asks for it alike. `None` for a key's passphrase, which
+    /// never leaves.
+    #[serde(rename = "sentTo")]
+    pub sent_to: Option<AskingDevice>,
+}
+
+/// The server that wrote a login question (#345), named by the app: never
+/// by anything the server sent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskingDevice {
+    /// The host connected to, as the target names it.
+    pub host: String,
+    /// The jump host's name, when a jump host on the way asks rather than
+    /// the device.
+    pub jump_host: Option<String>,
+}
+
+/// The longest name a server's login question is shown with, in characters
+/// ([`device_text`]).
+pub const MAX_DEVICE_NAME: usize = 80;
+/// The longest instructions a server's login question is shown with.
+pub const MAX_DEVICE_INSTRUCTIONS: usize = 600;
+/// The longest text of one of a server's login questions.
+pub const MAX_DEVICE_QUESTION: usize = 120;
+
+/// The most lines a server's instructions are shown with ([`device_text`]):
+/// the card's first line, naming the host, stays in view above them.
+pub const MAX_DEVICE_LINES: usize = 8;
+/// The most questions a server may ask in one keyboard-interactive round
+/// (#345); a round with more fails the login, saying so.
+pub const MAX_DEVICE_QUESTIONS: usize = 16;
+/// The most combining marks kept on one character of a server's words: a
+/// run of them draws over the lines around it.
+const MAX_COMBINING_MARKS: usize = 2;
+
+/// `text` a server sent, as the user is shown it beside the app's own words
+/// (#345): every control character dropped (line ends kept as `\n` when
+/// `lines`, made blanks otherwise), and so is each character that shows as
+/// nothing or reorders the text around it ([`crate::platform::invisible`])
+/// and each combining mark past [`MAX_COMBINING_MARKS`] on one character.
+/// With `lines`, runs of blank lines become one, blank lines at either end
+/// go, and only [`MAX_DEVICE_LINES`] lines are kept. Then cut to `max`
+/// characters. A cut ends in an ellipsis. Blanks at either end of the
+/// text are kept: the interface trims what it shows.
+pub fn device_text(text: &str, max: usize, lines: bool) -> String {
+    let mut kept = String::with_capacity(text.len().min(max * 4));
+    let mut chars = text.chars().peekable();
+    let mut marks = 0;
+    while let Some(c) = chars.next() {
+        if combining_mark(c) {
+            marks += 1;
+            if marks <= MAX_COMBINING_MARKS {
+                kept.push(c);
+            }
+            continue;
+        }
+        marks = 0;
+        match c {
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' | '\n' if lines => kept.push('\n'),
+            '\r' | '\n' | '\t' => kept.push(' '),
+            c if c.is_control() || crate::platform::invisible(c) => {}
+            c => kept.push(c),
+        }
+    }
+    let mut cut_lines = false;
+    if lines {
+        let mut shown: Vec<&str> = Vec::new();
+        for line in kept.split('\n') {
+            let blank = line.trim().is_empty();
+            if blank && shown.last().is_none_or(|last| last.trim().is_empty()) {
+                continue;
+            }
+            shown.push(if blank { "" } else { line });
+        }
+        while shown.last().is_some_and(|last| last.is_empty()) {
+            shown.pop();
+        }
+        if shown.len() > MAX_DEVICE_LINES {
+            shown.truncate(MAX_DEVICE_LINES);
+            while shown.last().is_some_and(|last| last.is_empty()) {
+                shown.pop();
+            }
+            cut_lines = true;
+        }
+        kept = shown.join("\n");
+    }
+    if kept.chars().count() <= max && !cut_lines {
+        return kept;
+    }
+    let mut cut: String = kept.chars().take(max.saturating_sub(1)).collect();
+    cut.truncate(cut.trim_end().len());
+    cut.push('\u{2026}');
+    cut
+}
+
+/// Whether `c` is a combining mark of the blocks that hold only them (the
+/// ones a run of marks to draw over other lines is made of).
+fn combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
 }
 
 /// The passphrase of an encrypted private key being asked for (#121).
@@ -3307,6 +3424,7 @@ impl Link {
             events: events.clone(),
             answers,
             jump_host: None,
+            host: String::new(),
             user: user.clone(),
             banners: None,
             notices: None,
@@ -3579,6 +3697,7 @@ pub(crate) async fn open_jump_chain_unattended(
         events: events.clone(),
         answers,
         jump_host: None,
+        host: String::new(),
         user: user.clone(),
         banners: None,
         notices: None,
@@ -3644,6 +3763,9 @@ struct Prompter {
     /// The jump host being logged in to, if any: its questions say so in
     /// their [`LoginPrompt::name`], so they are not taken for the device's.
     jump_host: Option<String>,
+    /// The host being logged in to, as the target names it: a server's
+    /// own questions name it ([`LoginPrompt::device`]).
+    host: String,
     /// Says when the session waits for the user's answers.
     user: UserWait,
     /// Where the login banners of the connections it logs in go: `None`
@@ -3702,8 +3824,8 @@ impl Prompter {
         let _ = self.events.send(SessionEvent::Output(line.into_bytes()));
     }
 
-    /// The answers to `prompt`, exactly one per question; `None` if nobody
-    /// is listening any more.
+    /// The answers to the app's own `prompt`, exactly one per question;
+    /// `None` if nobody is listening any more. A jump host's is named so.
     async fn ask(&mut self, mut prompt: LoginPrompt) -> Option<Vec<String>> {
         if let Some(jump_host) = &self.jump_host {
             prompt.name = if prompt.name.is_empty() {
@@ -3712,6 +3834,38 @@ impl Prompter {
                 format!("Jump host {jump_host}: {}", prompt.name)
             };
         }
+        prompt.device = None;
+        prompt.sent_to = prompt.passphrase.is_none().then(|| self.asking());
+        self.send(prompt).await
+    }
+
+    /// The answers to `prompt`, which the server being logged in to wrote
+    /// (#345): its words are tidied ([`device_text`]) and left as they are
+    /// otherwise, and the prompt names the server, so that nothing it says
+    /// can pass for the app's own question.
+    async fn ask_for_device(&mut self, mut prompt: LoginPrompt) -> Option<Vec<String>> {
+        // The caller refuses a longer round before asking.
+        debug_assert!(prompt.questions.len() <= MAX_DEVICE_QUESTIONS);
+        prompt.name = device_text(&prompt.name, MAX_DEVICE_NAME, false);
+        prompt.instructions = device_text(&prompt.instructions, MAX_DEVICE_INSTRUCTIONS, true);
+        for question in &mut prompt.questions {
+            question.text = device_text(&question.text, MAX_DEVICE_QUESTION, false);
+        }
+        prompt.passphrase = None;
+        prompt.device = Some(self.asking());
+        prompt.sent_to = Some(self.asking());
+        self.send(prompt).await
+    }
+
+    /// The server being logged in to, as the app names it.
+    fn asking(&self) -> AskingDevice {
+        AskingDevice {
+            host: self.host.clone(),
+            jump_host: self.jump_host.clone(),
+        }
+    }
+
+    async fn send(&mut self, mut prompt: LoginPrompt) -> Option<Vec<String>> {
         let id = self.ids.next();
         prompt.id = id;
         // Answers sent before this prompt was asked were for an earlier one;

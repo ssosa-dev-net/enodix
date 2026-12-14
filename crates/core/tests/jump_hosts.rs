@@ -13,8 +13,8 @@ use enodix_core::credentials::{
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{
-    CloseReason, HostKeyDecision, LoginQuestion, OpenError, SessionEvents, SessionManager,
-    SessionState, SessionTarget, SshAuth, SshTarget, TelnetTarget, TerminalSize,
+    AskingDevice, CloseReason, HostKeyDecision, LoginQuestion, OpenError, SessionEvents,
+    SessionManager, SessionState, SessionTarget, SshAuth, SshTarget, TelnetTarget, TerminalSize,
 };
 use enodix_core::workspace::{HostId, JumpChainError, Workspace};
 use support::telnet::{TestTelnetServer, PASSWORD_PROMPT, TELNET_PROMPT, USERNAME_PROMPT};
@@ -316,9 +316,14 @@ async fn a_jump_host_asking_for_a_code_is_named_in_the_question() {
     );
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
     let prompt = next_prompt(&mut events).await;
+    // The jump host's words stay its own; the app names who asks (#345).
+    assert_eq!(prompt.name, CODE_NAME);
     assert_eq!(
-        prompt.name,
-        format!("Jump host Site/bastion.yaml: {CODE_NAME}")
+        prompt.device,
+        Some(AskingDevice {
+            host: "127.0.0.1".into(),
+            jump_host: Some("Site/bastion.yaml".into()),
+        })
     );
     assert_eq!(prompt.questions[0].text, CODE_QUESTION);
     manager.answer(id, vec![ONE_TIME_CODE.into()]).unwrap();

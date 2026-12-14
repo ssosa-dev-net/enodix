@@ -302,6 +302,8 @@
       { text: "Username", echo: true },
       { text: "Password", echo: false },
     ],
+    // The app's own question (#345).
+    device: null,
   };
 
   let unlistenDrops: (() => void) | null = null;
@@ -2060,6 +2062,7 @@
         prompt={{
           ...LOGIN_PROMPT,
           name: `Log in to ${name}`,
+          sentTo: { host: name },
           instructions: phase.why ?? "",
         }}
         ready={true}
