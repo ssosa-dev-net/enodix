@@ -360,19 +360,24 @@ impl Shared {
         &self,
         operation: impl Future<Output = Result<T, SftpError>>,
     ) -> Result<T, SftpError> {
-        self.unless_stalled(operation, |_| SftpError::Timeout).await
+        self.unless_stalled(operation, true, |_| SftpError::Timeout)
+            .await
     }
 
     /// `operation`, failing with `stalled(limit)` when the device sends no
     /// byte for the stall limit. The clock restarts at every byte the
     /// device sends on the channel, so a slow link that keeps answering
-    /// never stalls (#164). It also fails when a request sent since it
-    /// began has gone unanswered for the stall limit while the device
-    /// answered later ones (#359): a request the device dropped stalls even
-    /// while another transfer keeps bytes coming.
+    /// never stalls (#164). With `one_request` (an operation that is a
+    /// single request), it also fails when the request is still unanswered
+    /// the stall limit after the device answered one sent after it (#359):
+    /// a request the device dropped stalls even while another transfer
+    /// keeps bytes coming, and one the device answers late but within the
+    /// limit does not. Answers may come out of order, so only the call's own
+    /// request counts: a request lost elsewhere never fails it.
     async fn unless_stalled<T, E>(
         &self,
         operation: impl Future<Output = Result<T, E>>,
+        one_request: bool,
         stalled: impl FnOnce(Duration) -> E,
     ) -> Result<T, E> {
         let limit = self.timeout;
@@ -380,6 +385,7 @@ impl Shared {
         let from = self.router.sent();
         let mut seen = self.received.load(Ordering::Acquire);
         let mut since = tokio::time::Instant::now();
+        let mut passed: Option<tokio::time::Instant> = None;
         tokio::pin!(operation);
         loop {
             tokio::select! {
@@ -392,25 +398,15 @@ impl Shared {
                     } else if since.elapsed() >= limit {
                         return Err(stalled(limit));
                     }
-                    if self.left_behind(from, None) {
+                    if one_request && passed.is_none() && self.router.answered_since(from) {
+                        passed = Some(tokio::time::Instant::now());
+                    }
+                    if passed.is_some_and(|passed| passed.elapsed() >= limit) {
                         return Err(stalled(limit));
                     }
                 }
             }
         }
-    }
-
-    /// Whether a request sent at or after the mark `from` has gone
-    /// unanswered for the stall limit while later ones were answered, and
-    /// the caller has waited (since `waiting`, when given) that long too.
-    fn left_behind(&self, from: u64, waiting: Option<tokio::time::Instant>) -> bool {
-        let limit = self.timeout;
-        let waited = waiting.is_none_or(|since| since.elapsed() >= limit);
-        waited
-            && self
-                .router
-                .stuck_since(from)
-                .is_some_and(|since| since.elapsed() >= limit)
     }
 
     /// Whether the connection has ended.
@@ -506,7 +502,7 @@ impl Sftp {
         operation: impl Future<Output = Result<T, E>>,
         stalled: impl FnOnce(Duration) -> E,
     ) -> Result<T, E> {
-        self.shared.unless_stalled(operation, stalled).await
+        self.shared.unless_stalled(operation, false, stalled).await
     }
 
     /// The folder the login lands in, as an absolute path.
@@ -841,7 +837,7 @@ impl Sftp {
             let shared = &self.shared;
             let seeking = async { reader.file.seek(io::SeekFrom::Start(offset)).await };
             shared
-                .unless_stalled(seeking, |_| io::Error::from(io::ErrorKind::TimedOut))
+                .unless_stalled(seeking, false, |_| io::Error::from(io::ErrorKind::TimedOut))
                 .await
                 .map_err(|error| shared.stream_failed(error, path, "read"))
                 .map_err(file_error)?;
@@ -900,11 +896,12 @@ struct Stall {
     seen: u64,
     /// Whether the last poll was left waiting (the clock runs).
     waiting: bool,
-    /// Since when the polls have been left waiting.
-    since: tokio::time::Instant,
-    /// The requests sent from here on are the stream's (and those of
-    /// whatever else runs beside it): a mark for [`Shared::left_behind`].
+    /// The requests sent from the moment the stream began waiting: when
+    /// the device answers one of them while the stream still waits, the
+    /// stream's own request was passed over.
     from: u64,
+    /// When the stream was first seen passed over in this wait.
+    passed: Option<tokio::time::Instant>,
 }
 
 impl Stall {
@@ -913,13 +910,15 @@ impl Stall {
             sleep: Box::pin(tokio::time::sleep(shared.timeout)),
             seen: shared.received.load(Ordering::Acquire),
             waiting: false,
-            since: tokio::time::Instant::now(),
             from: shared.router.sent(),
+            passed: None,
         }
     }
 
     /// The operation `poll` is waiting on, or its result; `Ready(Err)` when
-    /// the device has gone quiet for the stall limit.
+    /// the device has gone quiet for the stall limit, or has answered
+    /// requests sent after the stream began waiting while leaving the
+    /// stream's own unanswered for the stall limit (#359).
     fn watch<T>(
         &mut self,
         shared: &Shared,
@@ -927,34 +926,42 @@ impl Stall {
         poll: Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
         let now = shared.received.load(Ordering::Acquire);
-        let restart = || tokio::time::Instant::now() + shared.timeout;
+        let limit = shared.timeout;
         if poll.is_ready() {
             self.waiting = false;
             return poll;
         }
         if !self.waiting {
-            self.since = tokio::time::Instant::now();
+            self.from = shared.router.sent();
+            self.passed = None;
         }
         if !self.waiting || now != self.seen {
             self.waiting = true;
             self.seen = now;
-            self.sleep.as_mut().reset(restart());
+            let at = tokio::time::Instant::now() + limit;
+            let at = self.passed.map_or(at, |passed| at.min(passed + limit));
+            self.sleep.as_mut().reset(at);
         }
-        match self.sleep.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(()) => {
-                let now = shared.received.load(Ordering::Acquire);
-                // A request left behind while others are answered (#359).
-                if shared.left_behind(self.from, Some(self.since)) {
-                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)));
-                }
-                if now != self.seen {
+        loop {
+            match self.sleep.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => {
+                    let timed_out = Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)));
+                    let clock = tokio::time::Instant::now();
+                    if self.passed.is_none() && shared.router.answered_since(self.from) {
+                        self.passed = Some(clock);
+                    }
+                    if self.passed.is_some_and(|passed| clock >= passed + limit) {
+                        return timed_out;
+                    }
+                    let now = shared.received.load(Ordering::Acquire);
+                    if now == self.seen {
+                        return timed_out;
+                    }
                     self.seen = now;
-                    self.sleep.as_mut().reset(restart());
-                    let _ = self.sleep.as_mut().poll(cx);
-                    Poll::Pending
-                } else {
-                    Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)))
+                    let at = clock + limit;
+                    let at = self.passed.map_or(at, |passed| at.min(passed + limit));
+                    self.sleep.as_mut().reset(at);
                 }
             }
         }

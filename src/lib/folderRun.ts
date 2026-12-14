@@ -23,6 +23,8 @@ export interface FolderRun {
   done: number;
   failed: number;
   cancelled: number;
+  /** Copies left out because their target changed (#359). */
+  skipped: number;
   /** The first failures seen while it ran. */
   failures: { id: number; path: string; reason: string }[];
   /** Null while it runs; never null once it is over. */
@@ -46,6 +48,7 @@ export function newFolderRun(
     done: 0,
     failed: 0,
     cancelled: 0,
+    skipped: 0,
     failures: [],
     summary: null,
     expanded: false,
@@ -53,7 +56,8 @@ export function newFolderRun(
   };
 }
 
-export const ended = (run: FolderRun) => run.done + run.failed + run.cancelled;
+export const ended = (run: FolderRun) =>
+  run.done + run.failed + run.cancelled + run.skipped;
 
 /** How many have not ended yet. */
 export const left = (run: FolderRun) => Math.max(0, run.total - ended(run));
@@ -79,6 +83,7 @@ export function noteState(
   run.counted.add(id);
   if (state.kind === "done") run.done += 1;
   else if (state.kind === "cancelled") run.cancelled += 1;
+  else if (state.kind === "failed" && state.leftOut) run.skipped += 1;
   else {
     run.failed += 1;
     if (run.failures.length < FAILURES_KEPT)
@@ -125,7 +130,7 @@ export function ownSummary(run: FolderRun): FolderSummary {
     failedCount: run.failed,
     cancelled: run.cancelled,
     skipped: [],
-    skippedCount: 0,
+    skippedCount: run.skipped,
     deleted: 0,
     deletesHeld: null,
   };

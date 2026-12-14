@@ -767,6 +767,7 @@ impl FileBrowsers {
             deleted: 0,
             deletes_held: None,
         };
+        let mut changed = 0;
         for (index, (path, watch)) in watches.into_iter().enumerate() {
             match watch.outcome().await {
                 Outcome::Done(done) => {
@@ -782,6 +783,7 @@ impl FileBrowsers {
                     error: TransferError::TargetChanged { .. },
                     ..
                 } => {
+                    changed += 1;
                     summary.skipped_count += 1;
                     if summary.skipped.len() < SHOWN_MAX {
                         summary.skipped.push(Skipped {
@@ -803,7 +805,7 @@ impl FileBrowsers {
             }
         }
         if let Some(sync) = &sync {
-            self.finish_deletes(sync, &mut summary).await;
+            self.finish_deletes(sync, changed, &mut summary).await;
         }
         summary.failed.truncate(SHOWN_MAX);
         self.runs

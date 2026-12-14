@@ -154,6 +154,21 @@ pub(crate) struct Seen {
     pub(crate) modified: Option<std::time::SystemTime>,
 }
 
+impl Seen {
+    /// Whether `now` is the same file state as this, on the fields both
+    /// give: a device may give fewer attributes in a listing than for a
+    /// single file (#359), and a field one side lacks says nothing.
+    fn agrees(self, now: Seen) -> bool {
+        fn same<T: PartialEq>(then: Option<T>, now: Option<T>) -> bool {
+            match (then, now) {
+                (Some(then), Some(now)) => then == now,
+                _ => true,
+            }
+        }
+        same(self.size, now.size) && same(self.modified, now.modified)
+    }
+}
+
 /// What a transfer's target must be when it starts ([`Transfer::expect`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Expected {
@@ -917,7 +932,7 @@ pub struct ResumeOffer {
     /// The bytes the part holds: the transfer goes on from here (0 when
     /// it starts over).
     pub bytes: u64,
-    /// The file's size.
+    /// The file's size (0 when the device does not give it).
     pub total: u64,
     /// How many bytes at the end of the part were read back from the other
     /// side and found equal (the device cannot give a hash: russh-sftp
@@ -1891,9 +1906,21 @@ async fn run(
     }
 }
 
+/// Whether the target of `transfer` is still what its synchronisation
+/// expects ([`Transfer::expect`]; `Ok` when it expects nothing), looked at
+/// again just before the copy is put in place (#359): an edit made during
+/// a long copy is not overwritten.
+async fn still_as_expected(sftp: &Sftp, transfer: &Transfer) -> Result<(), TransferError> {
+    match transfer.expect {
+        Some(expected) => target_as_expected(sftp, transfer, expected).await,
+        None => Ok(()),
+    }
+}
+
 /// Whether the target of `transfer` is still `expected`, looked at just
-/// before it starts (#359), without following a link: the device's file
-/// for an upload, the local file for a download.
+/// before it starts and again before the copy is put in place (#359),
+/// without following a link: the device's file for an upload, the local
+/// file for a download.
 async fn target_as_expected(
     sftp: &Sftp,
     transfer: &Transfer,
@@ -1925,7 +1952,7 @@ async fn target_as_expected(
     };
     let same = match (expected, now) {
         (Expected::Absent, None) => true,
-        (Expected::File(then), Some((true, seen))) => then == seen,
+        (Expected::File(then), Some((true, seen))) => then.agrees(seen),
         _ => false,
     };
     if same {
@@ -2223,7 +2250,9 @@ fn remote_temp(remote: &str, token: u64) -> String {
 /// an upload's temporary name on the device (`.<name>.part-<token>`,
 /// [`remote_temp`]) or a download's beside its target (`.<name>.part`,
 /// `.<name>.<n>.part`, [`free_part`]). A synchronisation leaves these out:
-/// a kept part is not a file of the folder.
+/// a kept part is not a file of the folder. The download form cannot be
+/// told from a real hidden file of that shape (`.config.part`): such a
+/// file is left out too, and listed as left out, never copied or deleted.
 pub(crate) fn is_part_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix('.') else {
         return false;
@@ -2884,6 +2913,12 @@ async fn sftp_upload(
                     None => Placed::InPlace,
                 })
             } else {
+                if let Err(error) = still_as_expected(sftp, options).await {
+                    return Outcome::Failed {
+                        error,
+                        partial: remove_remote(sftp, &temp).await,
+                    };
+                }
                 if let Some(Some(mode)) = old_mode {
                     let _ = device_step(sftp, sftp.set_mode(&temp, mode)).await;
                 }
@@ -3093,15 +3128,30 @@ async fn sftp_download(
     // tail check sees only the end of the part.
     let mut verification = Verification::Off;
     if let (Some(Ok(_)), Some(_)) = (&copied, &resumed) {
+        if matches!(options.check, UploadCheck::Command(_)) {
+            progress.verifying();
+        }
         match verify_resumed(link, &options.check, remote, &part, checking).await {
             Ok(checked) => verification = checked,
-            Err(error) => {
+            // The part could not be read: it is kept, to go on from later.
+            Err(Unchecked::Unread(error)) => {
+                return Outcome::Failed {
+                    error,
+                    partial: kept(&part),
+                }
+            }
+            Err(Unchecked::Differs(error)) => {
                 return Outcome::Failed {
                     error,
                     partial: remove_local(&part).await,
                 }
             }
         }
+    }
+    // The local file is looked at again before the part replaces it.
+    let mut changed = None;
+    if let Some(Ok(_)) = &copied {
+        changed = still_as_expected(sftp, options).await.err();
     }
     let outcome = match copied {
         None => Outcome::Cancelled {
@@ -3110,6 +3160,10 @@ async fn sftp_download(
         Some(Err(error)) => Outcome::Failed {
             error,
             partial: leave().await,
+        },
+        Some(Ok(_)) if changed.is_some() => Outcome::Failed {
+            error: changed.expect("checked"),
+            partial: remove_local(&part).await,
         },
         Some(Ok(received)) => match announced {
             Some(announced) => finish_download(&part, local, announced, received).await,
@@ -3137,26 +3191,43 @@ async fn sftp_download(
     }
 }
 
+/// Why a resumed download's part was not taken ([`verify_resumed`]).
+enum Unchecked {
+    /// It could not be read to hash: it is kept.
+    Unread(TransferError),
+    /// It is not the device's file: it is removed.
+    Differs(TransferError),
+}
+
 /// The whole of a resumed download's part, hashed here and compared with
 /// the device's checksum of `remote` where the device can give one (the
-/// platform's command, `how`; #359). `Err` when they differ.
+/// platform's command, `how`; #359). Where the host asks for a check the
+/// device cannot give, it says so ([`Verification::NotVerified`]).
 async fn verify_resumed(
     link: &Link,
     how: &UploadCheck,
     remote: &str,
     part: &Path,
     cancel: watch::Receiver<bool>,
-) -> Result<Verification, TransferError> {
-    let UploadCheck::Command(command) = how else {
-        return Ok(Verification::Off);
+) -> Result<Verification, Unchecked> {
+    let command = match how {
+        UploadCheck::Off => return Ok(Verification::Off),
+        UploadCheck::Unavailable(why) => {
+            return Ok(Verification::NotVerified {
+                reason: format!("the resumed download was not checked whole: {why}"),
+            })
+        }
+        UploadCheck::Command(command) => command,
     };
     let path = part.to_path_buf();
     let hashes = match tokio::task::spawn_blocking(move || hash_file(&path)).await {
         Ok(Ok(hashes)) => hashes,
-        Ok(Err(error)) => return Err(local_error("read", part, error)),
-        Err(error) => return Err(TransferError::Local(error.to_string())),
+        Ok(Err(error)) => return Err(Unchecked::Unread(local_error("read", part, error))),
+        Err(error) => return Err(Unchecked::Unread(TransferError::Local(error.to_string()))),
     };
-    super::verify::check(link, command, remote, Some(&hashes), cancel).await
+    super::verify::check(link, command, remote, Some(&hashes), cancel)
+        .await
+        .map_err(Unchecked::Differs)
 }
 
 /// A new file at `path`, for writing: an error if something is there.

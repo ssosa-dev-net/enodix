@@ -233,6 +233,9 @@ pub(super) struct SyncRun {
     remote_root: String,
     remote_root_kind: Option<EntryKind>,
     locks: u64,
+    /// Copies left out at the start because their target changed since
+    /// the comparison (#359).
+    changed: usize,
 }
 
 #[derive(Clone)]
@@ -446,6 +449,18 @@ impl Found {
         Ok(())
     }
 
+    /// Takes the folder `rel` and the folders around it off the
+    /// deletions: something stays in it.
+    fn keep_folder(&mut self, rel: &str) {
+        self.deletes.retain(|delete| {
+            !delete.folder
+                || !(rel == delete.rel
+                    || rel
+                        .strip_prefix(delete.rel.as_str())
+                        .is_some_and(|rest| rest.starts_with('/')))
+        });
+    }
+
     fn delete(&mut self, delete: StoredDelete) -> Result<(), BrowseError> {
         if self.deletes.len() >= FOLDER_MAX_FILES + FOLDER_MAX_FOLDERS {
             return Err(bad_name(
@@ -576,6 +591,9 @@ impl FileBrowsers {
                 // is never copied either way, nor deleted.
                 if crate::files::transfer::is_part_name(&name) {
                     found.walk.skip(shown, PART_LEFT_OUT);
+                    // Nor is a folder that holds it deleted: it would not
+                    // be empty.
+                    found.keep_folder(&at.rel);
                     continue;
                 }
                 if let Some(time) = r.as_ref().and_then(|entry| entry.modified) {
@@ -978,6 +996,7 @@ impl FileBrowsers {
         let mut remote_cache: RemoteCache = HashMap::new();
         let mut skipped = stored.skipped;
         let mut skipped_count = stored.skipped_count;
+        let mut changed = 0;
         for copy in stored.copies {
             if let Some((folder, reason)) = is_under(&broken, &copy.rel) {
                 failures.push(FolderFailure {
@@ -1001,6 +1020,7 @@ impl FileBrowsers {
             {
                 Changed::No => {}
                 Changed::Yes => {
+                    changed += 1;
                     skipped_count += 1;
                     if skipped.len() < SHOWN_MAX {
                         skipped.push(Skipped {
@@ -1065,6 +1085,7 @@ impl FileBrowsers {
                     remote_root: stored.remote_root.clone(),
                     remote_root_kind: stored.remote_root_kind,
                     locks: stored.locks,
+                    changed,
                 }),
             },
         );
@@ -1110,9 +1131,24 @@ impl FileBrowsers {
     }
 
     /// Makes the deletions the user said yes to, once every copy went
-    /// through; otherwise says why they were held back.
-    pub(super) async fn finish_deletes(&self, sync: &SyncRun, summary: &mut FolderSummary) {
+    /// through; otherwise says why they were held back. `changed` copies
+    /// were left out during the run because their target changed: they
+    /// hold the deletions back too (#359), as the plan no longer holds.
+    pub(super) async fn finish_deletes(
+        &self,
+        sync: &SyncRun,
+        changed: usize,
+        summary: &mut FolderSummary,
+    ) {
         if sync.deletes.is_empty() {
+            return;
+        }
+        if sync.changed + changed > 0 {
+            summary.deletes_held = Some(
+                "nothing was deleted: some files changed since the comparison and were not \
+                 copied, and deleting waits until every copy has gone through"
+                    .to_owned(),
+            );
             return;
         }
         if summary.failed_count > 0 || summary.cancelled > 0 {

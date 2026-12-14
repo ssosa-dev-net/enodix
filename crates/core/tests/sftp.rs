@@ -562,3 +562,49 @@ async fn a_request_the_device_never_answers_stalls_while_another_keeps_bytes_com
         .unwrap();
     assert_eq!(read, 4 * 1024 * 1024);
 }
+
+/// A device may answer requests out of order: one it answers late, but
+/// within the stall limit, while it answers another transfer's reads, is
+/// not taken for a request it dropped (#359).
+#[tokio::test]
+async fn a_request_the_device_answers_late_while_answering_others_does_not_stall() {
+    let server = TestSshServer::start().await;
+    let folder = TempDir::new().unwrap();
+    server.serve_sftp(folder.path());
+    fs::write(folder.path().join("big.bin"), vec![7u8; 4 * 1024 * 1024]).unwrap();
+    fs::write(folder.path().join("late.txt"), b"late").unwrap();
+    let mut target = server.target();
+    // A stall limit of three seconds.
+    target.connect_timeout = std::time::Duration::from_secs(1);
+    target.keepalive = enodix_core::session::Keepalive::Every(std::time::Duration::from_secs(30));
+    let connection = FileConnection::open_unattended(target, known_hosts())
+        .await
+        .unwrap();
+    let sftp = connection.start_sftp().await.unwrap();
+    server.sftp_quirks().throttle(400 * 1024);
+    server
+        .sftp_quirks()
+        .answer_late("late.txt", std::time::Duration::from_millis(2500));
+
+    let reader = sftp.clone();
+    let reading = tokio::spawn(async move {
+        let mut file = reader.open_read("/big.bin").await.unwrap();
+        let mut all = Vec::new();
+        file.read_to_end(&mut all).await.map(|_| all.len())
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    let entry = sftp.stat("/late.txt").await.unwrap();
+    assert_eq!(entry.size, Some(4));
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(2500),
+        "the answer came late"
+    );
+    assert!(!reading.is_finished(), "the stream was answered meanwhile");
+    let read = tokio::time::timeout(std::time::Duration::from_secs(60), reading)
+        .await
+        .expect("the stream ends")
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, 4 * 1024 * 1024);
+}

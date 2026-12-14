@@ -964,16 +964,18 @@ fn a_path_is_left_out_of_the_answer_as_a_whole_word_and_a_device_error_is_not_re
 /// the device's checksum where the platform has a command: a part whose
 /// middle is not the device's (the tail check cannot see it) fails the
 /// download, removes the part and leaves no file; an untouched one is
-/// verified.
+/// verified. A host that asks for checks but has no checksum command says
+/// the resumed download was not checked whole.
 #[tokio::test]
 async fn a_resumed_download_is_compared_whole_with_the_devices_checksum() {
-    for tamper in [false, true] {
+    for (tamper, platform) in [(false, true), (true, true), (false, false)] {
         let remote = TempDir::new().unwrap();
         let bytes: Vec<u8> = (0..8 * 1024 * 1024u32)
             .map(|n| (n * 7 % 251) as u8)
             .collect();
         fs::write(remote.path().join("big.bin"), &bytes).unwrap();
-        let check = UploadCheck::of(Some(&built_in("eos")), true);
+        let eos = built_in("eos");
+        let check = UploadCheck::of(platform.then_some(&eos), true);
         let (server, browsers, id, _events) =
             connected(remote.path(), Answer::Correct(Format::Coreutils), check).await;
         let local = TempDir::new().unwrap();
@@ -1003,11 +1005,20 @@ async fn a_resumed_download_is_compared_whole_with_the_devices_checksum() {
         let (_, watch) = browsers.resume(added.id).unwrap();
         let target = local.path().join("big.bin");
         match (tamper, last(watch).await) {
-            (false, TransferState::Done { verification, .. }) => {
+            (false, TransferState::Done { verification, .. }) if platform => {
                 assert!(
                     matches!(verification, Verification::Verified { .. }),
                     "{verification:?}"
                 );
+                assert_eq!(fs::read(&target).unwrap(), bytes);
+            }
+            (false, TransferState::Done { verification, .. }) => {
+                match &verification {
+                    Verification::NotVerified { reason } => {
+                        assert!(reason.contains("not checked whole"), "{reason}")
+                    }
+                    other => panic!("{other:?}"),
+                }
                 assert_eq!(fs::read(&target).unwrap(), bytes);
             }
             (

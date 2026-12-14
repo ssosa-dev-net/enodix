@@ -19,7 +19,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,
@@ -96,6 +96,15 @@ pub struct SftpQuirks {
     /// A `stat` or `lstat` of a file of this name is never answered, while
     /// every other request is (#359): a device that drops one request.
     never_answer: Mutex<Option<String>>,
+    /// A `stat` or `lstat` of a file of this name is answered this long
+    /// after the answer is ready, while other answers go out meanwhile
+    /// (#359): a device that answers one request late.
+    answer_late: Mutex<Option<(String, Duration)>>,
+    /// The request ids whose answers go out late.
+    late_ids: Mutex<Vec<u32>>,
+    /// Listings give no times, while `stat` and `lstat` do (#359): a
+    /// device that gives fewer attributes in a listing.
+    listing_without_times: AtomicBool,
 }
 
 impl Default for SftpQuirks {
@@ -116,6 +125,9 @@ impl Default for SftpQuirks {
             mangle_next_listing: Arc::new(AtomicBool::new(false)),
             understate: Mutex::new(0),
             never_answer: Mutex::new(None),
+            answer_late: Mutex::new(None),
+            late_ids: Mutex::new(Vec::new()),
+            listing_without_times: AtomicBool::new(false),
         }
     }
 }
@@ -137,6 +149,40 @@ impl SftpQuirks {
     fn unanswered(&self, path: &str) -> bool {
         let name = path.rsplit('/').next().unwrap_or(path);
         self.never_answer.lock().unwrap().as_deref() == Some(name)
+    }
+
+    /// From now on the answer to a `stat` or `lstat` of a file called
+    /// `name` goes out `after` this long; the answers to other requests
+    /// still go out meanwhile (the first that goes out after the delay
+    /// takes it along).
+    pub fn answer_late(&self, name: &str, after: Duration) {
+        *self.answer_late.lock().unwrap() = Some((name.to_owned(), after));
+    }
+
+    /// From now on listings give no modification or access times.
+    pub fn list_without_times(&self) {
+        self.listing_without_times.store(true, Ordering::SeqCst);
+    }
+
+    /// Notes request `id`, about `path`, for a late answer when it is due one.
+    fn note_late(&self, id: u32, path: &str) {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let late = self.answer_late.lock().unwrap();
+        if late.as_ref().is_some_and(|(late, _)| late == name) {
+            self.late_ids.lock().unwrap().push(id);
+        }
+    }
+
+    /// How late the answer to request `id` goes out, if it is held.
+    fn take_late(&self, id: u32) -> Option<Duration> {
+        let mut ids = self.late_ids.lock().unwrap();
+        let at = ids.iter().position(|held| *held == id)?;
+        ids.remove(at);
+        self.answer_late
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, after)| *after)
     }
 
     /// Lets held reads and writes go on.
@@ -454,6 +500,7 @@ impl russh_sftp::server::Handler for FolderServer {
         if self.quirks.unanswered(&path) {
             return Err(unanswered());
         }
+        self.quirks.note_late(id, &path);
         let metadata = fs::metadata(self.local(&path)?).map_err(|e| refusal(&e))?;
         let mut attrs = attributes(&metadata);
         let less = *self.quirks.understate.lock().unwrap();
@@ -465,6 +512,7 @@ impl russh_sftp::server::Handler for FolderServer {
         if self.quirks.unanswered(&path) {
             return Err(unanswered());
         }
+        self.quirks.note_late(id, &path);
         let metadata = fs::symlink_metadata(self.local(&path)?).map_err(|e| refusal(&e))?;
         Ok(Attrs {
             id,
@@ -528,7 +576,15 @@ impl russh_sftp::server::Handler for FolderServer {
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
         match self.handles.get_mut(&handle) {
             Some(Open::Folder(entries, generated)) => match (entries.take(), generated) {
-                (Some(files), _) => Ok(Name { id, files }),
+                (Some(mut files), _) => {
+                    if self.quirks.listing_without_times.load(Ordering::SeqCst) {
+                        for file in &mut files {
+                            file.attrs.mtime = None;
+                            file.attrs.atime = None;
+                        }
+                    }
+                    Ok(Name { id, files })
+                }
                 (None, Some(made)) if made.end.is_none_or(|end| made.next < end) => {
                     let last = made.next.saturating_add(made.batch as u64);
                     let last = made.end.map_or(last, |end| last.min(end));
@@ -732,6 +788,11 @@ pub struct Mangling<S> {
     /// Bytes left of a packet that is never sent
     /// ([`SftpQuirks::never_answer`]).
     dropping: usize,
+    /// An answer held back, and when it goes out
+    /// ([`SftpQuirks::answer_late`]).
+    held: Option<(tokio::time::Instant, Vec<u8>)>,
+    /// Bytes of a held answer, being written ahead of the next packet.
+    sending: Vec<u8>,
 }
 
 impl<S> Mangling<S> {
@@ -741,6 +802,8 @@ impl<S> Mangling<S> {
             quirks,
             left: 0,
             dropping: 0,
+            held: None,
+            sending: Vec::new(),
         }
     }
 }
@@ -778,6 +841,36 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Mangling<S> {
             let taken = self.dropping.min(buf.len());
             self.dropping -= taken;
             return std::task::Poll::Ready(Ok(taken));
+        }
+        // An answer that goes out late is kept, whole, and written ahead of
+        // the first packet that starts once it is due.
+        if self.left == 0 && buf.len() >= 9 {
+            let length = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            let id = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]);
+            if buf.len() >= 4 + length {
+                if let Some(after) = self.quirks.take_late(id) {
+                    let due = tokio::time::Instant::now() + after;
+                    self.held = Some((due, buf[..4 + length].to_vec()));
+                    return std::task::Poll::Ready(Ok(4 + length));
+                }
+            }
+            if self
+                .held
+                .as_ref()
+                .is_some_and(|(due, _)| *due <= tokio::time::Instant::now())
+            {
+                let (_, packet) = self.held.take().unwrap();
+                self.sending = packet;
+            }
+        }
+        while self.left == 0 && !self.sending.is_empty() {
+            let this = &mut *self;
+            match std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.sending) {
+                std::task::Poll::Ready(Ok(written)) => {
+                    this.sending.drain(..written);
+                }
+                other => return other,
+            }
         }
         let starts = self.left == 0 && buf.len() >= 5;
         let mangle =

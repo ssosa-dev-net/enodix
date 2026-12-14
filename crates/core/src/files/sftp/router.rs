@@ -14,7 +14,6 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::Packet;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::Instant;
 
 /// The request ids the app's own requests use: russh-sftp counts up from 1
 /// and never reaches them.
@@ -39,18 +38,19 @@ const QUEUED: usize = 8;
 /// side has ended, so none waits for ever.
 type Waiting = Arc<Mutex<Option<HashMap<u32, oneshot::Sender<Bytes>>>>>;
 
-/// The requests sent to the device and not yet answered (#359): what the
-/// stall rule counts per request. A request is *overtaken* once the device
-/// answers one sent after it: a device answers in order, so one left
-/// behind for the stall limit while others are answered is never going to
-/// be.
+/// The requests sent to the device, in order, and how far its answers
+/// have come (#359): what the stall rule counts per call. A call that is
+/// still waiting for the stall limit after the device answered a request
+/// sent after the call began is left behind: its own request got no answer
+/// while later ones did (whatever order the device answers in).
 #[derive(Default)]
 struct Outstanding {
     /// How many requests have gone out.
     sent: u64,
-    /// By request id: its place in the order sent, and since when it has
-    /// been overtaken.
-    by_id: HashMap<u32, (u64, Option<Instant>)>,
+    /// By request id, its place in the order sent, until it is answered.
+    by_id: HashMap<u32, u64>,
+    /// The latest place (in the order sent) of a request answered so far.
+    answered: Option<u64>,
 }
 
 /// The most unanswered requests remembered: past it the oldest are
@@ -73,12 +73,12 @@ fn note_sent(outstanding: &Tracked, packet: &[u8]) {
     let mut outstanding = tracked(outstanding);
     let at = outstanding.sent;
     outstanding.sent += 1;
-    outstanding.by_id.insert(id, (at, None));
+    outstanding.by_id.insert(id, at);
     if outstanding.by_id.len() > OUTSTANDING_KEPT {
         if let Some(oldest) = outstanding
             .by_id
             .iter()
-            .min_by_key(|(_, (at, _))| *at)
+            .min_by_key(|(_, at)| **at)
             .map(|(id, _)| *id)
         {
             outstanding.by_id.remove(&oldest);
@@ -86,18 +86,11 @@ fn note_sent(outstanding: &Tracked, packet: &[u8]) {
     }
 }
 
-/// Notes the answer to `id`: every request sent before it and still
-/// unanswered is overtaken from now.
+/// Notes the answer to `id`.
 fn note_answered(outstanding: &Tracked, id: u32) {
     let mut outstanding = tracked(outstanding);
-    let Some((answered, _)) = outstanding.by_id.remove(&id) else {
-        return;
-    };
-    let now = Instant::now();
-    for (at, overtaken) in outstanding.by_id.values_mut() {
-        if *at < answered && overtaken.is_none() {
-            *overtaken = Some(now);
-        }
+    if let Some(at) = outstanding.by_id.remove(&id) {
+        outstanding.answered = Some(outstanding.answered.map_or(at, |was| was.max(at)));
     }
 }
 
@@ -156,16 +149,12 @@ impl Router {
         tracked(&self.outstanding).sent
     }
 
-    /// Since when the earliest-overtaken request sent at or after the mark
-    /// `from` ([`Self::sent`]) has waited, unanswered, while the device
-    /// answered later ones (#359); `None` when none has.
-    pub(super) fn stuck_since(&self, from: u64) -> Option<Instant> {
+    /// Whether the device has answered a request sent at or after the
+    /// mark `from` ([`Self::sent`]).
+    pub(super) fn answered_since(&self, from: u64) -> bool {
         tracked(&self.outstanding)
-            .by_id
-            .values()
-            .filter(|(at, _)| *at >= from)
-            .filter_map(|(_, overtaken)| *overtaken)
-            .min()
+            .answered
+            .is_some_and(|answered| answered >= from)
     }
 
     /// The id for the next request of the app's own.

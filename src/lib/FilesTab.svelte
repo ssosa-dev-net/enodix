@@ -1056,6 +1056,8 @@
     }
     const what = row.added.name;
     const over = offer.startsOver;
+    // A device that gives no size has a total of 0: no size is shown then.
+    const wholeSize = offer.total > 0 ? ` (${sizeText(offer.total)})` : "";
     transferQuestion = {
       kind: row.added.direction,
       title: over
@@ -1065,7 +1067,7 @@
       where: "",
       label: over ? "Send again" : "Resume",
       detail: over
-        ? `The part already there cannot be gone on from: ${over}. The whole file (${sizeText(offer.total)}) is sent again.`
+        ? `The part already there cannot be gone on from: ${over}. The whole file${wholeSize} is sent again.`
         : `The ${sizeText(offer.bytes)} already there were checked: the file's size and time are as they were when it was started, and the last ${sizeText(offer.compared)} read back from both sides were equal. Only the rest is sent again.`,
       run: () => {
         void startTransfers(async () => {
@@ -1516,7 +1518,9 @@
         <p data-files-folder-line>
           {result.kind === "sync" ? "Synchronise" : "Folder"}
           {result.name}: {folderEnded(result)} of {result.total} ended ({result.done}
-          done, {result.failed} failed, {folderLeft(result)} left)
+          done, {result.failed} failed{result.skipped > 0
+            ? `, ${result.skipped} skipped`
+            : ""}, {folderLeft(result)} left)
         </p>
         <progress max={Math.max(1, result.total)} value={folderEnded(result)}
         ></progress>
@@ -1914,6 +1918,8 @@
                   <span data-transfer-verifying>Checking on the device…</span>
                 {:else if state.kind === "done"}
                   Done, {sizeText(state.bytes)}
+                {:else if state.kind === "failed" && state.leftOut}
+                  <span data-transfer-left-out>Skipped</span>
                 {:else if state.kind === "failed"}
                   Failed
                 {:else}
@@ -1995,7 +2001,10 @@
               {/if}
             {:else if state.kind === "failed"}
               {#if !state.notEnoughSpace}
-                <p class="outcome error" data-transfer-outcome>
+                <p
+                  class="outcome {state.leftOut ? 'note' : 'error'}"
+                  data-transfer-outcome
+                >
                   <span data-transfer-reason>{state.reason}</span>
                 </p>
               {/if}

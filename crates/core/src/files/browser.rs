@@ -270,6 +270,10 @@ pub enum TransferState {
         /// For an upload whose checksum on the device differs: both
         /// values (#166).
         checksum: Option<ChecksumMismatch>,
+        /// A synchronisation's copy left out because its target changed
+        /// since the comparison (#359): not a failure, and the run's
+        /// summary counts it as left out.
+        left_out: bool,
     },
     Cancelled {
         partial: String,
@@ -329,6 +333,7 @@ impl From<&Status> for TransferState {
                     }),
                     _ => None,
                 },
+                left_out: matches!(error, TransferError::TargetChanged { .. }),
             },
             Status::Finished(Outcome::Cancelled { partial }) => Self::Cancelled {
                 partial: partial.to_string(),

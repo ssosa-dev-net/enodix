@@ -268,6 +268,53 @@ async fn deletion_waits_for_every_copy_and_is_held_when_one_fails() {
     assert!(remote.path().join("old/gone.txt").exists());
 }
 
+/// A copy left out because its target changed since the comparison holds
+/// the mirror's deletions back, as a failed one does (#359): whether it was
+/// seen at the start or just before the copy was put in place.
+#[tokio::test]
+async fn a_copy_left_out_as_changed_holds_the_deletions_back() {
+    for during in [false, true] {
+        let local = TempDir::new().unwrap();
+        let remote = TempDir::new().unwrap();
+        write_aged(&local.path().join("a.txt"), b"local a", 10);
+        write_aged(&remote.path().join("a.txt"), b"old a", 5000);
+        write_aged(&remote.path().join("extra.txt"), b"extra", 100);
+        let (server, browsers, id) = connected(remote.path()).await;
+        let plan = plan(&browsers, id, local.path(), SyncMode::Up, true).await;
+        assert_eq!(names(&plan.up), ["a.txt"]);
+        if !during {
+            fs::write(remote.path().join("a.txt"), b"edited on the device").unwrap();
+        } else {
+            server.sftp_quirks().hold_from(0);
+        }
+        let (started, _) = browsers
+            .start_sync(plan.id, false, true, false)
+            .await
+            .unwrap();
+        if during {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            fs::write(remote.path().join("a.txt"), b"edited on the device").unwrap();
+            server.sftp_quirks().release();
+        }
+        let summary = finish(&browsers, started.run).await;
+        assert_eq!(summary.skipped_count, 1, "{during}: {summary:?}");
+        assert_eq!(summary.failed_count, 0, "{during}: {summary:?}");
+        assert_eq!(summary.deleted, 0, "{during}: {summary:?}");
+        assert!(
+            summary
+                .deletes_held
+                .as_deref()
+                .is_some_and(|held| held.contains("changed since the comparison")),
+            "{during}: {summary:?}"
+        );
+        assert!(remote.path().join("extra.txt").exists(), "{during}");
+        assert_eq!(
+            fs::read(remote.path().join("a.txt")).unwrap(),
+            b"edited on the device"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_cancelled_run_deletes_nothing_and_leaves_no_parts() {
     let local = TempDir::new().unwrap();
@@ -778,6 +825,38 @@ async fn partial_files_of_unfinished_transfers_are_left_out_and_listed() {
     assert_eq!(plan.deletes[0].path, "run.cfg");
 }
 
+/// #359: a mirror does not plan to delete a folder that holds a partial
+/// file (it would not be empty), nor the folders around it; the rest of
+/// what is only on that side is still deleted.
+#[tokio::test]
+async fn a_mirror_keeps_a_folder_that_holds_a_partial_file() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    fs::create_dir_all(local.path().join("old/inner")).unwrap();
+    write_aged(
+        &local.path().join("old/inner/.image.bin.part"),
+        b"half",
+        100,
+    );
+    write_aged(&local.path().join("old/gone.txt"), b"gone", 100);
+    fs::create_dir_all(local.path().join("empty")).unwrap();
+    let (_server, browsers, id) = connected(remote.path()).await;
+
+    let plan = plan(&browsers, id, local.path(), SyncMode::Down, true).await;
+    let mut deleted: Vec<&str> = plan.deletes.iter().map(|d| d.path.as_str()).collect();
+    deleted.sort();
+    assert_eq!(deleted, ["empty", "old/gone.txt"], "{plan:?}");
+    let (started, _) = browsers
+        .start_sync(plan.id, false, true, false)
+        .await
+        .unwrap();
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!(summary.failed_count, 0, "{summary:?}");
+    assert_eq!(summary.deleted, 2, "{summary:?}");
+    assert!(local.path().join("old/inner/.image.bin.part").exists());
+    assert!(!local.path().join("old/gone.txt").exists());
+}
+
 /// #359: a device whose files are dated before 2000 has a clock that was
 /// never set: Both ways warns above the list and starts only with a yes of
 /// its own. A mirror does not decide by time and does not ask.
@@ -867,5 +946,107 @@ async fn a_target_edited_while_earlier_copies_run_is_not_overwritten() {
     assert_eq!(
         fs::read(local.path().join("b.txt")).unwrap(),
         b"edited here meanwhile"
+    );
+}
+
+/// The target is looked at again just before the copy is put in place
+/// (#359): a local file edited while its download runs is not replaced.
+#[tokio::test]
+async fn a_local_file_edited_while_its_download_runs_is_not_replaced() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    write_aged(&remote.path().join("a.txt"), b"device a", 10);
+    write_aged(&local.path().join("a.txt"), b"old a", 5000);
+    let (server, browsers, id) = connected(remote.path()).await;
+
+    let plan = plan(&browsers, id, local.path(), SyncMode::Down, false).await;
+    assert_eq!(names(&plan.down), ["a.txt"]);
+    // The copy has begun (its start check passed) and waits on the device.
+    server.sftp_quirks().hold_from(0);
+    let (started, _) = browsers
+        .start_sync(plan.id, false, false, false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fs::write(local.path().join("a.txt"), b"edited during the copy").unwrap();
+    server.sftp_quirks().release();
+
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!(summary.done, 0, "{summary:?}");
+    assert_eq!(summary.failed_count, 0, "{summary:?}");
+    assert_eq!(summary.skipped_count, 1, "{summary:?}");
+    assert!(summary.skipped[0]
+        .reason
+        .contains("changed since the comparison"));
+    assert_eq!(
+        fs::read(local.path().join("a.txt")).unwrap(),
+        b"edited during the copy"
+    );
+    let left: Vec<_> = fs::read_dir(local.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["a.txt"], "no part file is left");
+}
+
+/// The same for an upload: a device file edited while its upload runs is
+/// not replaced, and the copy sent is removed (#359).
+#[tokio::test]
+async fn a_device_file_edited_while_its_upload_runs_is_not_replaced() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    write_aged(&local.path().join("a.txt"), b"local a", 10);
+    write_aged(&remote.path().join("a.txt"), b"old a", 5000);
+    let (server, browsers, id) = connected(remote.path()).await;
+
+    let plan = plan(&browsers, id, local.path(), SyncMode::Up, false).await;
+    assert_eq!(names(&plan.up), ["a.txt"]);
+    server.sftp_quirks().hold_from(0);
+    let (started, _) = browsers
+        .start_sync(plan.id, false, false, false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fs::write(remote.path().join("a.txt"), b"edited on the device").unwrap();
+    server.sftp_quirks().release();
+
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!(summary.done, 0, "{summary:?}");
+    assert_eq!(summary.skipped_count, 1, "{summary:?}");
+    assert_eq!(
+        fs::read(remote.path().join("a.txt")).unwrap(),
+        b"edited on the device"
+    );
+    let left: Vec<_> = fs::read_dir(remote.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["a.txt"], "the copy sent is removed");
+}
+
+/// A device that gives no times in a listing, but does for one file, still
+/// has its files replaced: only the fields both looks give are compared
+/// (#359).
+#[tokio::test]
+async fn a_listing_with_fewer_attributes_than_a_stat_still_copies() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    write_aged(&local.path().join("a.txt"), b"the new local a", 10);
+    write_aged(&remote.path().join("a.txt"), b"old a", 5000);
+    let (server, browsers, id) = connected(remote.path()).await;
+    server.sftp_quirks().list_without_times();
+
+    let plan = plan(&browsers, id, local.path(), SyncMode::Up, false).await;
+    assert_eq!(names(&plan.up), ["a.txt"]);
+    let (started, _) = browsers
+        .start_sync(plan.id, false, false, false)
+        .await
+        .unwrap();
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!(summary.done, 1, "{summary:?}");
+    assert_eq!(summary.skipped_count, 0, "{summary:?}");
+    assert_eq!(
+        fs::read(remote.path().join("a.txt")).unwrap(),
+        b"the new local a"
     );
 }

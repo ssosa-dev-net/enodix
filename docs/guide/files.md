@@ -180,20 +180,27 @@ hidden files included, each with its size, time and permissions.
 
   **Partial files.** The hidden partial file a cancelled or failed transfer
   kept (`.<name>.part` here, `.<name>.part-<digits>` on the device) is never
-  copied either way nor deleted: the plan lists it as left out.
+  copied either way nor deleted: the plan lists it as left out. A mirror
+  does not delete the folder that holds one either. A hidden file of your
+  own with the same shape of name (such as `.config.part`) cannot be told
+  from one and is left out too.
 
-  **Each copy is checked as it starts.** A large synchronisation runs for a
-  while. Just before each copy starts, its target is looked at again; if it
-  changed since the comparison (you edited the local file meanwhile), it is
-  not overwritten, and the summary lists it as left out.
+  **Each copy is checked as it starts and before it is put in place.** A
+  large synchronisation runs for a while. Just before each copy starts, and
+  again just before the copied file replaces its target, the target is
+  looked at again; if it changed since the comparison (you edited the local
+  file meanwhile), it is not overwritten: the copy is removed, its row says
+  Skipped and the summary lists it as skipped. A mirror then deletes
+  nothing, as when a copy fails.
 
   **Deleting is off.** A mirror leaves files that exist only on its target
   where they are and says how many. Tick "Also list what a mirror would
   delete" to see them (both ways cannot delete); even then the dialog's
   "Yes, delete these as well" box is unticked, and the copy button only
   deletes when it is ticked ("Copy and delete"). Deleting happens last, only
-  when every copy went through (one failed or cancelled copy holds all
-  deletions back, and the summary says so), and each file only if it is
+  when every copy went through (one failed or cancelled copy, or one skipped
+  because its target changed, holds all deletions back, and the summary says
+  so), and each file only if it is
   still as it was when compared and no folder on its way has become a link (on
   this computer or the device) since; a copy is made only if the file it would
   replace is still as it was when compared; a folder is removed only when it is empty.
@@ -382,7 +389,10 @@ direction, name, progress and speed.
   and the file is put in place when it is whole, as for any transfer. A
   download that went on from a part is then hashed whole and compared with
   the device's checksum where its platform has a checksum command (the one
-  used to check uploads): a difference fails it and removes the file. A
+  used to check uploads): a difference fails it and removes the file. On a
+  host that checks uploads but has no checksum command, the finished row
+  says the resumed download was not checked whole. If the part cannot be
+  read to hash it, the transfer fails and the part is kept. A
   part that does not match (the file changed since, or the part is longer
   than the file) cannot be gone on from: the question says why and offers
   **Send again**, which removes the part and sends the whole file; the
@@ -402,7 +412,8 @@ direction, name, progress and speed.
   that keeps answering is never stalled, however long the file takes. A
   request the device never answers stalls after the same time even while
   other transfers keep bytes coming, once the device has answered requests
-  sent after it.
+  sent after it. A device may answer requests out of order: one answered
+  late, but within that time, does not stall.
 - Finished transfers stay listed while the tab is open.
 
 ### Production hosts and existing files

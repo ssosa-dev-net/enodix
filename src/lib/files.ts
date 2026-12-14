@@ -454,6 +454,9 @@ export type TransferState =
       /** For an upload whose checksum on the device differs: both values
        * (#166). */
       checksum: ChecksumMismatch | null;
+      /** A synchronisation's copy left out because its target changed
+       * since the comparison (#359): not a failure. */
+      leftOut: boolean;
     }
   | { kind: "cancelled"; partial: string; resumable: boolean };
 
@@ -598,6 +601,7 @@ export const existingLocally = (folder: string, names: string[]) =>
 export interface ResumeOffer {
   /** Where the transfer would go on from. */
   bytes: number;
+  /** The file's size (0 when the device does not give it). */
   total: number;
   /** How many bytes at the end of the part were read back from both sides
    * and found equal. */
