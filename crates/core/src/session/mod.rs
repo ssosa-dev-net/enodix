@@ -2641,6 +2641,7 @@ impl SessionManager {
                 for forward in &forward_options {
                     remote_gates.push(remote_approval::Gate {
                         workspace: origin.workspace_identity(),
+                        folder: crate::app_state::resolved_path(origin.workspace()),
                         host: origin.host().to_string(),
                         name: origin.name().to_owned(),
                         address: ssh.host.clone(),

@@ -1096,7 +1096,9 @@ forward is listed as not open, with why.
 - **Always open this forward on** *host*: from now on it opens without asking. This
   is kept in the app's data folder (`remote_forwards.json`), never in the  workspace, and covers only that forward exactly as written (both ends),
   with the addresses its service resolved to, of that host of that workspace
-  at that address and port.
+  open from that folder, at that address and port. A copy of the workspace
+  in another folder (the same id, a colleague's handed over, say) asks
+  again.
 
 Connecting without it also holds for the tab until it is closed. A host with
 several remote forwards asks about each in turn. Each new question takes no

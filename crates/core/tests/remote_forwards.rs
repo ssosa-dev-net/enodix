@@ -464,6 +464,82 @@ async fn always_open_is_remembered_for_that_forward_of_that_host() {
     assert_eq!(question.to_port, 9999);
 }
 
+#[tokio::test]
+async fn always_open_covers_the_folder_it_was_said_in_not_a_copy_of_the_workspace() {
+    // A copy of the files (the same `_workspace.yaml` id, the same host ids
+    // and address) in another folder, a colleague's handed over, say: the
+    // forwards approved "always" in the first ask again there, of each
+    // kind (#126 remote, #98 local and dynamic).
+    let server = TestSshServer::start().await;
+    let service = TcpService::echo("local service").await;
+    let forwards = format!(
+        "  back: R 8080:{}\n  gui: L 0:127.0.0.1:{}\n  proxy: D 0\n",
+        service.port(),
+        service.port()
+    );
+    let lab = lab_with(&server, &forwards);
+    let identity = std::fs::read_to_string(lab.workspace.root().join("_workspace.yaml")).unwrap();
+    let copy = Lab::new(&[
+        ("_workspace.yaml", identity),
+        (
+            "r1.yaml",
+            host(&server, "frr", &format!("forwards:\n{forwards}")),
+        ),
+    ]);
+    assert_eq!(copy.workspace.id(), lab.workspace.id());
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+
+    // Approved always, each in turn, in the first folder.
+    let (id, mut events) = open_host(&manager, &lab);
+    let mut asked = vec![remote_question(&mut events).await];
+    for _ in 1..3 {
+        manager
+            .decide_remote_forward(id, RemoteForwardDecision::AlwaysOpen)
+            .unwrap();
+        asked.push(next_question(&mut events).await);
+    }
+    manager
+        .decide_remote_forward(id, RemoteForwardDecision::AlwaysOpen)
+        .unwrap();
+    logged_in(&mut events).await;
+    let mut names: Vec<String> = asked.iter().map(|q| q.forward.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["back", "gui", "proxy"]);
+
+    // There again: none asks.
+    let (_id, mut events) = open_host(&manager, &lab);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    logged_in(&mut events).await;
+
+    // The copy asks about each again.
+    let (id, mut events) = open_host(&manager, &copy);
+    let mut asked = vec![remote_question(&mut events).await.forward];
+    for _ in 1..3 {
+        manager
+            .decide_remote_forward(id, RemoteForwardDecision::DoNotOpen)
+            .unwrap();
+        asked.push(next_question(&mut events).await.forward);
+    }
+    asked.sort();
+    assert_eq!(asked, ["back", "gui", "proxy"]);
+
+    // An approval kept before the folder was part of it (no folder) covers
+    // no folder: the first asks once again too.
+    let file = data.path().join("remote_forwards.json");
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(kept.contains("\"folder\""), "{kept}");
+    let old: String = kept
+        .lines()
+        .filter(|line| !line.contains("\"folder\""))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&file, old).unwrap();
+    let again = manager_in(data.path());
+    let (_id, mut events) = open_host(&again, &lab);
+    remote_question(&mut events).await;
+}
+
 /// Asserts that nothing more happens for a moment: the session still
 /// waits for an answer, and nothing reached the device.
 async fn still_asking(server: &TestSshServer, events: &mut SessionEvents) {
