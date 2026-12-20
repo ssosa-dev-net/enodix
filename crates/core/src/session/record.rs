@@ -209,6 +209,15 @@ impl SessionRecords {
         self.lock().get(&session).cloned()
     }
 
+    /// Every session's record, by session id (#161: the sessions a script
+    /// may be offered).
+    pub fn all(&self) -> Vec<(SessionId, SessionRecord)> {
+        self.lock()
+            .iter()
+            .map(|(session, record)| (*session, record.clone()))
+            .collect()
+    }
+
     /// Gives `copy` the record of `original` (a duplicate shows what it
     /// showed); whether `original` had one.
     pub fn copy(&self, original: SessionId, copy: SessionId) -> bool {

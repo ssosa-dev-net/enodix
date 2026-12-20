@@ -43,12 +43,15 @@ use super::{
     CredentialProfile, CredentialStore, ProfileAuth, SecretValue, StoreContents, StoreError,
     VaultError, VaultStatus,
 };
+use crate::script_sessions::{GrantedSession, ScriptError, ScriptSessions, Sent, Shown};
+use crate::session::SessionId;
 use crate::workspace::HostId;
 
 /// The longest request line the agent reads (names and scopes are short).
 const MAX_REQUEST: u64 = 64 * 1024;
-/// The longest answer line a client reads.
-const MAX_ANSWER: u64 = 1024 * 1024;
+/// The longest answer line a client reads: what a session showed
+/// ([`crate::script_sessions::READ_LIMIT`]) with room for its escapes.
+const MAX_ANSWER: u64 = 8 * 1024 * 1024;
 /// The version of what the binary prints ([`HostCredentials`],
 /// [`NamedSecret`]).
 const OUTPUT_FORMAT: u32 = 1;
@@ -125,6 +128,14 @@ pub enum AgentError {
     /// The agent answered something this build does not understand.
     #[error("the credential agent answered something unexpected: {0}")]
     Protocol(String),
+    /// The app refused a script's request for its live sessions (#161):
+    /// why, as far as the asker may know.
+    #[error("{0}")]
+    Refused(String),
+    /// What a script waited for in a live session did not show in time
+    /// (#161).
+    #[error("{0}")]
+    TimedOut(String),
 }
 
 impl From<io::Error> for AgentError {
@@ -156,6 +167,37 @@ enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approval: Option<String>,
     },
+    /// A script's live sessions (#161): always with the run's token.
+    Session {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        call: SessionCall,
+    },
+}
+
+/// What a script asks of its live sessions (#161).
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "call", rename_all = "snake_case")]
+enum SessionCall {
+    List,
+    Ask {
+        #[serde(default)]
+        hosts: Vec<String>,
+    },
+    Send {
+        session: u64,
+        text: String,
+        enter: bool,
+    },
+    Read {
+        session: u64,
+    },
+    Expect {
+        session: u64,
+        pattern: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -183,6 +225,22 @@ enum Answer {
     },
     /// The asker may not have it ([`AgentAccess`]).
     Refused {
+        message: String,
+    },
+    /// A script's sessions (#161).
+    Sessions {
+        sessions: Vec<GrantedSession>,
+    },
+    Sent {
+        lines: usize,
+    },
+    Shown {
+        text: String,
+        #[serde(default)]
+        dropped: bool,
+    },
+    /// A script's expect did not see its pattern in time.
+    TimedOut {
         message: String,
     },
     Failed {
@@ -252,6 +310,11 @@ fn answer(
             token,
             approval,
         } => (AgentRequestKind::Secret, scope, name, token, approval),
+        Request::Session { .. } => {
+            return Answer::Failed {
+                message: "a session request is answered apart".into(),
+            }
+        }
     };
     let token = token.map(AgentToken::from_text);
     let approval = approval.map(AgentApproval::from_text);
@@ -295,6 +358,79 @@ fn answer(
     answer
 }
 
+/// What the agent answers a script's `call` for its live sessions (#161),
+/// asked with `token` by `asker`: only a process of a running job showing
+/// that job's token is answered ([`AgentAccess::script_run`]).
+async fn answer_session(
+    sessions: Option<&ScriptSessions>,
+    access: &AgentAccess,
+    asker: &Asker,
+    token: Option<String>,
+    call: SessionCall,
+) -> Answer {
+    let token = token.map(AgentToken::from_text);
+    let run = match access.script_run(asker, token.as_ref()) {
+        Ok(run) => run,
+        Err(message) => return Answer::Refused { message },
+    };
+    let Some(sessions) = sessions else {
+        return Answer::Refused {
+            message: "this app offers no live sessions to scripts".into(),
+        };
+    };
+    let refused = |error: ScriptError| Answer::Refused {
+        message: error.to_string(),
+    };
+    let shown = |shown: crate::script_sessions::Shown| Answer::Shown {
+        text: shown.text,
+        dropped: shown.dropped,
+    };
+    match call {
+        SessionCall::List => Answer::Sessions {
+            sessions: sessions.list(&run),
+        },
+        SessionCall::Ask { hosts } => match sessions.ask(&run, &hosts).await {
+            Ok(granted) => Answer::Sessions { sessions: granted },
+            Err(error) => refused(error),
+        },
+        SessionCall::Send {
+            session,
+            mut text,
+            enter,
+        } => {
+            let sent = sessions.send(&run, SessionId(session), &text, enter).await;
+            text.zeroize();
+            match sent {
+                Ok(sent) => Answer::Sent { lines: sent.lines },
+                Err(error) => refused(error),
+            }
+        }
+        SessionCall::Read { session } => match sessions.read(&run, SessionId(session)).await {
+            Ok(text) => shown(text),
+            Err(error) => refused(error),
+        },
+        SessionCall::Expect {
+            session,
+            pattern,
+            timeout_ms,
+        } => match sessions
+            .expect(
+                &run,
+                SessionId(session),
+                &pattern,
+                timeout_ms.map(std::time::Duration::from_millis),
+            )
+            .await
+        {
+            Ok(text) => shown(text),
+            Err(error @ ScriptError::TimedOut { .. }) => Answer::TimedOut {
+                message: error.to_string(),
+            },
+            Err(error) => refused(error),
+        },
+    }
+}
+
 /// The running agent. Dropping it stops listening (connections being
 /// answered end with it).
 pub struct AgentServer {
@@ -320,6 +456,27 @@ impl AgentServer {
         store: Arc<dyn CredentialStore>,
         access: Arc<AgentAccess>,
     ) -> Result<Self, AgentError> {
+        Self::start_serving(endpoint, store, access, None)
+    }
+
+    /// [`Self::start`], also offering scripts the app's live sessions
+    /// (#161) through `sessions`: to a running job's processes showing its
+    /// token, and only those the user grants.
+    pub fn start_with_sessions(
+        endpoint: AgentEndpoint,
+        store: Arc<dyn CredentialStore>,
+        access: Arc<AgentAccess>,
+        sessions: ScriptSessions,
+    ) -> Result<Self, AgentError> {
+        Self::start_serving(endpoint, store, access, Some(sessions))
+    }
+
+    fn start_serving(
+        endpoint: AgentEndpoint,
+        store: Arc<dyn CredentialStore>,
+        access: Arc<AgentAccess>,
+        sessions: Option<ScriptSessions>,
+    ) -> Result<Self, AgentError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -330,7 +487,7 @@ impl AgentServer {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let thread = std::thread::Builder::new()
             .name("credential agent".into())
-            .spawn(move || runtime.block_on(listener.serve(store, access, stopped)))?;
+            .spawn(move || runtime.block_on(listener.serve(store, access, sessions, stopped)))?;
         Ok(Self {
             endpoint,
             stop: Some(stop),
@@ -359,6 +516,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite>(
     stream: S,
     store: Arc<dyn CredentialStore>,
     access: Arc<AgentAccess>,
+    sessions: Option<ScriptSessions>,
     asker: Arc<Asker>,
 ) {
     let (reader, mut writer) = tokio::io::split(stream);
@@ -375,10 +533,18 @@ async fn serve_connection<S: AsyncRead + AsyncWrite>(
             Ok(_) => {}
         }
         let too_long = !line.ends_with(b"\n");
-        let mut answer = match serde_json::from_slice::<Request>(&line) {
+        let request = serde_json::from_slice::<Request>(&line);
+        // A script's line may be a secret it types.
+        line.zeroize();
+        let mut answer = match request {
             _ if too_long => Answer::Failed {
                 message: "the request is too long".into(),
             },
+            // A script's sessions (#161): its own tasks, never the store's
+            // threads; an expect may wait a while.
+            Ok(Request::Session { token, call }) => {
+                answer_session(sessions.as_ref(), &access, &asker, token, call).await
+            }
             // The store may be slow (the keychain, a vault being unlocked):
             // other connections go on meanwhile.
             Ok(request) => {
@@ -601,6 +767,7 @@ mod listener {
 
     use super::{
         peer, security, serve_connection, AgentAccess, AgentEndpoint, AgentError, CredentialStore,
+        ScriptSessions,
     };
 
     pub struct Listener {
@@ -632,6 +799,7 @@ mod listener {
             mut self,
             store: Arc<dyn CredentialStore>,
             access: Arc<AgentAccess>,
+            sessions: Option<ScriptSessions>,
             mut stop: oneshot::Receiver<()>,
         ) {
             loop {
@@ -650,7 +818,7 @@ mod listener {
                         if connected.is_ok() {
                             use std::os::windows::io::AsRawHandle;
                             let asker = Arc::new(peer::of_pipe(client.as_raw_handle()));
-                            tokio::spawn(serve_connection(client, store.clone(), access.clone(), asker));
+                            tokio::spawn(serve_connection(client, store.clone(), access.clone(), sessions.clone(), asker));
                         }
                     }
                 }
@@ -686,7 +854,10 @@ mod listener {
     use tokio::net::UnixListener;
     use tokio::sync::oneshot;
 
-    use super::{peer, serve_connection, AgentAccess, AgentEndpoint, AgentError, CredentialStore};
+    use super::{
+        peer, serve_connection, AgentAccess, AgentEndpoint, AgentError, CredentialStore,
+        ScriptSessions,
+    };
 
     pub struct Listener {
         path: PathBuf,
@@ -736,6 +907,7 @@ mod listener {
             self,
             store: Arc<dyn CredentialStore>,
             access: Arc<AgentAccess>,
+            sessions: Option<ScriptSessions>,
             mut stop: oneshot::Receiver<()>,
         ) {
             loop {
@@ -753,7 +925,7 @@ mod listener {
                         if credentials.uid() == self.owner {
                             let process = credentials.pid().and_then(|pid| u32::try_from(pid).ok());
                             let asker = Arc::new(peer::of_process(process));
-                            tokio::spawn(serve_connection(stream, store.clone(), access.clone(), asker));
+                            tokio::spawn(serve_connection(stream, store.clone(), access.clone(), sessions.clone(), asker));
                         }
                     }
                 }
@@ -1044,6 +1216,126 @@ impl AgentStore {
     }
 }
 
+/// A script's end of its live sessions (#161): asks the running app, with
+/// the run's token ([`AgentToken::from_environment`] in a job's process),
+/// for the sessions the user granted it and drives them. Every call waits
+/// for its answer; one that the app refuses says why in
+/// [`AgentError::Refused`].
+pub struct AgentSessions {
+    token: Option<AgentToken>,
+    connection: Mutex<Connection>,
+}
+
+impl fmt::Debug for AgentSessions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentSessions").finish_non_exhaustive()
+    }
+}
+
+impl AgentSessions {
+    /// Connects to the agent at `endpoint`, asking with this process's
+    /// token; `None` if no agent listens there.
+    pub fn connect(endpoint: &AgentEndpoint) -> Result<Option<Self>, AgentError> {
+        Self::connect_with(endpoint, AgentToken::from_environment())
+    }
+
+    /// Connects to the agent at `endpoint`, asking with `token`.
+    pub fn connect_with(
+        endpoint: &AgentEndpoint,
+        token: Option<AgentToken>,
+    ) -> Result<Option<Self>, AgentError> {
+        Ok(Connection::open(endpoint)?.map(|connection| Self {
+            token,
+            connection: Mutex::new(connection),
+        }))
+    }
+
+    fn call(&self, call: SessionCall) -> Result<Answer, AgentError> {
+        let request = Request::Session {
+            token: self.token.as_ref().map(|token| token.as_str().to_string()),
+            call,
+        };
+        let answer = self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ask(&request);
+        if let Request::Session {
+            call: SessionCall::Send { mut text, .. },
+            ..
+        } = request
+        {
+            text.zeroize();
+        }
+        match answer? {
+            Answer::Refused { message } => Err(AgentError::Refused(message)),
+            Answer::TimedOut { message } => Err(AgentError::TimedOut(message)),
+            Answer::Failed { message } => Err(AgentError::Io(message)),
+            answer => Ok(answer),
+        }
+    }
+
+    fn sessions(&self, call: SessionCall) -> Result<Vec<GrantedSession>, AgentError> {
+        match self.call(call)? {
+            Answer::Sessions { sessions } => Ok(sessions),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn shown(&self, call: SessionCall) -> Result<Shown, AgentError> {
+        match self.call(call)? {
+            Answer::Shown { text, dropped } => Ok(Shown { text, dropped }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// The sessions this run was granted, ended ones with why.
+    pub fn list(&self) -> Result<Vec<GrantedSession>, AgentError> {
+        self.sessions(SessionCall::List)
+    }
+
+    /// Asks the user to let this run drive the open sessions of `hosts`
+    /// (none: any of its workspace's): the sessions granted.
+    pub fn ask(&self, hosts: &[String]) -> Result<Vec<GrantedSession>, AgentError> {
+        self.sessions(SessionCall::Ask {
+            hosts: hosts.to_vec(),
+        })
+    }
+
+    /// Sends `text` into `session`, each line followed by Enter (the last
+    /// too if `enter`): see [`ScriptSessions::send`].
+    pub fn send(&self, session: u64, text: &str, enter: bool) -> Result<Sent, AgentError> {
+        match self.call(SessionCall::Send {
+            session,
+            text: text.to_string(),
+            enter,
+        })? {
+            Answer::Sent { lines } => Ok(Sent { lines }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// What `session` showed since the last read, without waiting.
+    pub fn read(&self, session: u64) -> Result<Shown, AgentError> {
+        self.shown(SessionCall::Read { session })
+    }
+
+    /// Waits for `pattern` in what `session` shows, at most `timeout`: see
+    /// [`ScriptSessions::expect`].
+    pub fn expect(
+        &self,
+        session: u64,
+        pattern: &str,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Shown, AgentError> {
+        self.shown(SessionCall::Expect {
+            session,
+            pattern: pattern.to_string(),
+            timeout_ms: timeout.map(|timeout| timeout.as_millis() as u64),
+        })
+    }
+}
+
 /// An answer of the wrong kind, as a store error.
 fn mismatch(answer: &Answer) -> StoreError {
     StoreError(unexpected(answer).to_string())
@@ -1057,6 +1349,10 @@ fn unexpected(answer: &Answer) -> AgentError {
         Answer::Locked { .. } => "locked",
         Answer::Refused { .. } => "refused",
         Answer::Failed { .. } => "failed",
+        Answer::Sessions { .. } => "sessions",
+        Answer::Sent { .. } => "sent",
+        Answer::Shown { .. } => "shown",
+        Answer::TimedOut { .. } => "timed out",
     };
     AgentError::Protocol(format!("a {kind} answer"))
 }

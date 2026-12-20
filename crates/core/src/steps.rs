@@ -703,7 +703,7 @@ pub(crate) fn prompt_end(prompt: Option<&str>) -> Result<(String, Regex), String
 /// Ctrl-U, `reload` runs `reload`). Refused, never shown with marks: a
 /// stepped snippet is a script, and needs none. Line breaks are not counted
 /// here (a line is cut at its first one).
-fn holds_controls(text: &str) -> Option<String> {
+pub(crate) fn holds_controls(text: &str) -> Option<String> {
     let found = control_characters(text, true);
     if found.is_empty() {
         return None;
@@ -812,7 +812,7 @@ impl Pattern {
     }
 
     /// Where it first shows in `text`: the start and end of the match.
-    fn find(&self, text: &str) -> Option<(usize, usize)> {
+    pub(crate) fn find(&self, text: &str) -> Option<(usize, usize)> {
         self.regex
             .find(text)
             .map(|found| (found.start(), found.end()))
@@ -1725,7 +1725,8 @@ impl StepRuns {
         origin: InputOrigin,
         paste: Option<u64>,
     ) -> Vec<SessionId> {
-        if origin == InputOrigin::Reply {
+        // A script's own input (#161) is never the user's: it stops nothing.
+        if matches!(origin, InputOrigin::Reply | InputOrigin::Script) {
             return targets;
         }
         let pasted = matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste);

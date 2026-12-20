@@ -33,6 +33,8 @@ struct Shared {
 struct State {
     pending: Vec<u8>,
     closed: bool,
+    /// Output was dropped untaken since [`OutputWatch::take_dropped`].
+    dropped: bool,
 }
 
 impl Shared {
@@ -67,6 +69,12 @@ impl OutputWatch {
     /// What was read since the last call, if anything, without waiting.
     pub fn take_now(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.shared.lock().pending)
+    }
+
+    /// Whether output was dropped untaken (more than [`WATCH_LIMIT`]
+    /// behind) since the last call (#161: a script is told it missed some).
+    pub fn take_dropped(&mut self) -> bool {
+        std::mem::take(&mut self.shared.lock().dropped)
     }
 
     /// Whether the connection has ended and everything read before was
@@ -155,6 +163,7 @@ impl Watchers {
                 let over = state.pending.len().saturating_sub(WATCH_LIMIT);
                 if over > 0 {
                     state.pending.drain(..over);
+                    state.dropped = true;
                 }
             }
             shared.changed.notify_one();

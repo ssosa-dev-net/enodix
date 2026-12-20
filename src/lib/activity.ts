@@ -4,7 +4,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
-export type ActivityKind = "run" | "steps" | "paste" | "log";
+export type ActivityKind = "run" | "steps" | "paste" | "script" | "log";
 
 /** Who did something: the operating system account the app ran as, the
  * computer and the app's version. */
@@ -46,6 +46,7 @@ export const KIND_NAMES: Record<ActivityKind, string> = {
   run: "Job run",
   steps: "Steps",
   paste: "Paste",
+  script: "Script in a session",
   log: "Session log",
 };
 

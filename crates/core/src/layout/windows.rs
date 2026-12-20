@@ -50,6 +50,12 @@ pub enum InputOrigin {
     Reply,
     /// Mouse reports: its own session only.
     Mouse,
+    /// A line a script sends into a session it was granted (#161): that
+    /// session only, never the group's, through the paste's gates
+    /// ([`crate::script_sessions::ScriptSessions::send`]). Never from a
+    /// window: a window cannot name it.
+    #[serde(skip_deserializing)]
+    Script,
 }
 
 /// Why a group paste was called off (#123): nothing of it was sent.

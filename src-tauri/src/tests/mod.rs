@@ -18,6 +18,7 @@ mod layouts;
 mod paste;
 mod retention;
 mod schedules;
+mod scripts;
 mod sessions;
 mod sftp;
 mod test_run;

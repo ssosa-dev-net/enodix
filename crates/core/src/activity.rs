@@ -9,11 +9,14 @@
 //! - a **snippet's steps** run on one session ([`crate::steps::StepRuns`]);
 //! - a **paste the user confirmed** into one session or several, the
 //!   multi-send group's included ([`crate::paste::PasteGate::approve_noted`]).
+//! - what a **script in a live session** did (#161): the sessions the user
+//!   let it drive, and each send's line count and digest
+//!   ([`crate::script_sessions::ScriptSessions`]).
 //!
-//! A fourth is not something sent: a **session log that could not be
+//! One more is not something sent: a **session log that could not be
 //! closed** (#363), so that a log cut short is not taken for a whole one.
 //!
-//! The last three are appended here, one JSON line each, to a file per local
+//! The others are appended here, one JSON line each, to a file per local
 //! day under the jobs folder (`.activity/YYYY-MM-DD.jsonl`, beside the
 //! runs, so it moves with them and a user deletes the lot together). Only
 //! what the app did is written, never the text sent: a snippet's name and
@@ -48,6 +51,9 @@ pub enum ActivityKind {
     Steps,
     /// A paste the user confirmed, into one session or several.
     Paste,
+    /// What a script the app ran did with a live session (#161): sessions
+    /// the user let it drive, lines it sent.
+    Script,
     /// A session log that could not be closed: the disk or share did not
     /// finish writing it in time, or closing it failed (#363). The file
     /// may be missing its end.
@@ -180,6 +186,51 @@ impl ActivityLog {
                 n => format!("{} to {n} sessions", paste_text(lines)),
             },
             hosts: sessions.to_vec(),
+            outcome: None,
+            digest,
+            workspace: None,
+            run: None,
+        })
+    }
+
+    /// Keeps that the user let the script `job` drive the sessions named
+    /// `sessions` (#161).
+    pub fn script_granted(&self, job: &str, sessions: &[String]) -> Result<(), ActivityError> {
+        self.keep(&ActivityEntry {
+            at: now(),
+            kind: ActivityKind::Script,
+            operator: Some(Operator::here(&self.app_version)),
+            what: format!("script {job} may drive {}", sessions_text(sessions.len())),
+            hosts: sessions.to_vec(),
+            outcome: None,
+            digest: None,
+            workspace: None,
+            run: None,
+        })
+    }
+
+    /// Keeps that the script `job` sent `lines` into the session named
+    /// `session` (#161): the line count and a keyed digest of the lines,
+    /// as for a paste ([`Self::paste_confirmed`]), never the text.
+    pub fn script_sent(
+        &self,
+        job: &str,
+        lines: &[String],
+        session: &str,
+    ) -> Result<(), ActivityError> {
+        let digest = self.keyed_digest(lines);
+        self.keep(&ActivityEntry {
+            at: now(),
+            kind: ActivityKind::Script,
+            operator: Some(Operator::here(&self.app_version)),
+            what: format!(
+                "script {job} sent {}",
+                match lines.len() {
+                    1 => "1 line".to_string(),
+                    n => format!("{n} lines"),
+                }
+            ),
+            hosts: vec![session.to_string()],
             outcome: None,
             digest,
             workspace: None,
@@ -360,6 +411,13 @@ pub fn steps_text(snippet: &str, steps: usize) -> String {
     match steps {
         0 | 1 => format!("{name}, step 1"),
         n => format!("{name}, steps 1 to {n}"),
+    }
+}
+
+fn sessions_text(sessions: usize) -> String {
+    match sessions {
+        1 => "1 session".to_string(),
+        n => format!("{n} sessions"),
     }
 }
 
