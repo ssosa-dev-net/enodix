@@ -120,6 +120,7 @@ pub mod schedule;
 pub mod scp;
 pub mod serial;
 pub mod sftp;
+pub mod sftp_device;
 pub mod ssh_client;
 pub mod tcp;
 pub mod telnet;

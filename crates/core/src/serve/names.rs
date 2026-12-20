@@ -14,7 +14,9 @@
 //!   (a link or junction), and held open without letting it be renamed or
 //!   deleted until the file is opened; the file is opened the same way,
 //!   and the final path of every handle (`GetFinalPathNameByHandleW`) must
-//!   be inside the folder;
+//!   be inside the folder, and end in the name asked for but for case
+//!   (`same_name`): a name is checked as text, and an 8.3 short name
+//!   (`R1CFG~1.ENO`) would otherwise open a file whose own name is refused;
 //! - on Unix each folder is opened from the one before (`openat`) with
 //!   `O_NOFOLLOW`, and so is the file, so no part can be a symbolic link.
 //!
@@ -25,15 +27,20 @@
 //! run that was killed is only listed when a server starts, never
 //! removed: a file of the user's may have the same ending.
 //!
+//! The SFTP server also looks at a name ([`look`]) and lists a folder
+//! ([`list`]) the same way: through held folders, never a link, and only
+//! the plain files and folders whose names it would serve.
+//!
 //! The git store (#358) writes into a repository others may commit to with
 //! the same helpers: [`open_folder_creating`], [`read_plain_file`] and
 //! [`replace_file`].
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use crate::platform::invisible;
 
@@ -170,6 +177,79 @@ pub(crate) fn open_for_reading(root: &Path, name: &str) -> Result<(File, u64), N
     Ok((file, metadata.len()))
 }
 
+/// What a name of the served folder is, looked at without following a link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Look {
+    pub(crate) folder: bool,
+    pub(crate) size: u64,
+    pub(crate) modified: Option<SystemTime>,
+}
+
+impl Look {
+    fn of(metadata: &fs::Metadata) -> Self {
+        Self {
+            folder: metadata.is_dir(),
+            size: if metadata.is_dir() { 0 } else { metadata.len() },
+            modified: metadata.modified().ok(),
+        }
+    }
+}
+
+/// What `name` of the folder `root` (canonical) is: a plain file or a
+/// folder (`None`: the folder itself). A link or junction anywhere on the
+/// way is refused, and so is anything else (a pipe, a device).
+pub(crate) fn look(root: &Path, name: Option<&str>) -> Result<Look, NameRefusal> {
+    let Some(name) = name else {
+        let folder = platform::open_folder(root, &[], false)?;
+        return folder.metadata().map(|metadata| Look::of(&metadata));
+    };
+    let parts = parts(name)?;
+    let (last, folders) = parts.split_last().ok_or(NameRefusal::Invalid("empty"))?;
+    let folder = platform::open_folder(root, folders, false)?;
+    platform::look(root, &folder, last)
+}
+
+/// A folder's plain files and folders, by name.
+pub(crate) struct Listing {
+    pub(crate) entries: Vec<(String, Look)>,
+    /// More were there than asked for.
+    pub(crate) cut: bool,
+}
+
+/// The plain files and folders of the folder `name` of `root` (canonical;
+/// `None`: the folder itself), sorted by name, at most `most`. Links,
+/// junctions, anything but a plain file or folder, and names the server
+/// would not serve (`listable`) are left out.
+pub(crate) fn list(root: &Path, name: Option<&str>, most: usize) -> Result<Listing, NameRefusal> {
+    let parts = match name {
+        Some(name) => parts(name)?,
+        None => Vec::new(),
+    };
+    let folder = platform::open_folder(root, &parts, false)?;
+    let (mut entries, cut) = platform::list(&folder, most).map_err(NameRefusal::of)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Listing { entries, cut })
+}
+
+/// Whether a name found in a folder is one the server would serve.
+fn listable(name: &str) -> bool {
+    name.len() <= MAX_NAME
+        && crate::names::plain_file_name(name).is_ok()
+        && !name.to_ascii_lowercase().ends_with(PARTIAL_SUFFIX)
+}
+
+/// Whether the file or folder opened as `asked` is the one of that name:
+/// its own name (`real`, as the system has it once opened) is `asked` but
+/// for case, and is no less fit to serve. Windows also opens a file by its
+/// 8.3 short name (`R1CFG~1.ENO` for `r1.cfg.enodix-partial`, `LEADIN~1.TXT`
+/// for ` leading.txt`) and folds some characters to others when it ignores
+/// case (a dotless `ı` to `I`), so a name that passes the names rule can
+/// open a file whose own name would not.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn same_name(real: &str, asked: &str) -> bool {
+    real.to_uppercase() == asked.to_uppercase() && (listable(real) || !listable(asked))
+}
+
 /// The partial uploads this server is writing now, each with its folder
 /// held: what the app removes when it quits ([`Partials::remove_all`]),
 /// through those folders, whatever the transfers are doing. Nothing else
@@ -268,6 +348,17 @@ impl Upload {
     pub(crate) fn write(&mut self, data: &[u8]) -> io::Result<()> {
         match self.file.as_mut() {
             Some(file) => file.write_all(data),
+            None => Err(io::Error::other("the upload is closed")),
+        }
+    }
+
+    /// Writes `data` at `offset` (SFTP: a client may write out of order).
+    pub(crate) fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        match self.file.as_mut() {
+            Some(file) => {
+                file.seek(SeekFrom::Start(offset))?;
+                file.write_all(data)
+            }
             None => Err(io::Error::other("the upload is closed")),
         }
     }
@@ -461,23 +552,30 @@ mod platform {
     use windows_sys::Win32::Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, VOLUME_NAME_DOS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, VOLUME_NAME_DOS,
     };
 
-    use super::NameRefusal;
+    use super::{Look, NameRefusal};
 
     /// A folder below the served one, and every folder on the way held
     /// open: none can be renamed, deleted or swapped for a junction while
     /// it is.
     pub(super) struct Folder {
         path: PathBuf,
-        _held: Vec<File>,
+        held: Vec<File>,
     }
 
     impl Folder {
         pub(super) fn path(&self) -> &Path {
             &self.path
+        }
+
+        pub(super) fn metadata(&self) -> Result<Metadata, NameRefusal> {
+            match self.held.last() {
+                Some(folder) => folder.metadata().map_err(NameRefusal::of),
+                None => Err(NameRefusal::NotFound),
+            }
         }
     }
 
@@ -518,6 +616,24 @@ mod platform {
         }
     }
 
+    /// `file`, opened as `asked`, has that name itself (`super::same_name`),
+    /// not only as its 8.3 short name or a case folded alike: asked of the
+    /// handle, so nothing can be swapped in between.
+    fn check_named(file: &File, asked: &str) -> Result<(), NameRefusal> {
+        let real = final_path(file).map_err(NameRefusal::of)?;
+        let real = real
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if super::same_name(&real, asked) {
+            Ok(())
+        } else {
+            Err(NameRefusal::Invalid(
+                "not the file's own name (a short 8.3 name, say)",
+            ))
+        }
+    }
+
     fn open_dir(path: &Path) -> Result<File, NameRefusal> {
         let dir = OpenOptions::new()
             .read(true)
@@ -554,12 +670,65 @@ mod platform {
                     Err(error) => return Err(NameRefusal::of(error)),
                 }
             }
-            held.push(open_dir(&path)?);
+            let dir = open_dir(&path)?;
+            check_named(&dir, folder)?;
+            held.push(dir);
         }
         if let Some(last) = held.last() {
             check_inside(root, last)?;
         }
-        Ok(Folder { path, _held: held })
+        Ok(Folder { path, held })
+    }
+
+    /// What `name` of `folder` is, opened as itself (never followed), for
+    /// its attributes only, and inside `root`.
+    pub(super) fn look(root: &Path, folder: &Folder, name: &str) -> Result<Look, NameRefusal> {
+        let opened = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(folder.path.join(name))
+            .map_err(NameRefusal::of)?;
+        let metadata = opened.metadata().map_err(NameRefusal::of)?;
+        if is_reparse_point(&metadata) {
+            return Err(NameRefusal::Link);
+        }
+        check_inside(root, &opened)?;
+        check_named(&opened, name)?;
+        if !metadata.is_file() && !metadata.is_dir() {
+            return Err(NameRefusal::NotAFile);
+        }
+        Ok(Look::of(&metadata))
+    }
+
+    /// The plain files and folders of `folder` (held open: its path still
+    /// names it), at most `most`; whether there were more.
+    pub(super) fn list(folder: &Folder, most: usize) -> io::Result<(Vec<(String, Look)>, bool)> {
+        let mut found = Vec::new();
+        for (looked, entry) in std::fs::read_dir(&folder.path)?.enumerate() {
+            if looked >= super::MAX_CLEANING_ENTRIES {
+                return Ok((found, true));
+            }
+            let Ok(entry) = entry else { continue };
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            // From the listing itself: a link is not followed.
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if is_reparse_point(&metadata)
+                || !(metadata.is_file() || metadata.is_dir())
+                || !super::listable(&name)
+            {
+                continue;
+            }
+            if found.len() >= most {
+                return Ok((found, true));
+            }
+            found.push((name, Look::of(&metadata)));
+        }
+        Ok((found, false))
     }
 
     pub(super) fn open_file(root: &Path, folder: &Folder, name: &str) -> Result<File, NameRefusal> {
@@ -574,6 +743,7 @@ mod platform {
             return Err(NameRefusal::Link);
         }
         check_inside(root, &file)?;
+        check_named(&file, name)?;
         Ok(file)
     }
 
@@ -635,14 +805,15 @@ mod platform {
 
 #[cfg(unix)]
 mod platform {
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
     use std::fs::{File, Metadata};
     use std::io;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, UNIX_EPOCH};
 
-    use super::NameRefusal;
+    use super::{Look, NameRefusal};
 
     /// A folder below the served one, opened from the one before it,
     /// never through a link.
@@ -655,6 +826,115 @@ mod platform {
         pub(super) fn path(&self) -> &Path {
             &self.path
         }
+
+        pub(super) fn metadata(&self) -> Result<Metadata, NameRefusal> {
+            self.dir.metadata().map_err(NameRefusal::of)
+        }
+    }
+
+    /// `name` of `dir` as `fstatat` gives it, not following a link.
+    fn stat_at(dir: &File, name: &CStr) -> io::Result<libc::stat> {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid descriptor, a NUL-ended name and a stat buffer.
+        let result = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(stat)
+    }
+
+    /// A plain file's or folder's look; `None` for anything else.
+    fn look_of(stat: &libc::stat) -> Option<Look> {
+        let kind = stat.st_mode & libc::S_IFMT;
+        if kind != libc::S_IFREG && kind != libc::S_IFDIR {
+            return None;
+        }
+        let folder = kind == libc::S_IFDIR;
+        Some(Look {
+            folder,
+            size: if folder {
+                0
+            } else {
+                stat.st_size.max(0) as u64
+            },
+            modified: u64::try_from(stat.st_mtime)
+                .ok()
+                .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds)),
+        })
+    }
+
+    pub(super) fn look(_root: &Path, folder: &Folder, name: &str) -> Result<Look, NameRefusal> {
+        let c = c_name(name).map_err(NameRefusal::of)?;
+        let stat = stat_at(&folder.dir, &c).map_err(NameRefusal::of)?;
+        if stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            return Err(NameRefusal::Link);
+        }
+        look_of(&stat).ok_or(NameRefusal::NotAFile)
+    }
+
+    /// The plain files and folders of `folder`, read through its own
+    /// descriptor (never its path again), at most `most`; whether there
+    /// were more.
+    pub(super) fn list(folder: &Folder, most: usize) -> io::Result<(Vec<(String, Look)>, bool)> {
+        // SAFETY: duplicating a valid descriptor; the copy is the
+        // listing's, closed by `closedir` below.
+        let fd = unsafe { libc::dup(folder.dir.as_raw_fd()) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a valid descriptor of a folder, owned from here by the
+        // stream (or closed when it cannot be made).
+        let stream = unsafe { libc::fdopendir(fd) };
+        if stream.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: the descriptor duplicated above, not owned elsewhere.
+            unsafe { libc::close(fd) };
+            return Err(error);
+        }
+        // The copy shares its position with the folder's descriptor.
+        // SAFETY: a valid stream.
+        unsafe { libc::rewinddir(stream) };
+        let mut found = Vec::new();
+        let mut cut = false;
+        let mut looked = 0;
+        loop {
+            // SAFETY: a valid stream; the entry stays valid until the
+            // next call, and is copied before it.
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                break;
+            }
+            looked += 1;
+            if looked > super::MAX_CLEANING_ENTRIES {
+                cut = true;
+                break;
+            }
+            // SAFETY: `d_name` is NUL-ended within the entry.
+            let c = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_owned();
+            let Ok(name) = c.to_str() else { continue };
+            if name == "." || name == ".." || !super::listable(name) {
+                continue;
+            }
+            let Ok(stat) = stat_at(&folder.dir, &c) else {
+                continue;
+            };
+            let Some(look) = look_of(&stat) else { continue };
+            if found.len() >= most {
+                cut = true;
+                break;
+            }
+            found.push((name.to_string(), look));
+        }
+        // SAFETY: the stream opened above, closed once.
+        unsafe { libc::closedir(stream) };
+        Ok((found, cut))
     }
 
     pub(super) fn is_reparse_point(_metadata: &Metadata) -> bool {
@@ -879,6 +1159,27 @@ mod tests {
         assert_eq!(numbered("r1.cfg", 2), "r1 (2).cfg");
         assert_eq!(numbered("startup", 3), "startup (3)");
         assert_eq!(numbered(".hidden", 2), ".hidden (2)");
+    }
+
+    #[test]
+    fn a_file_is_served_only_by_its_own_name_but_for_case() {
+        assert!(same_name("r1.cfg", "r1.cfg"));
+        assert!(same_name("R1.cfg", "r1.CFG"));
+        assert!(same_name("Ärger.txt", "ärger.TXT"));
+        // A short name opening a file of another name.
+        assert!(!same_name("r1.cfg.enodix-partial", "R1CFG~1.ENO"));
+        assert!(!same_name(" leading.txt", "LEADIN~1.TXT"));
+        assert!(!same_name("longconfiguration.txt", "LONGCO~1.TXT"));
+        // A character folded to another that the rule would refuse.
+        assert!(!same_name(
+            "r1.cfg.enodix-partial",
+            "r1.cfg.enod\u{131}x-partial"
+        ));
+        // The git store's own names, refused by the rule either way.
+        assert!(same_name(
+            ".r1.cfg.1.enodix-partial",
+            ".r1.cfg.1.enodix-partial"
+        ));
     }
 
     #[test]

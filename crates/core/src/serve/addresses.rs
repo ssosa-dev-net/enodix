@@ -6,6 +6,83 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 use serde::Serialize;
 
+use crate::session::{DeviceReach, SessionDevice, SessionManager};
+
+/// An address a server can listen on, as its start form offers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfferedAddress {
+    pub address: IpAddr,
+    pub interface: String,
+    /// It faces the device of an open session.
+    pub faces_a_device: bool,
+}
+
+/// What a server's start form offers for where it listens and whom it
+/// answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressOffer {
+    pub addresses: Vec<OfferedAddress>,
+    /// The one to choose first: the address facing an open session's
+    /// device, else the first that is not loopback.
+    pub suggested: Option<IpAddr>,
+    /// The open sessions' devices, and how each is reached: only those
+    /// reached straight are answered by themselves (#352).
+    pub devices: Vec<SessionDevice>,
+}
+
+/// The machine's addresses, the one facing the open sessions' devices
+/// first. No name is looked up: only the addresses the sessions reached
+/// straight are known (#352).
+pub fn offer_addresses(sessions: &SessionManager) -> AddressOffer {
+    let devices = sessions.session_devices();
+    let mut facing = Vec::new();
+    for device in &devices {
+        if let DeviceReach::Direct { address } = device.reach {
+            if let Some(local) = address_facing(address) {
+                if !facing.contains(&local) {
+                    facing.push(local);
+                }
+            }
+        }
+    }
+    let mut addresses: Vec<OfferedAddress> = machine_addresses()
+        .into_iter()
+        .map(|entry| OfferedAddress {
+            faces_a_device: facing.contains(&entry.address),
+            address: entry.address,
+            interface: entry.interface,
+        })
+        .collect();
+    for local in &facing {
+        if !addresses.iter().any(|entry| entry.address == *local) {
+            addresses.push(OfferedAddress {
+                address: *local,
+                interface: String::new(),
+                faces_a_device: true,
+            });
+        }
+    }
+    let suggested = facing
+        .iter()
+        .find(|address| !address.is_loopback())
+        .or(facing.first())
+        .copied()
+        .or_else(|| {
+            addresses
+                .iter()
+                .find(|entry| !entry.address.is_loopback())
+                .or(addresses.first())
+                .map(|entry| entry.address)
+        });
+    AddressOffer {
+        addresses,
+        suggested,
+        devices,
+    }
+}
+
 /// An address of one of this computer's network interfaces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

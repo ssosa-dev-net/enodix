@@ -19,6 +19,7 @@ mod paste;
 mod retention;
 mod schedules;
 mod sessions;
+mod sftp;
 mod test_run;
 mod tftp;
 mod updater;

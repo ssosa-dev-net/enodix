@@ -111,7 +111,9 @@ mod paste_wait;
 mod python;
 mod recording;
 mod schedules;
+mod serve;
 mod session_windows;
+mod sftp;
 mod steps;
 #[cfg(test)]
 mod tests;
@@ -6960,6 +6962,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(RunningJobs::new());
             app.manage(Arc::new(Live::default()));
             app.manage(tftp::TftpServers::default());
+            app.manage(sftp::SftpServers::default());
             let preferences = Preferences::load(&data_folder);
             app.state::<Configs>()
                 .0
@@ -7339,6 +7342,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             tftp::tftp_start,
             tftp::tftp_status,
             tftp::tftp_stop,
+            sftp::sftp_offer,
+            sftp::sftp_start,
+            sftp::sftp_status,
+            sftp::sftp_stop,
             serial_ports,
             local_shell_list,
             session_reconnect,
@@ -7409,6 +7416,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
 /// `enodix_core::job`.)
 fn end_with_the_app(app: &AppHandle) {
     tftp::stop_on_exit(app);
+    sftp::stop_on_exit(app);
     let until = std::time::Instant::now() + job::APP_CLOSE_WAIT;
     let setup = app.state::<Arc<python::PythonSetup>>().cancel_running();
     let left = app

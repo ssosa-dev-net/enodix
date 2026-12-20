@@ -61,6 +61,7 @@ const DEFAULTS: Record<string, Answer> = {
   forward_check: () => null,
   // No TFTP server (#137); a test gives one with `answer`.
   tftp_status: () => null,
+  sftp_status: () => null,
   // An agent holding no keys (#122); a test gives its keys with `answer`.
   agent_keys: () => [],
   highlight_lines: (args) => (args.lines as string[]).map(() => []),

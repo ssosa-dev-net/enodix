@@ -31,30 +31,30 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, watch, Notify, Semaphore};
 use tokio::task::JoinSet;
 
+use super::life::{now_millis, Life};
 use super::names::{self, NameRefusal};
-use super::{AllowedPeers, Peers, PEERS_REFRESH};
+use super::quota::Quota;
+use super::rates::{Rate, Rates};
+use super::{AllowedPeers, Peers, ServerEnd, ServerWatch};
+
+pub use super::{
+    CLOCK_JUMP, DEFAULT_MAX_TOTAL_UPLOAD, DEFAULT_MAX_UPLOAD, DEFAULT_MAX_UPLOAD_FILES,
+    DEFAULT_TIME_LIMIT, FREE_SPACE_MARGIN, MAX_LOG, MAX_PARTIALS_LISTED, MAX_TIME_LIMIT,
+    MAX_UPLOAD,
+};
+
+/// Why a TFTP server stopped.
+pub type TftpEnd = ServerEnd;
 
 /// The port TFTP uses.
 pub const DEFAULT_PORT: u16 = 69;
-
-/// How long a server listens when the user does not say.
-pub const DEFAULT_TIME_LIMIT: Duration = Duration::from_secs(30 * 60);
-
-/// The longest a server may listen; a longer limit is cut to this.
-pub const MAX_TIME_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
-
-/// The largest upload taken when the user does not say.
-pub const DEFAULT_MAX_UPLOAD: u64 = 64 * 1024 * 1024;
-
-/// The largest upload that can be allowed at all.
-pub const MAX_UPLOAD: u64 = 1024 * 1024 * 1024;
 
 /// Transfers at once, from all addresses.
 pub const MAX_TRANSFERS: usize = 16;
@@ -98,26 +98,6 @@ pub const MAX_TIMEOUT_SECONDS: u64 = 10;
 /// at most).
 pub const MAX_TRANSFER_TIME: Duration = Duration::from_secs(60 * 60);
 
-/// All the uploads of one server may add up to this many bytes, unless
-/// the user says otherwise ([`TftpOptions::max_total_upload`]).
-pub const DEFAULT_MAX_TOTAL_UPLOAD: u64 = 1024 * 1024 * 1024;
-
-/// And to this many files ([`TftpOptions::max_upload_files`]).
-pub const DEFAULT_MAX_UPLOAD_FILES: u32 = 200;
-
-/// The room kept free on the disk beside an upload's size: an upload is
-/// refused before its file is made if the disk has less than its size
-/// (announced, or the largest allowed) and this.
-pub const FREE_SPACE_MARGIN: u64 = 16 * 1024 * 1024;
-
-/// How often the server looks at the wall clock: its time limit ends by
-/// it too, and a jump of it (the computer slept) stops the server (#352).
-const CLOCK_CHECK: Duration = Duration::from_secs(1);
-
-/// How far the clocks may drift apart between two looks before the
-/// computer counts as having slept (or its clock as changed).
-pub const CLOCK_JUMP: Duration = Duration::from_secs(15);
-
 /// Before the device has answered anything, a transfer waits at most this
 /// for its answer, whatever the request's `timeout`: a request with a
 /// forged address, which nobody answers, holds its place no longer (#352).
@@ -137,19 +117,9 @@ const REPLACED: &str =
 /// How many times a packet is sent again before the transfer is given up.
 pub const RETRIES: u32 = 5;
 
-/// The most partial uploads of an earlier run listed at start.
-pub const MAX_PARTIALS_LISTED: usize = 20;
-
-/// The lines the log keeps: the oldest go first.
-pub const MAX_LOG: usize = 500;
-
 /// The longest request taken (a name of [`names::MAX_NAME`] bytes and
 /// options fit well inside).
 const MAX_REQUEST: usize = 1024;
-
-/// How many addresses the request counts keep; past this the oldest are
-/// let go, and while all are recent new addresses are dropped.
-const MAX_TRACKED_ADDRESSES: usize = 4096;
 
 const RRQ: u16 = 1;
 const WRQ: u16 = 2;
@@ -263,21 +233,6 @@ pub struct TftpLogEntry {
     pub outcome: TftpOutcome,
 }
 
-/// Why a server stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum TftpEnd {
-    /// Its time limit was reached.
-    TimeUp,
-    /// It was stopped ([`TftpServer::stop`]).
-    Stopped,
-    /// Its socket failed.
-    Failed,
-    /// The computer slept (or its clock jumped): it does not listen on
-    /// after a resume, maybe on another network (#352).
-    Slept,
-}
-
 /// A server's state, for the window.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -320,8 +275,6 @@ pub struct TftpStatus {
 /// or its drop.
 pub struct TftpServer {
     shared: Arc<Shared>,
-    stop: watch::Sender<Option<TftpEnd>>,
-    ended: watch::Receiver<bool>,
 }
 
 struct Shared {
@@ -329,23 +282,20 @@ struct Shared {
     address: SocketAddr,
     allow_write: bool,
     max_upload: u64,
-    max_total_upload: u64,
-    max_upload_files: u32,
+    /// What the uploads together may add up to.
+    quota: Arc<Quota>,
     partials_left: Vec<String>,
     /// The partial uploads being written now.
     partials: names::Partials,
     peers: Arc<AllowedPeers>,
-    started_at: u64,
-    stops_at: u64,
+    life: Arc<Life>,
     state: Mutex<State>,
     next_id: AtomicU64,
-    revision: watch::Sender<u64>,
 }
 
 #[derive(Default)]
 struct State {
     log: VecDeque<TftpLogEntry>,
-    ended: Option<TftpEnd>,
     transfers: usize,
     per_address: HashMap<IpAddr, usize>,
     /// Each address's transfer the device has not answered yet: one at
@@ -355,8 +305,6 @@ struct State {
     not_allowed: u64,
     /// When a request from an address not allowed was last logged.
     not_allowed_logged: Option<Instant>,
-    uploaded_bytes: u64,
-    uploaded_files: u32,
 }
 
 impl TftpServer {
@@ -371,7 +319,7 @@ impl TftpServer {
         }
         let socket = bind(options.address).map_err(|error| TftpStartError::Listen {
             address: options.address,
-            reason: listen_reason(&error, options.address.port()),
+            reason: super::listen_reason(&error, options.address.port(), "another TFTP server?"),
         })?;
         // Partial uploads left by a run that was killed: only said, as a
         // file of the user's may end the same way.
@@ -389,32 +337,20 @@ impl TftpServer {
             })?;
         let time_limit = options.time_limit.min(MAX_TIME_LIMIT);
         let peers = AllowedPeers::new(options.peers);
-        let started_at = now_millis();
         let shared = Arc::new(Shared {
             root,
             address,
             allow_write: options.allow_write,
             max_upload: options.max_upload.min(MAX_UPLOAD),
-            max_total_upload: options.max_total_upload,
-            max_upload_files: options.max_upload_files,
+            quota: Quota::new(options.max_total_upload, options.max_upload_files),
             partials_left,
             partials: names::Partials::default(),
             peers,
-            started_at,
-            stops_at: started_at + time_limit.as_millis() as u64,
+            life: Life::new(time_limit),
             state: Mutex::new(State::default()),
             next_id: AtomicU64::new(1),
-            revision: watch::channel(0).0,
         });
-        let (stop, stop_rx) = watch::channel(None);
-        let (ended_tx, ended) = watch::channel(false);
-        tokio::spawn(serve(
-            socket,
-            shared.clone(),
-            stop_rx,
-            ended_tx,
-            Instant::now() + time_limit,
-        ));
+        tokio::spawn(serve(socket, shared.clone()));
         if !shared.partials_left.is_empty() {
             shared.log(
                 address,
@@ -425,11 +361,7 @@ impl TftpServer {
                 },
             );
         }
-        Ok(Self {
-            shared,
-            stop,
-            ended,
-        })
+        Ok(Self { shared })
     }
 
     /// Where it listens.
@@ -440,22 +372,24 @@ impl TftpServer {
     /// Its state and log now.
     pub fn status(&self) -> TftpStatus {
         let shared = &self.shared;
+        let used = shared.quota.used();
+        let ended = shared.life.end();
         let state = shared.lock();
         TftpStatus {
             address: shared.address,
             folder: shared.root.clone(),
             allow_write: shared.allow_write,
             max_upload: shared.max_upload,
-            max_total_upload: shared.max_total_upload,
-            max_upload_files: shared.max_upload_files,
-            uploaded_bytes: state.uploaded_bytes,
-            uploaded_files: state.uploaded_files,
+            max_total_upload: shared.quota.max_bytes,
+            max_upload_files: shared.quota.max_files,
+            uploaded_bytes: used.bytes,
+            uploaded_files: used.files,
             partials_left: shared.partials_left.clone(),
             peers: shared.peers.list(),
             peers_follow_sessions: shared.peers.follows_sessions(),
-            started_at: shared.started_at,
-            stops_at: shared.stops_at,
-            ended: state.ended,
+            started_at: shared.life.started_at,
+            stops_at: shared.life.stops_at,
+            ended,
             transfers: state.transfers,
             dropped: state.dropped,
             not_allowed: state.not_allowed,
@@ -466,22 +400,23 @@ impl TftpServer {
     /// Changes whenever its status does (a request, a transfer's progress,
     /// the end).
     pub fn changes(&self) -> watch::Receiver<u64> {
-        self.shared.revision.subscribe()
+        self.watch().changes()
+    }
+
+    /// What the windows follow.
+    pub fn watch(&self) -> ServerWatch {
+        self.shared.life.watch()
     }
 
     /// Whether it still listens.
     pub fn listening(&self) -> bool {
-        !*self.ended.borrow()
+        self.watch().listening()
     }
 
     /// Stops it: the transfers going on end (the devices are told), and
     /// once this returns the port is closed.
     pub async fn stop(&self) {
-        self.stop.send_if_modified(|end| {
-            let first = end.is_none();
-            end.get_or_insert(TftpEnd::Stopped);
-            first
-        });
+        self.shared.life.ask_stop(ServerEnd::Stopped);
         self.stopped().await;
     }
 
@@ -494,18 +429,13 @@ impl TftpServer {
 
     /// Waits until it no longer listens (its time limit, or a stop).
     pub async fn stopped(&self) {
-        let mut ended = self.ended.clone();
-        let _ = ended.wait_for(|ended| *ended).await;
+        self.watch().stopped().await;
     }
 }
 
 impl Drop for TftpServer {
     fn drop(&mut self) {
-        self.stop.send_if_modified(|end| {
-            let first = end.is_none();
-            end.get_or_insert(TftpEnd::Stopped);
-            first
-        });
+        self.shared.life.ask_stop(ServerEnd::Stopped);
     }
 }
 
@@ -515,7 +445,7 @@ impl Shared {
     }
 
     fn changed(&self) {
-        self.revision.send_modify(|revision| *revision += 1);
+        self.life.changed();
     }
 
     /// Adds a line to the log; its id.
@@ -612,120 +542,24 @@ impl Drop for Pending {
     }
 }
 
-/// Counts requests, for the limits on how fast they may come.
-struct Rates {
-    per_address: HashMap<IpAddr, (Instant, u32)>,
-    second: (Instant, u32),
-}
-
-/// What to do with a request, as its rate goes.
-#[derive(PartialEq)]
-enum Rate {
-    Take,
-    /// Dropped; the first dropped of its address in a window is logged.
-    Drop {
-        first: bool,
-    },
-}
-
-impl Rates {
-    fn new() -> Self {
-        Self {
-            per_address: HashMap::new(),
-            second: (Instant::now(), 0),
-        }
-    }
-
-    fn count(&mut self, address: IpAddr) -> Rate {
-        let now = Instant::now();
-        if now.duration_since(self.second.0) >= Duration::from_secs(1) {
-            self.second = (now, 0);
-        }
-        self.second.1 += 1;
-        let over_all = self.second.1 > REQUESTS_PER_SECOND;
-        if !self.per_address.contains_key(&address)
-            && self.per_address.len() >= MAX_TRACKED_ADDRESSES
-        {
-            self.per_address
-                .retain(|_, (start, _)| now.duration_since(*start) < RATE_WINDOW);
-            if self.per_address.len() >= MAX_TRACKED_ADDRESSES {
-                return Rate::Drop { first: false };
-            }
-        }
-        let entry = self.per_address.entry(address).or_insert((now, 0));
-        if now.duration_since(entry.0) >= RATE_WINDOW {
-            *entry = (now, 0);
-        }
-        entry.1 = entry.1.saturating_add(1);
-        if entry.1 > REQUESTS_PER_ADDRESS {
-            return Rate::Drop {
-                first: entry.1 == REQUESTS_PER_ADDRESS + 1,
-            };
-        }
-        if over_all {
-            return Rate::Drop { first: false };
-        }
-        Rate::Take
-    }
-}
-
 /// The server's loop: takes requests until the time limit or a stop, then
 /// ends every transfer and closes the port.
-async fn serve(
-    socket: UdpSocket,
-    shared: Arc<Shared>,
-    mut stop: watch::Receiver<Option<TftpEnd>>,
-    ended: watch::Sender<bool>,
-    deadline: Instant,
-) {
+async fn serve(socket: UdpSocket, shared: Arc<Shared>) {
     let slots = Arc::new(Semaphore::new(MAX_TRANSFERS));
     let mut transfers = JoinSet::new();
-    let mut rates = Rates::new();
+    let mut rates = Rates::new(REQUESTS_PER_ADDRESS, RATE_WINDOW, REQUESTS_PER_SECOND);
     // Room for any datagram, so that one too long is read whole and
     // refused rather than failing the receive (as Windows does).
     let mut buffer = vec![0u8; 65_536];
-    // The windows are told when the open sessions' addresses change.
-    let mut peers_refresh = tokio::time::interval(PEERS_REFRESH);
-    peers_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let follows_sessions = shared.peers.follows_sessions();
-    let time_up = tokio::time::sleep_until(deadline.into());
-    tokio::pin!(time_up);
-    // The wall clock too: the monotonic one stands still while the
-    // computer sleeps on some systems (#352).
-    let mut clock = tokio::time::interval(CLOCK_CHECK);
-    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_check = (Instant::now(), SystemTime::now());
+    // The time limit, by the monotonic and the wall clock (which goes on
+    // while the computer sleeps on some systems, #352), the stop, and the
+    // open sessions' addresses, which the windows are told of.
+    let mut clock = shared.life.clock(shared.peers.clone());
+    let stop = shared.life.stop_asked();
     let mut errors_in_a_row = 0u32;
     let end = loop {
         tokio::select! {
-            _ = &mut time_up => break TftpEnd::TimeUp,
-            _ = clock.tick() => {
-                let now = (Instant::now(), SystemTime::now());
-                let slept = clock_jumped(
-                    now.0.duration_since(last_check.0),
-                    now.1
-                        .duration_since(last_check.1)
-                        .map_err(|back| back.duration()),
-                );
-                last_check = now;
-                if slept {
-                    break TftpEnd::Slept;
-                }
-                if now_millis() >= shared.stops_at {
-                    break TftpEnd::TimeUp;
-                }
-            }
-            _ = peers_refresh.tick(), if follows_sessions => {
-                if shared.peers.refresh() {
-                    shared.changed();
-                }
-            }
-            changed = stop.changed() => {
-                let asked = *stop.borrow();
-                if changed.is_err() || asked.is_some() {
-                    break asked.unwrap_or(TftpEnd::Stopped);
-                }
-            }
+            end = clock.next_end() => break end,
             Some(_) = transfers.join_next(), if !transfers.is_empty() => {}
             received = socket.recv_from(&mut buffer) => {
                 match received {
@@ -747,7 +581,7 @@ async fn serve(
                         // happening.
                         errors_in_a_row += 1;
                         if errors_in_a_row > 100 {
-                            break TftpEnd::Failed;
+                            break ServerEnd::Failed;
                         }
                         if errors_in_a_row > 10 {
                             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -758,16 +592,11 @@ async fn serve(
         }
     };
     drop(socket);
-    {
-        let mut state = shared.lock();
-        state.ended = Some(end);
-    }
     // The transfers see the end (`Link::server_ended`), tell their
     // devices and end.
-    shared.changed();
+    shared.life.ended(end);
     while transfers.join_next().await.is_some() {}
-    shared.changed();
-    let _ = ended.send(true);
+    shared.life.finish();
 }
 
 /// Whether a receive failed for an ICMP message about a packet sent (a
@@ -784,20 +613,6 @@ fn reported_by_icmp(error: &std::io::Error) -> bool {
     )
 }
 
-/// Whether, between two looks [`CLOCK_CHECK`] apart, the computer slept or
-/// its clock jumped: the monotonic clock went on much longer than the
-/// check (the timer could not fire: asleep, where it counts sleep), or
-/// the wall clock moved much further than it, or back (where the
-/// monotonic one stands still during sleep). `wall`: how far the wall
-/// clock went on, or `Err` how far back.
-fn clock_jumped(monotonic: Duration, wall: Result<Duration, Duration>) -> bool {
-    let late = monotonic > CLOCK_CHECK + CLOCK_JUMP;
-    match wall {
-        Ok(wall) => late || wall > monotonic + CLOCK_JUMP,
-        Err(back) => late || back > CLOCK_JUMP,
-    }
-}
-
 /// A request read from the server's port.
 #[allow(clippy::too_many_arguments)]
 async fn take_request(
@@ -808,7 +623,7 @@ async fn take_request(
     rates: &mut Rates,
     packet: &[u8],
     peer: SocketAddr,
-    stop: &watch::Receiver<Option<TftpEnd>>,
+    stop: &watch::Receiver<Option<ServerEnd>>,
 ) {
     let address = super::canonical(peer.ip());
     if !shared.peers.allows(address) {
@@ -1117,7 +932,7 @@ async fn transfer(
     peer: SocketAddr,
     request: &Request,
     id: u64,
-    stop: watch::Receiver<Option<TftpEnd>>,
+    stop: watch::Receiver<Option<ServerEnd>>,
     slot: AddressSlot,
     pending: Pending,
 ) -> TftpOutcome {
@@ -1163,7 +978,7 @@ async fn transfer(
 struct Link {
     socket: UdpSocket,
     timeout: Duration,
-    stop: watch::Receiver<Option<TftpEnd>>,
+    stop: watch::Receiver<Option<ServerEnd>>,
     /// The server, whose end ends the transfer too (its time limit).
     ended: Arc<Shared>,
     /// [`MAX_TRANSFER_TIME`] after it started.
@@ -1191,7 +1006,7 @@ enum Heard {
 
 impl Link {
     fn server_ended(&self) -> bool {
-        self.stop.borrow().is_some() || self.ended.lock().ended.is_some()
+        self.stop.borrow().is_some() || self.ended.life.ending()
     }
 
     async fn send(&self, packet: &[u8]) -> Result<(), String> {
@@ -1456,51 +1271,6 @@ fn read_block(file: &mut impl Read, size: usize) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
-/// An upload's share of the server's totals: given back when dropped,
-/// unless it was kept (the file is whole).
-struct Share {
-    shared: Arc<Shared>,
-    bytes: u64,
-    kept: bool,
-}
-
-impl Share {
-    /// Takes one file of the total, if there is one left.
-    fn take(shared: &Arc<Shared>) -> Option<Self> {
-        let mut state = shared.lock();
-        if state.uploaded_files >= shared.max_upload_files {
-            return None;
-        }
-        state.uploaded_files += 1;
-        Some(Self {
-            shared: shared.clone(),
-            bytes: 0,
-            kept: false,
-        })
-    }
-
-    /// Takes `length` more bytes of the total, if they are left.
-    fn grow(&mut self, length: u64) -> bool {
-        let mut state = self.shared.lock();
-        if state.uploaded_bytes + length > self.shared.max_total_upload {
-            return false;
-        }
-        state.uploaded_bytes += length;
-        self.bytes += length;
-        true
-    }
-}
-
-impl Drop for Share {
-    fn drop(&mut self) {
-        if !self.kept {
-            let mut state = self.shared.lock();
-            state.uploaded_files = state.uploaded_files.saturating_sub(1);
-            state.uploaded_bytes = state.uploaded_bytes.saturating_sub(self.bytes);
-        }
-    }
-}
-
 /// Tells the device why its upload is refused, before anything was taken.
 async fn refuse_upload(link: &Link, code: u16, reason: String) -> TftpOutcome {
     let _ = link.send(&error_packet(code, &reason)).await;
@@ -1514,10 +1284,7 @@ async fn receive_file(
     request: &Request,
     id: u64,
 ) -> TftpOutcome {
-    let left = {
-        let state = shared.lock();
-        shared.max_total_upload.saturating_sub(state.uploaded_bytes)
-    };
+    let left = shared.quota.left();
     if let Some(size) = request.tsize {
         if size > shared.max_upload {
             let reason = format!(
@@ -1533,10 +1300,10 @@ async fn receive_file(
             return refuse_upload(link, ERR_DISK_FULL, reason).await;
         }
     }
-    let Some(mut share) = Share::take(shared) else {
+    let Some(mut share) = shared.quota.take() else {
         let reason = format!(
             "the server took its {} uploads already",
-            shared.max_upload_files
+            shared.quota.max_files
         );
         return refuse_upload(link, ERR_DISK_FULL, reason).await;
     };
@@ -1625,7 +1392,7 @@ async fn receive_file(
         if !share.grow(data.len() as u64) {
             let reason = format!(
                 "the server's total for uploads ({} bytes) is reached",
-                shared.max_total_upload
+                shared.quota.max_bytes
             );
             let _ = link.send(&error_packet(ERR_DISK_FULL, &reason)).await;
             return failed(reason);
@@ -1667,7 +1434,7 @@ async fn receive_file(
                     };
                 }
             };
-            share.kept = true;
+            share.keep();
             let _ = link.send(&reply).await;
             // The upload is over for the device, which may send its next
             // request now: this no longer counts among its transfers.
@@ -1696,13 +1463,7 @@ async fn receive_file(
 /// other program can bind the same address and port beside it (with
 /// `SO_REUSEADDR`) and take its requests.
 fn bind(address: SocketAddr) -> std::io::Result<UdpSocket> {
-    use socket2::{Domain, Socket, Type};
-
-    let socket = Socket::new(Domain::for_address(address), Type::DGRAM, None)?;
-    #[cfg(windows)]
-    crate::session::exclusive_address_use(&socket)?;
-    socket.bind(&address.into())?;
-    socket.set_nonblocking(true)?;
+    let socket = super::bind_exclusive(address, socket2::Type::DGRAM)?;
     UdpSocket::from_std(socket.into())
 }
 
@@ -1731,50 +1492,9 @@ fn error_packet(code: u16, message: &str) -> Vec<u8> {
     packet
 }
 
-/// Why a port could not be listened on, in words.
-fn listen_reason(error: &std::io::Error, port: u16) -> String {
-    match error.kind() {
-        std::io::ErrorKind::AddrInUse => {
-            format!("port {port} is in use by another program (another TFTP server?)")
-        }
-        std::io::ErrorKind::AddrNotAvailable => {
-            "that address is not one of this computer's".to_string()
-        }
-        std::io::ErrorKind::PermissionDenied if port < 1024 => format!(
-            "port {port} needs privileges on this system: choose a port above 1023, or let the program bind low ports"
-        ),
-        _ => error.to_string(),
-    }
-}
-
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const SECOND: Duration = Duration::from_secs(1);
-
-    #[test]
-    fn a_suspend_or_a_clock_change_counts_as_a_jump() {
-        // Clocks in step, a timer a little late: no jump.
-        assert!(!clock_jumped(SECOND, Ok(SECOND)));
-        assert!(!clock_jumped(3 * SECOND, Ok(3 * SECOND)));
-        assert!(!clock_jumped(SECOND, Err(Duration::from_millis(5))));
-        // Linux and macOS: the monotonic clock stood still while the wall
-        // clock went on (20 minutes asleep).
-        assert!(clock_jumped(SECOND, Ok(20 * 60 * SECOND)));
-        // Where the monotonic clock counts the sleep: the timer fired that
-        // much late.
-        assert!(clock_jumped(20 * 60 * SECOND, Ok(20 * 60 * SECOND)));
-        // The wall clock set back.
-        assert!(clock_jumped(SECOND, Err(60 * SECOND)));
-    }
 
     #[test]
     fn icmp_errors_are_told_apart_from_the_sockets_own() {

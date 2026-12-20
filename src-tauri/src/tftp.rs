@@ -16,37 +16,21 @@ use enodix_core::serve::tftp::{
     TftpOptions, TftpServer, TftpStatus, DEFAULT_MAX_TOTAL_UPLOAD, DEFAULT_MAX_UPLOAD,
     DEFAULT_MAX_UPLOAD_FILES, DEFAULT_PORT, DEFAULT_TIME_LIMIT, MAX_TIME_LIMIT,
 };
-use enodix_core::serve::{address_facing, machine_addresses, Peers};
-use enodix_core::session::{DeviceReach, SessionDevice, SessionManager};
+use enodix_core::serve::{offer_addresses, typed_addresses, OfferedAddress, Peers};
+use enodix_core::session::{SessionDevice, SessionManager};
 use serde::Serialize;
-use tauri::{Emitter, Manager, State};
+use tauri::{Manager, State};
 use tokio::sync::Mutex;
 
+use crate::serve::{tell_windows, STOP_ON_EXIT_WAIT};
 use crate::AppHandle;
 
 /// Told to every window when the server's state or log changes.
 pub const TFTP_CHANGED_EVENT: &str = "tftp-changed";
 
-/// How often, at most, the windows are told of a change (a transfer's
-/// progress changes the log at every block).
-const CHANGES_EVERY: Duration = Duration::from_millis(250);
-
-/// How long quitting waits for the server to stop.
-const STOP_ON_EXIT_WAIT: Duration = Duration::from_secs(3);
-
 /// The server, running or the last one stopped.
 #[derive(Default)]
 pub struct TftpServers(Mutex<Option<Arc<TftpServer>>>);
-
-/// An address the server can listen on.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OfferedAddress {
-    address: IpAddr,
-    interface: String,
-    /// It faces the device of an open session.
-    faces_a_device: bool,
-}
 
 /// What the start form offers.
 #[derive(Serialize)]
@@ -72,50 +56,11 @@ pub struct TftpOffer {
 /// straight are known (#352).
 #[tauri::command]
 pub async fn tftp_offer(manager: State<'_, SessionManager>) -> Result<TftpOffer, String> {
-    let devices = manager.session_devices();
-    let mut facing = Vec::new();
-    for device in &devices {
-        if let DeviceReach::Direct { address } = device.reach {
-            if let Some(local) = address_facing(address) {
-                if !facing.contains(&local) {
-                    facing.push(local);
-                }
-            }
-        }
-    }
-    let mut addresses: Vec<OfferedAddress> = machine_addresses()
-        .into_iter()
-        .map(|entry| OfferedAddress {
-            faces_a_device: facing.contains(&entry.address),
-            address: entry.address,
-            interface: entry.interface,
-        })
-        .collect();
-    for local in &facing {
-        if !addresses.iter().any(|entry| entry.address == *local) {
-            addresses.push(OfferedAddress {
-                address: *local,
-                interface: String::new(),
-                faces_a_device: true,
-            });
-        }
-    }
-    let suggested = facing
-        .iter()
-        .find(|address| !address.is_loopback())
-        .or(facing.first())
-        .copied()
-        .or_else(|| {
-            addresses
-                .iter()
-                .find(|entry| !entry.address.is_loopback())
-                .or(addresses.first())
-                .map(|entry| entry.address)
-        });
+    let offer = offer_addresses(&manager);
     Ok(TftpOffer {
-        addresses,
-        suggested,
-        devices,
+        addresses: offer.addresses,
+        suggested: offer.suggested,
+        devices: offer.devices,
         port: DEFAULT_PORT,
         minutes: DEFAULT_TIME_LIMIT.as_secs() / 60,
         max_minutes: MAX_TIME_LIMIT.as_secs() / 60,
@@ -150,7 +95,7 @@ pub async fn tftp_start(
     } else {
         Peers::OpenSessions {
             sessions: manager.inner().clone(),
-            also: typed_addresses(also.unwrap_or_default())?,
+            also: typed_addresses(&also.unwrap_or_default())?,
         }
     };
     // Held until the new server is in place: a second start waits, then
@@ -170,48 +115,8 @@ pub async fn tftp_start(
     let status = server.status();
     *slot = Some(server.clone());
     drop(slot);
-    tauri::async_runtime::spawn(tell_windows(app, server));
+    tauri::async_runtime::spawn(tell_windows(app, server.watch(), TFTP_CHANGED_EVENT));
     Ok(status)
-}
-
-/// The addresses the user typed, each an IP address (no name: nothing is
-/// looked up).
-fn typed_addresses(typed: Vec<String>) -> Result<Vec<IpAddr>, String> {
-    typed
-        .iter()
-        .map(|text| text.trim())
-        .filter(|text| !text.is_empty())
-        .map(|text| {
-            text.trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<IpAddr>()
-                .map_err(|_| format!("{text} is not an IP address"))
-        })
-        .collect()
-}
-
-/// Tells the windows of every change of `server`, until it has stopped.
-async fn tell_windows(app: AppHandle, server: Arc<TftpServer>) {
-    let _ = app.emit(TFTP_CHANGED_EVENT, ());
-    let mut changes = server.changes();
-    loop {
-        tokio::select! {
-            changed = changes.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-            }
-            _ = server.stopped() => {}
-        }
-        let _ = app.emit(TFTP_CHANGED_EVENT, ());
-        if !server.listening() {
-            break;
-        }
-        tokio::time::sleep(CHANGES_EVERY).await;
-    }
-    // The last of its log.
-    tokio::time::sleep(CHANGES_EVERY).await;
-    let _ = app.emit(TFTP_CHANGED_EVENT, ());
 }
 
 /// The server's state and log; `None` if none was started.
