@@ -407,8 +407,10 @@ pub struct BuiltInPlatform {
     /// of [`crate::guard::EVERYWHERE`] (#120). Not part of the definition
     /// (nor its digest): no workspace can take them away. Where they come
     /// from: the commands and the abbreviation rules from each vendor's
-    /// documentation, noted beside each list; the shortest forms judged
-    /// from it, leaning shorter, and none tried on a device yet (#354).
+    /// documentation, noted beside each list; the shortest forms checked
+    /// on the lab's devices for `eos`, `frr`, `junos` and `srlinux`, and
+    /// judged from the documentation, leaning shorter, for `ios` and
+    /// `nxos` (#354).
     pub guarded_commands: &'static [&'static str],
     pub username_prompt: Option<&'static str>,
     pub password_prompt: Option<&'static str>,
@@ -502,8 +504,12 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         // `Parsing error: Unknown token 'x'`, `Error: ...` (a refused path or commit).
         error_patterns: Some(r"^(Parsing error:|Error:)"),
         // SR Linux Configuration Basics Guide 24.10 (`tools platform chassis
-        // reboot`); its CLI's abbreviations are not documented, so the
-        // forms are unchanged, to be checked on the lab's srl1 (#354).
+        // reboot`). Checked on the lab's srl1, SR Linux 24.10.1, 2026-12-20
+        // (#354): its CLI takes no abbreviation (`sh version` and `show
+        // ver` are refused, "Parsing error: Unknown token"), so every word
+        // must be typed in full; the shorter forms here only ask more.
+        // That image has no `power-off` under `tools platform chassis` and
+        // no `reboot` under `tools system`; both stay, from the guide.
         guarded_commands: &[
             "too[ls] pla[tform] cha[ssis] reb[oot]",
             "too[ls] pla[tform] cha[ssis] pow[er-off]",
@@ -533,16 +539,20 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         error_patterns: Some(PERCENT_ERRORS),
         // EOS User Manual, Command-Line Interface, "Command Execution":
         // the CLI takes truncated keywords that uniquely correspond to one
-        // command (`con` is ambiguous with `connect`, `conf` is not). The
-        // other forms are judged against the privileged EXEC command list
-        // and lean shorter (`z`: no other command begins with it; `re`:
-        // no other `configure` keyword; `cle`: `cl` is also `clock`). Not
-        // yet checked on the lab's ceos1 (#354).
+        // command. Checked on the lab's ceos1, cEOS 4.36.0.1F, 2026-12-20
+        // (#354), with `?` help: `z c` and `z d` (`zerotouch disable`
+        // also reloads the switch), `conf r` (`r` is `replace` alone;
+        // `con` is ambiguous), `cle` (`cl` is also `cli`, `clock`), `ip`
+        // in full (`i` is also `icmp`, `ipv6`, `isis`), `bg` (`b` is also
+        // `bfd`), and in configuration mode `no router bg` (`rou` is also
+        // `route-map`; written `rou` here, as every host's list does).
         guarded_commands: &[
             "z[erotouch] c[ancel]",
-            "conf[igure] re[place]",
-            "cle[ar] ip bgp *",
-            "cle[ar] bgp *",
+            "z[erotouch] d[isable]",
+            "conf[igure] r[eplace]",
+            "cle[ar] ip bg[p] *",
+            "cle[ar] bg[p] *",
+            "no rou[ter] bg[p]",
         ],
     },
     BuiltInPlatform {
@@ -569,9 +579,20 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
             r"^(% ?(Unknown|Command incomplete|Incomplete|Ambiguous|Invalid|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Unknown command)",
         ),
         // FRR developer guide, "Command Line Interface", "Command
-        // Abbreviation & Matching Priority": unique prefixes are taken;
-        // `cle` as on IOS. Not yet checked on the lab's frr1 (#354).
-        guarded_commands: &["cle[ar] ip bgp *", "cle[ar] bgp *"],
+        // Abbreviation & Matching Priority": vtysh matches abbreviations
+        // over the whole line, so a word ambiguous alone is taken when the
+        // words after it leave one command. Checked on the lab's frr1, FRR
+        // 10.2.1 vtysh, 2026-12-20 (#354), with `?` help: `c ip b *` (only
+        // `clear` of `clear`, `configure`, `copy` has `ip`), `cl i b *`
+        // and `cl b *` (`c b` is taken as `copy <file>`, `c i` likewise),
+        // and in configuration mode `no router bg` (`b` is also `babel`;
+        // `no rou b` is taken as `no route-map b`).
+        guarded_commands: &[
+            "c[lear] ip b[gp] *",
+            "cl[ear] i[p] b[gp] *",
+            "cl[ear] b[gp] *",
+            "no rou[ter] bg[p]",
+        ],
     },
     BuiltInPlatform {
         name: "ios",
@@ -684,24 +705,31 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
             r"^(error:|syntax error|unknown command|missing argument|statement not found|invalid (command|value))",
         ),
         // Junos OS CLI User Guide, command completion: letters that
-        // uniquely identify a command or option are taken for it. Judged
-        // against the documented command lists, leaning shorter: `req`
-        // (`restart`), `sy` (`request`'s `security`, `services`,
-        // `support`), `vm` (`virtual-chassis`), `h` and `z` (no other
-        // `request system` option begins with them), `pow` (`power-cycle`
-        // where it exists), `lo` and `fa` in configuration mode (`load`;
-        // its `factory-default`). Not tried on a device (#354, #84).
+        // uniquely identify a command or option are taken for it. Checked
+        // on the lab's cjunos1, cJunos Evolved 25.4R1.13-EVO, 2026-12-20
+        // (#354), with `?` help and completion: `req` (`re` is also
+        // `restart`), `sy` (`s` is also `security`, `services`, `snmp`,
+        // `support`), `r` (no other `request system` option begins with
+        // it there), `h`, `po` (`p` is also `personality-file`,
+        // `pixel-tracing`, `process`), `z`, `so` and `ad` (`s` is also
+        // `scripts`, `snapshot`, `storage`; `a` also `activate`), `res
+        // ro` (`r` is also `rest-api`, `rpdfw`, ...), and in
+        // configuration mode `l f` (`load` is the only `l`). That image
+        // has no `request vmhost`: `vm` stays from the guide
+        // (`virtual-chassis` also begins with `v`). Other Junos devices
+        // may have more options, so a form may be ambiguous there; it
+        // then only asks more (#84).
         guarded_commands: &[
-            "req[uest] sy[stem] reb[oot]",
+            "req[uest] sy[stem] r[eboot]",
             "req[uest] sy[stem] h[alt]",
-            "req[uest] sy[stem] pow[er-off]",
+            "req[uest] sy[stem] po[wer-off]",
             "req[uest] sy[stem] z[eroize]",
             "req[uest] vm[host] reb[oot]",
             "req[uest] vm[host] h[alt]",
             "req[uest] vm[host] pow[er-off]",
-            "req[uest] sy[stem] sof[tware] add",
-            "lo[ad] fa[ctory-default]",
-            "res[tart] rou[ting]",
+            "req[uest] sy[stem] so[ftware] ad[d]",
+            "l[oad] f[actory-default]",
+            "res[tart] ro[uting]",
         ],
     },
 ];
