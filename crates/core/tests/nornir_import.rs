@@ -1321,6 +1321,174 @@ r2:
 }
 
 #[test]
+fn a_path_named_group_whose_rest_is_not_a_folder_name_is_refused_and_writes_nothing() {
+    let (temp, root, mut ws) = workspace();
+    // Below `Madrid`: a path two levels down, `..`, and a backslash. And
+    // `a/b` with no parent at all.
+    let groups = "\
+Madrid: {}
+Madrid/Lab/x:
+  groups: [Madrid]
+Madrid/..:
+  groups: [Madrid]
+'Madrid/a\\b':
+  groups: [Madrid]
+a/b: {}
+";
+    let hosts = "\
+r1:
+  hostname: 10.0.0.1
+  groups: [Madrid/Lab/x]
+r2:
+  hostname: 10.0.0.2
+  groups: [Madrid/..]
+r3:
+  hostname: 10.0.0.3
+  groups: ['Madrid/a\\b']
+r4:
+  hostname: 10.0.0.4
+  groups: [a/b]
+";
+    let outside = |temp: &TempDir| files(temp.path());
+    let before = (files(&root), outside(&temp));
+    let import = with_folders(hosts, groups, "Empty", Some(GroupFolder::First));
+    let preview = import.preview(&ws).unwrap();
+    for (host, group) in ["Madrid/Lab/x", "Madrid/..", "Madrid/a\\b", "a/b"]
+        .into_iter()
+        .enumerate()
+    {
+        match &preview.hosts[host].outcome {
+            PreviewOutcome::Fail { reason } => assert!(
+                reason.contains(&format!("group {group} cannot be a folder")),
+                "{reason}"
+            ),
+            other => panic!("{group}: {other:?}"),
+        }
+    }
+    let report = import.run(&mut ws, &[]).unwrap();
+    assert!(report.created.is_empty(), "{:?}", report.created);
+    assert!(report.created_folders.is_empty());
+    // Nothing written, in the workspace or beside it.
+    assert_eq!((files(&root), outside(&temp)), before);
+}
+
+#[test]
+fn only_a_groups_first_parent_makes_the_folder_above_it() {
+    let (_temp, _root, mut ws) = workspace();
+    // `Madrid/Lab`'s first parent is `Madrid`: below it, as `Lab`. `Paris`
+    // is only a tag. `Madrid/Core`'s first parent is `Paris`, so the name is
+    // not a path below it and is refused, though `Madrid` is a parent too.
+    let groups = "\
+Madrid: {}
+Paris: {}
+Madrid/Lab:
+  groups: [Madrid, Paris]
+Madrid/Core:
+  groups: [Paris, Madrid]
+";
+    let hosts = "\
+r1:
+  hostname: 10.0.0.1
+  groups: [Madrid/Lab]
+r2:
+  hostname: 10.0.0.2
+  groups: [Madrid/Core]
+";
+    let import = with_folders(hosts, groups, "Empty", Some(GroupFolder::First));
+    let preview = import.preview(&ws).unwrap();
+    match &preview.hosts[1].outcome {
+        PreviewOutcome::Fail { reason } => assert!(
+            reason.contains("group Madrid/Core cannot be a folder"),
+            "{reason}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    let report = import.run(&mut ws, &[]).unwrap();
+    assert_eq!(created(&report), ["Empty/Madrid/Lab/r1.yaml"]);
+    assert_eq!(report.created_folders, ["Empty/Madrid", "Empty/Madrid/Lab"]);
+    assert_eq!(
+        tags(&ws, "Empty/Madrid/Lab/r1.yaml"),
+        ["Madrid/Lab", "Madrid", "Paris"]
+    );
+}
+
+#[test]
+fn two_groups_that_make_one_folder_share_it_and_the_report_says_so() {
+    let (_temp, root, mut ws) = workspace();
+    // `Lab` below `Madrid`, and `Madrid/Lab` below `Madrid`: both are the
+    // folder `Madrid/Lab`.
+    let groups = "\
+Madrid: {}
+Lab:
+  groups: [Madrid]
+  port: 2201
+Madrid/Lab:
+  groups: [Madrid]
+  port: 2202
+";
+    let hosts = "\
+r1:
+  hostname: 10.0.0.1
+  groups: [Lab]
+r2:
+  hostname: 10.0.0.2
+  groups: [Madrid/Lab]
+";
+    let import = with_folders(hosts, groups, "Empty", Some(GroupFolder::First));
+    let preview = import.preview(&ws).unwrap();
+    assert_eq!(preview.new_folders, ["Empty/Madrid", "Empty/Madrid/Lab"]);
+    let report = import.run(&mut ws, &[]).unwrap();
+    assert_eq!(
+        created(&report),
+        ["Empty/Madrid/Lab/r1.yaml", "Empty/Madrid/Lab/r2.yaml"]
+    );
+    // The folder has the first group's port; the second group's hosts say
+    // their own.
+    assert!(read(&root, "Empty/Madrid/Lab/_folder.yaml").contains("port: 2201"));
+    assert!(!read(&root, "Empty/Madrid/Lab/r1.yaml").contains("port:"));
+    assert!(read(&root, "Empty/Madrid/Lab/r2.yaml").contains("port: 2202"));
+    // Not silent: the report names the group that shares the folder.
+    assert_eq!(
+        entries(&report.skipped),
+        [(
+            Some(5),
+            "group Madrid/Lab".to_string(),
+            Some(
+                "makes the folder Empty/Madrid/Lab, as group Lab does: its hosts go there too, \
+                 and its own port and platform stay on them"
+                    .to_string()
+            )
+        )]
+    );
+}
+
+#[test]
+fn an_ansible_group_named_by_its_path_below_its_parent_becomes_that_folder() {
+    let (_temp, root, mut ws) = workspace();
+    let text = "\
+[Madrid/Lab]
+lab-sw1 ansible_host=10.0.0.1
+
+[Madrid:children]
+Madrid/Lab
+";
+    let import = NornirImport {
+        inventory: NornirInventory::parse_ansible(text).unwrap(),
+        target: "Empty".into(),
+        group_folders: Some(GroupFolder::First),
+    };
+    let preview = import.preview(&ws).unwrap();
+    assert_eq!(preview.new_folders, ["Empty/Madrid", "Empty/Madrid/Lab"]);
+    let report = import.run(&mut ws, &[]).unwrap();
+    assert_eq!(created(&report), ["Empty/Madrid/Lab/lab-sw1.yaml"]);
+    assert!(read(&root, "Empty/Madrid/Lab/lab-sw1.yaml").contains("address: 10.0.0.1"));
+    assert_eq!(
+        tags(&ws, "Empty/Madrid/Lab/lab-sw1.yaml"),
+        ["Madrid/Lab", "Madrid"]
+    );
+}
+
+#[test]
 fn two_groups_that_differ_only_in_case_share_one_folder() {
     let (_temp, root, mut ws) = workspace();
     let groups = "Lab:\n  port: 2201\nlab:\n  port: 2202\n";
@@ -1335,11 +1503,13 @@ r2:
     let import = with_folders(hosts, groups, "Empty", Some(GroupFolder::First));
     let preview = import.preview(&ws).unwrap();
     assert_eq!(preview.new_folders, ["Empty/Lab"]);
-    import.run(&mut ws, &[]).unwrap();
+    let report = import.run(&mut ws, &[]).unwrap();
     assert!(read(&root, "Empty/Lab/_folder.yaml").contains("port: 2201"));
     assert!(!read(&root, "Empty/Lab/r1.yaml").contains("port:"));
     // The second group's port is not in the folder, so its host says it.
     assert!(read(&root, "Empty/Lab/r2.yaml").contains("port: 2202"));
+    // And the report says the second group shares the first one's folder.
+    assert_eq!(names(&report.skipped), ["group lab"]);
 }
 
 #[test]

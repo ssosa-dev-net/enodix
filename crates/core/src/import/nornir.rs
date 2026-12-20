@@ -371,6 +371,8 @@ struct Resolver<'a> {
     /// The folders of groups that would be created, and their settings.
     new_folders: Vec<String>,
     folder_settings: Vec<(String, Settings)>,
+    /// Groups already reported as making the folder of another group.
+    merged: HashSet<String>,
 }
 
 impl<'a> Resolver<'a> {
@@ -411,6 +413,7 @@ impl<'a> Resolver<'a> {
             known: HashMap::new(),
             new_folders: Vec::new(),
             folder_settings: Vec::new(),
+            merged: HashSet::new(),
         }
     }
 
@@ -685,6 +688,29 @@ impl<'a> Resolver<'a> {
                 }
                 Some((actual, Some(owner))) => {
                     plan.folder = actual.clone();
+                    // Another group makes this folder already (another
+                    // spelling, or `Lab` and `Madrid/Lab` both in `Madrid`):
+                    // its hosts share it, and the folder keeps the first
+                    // group's values. Said once per group.
+                    if owner != group && self.merged.insert(group.clone()) {
+                        let line = self
+                            .inventory
+                            .groups
+                            .iter()
+                            .flatten()
+                            .find(|entry| entry.name == *group)
+                            .and_then(|entry| entry.line);
+                        let reason = format!(
+                            "makes the folder {actual}, as group {owner} does: its hosts go \
+                             there too, and its own port and platform stay on them"
+                        );
+                        self.skipped.push(ReportEntry {
+                            line,
+                            name: format!("group {group}"),
+                            host: None,
+                            reason: Some(super::cap_reason(&reason)),
+                        });
+                    }
                     owner == group
                 }
                 None => {
@@ -795,12 +821,6 @@ fn plugin_port(level: &Level) -> Option<u16> {
     })
 }
 
-/// The protocol the connection options of a host name (the first along its
-/// levels): a Telnet or SSH transport (`extras.device_type` ending in
-/// `_telnet`, or `extras.transport`, as Netmiko, Scrapli and NAPALM name it).
-/// With it, when the plugins of that level do not all agree, what each one
-/// says (a Netmiko `device_type` such as `cisco_ios` says SSH), for a note:
-/// the first named still wins.
 /// The folder a group makes below the folder of `parent` (its first parent
 /// group, the folder above): its name, or the part after `<parent>/` when
 /// it is named by its path below that parent, as the Python bridge names
@@ -815,6 +835,12 @@ fn folder_name<'g>(group: &'g str, parent: Option<&str>) -> &'g str {
         .unwrap_or(group)
 }
 
+/// The protocol the connection options of a host name (the first along its
+/// levels): a Telnet or SSH transport (`extras.device_type` ending in
+/// `_telnet`, or `extras.transport`, as Netmiko, Scrapli and NAPALM name it).
+/// With it, when the plugins of that level do not all agree, what each one
+/// says (a Netmiko `device_type` such as `cisco_ios` says SSH), for a note:
+/// the first named still wins.
 fn transport_protocol(chain: &[&Level]) -> (Option<Protocol>, Vec<(String, Protocol)>) {
     for level in chain {
         let Some(Value::Mapping(plugins)) = level.get(CONNECTION_OPTIONS) else {
