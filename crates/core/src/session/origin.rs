@@ -119,6 +119,10 @@ pub struct HostOrigin {
     /// enable secret both live in it, so dropping it (or setting it to
     /// `None`) wipes both (`LoginAnswers`' `Drop`).
     login_answers: Option<LoginAnswers>,
+    /// How an SSH session to the host was reached then, beside its address
+    /// and port (#126, [`super::OwnTarget::route`]): the user's own forwards
+    /// open unasked only while it is what they were kept for.
+    route: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +166,12 @@ impl HostOrigin {
     /// questions with, if anything (#131).
     pub fn login_answers(&self) -> Option<&LoginAnswers> {
         self.login_answers.as_ref()
+    }
+
+    /// How an SSH session to the host was reached when the session was
+    /// worked out, beside its address and port (#126).
+    pub(super) fn route(&self) -> &str {
+        &self.route
     }
 
     /// The workspace's identity, as an approval to forward the agent is
@@ -732,6 +742,7 @@ impl Profiles<'_> {
             reached: Vec::new(),
             moves: Vec::new(),
             login_answers: None,
+            route: super::own_forward::route_of(self.workspace(), host),
         };
         origin.reached = self.reached(host, origin.transport());
         origin

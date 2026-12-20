@@ -235,6 +235,121 @@ fn a_workspace_local_forward_asks_through_the_forward_question() {
 }
 
 #[test]
+fn your_own_forward_is_kept_in_the_data_folder_and_opens_without_asking() {
+    // #126: kept through the editor's commands on this computer only; a
+    // terminal to the host opens it with no forward question, marked as
+    // the user's own, while the workspace's file is untouched.
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&[(
+        "r1.yaml",
+        format!(
+            "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n",
+            server.port()
+        ),
+    )]);
+    let app = TestApp::start();
+    open(&app, &root);
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    assert_eq!(
+        app.call(
+            "forward_check",
+            json!({ "name": "mine", "forward": "off", "own": true })
+        )
+        .as_str()
+        .map(|said| said.contains("`off`")),
+        Some(true)
+    );
+    assert_eq!(
+        app.call(
+            "forward_check",
+            json!({ "name": "mine", "forward": "off", "own": false })
+        ),
+        json!(null)
+    );
+    let listed = app.call("own_forwards_list", json!({ "id": host("r1.yaml") }));
+    assert_eq!(listed["forwards"], json!([]), "{listed}");
+    let now = listed["now"].clone();
+    assert_eq!(now["address"], "127.0.0.1", "{listed}");
+    let refused = app
+        .invoke(
+            "own_forward_add",
+            json!({
+                "id": host("r1.yaml"),
+                "forward": { "name": "mine", "forward": "D *:1080" },
+                "shown": &now,
+            }),
+        )
+        .unwrap_err();
+    assert!(refused.to_string().contains("every address"), "{refused}");
+    // Made on another target than the host's now: refused.
+    let stale = app
+        .invoke(
+            "own_forward_add",
+            json!({
+                "id": host("r1.yaml"),
+                "forward": { "name": "mine", "forward": "D 0" },
+                "shown": { "address": "10.9.9.9", "port": 22, "route": now["route"] },
+            }),
+        )
+        .unwrap_err();
+    assert!(stale.to_string().contains("look again"), "{stale}");
+    let kept = app.call(
+        "own_forward_add",
+        json!({
+            "id": host("r1.yaml"),
+            "forward": { "name": "mine", "forward": "D 0" },
+            "shown": &now,
+        }),
+    );
+    assert_eq!(kept["forwards"][0]["name"], "mine", "{kept}");
+    assert_eq!(kept["forwards"][0]["here"], true, "{kept}");
+    assert_eq!(kept["forwards"][0]["target"], now, "{kept}");
+    assert_eq!(
+        app.call("own_forwards_list", json!({ "id": host("r1.yaml") })),
+        kept
+    );
+    let file = std::fs::read_to_string(app.data_folder().join("own_forwards.json")).unwrap();
+    assert!(file.contains("D 0"), "{file}");
+    let host_file = std::fs::read_to_string(root.join("r1.yaml")).unwrap();
+    assert!(!host_file.contains("forwards"), "{host_file}");
+
+    let session = app.open_session(json!({ "kind": "host", "id": host("r1.yaml") }));
+    // No forward question: the host key comes first.
+    let key = session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "question": key["id"], "decision": "trustOnce" }),
+    );
+    session.connected();
+    let started = std::time::Instant::now();
+    let listed = loop {
+        let listed = app.call("forwards_list", json!({}));
+        if listed.to_string().contains("listening") || started.elapsed().as_secs() > 10 {
+            break listed;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let text = listed.to_string();
+    assert!(
+        text.contains("\"name\":\"mine\"") && text.contains("listening"),
+        "{listed}"
+    );
+    assert!(text.contains("\"own\":true"), "{listed}");
+    app.workspace_answers();
+    session.close();
+}
+
+#[test]
 fn a_key_passphrase_the_user_saves_goes_into_the_sessions_profile() {
     // #121: the shell's saver stores it where the profile's secrets go.
     const PASSPHRASE: &str = "open sesame";

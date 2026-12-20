@@ -275,6 +275,12 @@ fn local(host: &str, port: &str) -> Result<ForwardKind, String> {
     if host.is_empty() {
         return Err("a local forward needs the host to reach".into());
     }
+    if !plain_host(host) {
+        return Err(format!(
+            "`{}` is not a host name or address: use letters, digits, `.`, `-` and `_`",
+            host.escape_default()
+        ));
+    }
     let port = port
         .parse::<u16>()
         .ok()
@@ -343,6 +349,9 @@ pub struct ForwardStatus {
     /// now, at most [`REMOTE_CONNECTIONS_MAX`] (#349).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connections: Option<usize>,
+    /// Whether it is the user's own forward, kept on this computer rather
+    /// than in the workspace (#126, [`super::OwnForwards`]).
+    pub own: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -444,6 +453,7 @@ impl Forwards {
     pub(super) async fn start(
         self: &Arc<Self>,
         forwards: &[PortForward],
+        own: &[String],
         targets: &[(String, Result<Vec<SocketAddr>, String>)],
         device: DeviceConnection,
         events: &mpsc::UnboundedSender<SessionEvent>,
@@ -459,6 +469,7 @@ impl Forwards {
                 state: ForwardState::Stopped,
                 last_failure: None,
                 connections: None,
+                own: own.contains(&forward.name),
             };
             let mut task = None;
             if forward.is_remote() {

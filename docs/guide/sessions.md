@@ -1034,7 +1034,8 @@ to its error output.
 ## Port forwards
 
 A host can forward ports through its SSH session, as `ssh -L`, `ssh -D` and
-`ssh -R` do. Set them per host or per folder in the workspace files (see
+`ssh -R` do. Set them per host or per folder in the host editor or the
+workspace files, or keep your own for a host on this computer only (see
 [Port forwards](inventory.md#port-forwards)); the app opens them each time
 the session connects, over the session's own connection (so through its jump
 hosts, with no second login), and closes them when it ends.
@@ -1108,6 +1109,14 @@ the device tries to send is refused. A remote forward carries at most **16
 connections at once**: further ones the device opens are refused until one
 ends, and the list under **Forwarding n** shows how many are open and says
 when the device went past the limit. A quick connection never opens one.
+
+Your own forwards of a host (kept on this computer, never in the workspace:
+see [Your own forwards](inventory.md#your-own-forwards)) open without these
+questions, local, dynamic and remote alike, since you wrote them, while the
+host is reached as when you added each (its address and port, jump hosts,
+proxy, credential profile and legacy crypto); otherwise each asks as a
+workspace's does, until you keep it for where the host is now. A job, a backup on login, a duplicate or a second
+channel opens none of them.
 
 ## Local shell
 
