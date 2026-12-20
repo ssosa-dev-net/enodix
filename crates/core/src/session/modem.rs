@@ -1568,9 +1568,14 @@ impl Receiver {
 
     fn end_of_file(&mut self, transfer: &mut Transfer, now: Instant) {
         match self.expect {
-            // An EOT again (our ACK was lost), or before any header.
+            // An EOT again (our ACK was lost), or before any header. A file
+            // refused for its name counts too: its second EOT's ACK can be
+            // lost like any other's.
             Expect::Header => {
-                if self.started || transfer.status.files_done > 0 {
+                if self.started
+                    || transfer.status.files_done > 0
+                    || transfer.status.files_skipped > 0
+                {
                     transfer.send(&[ACK]);
                 }
             }

@@ -716,6 +716,87 @@ async fn ymodem_skips_a_name_with_invisible_or_turning_characters_and_goes_on() 
     terminal_is_back(&mut console).await;
 }
 
+/// A YMODEM batch whose first file is refused for its name, run to its
+/// end: the folder's files and the transfer's last status.
+async fn ymodem_after_a_refused_first_file(
+    console: &mut Console,
+    refused: Vec<u8>,
+    plain: &[u8],
+    faults: Faults,
+) -> TransferStatus {
+    let device = ModemDevice::spawn(
+        &console.device,
+        Role::SendYmodem {
+            files: vec![
+                ("flash:config.text".into(), refused),
+                ("vlan.dat".into(), plain.to_vec()),
+            ],
+        },
+        faults,
+    );
+    start(
+        console,
+        ModemProtocol::Ymodem,
+        TransferAction::Receive(console.folder.path().to_path_buf()),
+    )
+    .await;
+    let reported = until_ended(&mut console.events).await;
+    let seen = device.await.unwrap();
+    assert_eq!(seen.ended, Ended::Done(Vec::new()));
+    assert_eq!(files_in(console), ["vlan.dat"]);
+    assert_eq!(
+        fs::read(console.folder.path().join("vlan.dat")).unwrap(),
+        plain
+    );
+    let last = reported.last().clone();
+    assert_eq!(last.state, TransferState::Done);
+    assert_eq!(last.saved, vec![console.folder.path().join("vlan.dat")]);
+    assert_eq!(
+        last.skipped,
+        ["\"flash:config.text\": a drive or a stream, not a plain file name"]
+    );
+    assert_eq!(last.files_skipped, 1);
+    last
+}
+
+#[tokio::test]
+async fn ymodem_acknowledges_a_refused_files_end_again_when_its_ack_was_lost() {
+    let mut console = console().await;
+    let plain = contents(100, 14);
+    // The batch's first file is refused, so nothing was saved yet and no
+    // block of the next file has come: its EOT, sent again, is still
+    // acknowledged, or the device would wait for ever.
+    let last = ymodem_after_a_refused_first_file(
+        &mut console,
+        contents(300, 13),
+        &plain,
+        Faults {
+            lose_eot_ack: Some(0),
+            ..Faults::default()
+        },
+    )
+    .await;
+    assert_eq!(last.bytes, 100);
+    terminal_is_back(&mut console).await;
+}
+
+#[tokio::test]
+async fn ymodem_drops_a_refused_file_of_more_than_255_blocks() {
+    let mut console = console().await;
+    let plain = contents(100, 16);
+    // 300 blocks of 1 KiB: the block number wraps past 255 while the
+    // file is dropped.
+    let last = ymodem_after_a_refused_first_file(
+        &mut console,
+        contents(300 * 1024, 15),
+        &plain,
+        Faults::default(),
+    )
+    .await;
+    assert_eq!(last.bytes, 100);
+    terminal_is_back(&mut console).await;
+}
+
 #[tokio::test]
 async fn cancelling_tells_the_device_and_gives_the_terminal_back_with_what_was_typed() {
     let mut console = console().await;
