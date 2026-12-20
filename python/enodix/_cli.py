@@ -99,6 +99,10 @@ EXIT_SKIPPED = 3
 #: ``run`` or ``backup``: every host that ran finished, but the run could
 #: not be kept whole with the app's runs.
 EXIT_NOT_KEPT = 4
+#: ``run`` or ``backup`` with ``--scheduled``: nothing ran (the logins are in
+#: the vault, none can be read, or the digest differs); the app's runs list
+#: it as a run that did not run.
+EXIT_NOT_RUN = 5
 
 #: What each exit status means, as :attr:`CliFailed.kind` names it.
 _KINDS = {
@@ -106,6 +110,7 @@ _KINDS = {
     EXIT_USAGE: "usage",
     EXIT_SKIPPED: "skipped",
     EXIT_NOT_KEPT: "not_kept",
+    EXIT_NOT_RUN: "not_run",
 }
 
 

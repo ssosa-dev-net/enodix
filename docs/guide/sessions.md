@@ -589,7 +589,8 @@ For a device that is still working on a line when the next arrives, set the
 host's (or folder's) **Paste waits for the prompt (s)**, or `paste_wait_prompt`
 in its file. After each line the paste waits until the device shows its
 prompt again (the platform's prompt, else a word ending in `>`, `#`, `$` or
-`%`, quiet for a moment), and the bar says "waiting for the prompt". The
+`%` that is no progress figure such as `50%` or bar of `#`, quiet for a
+moment), and the bar says "waiting for the prompt". The
 line delay is the least wait. If the prompt does not come within the number
 of seconds, the paste stops and the bar says after which line. 0 (the
 default) does not wait for the prompt. A line that leaves the device

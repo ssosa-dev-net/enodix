@@ -69,12 +69,20 @@ class ExitStatus(BridgeTest):
                 enodix.EXIT_USAGE,
                 enodix.EXIT_SKIPPED,
                 enodix.EXIT_NOT_KEPT,
+                enodix.EXIT_NOT_RUN,
                 101,
             )
         }
         self.assertEqual(
             kinds,
-            {1: "failed", 2: "usage", 3: "skipped", 4: "not_kept", 101: "unknown"},
+            {
+                1: "failed",
+                2: "usage",
+                3: "skipped",
+                4: "not_kept",
+                5: "not_run",
+                101: "unknown",
+            },
         )
         self.assertEqual(enodix.EXIT_OK, 0)
 

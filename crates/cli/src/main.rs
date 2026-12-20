@@ -43,10 +43,10 @@ Usage:
                 [--update [--rename]] [--expect-digest <digest>]
   {NAME} run <workspace folder> <saved job> [--folder <path> | --filter <name> | --host <id>...]
                 [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]]
-                [--allow-skipped] [--json]
+                [--allow-skipped] [--scheduled <name>] [--json]
   {NAME} backup <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
                 [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]]
-                [--allow-skipped] [--json]
+                [--allow-skipped] [--scheduled <name>] [--json]
   {NAME} logins list <workspace folder> [--profile <name>...] [--proxy-login <secret>...]
                 [--json]
   {NAME} logins accept <workspace folder> [--profile <name>...] [--proxy-login <secret>...]
@@ -141,8 +141,16 @@ backup      backs up the configuration of the hosts in the limit (all of
                  this 0
               4  every host that ran finished, but the run could not be kept
                  whole with {PRODUCT}'s runs (not changed by --allow-skipped)
-            The first that applies, in the order 1, 4, 3. --plan exits 0
+              5  with --scheduled: nothing ran, because the logins are in the
+                 vault (nobody is there to unlock it) or none can be read,
+                 or the digest differs; kept with {PRODUCT}'s runs as a run
+                 that did not run, saying why
+            The first that applies, in the order 5, 1, 4, 3. --plan exits 0
             (or 1 when the digest differs).
+            --scheduled <name> is for a run a schedule starts: it needs
+            --expect-digest, names the schedule in the kept run, and never
+            asks anyone: logins come from the keychain only, never from the
+            running {PRODUCT} or the vault.
 logins      the stored logins that wait for a yes before they go anywhere
             (as {PRODUCT}'s card of them shows them): a host file this
             computer has not seen, a changed address, port, proxy, way

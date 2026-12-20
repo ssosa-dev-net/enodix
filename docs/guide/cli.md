@@ -313,8 +313,9 @@ why the run could not be kept whole, if it could not. The exit status:
 | 2 | The command line is not understood |
 | 3 | Every host that ran finished, but hosts were left out (production hosts, guarded lines, no stored login, a platform not approved...). `--allow-skipped` makes this 0 |
 | 4 | Every host that ran finished, but the run could not be kept whole with the app's runs. `--allow-skipped` does not change it |
+| 5 | With `--scheduled` only: nothing ran, because the logins are in the vault (or none can be read here), or the digest differs. The app's runs list it as a run that did not run, saying why |
 
-The first that applies counts, in the order 1, 4, 3. `--plan` exits with 0,
+The first that applies counts, in the order 5, 1, 4, 3. `--plan` exits with 0,
 or 1 when the digest differs. The whole output of each
 host is in the kept run, in the app, which shows the run as running while
 it runs (it cannot be deleted there meanwhile). Ctrl+C stops it: the hosts
@@ -344,6 +345,19 @@ The task's last result is the exit status: 0 when every host was backed
 up, 1 when one failed or the plan changed, 3 when hosts were left out (add
 `--allow-skipped` if that is expected, say production hosts you back up
 in another task), 4 when the run could not be kept.
+
+Add `--scheduled <name>` to a run a scheduler starts (it needs
+`--expect-digest`). The kept run then names the schedule, and the run
+never asks anyone: it reads the logins from the keychain only, never from
+the running app (which would ask you) or the vault (nobody is there to type
+its master password). When it cannot read them, or the plan is not the one
+you reviewed, it runs nothing, exits with 5, and the app's runs list it as
+a run that did not run, saying why, so that a skipped night shows where you
+look for the backups:
+
+```powershell
+schtasks /Create /TN "enodix nightly backup" /SC DAILY /ST 02:00 /TR "\"%LOCALAPPDATA%\enodix\enodix-cli.exe\" backup C:\Work\inventory --scheduled Nightly --expect-digest <digest>"
+```
 
 On Linux, with **cron** (`crontab -e`):
 
@@ -383,7 +397,8 @@ logged in: outside one there is no keychain, the logins can only be in the
 vault, and a timer cannot type its master password, so the run is refused
 with the reason.
 
-The app itself keeps no schedule yet: the system's scheduler runs it.
+The app itself keeps no schedule yet: the system's scheduler runs it, and
+`--scheduled` is how its runs are told apart in the app.
 
 ## Confirm waiting logins and mark proxy logins
 
