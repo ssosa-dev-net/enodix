@@ -32,3 +32,8 @@
 #define DROPBEAR_DSS 0
 #define DROPBEAR_ECDSA 0
 #define DROPBEAR_ED25519 0
+
+/* Security-key host keys (sk-ecdsa, sk-ed25519) are on by default and need
+   both ECDSA and Ed25519; with either left out, 2022.83 fails to build
+   (signkey.c: unknown type name ecc_key). */
+#define DROPBEAR_SK_KEYS 0

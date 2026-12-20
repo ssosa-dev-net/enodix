@@ -26,10 +26,17 @@ RUN curl -fsSLO https://www.openssl.org/source/old/1.0.2/openssl-1.0.2u.tar.gz \
  && make \
  && make install_sw
 
+# sshd 7.5 offers rsa-sha2-512 and rsa-sha2-256 beside ssh-rsa for any RSA
+# host key, whatever HostKeyAlgorithms says (sshd.c, list_hostkey_types), so
+# the group1 node would never sign with SHA-1. Dropping that one line makes
+# it offer ssh-rsa alone, as servers before 7.2 do (checked on the lab,
+# 2026-12-20). Only group1 uses the RSA host key.
 RUN curl -fsSLO https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-7.5p1.tar.gz \
  && echo "9846e3c5fab9f0547400b4d2c017992f914222b3fd1f8eee6c7dc6bc5e59f9f0  openssh-7.5p1.tar.gz" | sha256sum -c - \
  && tar xzf openssh-7.5p1.tar.gz \
  && cd openssh-7.5p1 \
+ && grep -q 'p = ",rsa-sha2-512,rsa-sha2-256";' sshd.c \
+ && sed -i 's/p = ",rsa-sha2-512,rsa-sha2-256";/p = "";/' sshd.c \
  && CFLAGS="-O2 -fcommon" LIBS=-ldl ./configure --prefix=/opt/openssh --sysconfdir=/etc/ssh \
       --with-ssl-dir=/opt/openssl --with-privsep-path=/var/empty \
       --with-sandbox=no --without-pam \
