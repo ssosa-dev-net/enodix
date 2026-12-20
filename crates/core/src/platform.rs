@@ -406,8 +406,9 @@ pub struct BuiltInPlatform {
     /// What the command guard asks about on this platform's hosts, on top
     /// of [`crate::guard::EVERYWHERE`] (#120). Not part of the definition
     /// (nor its digest): no workspace can take them away. Where they come
-    /// from: the commands from each vendor's documentation, their shortest
-    /// forms from memory of the parsers; none was tried on a device (#354).
+    /// from: the commands and the abbreviation rules from each vendor's
+    /// documentation, noted beside each list; the shortest forms judged
+    /// from it, leaning shorter, and none tried on a device yet (#354).
     pub guarded_commands: &'static [&'static str],
     pub username_prompt: Option<&'static str>,
     pub password_prompt: Option<&'static str>,
@@ -500,6 +501,9 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         logout_command: None,
         // `Parsing error: Unknown token 'x'`, `Error: ...` (a refused path or commit).
         error_patterns: Some(r"^(Parsing error:|Error:)"),
+        // SR Linux Configuration Basics Guide 24.10 (`tools platform chassis
+        // reboot`); its CLI's abbreviations are not documented, so the
+        // forms are unchanged, to be checked on the lab's srl1 (#354).
         guarded_commands: &[
             "too[ls] pla[tform] cha[ssis] reb[oot]",
             "too[ls] pla[tform] cha[ssis] pow[er-off]",
@@ -527,9 +531,16 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         logout_command: Some("exit"),
         // `% Invalid input`, `% Incomplete command`, `% Ambiguous command`.
         error_patterns: Some(PERCENT_ERRORS),
+        // EOS User Manual, Command-Line Interface, "Command Execution":
+        // the CLI takes truncated keywords that uniquely correspond to one
+        // command (`con` is ambiguous with `connect`, `conf` is not). The
+        // other forms are judged against the privileged EXEC command list
+        // and lean shorter (`z`: no other command begins with it; `re`:
+        // no other `configure` keyword; `cle`: `cl` is also `clock`). Not
+        // yet checked on the lab's ceos1 (#354).
         guarded_commands: &[
-            "zer[otouch] can[cel]",
-            "conf[igure] rep[lace]",
+            "z[erotouch] c[ancel]",
+            "conf[igure] re[place]",
             "cle[ar] ip bgp *",
             "cle[ar] bgp *",
         ],
@@ -557,6 +568,9 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         error_patterns: Some(
             r"^(% ?(Unknown|Command incomplete|Incomplete|Ambiguous|Invalid|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Unknown command)",
         ),
+        // FRR developer guide, "Command Line Interface", "Command
+        // Abbreviation & Matching Priority": unique prefixes are taken;
+        // `cle` as on IOS. Not yet checked on the lab's frr1 (#354).
         guarded_commands: &["cle[ar] ip bgp *", "cle[ar] bgp *"],
     },
     BuiltInPlatform {
@@ -588,13 +602,22 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         logout_command: Some("exit"),
         // `% Invalid input detected at '^' marker.` (the marker line above it is not matched: the `%` line is always there), `Command rejected: ...`.
         error_patterns: Some(PERCENT_ERRORS),
+        // Cisco IOS XE 17 System Management Configuration Guide, "Using the
+        // Cisco IOS Command-Line Interface": commands and keywords
+        // abbreviate to the characters that allow a unique abbreviation.
+        // Configuration Fundamentals Command Reference (IOS XE), `erase`:
+        // every form (`/all nvram:`, a file system, `startup-config`)
+        // erases, so any word after it is guarded. The prefixes are judged
+        // against the privileged EXEC command list and lean shorter: `er`
+        // (no other command begins with it), `fo` (`f` is also `fsck`),
+        // `fa`, `in`, `ac` (`install`'s `abort`, `add`), `rep` (`revert`),
+        // `cle` (`clock`). Not tried on a device (#354, #84).
         guarded_commands: &[
-            "era[se] fla[sh:]",
-            "era[se] boo[tflash:]",
-            "era[se] /all",
+            "er[ase] <what>",
+            "fo[rmat]",
             "conf[igure] rep[lace]",
-            "fac[tory-reset]",
-            "ins[tall] act[ivate]",
+            "fa[ctory-reset]",
+            "in[stall] ac[tivate]",
             "cle[ar] ip bgp *",
             "cle[ar] bgp *",
         ],
@@ -621,9 +644,16 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         error_patterns: Some(
             r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Syntax error|ERROR:|Invalid command|Unknown command)",
         ),
+        // Cisco Nexus 9000 NX-OS Fundamentals Configuration Guide 10.5(x),
+        // "Understanding the Command-Line Interface": the abbreviation must
+        // be unique among the commands or keywords. Judged against the EXEC
+        // command list, leaning shorter: `ini` and `ins` (`init`,
+        // `install`), `al` (`install`'s `activate`, `add`), `fo`. Not tried
+        // on a device (#354, #86).
         guarded_commands: &[
             "ini[t] sys[tem]",
-            "ins[tall] all",
+            "ins[tall] al[l]",
+            "fo[rmat]",
             "no fea[ture] bgp",
             "conf[igure] rep[lace]",
             "cle[ar] ip bgp *",
@@ -653,12 +683,24 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         error_patterns: Some(
             r"^(error:|syntax error|unknown command|missing argument|statement not found|invalid (command|value))",
         ),
+        // Junos OS CLI User Guide, command completion: letters that
+        // uniquely identify a command or option are taken for it. Judged
+        // against the documented command lists, leaning shorter: `req`
+        // (`restart`), `sy` (`request`'s `security`, `services`,
+        // `support`), `vm` (`virtual-chassis`), `h` and `z` (no other
+        // `request system` option begins with them), `pow` (`power-cycle`
+        // where it exists), `lo` and `fa` in configuration mode (`load`;
+        // its `factory-default`). Not tried on a device (#354, #84).
         guarded_commands: &[
-            "req[uest] vmh[ost] reb[oot]",
-            "req[uest] vmh[ost] hal[t]",
-            "req[uest] vmh[ost] pow[er-off]",
-            "req[uest] sys[tem] sof[tware] add",
-            "loa[d] fac[tory-default]",
+            "req[uest] sy[stem] reb[oot]",
+            "req[uest] sy[stem] h[alt]",
+            "req[uest] sy[stem] pow[er-off]",
+            "req[uest] sy[stem] z[eroize]",
+            "req[uest] vm[host] reb[oot]",
+            "req[uest] vm[host] h[alt]",
+            "req[uest] vm[host] pow[er-off]",
+            "req[uest] sy[stem] sof[tware] add",
+            "lo[ad] fa[ctory-default]",
             "res[tart] rou[ting]",
         ],
     },
