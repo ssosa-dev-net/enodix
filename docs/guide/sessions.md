@@ -637,7 +637,7 @@ removing the BGP process, `no router bgp` with its AS number or without.
 Each built-in platform adds its own: on IOS `erase` with anything after
 it (`erase flash:`, `erase /all nvram:`), `format`, `configure replace`,
 `factory-reset`, `install activate` and clearing every BGP session; on NX-OS `init system`, `install all`, `format`, `no feature bgp`; on EOS `zerotouch
-cancel`; on Junos `request vmhost reboot`, `load factory-default`, `restart
+cancel` and `zerotouch disable` (both reload the switch); on Junos `request vmhost reboot`, `load factory-default`, `restart
 routing`; on SR Linux `tools platform chassis reboot`. A host whose
 platform is not a built-in one (no platform, or one your workspace
 defines) also gets every built-in platform's `erase`, `format`, `reload`
@@ -653,9 +653,12 @@ approve it on this computer (see [Inventory](inventory.md)).
 
 Short forms count down to the shortest the app knows. On every host:
 `rel`, `wr e`, `era start`, `req sys reb`, `form`. Each platform's own
-are shorter where its parser takes them, as its vendor's documentation
-describes abbreviations: on IOS `er st`, `er nv`, `fo flash:`, `fa`; on
-Junos `req sy reb`, `req sy h`, `req sy z`, `lo fa`; on EOS `z c`. On a
+are shorter where its parser takes them: as the lab's devices took them
+for EOS, FRR and Junos, and as the vendor's documentation describes
+abbreviations for IOS and NX-OS. On IOS `er st`, `er nv`, `fo flash:`,
+`fa`; on Junos `req sy r`, `req sy h`, `req sy po`, `req sy z`, `l f`,
+`res ro`; on EOS `z c`, `conf r`, `cle bg *`, `no router bg`; on FRR
+`c ip b *`, `cl b *`, `no router bg`. SR Linux takes no abbreviations. On a
 host with no platform (or one your workspace defines), `format` counts
 from `form`, so that a shell's `for` loop is not asked about. So does a command run from another mode or
 another command: `do reload` (IOS configuration mode), `run request system
@@ -682,9 +685,11 @@ does not see:
 - a command split over two pastes, or over two lines;
 - a line edited with keys that move the cursor (`^A`, an Escape and a
   letter) and then text typed in the middle;
-- a form shorter than the app's: each platform's shortest forms come
-  from its vendor's documentation and have not yet been tried on a
-  device, and a host with no platform gets the longer forms of every
+- a form shorter than the app's: each platform's shortest forms were
+  checked on one release (cEOS 4.36.0.1F, FRR 10.2.1, cJunos Evolved
+  25.4R1.13, SR Linux 24.10.1) or, for IOS and NX-OS, come from the
+  vendor's documentation, so another release or model may take a
+  shorter one; and a host with no platform gets the longer forms of every
   host for all but `erase`, `reload` and `write` (`req sys reb`, not
   `req sy reb`; `form`, not `fo`), so a device may accept a shorter one;
 - aliases, macros and scripts on the device;

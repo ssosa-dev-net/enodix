@@ -567,6 +567,11 @@ export interface StoredRun {
   /** Why it was cancelled when the user did not cancel it ("the app was
    * closed while the job ran"). */
   cancel_reason?: string;
+  /** The schedule that started it (#329): `enodix-cli --scheduled`. */
+  schedule?: string;
+  /** Why a scheduled run did not run at all (#329): its logins are in the
+   * vault, or its plan is not the one reviewed. It has no hosts. */
+  not_run?: string;
 }
 
 export interface RunList {

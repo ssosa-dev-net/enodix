@@ -37,6 +37,7 @@ mod process;
 pub mod python;
 pub mod quick;
 pub mod retention;
+pub mod schedule;
 pub mod scrollback;
 pub mod serve;
 pub mod session;
