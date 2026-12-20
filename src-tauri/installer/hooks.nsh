@@ -86,9 +86,26 @@ VIAddVersionKey "Comments" "${ENODIX_DESCRIPTION}"
 ; from Windows Credential Manager while the headless binary is still here
 ; (`--yes`: without it, the binary only says what it would remove), under
 ; the identifier and under the former ones (#185).
+;
+; On any uninstall but an update, data box ticked or not, the tasks the app
+; registered with Task Scheduler for its schedules go too (#329): they
+; would start a program that is no longer there. The schedules stay with
+; the data (if it is kept): a later install registers them again at its
+; first start.
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${ENODIX_CLI}" "${ENODIX_CLI}"
+  ${If} $UpdateMode <> 1
+    DetailPrint "$(enodixRemoveSchedules)"
+    nsExec::ExecToLog '"$INSTDIR\${ENODIX_CLI}" unregister-schedules --yes'
+    Pop $0
+    ${If} $0 != "0"
+      DetailPrint "$(enodixSchedulesNotRemoved)"
+      ${IfNot} ${Silent}
+        MessageBox MB_ICONEXCLAMATION|MB_OK "$(enodixSchedulesNotRemoved)"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
     DetailPrint "$(enodixClearKeychain)"

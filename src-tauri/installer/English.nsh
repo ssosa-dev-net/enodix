@@ -34,3 +34,5 @@ LangString webview2InstallSuccess ${LANG_ENGLISH} "WebView2 installed successful
 LangString deleteAppData ${LANG_ENGLISH} "Also delete settings, saved logins and the vault, config backups, kept job results, session logs and the Python environment"
 LangString enodixClearKeychain ${LANG_ENGLISH} "Removing the saved logins from Windows Credential Manager..."
 LangString enodixKeychainNotCleared ${LANG_ENGLISH} "The saved logins could not be removed from Windows Credential Manager. Remove the entries whose names start with ${BUNDLEID} or ${ENODIX_FORMER_IDENTIFIERS} there."
+LangString enodixRemoveSchedules ${LANG_ENGLISH} "Removing the scheduled tasks ${PRODUCTNAME} registered..."
+LangString enodixSchedulesNotRemoved ${LANG_ENGLISH} "Some scheduled tasks ${PRODUCTNAME} registered could not be removed. Remove them in Task Scheduler, in the ${PRODUCTNAME} folder."

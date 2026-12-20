@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use enodix_core::activity::{ActivityEntry, ActivityLog};
 use enodix_core::app_state::{resolved_path, same_folder, AppState, KnownWorkspace};
+use enodix_core::schedule;
 use enodix_core::approvals::Approvals;
 use enodix_core::configs::{
     BackedUpHost, ConfigSearch, ConfigSearchResults, ConfigStore, ConfigVersion, HostComparison,
@@ -107,6 +108,7 @@ mod page_watch;
 mod paste_wait;
 mod python;
 mod recording;
+mod schedules;
 mod session_windows;
 mod steps;
 #[cfg(test)]
@@ -1053,14 +1055,20 @@ fn workspaces_list(shell: State<'_, Shell>) -> Vec<KnownWorkspace> {
 }
 
 /// Takes the workspace at `path` off the known workspaces. Its folder is
-/// left as it is. The open workspace cannot be taken off.
+/// left as it is; its schedules on this computer go (#329). The open
+/// workspace cannot be taken off.
 #[tauri::command]
-fn workspace_forget(shell: State<'_, Shell>, path: PathBuf) -> Result<Vec<KnownWorkspace>, String> {
+fn workspace_forget(
+    shell: State<'_, Shell>,
+    schedules: State<'_, schedules::Schedules>,
+    path: PathBuf,
+) -> Result<Vec<KnownWorkspace>, String> {
     let open = shell.workspace().as_ref().map(|w| w.root().to_path_buf());
     shell
         .update_state(|state| state.forget(&path, open.as_deref()))
         .map_err(|error| format!("the list of workspaces could not be saved: {error}"))?
         .map_err(|error| error.to_string())?;
+    schedules::workspace_forgotten(&schedules, &resolved_path(&path));
     Ok(shell.known_workspaces())
 }
 
@@ -3125,15 +3133,28 @@ fn job_run_again_now(
 }
 
 /// Saves a job under a name in the workspace's jobs file, in place of the
-/// one called `previous` (a rename or a change), or as a new one.
+/// one called `previous` (a rename or a change), or as a new one. A rename
+/// takes the job's schedules along (#329); the result says so, or why it
+/// could not.
 #[tauri::command]
 fn saved_job_save(
     shell: State<'_, Shell>,
+    schedules: State<'_, schedules::Schedules>,
     previous: Option<String>,
     job: SavedJob,
-) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| {
+) -> Result<Edited<Option<String>>, String> {
+    let workspace_id = workspace_id(&shell).ok();
+    let edited = edit(&shell, |workspace| {
         workspace.save_job(previous.as_deref(), &job)
+    })?;
+    let result = previous
+        .filter(|previous| *previous != job.name)
+        .and_then(|previous| {
+            schedules::job_renamed(&schedules, workspace_id.as_deref(), &previous, &job.name)
+        });
+    Ok(Edited {
+        workspace: edited.workspace,
+        result,
     })
 }
 
@@ -3144,10 +3165,20 @@ fn saved_job_secret_answers(step: JobStep) -> Vec<String> {
     enodix_core::workspace::secret_answers(&step)
 }
 
-/// Deletes the saved job `name` from the workspace's jobs file.
+/// Deletes the saved job `name` from the workspace's jobs file, and its
+/// schedules (#329); the result says so, or why they could not go.
 #[tauri::command]
-fn saved_job_delete(shell: State<'_, Shell>, name: String) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| workspace.delete_job(&name))
+fn saved_job_delete(
+    shell: State<'_, Shell>,
+    schedules: State<'_, schedules::Schedules>,
+    name: String,
+) -> Result<Edited<Option<String>>, String> {
+    let workspace_id = workspace_id(&shell).ok();
+    let edited = edit(&shell, |workspace| workspace.delete_job(&name))?;
+    Ok(Edited {
+        workspace: edited.workspace,
+        result: schedules::job_deleted(&schedules, workspace_id.as_deref(), &name),
+    })
 }
 
 /// Plans the saved job `name` as the open workspace is now (refused, saying
@@ -6478,6 +6509,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // Credential Manager: the Linux keychain came after the rename
             // (#185), so the move never waits for the Secret Service.
             let keychain_wanted = credential_store.is_none() && cfg!(windows);
+            // A scheduled run is given the same data folder (#329).
+            let given_data_folder = data_folder.clone();
             let (data_folder, local_folder, log_folder, keychain_prefix, renamed) =
                 match data_folder {
                     Some(folder) => {
@@ -6844,11 +6877,27 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 .path()
                 .resource_dir()
                 .unwrap_or_else(|_| program_folder.clone());
+            let install = InstallKind::detect(&program_folder, &resource_folder);
             let checker = UpdateChecker::new(
                 UpdateSource::choose(override_address.as_deref(), built_in),
                 &app.package_info().version.to_string(),
-                InstallKind::detect(&program_folder, &resource_folder),
+                install,
             )?;
+            // Schedules (#329): registered with the system's scheduler by
+            // an installed copy; a test run writes them to a folder.
+            app.manage(schedules::Schedules::new(schedule::scheduling_for(
+                schedule::SchedulingPlace {
+                    local_folder: local_folder.clone(),
+                    program: std::env::current_exe()?,
+                    cli: program_folder
+                        .join(format!("enodix-cli{}", std::env::consts::EXE_SUFFIX)),
+                    install,
+                    data_folder: given_data_folder,
+                    product: product_name(app.handle()),
+                    smoke_folder: smoke.then(|| local_folder.join("smoke-scheduled-tasks")),
+                },
+            )));
+            schedules::check_at_start(app.handle().clone());
             app.manage(python::PythonSetup::new(
                 folders.clone(),
                 program_folder.clone(),
@@ -7067,6 +7116,11 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             saved_job_delete,
             saved_job_secret_answers,
             saved_job_plan,
+            schedules::schedules_list,
+            schedules::schedules_check_dismiss,
+            schedules::schedule_plan,
+            schedules::schedule_set,
+            schedules::schedule_remove,
             job_runs,
             activity_day,
             job_run,

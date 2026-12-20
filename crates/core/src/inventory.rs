@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 
 use serde::ser::SerializeMap;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::import::is_secret_name;
 use crate::names;
@@ -31,8 +31,9 @@ use crate::workspace::{
 /// meaning or goes away; new fields may be added without a change.
 pub const FORMAT: u32 = 1;
 
-/// Which hosts to export.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Which hosts to export. Kept with a schedule (#329) as `{kind, value}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
 pub enum Limit {
     /// Every host of the workspace.
     All,

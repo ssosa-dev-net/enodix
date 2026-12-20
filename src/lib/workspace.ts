@@ -1655,13 +1655,17 @@ export function deleteSnippet(name: string) {
   return invoke<Edited<null>>("snippet_delete", { name });
 }
 
-/** Saves a job in place of the one called `previous`, or as a new one. */
+/**
+ * Saves a job in place of the one called `previous`, or as a new one. The
+ * result: what a rename did to the job's schedules (#329), if anything.
+ */
 export function saveJob(previous: string | null, job: SavedJob) {
-  return invoke<Edited<null>>("saved_job_save", { previous, job });
+  return invoke<Edited<string | null>>("saved_job_save", { previous, job });
 }
 
+/** Deletes a saved job; the result: its schedules removed too (#329). */
 export function deleteJob(name: string) {
-  return invoke<Edited<null>>("saved_job_delete", { name });
+  return invoke<Edited<string | null>>("saved_job_delete", { name });
 }
 
 /**

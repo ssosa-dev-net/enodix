@@ -21,6 +21,7 @@ mod approvals;
 mod credentials;
 mod jobs;
 mod netbox;
+mod schedules;
 mod tunnel;
 
 use credentials::PRODUCT;
@@ -55,6 +56,7 @@ Usage:
   {NAME} proxy-login mark <workspace folder> <secret> [--yes]
   {NAME} proxy-login unmark <workspace folder> <secret>
   {NAME} clear-keychain --yes
+  {NAME} unregister-schedules --yes
   {NAME} --approval-from-stdin <command> <arguments>
   {NAME} --help | --version
 
@@ -180,6 +182,14 @@ clear-keychain
             many it removed. Without --yes it only says how many it would
             remove, and removes nothing. The vault is not touched.
             Uninstalling {PRODUCT} with its data deleted runs it.
+unregister-schedules
+            removes from the system's scheduler (Task Scheduler on Windows,
+            the user's systemd timers on Linux) every task {PRODUCT}
+            registered on this computer for its schedules, of every
+            workspace. The schedules themselves stay in the data folder, and
+            {PRODUCT} registers them again when it next starts. Without
+            --yes it only says how many it would remove. Uninstalling
+            {PRODUCT} runs it; on Linux, run it before removing the package.
 
 A value that starts with - goes after --, which ends the options
 (`{NAME} secret -- <workspace folder> -ro`); an option's value can always be
@@ -259,6 +269,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
         Some("run") => jobs::run(&args[1..]),
         Some("backup") => jobs::backup(&args[1..]),
         Some("clear-keychain") => credentials::clear_keychain(&args[1..]),
+        Some("unregister-schedules") => schedules::unregister(&args[1..]),
         Some("logins") => approvals::logins(&args[1..]),
         Some("proxy-login") => approvals::proxy_login(&args[1..]),
         Some(other) => Err(Failure::Usage(format!("unknown command {other:?}"))),

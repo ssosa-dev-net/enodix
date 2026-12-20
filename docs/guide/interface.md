@@ -141,8 +141,14 @@ it, and the terminals in tabs and split panes.
   computer is shown above the list, every command and pattern of it, with
   **Approve on this computer**, and its hosts warn that the job will
   refuse them until then.
+- **Schedules** (the Jobs view, under Saved jobs): the workspace's
+  schedules on this computer, each with what it runs, when, when it is
+  next due and how its last run went (click it to open that run); **New…**
+  sets one and **Review…** changes one or shows its plan again, both
+  showing the plan before **Set schedule**; × removes one (asked first).
+  See [Schedules](jobs.md#schedules).
 - **Scheduled runs**: a run that `enodix-cli run` or `backup` made with
-  `--scheduled <name>` (see [the headless binary](cli.md#on-a-schedule))
+  `--scheduled <name>` (a schedule, or see [the headless binary](cli.md#on-a-schedule))
   names its schedule in the Jobs view's list and in its tab. One that ran
   nothing (its logins are in the vault, which nobody was there to unlock,
   or its plan is no longer the one reviewed) is listed as **not run**, and

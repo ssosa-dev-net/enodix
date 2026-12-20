@@ -1,12 +1,13 @@
 <script lang="ts">
   import IconButton from "./IconButton.svelte";
   // The Jobs side view (#69): the jobs running here at the top with their
-  // progress, the workspace's saved jobs, then every kept run, newest
-  // first. A run opens in a tab (its job's own tab if that is still open);
+  // progress, the workspace's saved jobs, its schedules on this computer
+  // (#329), then every kept run, newest first. A run opens in a tab (its job's own tab if that is still open);
   // a running one can be cancelled from here.
   import Square from "@lucide/svelte/icons/square";
   import ActivityDay from "./ActivityDay.svelte";
   import SavedJobsPanel from "./SavedJobsPanel.svelte";
+  import SchedulesPanel from "./SchedulesPanel.svelte";
   import {
     cancelJob,
     listRuns,
@@ -159,6 +160,8 @@
     {/if}
 
     <SavedJobsPanel />
+
+    <SchedulesPanel runs={list?.runs ?? []} />
 
     <section class="group past" data-runs>
       <h3>Past runs</h3>

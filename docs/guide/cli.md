@@ -419,8 +419,11 @@ logged in: outside one there is no keychain, the logins can only be in the
 vault, and a timer cannot type its master password, so the run is refused
 with the reason.
 
-The app itself keeps no schedule yet: the system's scheduler runs it, and
-`--scheduled` is how its runs are told apart in the app.
+The app can do all of this for you: a schedule set in its Jobs view
+([Schedules](jobs.md#schedules)) is registered with Task Scheduler or as a
+systemd user timer, with the digest of the plan you reviewed there and
+`--scheduled`. A schedule you register by hand, as above, is yours to keep
+up: the app neither lists nor removes it.
 
 ## Confirm waiting logins and mark proxy logins
 
@@ -555,6 +558,17 @@ in), under its name, under the name it had up to 0.8.1 and
 under the one only test builds had, and says how many. Without `--yes` it only says how many
 it would remove, and removes nothing. The vault is not touched. The
 uninstaller runs it when you tick the data box (see [Uninstall](install.md#uninstall)).
+
+## Remove the scheduled tasks
+
+`enodix-cli unregister-schedules --yes` removes every task enodix
+registered on this computer for its [schedules](jobs.md#schedules), of
+every workspace: from Task Scheduler on Windows, from your systemd user
+timers on Linux. The schedules themselves stay in the data folder, and the
+app registers them again when it next starts (remove them in the app to be
+rid of them). Without `--yes` it only says how many it would remove. The
+uninstaller runs it on Windows; on Linux, run it before you remove the
+package ([enodix on Linux](linux.md#remove-it)).
 
 ## Using it from Python
 

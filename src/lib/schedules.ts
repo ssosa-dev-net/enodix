@@ -1,0 +1,264 @@
+// Schedules (#329): a saved job or a config backup that runs by itself,
+// registered by the app with the system's scheduler (Task Scheduler on
+// Windows, a systemd user timer on Linux). The core keeps them on this
+// computer, by workspace id; here they are listed, planned for review, set
+// and removed.
+
+import { invoke } from "@tauri-apps/api/core";
+import type { JobPlan, JobTarget, StoredRun } from "./jobs";
+
+export type Day = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
+
+export const DAYS: { day: Day; name: string }[] = [
+  { day: "mon", name: "Mon" },
+  { day: "tue", name: "Tue" },
+  { day: "wed", name: "Wed" },
+  { day: "thu", name: "Thu" },
+  { day: "fri", name: "Fri" },
+  { day: "sat", name: "Sat" },
+  { day: "sun", name: "Sun" },
+];
+
+/** When a schedule runs, on the local clock. */
+export type ScheduleWhen =
+  | { kind: "daily"; at: string }
+  | { kind: "weekly"; days: Day[]; at: string }
+  | { kind: "everyHours"; hours: number; from: string };
+
+/** What a schedule runs. */
+export type ScheduledWork =
+  { kind: "backup" } | { kind: "savedJob"; name: string };
+
+/** Which hosts, as `enodix-cli` limits them. */
+export type ScheduleLimit =
+  | { kind: "all" }
+  | { kind: "folder"; value: string }
+  | { kind: "filter"; value: string }
+  | { kind: "hosts"; value: string[] };
+
+/** When a schedule is next due. */
+export interface NextDue {
+  /** The moment, RFC 3339; null when the clock skips that time. */
+  at: string | null;
+  /** `YYYY-MM-DD HH:MM` on the clock. */
+  clock: string;
+  /** Summer time starts then: the time does not exist that day. */
+  skipped?: boolean;
+}
+
+export interface Schedule {
+  id: string;
+  name: string;
+  /** The workspace's folder it runs. */
+  workspace: string;
+  work: ScheduledWork;
+  limit: ScheduleLimit;
+  when: ScheduleWhen;
+  /** The digest of the plan reviewed: any other plan is not run. */
+  digest: string;
+  production: boolean;
+  guarded: boolean;
+  allowSkipped: boolean;
+  /** The day it was set. */
+  since: string;
+  /** When its plan was reviewed. */
+  reviewed: string;
+  /** When it runs, in words. */
+  whenText: string;
+  nextDue: NextDue | null;
+}
+
+export interface ScheduleNote {
+  workspace: string;
+  id: string;
+  name: string;
+}
+
+/** What the app's start found of the registered tasks. */
+export interface ScheduleCheck {
+  registeredAgain: ScheduleNote[];
+  updated: ScheduleNote[];
+  removed: string[];
+  workspaceGone: ScheduleNote[];
+  failed: { name: string; reason: string }[];
+}
+
+export interface SchedulesView {
+  /** Why schedules cannot be set here (macOS, a portable copy). */
+  refused: string | null;
+  /** The logins are in the vault: scheduled runs cannot unlock it. */
+  vault: boolean;
+  schedules: Schedule[];
+  checked: ScheduleCheck | null;
+  problem: string | null;
+}
+
+export interface SchedulePlan {
+  target: JobTarget;
+  plan: JobPlan;
+  digest: string;
+  vault: boolean;
+}
+
+export interface NewSchedule {
+  id?: string | null;
+  name: string;
+  work: ScheduledWork;
+  limit: ScheduleLimit;
+  when: ScheduleWhen;
+  digest: string;
+  production: boolean;
+  guarded: boolean;
+  allowSkipped: boolean;
+}
+
+export function listSchedules() {
+  return invoke<SchedulesView>("schedules_list");
+}
+
+export function dismissScheduleCheck() {
+  return invoke<void>("schedules_check_dismiss");
+}
+
+/** Plans `work` as its scheduled run will, for the user to review. */
+export function planSchedule(
+  work: ScheduledWork,
+  limit: ScheduleLimit,
+  production: boolean,
+  guarded: boolean,
+) {
+  return invoke<SchedulePlan>("schedule_plan", {
+    work,
+    limit,
+    production,
+    guarded,
+  });
+}
+
+/** Sets `schedule` (refused if its plan is no longer the one shown). */
+export function setSchedule(schedule: NewSchedule) {
+  return invoke<Schedule>("schedule_set", { schedule });
+}
+
+export function removeSchedule(id: string) {
+  return invoke<void>("schedule_remove", { id });
+}
+
+/** What a schedule runs, in words. */
+export function workText(work: ScheduledWork): string {
+  return work.kind === "backup" ? "Config backup" : work.name;
+}
+
+/** Which hosts, in words. */
+export function limitText(limit: ScheduleLimit): string {
+  switch (limit.kind) {
+    case "all":
+      return "every host";
+    case "folder":
+      return limit.value.replace(/^[/\\]+|[/\\]+$/g, "") === ""
+        ? "every host"
+        : `folder ${limit.value}`;
+    case "filter":
+      return `filter ${limit.value}`;
+    case "hosts":
+      return limit.value.length === 1
+        ? limit.value[0]
+        : `${limit.value.length} hosts`;
+  }
+}
+
+/** When it is next due, in words. */
+export function nextDueText(due: NextDue | null): string {
+  if (!due) return "never";
+  if (due.skipped)
+    return `${due.clock}, a time the clock skips (summer time starts): the system's scheduler decides when it runs`;
+  const date = due.at ? new Date(due.at) : null;
+  return date && !Number.isNaN(date.getTime())
+    ? date.toLocaleString(undefined, {
+        weekday: "short",
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : due.clock;
+}
+
+/** How a schedule's last run went, from the kept runs (newest first). */
+export interface LastOutcome {
+  run: StoredRun;
+  kind: "ok" | "failed" | "notRun" | "unfinished";
+  text: string;
+  /** Its plan is no longer the one reviewed: review it again. */
+  needsReview: boolean;
+}
+
+export function lastOutcome(
+  name: string,
+  runs: StoredRun[],
+): LastOutcome | null {
+  const run = runs.find((entry) => entry.schedule === name);
+  if (!run) return null;
+  if (run.not_run) {
+    return {
+      run,
+      kind: "notRun",
+      text: `not run: ${run.not_run}`,
+      needsReview: run.not_run.includes("not the one reviewed"),
+    };
+  }
+  if (!run.ended) {
+    return {
+      run,
+      kind: "unfinished",
+      text: "running, or interrupted",
+      needsReview: false,
+    };
+  }
+  const failed = run.hosts.filter(
+    (host) => host.state.kind === "failed" || host.state.kind === "cancelled",
+  ).length;
+  const done = run.hosts.length - failed;
+  return failed > 0
+    ? {
+        run,
+        kind: "failed",
+        text: `${done} done, ${failed} failed`,
+        needsReview: false,
+      }
+    : { run, kind: "ok", text: `${done} done`, needsReview: false };
+}
+
+/** What the start's check found, line by line. */
+export function checkLines(check: ScheduleCheck): string[] {
+  const names = (notes: ScheduleNote[]) =>
+    notes.map((note) => note.name).join(", ");
+  const lines: string[] = [];
+  if (check.registeredAgain.length)
+    lines.push(
+      `Registered again (their task was gone): ${names(check.registeredAgain)}.`,
+    );
+  if (check.updated.length)
+    lines.push(
+      `Registered again as they are now (their task differed): ${names(check.updated)}.`,
+    );
+  if (check.removed.length)
+    lines.push(
+      `Removed ${check.removed.length} task${check.removed.length === 1 ? "" : "s"} no schedule has any more.`,
+    );
+  if (check.workspaceGone.length)
+    lines.push(
+      `The workspace folder is not there for: ${names(check.workspaceGone)}. Their runs fail until it is back: open the workspace from its new place, or remove them.`,
+    );
+  for (const failure of check.failed)
+    lines.push(`${failure.name ? `${failure.name}: ` : ""}${failure.reason}`);
+  return lines;
+}
+
+/** The names of the hosts a plan left out for `kind` (a skip reason). */
+export function leftOut(plan: JobPlan, kind: string): string[] {
+  return plan.skipped
+    .filter((host) => host.reason.kind === kind)
+    .map((host) => host.name);
+}

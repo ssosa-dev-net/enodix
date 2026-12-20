@@ -1251,6 +1251,144 @@ fn a_scheduled_run_runs_only_the_plan_reviewed() {
     assert_eq!(device.received("echo bye"), 0);
 }
 
+/// The plan the app shows when a schedule is set (`schedule::plan`, with
+/// the profiles the app reads) has the digest the binary's `--plan` shows,
+/// and the arguments the schedule registers run it (#329). The keychain
+/// entries are under this test's own prefix, removed afterwards.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn the_plan_reviewed_for_a_schedule_is_the_one_its_run_expects() {
+    use enodix_core::approvals::Approvals;
+    use enodix_core::credentials::{KeychainStore, LoginPlaces, Profiles};
+    use enodix_core::inventory::Limit;
+    use enodix_core::job::Unattended;
+    use enodix_core::schedule::{self, ScheduledRun, ScheduledWork};
+    use enodix_core::workspace::Workspace;
+
+    struct Cleanup(KeychainStore);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.0.remove_all();
+        }
+    }
+
+    if !keychain_support::keychain_here() {
+        return;
+    }
+    keychain_support::sweep_leftovers();
+    let device = Device::start("r1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        ("_snippets.yaml", "Hello: echo hello\n".into()),
+        (
+            "_jobs.yaml",
+            "Greet:\n  snippet: Hello\n  folder: Site\n".into(),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let random: u64 =
+        std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 2);
+    let prefix = format!("enodix-test-{random:016x}");
+    let keychain = Cleanup(KeychainStore::new(prefix.clone()));
+    keychain
+        .0
+        .put(
+            SCOPE,
+            &CredentialProfile {
+                name: "lab".into(),
+                username: "admin".into(),
+                auth: ProfileAuth::Password {
+                    password: "s3cret".into(),
+                },
+                enable_secret: None,
+            },
+        )
+        .unwrap();
+
+    for (work, command) in [
+        (
+            ScheduledWork::SavedJob {
+                name: "Greet".into(),
+            },
+            vec!["run", setup.ws(), "Greet"],
+        ),
+        (ScheduledWork::Backup, vec!["backup", setup.ws()]),
+    ] {
+        let mut shown = command.clone();
+        shown.extend(["--plan", "--json"]);
+        let output = setup
+            .command(&shown)
+            .env("ENODIX_KEYCHAIN_PREFIX", &prefix)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        let digest = json(&output)["digest"].as_str().unwrap().to_string();
+
+        let workspace = Workspace::open(&setup.workspace).unwrap();
+        let profiles = Profiles::new(&keychain.0, &workspace)
+            .with_places(LoginPlaces::in_data_folder(&setup.data))
+            .with_approvals(Approvals::in_data_folder(&setup.data));
+        let (_, plan) = schedule::plan(
+            &workspace,
+            &profiles,
+            &work,
+            &Limit::All,
+            &Unattended::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.review_digest(), digest, "{work:?}");
+
+        let scheduled = ScheduledRun {
+            name: "Nightly".into(),
+            work: work.clone(),
+            workspace: setup.workspace.clone(),
+            limit: Limit::All,
+            digest,
+            production: false,
+            guarded: false,
+            allow_skipped: false,
+        };
+        let arguments = scheduled.arguments().unwrap();
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let output = setup
+            .command(&arguments)
+            .env("ENODIX_KEYCHAIN_PREFIX", &prefix)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{work:?}: {}", stderr(&output));
+    }
+    let runs = setup.runs();
+    assert_eq!(runs.len(), 2);
+    assert!(runs
+        .iter()
+        .all(|run| run.schedule.as_deref() == Some("Nightly") && run.not_run.is_none()));
+}
+
+/// `unregister-schedules` removes nothing it was not asked to, and with
+/// nothing registered says so. (A data folder of the test's own, with no
+/// schedules: it never reaches the system's scheduler.)
+#[test]
+fn unregister_schedules_says_what_it_would_remove() {
+    let setup = Setup::new(&[]);
+    let output = setup.command(&["unregister-schedules"]).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let said = stdout(&output);
+    if cfg!(target_os = "macos") {
+        assert!(said.contains("nothing to remove"), "{said}");
+    } else {
+        assert!(said.contains("registered no scheduled task"), "{said}");
+        let output = setup
+            .command(&["unregister-schedules", "--yes"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(stdout(&output).contains("removed 0 scheduled tasks"));
+    }
+    for wrong in [&["unregister-schedules", "--yes", "x"][..], &["unregister-schedules", "--no"]] {
+        assert_eq!(setup.command(wrong).output().unwrap().status.code(), Some(2));
+    }
+}
+
 /// The keychain under a random `enodix-test-*` prefix of a test's own,
 /// everything under it removed when dropped; `None` when there is no
 /// keychain here.
@@ -1598,6 +1736,7 @@ fn the_help_lists_the_commands() {
     assert!(help.contains("--production"), "{help}");
     // The exit statuses scripts and schedulers tell apart (#362).
     assert!(help.contains("--allow-skipped"), "{help}");
+    assert!(help.contains("unregister-schedules --yes"), "{help}");
     for status in [
         "0  every host",
         "1  a host failed",

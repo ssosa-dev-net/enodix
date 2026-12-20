@@ -115,6 +115,7 @@ pub mod proxies;
 pub mod proxy;
 pub mod python;
 pub mod raw;
+pub mod schedule;
 pub mod scp;
 pub mod serial;
 pub mod sftp;
