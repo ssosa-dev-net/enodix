@@ -134,8 +134,8 @@ pub use running::{FollowedRun, RunningJobs, APP_CLOSED, APP_CLOSE_WAIT};
 pub use script::{ScriptOptions, ScriptTargets, SCRIPT_OUTPUT};
 pub use settings::{HostTimeouts, JobSettings, Timeout, TimeoutSource};
 pub use unattended::{
-    plan_saved_within, plan_unattended, run_unattended, target_of, Unattended, UnattendedError,
-    UnattendedOutcome, UnattendedRunError, INTERRUPTED,
+    plan_saved_within, plan_unattended, run_unattended, saved_job_within, target_of, Unattended,
+    UnattendedError, UnattendedOutcome, UnattendedRunError, INTERRUPTED,
 };
 
 /// Which hosts a job runs on.
