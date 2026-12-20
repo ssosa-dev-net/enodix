@@ -535,6 +535,65 @@ fn the_preview_says_what_an_update_would_clear() {
 }
 
 #[test]
+fn a_sync_without_rename_lists_the_hosts_it_would_rename() {
+    let setup = Setup::new();
+    let _app = setup.app();
+    let netbox = FakeNetBox::start(vec![device(1, "r1", "Site A", "10.0.0.1")]);
+    json_of(&setup.netbox("apply", &netbox, &[]));
+    *netbox.devices.lock().unwrap() = vec![device(1, "r1-new", "Site A", "10.0.0.1")];
+    let host = || fs::read_to_string(setup.workspace.join("Site A/r1.yaml")).unwrap();
+
+    let preview = setup.netbox("preview", &netbox, &[]);
+    let answer = json_of(&preview);
+    assert_eq!(
+        answer["preview"]["hosts"][0]["rename"],
+        json!({ "from": "r1", "to": "r1-new", "refused": null })
+    );
+    let said = stderr(&preview);
+    assert!(
+        said.contains("r1 would be renamed r1-new (apply --update --rename follows it)")
+            && said.contains("1 would be renamed"),
+        "{said}"
+    );
+
+    // Renames stay opt-in: each apply that does not follow them says which
+    // hosts it left and what would follow them.
+    for (more, hint) in [
+        (&[][..], "(run with --update --rename)"),
+        (&["--update"][..], "(run with --rename)"),
+    ] {
+        let apply = setup.netbox("apply", &netbox, more);
+        let answer = json_of(&apply);
+        assert_eq!(
+            answer["would_rename"],
+            json!([{ "from": "r1", "to": "r1-new", "refused": null }]),
+            "{more:?}"
+        );
+        let said = stderr(&apply);
+        assert!(
+            said.contains(&format!("r1 would be renamed r1-new {hint}"))
+                && said.contains(&format!("1 would be renamed {hint}")),
+            "{more:?}: {said}"
+        );
+        assert!(
+            host().contains("name: r1\n") || !host().contains("name:"),
+            "{}",
+            host()
+        );
+    }
+
+    let apply = setup.netbox("apply", &netbox, &["--update", "--rename"]);
+    let answer = json_of(&apply);
+    assert_eq!(answer["would_rename"], json!([]));
+    assert!(
+        !stderr(&apply).contains("r1 would be renamed"),
+        "{}",
+        stderr(&apply)
+    );
+    assert!(host().contains("name: r1-new"), "{}", host());
+}
+
+#[test]
 fn it_does_not_run_from_a_script_job() {
     let setup = Setup::new();
     let _app = setup.app();

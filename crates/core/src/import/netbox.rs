@@ -881,6 +881,26 @@ pub struct NetBoxPreview {
     pub digest: String,
 }
 
+impl NetBoxPreview {
+    /// The renames an apply with `options` leaves for later: the hosts
+    /// whose device has another name in the system now, that could take
+    /// it but keep their own because the apply does not follow renames
+    /// (renames stay opt-in: `update` and `rename`). A rename the host
+    /// cannot take ([`Rename::refused`]) is never in it: no switch makes
+    /// it, and the preview says why.
+    pub fn renames_not_followed(&self, options: &NetBoxApply) -> Vec<Rename> {
+        if options.update && options.rename {
+            return Vec::new();
+        }
+        self.hosts
+            .iter()
+            .filter_map(|host| host.rename.as_ref())
+            .filter(|rename| rename.refused.is_none())
+            .cloned()
+            .collect()
+    }
+}
+
 /// How [`NetBoxSync::apply`] writes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetBoxApply {
