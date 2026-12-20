@@ -1010,9 +1010,15 @@ system's certificate authorities).
   (`https://github.com/ssosa-dev-net/enodix/releases/latest/download/latest.json`).
   Development builds and the unsigned pre-releases 0.1.0 to 0.5.0 have none
   and check nothing, unless the environment variable `ENODIX_UPDATE_ENDPOINT`
-  names one (the tests use it); set when a release runs, it replaces the
-  release's own address too. That address must be HTTPS, or plain HTTP to
-  this computer.
+  names one (the tests use it, and so does checking a pre-release's update
+  path); set when a release runs, it replaces the release's own address
+  too. The app honours it only when it is an HTTPS address, or plain HTTP
+  to this computer (loopback). Any other value is ignored, with a warning
+  printed on standard error (which a Windows release build, having no
+  console, does not show), and the release's own address is asked as if
+  the variable were not set: a bad value never turns the check off. The release
+  key's signature check and the version check below hold whatever address
+  answers.
 - Nothing is downloaded until you click **Install and restart**, and only
   an installed copy offers that. The updater then fetches `latest.json`
   again (its user agent names the updater and its version), downloads the
@@ -1406,7 +1412,16 @@ check imports nothing before it has taken that folder off Python's path.
   and a program can drive the window (see above). It can read the app's
   memory, change your workspace or its
   data folder, and set environment variables the app or WebView2 reads
-  when it starts. The vault keeps the passwords encrypted on disk, not
+  when it starts. Of the app's own variables, a run honours only
+  `ENODIX_DATA_DIR` (a data folder of its own) and `ENODIX_UPDATE_ENDPOINT`
+  (HTTPS or this computer only) unless it is started with `--smoke`, the
+  test runs' switch: only then does it honour `ENODIX_CREDENTIAL_STORE`
+  (credentials in memory, or no keychain) and `ENODIX_WEB_LINKS_TO` (web
+  links written to a file, not opened), and every window shows a banner
+  saying it is a test run for as long as it runs. A variable set without
+  `--smoke` is ignored, with a warning printed on standard error, which a
+  Windows release build does not show: the banner's absence is what says
+  the variable was not honoured. The same holds in every build. The vault keeps the passwords encrypted on disk, not
   from a program that runs while it is unlocked.
 - **Plain files.** Session logs, job results and config backups are as
   readable as any file of yours: on a shared or synced disk, in a backup,

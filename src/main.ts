@@ -3,6 +3,7 @@ import { mount } from "svelte";
 import "@fontsource-variable/inter/wght.css";
 import "@xterm/xterm/css/xterm.css";
 import "./app.css";
+import { showSmokeBanner } from "./lib/smokeRun";
 import { detachedView, isSessionWindow } from "./lib/windows";
 import { noWritingSuggestions } from "./lib/writingSuggestions";
 
@@ -27,6 +28,10 @@ async function start() {
   const { default: App } = await import("./App.svelte");
   return mount(App, { target });
 }
+
+// A run started with `--smoke` says so in every window, for the whole run
+// (#98).
+void showSmokeBanner(document.body);
 
 // A chunk that cannot be loaded leaves a plain message, not a blank window.
 export default start().catch((error) => {
