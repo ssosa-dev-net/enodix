@@ -20,7 +20,7 @@ use russh_sftp::server::StatusReply;
 use super::super::names::{self, Look, NameRefusal, Upload};
 use super::super::quota::Share;
 use super::super::FREE_SPACE_MARGIN;
-use super::{SftpOperation, SftpOutcome, Shared, MAX_HANDLES};
+use super::{SftpOperation, SftpOutcome, Shared, Task, MAX_HANDLES};
 
 /// Folders being listed at once on one connection (a listing is read
 /// whole when the folder is opened).
@@ -102,14 +102,23 @@ pub(super) struct Files {
     open: HashMap<String, Open>,
     next: u64,
     refusals_logged: u32,
+    /// Held while the task russh-sftp runs this session in does: the
+    /// server's end waits for it (see `serve`).
+    _task: Task,
 }
 
 impl Files {
-    pub(super) fn new(shared: Arc<Shared>, peer: SocketAddr, limits: Arc<Limits>) -> Self {
+    pub(super) fn new(
+        shared: Arc<Shared>,
+        peer: SocketAddr,
+        limits: Arc<Limits>,
+        task: Task,
+    ) -> Self {
         Self {
             shared,
             peer,
             limits,
+            _task: task,
             open: HashMap::new(),
             next: 1,
             refusals_logged: 0,

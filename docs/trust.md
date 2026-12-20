@@ -1161,9 +1161,12 @@ then:
   at beforehand: on Windows each folder on the way and the file are opened
   as themselves, never followed (a reparse point, so a link or junction,
   is refused), the folders stay open so that none can be swapped
-  meanwhile, and the final path of each handle must be inside the folder;
-  on Unix each folder is opened from the one before it and the file from
-  its folder, none through a symbolic link;
+  meanwhile, and the final path of each handle must be inside the folder
+  and end in the name asked for (but for case), so a file or folder is
+  never reached by its 8.3 short name (`R1CFG~1.ENO` for a partial upload,
+  or for a file whose own name is refused); on Unix each folder is opened
+  from the one before it and the file from its folder, none through a
+  symbolic link;
 - carries at most 16 transfers at once and 4 from one address, of which
   one at most the device has not answered yet: a newer request from that
   address replaces it, so a request with a forged address cannot keep
@@ -1240,14 +1243,18 @@ of each 10 seconds logged). Then:
   on what is opened). A listing
   shows only plain files and folders (no link, no junction, no partial
   file), 5000 entries at most.
-- **Limits.** 8 connections at once and 4 from one address; past 20
+- **Limits.** 8 connections at once and 4 from one address, of which 4
+  not logged in yet and 2 from one address, so that connections that do
+  not log in cannot take the places of devices that did; past 20
   connections from one address in a minute (or 50 a second in all) a
   connection is closed at once. A connection must log in within 30
-  seconds and is closed after 5 minutes without traffic. Each has 16
+  seconds of being taken, its identification line and the key exchange
+  included, and is closed after 5 minutes without traffic. Each has 16
   open files or folders at most (2 listings), reads 64 KB at a time, and
   the log keeps its last 500 lines.
-- **Stop** ends every connection (each is told it is closed), removes the
-  uploads going on, and closes the port.
+- **Stop** ends every connection (each is told it is closed, then its
+  socket is shut), waits up to 5 seconds for their sessions to end,
+  removes the uploads going on, and closes the port.
 - **The log** shows every connection refused, login, fetch, upload,
   listing and refused request with the address and port and what came
   of it, in memory only.

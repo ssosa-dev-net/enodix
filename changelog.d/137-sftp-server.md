@@ -9,3 +9,11 @@ New
   forwarding), read only unless new files are allowed (never replacing,
   renaming or removing one), and shows in the status line with **Stop**
   while it listens. No workspace, job or script can start it [137].
+
+Security
+
+- The TFTP server no longer serves a file by its Windows 8.3 short name
+  (`R1CFG~1.ENO`): a device could fetch an upload not yet whole, or a file
+  whose own name it refuses (a leading blank, a character that shows as
+  nothing), by that other name. A file or folder is now served only by its
+  own name [137].

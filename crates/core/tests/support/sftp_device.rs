@@ -148,6 +148,23 @@ impl SftpDevice {
         granted(&mut channel).await
     }
 
+    /// Asks for a terminal, then sets an environment variable, on a session
+    /// it then closes: whether each was granted.
+    pub async fn terminal_and_variable(&self, variable: &str) -> (bool, bool) {
+        let Ok(mut channel) = self.handle.channel_open_session().await else {
+            return (false, false);
+        };
+        let terminal = channel
+            .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+            .await
+            .is_ok()
+            && granted(&mut channel).await;
+        let variable =
+            channel.set_env(true, variable, "1").await.is_ok() && granted(&mut channel).await;
+        let _ = channel.close().await;
+        (terminal, variable)
+    }
+
     /// Asks for agent forwarding on a session: whether it was granted.
     pub async fn agent_forwarding(&self) -> bool {
         let Ok(mut channel) = self.handle.channel_open_session().await else {

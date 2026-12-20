@@ -443,6 +443,57 @@ async fn links_and_junctions_out_of_the_folder_are_refused() {
     }
 }
 
+/// Of `names`, those the folder has as 8.3 short names of its files: a
+/// volume may make none (`fsutil 8dot3name`).
+#[cfg(windows)]
+fn short_names<'a>(folder: &Path, names: &[&'a str]) -> Vec<&'a str> {
+    names
+        .iter()
+        .copied()
+        .filter(|name| fs::symlink_metadata(folder.join(name)).is_ok())
+        .collect()
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_file_or_folder_is_never_served_by_its_short_name() {
+    let folder = folder();
+    let served = &folder.served;
+    fs::write(served.join("r1.cfg.enodix-partial"), b"half").unwrap();
+    fs::write(served.join(" leading.txt"), b"hidden").unwrap();
+    fs::create_dir(served.join(" cfgs")).unwrap();
+    fs::write(served.join(" cfgs").join("r2.cfg"), b"inside").unwrap();
+    let files = short_names(served, &["R1CFG~1.ENO", "LEADIN~1.TXT"]);
+    let folders = short_names(served, &["CFGS~1"]);
+    if files.is_empty() && folders.is_empty() {
+        eprintln!("skipped: this volume makes no 8.3 short names");
+        return;
+    }
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    let server = start(options).await;
+
+    let mut names: Vec<String> = files.iter().map(|name| name.to_string()).collect();
+    names.extend(folders.iter().map(|name| format!("{name}/r2.cfg")));
+    for name in &names {
+        let failure = tftp::get(server.address(), name).await.unwrap_err();
+        assert_eq!(failure.code(), Some(ACCESS), "{name}: {failure:?}");
+        assert!(refused(&settled(&server, name).await).contains("own name"));
+    }
+    for name in &folders {
+        let upload = format!("{name}/new.cfg");
+        let failure = tftp::put(server.address(), &upload, b"x")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code(), Some(ACCESS), "{upload}: {failure:?}");
+    }
+    let inside: Vec<_> = fs::read_dir(served.join(" cfgs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(inside, vec![std::ffi::OsString::from("r2.cfg")]);
+}
+
 #[tokio::test]
 async fn an_address_not_allowed_gets_no_reply_and_is_logged() {
     let folder = folder();

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use enodix_core::serve::sftp::{
     SftpOperation, SftpOptions, SftpOutcome, SftpServer, SftpStartError, SftpStatus,
-    MAX_FAILED_LOGINS, MAX_TIME_LIMIT,
+    MAX_FAILED_LOGINS, MAX_TIME_LIMIT, MAX_WAITING_LOGINS_PER_ADDRESS,
 };
 use enodix_core::serve::{Peers, ServerEnd};
 use enodix_core::session::{
@@ -25,6 +25,7 @@ use support::sftp_device::{SftpDevice, Unreached};
 use support::telnet::TestTelnetServer;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 const LOOPBACK: &str = "127.0.0.1:0";
 
@@ -480,6 +481,7 @@ async fn only_sftp_is_served() {
     assert!(!device.agent_forwarding().await);
     assert!(!device.forward("127.0.0.1", 22).await);
     assert!(!device.remote_forward().await);
+    assert_eq!(device.terminal_and_variable("LANG").await, (false, false));
     // The connection still serves SFTP.
     assert!(device.sftp().await.is_ok());
 
@@ -493,6 +495,8 @@ async fn only_sftp_is_served() {
     assert!(refusals.contains(&"a shell".to_string()), "{refusals:?}");
     assert!(refusals.contains(&"the command scp -f /r1.cfg".to_string()));
     assert!(refusals.contains(&"port forwarding to 127.0.0.1:22".to_string()));
+    assert!(refusals.contains(&"a terminal".to_string()), "{refusals:?}");
+    assert!(refusals.contains(&"the environment variable LANG".to_string()));
 }
 
 #[tokio::test]
@@ -683,4 +687,175 @@ async fn a_server_cannot_start_on_a_missing_folder_or_a_taken_port() {
         Err(other) => panic!("{other}"),
         Ok(_) => panic!("a second server listens on the same port"),
     }
+}
+
+/// Connects without saying a word, once the server has taken the
+/// connection (its identification line read).
+async fn silent(server: &SftpServer) -> TcpStream {
+    let mut socket = TcpStream::connect(server.address()).await.unwrap();
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while !line.ends_with(b"\n") {
+        let read = tokio::time::timeout(Duration::from_secs(20), socket.read(&mut byte))
+            .await
+            .expect("no identification line")
+            .unwrap();
+        assert_eq!(read, 1, "closed before its identification line");
+        line.push(byte[0]);
+    }
+    assert!(line.starts_with(b"SSH-2.0-"), "{line:?}");
+    socket
+}
+
+/// Whether the server closed `socket` within `wait` (what it sends till
+/// then is read and dropped).
+async fn closed_by_server_within(socket: &mut TcpStream, wait: Duration) -> bool {
+    let until = tokio::time::Instant::now() + wait;
+    let mut buffer = [0u8; 4096];
+    loop {
+        match tokio::time::timeout_at(until, socket.read(&mut buffer)).await {
+            Err(_) => return false,
+            Ok(Ok(0)) | Ok(Err(_)) => return true,
+            Ok(Ok(_)) => continue,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_connection_has_one_wait_to_log_in_from_the_moment_it_is_taken() {
+    let folder = folder();
+    let mut options = options(&folder, Peers::Any);
+    options.login_wait = Duration::from_secs(4);
+    let server = start(options).await;
+
+    // One never says a word; the other sends its identification line
+    // late, and then nothing: the wait does not start again then.
+    let connected = Instant::now();
+    let mut quiet = silent(&server).await;
+    let mut late = silent(&server).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    late.write_all(b"SSH-2.0-device\r\n").await.unwrap();
+
+    assert!(closed_by_server_within(&mut quiet, Duration::from_secs(20)).await);
+    assert!(closed_by_server_within(&mut late, Duration::from_secs(20)).await);
+    let took = connected.elapsed();
+    // A second wait after the line would have taken 7 seconds.
+    assert!(took < Duration::from_secs(6), "closed after {took:?}");
+    let status = server.status();
+    let no_login = status
+        .log
+        .iter()
+        .filter(|entry| {
+            entry.operation == SftpOperation::Login
+                && entry.outcome
+                    == SftpOutcome::Refused {
+                        reason: "no login within 4 seconds".into(),
+                    }
+        })
+        .count();
+    assert_eq!(no_login, 2, "{:?}", status.log);
+}
+
+#[tokio::test]
+async fn connections_not_logged_in_cannot_take_the_places_of_devices_that_did() {
+    let folder = folder();
+    fs::write(folder.served.join("r1.cfg"), b"hostname r1\n").unwrap();
+    let server = start(options(&folder, Peers::Any)).await;
+    let device = device(&server).await;
+
+    let mut waiting = Vec::new();
+    for _ in 0..MAX_WAITING_LOGINS_PER_ADDRESS {
+        waiting.push(silent(&server).await);
+    }
+    // One more not logged in from the same address is closed at once,
+    // before a byte.
+    let mut over = TcpStream::connect(server.address()).await.unwrap();
+    let mut buffer = [0u8; 64];
+    let read = tokio::time::timeout(Duration::from_secs(20), over.read(&mut buffer))
+        .await
+        .expect("not closed");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    let status = server.status();
+    assert_eq!(status.dropped, 1);
+    assert!(refused(&last_for(&status, SftpOperation::Connect, "")).contains("not logged in yet"));
+
+    // The device that logged in still has its place, and is served.
+    let sftp = device.sftp().await.unwrap();
+    assert_eq!(sftp.read("r1.cfg").await.unwrap(), b"hostname r1\n");
+
+    // Once those go, another device gets in.
+    drop(waiting);
+    let until = Instant::now() + Duration::from_secs(20);
+    while server.status().connections > 1 {
+        assert!(Instant::now() < until, "the silent connections stayed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let other = self::device(&server).await;
+    assert!(other.sftp().await.is_ok());
+}
+
+/// Of `names`, those the folder has as 8.3 short names of its files: a
+/// volume may make none (`fsutil 8dot3name`).
+#[cfg(windows)]
+fn short_names<'a>(folder: &Path, names: &[&'a str]) -> Vec<&'a str> {
+    names
+        .iter()
+        .copied()
+        .filter(|name| fs::symlink_metadata(folder.join(name)).is_ok())
+        .collect()
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_file_or_folder_is_never_served_by_its_short_name() {
+    let folder = folder();
+    let served = &folder.served;
+    fs::write(served.join("r1.cfg.enodix-partial"), b"half").unwrap();
+    fs::write(served.join(" leading.txt"), b"hidden").unwrap();
+    fs::write(served.join("longconfiguration.txt"), b"plain").unwrap();
+    fs::create_dir(served.join(" cfgs")).unwrap();
+    fs::write(served.join(" cfgs").join("r2.cfg"), b"inside").unwrap();
+    let files = short_names(
+        served,
+        &[
+            "R1CFG~1.ENO",
+            "LEADIN~1.TXT",
+            "LONGCO~1.TXT",
+            // A dotless i, which Windows may fold to an I.
+            "r1.cfg.enod\u{131}x-partial",
+        ],
+    );
+    let folders = short_names(served, &["CFGS~1"]);
+    if files.is_empty() && folders.is_empty() {
+        eprintln!("skipped: this volume makes no 8.3 short names");
+        return;
+    }
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    let server = start(options).await;
+    let device = device(&server).await;
+    let sftp = device.sftp().await.unwrap();
+    // By its own name, a file is served.
+    assert_eq!(sftp.read("longconfiguration.txt").await.unwrap(), b"plain");
+
+    for name in &files {
+        assert!(sftp.read(*name).await.is_err(), "{name} was read");
+        assert!(sftp.metadata(*name).await.is_err(), "{name} was looked at");
+        assert!(
+            refused(&last_for(&server.status(), SftpOperation::Fetch, name)).contains("own name")
+        );
+    }
+    for name in &folders {
+        let inside = format!("{name}/r2.cfg");
+        assert!(sftp.read(&inside).await.is_err(), "{inside} was read");
+        assert!(sftp.metadata(*name).await.is_err(), "{name} was looked at");
+        assert!(sftp.read_dir(*name).await.is_err(), "{name} was listed");
+        let upload = format!("{name}/new.cfg");
+        assert!(sftp.create(&upload).await.is_err(), "{upload} was taken");
+    }
+    assert_eq!(names_in(&served.join(" cfgs")), ["r2.cfg"]);
+    assert_eq!(
+        fs::read(served.join("r1.cfg.enodix-partial")).unwrap(),
+        b"half"
+    );
 }

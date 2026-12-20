@@ -677,17 +677,19 @@ came from and what came of it. Stop closes every connection at once.
 
 What a device cannot do:
 
-- Anything but SFTP: a shell, a command (so `scp`), a port forward or
-  agent forwarding is refused and logged.
+- Anything but SFTP: a shell, a command (so `scp`), a terminal, an
+  environment variable, a port forward or agent forwarding is refused and
+  logged.
 - Log in with a key, or guess: a wrong login waits a second, a
   connection gets 3 tries, and an address that fails 10 times is refused
   until the server stops.
 - Leave the folder: `/` is the folder, and `..`, a drive, a network path,
   a stream, a link or junction or a device name is refused, as with TFTP.
   A listing shows plain files and folders only, 5000 at most.
-- Keep the server busy: 8 connections at once and 4 from one address; an
-  address that connects more than 20 times in a minute is closed at once.
-  A connection that does not log in within 30 seconds, or is silent for
+- Keep the server busy: 8 connections at once and 4 from one address, of
+  which only 4 (2 from one address) not logged in yet; an address that
+  connects more than 20 times in a minute is closed at once. A connection
+  that does not log in within 30 seconds of connecting, or is silent for
   5 minutes, is closed.
 
 A device that only speaks legacy SSH algorithms (SHA-1 key exchange, CBC

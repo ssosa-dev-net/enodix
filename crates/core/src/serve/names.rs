@@ -14,7 +14,9 @@
 //!   (a link or junction), and held open without letting it be renamed or
 //!   deleted until the file is opened; the file is opened the same way,
 //!   and the final path of every handle (`GetFinalPathNameByHandleW`) must
-//!   be inside the folder;
+//!   be inside the folder, and end in the name asked for but for case
+//!   (`same_name`): a name is checked as text, and an 8.3 short name
+//!   (`R1CFG~1.ENO`) would otherwise open a file whose own name is refused;
 //! - on Unix each folder is opened from the one before (`openat`) with
 //!   `O_NOFOLLOW`, and so is the file, so no part can be a symbolic link.
 //!
@@ -234,6 +236,18 @@ fn listable(name: &str) -> bool {
     name.len() <= MAX_NAME
         && crate::names::plain_file_name(name).is_ok()
         && !name.to_ascii_lowercase().ends_with(PARTIAL_SUFFIX)
+}
+
+/// Whether the file or folder opened as `asked` is the one of that name:
+/// its own name (`real`, as the system has it once opened) is `asked` but
+/// for case, and is no less fit to serve. Windows also opens a file by its
+/// 8.3 short name (`R1CFG~1.ENO` for `r1.cfg.enodix-partial`, `LEADIN~1.TXT`
+/// for ` leading.txt`) and folds some characters to others when it ignores
+/// case (a dotless `ı` to `I`), so a name that passes the names rule can
+/// open a file whose own name would not.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn same_name(real: &str, asked: &str) -> bool {
+    real.to_uppercase() == asked.to_uppercase() && (listable(real) || !listable(asked))
 }
 
 /// The partial uploads this server is writing now, each with its folder
@@ -602,6 +616,24 @@ mod platform {
         }
     }
 
+    /// `file`, opened as `asked`, has that name itself (`super::same_name`),
+    /// not only as its 8.3 short name or a case folded alike: asked of the
+    /// handle, so nothing can be swapped in between.
+    fn check_named(file: &File, asked: &str) -> Result<(), NameRefusal> {
+        let real = final_path(file).map_err(NameRefusal::of)?;
+        let real = real
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if super::same_name(&real, asked) {
+            Ok(())
+        } else {
+            Err(NameRefusal::Invalid(
+                "not the file's own name (a short 8.3 name, say)",
+            ))
+        }
+    }
+
     fn open_dir(path: &Path) -> Result<File, NameRefusal> {
         let dir = OpenOptions::new()
             .read(true)
@@ -638,7 +670,9 @@ mod platform {
                     Err(error) => return Err(NameRefusal::of(error)),
                 }
             }
-            held.push(open_dir(&path)?);
+            let dir = open_dir(&path)?;
+            check_named(&dir, folder)?;
+            held.push(dir);
         }
         if let Some(last) = held.last() {
             check_inside(root, last)?;
@@ -660,6 +694,7 @@ mod platform {
             return Err(NameRefusal::Link);
         }
         check_inside(root, &opened)?;
+        check_named(&opened, name)?;
         if !metadata.is_file() && !metadata.is_dir() {
             return Err(NameRefusal::NotAFile);
         }
@@ -708,6 +743,7 @@ mod platform {
             return Err(NameRefusal::Link);
         }
         check_inside(root, &file)?;
+        check_named(&file, name)?;
         Ok(file)
     }
 
@@ -1123,6 +1159,27 @@ mod tests {
         assert_eq!(numbered("r1.cfg", 2), "r1 (2).cfg");
         assert_eq!(numbered("startup", 3), "startup (3)");
         assert_eq!(numbered(".hidden", 2), ".hidden (2)");
+    }
+
+    #[test]
+    fn a_file_is_served_only_by_its_own_name_but_for_case() {
+        assert!(same_name("r1.cfg", "r1.cfg"));
+        assert!(same_name("R1.cfg", "r1.CFG"));
+        assert!(same_name("Ärger.txt", "ärger.TXT"));
+        // A short name opening a file of another name.
+        assert!(!same_name("r1.cfg.enodix-partial", "R1CFG~1.ENO"));
+        assert!(!same_name(" leading.txt", "LEADIN~1.TXT"));
+        assert!(!same_name("longconfiguration.txt", "LONGCO~1.TXT"));
+        // A character folded to another that the rule would refuse.
+        assert!(!same_name(
+            "r1.cfg.enodix-partial",
+            "r1.cfg.enod\u{131}x-partial"
+        ));
+        // The git store's own names, refused by the rule either way.
+        assert!(same_name(
+            ".r1.cfg.1.enodix-partial",
+            ".r1.cfg.1.enodix-partial"
+        ));
     }
 
     #[test]

@@ -12,7 +12,8 @@
 //!   shown in the panel and never stored, compared in constant time; no
 //!   other way (no key, no agent, no certificate). An address that fails
 //!   [`MAX_FAILED_LOGINS`] times is refused until the server stops, and a
-//!   connection that has not logged in after [`LOGIN_WAIT`] is closed;
+//!   connection that has not logged in [`LOGIN_WAIT`] after it was taken
+//!   (its identification line included) is closed;
 //! - its host keys are made for this start too, never the user's own, and
 //!   their fingerprints shown, so they can be checked on the device;
 //! - only the SFTP subsystem is served: a shell, a command (`scp` too), a
@@ -26,7 +27,9 @@
 //!   and named once closed whole; nothing is ever removed, renamed or
 //!   changed (no `mkdir`, `rm`, `rename`, `chmod`, links);
 //! - at most [`MAX_CONNECTIONS`] connections, [`MAX_CONNECTIONS_PER_ADDRESS`]
-//!   from one address, [`CONNECTIONS_PER_ADDRESS`] new ones per address in
+//!   from one address, of which [`MAX_WAITING_LOGINS`] (and
+//!   [`MAX_WAITING_LOGINS_PER_ADDRESS`] from one address) not logged in
+//!   yet, [`CONNECTIONS_PER_ADDRESS`] new ones per address in
 //!   [`RATE_WINDOW`], [`MAX_SFTP_SESSIONS`] SFTP sessions and
 //!   [`MAX_HANDLES`] open files or folders per connection; a connection
 //!   idle for [`IDLE_TIMEOUT`] is closed;
@@ -51,7 +54,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
@@ -85,8 +88,18 @@ pub const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// New connections in one second, from all addresses.
 const CONNECTIONS_PER_SECOND: u32 = 50;
 
-/// How long a connection may take to log in.
+/// How long a connection may take to log in, from the moment it is
+/// taken: its identification line, the key exchange and the login
+/// together.
 pub const LOGIN_WAIT: Duration = Duration::from_secs(30);
+
+/// Connections at once that have not logged in yet, from all addresses:
+/// fewer than [`MAX_CONNECTIONS`], so that those not logging in cannot
+/// take the places of the devices that did.
+pub const MAX_WAITING_LOGINS: usize = 4;
+
+/// Connections at once from one address that have not logged in yet.
+pub const MAX_WAITING_LOGINS_PER_ADDRESS: usize = 2;
 
 /// Failed logins after which an address is refused until the server
 /// stops.
@@ -146,6 +159,8 @@ pub struct SftpOptions {
     pub max_upload_files: u32,
     /// Which addresses are answered.
     pub peers: Peers,
+    /// How long a connection may take to log in; cut to [`LOGIN_WAIT`].
+    pub login_wait: Duration,
 }
 
 impl SftpOptions {
@@ -161,6 +176,7 @@ impl SftpOptions {
             max_total_upload: DEFAULT_MAX_TOTAL_UPLOAD,
             max_upload_files: DEFAULT_MAX_UPLOAD_FILES,
             peers,
+            login_wait: LOGIN_WAIT,
         }
     }
 }
@@ -398,9 +414,20 @@ pub(super) struct Shared {
     login: Login,
     host_keys: Vec<SftpHostKey>,
     pub(super) life: Arc<Life>,
+    login_wait: Duration,
+    /// Handed to each connection's session and SFTP sessions, which run
+    /// in tasks of their own ([`Task`]); taken when the server ends.
+    tasks: Mutex<Option<mpsc::Sender<()>>>,
     state: Mutex<State>,
     next_id: AtomicU64,
 }
+
+/// Held by what runs in a task russh or russh-sftp spawned (a
+/// connection's [`Device`], an SFTP session's `Files`): the server's end
+/// waits until every one is dropped, so that no session reads or writes
+/// the folder once it says it stopped.
+#[derive(Clone)]
+pub(super) struct Task(#[allow(dead_code)] mpsc::Sender<()>);
 
 #[derive(Default)]
 struct State {
@@ -423,8 +450,10 @@ struct State {
 const QUIET_LOG_WINDOW: Duration = Duration::from_secs(10);
 
 /// An open connection: what ends it from outside.
-#[derive(Default)]
 struct Connection {
+    address: IpAddr,
+    /// Not logged in yet: counted against [`MAX_WAITING_LOGINS`].
+    waiting: bool,
     handle: Option<russh::server::Handle>,
     /// A second handle of its socket, to close it whatever the session
     /// does.
@@ -486,6 +515,7 @@ impl SftpServer {
             ..Default::default()
         });
         let time_limit = options.time_limit.min(MAX_TIME_LIMIT);
+        let (tasks, tasks_ended) = mpsc::channel(1);
         let shared = Arc::new(Shared {
             root,
             address,
@@ -498,6 +528,8 @@ impl SftpServer {
             login,
             host_keys,
             life: Life::new(time_limit),
+            login_wait: options.login_wait.min(LOGIN_WAIT),
+            tasks: Mutex::new(Some(tasks)),
             state: Mutex::new(State::default()),
             next_id: AtomicU64::new(1),
         });
@@ -511,7 +543,7 @@ impl SftpServer {
                 },
             );
         }
-        tokio::spawn(serve(listener, shared.clone(), config));
+        tokio::spawn(serve(listener, shared.clone(), config, tasks_ended));
         Ok(Self { shared })
     }
 
@@ -690,25 +722,69 @@ impl Shared {
             .is_some_and(|failed| *failed >= MAX_FAILED_LOGINS)
     }
 
-    /// A place for a connection from `address`, if there is one.
-    fn take_place(self: &Arc<Self>, address: IpAddr) -> Option<Place> {
+    /// A place for a connection from `address`, if there is one; else why
+    /// not.
+    fn take_place(self: &Arc<Self>, address: IpAddr) -> Result<Place, (&'static str, String)> {
         let mut state = self.lock();
         if state.connections.len() >= MAX_CONNECTIONS
             || state.per_address.get(&address).copied().unwrap_or(0) >= MAX_CONNECTIONS_PER_ADDRESS
         {
-            return None;
+            return Err((
+                "busy",
+                format!(
+                    "busy: {MAX_CONNECTIONS} connections at once, {MAX_CONNECTIONS_PER_ADDRESS} from one address"
+                ),
+            ));
+        }
+        let waiting = state.connections.values().filter(|each| each.waiting);
+        let (all, here) = waiting.fold((0, 0), |(all, here), each| {
+            (all + 1, here + usize::from(each.address == address))
+        });
+        if all >= MAX_WAITING_LOGINS || here >= MAX_WAITING_LOGINS_PER_ADDRESS {
+            return Err((
+                "waiting",
+                format!(
+                    "busy: {MAX_WAITING_LOGINS} connections not logged in yet, {MAX_WAITING_LOGINS_PER_ADDRESS} from one address"
+                ),
+            ));
         }
         let number = state.next_connection;
         state.next_connection += 1;
-        state.connections.insert(number, Connection::default());
+        state.connections.insert(
+            number,
+            Connection {
+                address,
+                waiting: true,
+                handle: None,
+                socket: None,
+            },
+        );
         *state.per_address.entry(address).or_insert(0) += 1;
         drop(state);
         self.life.changed();
-        Some(Place {
+        Ok(Place {
             shared: self.clone(),
             number,
             address,
         })
+    }
+
+    /// The connection `number` logged in: its place no longer counts
+    /// against [`MAX_WAITING_LOGINS`].
+    fn logged_in(&self, number: u64) {
+        if let Some(connection) = self.lock().connections.get_mut(&number) {
+            connection.waiting = false;
+        }
+        self.life.changed();
+    }
+
+    /// What a task of a connection holds; `None` once the server ends.
+    fn task(&self) -> Option<Task> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .map(Task)
     }
 
     /// Closes the connection `number`: the device is told, then its socket
@@ -775,7 +851,24 @@ fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
 
 /// The server's loop: takes connections until the time limit or a stop,
 /// then closes every connection and the port.
-async fn serve(listener: TcpListener, shared: Arc<Shared>, config: Arc<russh::server::Config>) {
+///
+/// How a stop ends everything: each connection is a task of the
+/// `connections` set, but russh runs its session in a task it spawns
+/// (`run_stream`), and russh-sftp each SFTP session in another
+/// (`russh_sftp::server::run`); neither is aborted by aborting ours. What
+/// ends them is the connection's socket: `close` tells the device, then
+/// shuts the socket down through the second handle every connection keeps
+/// (one that cannot get it is never served), so the session reads its
+/// end, and its SFTP sessions their channels' end, and they return. Their
+/// handlers hold a [`Task`] each: the server waits (at most [`STOP_WAIT`]
+/// in all) until none is left before it removes the uploads going on and
+/// says it stopped.
+async fn serve(
+    listener: TcpListener,
+    shared: Arc<Shared>,
+    config: Arc<russh::server::Config>,
+    mut tasks_ended: mpsc::Receiver<()>,
+) {
     let mut clock = shared.life.clock(shared.peers.clone());
     let mut connections = JoinSet::new();
     let mut rates = Rates::new(CONNECTIONS_PER_ADDRESS, RATE_WINDOW, CONNECTIONS_PER_SECOND);
@@ -812,7 +905,8 @@ async fn serve(listener: TcpListener, shared: Arc<Shared>, config: Arc<russh::se
             _ => "the server was stopped",
         })
         .await;
-    let ended = tokio::time::timeout(STOP_WAIT, async {
+    let deadline = tokio::time::Instant::now() + STOP_WAIT;
+    let ended = tokio::time::timeout_at(deadline, async {
         while connections.join_next().await.is_some() {}
     })
     .await;
@@ -820,6 +914,15 @@ async fn serve(listener: TcpListener, shared: Arc<Shared>, config: Arc<russh::se
         connections.abort_all();
         while connections.join_next().await.is_some() {}
     }
+    // No new task can start now; `recv` ends once the running ones did.
+    drop(
+        shared
+            .tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(),
+    );
+    let _ = tokio::time::timeout_at(deadline, tasks_ended.recv()).await;
     // The uploads going on, which their sessions remove as they end too.
     shared.partials.remove_all();
     shared.life.finish();
@@ -878,17 +981,13 @@ fn admit(
         );
         return;
     }
-    let Some(place) = shared.take_place(address) else {
-        drop(socket);
-        shared.refuse_quietly(
-            peer,
-            "busy",
-            format!(
-                "busy: {MAX_CONNECTIONS} connections at once, {MAX_CONNECTIONS_PER_ADDRESS} from one address"
-            ),
-            |state| state.dropped += 1,
-        );
-        return;
+    let place = match shared.take_place(address) {
+        Ok(place) => place,
+        Err((kind, reason)) => {
+            drop(socket);
+            shared.refuse_quietly(peer, kind, reason, |state| state.dropped += 1);
+            return;
+        }
     };
     connections.spawn(connection(
         shared.clone(),
@@ -907,27 +1006,47 @@ async fn connection(
     peer: SocketAddr,
     place: Place,
 ) {
+    // The whole wait for a login counts from here: the device's
+    // identification line, the key exchange and the login together.
+    let deadline = tokio::time::Instant::now() + shared.login_wait;
     let socket = match socket.into_std() {
         Ok(socket) => socket,
         Err(_) => return,
     };
-    let severer = socket.try_clone().ok();
+    // The second handle `close` shuts the socket through (see `serve`):
+    // a connection without one could not be ended from here, so it is not
+    // served.
+    let severer = match socket.try_clone() {
+        Ok(severer) => severer,
+        Err(error) => {
+            shared.log(
+                peer,
+                SftpOperation::Connect,
+                "",
+                SftpOutcome::Refused {
+                    reason: format!("its connection could not be held: {error}"),
+                },
+            );
+            return;
+        }
+    };
     let Ok(socket) = TcpStream::from_std(socket) else {
+        let _ = severer.shutdown(std::net::Shutdown::Both);
         return;
     };
-    shared
-        .lock()
-        .connections
-        .entry(place.number)
-        .or_default()
-        .socket = severer;
-    if shared.life.ending() {
+    if let Some(connection) = shared.lock().connections.get_mut(&place.number) {
+        connection.socket = Some(severer);
+    }
+    let task = shared.task();
+    let Some(task) = task.filter(|_| !shared.life.ending()) else {
         shared.close(place.number, "the server was stopped").await;
         return;
-    }
+    };
     let logged_in = Arc::new(AtomicBool::new(false));
     let device = Device {
         shared: shared.clone(),
+        number: place.number,
+        task,
         peer,
         logged_in: logged_in.clone(),
         channels: HashMap::new(),
@@ -935,31 +1054,40 @@ async fn connection(
         limits: Arc::new(files::Limits::default()),
         refusals_logged: 0,
     };
-    let started = tokio::time::timeout(
-        LOGIN_WAIT,
-        russh::server::run_stream(config, socket, device),
-    )
-    .await;
-    let Ok(Ok(mut session)) = started else {
-        shared.close(place.number, "").await;
-        return;
+    let no_login = || {
+        shared.log(
+            peer,
+            SftpOperation::Login,
+            "",
+            SftpOutcome::Refused {
+                reason: format!("no login within {} seconds", shared.login_wait.as_secs()),
+            },
+        )
+    };
+    let started =
+        tokio::time::timeout_at(deadline, russh::server::run_stream(config, socket, device)).await;
+    let mut session = match started {
+        Ok(Ok(session)) => session,
+        Ok(Err(_)) => {
+            shared.close(place.number, "").await;
+            return;
+        }
+        // Not even its identification line in time.
+        Err(_) => {
+            no_login();
+            shared.close(place.number, "").await;
+            return;
+        }
     };
     if let Some(connection) = shared.lock().connections.get_mut(&place.number) {
         connection.handle = Some(session.handle());
     }
     tokio::select! {
         _ = &mut session => return,
-        _ = tokio::time::sleep(LOGIN_WAIT) => {}
+        _ = tokio::time::sleep_until(deadline) => {}
     }
     if !logged_in.load(Ordering::Acquire) {
-        shared.log(
-            peer,
-            SftpOperation::Login,
-            "",
-            SftpOutcome::Refused {
-                reason: format!("no login within {} seconds", LOGIN_WAIT.as_secs()),
-            },
-        );
+        no_login();
         shared.close(place.number, "no login in time").await;
     }
     let _ = (&mut session).await;
@@ -979,6 +1107,10 @@ fn password_only() -> Auth {
 /// password, and may then open SFTP sessions, nothing else.
 struct Device {
     shared: Arc<Shared>,
+    /// Its connection's number.
+    number: u64,
+    /// Held while its session's task runs (see `serve`).
+    task: Task,
     peer: SocketAddr,
     logged_in: Arc<AtomicBool>,
     /// Channels opened and not yet SFTP sessions.
@@ -1038,6 +1170,7 @@ impl russh::server::Handler for Device {
         let barred = self.shared.barred(address);
         if !barred && self.shared.login.matches(user, password) {
             self.logged_in.store(true, Ordering::Release);
+            self.shared.logged_in(self.number);
             self.shared
                 .log(self.peer, SftpOperation::Login, user, SftpOutcome::LoggedIn);
             return Ok(Auth::Accept);
@@ -1205,6 +1338,7 @@ impl russh::server::Handler for Device {
         _modes: &[(Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.only_sftp("a terminal");
         session.channel_failure(channel)
     }
 
@@ -1224,10 +1358,12 @@ impl russh::server::Handler for Device {
     async fn env_request(
         &mut self,
         channel: ChannelId,
-        _variable_name: &str,
+        variable_name: &str,
         _variable_value: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        let name: String = variable_name.chars().take(80).collect();
+        self.only_sftp(&format!("the environment variable {name}"));
         session.channel_failure(channel)
     }
 
@@ -1293,7 +1429,12 @@ impl russh::server::Handler for Device {
             return self.refuse_channel(channel, session);
         };
         session.channel_success(channel)?;
-        let files = files::Files::new(self.shared.clone(), self.peer, self.limits.clone());
+        let files = files::Files::new(
+            self.shared.clone(),
+            self.peer,
+            self.limits.clone(),
+            self.task.clone(),
+        );
         russh_sftp::server::run(opened.into_stream(), files).await;
         Ok(())
     }
