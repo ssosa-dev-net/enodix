@@ -389,6 +389,7 @@ async fn login(
         forwards: Vec::new(),
         encoding: Default::default(),
         forward_agent_without_asking: false,
+        own_forwards: false,
     };
     let (id, mut events) = manager.open_with(SessionTarget::Ssh(target.clone()), SIZE, options);
     let timeout = run.timeout();

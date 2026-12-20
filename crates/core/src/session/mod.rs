@@ -21,6 +21,7 @@ mod modem;
 mod origin;
 mod output;
 mod output_watch;
+mod own_forward;
 mod passphrase;
 mod proxy;
 mod proxy_command;
@@ -92,6 +93,10 @@ use output::Flow;
 pub use output::{OutputOptions, SessionEvents};
 use output_watch::Watchers;
 pub use output_watch::{OutputSignal, OutputWatch, WATCH_LIMIT};
+pub use own_forward::{
+    HostOwnForwards, OwnForward, OwnForwardError, OwnForwards, OwnTarget,
+    FILE_NAME as OWN_FORWARDS_FILE,
+};
 pub use passphrase::{
     forget_key_passphrases, hold_remembering, key_needing_passphrase, on_save_key_passphrase,
     remembers_key_passphrases, resume_remembering, PASSPHRASE_ATTEMPTS,
@@ -1591,6 +1596,12 @@ pub struct OpenOptions {
     /// always asks ([`SessionEvent::AgentForwarding`]). Duplicates and
     /// reconnects keep it.
     pub forward_agent_without_asking: bool,
+    /// Whether an SSH session to a workspace host ([`SessionManager::open_host`])
+    /// also opens the user's own forwards of that host, kept on this
+    /// computer ([`OwnForwards`], #126), without asking. Only a terminal the
+    /// user works in sets it; jobs, backups and duplicates do not.
+    /// Reconnects keep it.
+    pub own_forwards: bool,
 }
 
 /// Something done each time a session connects, beside it.
@@ -1670,6 +1681,8 @@ struct Inner {
     agent_approvals: AgentApprovals,
     /// The remote forwards the user always opens (#126).
     remote_approvals: RemoteForwardApprovals,
+    /// The forwards users keep for themselves, per host (#126).
+    own_forwards: OwnForwards,
     /// The CA files of telnet over TLS the user approved (#133).
     approvals: crate::approvals::Approvals,
     /// Every session not discarded, open or closed.
@@ -1910,6 +1923,7 @@ impl SessionManager {
                 serial_ports,
                 agent_approvals: AgentApprovals::in_memory(),
                 remote_approvals: RemoteForwardApprovals::in_memory(),
+                own_forwards: OwnForwards::in_memory(),
                 approvals: crate::approvals::Approvals::in_memory(),
                 sessions: Mutex::default(),
                 group_line: Mutex::default(),
@@ -1949,6 +1963,16 @@ impl SessionManager {
         Arc::get_mut(&mut self.inner)
             .expect("remote forward approvals are set on a new manager")
             .remote_approvals = approvals;
+        self
+    }
+
+    /// This manager, opening the user's own forwards kept in `forwards`
+    /// (by default, in memory only). Call it on a new manager, before
+    /// cloning it.
+    pub fn with_own_forwards(mut self, forwards: OwnForwards) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("own forwards are set on a new manager")
+            .own_forwards = forwards;
         self
     }
 
@@ -2369,6 +2393,7 @@ impl SessionManager {
             // A duplicate forwards nothing: the session it copies does.
             let options = OpenOptions {
                 forwards: Vec::new(),
+                own_forwards: false,
                 ..entry.options.clone()
             };
             (
@@ -2635,21 +2660,43 @@ impl SessionManager {
         // here that any program on this computer can use (#98). A session
         // opened by its target alone opens the local and dynamic forwards
         // its caller gave, and no remote one.
+        //
+        // The user's own forwards of the host (#126) come from this
+        // computer's data folder only, never from the options or the
+        // workspace: they open without asking while the host is where they
+        // were saved for, and replace a workspace forward of the same name.
         let mut remote_gates = Vec::new();
+        let mut own_names = Vec::new();
         match (&entry.target, &entry.origin) {
             (SessionTarget::Ssh(ssh), Some(origin)) => {
+                let own = if channel || !entry.options.own_forwards {
+                    Vec::new()
+                } else {
+                    self.inner
+                        .own_forwards
+                        .for_session(origin, &ssh.host, ssh.port)
+                };
+                forward_options.retain(|f| !own.iter().any(|o| o.forward.name == f.name));
+                let folder = crate::app_state::resolved_path(origin.workspace());
+                let gate = |forward: &PortForward, own: bool| remote_approval::Gate {
+                    workspace: origin.workspace_identity(),
+                    folder: folder.clone(),
+                    host: origin.host().to_string(),
+                    name: origin.name().to_owned(),
+                    address: ssh.host.clone(),
+                    port: ssh.port,
+                    forward: forward.clone(),
+                    approvals: self.inner.remote_approvals.clone(),
+                    answers: entry.remote_answers.clone(),
+                    own,
+                };
                 for forward in &forward_options {
-                    remote_gates.push(remote_approval::Gate {
-                        workspace: origin.workspace_identity(),
-                        folder: crate::app_state::resolved_path(origin.workspace()),
-                        host: origin.host().to_string(),
-                        name: origin.name().to_owned(),
-                        address: ssh.host.clone(),
-                        port: ssh.port,
-                        forward: forward.clone(),
-                        approvals: self.inner.remote_approvals.clone(),
-                        answers: entry.remote_answers.clone(),
-                    });
+                    remote_gates.push(gate(forward, false));
+                }
+                for own in own {
+                    remote_gates.push(gate(&own.forward, own.unasked));
+                    own_names.push(own.forward.name.clone());
+                    forward_options.push(own.forward);
                 }
             }
             _ => forward_options.retain(|f| !f.is_remote()),
@@ -2732,6 +2779,7 @@ impl SessionManager {
                 login_banner,
                 encoding,
                 forward_options,
+                own_forwards: own_names,
                 forwards,
                 remote_targets: Vec::new(),
                 id,
@@ -3225,6 +3273,12 @@ impl SessionManager {
         self.inner.remote_approvals.clone()
     }
 
+    /// The forwards users keep for themselves that its sessions open
+    /// (shared: the same store, not a copy), for the host editor.
+    pub fn own_forwards(&self) -> OwnForwards {
+        self.inner.own_forwards.clone()
+    }
+
     /// Decides the [`SessionEvent::HostKey`] question waiting, whichever it
     /// is: for a program deciding what it was just asked. A person's
     /// decisions go through [`Self::decide_host_key_question`].
@@ -3593,6 +3647,8 @@ struct Link {
     encoding: Encoding,
     /// The forwards to open once connected ([`OpenOptions::forwards`]).
     forward_options: Vec<PortForward>,
+    /// The names of those that are the user's own (#126).
+    own_forwards: Vec<String>,
     /// Those forwards, as they run (shared with the manager's handle).
     forwards: Arc<forward::Forwards>,
     /// Where each approved remote forward's connections go, by name, as
@@ -3918,7 +3974,7 @@ impl Link {
         let options = std::mem::take(&mut self.forward_options);
         let targets = std::mem::take(&mut self.remote_targets);
         self.forwards
-            .start(&options, &targets, device, &self.events)
+            .start(&options, &self.own_forwards, &targets, device, &self.events)
             .await;
     }
 

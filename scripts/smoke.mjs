@@ -4069,6 +4069,8 @@ async function main() {
     step,
   });
 
+  await hostEditorForwards({ evaluate, step });
+
   await tabsAndPanes({
     evaluate,
     fillForm,
@@ -21372,6 +21374,146 @@ async function serial({
     "the serial host gone from the tree",
     async () => !(await exists(hostRow)),
   );
+}
+
+/**
+ * Port forwards in the host editor (#126), on a host of its own at the
+ * workspace's root: one of the workspace's added (saved to the host's
+ * file), one the core refuses (its reason shown, nothing saved), then
+ * removed; one of the user's own added at once, kept in the data folder
+ * and never in the host's file, shown as asking once the host's file
+ * moves it to another address (a pull), kept for the new address only by
+ * its "Keep for" button, then removed.
+ */
+async function hostEditorForwards({ evaluate, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const hostFile = join(workspace, "fwd-edit.yaml");
+  const ownFile = join(appData, "own_forwards.json");
+  const read = (file) => (existsSync(file) ? readFileSync(file, "utf8") : "");
+  const row = `nav [data-host="fwd-edit.yaml"]`;
+  writeFileSync(hostFile, "name: fwd-edit\naddress: 10.9.9.9\n");
+  await until("fwd-edit in the tree", () => exists(row));
+  await mouseClick(evaluate, row);
+  await openHostEditor(evaluate);
+  const editor = (selector) => `${HOST_EDITOR} ${selector}`;
+  // Types into the add form's fields, as the user does, then adds.
+  const add = async (form, fields) => {
+    await until(`the ${form} form`, () => exists(editor(form)));
+    await evaluate(`(() => {
+      for (const [name, value] of ${json(fields)}) {
+        const input = document.querySelector(${json(editor(form))} + " [name=" + name + "]");
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    })()`);
+    const button = editor(`${form} button[type=submit]`);
+    await until("the Add button enabled", () =>
+      evaluate(`document.querySelector(${json(button)})?.disabled === false`),
+    );
+    await mouseClick(evaluate, button);
+  };
+
+  // The workspace's: refused as the core says, then added and saved.
+  await add("[data-forward-form]", [
+    ["new-forward-name", "smoke-web"],
+    ["new-forward", "D *:1080"],
+  ]);
+  await until("the core's refusal", async () =>
+    (
+      await evaluate(
+        `document.querySelector(${json(editor("[data-forward-error]"))})?.textContent ?? ""`,
+      )
+    ).includes("every address"),
+  );
+  if ((await unsavedCount(evaluate)) !== 0) {
+    fail("a refused forward was taken into the edits");
+  }
+  await add("[data-forward-form]", [
+    ["new-forward-name", "smoke-web"],
+    ["new-forward", "L 18080:127.0.0.1:80"],
+  ]);
+  await until("the forward in the editor", () =>
+    exists(editor("[data-forward=smoke-web][data-forward-origin=own]")),
+  );
+  await saveHostEdits(evaluate);
+  await until("the forward in the host's file", () =>
+    read(hostFile).includes("smoke-web: L 18080:127.0.0.1:80"),
+  );
+  await mouseClick(evaluate, editor("[data-forward-remove=smoke-web]"));
+  await saveHostEdits(evaluate);
+  await until(
+    "the forward gone from the host's file",
+    () => !read(hostFile).includes("forwards"),
+  );
+  step(
+    "the host editor added a forward to the host's file, showed the core's refusal of another, and removed it",
+  );
+
+  // The user's own: kept in the data folder at once, never in the file.
+  await add("[data-own-forward-form]", [
+    ["new-own-forward-name", "smoke-mine"],
+    ["new-own-forward", "D 0"],
+  ]);
+  await until("your forward in the editor", () =>
+    exists(editor("[data-own-forward=smoke-mine]")),
+  );
+  await until("your forward in the data folder", () =>
+    read(ownFile).includes("smoke-mine"),
+  );
+  if (read(hostFile).includes("smoke-mine")) {
+    fail("your own forward was written to the host's file");
+  }
+  if ((await unsavedCount(evaluate)) !== 0) {
+    fail("your own forward counted as an unsaved edit of the host");
+  }
+  step(
+    "the host editor kept a forward of the user's own in the data folder, never in the host's file",
+  );
+
+  // The host's file moved to another address outside the app: yours asks
+  // there until kept for it, by the button that names the new address.
+  writeFileSync(hostFile, "name: fwd-edit\naddress: 10.9.9.8\n");
+  const elsewhere = editor(
+    "[data-own-forward=smoke-mine] [data-own-forward-elsewhere]",
+  );
+  await until("your forward shown as asking at the new address", async () =>
+    (
+      await evaluate(
+        `document.querySelector(${json(elsewhere)})?.textContent ?? ""`,
+      )
+    ).includes("10.9.9.8:22 now"),
+  );
+  const keepButton = editor("[data-own-forward-keep=smoke-mine]");
+  const keepText = await evaluate(
+    `document.querySelector(${json(keepButton)})?.textContent ?? ""`,
+  );
+  if (!keepText.includes("10.9.9.8:22")) {
+    fail(`the keep button does not name the new address: ${keepText}`);
+  }
+  await mouseClick(evaluate, keepButton);
+  await until(
+    "your forward kept for the new address",
+    async () =>
+      !(await exists(elsewhere)) && read(ownFile).includes("10.9.9.8"),
+  );
+  step(
+    "a host moved by its file made your forward ask, until kept for the new address it named",
+  );
+
+  await mouseClick(evaluate, editor("[data-own-forward-remove=smoke-mine]"));
+  await until(
+    "your forward removed",
+    async () =>
+      !(await exists(editor("[data-own-forward=smoke-mine]"))) &&
+      !read(ownFile).includes("smoke-mine"),
+  );
+  step("the host editor removed the forward of the user's own");
+
+  await closeHostEditor(evaluate);
+  rmSync(hostFile);
+  await until("fwd-edit gone from the tree", async () => !(await exists(row)));
 }
 
 /** The inventory is edited from the tree and the side panel, and each

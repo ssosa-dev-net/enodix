@@ -240,6 +240,10 @@ pub(super) struct Gate {
     pub(super) approvals: RemoteForwardApprovals,
     /// The tab's answers, shared with the manager's entry.
     pub(super) answers: TabAnswers,
+    /// It is the user's own forward, kept on this computer for this host
+    /// at this address (#126, [`super::OwnForwards`]): it opens without
+    /// asking. Never set for a forward of the workspace.
+    pub(super) own: bool,
 }
 
 /// How a forward was settled.
@@ -286,6 +290,9 @@ impl Gate {
                 addresses
             },
         };
+        if self.own {
+            return Some(Settled::Open(target));
+        }
         let settled = |open| {
             if open {
                 Settled::Open(target.clone())
