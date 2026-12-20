@@ -915,6 +915,30 @@ fn what_it_refuses_before_running_anything() {
     );
     usage(&["backup", ws, "--scheduled"], "--scheduled");
     usage(
+        &[
+            "backup",
+            ws,
+            "--scheduled",
+            "Nightly",
+            "--scheduled=Hourly",
+            "--expect-digest",
+            "00",
+        ],
+        "--scheduled given twice",
+    );
+    let long = "x".repeat(101);
+    for name in [
+        "Night\u{7}ly",
+        "Night\nly",
+        "\u{1b}[31mNightly",
+        long.as_str(),
+    ] {
+        usage(
+            &["backup", ws, "--scheduled", name, "--expect-digest", "00"],
+            "1 to 100 characters, none of them a control character",
+        );
+    }
+    usage(
         &["run", ws, "Greet", "--folder", "Site", "--host", "x"],
         "only one of",
     );
@@ -1226,6 +1250,341 @@ fn a_scheduled_run_runs_only_the_plan_reviewed() {
         .iter()
         .any(|run| run.not_run.as_deref() == Some(reason) && run.hosts.is_empty()));
     assert_eq!(device.received("echo bye"), 0);
+}
+
+/// The keychain under a random `enodix-test-*` prefix of a test's own,
+/// everything under it removed when dropped; `None` when there is no
+/// keychain here.
+#[cfg(any(windows, target_os = "linux"))]
+struct TestKeychain {
+    prefix: String,
+    store: enodix_core::credentials::KeychainStore,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl TestKeychain {
+    fn new() -> Option<Self> {
+        if !keychain_support::keychain_here() {
+            return None;
+        }
+        keychain_support::sweep_leftovers();
+        let random: u64 =
+            std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 1);
+        let prefix = format!("enodix-test-{random:016x}");
+        Some(Self {
+            store: enodix_core::credentials::KeychainStore::new(prefix.clone()),
+            prefix,
+        })
+    }
+
+    /// Keeps the profile `lab` (the device's login).
+    fn with_lab(self) -> Self {
+        self.store
+            .put(
+                SCOPE,
+                &CredentialProfile {
+                    name: "lab".into(),
+                    username: "admin".into(),
+                    auth: ProfileAuth::Password {
+                        password: "s3cret".into(),
+                    },
+                    enable_secret: None,
+                },
+            )
+            .unwrap();
+        self
+    }
+
+    /// The binary with `args`, reading this keychain.
+    fn command(&self, setup: &Setup, args: &[&str]) -> Command {
+        let mut command = setup.command(args);
+        command.env("ENODIX_KEYCHAIN_PREFIX", &self.prefix);
+        command
+    }
+
+    fn run(&self, setup: &Setup, args: &[&str]) -> Output {
+        self.command(setup, args).output().unwrap()
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl Drop for TestKeychain {
+    fn drop(&mut self) {
+        let _ = self.store.remove_all();
+    }
+}
+
+/// A scheduled run whose start is refused (#329) is kept as not run,
+/// saying why, with the hosts left out: none can run, or a variable has
+/// no value and nobody is there to give one. Exit status 5.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_scheduled_run_whose_start_is_refused_is_kept_saying_why() {
+    let Some(keychain) = TestKeychain::new() else {
+        return;
+    };
+    let keychain = keychain.with_lab();
+    let device = Device::start("r1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        // No credential profile: never runs in a job.
+        (
+            "Other/r2.yaml",
+            "address: 127.0.0.1\nport: 1\nplatform: frr\n".into(),
+        ),
+        (
+            "_snippets.yaml",
+            "Say: echo {{word}}\nHello: echo hello\n".into(),
+        ),
+        (
+            "_jobs.yaml",
+            "Greet:\n  snippet: Hello\n  folder: Other\nTalk:\n  snippet: Say\n  folder: Site\n"
+                .into(),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let ws = setup.ws();
+
+    for (job, why) in [("Greet", "no host can run"), ("Talk", "no value for word")] {
+        let plan = keychain.run(&setup, &["run", ws, job, "--plan", "--json"]);
+        assert!(plan.status.success(), "{job}: {}", stderr(&plan));
+        let digest = json(&plan)["digest"].as_str().unwrap().to_string();
+        let output = keychain.run(
+            &setup,
+            &[
+                "run",
+                ws,
+                job,
+                "--scheduled",
+                job,
+                "--expect-digest",
+                &digest,
+                "--json",
+            ],
+        );
+        assert_eq!(output.status.code(), Some(5), "{job}: {}", stderr(&output));
+        let summary = json(&output);
+        let reason = summary["not_run"].as_str().unwrap();
+        assert!(reason.contains(why), "{job}: {reason}");
+        assert_eq!(summary["digest"], digest.as_str());
+        let run = setup
+            .runs()
+            .into_iter()
+            .find(|run| run.schedule.as_deref() == Some(job))
+            .unwrap_or_else(|| panic!("{job}: no run kept"));
+        assert_eq!(summary["run"], run.id.as_str());
+        assert_eq!(run.not_run.as_deref(), Some(reason));
+        assert!(run.hosts.is_empty());
+    }
+    // The host left out, and why, are in the reason the app shows.
+    let greet = setup
+        .runs()
+        .into_iter()
+        .find(|run| run.schedule.as_deref() == Some("Greet"))
+        .unwrap();
+    assert!(
+        greet.not_run.as_deref().unwrap().contains("r2"),
+        "{greet:?}"
+    );
+    assert_eq!(device.logins(), 0);
+}
+
+/// A scheduled run that cannot be planned (#329) is kept as not run when
+/// what it would have run is still known: a saved job whose folder is gone
+/// (its own step and target), a backup of a folder that is gone (the
+/// folder as given). A saved job that is gone itself names no step: that
+/// is exit 1 with nothing kept.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_scheduled_run_that_cannot_be_planned_is_kept_when_it_can_say_what_it_was() {
+    let Some(keychain) = TestKeychain::new() else {
+        return;
+    };
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", "address: 127.0.0.1\nplatform: frr\n".into()),
+        ("_snippets.yaml", "Hello: echo hello\n".into()),
+        (
+            "_jobs.yaml",
+            "Greet:\n  snippet: Hello\n  folder: Gone\n".into(),
+        ),
+    ]);
+    let ws = setup.ws();
+    let digest = "0".repeat(64);
+    let scheduled = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend_from_slice(&["--scheduled", "Nightly", "--expect-digest", &digest]);
+        keychain.run(&setup, &all)
+    };
+
+    let output = scheduled(&["run", ws, "Greet"]);
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    let output = scheduled(&["backup", ws, "--folder", "Nowhere"]);
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    let runs = setup.runs();
+    assert_eq!(runs.len(), 2);
+    for (kind, path) in [("snippet", "Gone"), ("configBackup", "Nowhere")] {
+        let run = runs
+            .iter()
+            .find(|run| serde_json::to_value(&run.step).unwrap()["kind"] == kind)
+            .unwrap_or_else(|| panic!("no {kind} run: {runs:?}"));
+        assert_eq!(
+            serde_json::to_value(&run.target).unwrap(),
+            serde_json::json!({"kind": "folder", "path": path})
+        );
+        let reason = run.not_run.as_deref().unwrap();
+        assert!(reason.contains("could not be planned"), "{reason}");
+        assert!(reason.contains(path), "{reason}");
+        assert_eq!(run.schedule.as_deref(), Some("Nightly"));
+    }
+
+    let output = scheduled(&["run", ws, "Nothing"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("nothing is kept"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(setup.runs().len(), 2);
+}
+
+/// A keychain that is there but cannot be read (Windows: locked to this
+/// account in a task that runs whether it is logged on or not; Linux: a
+/// keyring locked under a timer with nobody logged in) leaves its hosts
+/// out, so the plan is not the one reviewed; the scheduled run says the
+/// logins could not be read, not that the plan needs reviewing again
+/// (#329).
+///
+/// Here every enodix program's turn at Credential Manager is held by this
+/// test, so the binary's read fails after its 30 s wait, as a store that
+/// cannot be read fails: no entry outside this test's prefix is touched,
+/// but the app and other tests cannot reach Credential Manager meanwhile.
+/// So it is ignored: run it alone, with the app closed
+/// (`cargo nextest run -p enodix-cli --test jobs --run-ignored only
+/// a_scheduled_run_whose_logins_cannot_be_read_says_so`).
+#[cfg(windows)]
+#[test]
+#[ignore = "holds every enodix program's turn at Credential Manager for over 30 s"]
+fn a_scheduled_run_whose_logins_cannot_be_read_says_so() {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, WAIT_ABANDONED, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+    let Some(keychain) = TestKeychain::new() else {
+        return;
+    };
+    let keychain = keychain.with_lab();
+    let device = Device::start("r1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        ("_snippets.yaml", "Hello: echo hello\n".into()),
+        (
+            "_jobs.yaml",
+            "Greet:\n  snippet: Hello\n  folder: Site\n".into(),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let ws = setup.ws();
+    let plan = keychain.run(&setup, &["run", ws, "Greet", "--plan", "--json"]);
+    assert!(plan.status.success(), "{}", stderr(&plan));
+    let digest = json(&plan)["digest"].as_str().unwrap().to_string();
+
+    // The name the keychain takes turns by (keychain.rs, `TURN`).
+    let name: Vec<u16> = r"Local\enodix-credential-manager"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: a NUL-terminated name, default security; owned on creation
+    // by this thread unless it already exists (then waited for below);
+    // released and closed below.
+    let (turn, existed) = unsafe {
+        let turn = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+        (turn, GetLastError() == ERROR_ALREADY_EXISTS)
+    };
+    assert!(!turn.is_null(), "the keychain's turn cannot be created");
+    if existed {
+        // Opened, not owned: another enodix program has it open. Wait for
+        // its turn to end rather than run without holding it.
+        // SAFETY: a handle to a mutex, open until closed below.
+        let waited = unsafe { WaitForSingleObject(turn, 60_000) };
+        if waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED {
+            // SAFETY: open, and not owned by this thread.
+            unsafe { CloseHandle(turn) };
+            panic!(
+                "another enodix program kept its turn at Credential Manager for 60 s \
+                 (waited: {waited:#x}); close the app and run this test alone"
+            );
+        }
+    }
+    let output = keychain
+        .command(
+            &setup,
+            &[
+                "run",
+                ws,
+                "Greet",
+                "--scheduled",
+                "Nightly",
+                "--expect-digest",
+                &digest,
+                "--json",
+            ],
+        )
+        .output()
+        .unwrap();
+    // SAFETY: held by this thread since it was created or waited for.
+    unsafe {
+        ReleaseMutex(turn);
+        CloseHandle(turn);
+    }
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    let summary = json(&output);
+    let reason = summary["not_run"].as_str().unwrap();
+    assert!(
+        reason.contains("the credential store could not read the logins of r1"),
+        "{reason}"
+    );
+    assert!(!reason.contains("not the one reviewed"), "{reason}");
+    assert_eq!(
+        entry(&summary, "skipped", "Site/r1.yaml")["reason"]["kind"],
+        "credentials"
+    );
+    let runs = setup.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].not_run.as_deref(), Some(reason));
+    assert_eq!(device.logins(), 0);
+}
+
+/// The vault was on and its file is gone (#98): a scheduled run reads no
+/// keychain in its place, and is kept as not run saying so (#329). Only a
+/// temporary data folder is used: no vault or keychain of the user's.
+#[test]
+fn a_scheduled_run_whose_vault_file_is_gone_is_kept_saying_so() {
+    use enodix_core::credentials::{vault_record_file, ActiveStore};
+
+    let setup = Setup::new(&[("Site/r1.yaml", "address: 127.0.0.1\nplatform: frr\n".into())]);
+    let record = vault_record_file(&setup.data);
+    let store = ActiveStore::new(Box::new(MemoryStore::new()), vault_file(&setup.data))
+        .with_record(&record);
+    store.turn_on("password", "password").unwrap();
+    drop(store);
+    fs::remove_file(vault_file(&setup.data)).unwrap();
+
+    let output = setup.run(
+        "backup",
+        &[
+            "--scheduled",
+            "Nightly",
+            "--expect-digest",
+            &"0".repeat(64),
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    let reason = json(&output)["not_run"].as_str().unwrap().to_string();
+    assert!(reason.contains("the vault file is missing"), "{reason}");
+    let runs = setup.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].not_run.as_deref(), Some(reason.as_str()));
 }
 
 #[test]

@@ -36,16 +36,17 @@ use enodix_core::approvals::Approvals;
 use enodix_core::configs::{ConfigStore, GitOutcome, SaveOutcome};
 use enodix_core::credentials::{LoginPlaces, Profiles};
 use enodix_core::data_folders;
+use enodix_core::inventory::Limit;
 use enodix_core::job::results::RunStore;
 use enodix_core::job::{
-    self, HostState, JobOptions, JobPlan, JobStep, JobTarget, SkipReason, StartError, Unattended,
-    UnattendedRunError,
+    self, HostState, JobOptions, JobPlan, JobStep, JobTarget, SkipReason, SkippedHost, StartError,
+    Unattended, UnattendedRunError,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::preferences::Preferences;
 use enodix_core::schedule::{self, MOST_NAME_CHARACTERS};
 use enodix_core::session::SessionManager;
-use enodix_core::workspace::Workspace;
+use enodix_core::workspace::{HostId, Workspace};
 use serde::Serialize;
 
 use crate::credentials::{
@@ -65,8 +66,9 @@ pub(crate) const SKIPPED_STATUS: u8 = 3;
 /// could not be kept whole with the app's runs (#362).
 pub(crate) const NOT_KEPT_STATUS: u8 = 4;
 /// The exit status of a scheduled run (`--scheduled`, #329) that did not
-/// run at all: nobody can unlock the vault its logins are in, or its plan
-/// is not the one reviewed. It is kept with the app's runs, saying why.
+/// run at all: nobody can unlock the vault its logins are in, the keychain
+/// cannot read them, its plan is not the one reviewed, or it could not be
+/// planned or started. It is kept with the app's runs, saying why.
 pub(crate) const NOT_RUN_STATUS: u8 = 5;
 
 /// The options of `run` and `backup` besides the limit, as given.
@@ -99,10 +101,15 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
             root,
             &switches,
             Some(name),
-            |workspace| {
-                let (target, job) =
-                    job::saved_job_within(workspace, name, &limit).map_err(|e| e.to_string())?;
-                Ok((target, job.step.clone()))
+            |workspace| match job::saved_job_within(workspace, name, &limit) {
+                Ok((target, job)) => Ok((target, job.step.clone())),
+                // Its snippet, folder or filter gone, the saved job still
+                // says what it would have run; gone itself, it does not.
+                Err(error) => {
+                    let job = workspace.saved_job(name).ok_or_else(|| error.to_string())?;
+                    let target = limit_target(&limit).unwrap_or_else(|| job.target.clone());
+                    Ok((target, job.step.clone()))
+                }
             },
             |workspace, profiles, allowed| {
                 job::plan_saved_within(workspace, profiles, name, &limit, allowed)
@@ -124,7 +131,14 @@ pub fn backup(args: &[String]) -> Result<(), Failure> {
             &switches,
             None,
             |workspace| {
-                let target = job::target_of(workspace, &limit).map_err(|e| e.to_string())?;
+                // A folder, filter or host of the limit gone: the limit
+                // as given.
+                let target = job::target_of(workspace, &limit)
+                    .ok()
+                    .or_else(|| limit_target(&limit))
+                    .unwrap_or(JobTarget::Folder {
+                        path: String::new(),
+                    });
                 Ok((target, JobStep::ConfigBackup))
             },
             |workspace, profiles, allowed| {
@@ -408,9 +422,11 @@ struct SkippedShown {
 /// (`--plan`) or runs it and keeps the run.
 ///
 /// A scheduled run (`--scheduled`, #329) never asks for logins: when it
-/// cannot have them, or its plan is not the one expected, it keeps a run
-/// that did not run, saying why, with the target and step `intended` names
-/// (no login read for them).
+/// cannot have them, its plan is not the one expected, or it cannot be
+/// planned or started, it keeps a run that did not run, saying why, with
+/// the target and step of the plan or, before there is one, those
+/// `intended` names (no login read for them; an error when even those are
+/// not known: a saved job that is gone).
 fn unattended(
     root: &str,
     switches: &Switches,
@@ -458,7 +474,11 @@ fn unattended(
         runs = runs.with_schedule(schedule);
     }
     // A scheduled run that cannot run is kept, saying why (#329).
-    let not_run = |target: JobTarget, step: JobStep, digest: Option<String>, reason: String| {
+    let not_run = |target: JobTarget,
+                   step: JobStep,
+                   digest: Option<String>,
+                   skipped: Vec<SkippedShown>,
+                   reason: String| {
         wait_for_operator();
         let run = runs
             .keep_not_run(&id, &target, &step, &reason)
@@ -474,7 +494,7 @@ fn unattended(
             digest,
             run: Some(run),
             hosts: Vec::new(),
-            skipped: Vec::new(),
+            skipped,
             git: None,
             ok: false,
             approval: None,
@@ -488,8 +508,10 @@ fn unattended(
         match open_store_unasked(&settings) {
             Ok(store) => store,
             Err(reason) => {
-                let (target, step) = intended(&workspace).map_err(Failure::Error)?;
-                return not_run(target, step, None, reason);
+                let (target, step) = intended(&workspace).map_err(|unknown| {
+                    Failure::Error(format!("{reason}; and {unknown}, so nothing is kept"))
+                })?;
+                return not_run(target, step, None, Vec::new(), reason);
             }
         }
     } else {
@@ -506,13 +528,36 @@ fn unattended(
         guarded: switches.guarded,
         guard_outside_production: preferences.guard_outside_production,
     };
-    let (target, planned) = plan(&workspace, &profiles, &allowed).map_err(Failure::Error)?;
-    if planned.step.runs_script() {
-        return Err(Failure::Error(
-            "the saved job runs a Python script, which only the app runs for now".into(),
-        ));
-    }
+    let (target, planned) = match plan(&workspace, &profiles, &allowed) {
+        Ok(planned) => planned,
+        // A scheduled run keeps what it would have run when it still can
+        // say what that was (not for a saved job that is gone).
+        Err(error) if switches.scheduled.is_some() => {
+            let reason = format!("it could not be planned: {error}");
+            return match intended(&workspace) {
+                Ok((target, step)) => not_run(target, step, None, Vec::new(), reason),
+                Err(_) => Err(Failure::Error(format!(
+                    "{error}; nothing is kept with the app's runs, as what it would have run is \
+                     not known"
+                ))),
+            };
+        }
+        Err(error) => return Err(Failure::Error(error)),
+    };
     let digest = planned.review_digest();
+    if planned.step.runs_script() {
+        let reason = "the saved job runs a Python script, which only the app runs for now";
+        if switches.scheduled.is_some() {
+            return not_run(
+                target,
+                planned.step.clone(),
+                Some(digest),
+                Vec::new(),
+                reason.to_string(),
+            );
+        }
+        return Err(Failure::Error(reason.into()));
+    }
     let skipped: Vec<SkippedShown> = planned
         .skipped
         .iter()
@@ -554,11 +599,17 @@ fn unattended(
     }
     if let Some(expected) = differs {
         if switches.scheduled.is_some() {
+            // Logins that could not be read (a keychain locked with nobody
+            // logged in) leave hosts out, so the plan differs: say that
+            // first, as the job may not have changed at all.
+            if let Some(reason) = logins_not_read(&planned.skipped) {
+                return not_run(target, planned.step.clone(), Some(digest), skipped, reason);
+            }
             let reason = format!(
                 "the plan is not the one reviewed for this schedule (expected digest {expected}, \
                  now {digest}): nothing was run; review it again"
             );
-            return not_run(target, planned.step.clone(), Some(digest), reason);
+            return not_run(target, planned.step.clone(), Some(digest), skipped, reason);
         }
         return Err(Failure::Error(format!(
             "the plan is not the one expected (expected digest {expected}, now {digest}): nothing \
@@ -620,16 +671,31 @@ fn unattended(
     runtime.shutdown_background();
     let outcome = match outcome {
         Ok(outcome) => outcome,
-        // A refused start keeps no run.
         Err(UnattendedRunError::Refused(error)) => {
-            summary.error = Some(match error {
+            let error = match error {
                 StartError::NothingToRun => "no host can run".to_string(),
                 StartError::MissingVariables(names) => format!(
                     "no value for {}, and a run without a window cannot ask for one",
                     names.join(", ")
                 ),
                 other => other.to_string(),
-            });
+            };
+            // A refused start keeps no run, but for a scheduled one, which
+            // is kept saying why (#329).
+            if switches.scheduled.is_some() {
+                let reason = match summary.skipped.as_slice() {
+                    [] => error,
+                    skipped => format!("{error}: {}", left_out(skipped)),
+                };
+                return not_run(
+                    summary.target,
+                    summary.step,
+                    summary.digest,
+                    summary.skipped,
+                    reason,
+                );
+            }
+            summary.error = Some(error);
             return Ok(Done::Run(Box::new(summary)));
         }
         Err(error) => return Err(Failure::Error(error.to_string())),
@@ -655,6 +721,76 @@ fn unattended(
         .collect();
     summary.git = outcome.git;
     Ok(Done::Run(Box::new(summary)))
+}
+
+/// Why a scheduled run did not run when hosts were left out because the
+/// credential store failed to read their logins (`SkipReason::Credentials`
+/// with the store's error: a keychain locked with nobody logged in, say):
+/// which hosts, and the store's error; `None` when none was. Other reasons
+/// a login cannot be had (a serial host with no port) are changes to the
+/// plan, reviewed again as such. The core says which it was as data, never
+/// the wording, which may begin with a host id or folder name.
+fn logins_not_read(skipped: &[SkippedHost]) -> Option<String> {
+    let unread: Vec<(&str, &str)> = skipped
+        .iter()
+        .filter_map(|host| match &host.reason {
+            SkipReason::Credentials {
+                store: Some(error), ..
+            } => Some((host.name.as_str(), error.as_str())),
+            _ => None,
+        })
+        .collect();
+    if unread.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = unread.iter().map(|(name, _)| *name).collect();
+    let mut errors: Vec<&str> = unread.iter().map(|(_, error)| *error).collect();
+    errors.sort_unstable();
+    errors.dedup();
+    Some(format!(
+        "the credential store could not read the logins of {} ({}): nothing was run; once they \
+         can be read the plan may still differ from the one reviewed, and then needs reviewing \
+         again",
+        some_of(&names),
+        errors.join("; ")
+    ))
+}
+
+/// The hosts left out and why, for a reason kept with a run.
+fn left_out(skipped: &[SkippedShown]) -> String {
+    let each: Vec<String> = skipped
+        .iter()
+        .map(|host| format!("{} ({})", host.name, host.message))
+        .collect();
+    let each: Vec<&str> = each.iter().map(String::as_str).collect();
+    format!("left out: {}", some_of(&each))
+}
+
+/// The first few of `all`, then how many more.
+fn some_of(all: &[&str]) -> String {
+    const SHOWN: usize = 5;
+    let shown = all[..all.len().min(SHOWN)].join(", ");
+    match all.len().saturating_sub(SHOWN) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
+/// The target a limit names, as given, for a run that cannot be planned
+/// (a folder, filter or host gone); `None` for every host.
+fn limit_target(limit: &Limit) -> Option<JobTarget> {
+    match limit {
+        Limit::All => None,
+        Limit::Folder(path) => Some(JobTarget::Folder {
+            path: path.trim_matches(['/', '\\']).to_string(),
+        }),
+        Limit::Filter(name) => Some(JobTarget::Filter {
+            name: name.trim().to_string(),
+        }),
+        Limit::Hosts(ids) => Some(JobTarget::Hosts {
+            ids: ids.iter().map(HostId::new).collect(),
+        }),
+    }
 }
 
 /// The run names who ran it: no window to keep answering here, so wait for
@@ -866,6 +1002,73 @@ fn plural(count: usize) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use enodix_core::credentials::{ProfileError, StoreError};
+
+    /// `name` left out for `error`, as the core plans it.
+    fn left_out_for(name: &str, error: ProfileError) -> SkippedHost {
+        let reason = SkipReason::from(error);
+        SkippedHost {
+            id: HostId::new(format!("Site/{name}.yaml")),
+            name: name.into(),
+            message: reason.to_string(),
+            reason,
+        }
+    }
+
+    /// Only a store that failed to read logins is taken for "the logins
+    /// could not be read"; another reason a login cannot be had (a serial
+    /// host with no port) is a change to the plan (#329). The binary test
+    /// of it holds Credential Manager and is ignored
+    /// (`a_scheduled_run_whose_logins_cannot_be_read_says_so`).
+    #[test]
+    fn only_a_store_that_failed_is_logins_not_read() {
+        let locked = || ProfileError::Store(StoreError("the keyring is locked".into()));
+        let hosts = [
+            left_out_for("r1", locked()),
+            left_out_for("r2", locked()),
+            left_out_for(
+                "r3",
+                ProfileError::NoSerialPort(HostId::new("Site/r3.yaml")),
+            ),
+        ];
+        let reason = logins_not_read(&hosts).unwrap();
+        assert!(
+            reason.starts_with(
+                "the credential store could not read the logins of r1, r2 (the keyring is locked)"
+            ),
+            "{reason}"
+        );
+        assert_eq!(logins_not_read(&hosts[2..]), None);
+        assert_eq!(logins_not_read(&[]), None);
+    }
+
+    /// A host id or folder name that begins with the store's wording does
+    /// not make another reason a store failure (#329).
+    #[test]
+    fn workspace_text_is_not_taken_for_a_store_failure() {
+        let failed = ProfileError::Store(StoreError(String::new())).to_string();
+        let forged = format!("{failed}x/r4.yaml");
+        let hosts = [
+            left_out_for(
+                "r4",
+                ProfileError::NoSerialPort(HostId::new(forged.clone())),
+            ),
+            left_out_for("r5", ProfileError::Invalid(forged.clone())),
+        ];
+        for host in &hosts {
+            assert!(host.message.starts_with(&failed), "{}", host.message);
+        }
+        assert_eq!(logins_not_read(&hosts), None);
+    }
+
+    #[test]
+    fn a_long_list_names_the_first_few() {
+        let names: Vec<String> = (1..=7).map(|n| format!("r{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(some_of(&names), "r1, r2, r3, r4, r5 and 2 more");
+        assert_eq!(some_of(&names[..2]), "r1, r2");
+    }
 
     /// A run whose hosts all finished, as `unattended` sums it up, with
     /// `skipped` hosts left out and `unkept` as the run store said.

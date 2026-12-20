@@ -313,7 +313,7 @@ why the run could not be kept whole, if it could not. The exit status:
 | 2 | The command line is not understood |
 | 3 | Every host that ran finished, but hosts were left out (production hosts, guarded lines, no stored login, a platform not approved...). `--allow-skipped` makes this 0 |
 | 4 | Every host that ran finished, but the run could not be kept whole with the app's runs. `--allow-skipped` does not change it |
-| 5 | With `--scheduled` only: nothing ran, because the logins are in the vault (or none can be read here), or the digest differs. The app's runs list it as a run that did not run, saying why |
+| 5 | With `--scheduled` only: nothing ran, because the logins are in the vault (or none can be read here), the digest differs, the job could not be planned or started, or no host can run. The app's runs list it as a run that did not run, saying why |
 
 The first that applies counts, in the order 5, 1, 4, 3. `--plan` exits with 0,
 or 1 when the digest differs. The whole output of each
@@ -350,10 +350,32 @@ Add `--scheduled <name>` to a run a scheduler starts (it needs
 `--expect-digest`). The kept run then names the schedule, and the run
 never asks anyone: it reads the logins from the keychain only, never from
 the running app (which would ask you) or the vault (nobody is there to type
-its master password). When it cannot read them, or the plan is not the one
-you reviewed, it runs nothing, exits with 5, and the app's runs list it as
-a run that did not run, saying why, so that a skipped night shows where you
-look for the backups:
+its master password). When it does not run, it runs nothing, exits with 5,
+and the app's runs list it as a run that did not run, saying why, so that a
+skipped night shows where you look for the backups. That is when:
+
+- the logins are in the vault, the vault file is gone, or there is no
+  keychain here;
+- the keychain is there but cannot read the logins (a keychain locked
+  because nobody is logged in, say): the reason names the hosts and the
+  keychain's error; once it can read them the plan may still differ from
+  the one you reviewed (the job was changed too), and then needs reviewing
+  again with `--plan`;
+- the plan is not the one you reviewed: review it again with `--plan`;
+- it cannot be planned (the saved job's folder, snippet or filter is gone,
+  or the folder, filter or host of `--folder`, `--filter` or `--host`);
+- it cannot start: no host can run (the reason lists the hosts left out and
+  why), a variable has no value, or the saved job now runs a Python script.
+
+A few cases cannot be kept with the app's runs, and exit with 1 and the
+reason on stderr only: the saved job itself is gone (there is nothing to
+say what would have run), the workspace is missing or has no id yet, the
+data folder cannot be found, and the run cannot be written (a full disk, a
+folder it cannot write to).
+
+The name is 1 to 100 characters once the blanks at its ends are dropped
+(so a name of only blanks is refused), none of them a control character,
+and given once (else exit 2).
 
 ```powershell
 schtasks /Create /TN "enodix nightly backup" /SC DAILY /ST 02:00 /TR "\"%LOCALAPPDATA%\enodix\enodix-cli.exe\" backup C:\Work\inventory --scheduled Nightly --expect-digest <digest>"

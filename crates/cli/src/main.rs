@@ -142,8 +142,10 @@ backup      backs up the configuration of the hosts in the limit (all of
                  whole with {PRODUCT}'s runs (not changed by --allow-skipped)
               5  with --scheduled: nothing ran, because the logins are in the
                  vault (nobody is there to unlock it) or none can be read,
-                 or the digest differs; kept with {PRODUCT}'s runs as a run
-                 that did not run, saying why
+                 the digest differs, or it could not be planned or started;
+                 kept with {PRODUCT}'s runs as a run that did not run,
+                 saying why (a saved job that is gone, or a run that cannot
+                 be written, is 1 with nothing kept)
             The first that applies, in the order 5, 1, 4, 3. --plan exits 0
             (or 1 when the digest differs).
             --scheduled <name> is for a run a schedule starts: it needs
