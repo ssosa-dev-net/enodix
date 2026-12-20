@@ -72,7 +72,7 @@ topology:
     #   docker build -t enodix-legacy-dropbear:2022.83 lab/legacy/dropbear
     #
     # Each logs in as `enodix` with the password of ENODIX_LAB_PASSWORD.
-    # Not yet deployed or run.
+    # Run on the lab on 2026-12-20 (docs/dev/containerlab.md).
     ossh-group1:
       kind: linux
       image: enodix-legacy-openssh:7.5p1

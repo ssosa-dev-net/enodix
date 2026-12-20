@@ -8,8 +8,8 @@ backups with the built-in platform definitions). The topology has Nokia SR
 Linux, Arista cEOS, FRR, Cisco IOS-XE (CSR 1000v) and Juniper cJunos
 Evolved; any other device can be added to the lab file. Nine more nodes,
 old OpenSSH and Dropbear servers each limited to one outdated SSH set, are
-for the legacy crypto switch ([Legacy SSH nodes](#legacy-ssh-nodes), not yet
-run).
+for the legacy crypto switch ([Legacy SSH nodes](#legacy-ssh-nodes), passed
+on 2026-12-20).
 
 Every check passes against the topology's Nokia SR Linux 24.10.1, Arista
 cEOS 4.36.0.1F, FRR 10.2.1, Cisco CSR 1000v (IOS-XE 17.03.08) and Juniper
@@ -206,10 +206,16 @@ are built from source tarballs checked against their published SHA-256
 `ENODIX_LAB_PASSWORD` (what the topology gives each container, as it does
 for `frr1`), and have no platform: the device checks do not run on them.
 
-**Not yet deployed or run.** Written without Docker at hand: the images have
-not been built, the options below are untried, and nothing in this section
-or in the README's table is a result. Fix what the first build and run
-show, and record the dates here.
+Built, deployed beside the main lab (as a lab of their own on its
+management network) and run on 2026-12-20: `lab_legacy_ssh` passed on all
+nine nodes, through the jump host. The first build and run found two
+faults, fixed since: Dropbear 2022.83 did not build with ECDSA or Ed25519
+left out while its security-key host keys were on (`DROPBEAR_SK_KEYS 0`
+now), and sshd 7.5 offers `rsa-sha2-512` and `rsa-sha2-256` beside
+`ssh-rsa` for any RSA key whatever `HostKeyAlgorithms` says, so ossh-group1
+signed with SHA-2 (the image now drops that line of `sshd.c`, and the node
+offers `ssh-rsa` alone, as servers before 7.2 do). What the app shows on
+these nodes (the checklist at the end of this section) was not looked at.
 
 | Node             | Software          | Limited to                                                                              | Address       |
 | ---------------- | ----------------- | --------------------------------------------------------------------------------------- | ------------- |
