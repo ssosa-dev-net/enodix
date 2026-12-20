@@ -1225,6 +1225,102 @@ fn a_group_folder_is_found_ignoring_case() {
 }
 
 #[test]
+fn groups_named_by_their_path_below_their_parent_become_that_folder() {
+    // The groups the Python bridge gives a workspace's folders: each named
+    // by its path, its parent the folder above (#255).
+    let (_temp, root, mut ws) = workspace();
+    let groups = "\
+Europe: {}
+Europe/Madrid:
+  groups: [Europe]
+  port: 2201
+Europe/Madrid/Lab:
+  groups: [Europe/Madrid]
+  platform: junos
+Paris: {}
+Paris/Lab:
+  groups: [Paris]
+";
+    let hosts = "\
+lab-sw1:
+  hostname: 10.0.0.1
+  groups: [Europe/Madrid/Lab]
+core-r1:
+  hostname: 10.0.0.2
+  groups: [Europe/Madrid]
+par-sw1:
+  hostname: 10.0.0.3
+  groups: [Paris/Lab]
+";
+    let import = with_folders(hosts, groups, "Empty", Some(GroupFolder::First));
+    let preview = import.preview(&ws).unwrap();
+    assert_eq!(
+        preview.new_folders,
+        [
+            "Empty/Europe",
+            "Empty/Europe/Madrid",
+            "Empty/Europe/Madrid/Lab",
+            "Empty/Paris",
+            "Empty/Paris/Lab",
+        ]
+    );
+    let report = import.run(&mut ws, &[]).unwrap();
+    assert_eq!(
+        created(&report),
+        [
+            "Empty/Europe/Madrid/Lab/lab-sw1.yaml",
+            "Empty/Europe/Madrid/core-r1.yaml",
+            "Empty/Paris/Lab/par-sw1.yaml",
+        ]
+    );
+    // Each folder gets its own group's values, and its hosts do not repeat
+    // them.
+    assert!(read(&root, "Empty/Europe/Madrid/_folder.yaml").contains("port: 2201"));
+    assert!(read(&root, "Empty/Europe/Madrid/Lab/_folder.yaml").contains("platform: junos"));
+    let lab = read(&root, "Empty/Europe/Madrid/Lab/lab-sw1.yaml");
+    assert!(
+        !lab.contains("port:") && !lab.contains("platform:"),
+        "{lab}"
+    );
+    // The groups are still the hosts' tags, as named.
+    assert!(tags(&ws, "Empty/Paris/Lab/par-sw1.yaml").contains(&"Paris/Lab".to_string()));
+}
+
+#[test]
+fn a_path_named_group_that_is_not_below_its_parent_is_still_refused() {
+    let (_temp, _root, ws) = workspace();
+    // `Madrid/Lab` whose parent is `Paris`, and `Madrid/` with nothing after.
+    let groups = "\
+Paris: {}
+Madrid/Lab:
+  groups: [Paris]
+Madrid: {}
+Madrid/:
+  groups: [Madrid]
+";
+    let hosts = "\
+r1:
+  hostname: 10.0.0.1
+  groups: [Madrid/Lab]
+r2:
+  hostname: 10.0.0.2
+  groups: [Madrid/]
+";
+    let preview = with_folders(hosts, groups, "Empty", Some(GroupFolder::First))
+        .preview(&ws)
+        .unwrap();
+    for (host, group) in [(0, "Madrid/Lab"), (1, "Madrid/")] {
+        match &preview.hosts[host].outcome {
+            PreviewOutcome::Fail { reason } => assert!(
+                reason.contains(&format!("group {group} cannot be a folder")),
+                "{reason}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
 fn two_groups_that_differ_only_in_case_share_one_folder() {
     let (_temp, root, mut ws) = workspace();
     let groups = "Lab:\n  port: 2201\nlab:\n  port: 2202\n";

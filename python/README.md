@@ -97,6 +97,9 @@ What you get:
 - **Groups** are the folders, named by their path (`Europe/Madrid`); a
   folder's parent group is the folder above it, and a host is in its own
   folder's group. Group data: `description` and the folder's own `tags`.
+  The app's Nornir import with **Keep groups as folders** reads such
+  groups back as the same folders (`Europe/Madrid` below `Europe` is the
+  folder `Madrid` in `Europe`).
 - **Host data**: the custom fields, the built-in fields that are set
   (`vendor`, `model`, `serial_number`, `site`, `building`, `room`, `rack`,
   `rack_unit`, `role`, `description`), `tags` (every tag that applies,

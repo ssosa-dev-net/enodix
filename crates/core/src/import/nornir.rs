@@ -668,13 +668,15 @@ impl<'a> Resolver<'a> {
             chain.push(parent);
         }
         chain.reverse();
-        for group in &chain {
-            check_import_name(group)
+        for (index, group) in chain.iter().enumerate() {
+            let parent = index.checked_sub(1).map(|above| chain[above].as_str());
+            let name = folder_name(group, parent);
+            check_import_name(name)
                 .map_err(|error| format!("group {group} cannot be a folder: {error}"))?;
             // Folders are found ignoring case, as the file system does: one
             // that exists, or that another group of another spelling makes,
             // is used under its own spelling and keeps its settings.
-            let wanted = join(&plan.folder, group);
+            let wanted = join(&plan.folder, name);
             let key = names::folded(&wanted);
             let ours = match self.known.get(&key) {
                 Some((actual, None)) => {
@@ -799,6 +801,20 @@ fn plugin_port(level: &Level) -> Option<u16> {
 /// With it, when the plugins of that level do not all agree, what each one
 /// says (a Netmiko `device_type` such as `cisco_ios` says SSH), for a note:
 /// the first named still wins.
+/// The folder a group makes below the folder of `parent` (its first parent
+/// group, the folder above): its name, or the part after `<parent>/` when
+/// it is named by its path below that parent, as the Python bridge names
+/// the groups of a workspace's folders (`Madrid/Lab` in `Madrid`), so that
+/// its inventory comes back as the folders it came from (#255). Any other
+/// name with a `/` stays whole, and is refused as a folder name.
+fn folder_name<'g>(group: &'g str, parent: Option<&str>) -> &'g str {
+    parent
+        .and_then(|parent| group.strip_prefix(parent))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|name| !name.is_empty())
+        .unwrap_or(group)
+}
+
 fn transport_protocol(chain: &[&Level]) -> (Option<Protocol>, Vec<(String, Protocol)>) {
     for level in chain {
         let Some(Value::Mapping(plugins)) = level.get(CONNECTION_OPTIONS) else {
