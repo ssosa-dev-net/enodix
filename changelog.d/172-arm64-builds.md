@@ -10,3 +10,9 @@ For contributors
 - CI runs every check on GitHub's ARM64 runners as well (`windows-11-arm`,
   `ubuntu-24.04-arm`), and `npm run release` builds for the architecture
   of the computer it runs on [172].
+
+Changed
+
+- The Python environment the app sets up pins `cryptography` 51.0.1
+  (was 50.0.2), the first version since 46 with wheels for Windows on ARM,
+  so the setup works there too (with Python 3.11 or newer) [172].
