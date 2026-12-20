@@ -215,10 +215,15 @@ terminal and the reason a job gives.
 What the owner must supply: Docker on the lab server for the two images, and
 the cEOS image already imported for `ceos1` (nothing else: no new licences,
 no vendor download). `ENODIX_LAB_PASSWORD` is every account's password, as
-for FRR. The one-time code is the TOTP of the secret in
-`ENODIX_LAB_OTP_SECRET` (default `ENODIXLABTESTSEC`, the same default the
-suite assumes); this computer's clock and the nodes' must agree to about
-30 seconds.
+for FRR. The one-time code is the TOTP of the lab's fixed test secret,
+`ENODIXLABTESTSEC`: the topology passes `pam1` and `tacacs1` only
+`ENODIX_LAB_PASSWORD`, so their start scripts (`lab/logins/*/start.sh`)
+use their default secret, and the suite assumes the same unless a
+`login_nodes` entry gives `otp_secret` (or a fixed `code`). That is how
+the nodes were deployed and run on 2026-12-20. To use another secret, add
+`ENODIX_LAB_OTP_SECRET` to the `env:` of both nodes in a copy of the
+topology and give the same value as `otp_secret` in the lab file. This
+computer's clock and the nodes' must agree to about 30 seconds.
 
 TACACS+ asks one question. tac_plus-ng cannot ask a separate code: its
 multi-factor support is a push to a phone. So the node asks `Password+OTP: `
