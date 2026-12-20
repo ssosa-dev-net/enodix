@@ -16,9 +16,10 @@
 //! (`tcpip-forward`) to listen on its side, and each connection it takes
 //! there comes back as a `forwarded-tcpip` channel, carried to a service
 //! this computer reaches (itself, by default). Only channels for a forward
-//! this session requested are accepted; any other is refused. A remote
-//! forward from a workspace is requested only once the user approved it on
-//! this computer (`remote_approval.rs`).
+//! this session requested are accepted; any other is refused. A forward
+//! from a workspace, of any kind, listens or is requested only once the
+//! user approved it on this computer (`remote_approval.rs`; local and
+//! dynamic ones since #98).
 //!
 //! The forwards end with the connection; [`super::SessionManager::stop_forward`]
 //! ends one before. Every change is reported as
