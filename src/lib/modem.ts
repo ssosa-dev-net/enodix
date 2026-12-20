@@ -88,8 +88,8 @@ export interface TransferStatus {
   retries: number;
   /** The files written, receiving. */
   saved: string[];
-  /** ZMODEM: files refused or skipped, each as `name: why` (the first
-   * 100). */
+  /** ZMODEM and YMODEM: files refused or skipped, each as `name: why`
+   * (the first 100). */
   skipped: string[];
   /** How many files were refused or skipped, however many (#351). */
   filesSkipped?: number;

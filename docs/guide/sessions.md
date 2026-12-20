@@ -1168,9 +1168,12 @@ and what you typed meanwhile goes out then.
 - XMODEM pads a file's last block. Receiving, the padding (`0x1A` bytes) at
   the end is removed; a file that really ends in such bytes keeps them only
   with YMODEM, which sends the size.
-- YMODEM names never reach outside the folder (a name with folders in it
-  keeps only its last part), and never replace a file already there:
-  `config.txt` becomes `config (2).txt`.
+- YMODEM names follow ZMODEM's rule (see "File names stay in the folder"
+  below): a name that is not a plain file name (a folder in it, a drive,
+  a Windows device name, invisible characters or one that turns the text
+  around) is skipped and listed on the bar, its blocks taken and dropped,
+  and the rest of the batch still comes. A file never replaces one already
+  there: `config.txt` becomes `config (2).txt`.
 - A file cut short by a cancel or a failure is removed; the files of a
   YMODEM batch received in full before it stay. Receiving with XMODEM into a
   file that exists replaces it only once the transfer completes (it is
@@ -1206,8 +1209,8 @@ sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
   drive (`C:`), a Windows device name (`NUL`, `COM1`), control characters
   or `<>:"|?*`, invisible or blank-looking characters (such as one that
   turns text right to left, so that `exe.pdf` shows), a leading blank, a
-  trailing dot or blank, or more than 236 bytes is skipped (the TFTP
-  server and the Files tab use the same rule), and the bar lists it; the
+  trailing dot or blank, or more than 236 bytes is skipped (YMODEM, the
+  TFTP server and the Files tab use the same rule), and the bar lists it; the
   other files still
   come. A file never replaces one already there: `config.txt` becomes
   `config (2).txt`. A device that asks to run a command on your computer
