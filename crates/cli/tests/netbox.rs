@@ -539,7 +539,14 @@ fn a_sync_without_rename_lists_the_hosts_it_would_rename() {
     let setup = Setup::new();
     let _app = setup.app();
     let netbox = FakeNetBox::start(vec![device(1, "r1", "Site A", "10.0.0.1")]);
-    json_of(&setup.netbox("apply", &netbox, &[]));
+    // With nothing renamed, neither summary speaks of renames.
+    let preview = setup.netbox("preview", &netbox, &[]);
+    json_of(&preview);
+    let first = setup.netbox("apply", &netbox, &[]);
+    json_of(&first);
+    for said in [stderr(&preview), stderr(&first)] {
+        assert!(!said.contains("renamed"), "{said}");
+    }
     *netbox.devices.lock().unwrap() = vec![device(1, "r1-new", "Site A", "10.0.0.1")];
     let host = || fs::read_to_string(setup.workspace.join("Site A/r1.yaml")).unwrap();
 
@@ -566,13 +573,13 @@ fn a_sync_without_rename_lists_the_hosts_it_would_rename() {
         let answer = json_of(&apply);
         assert_eq!(
             answer["would_rename"],
-            json!([{ "from": "r1", "to": "r1-new", "refused": null }]),
+            json!([{ "from": "r1", "to": "r1-new" }]),
             "{more:?}"
         );
         let said = stderr(&apply);
         assert!(
             said.contains(&format!("r1 would be renamed r1-new {hint}"))
-                && said.contains(&format!("1 would be renamed {hint}")),
+                && said.contains(&format!(", 1 would be renamed {hint}")),
             "{more:?}: {said}"
         );
         assert!(
@@ -585,12 +592,38 @@ fn a_sync_without_rename_lists_the_hosts_it_would_rename() {
     let apply = setup.netbox("apply", &netbox, &["--update", "--rename"]);
     let answer = json_of(&apply);
     assert_eq!(answer["would_rename"], json!([]));
+    // It follows the rename: no "would be renamed", no count of 0, and no
+    // switch it was already given.
+    let said = stderr(&apply);
     assert!(
-        !stderr(&apply).contains("r1 would be renamed"),
-        "{}",
-        stderr(&apply)
+        !said.contains("renamed") && !said.contains("--rename"),
+        "{said}"
     );
     assert!(host().contains("name: r1-new"), "{}", host());
+}
+
+#[test]
+fn a_preview_with_several_renames_says_the_switches_follow_them() {
+    let setup = Setup::new();
+    let _app = setup.app();
+    let netbox = FakeNetBox::start(vec![
+        device(1, "r1", "Site A", "10.0.0.1"),
+        device(2, "r2", "Site A", "10.0.0.2"),
+    ]);
+    json_of(&setup.netbox("apply", &netbox, &[]));
+    *netbox.devices.lock().unwrap() = vec![
+        device(1, "r1-new", "Site A", "10.0.0.1"),
+        device(2, "r2-new", "Site A", "10.0.0.2"),
+    ];
+    let preview = setup.netbox("preview", &netbox, &[]);
+    json_of(&preview);
+    let said = stderr(&preview);
+    assert!(
+        said.contains("r1 would be renamed r1-new (apply --update --rename follows it)")
+            && said.contains("r2 would be renamed r2-new (apply --update --rename follows it)")
+            && said.contains(", 2 would be renamed (apply --update --rename follows them)"),
+        "{said}"
+    );
 }
 
 #[test]

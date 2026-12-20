@@ -151,9 +151,9 @@ its new name (`name:` in the file; the file keeps its name and the host its
 id), unless another host of its folder has that name. An apply without
 `--rename` lists the hosts it left with their old name, on standard error
 (`r1 would be renamed r1-new (run with --rename)`, or `(run with --update
---rename)` without `--update`, and a count in its summary) and in its JSON
-as `would_rename` (`from`, `to`); a rename a host cannot take is not among
-them: the preview says why.
+--rename)` without `--update`, and a count in its summary when there are
+any) and in its JSON as `would_rename`, each entry with only `from` and
+`to`; a rename a host cannot take is not among them: the preview says why.
 
 To apply exactly what you reviewed, as a scheduled run should, pass the
 preview's digest: `apply --update --expect-digest <digest>` writes nothing
