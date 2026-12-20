@@ -562,12 +562,15 @@ uninstaller runs it when you tick the data box (see [Uninstall](install.md#unins
 ## Remove the scheduled tasks
 
 `enodix-cli unregister-schedules --yes` removes every task enodix
-registered on this computer for its [schedules](jobs.md#schedules), of
+registered on this computer for your [schedules](jobs.md#schedules), of
 every workspace: from Task Scheduler on Windows, from your systemd user
-timers on Linux. That is every task in enodix's own place there (the
-`enodix` folder of Task Scheduler, the units named
+timers on Linux. That is every task of yours in enodix's own place there
+(the `enodix` folder of Task Scheduler, the units named
 `enodix-schedule-<id>`), even one set from another data folder
-(`ENODIX_DATA_DIR`), and nothing else. The schedules themselves stay in the data folder, and the
+(`ENODIX_DATA_DIR`), and nothing else. Task Scheduler's folder is the
+whole computer's: the tasks other users of it set (on a shared server)
+are never listed or removed, even when it runs as an administrator, and
+the folder stays while it holds one. The schedules themselves stay in the data folder, and the
 app registers them again when it next starts (remove them in the app to be
 rid of them). Without `--yes` it only says how many it would remove. The
 uninstaller runs it on Windows; on Linux, run it before you remove the

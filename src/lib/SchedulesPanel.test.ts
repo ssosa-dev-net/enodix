@@ -360,9 +360,12 @@ test("a schedule of another copy of the workspace is listed as such, and one who
   expect(other.querySelector("[data-schedule-remove]")).not.toBeNull();
 
   const left = document.querySelector("[data-schedule='fedcba9876543210']")!;
-  expect(
-    left.querySelector("[data-schedule-elsewhere='left']")?.textContent,
-  ).toContain("C:/old-place");
+  const leftLine = left
+    .querySelector("[data-schedule-elsewhere='left']")
+    ?.textContent?.replace(/\s+/g, " ");
+  expect(leftLine).toContain("C:/old-place");
+  expect(leftLine).toContain("can't be found or holds another workspace");
+  expect(leftLine).toContain("until it is back or you run it here");
   expect(left.querySelector("[data-schedule-edit]")).toBeNull();
   shell.answer("schedule_move_here", () =>
     nightly({ id: "fedcba9876543210", name: "Weekly" }),

@@ -371,9 +371,12 @@ How the app runs it:
   clone, a colleague's copy) share its id: opened from another copy, the
   Schedules list shows such a schedule as running that copy, in its
   folder, and changes nothing; change it from there, or remove it. When
-  that folder is gone or holds another workspace (you moved the
-  workspace), the list says so and **Run it here** moves the schedule to
-  the folder open now.
+  that folder can't be found (gone, or out of reach now: a network drive
+  offline, say) or holds another workspace (you moved the workspace), the
+  list says so: its runs fail until the folder is back, and **Run it
+  here** moves the schedule to the folder open now. That is refused when
+  what the schedule runs is not in the copy open now (its saved job was
+  renamed or deleted, say): remove the schedule and set it again.
 - Deleting a saved job removes its schedules in that folder; renaming it
   takes them along. Taking a workspace off the list of workspaces removes
   the schedules of its folder. A schedule's run is kept with the other

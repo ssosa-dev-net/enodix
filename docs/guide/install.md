@@ -146,7 +146,8 @@ folder (the app, `enodix-cli.exe`, the Python wheel, the licence and the
 third-party notices), the Start menu and desktop shortcuts and the entry in
 Installed apps. Files you put in the program folder yourself are left there.
 It also removes from Task Scheduler the tasks enodix registered for your
-[schedules](jobs.md#schedules), whether or not you delete your data: they
+[schedules](jobs.md#schedules) (never another user's of the computer),
+whether or not you delete your data: they
 would start a program that is no longer there. The schedules themselves stay
 with your data, so a later install registers them again when it first
 starts. An update keeps them as they are, and so does the uninstall the

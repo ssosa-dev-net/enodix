@@ -592,8 +592,9 @@
                     class="warning"
                     data-schedule-elsewhere="left"
                     title={schedule.workspace}
-                    >Set for {schedule.workspace}, which is gone or holds
-                    another workspace now: its runs fail.</span
+                    >Set for {schedule.workspace}, which can't be found or holds
+                    another workspace: its runs fail until it is back or you run
+                    it here.</span
                   >
                 {/if}
               </div>

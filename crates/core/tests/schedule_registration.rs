@@ -18,8 +18,8 @@ use enodix_core::schedule::{
     systemd_word, windows_argument, xml_text, Day, FolderScheduler, NewSchedule, RelayRefused,
     RelayedRun, Runner, RunnerSettings, Schedule, ScheduleFolder, ScheduleWhen, ScheduledWork,
     Scheduling, SchedulingError, SchedulingPlace, StoreError, SystemScheduler, SystemdUser,
-    TaskDefinition, TaskProblem, TaskScheduler, TimeOfDay, PORTABLE_REFUSED, REGISTERED_FILE,
-    RELAY_ARGUMENT,
+    TaskDefinition, TaskProblem, TaskScheduler, TaskUser, TimeOfDay, PORTABLE_REFUSED,
+    REGISTERED_FILE, RELAY_ARGUMENT,
 };
 use enodix_core::update::InstallKind;
 use support::schedule::MemoryScheduler;
@@ -670,6 +670,7 @@ fn a_deleted_or_renamed_job_and_a_forgotten_workspace_take_their_schedules_along
     // user moves its schedules to where it is open from now.
     let moved = place.workspace.with_file_name("moved");
     std::fs::create_dir_all(&moved).unwrap();
+    with_jobs(&moved, &["Other job"]);
     for id in [&backup.id, &other.id] {
         assert_eq!(
             scheduling.move_here(WS, id, &moved).unwrap().workspace,
@@ -850,6 +851,17 @@ fn a_portable_copy_and_macos_cannot_set_a_schedule_and_a_test_run_writes_to_a_fo
     assert_eq!(std::fs::read_dir(&tasks).unwrap().count(), 0);
 }
 
+/// Gives the workspace in `folder` the saved jobs `names` (each running
+/// one snippet on every host).
+fn with_jobs(folder: &std::path::Path, names: &[&str]) {
+    std::fs::write(folder.join("_snippets.yaml"), "Show: show version\n").unwrap();
+    let jobs: String = names
+        .iter()
+        .map(|name| format!("{name}:\n  snippet: Show\n  folder: ''\n"))
+        .collect();
+    std::fs::write(folder.join("_jobs.yaml"), jobs).unwrap();
+}
+
 /// A folder holding a workspace of the id `id` (a copy, another clone).
 fn copy_of(parent: &std::path::Path, name: &str, id: &str) -> PathBuf {
     let folder = parent.join(name);
@@ -920,6 +932,7 @@ fn opening_another_copy_of_a_workspace_leaves_its_schedules_where_they_were_set(
     // Once the first copy's folder holds another workspace (or none), the
     // user can move its schedule to where the workspace is open now.
     std::fs::write(mine.join("_workspace.yaml"), "id: another-workspace\n").unwrap();
+    with_jobs(&theirs, &["Save configs"]);
     assert_eq!(
         schedule_folder(&scheduling.list(WS).unwrap()[0], WS, &theirs),
         ScheduleFolder::Left
@@ -1237,6 +1250,189 @@ fn uninstalling_removes_the_tasks_of_another_data_folder_and_nothing_named_other
     );
 }
 
+#[test]
+fn run_it_here_is_refused_when_what_the_schedule_runs_is_not_in_the_copy_open_now() {
+    let place = place();
+    let memory = MemoryScheduler::new();
+    let scheduling = Scheduling::new(&place.folder, systemd(None), memory.boxed());
+    let parent = place.workspace.parent().unwrap().to_path_buf();
+    let old = copy_of(&parent, "old", WS);
+    with_jobs(&old, &["Save configs"]);
+    std::fs::create_dir_all(old.join("core")).unwrap();
+    let set_in = |new: NewSchedule| {
+        scheduling
+            .set(WS, &old, new, today(), "2026-12-20T10:00:00+01:00")
+            .unwrap()
+    };
+    let nightly = set_in(new("Nightly", job("Save configs"), Limit::All));
+    let core = set_in(new(
+        "Core",
+        ScheduledWork::Backup,
+        Limit::Folder("core".into()),
+    ));
+
+    // The workspace moved, then its job was renamed and its folder "core"
+    // went, in the new place: the old folder's schedules still name them.
+    let new_place = copy_of(&parent, "new", WS);
+    std::fs::remove_dir_all(&old).unwrap();
+    with_jobs(&new_place, &["Configs"]);
+    assert!(scheduling
+        .rename_job(WS, &new_place, "Save configs", "Configs")
+        .unwrap()
+        .is_empty());
+    let kept = std::fs::read(place.folder.join(format!("{WS}.yaml"))).unwrap();
+    let calls = memory.calls();
+    for (schedule, missing) in [(&nightly, "Save configs"), (&core, "core")] {
+        assert_eq!(
+            schedule_folder(schedule, WS, &new_place),
+            ScheduleFolder::Left
+        );
+        let refused = scheduling
+            .move_here(WS, &schedule.id, &new_place)
+            .unwrap_err();
+        assert!(
+            matches!(&refused, SchedulingError::NotHere { name, .. } if *name == schedule.name),
+            "{refused:?}"
+        );
+        let said = refused.to_string();
+        assert!(said.contains(missing), "{said}");
+        assert!(said.contains("Remove it and set it again"), "{said}");
+    }
+    assert_eq!(
+        std::fs::read(place.folder.join(format!("{WS}.yaml"))).unwrap(),
+        kept,
+        "nothing moved"
+    );
+    assert_eq!(memory.calls(), calls, "nothing registered");
+
+    // Once the copy open now has them, each moves.
+    with_jobs(&new_place, &["Configs", "Save configs"]);
+    std::fs::create_dir_all(new_place.join("core")).unwrap();
+    for schedule in [&nightly, &core] {
+        assert_eq!(
+            scheduling
+                .move_here(WS, &schedule.id, &new_place)
+                .unwrap()
+                .workspace,
+            new_place
+        );
+    }
+}
+
+/// An id no schedule here has: another user's task of the app's name.
+const THEIRS: &str = "fedcba9876543210";
+
+#[test]
+fn a_task_of_another_user_is_never_listed_replaced_or_removed() {
+    let place = place();
+    let memory = MemoryScheduler::new();
+    let scheduling = Scheduling::new(&place.folder, systemd(None), memory.boxed());
+    let mine = set(
+        &scheduling,
+        &place,
+        new("Mine", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
+    let mut task = scheduling.task(&mine).unwrap();
+    task.id = THEIRS.into();
+    memory.put_theirs(task.clone());
+    // Even when this data folder's record names it (a data folder two
+    // users share).
+    let mut recorded = scheduling.store().registered().unwrap();
+    recorded.push(THEIRS.into());
+    scheduling.store().record_registered(&recorded).unwrap();
+
+    assert_eq!(memory.listed().unwrap(), std::slice::from_ref(&mine.id));
+    assert_eq!(
+        scheduling.tasks_to_unregister(),
+        std::slice::from_ref(&mine.id)
+    );
+    assert_eq!(
+        scheduling.unregister_all().unwrap(),
+        std::slice::from_ref(&mine.id)
+    );
+    assert!(memory.tasks().is_empty());
+    assert_eq!(memory.theirs().get(THEIRS), Some(&task));
+    assert!(!memory.calls().contains(&format!("-{THEIRS}")));
+}
+
+#[test]
+fn a_task_is_the_users_only_when_its_principal_names_them() {
+    let user = TaskUser {
+        sid: "S-1-5-21-1000-2000-3000-1001".into(),
+        account: Some(r"DESKTOP-1\Pat".into()),
+    };
+    let task = |principals: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"1.2\" \
+             xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n  \
+             <RegistrationInfo><Documentation>schedule-fingerprint 0123456789abcdef \
+             &lt;UserId&gt;S-1-5-21-1000-2000-3000-1001&lt;/UserId&gt;</Documentation>\
+             </RegistrationInfo>\r\n  {principals}\r\n  <Settings/>\r\n</Task>"
+        )
+    };
+    let principal = |inside: &str| {
+        format!(
+            "<Principals>\r\n    <Principal id=\"Author\">\r\n      {inside}\r\n      \
+             <LogonType>InteractiveToken</LogonType>\r\n    </Principal>\r\n  </Principals>"
+        )
+    };
+    for (inside, theirs) in [
+        ("<UserId>S-1-5-21-1000-2000-3000-1001</UserId>", true),
+        ("<UserId>s-1-5-21-1000-2000-3000-1001</UserId>", true),
+        ("<UserId> S-1-5-21-1000-2000-3000-1001 </UserId>", true),
+        (r"<UserId>DESKTOP-1\Pat</UserId>", true),
+        (r"<UserId>desktop-1\PAT</UserId>", true),
+        ("<UserId>S-1-5-21-1000-2000-3000-1002</UserId>", false),
+        ("<UserId>S-1-5-21-1000-2000-3000-10011</UserId>", false),
+        (r"<UserId>DESKTOP-1\Sam</UserId>", false),
+        (r"<UserId>OTHER\Pat</UserId>", false),
+        // A bare name could be another account of that name.
+        ("<UserId>Pat</UserId>", false),
+        ("<UserId/>", false),
+        ("<UserId></UserId>", false),
+        ("<GroupId>S-1-5-32-545</GroupId>", false),
+        (
+            "<UserId>S-1-5-21-1000-2000-3000-1001</UserId><GroupId>S-1-5-32-545</GroupId>",
+            false,
+        ),
+        ("", false),
+    ] {
+        assert_eq!(user.owns(&task(&principal(inside))), theirs, "{inside:?}");
+    }
+    // No principal, two lists of them, or two of which one is someone
+    // else's.
+    assert!(!user.owns(&task("")));
+    assert!(!user.owns(&task("<Principals/>")));
+    assert!(!user.owns(&task(&format!(
+        "{}{}",
+        principal("<UserId>S-1-5-21-1000-2000-3000-1001</UserId>"),
+        principal("<UserId>S-1-5-21-1000-2000-3000-1001</UserId>")
+    ))));
+    assert!(!user.owns(&task(
+        "<Principals><Principal id=\"Author\"><UserId>S-1-5-21-1000-2000-3000-1001</UserId>\
+         </Principal><Principal id=\"Other\"><UserId>S-1-5-21-9</UserId></Principal></Principals>"
+    )));
+    assert!(!user.owns("not a task"));
+    // An account written with XML's entities.
+    let odd = TaskUser {
+        sid: "S-1-5-21-1".into(),
+        account: Some(r"LAB\o'neil&co".into()),
+    };
+    assert!(odd.owns(&task(&principal(
+        r"<UserId>LAB\o&apos;neil&amp;co</UserId>"
+    ))));
+    // Without an account, the SID alone.
+    let sid_only = TaskUser {
+        sid: "S-1-5-21-1".into(),
+        account: None,
+    };
+    assert!(sid_only.owns(&task(&principal("<UserId>S-1-5-21-1</UserId>"))));
+    assert!(!sid_only.owns(&task(&principal(r"<UserId>LAB\x</UserId>"))));
+    #[cfg(windows)]
+    assert!(TaskUser::current().is_some(), "the user the tests run as");
+}
+
 /// A time zone whose clock moves as most of Europe's does in 2027: forward
 /// from 02:00 to 03:00 on 28 March, back from 03:00 to 02:00 on 31
 /// October.
@@ -1371,9 +1567,36 @@ fn task_scheduler_takes_the_task_and_removes_it() {
             Some(task.fingerprint.clone())
         );
         assert!(scheduling.reconcile().is_empty());
+        // Listed only as the current user's own: the principal Task
+        // Scheduler recorded names them.
         assert_eq!(
             scheduler.listed().unwrap(),
             std::slice::from_ref(&schedule.id)
+        );
+        // The folder stays while it holds a task: tidying leaves it, and
+        // Task Scheduler itself refuses to delete it.
+        scheduler.tidy();
+        let deleted = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "$s = New-Object -ComObject Schedule.Service; $s.Connect(); \
+                     try {{ $s.GetFolder('\\').DeleteFolder('{product}', 0); exit 0 }} \
+                     catch {{ exit 3 }}"
+                ),
+            ])
+            .status()
+            .unwrap();
+        assert_eq!(
+            deleted.code(),
+            Some(3),
+            "a folder holding a task was deleted"
+        );
+        assert_eq!(
+            scheduler.fingerprint(&schedule.id).unwrap(),
+            Some(task.fingerprint.clone())
         );
         scheduling.remove(WS, &schedule.id).unwrap();
         assert_eq!(scheduler.fingerprint(&schedule.id).unwrap(), None);

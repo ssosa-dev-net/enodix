@@ -264,7 +264,7 @@ export function checkLines(check: ScheduleCheck): string[] {
     );
   if (check.workspaceGone.length)
     lines.push(
-      `The workspace folder is not there for: ${names(check.workspaceGone)}. Their runs fail until it is back: open the workspace from its new place, or remove them.`,
+      `The workspace folder can't be found for: ${names(check.workspaceGone)}. Their runs fail until it is back; if the workspace moved, open it from its new place and run them there, or remove them.`,
     );
   for (const failure of check.failed)
     lines.push(`${failure.name ? `${failure.name}: ` : ""}${failure.reason}`);

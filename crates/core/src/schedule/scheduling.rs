@@ -14,8 +14,9 @@
 //!   a saved job's rename or deletion changes only the schedules of the
 //!   folder it was made in, and a schedule follows the workspace to
 //!   another folder only when the user says so
-//!   ([`Scheduling::move_here`]), and only once its own folder is gone or
-//!   holds another workspace.
+//!   ([`Scheduling::move_here`]), only once its own folder cannot be
+//!   found or holds another workspace, and only when what it runs is in
+//!   the copy open now.
 //! - [`Scheduling::reconcile`], at the app's start: a schedule whose task
 //!   is gone is registered again, one whose task differs from what it
 //!   would be now (the app moved, say) is registered over it, and a task
@@ -24,10 +25,12 @@
 //!   reported and never written over, and no recorded task is removed
 //!   while one cannot be read (it may be that file's).
 //! - [`Scheduling::unregister_all`], when the app is uninstalled: every
-//!   task goes, the ones recorded and every one in the app's own place in
-//!   the system's scheduler (set from another data folder, say); the
-//!   schedules stay with the data, and a later install registers them
-//!   again at its first start.
+//!   task of the current user goes, the ones recorded and every one of
+//!   theirs in the app's own place in the system's scheduler (set from
+//!   another data folder, say); another user's tasks there are never
+//!   listed or removed ([`SystemScheduler::listed`]). The schedules stay
+//!   with the data, and a later install registers them again at its first
+//!   start.
 
 use std::cell::Cell;
 use std::fs;
@@ -44,7 +47,7 @@ use super::{ScheduleError, ScheduleWhen, ScheduledWork};
 use crate::inventory::Limit;
 use crate::names;
 use crate::update::InstallKind;
-use crate::workspace::workspace_id_at;
+use crate::workspace::{workspace_id_at, Workspace};
 
 /// A schedule as the user sets it: a new one (`id` none) or a change to
 /// the one of that id.
@@ -97,6 +100,13 @@ pub enum SchedulingError {
          change it, or remove it"
     )]
     OtherFolder { name: String, folder: String },
+    /// What the schedule runs is not in the copy of the workspace it would
+    /// move to (its saved job was renamed or deleted there, say).
+    #[error(
+        "the schedule {name:?} cannot run the workspace here: {reason}. Remove it and set it \
+         again"
+    )]
+    NotHere { name: String, reason: String },
 }
 
 /// Where a schedule runs, seen from the folder a workspace of its id is
@@ -109,9 +119,11 @@ pub enum ScheduleFolder {
     /// Another folder that holds this workspace too (a copy or another
     /// clone): the schedule runs it there.
     Other,
-    /// A folder that is gone, or holds no workspace or another one now
-    /// (the workspace was moved, perhaps here): its runs fail until the
-    /// user moves it ([`Scheduling::move_here`]) or removes it.
+    /// A folder that cannot be found (gone, or out of reach now: a
+    /// network drive offline), or that holds no workspace or another one
+    /// now (the workspace was moved, perhaps here): its runs fail until
+    /// the folder is back, or the user moves it
+    /// ([`Scheduling::move_here`]) or removes it.
     Left,
 }
 
@@ -168,8 +180,9 @@ pub struct Reconciled {
     pub updated: Vec<ScheduleNote>,
     /// Tasks the app had registered that no schedule has: removed (ids).
     pub removed: Vec<String>,
-    /// Schedules whose workspace folder is not there any more (left as
-    /// they are: their runs fail until it is back or they are removed).
+    /// Schedules whose workspace folder cannot be found (gone, or out of
+    /// reach now), left as they are: their runs fail until it is back, or
+    /// they are moved or removed.
     pub workspace_gone: Vec<ScheduleNote>,
     pub failed: Vec<ReconcileFailure>,
 }
@@ -426,7 +439,10 @@ impl Scheduling {
     /// `folder` the workspace is open from now, when the user says so: it
     /// runs the workspace there (registered again). Refused while its own
     /// folder still holds the workspace ([`ScheduleFolder::Other`]: a copy,
-    /// whose schedule it stays); nothing changes when it is already there.
+    /// whose schedule it stays), and when what it runs is not in the
+    /// workspace in `folder` ([`SchedulingError::NotHere`]: its saved job,
+    /// or the hosts it runs on, are not there; renamed in the old folder,
+    /// say); nothing changes when it is already there.
     pub fn move_here(
         &self,
         workspace: &str,
@@ -443,6 +459,7 @@ impl Scheduling {
                 ScheduleFolder::Here => Ok(false),
                 ScheduleFolder::Other => Err(other_folder(schedule)),
                 ScheduleFolder::Left => {
+                    runs_in(schedule, folder)?;
                     schedule.workspace = folder.to_path_buf();
                     Ok(true)
                 }
@@ -694,8 +711,8 @@ impl Scheduling {
     }
 
     /// The ids of every task [`Self::unregister_all`] removes: recorded,
-    /// of a schedule kept here, or in the app's own place in the system's
-    /// scheduler.
+    /// of a schedule kept here, or the current user's in the app's own
+    /// place in the system's scheduler.
     pub fn tasks_to_unregister(&self) -> Vec<String> {
         let Ok(system) = &self.system else {
             return Vec::new();
@@ -708,11 +725,37 @@ impl Scheduling {
         let (all, _) = self.store.all();
         let mut ids = self.store.registered().unwrap_or_default();
         ids.extend(all.into_iter().map(|(_, schedule)| schedule.id));
+        ids.retain(|id| is_schedule_id(id));
+        // Only those the current user has a task for (one that cannot be
+        // looked at is tried, and says why): a data folder two users
+        // share can name another user's.
+        ids.retain(|id| !matches!(system.scheduler.fingerprint(id), Ok(None)));
         ids.extend(system.scheduler.listed().unwrap_or_default());
         ids.retain(|id| is_schedule_id(id));
         ids.sort();
         ids.dedup();
         ids
+    }
+}
+
+/// Refused unless what `schedule` runs is in the workspace in `folder`,
+/// as its scheduled run would open it: its saved job (and the hosts it
+/// runs on within the schedule's limit), or the hosts of a backup.
+fn runs_in(schedule: &Schedule, folder: &Path) -> Result<(), SchedulingError> {
+    let not_here = |reason: String| SchedulingError::NotHere {
+        name: schedule.name.clone(),
+        reason,
+    };
+    let workspace = Workspace::open(folder).map_err(|error| not_here(error.to_string()))?;
+    match &schedule.work {
+        ScheduledWork::SavedJob { name } => {
+            crate::job::saved_job_within(&workspace, name, &schedule.limit)
+                .map(drop)
+                .map_err(|error| not_here(error.to_string()))
+        }
+        ScheduledWork::Backup => crate::job::target_of(&workspace, &schedule.limit)
+            .map(drop)
+            .map_err(|error| not_here(error.to_string())),
     }
 }
 

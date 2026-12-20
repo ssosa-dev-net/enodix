@@ -48,7 +48,7 @@ pub use scheduling::{
     SCHEDULES_FOLDER,
 };
 pub use stored::{is_schedule_id, Schedule, ScheduleStore, StoreError, REGISTERED_FILE};
-pub use system::{FolderScheduler, SystemScheduler, SystemdUser, TaskScheduler};
+pub use system::{FolderScheduler, SystemScheduler, SystemdUser, TaskScheduler, TaskUser};
 pub use task::{
     fingerprint_in, read_relay_token, relay_token, systemd_environment, systemd_word, task_folder,
     unit_name, unit_prefix, windows_argument, xml_text, RelayRefused, RelayedRun, Runner,

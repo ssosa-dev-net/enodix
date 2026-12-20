@@ -11,6 +11,9 @@ use enodix_core::schedule::{SystemScheduler, SystemTask};
 #[derive(Default)]
 struct Record {
     tasks: BTreeMap<String, SystemTask>,
+    /// Tasks of the app's name that another user registered (the place
+    /// is the whole computer's, as Task Scheduler's folder is).
+    theirs: BTreeMap<String, SystemTask>,
     /// Ids registered or removed, in order (`+id`, `-id`).
     calls: Vec<String>,
     refuse_register: Option<String>,
@@ -58,6 +61,16 @@ impl MemoryScheduler {
     pub fn put(&self, task: SystemTask) {
         self.0.lock().unwrap().tasks.insert(task.id.clone(), task);
     }
+
+    /// Puts `task` in as another user of the computer registered it.
+    pub fn put_theirs(&self, task: SystemTask) {
+        self.0.lock().unwrap().theirs.insert(task.id.clone(), task);
+    }
+
+    /// The other users' tasks there now, by id.
+    pub fn theirs(&self) -> BTreeMap<String, SystemTask> {
+        self.0.lock().unwrap().theirs.clone()
+    }
 }
 
 impl SystemScheduler for MemoryScheduler {
@@ -65,6 +78,9 @@ impl SystemScheduler for MemoryScheduler {
         let mut record = self.0.lock().unwrap();
         if let Some(reason) = &record.refuse_register {
             return Err(reason.clone());
+        }
+        if record.theirs.contains_key(&task.id) {
+            return Err("another user's task: left as it is".into());
         }
         record.calls.push(format!("+{}", task.id));
         record.tasks.insert(task.id.clone(), task.clone());
@@ -75,6 +91,10 @@ impl SystemScheduler for MemoryScheduler {
         let mut record = self.0.lock().unwrap();
         if let Some(reason) = &record.refuse_unregister {
             return Err(reason.clone());
+        }
+        if record.theirs.contains_key(id) {
+            // Another user's: none of the current user's to remove.
+            return Ok(());
         }
         record.calls.push(format!("-{id}"));
         record.tasks.remove(id);
@@ -91,7 +111,8 @@ impl SystemScheduler for MemoryScheduler {
             .map(|task| task.fingerprint.clone()))
     }
 
-    /// Every task registered: the fake's whole place is the app's.
+    /// Every task of the current user: the fake's whole place is the
+    /// app's.
     fn listed(&self) -> Result<Vec<String>, String> {
         Ok(self.0.lock().unwrap().tasks.keys().cloned().collect())
     }

@@ -237,10 +237,29 @@ fn opening_another_copy_of_the_workspace_leaves_its_schedules_where_they_were_se
     );
     assert_eq!(written(&tasks), before);
 
-    // Its folder is gone (the workspace was moved): the user moves it here.
+    // Its folder is gone (the workspace was moved): the user moves it here,
+    // once this copy has the job it runs (deleted here above).
     fs::remove_dir_all(&mine).unwrap();
     let view = app.call("schedules_list", json!({}));
     assert_eq!(view["schedules"][0]["folder"], "left", "{view}");
+    let refused = app
+        .invoke("schedule_move_here", json!({ "id": id }))
+        .unwrap_err();
+    let refused = refused.as_str().unwrap();
+    assert!(refused.contains("Greet"), "{refused}");
+    assert!(refused.contains("set it again"), "{refused}");
+    assert_eq!(written(&tasks), before, "nothing registered again");
+    app.call(
+        "saved_job_save",
+        json!({
+            "previous": null,
+            "job": {
+                "name": "Greet",
+                "step": { "kind": "snippet", "name": "Hello" },
+                "target": { "kind": "folder", "path": "Site" },
+            },
+        }),
+    );
     let moved = app.call("schedule_move_here", json!({ "id": id }));
     assert_eq!(moved["folder"], "here");
     assert_eq!(moved["workspace"], json!(resolved_path(&theirs)));

@@ -16,19 +16,22 @@ use super::task::{
 
 /// Where the system keeps what runs by itself, as the app uses it.
 pub trait SystemScheduler: Send + Sync {
-    /// Registers `task`, in place of the one of the same id if any.
+    /// Registers `task`, in place of the current user's one of the same id
+    /// if any; refused over another user's.
     fn register(&self, task: &SystemTask) -> Result<(), String>;
-    /// Removes the task of the schedule `id`; done when there is none.
+    /// Removes the current user's task of the schedule `id`; done when
+    /// they have none (another user's of that name is left alone).
     fn unregister(&self, id: &str) -> Result<(), String>;
-    /// The fingerprint of the task registered for the schedule `id`
+    /// The fingerprint of the current user's task for the schedule `id`
     /// (`Some("")` when it has none the app can read), or `None` when
-    /// there is no such task.
+    /// they have no such task.
     fn fingerprint(&self, id: &str) -> Result<Option<String>, String>;
-    /// The schedule ids of every task in the app's own place (Task
-    /// Scheduler's folder named after it, the units named
+    /// The schedule ids of every task of the current user in the app's own
+    /// place (Task Scheduler's folder named after it, the units named
     /// `<prefix>-schedule-<id>`), whichever copy or data folder registered
     /// them: what uninstalling removes. Never a task outside that place,
-    /// nor one named otherwise.
+    /// one named otherwise, nor one of another user (Task Scheduler's
+    /// folders are the whole computer's).
     fn listed(&self) -> Result<Vec<String>, String>;
     /// After the last task went (uninstalling): the app's own place goes
     /// too when the scheduler keeps one and it is empty. Best effort.
@@ -92,15 +95,126 @@ fn run(command: &mut Command) -> Result<Output, String> {
         .map_err(|error| format!("could not start {program}: {error}"))
 }
 
+/// A user as Task Scheduler names the one a task runs as: their SID
+/// (`S-1-5-21-…`) and their account (`DOMAIN\user`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskUser {
+    pub sid: String,
+    pub account: Option<String>,
+}
+
+impl TaskUser {
+    /// The user this process runs as (Windows; none elsewhere, or when the
+    /// system does not say).
+    pub fn current() -> Option<Self> {
+        #[cfg(windows)]
+        {
+            let sid = crate::credentials::current_user_sid().ok()?;
+            Some(Self {
+                sid,
+                account: crate::logging::system_user(),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// Whether the task whose XML (as `schtasks /Query /XML` prints it) is
+    /// `xml` runs as this user: its principal names them, by SID or by
+    /// `DOMAIN\user` (case ignored). A task whose principal names nobody,
+    /// a group, or someone else is not theirs, and nor is one whose XML
+    /// has no principal the app can read.
+    pub fn owns(&self, xml: &str) -> bool {
+        let sections = elements(xml, "Principals");
+        let [principals] = sections.as_slice() else {
+            return false;
+        };
+        let each = elements(principals, "Principal");
+        !each.is_empty()
+            && each.iter().all(|principal| {
+                let users = elements(principal, "UserId");
+                elements(principal, "GroupId").is_empty()
+                    && matches!(users.as_slice(), [user] if self.is(&xml_unescaped(user.trim())))
+            })
+    }
+
+    fn is(&self, user: &str) -> bool {
+        let user = user.to_lowercase();
+        user == self.sid.to_lowercase()
+            || self
+                .account
+                .as_ref()
+                .is_some_and(|account| user == account.to_lowercase())
+    }
+}
+
+/// What each element `<name>…</name>` of `xml` holds (empty for
+/// `<name/>`), in order; an element left open ends the list.
+fn elements<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
+    let open = format!("<{name}");
+    let close = format!("</{name}>");
+    let mut found = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open) {
+        let after = &rest[start + open.len()..];
+        // `<Principal` is not `<Principals>`.
+        if !after.starts_with(['>', '/', ' ', '\t', '\r', '\n']) {
+            rest = after;
+            continue;
+        }
+        let Some(end_of_tag) = after.find('>') else {
+            break;
+        };
+        if after[..end_of_tag].ends_with('/') {
+            found.push("");
+            rest = &after[end_of_tag + 1..];
+            continue;
+        }
+        let inside = &after[end_of_tag + 1..];
+        let Some(end) = inside.find(&close) else {
+            break;
+        };
+        found.push(&inside[..end]);
+        rest = &inside[end + close.len()..];
+    }
+    found
+}
+
+/// `text` with XML's five entities read back (what [`xml_text`] wrote).
+fn xml_unescaped(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// A task of the app's name, and whose it is.
+enum Found {
+    None,
+    /// The current user's: its XML.
+    Mine(String),
+    /// Another user's, or one whose user cannot be told.
+    Theirs,
+}
+
 /// Windows' Task Scheduler, through `schtasks.exe`: each task in the
 /// folder named after the app (`\<product>\<schedule id>`), registered
 /// from its XML for the user who is logged on (interactive token: it runs
-/// only while they are logged on, and no password is stored).
+/// only while they are logged on, and no password is stored). The folder
+/// is the whole computer's: every user's tasks of the app are in it, so
+/// only those whose principal is the current user ([`TaskUser::owns`]) are
+/// listed, replaced or removed; the others, and any whose user cannot be
+/// read, are left alone.
 #[derive(Debug, Clone)]
 pub struct TaskScheduler {
     folder: String,
     /// Where the XML is written for `schtasks` to read, then removed.
     scratch: PathBuf,
+    /// Who the tasks are the app's for (none known: no task is).
+    user: Option<TaskUser>,
 }
 
 impl TaskScheduler {
@@ -110,6 +224,7 @@ impl TaskScheduler {
         Self {
             folder: task_folder(product),
             scratch: scratch.into(),
+            user: TaskUser::current(),
         }
     }
 
@@ -147,6 +262,34 @@ impl TaskScheduler {
         ids.dedup();
         ids
     }
+
+    /// The task of the schedule `id`, and whose it is: none when there is
+    /// none the current user can read (schtasks says "cannot find" or
+    /// "access is denied" in the user's language: either is none of
+    /// theirs).
+    fn found(&self, id: &str) -> Result<Found, String> {
+        checked(id)?;
+        let output = run(Command::new(Self::schtasks())
+            .arg("/Query")
+            .arg("/TN")
+            .arg(self.task_name(id))
+            .arg("/XML"))?;
+        if !output.status.success() {
+            return Ok(Found::None);
+        }
+        let xml = decode(&output.stdout);
+        Ok(match &self.user {
+            Some(user) if user.owns(&xml) => Found::Mine(xml),
+            _ => Found::Theirs,
+        })
+    }
+
+    fn theirs(&self, id: &str) -> String {
+        format!(
+            "{} is another user's task, or one whose user cannot be read: left as it is",
+            self.task_name(id)
+        )
+    }
 }
 
 impl SystemScheduler for TaskScheduler {
@@ -155,6 +298,9 @@ impl SystemScheduler for TaskScheduler {
             return Err("Task Scheduler takes a task's XML".into());
         };
         checked(&task.id)?;
+        if let Found::Theirs = self.found(&task.id)? {
+            return Err(self.theirs(&task.id));
+        }
         crate::private::make_folders(&self.scratch)
             .map_err(|error| format!("{}: {error}", self.scratch.display()))?;
         let file = self.scratch.join(format!("task-{}.xml", task.id));
@@ -180,8 +326,7 @@ impl SystemScheduler for TaskScheduler {
     }
 
     fn unregister(&self, id: &str) -> Result<(), String> {
-        checked(id)?;
-        if self.fingerprint(id)?.is_none() {
+        if !matches!(self.found(id)?, Found::Mine(_)) {
             return Ok(());
         }
         let output = run(Command::new(Self::schtasks())
@@ -197,21 +342,13 @@ impl SystemScheduler for TaskScheduler {
     }
 
     fn fingerprint(&self, id: &str) -> Result<Option<String>, String> {
-        checked(id)?;
-        let output = run(Command::new(Self::schtasks())
-            .arg("/Query")
-            .arg("/TN")
-            .arg(self.task_name(id))
-            .arg("/XML"))?;
-        if !output.status.success() {
-            // schtasks says "cannot find" in the user's language: any
-            // failure to show it counts as none, and registering it again
-            // says what is wrong if something is.
-            return Ok(None);
-        }
-        Ok(Some(
-            fingerprint_in(&decode(&output.stdout)).unwrap_or_default(),
-        ))
+        // Any failure to show it counts as none, and registering it again
+        // says what is wrong if something is (another user's task of that
+        // name is refused there).
+        Ok(match self.found(id)? {
+            Found::Mine(xml) => Some(fingerprint_in(&xml).unwrap_or_default()),
+            Found::None | Found::Theirs => None,
+        })
     }
 
     fn listed(&self) -> Result<Vec<String>, String> {
@@ -226,13 +363,24 @@ impl SystemScheduler for TaskScheduler {
             // No such folder (said in the user's language): no task.
             return Ok(Vec::new());
         }
-        Ok(self.ids_in_listing(&decode(&output.stdout)))
+        // An elevated query lists every user's tasks: only the current
+        // user's are the app's here.
+        let mut mine = Vec::new();
+        for id in self.ids_in_listing(&decode(&output.stdout)) {
+            if let Found::Mine(_) = self.found(&id)? {
+                mine.push(id);
+            }
+        }
+        Ok(mine)
     }
 
     /// The folder goes when it holds no task and no folder: schtasks
     /// cannot remove one, Task Scheduler's own object can (through
     /// PowerShell; the folder's name holds only letters, digits, blanks,
-    /// `-`, `_` and `.`).
+    /// `-`, `_` and `.`). Another user's tasks keep it: an elevated caller
+    /// counts them in `GetTasks`, and Task Scheduler itself refuses to
+    /// delete a folder that still holds a task, so one the caller cannot
+    /// read keeps it too.
     fn tidy(&self) {
         let script = format!(
             "$ErrorActionPreference = 'Stop'; \
