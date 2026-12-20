@@ -259,8 +259,8 @@ fn switches(args: &[String]) -> Result<(Vec<String>, Switches), Failure> {
 
 /// What `unattended` did: a dry run's plan, or a run's summary.
 enum Done {
-    Plan(PlanShown),
-    Run(Summary),
+    Plan(Box<PlanShown>),
+    Run(Box<Summary>),
 }
 
 impl Done {
@@ -467,7 +467,7 @@ fn unattended(
             .map_err(|error| {
                 Failure::Error(format!("{reason}; and it could not be kept: {error}"))
             })?;
-        Ok(Done::Run(Summary {
+        Ok(Done::Run(Box::new(Summary {
             format: FORMAT,
             workspace: shown_workspace(),
             job: job.clone(),
@@ -484,7 +484,7 @@ fn unattended(
             unkept: None,
             schedule: switches.scheduled.clone(),
             not_run: Some(reason),
-        }))
+        })))
     };
     let store = if switches.scheduled.is_some() {
         match open_store_unasked(&settings) {
@@ -531,7 +531,7 @@ fn unattended(
         .filter(|expected| !expected.eq_ignore_ascii_case(&digest));
 
     if switches.plan {
-        return Ok(Done::Plan(PlanShown {
+        return Ok(Done::Plan(Box::new(PlanShown {
             format: FORMAT,
             workspace: shown_workspace(),
             job: job.clone(),
@@ -552,7 +552,7 @@ fn unattended(
                 .collect(),
             skipped,
             expected: differs.cloned(),
-        }));
+        })));
     }
     if let Some(expected) = differs {
         if switches.scheduled.is_some() {
@@ -632,7 +632,7 @@ fn unattended(
                 ),
                 other => other.to_string(),
             });
-            return Ok(Done::Run(summary));
+            return Ok(Done::Run(Box::new(summary)));
         }
         Err(error) => return Err(Failure::Error(error.to_string())),
     };
@@ -656,7 +656,7 @@ fn unattended(
         })
         .collect();
     summary.git = outcome.git;
-    Ok(Done::Run(summary))
+    Ok(Done::Run(Box::new(summary)))
 }
 
 /// The run names who ran it: no window to keep answering here, so wait for
@@ -669,8 +669,8 @@ fn wait_for_operator() {
 /// Prints what was done (of `what`) and fails unless it went well.
 fn report(done: Done, what: &str, switches: &Switches) -> Result<(), Failure> {
     let summary = match done {
-        Done::Plan(plan) => return report_plan(plan, what, switches),
-        Done::Run(summary) => summary,
+        Done::Plan(plan) => return report_plan(*plan, what, switches),
+        Done::Run(summary) => *summary,
     };
     if switches.json {
         let mut json = serde_json::to_string_pretty(&summary)
@@ -915,7 +915,7 @@ mod tests {
             json: true,
             ..Switches::default()
         };
-        match report(Done::Run(summary), "the config backup", &switches) {
+        match report(Done::Run(Box::new(summary)), "the config backup", &switches) {
             Ok(()) => 0,
             Err(Failure::Error(_)) => 1,
             Err(Failure::Usage(_)) => 2,
