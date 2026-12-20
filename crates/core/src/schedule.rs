@@ -33,6 +33,25 @@ use crate::inventory::Limit;
 /// The most hours "every N hours" takes: a day less one.
 pub const MOST_HOURS: u8 = 23;
 
+/// The longest name a schedule takes, in characters (the headless binary's
+/// `--scheduled`).
+pub const MOST_NAME_CHARACTERS: usize = 100;
+
+/// A schedule's name as the headless binary takes it (`--scheduled`) and
+/// keeps it in the runs it starts: `text` without the blanks at its ends,
+/// 1 to [`MOST_NAME_CHARACTERS`] characters, none of them a control
+/// character (a name is shown on one line, in a terminal too).
+pub fn schedule_name(text: &str) -> Result<&str, ScheduleError> {
+    let name = text.trim();
+    if name.is_empty()
+        || name.chars().count() > MOST_NAME_CHARACTERS
+        || name.chars().any(char::is_control)
+    {
+        return Err(ScheduleError::BadName);
+    }
+    Ok(name)
+}
+
 /// A time of day, to the minute, in local time; `"HH:MM"` in files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimeOfDay {
@@ -178,6 +197,13 @@ pub enum ScheduleError {
     DayTwice(&'static str),
     #[error("every {0} hours: give 1 to {MOST_HOURS} hours")]
     Hours(u8),
+    #[error(
+        "a schedule's name is 1 to {MOST_NAME_CHARACTERS} characters, none of them a control \
+         character"
+    )]
+    BadName,
+    #[error("a schedule's name has no blanks at its ends (the runs it starts would name it without them)")]
+    NameBlanks,
 }
 
 impl ScheduleWhen {
@@ -207,7 +233,9 @@ impl ScheduleWhen {
         }
     }
 
-    /// The times of day it runs, earliest first.
+    /// The times of day it runs, earliest first. For a schedule that does
+    /// not pass [`Self::check`], "every N hours" counts N as 1 to
+    /// [`MOST_HOURS`]: check it first.
     pub fn times(&self) -> Vec<TimeOfDay> {
         match self {
             Self::Daily { at } | Self::Weekly { at, .. } => vec![*at],
@@ -236,10 +264,24 @@ impl ScheduleWhen {
         }
     }
 
-    /// When it is next due after `after` (strictly), in local time, or
-    /// `None` for a schedule that does not pass [`Self::check`]. A time
-    /// the clock skips (moving forward for summer time) is passed by the
-    /// schedulers as they each do; this says the time as written.
+    /// When it is next due after `after` (strictly), as a time on the
+    /// local clock, or `None` for a schedule that does not pass
+    /// [`Self::check`].
+    ///
+    /// It knows nothing of time zones: on the days the clock moves for
+    /// summer time, the time it gives may not exist (skipped when the
+    /// clock moves forward) or exist twice (when it moves back). A caller
+    /// turning it into a moment (`Local.from_local_datetime(&due)`) must
+    /// take all three answers, never `single().unwrap()`:
+    ///
+    /// - `Single`: that moment;
+    /// - `Ambiguous(earlier, later)`: the earlier (the schedule is due
+    ///   once, not twice);
+    /// - `None` (skipped): no such moment that day. Say the time as
+    ///   written ("02:30, skipped by the clock change") or the first
+    ///   moment after the gap; how Task Scheduler and a systemd timer
+    ///   treat such a time is each their own and has not been checked
+    ///   here.
     pub fn next_after(&self, after: NaiveDateTime) -> Option<NaiveDateTime> {
         self.check().ok()?;
         let days = self.days();
@@ -258,8 +300,11 @@ impl ScheduleWhen {
         })
     }
 
-    /// systemd's `OnCalendar=` for it (local time).
-    pub fn on_calendar(&self) -> String {
+    /// systemd's `OnCalendar=` for it (local time); refused for a
+    /// schedule that does not pass [`Self::check`] (a weekly one with no
+    /// days would run every day).
+    pub fn on_calendar(&self) -> Result<String, ScheduleError> {
+        self.check()?;
         let times = self.times();
         let minute = times.first().map_or(0, |time| time.minute);
         let hours: Vec<String> = times
@@ -273,13 +318,15 @@ impl ScheduleWhen {
             }
             _ => String::new(),
         };
-        format!("{days}*-*-* {}:{minute:02}:00", hours.join(","))
+        Ok(format!("{days}*-*-* {}:{minute:02}:00", hours.join(",")))
     }
 
     /// Task Scheduler's triggers for it, as the `<Triggers>` element of a
     /// task's XML: one calendar trigger per time of day, from `start` (the
-    /// day it is set), in local time.
-    pub fn task_triggers(&self, start: NaiveDate) -> String {
+    /// day it is set), in local time. Refused for a schedule that does not
+    /// pass [`Self::check`] (Task Scheduler refuses a week with no days).
+    pub fn task_triggers(&self, start: NaiveDate) -> Result<String, ScheduleError> {
+        self.check()?;
         let schedule = match self {
             Self::Weekly { .. } => {
                 let days: String = self
@@ -303,7 +350,7 @@ impl ScheduleWhen {
                 )
             })
             .collect();
-        format!("<Triggers>{triggers}</Triggers>")
+        Ok(format!("<Triggers>{triggers}</Triggers>"))
     }
 }
 
@@ -342,7 +389,9 @@ pub enum ScheduledWork {
 /// starts it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduledRun {
-    /// The schedule's name: the kept run names it (`--scheduled`).
+    /// The schedule's name: the kept run names it (`--scheduled`). See
+    /// [`schedule_name`]; with no blanks at its ends, as the binary would
+    /// drop them.
     pub name: String,
     pub work: ScheduledWork,
     /// The workspace's folder.
@@ -360,11 +409,23 @@ pub struct ScheduledRun {
 }
 
 impl ScheduledRun {
+    /// Whether the binary takes its name as it is: [`schedule_name`], and
+    /// no blanks at its ends (the binary drops them, so its runs would
+    /// name another schedule).
+    pub fn check(&self) -> Result<(), ScheduleError> {
+        if schedule_name(&self.name)? != self.name {
+            return Err(ScheduleError::NameBlanks);
+        }
+        Ok(())
+    }
+
     /// The headless binary's arguments (after the program): the command,
     /// the switches and the limit (each `--option=value`, so that no value
     /// is taken for an option), then `--` and the workspace and the saved
     /// job, which may start with a dash. No login is ever among them.
-    pub fn arguments(&self) -> Vec<String> {
+    /// Refused when the name does not pass [`Self::check`].
+    pub fn arguments(&self) -> Result<Vec<String>, ScheduleError> {
+        self.check()?;
         let mut arguments = vec![match self.work {
             ScheduledWork::Backup => "backup".to_string(),
             ScheduledWork::SavedJob { .. } => "run".to_string(),
@@ -393,6 +454,6 @@ impl ScheduledRun {
         if let ScheduledWork::SavedJob { name } = &self.work {
             arguments.push(name.clone());
         }
-        arguments
+        Ok(arguments)
     }
 }

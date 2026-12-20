@@ -1095,7 +1095,7 @@ fn the_arguments_a_schedule_registers_are_understood() {
         ),
     ];
     for run in &runs {
-        let arguments = run.arguments();
+        let arguments = run.arguments().unwrap();
         let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
         let output = setup.command(&arguments).output().unwrap();
         assert_eq!(

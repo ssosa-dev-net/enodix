@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use chrono::{NaiveDate, NaiveDateTime};
 use enodix_core::inventory::Limit;
 use enodix_core::schedule::{
-    Day, ScheduleError, ScheduleWhen, ScheduledRun, ScheduledWork, TimeOfDay,
+    schedule_name, Day, ScheduleError, ScheduleWhen, ScheduledRun, ScheduledWork, TimeOfDay,
 };
 
 fn at(text: &str) -> TimeOfDay {
@@ -81,6 +81,82 @@ fn what_cannot_be_a_schedule_is_refused() {
     assert_eq!(
         every(0, "00:00").next_after(moment("2026-12-20 10:00")),
         None
+    );
+}
+
+/// A schedule that cannot be used gives neither scheduler anything: a week
+/// with no days would be every day for systemd and is refused by Task
+/// Scheduler, and an hour count out of range is not quietly taken as
+/// another.
+#[test]
+fn neither_scheduler_is_given_a_schedule_that_cannot_be_used() {
+    let start = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    for (when, error) in [
+        (weekly(&[], "02:00"), ScheduleError::NoDays),
+        (
+            weekly(&[Day::Fri, Day::Fri], "02:00"),
+            ScheduleError::DayTwice("Friday"),
+        ),
+        (every(0, "01:00"), ScheduleError::Hours(0)),
+        (every(24, "01:00"), ScheduleError::Hours(24)),
+        (every(200, "01:00"), ScheduleError::Hours(200)),
+    ] {
+        assert_eq!(when.on_calendar(), Err(error.clone()), "{when:?}");
+        assert_eq!(when.task_triggers(start), Err(error), "{when:?}");
+    }
+    assert_eq!(
+        every(23, "01:00").on_calendar().unwrap(),
+        "*-*-* 00,01:00:00"
+    );
+}
+
+/// A schedule's name follows the headless binary's rule for `--scheduled`:
+/// 1 to 100 characters once the blanks at its ends are dropped, no control
+/// character; a scheduled run's arguments are refused for any other.
+#[test]
+fn a_schedule_s_name_is_one_the_binary_takes() {
+    assert_eq!(schedule_name("  Nightly \t"), Ok("Nightly"));
+    assert_eq!(
+        schedule_name(&"é".repeat(100)),
+        Ok("é".repeat(100).as_str())
+    );
+    for bad in [
+        String::new(),
+        "   ".into(),
+        "x".repeat(101),
+        "Night\nly".into(),
+        "Night\u{1b}[31mly".into(),
+        "Nightly\u{7f}".into(),
+    ] {
+        assert_eq!(schedule_name(&bad), Err(ScheduleError::BadName), "{bad:?}");
+    }
+
+    let mut run = scheduled(ScheduledWork::Backup, Limit::All);
+    run.name = "x".repeat(101);
+    assert_eq!(run.arguments(), Err(ScheduleError::BadName));
+    run.name = "Night\rly".into();
+    assert_eq!(run.check(), Err(ScheduleError::BadName));
+    run.name = " Nightly".into();
+    assert_eq!(run.arguments(), Err(ScheduleError::NameBlanks));
+    run.name = "x".repeat(100);
+    assert!(run.arguments().is_ok());
+}
+
+/// The next due time is a time on the local clock: on the night the clock
+/// moves forward it may be a time that does not exist, and on the night it
+/// moves back one that exists twice. It is given as written either way;
+/// turning it into a moment is the caller's (see `next_after`).
+#[test]
+fn the_next_due_time_is_a_time_on_the_clock_whatever_the_clock_does() {
+    // 02:30 on 2027-03-28 is skipped in most of Europe (02:00 -> 03:00)
+    // and 02:30 on 2027-10-31 happens twice (03:00 -> 02:00).
+    assert_eq!(
+        daily("02:30").next_after(moment("2027-03-28 01:59")),
+        Some(moment("2027-03-28 02:30"))
+    );
+    assert_eq!(
+        daily("02:30").next_after(moment("2027-10-31 02:30")),
+        Some(moment("2027-11-01 02:30"))
     );
 }
 
@@ -170,24 +246,28 @@ fn people_read_a_schedule_in_words() {
 /// A systemd timer and Task Scheduler are given the same moments.
 #[test]
 fn both_schedulers_get_the_same_times() {
-    assert_eq!(daily("02:00").on_calendar(), "*-*-* 02:00:00");
+    assert_eq!(daily("02:00").on_calendar().unwrap(), "*-*-* 02:00:00");
     assert_eq!(
-        weekly(&[Day::Sun, Day::Mon], "02:05").on_calendar(),
+        weekly(&[Day::Sun, Day::Mon], "02:05")
+            .on_calendar()
+            .unwrap(),
         "Mon,Sun *-*-* 02:05:00"
     );
     assert_eq!(
-        every(5, "22:30").on_calendar(),
+        every(5, "22:30").on_calendar().unwrap(),
         "*-*-* 03,08,13,18,22:30:00"
     );
 
     let start = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
     assert_eq!(
-        daily("02:00").task_triggers(start),
+        daily("02:00").task_triggers(start).unwrap(),
         "<Triggers><CalendarTrigger><StartBoundary>2026-12-20T02:00:00</StartBoundary>\
          <Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\
          </CalendarTrigger></Triggers>"
     );
-    let weekly = weekly(&[Day::Fri, Day::Mon], "02:00").task_triggers(start);
+    let weekly = weekly(&[Day::Fri, Day::Mon], "02:00")
+        .task_triggers(start)
+        .unwrap();
     assert!(
         weekly.contains(
             "<ScheduleByWeek><WeeksInterval>1</WeeksInterval><DaysOfWeek><Monday/><Friday/>\
@@ -195,7 +275,7 @@ fn both_schedulers_get_the_same_times() {
         ),
         "{weekly}"
     );
-    let hourly = every(5, "22:30").task_triggers(start);
+    let hourly = every(5, "22:30").task_triggers(start).unwrap();
     assert_eq!(hourly.matches("<CalendarTrigger>").count(), 5, "{hourly}");
     for time in ["03:30", "08:30", "13:30", "18:30", "22:30"] {
         assert!(
@@ -224,7 +304,9 @@ fn scheduled(work: ScheduledWork, limit: Limit) -> ScheduledRun {
 fn a_scheduled_run_s_arguments_pin_the_plan_and_end_the_options() {
     let digest = "ab".repeat(32);
     assert_eq!(
-        scheduled(ScheduledWork::Backup, Limit::All).arguments(),
+        scheduled(ScheduledWork::Backup, Limit::All)
+            .arguments()
+            .unwrap(),
         [
             "backup".to_string(),
             "--scheduled=Nightly".into(),
@@ -243,7 +325,7 @@ fn a_scheduled_run_s_arguments_pin_the_plan_and_end_the_options() {
     run.guarded = true;
     run.allow_skipped = true;
     assert_eq!(
-        run.arguments(),
+        run.arguments().unwrap(),
         [
             "run".to_string(),
             "--scheduled=Nightly".into(),
@@ -261,9 +343,17 @@ fn a_scheduled_run_s_arguments_pin_the_plan_and_end_the_options() {
     let folder = scheduled(ScheduledWork::Backup, Limit::Folder("Europe/Paris".into()));
     assert!(folder
         .arguments()
+        .unwrap()
         .contains(&"--folder=Europe/Paris".to_string()));
     let root = scheduled(ScheduledWork::Backup, Limit::Folder("/".into()));
-    assert!(!root.arguments().iter().any(|a| a.starts_with("--folder")));
+    assert!(!root
+        .arguments()
+        .unwrap()
+        .iter()
+        .any(|a| a.starts_with("--folder")));
     let filter = scheduled(ScheduledWork::Backup, Limit::Filter("Core".into()));
-    assert!(filter.arguments().contains(&"--filter=Core".to_string()));
+    assert!(filter
+        .arguments()
+        .unwrap()
+        .contains(&"--filter=Core".to_string()));
 }
