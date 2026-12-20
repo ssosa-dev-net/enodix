@@ -262,16 +262,20 @@ per node, through the jump host with the core's public API:
 | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | group1, gex2048, dss, aes128-cbc | Refused with a negotiation failure for the set's kind (key exchange, host key or cipher) that lists what the node offered and says "turning on legacy crypto for this host would help" (`legacy_crypto_would_help`) | Connects; the session's negotiated algorithms (the header's "Legacy crypto" mark) list the set's algorithms in `legacy`                                              |
 | gex1024 | The same (key exchange) | Expected to connect: OpenSSH 7.0 and later never sends a group under 2048 bits (and the session asks for 2048 at least), so with only 1024-bit moduli the sshd falls back to a built-in group. The lab node checks that fallback. The session's refusal of a 1024-bit group ("even with legacy crypto on", `refused_group_size` 1024) is accepted if it happens, but no lab node is expected to produce it: it is covered only in-process (`tests/group_exchange.rs`) |
-| md5                             | Refused for the MAC; the failure says "legacy crypto would not help" (`unsupported_even_with_legacy_crypto` is the MAC)            | Refused again, "even with legacy crypto on"; the core's system ssh target (`system_ssh_target`, program `ssh`, `-p`, `-l`, `--`, the address) is what the app offers instead |
+| md5                             | Refused for the MAC; the failure says "legacy crypto would not help" (`unsupported_even_with_legacy_crypto` is the MAC)            | Refused again, "even with legacy crypto on"; the core's system ssh host (`Profiles::system_ssh_host`: the node's address, port and login, with the containerlab server as its one jump host) and target (`system_ssh_target`, program `ssh`, `-p`, `-l`, `--`, the address) are what the app offers instead |
 
-Logging in to the MD5-only node with the system ssh tab is the interface's
-(the core refuses a host behind a jump host for the system client, so the
-suite builds the command for the node's address) and stays a checklist item
-for whoever deploys the nodes:
+The system ssh tab goes through jump hosts: the app connects the jump host
+with its own SSH library and hands the client a loopback port tunnelled to
+the node. The suite checks only what the app would run (the host with its
+one jump, and the client's command line from `SystemSshTarget::command`);
+it opens no tunnel and starts no client. Logging in to the MD5-only node
+with the system ssh tab is the interface's and stays a checklist item, not
+looked at on 2026-12-20:
 
-1. In the app, add `ossh-md5` (172.20.30.26, user `enodix`) as a host that is
-   reached directly (from a machine that routes to the lab network), and open
-   it: the failure card says the device offers only `hmac-md5` and legacy
+1. In the app, add `ossh-md5` (172.20.30.26, user `enodix`) behind the
+   containerlab server as its jump host, as the lab file's hosts are (or
+   directly, from a machine that routes to the lab network), and open it:
+   the failure card says the device offers only `hmac-md5` and legacy
    crypto would not help, and offers the system ssh client.
 2. Open it in a system ssh tab: the client logs in (it asks for the password
    itself), as long as the machine's `ssh` still knows `hmac-md5`.
