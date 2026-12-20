@@ -196,7 +196,7 @@ fn read<K: serde::de::DeserializeOwned>(file: &Path) -> io::Result<Approvals<K>>
 
 /// Writes `text` beside `file`, then puts it in place, so that a crash
 /// never leaves half a file. Creates the folder if needed.
-fn write_atomically(file: &Path, text: &str) -> io::Result<()> {
+pub(super) fn write_atomically(file: &Path, text: &str) -> io::Result<()> {
     if let Some(folder) = file.parent() {
         crate::private::make_folders(folder)?;
     }

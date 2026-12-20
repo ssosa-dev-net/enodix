@@ -68,23 +68,25 @@ use enodix_core::session::{
     list_agent_keys, local_environment, local_shell_for, local_shells, local_start_folder,
     system_ssh_target_asking, AgentApprovals, AgentForwardingDecision, AgentForwardingQuestion,
     AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone, ConsumerKey,
-    ForwardStatus, HostKeyDecision, HostKeyQuestion, HostSession, HostWay, LoginAnswered,
-    LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId, ReconnectRefused,
-    Reconnection, RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion,
-    SerialParameters, SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId,
-    SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget,
-    SshAgent, TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus,
-    Transport, TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
+    ForwardStatus, HostKeyDecision, HostKeyQuestion, HostOwnForwards, HostSession, HostWay,
+    LoginAnswered, LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, OwnForwards,
+    OwnTarget, QuestionId, ReconnectRefused, Reconnection, RemoteForwardApprovals,
+    RemoteForwardDecision, RemoteForwardQuestion, SerialParameters, SerialPortInfo, SerialPorts,
+    SerialTarget, SessionEvent, SessionId, SessionManager, SessionRecord, SessionRecords,
+    SessionRelays, SessionState, SessionTarget, SshAgent, TerminalSize, TerminalType,
+    TransferDirection, TransferRequest, TransferStatus, Transport, TypedLogin, WhenConnected,
+    SYSTEM_SSH_WARNING,
 };
 use enodix_core::steps::{Recordings, StepRuns};
 use enodix_core::template::Variables;
 use enodix_core::update::{InstallKind, UpdateChecker, UpdateSource, UpdateStatus};
 use enodix_core::workspace::{
-    folder_kind, ConnectPlan, EditError, EffectiveSettings, ExpandError, FilterView, Folder,
-    FolderDeletion, FolderKind, Host, HostButton, HostFailure, HostId, HostMove, HostSelection,
-    HostWebLink, HostsDeleted, Moved, Problem, Protocol, ResolvedHost, Role, SavedFilter, SavedJob,
-    SearchResults, SettingEdit, SettingPlan, SettingWritten, Settings, Snippet, Unavailable,
-    WatchOptions, Workspace, WorkspaceWatcher, WORKSPACE_FILE,
+    checked_forwards, folder_kind, ConnectPlan, EditError, EffectiveSettings, ExpandError,
+    FilterView, Folder, FolderDeletion, FolderKind, ForwardSetting, Host, HostButton, HostFailure,
+    HostId, HostMove, HostSelection, HostWebLink, HostsDeleted, Moved, Problem, Protocol,
+    ResolvedHost, Role, SavedFilter, SavedJob, SearchResults, SettingEdit, SettingPlan,
+    SettingWritten, Settings, Snippet, Unavailable, WatchOptions, Workspace, WorkspaceWatcher,
+    WORKSPACE_FILE,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -4178,6 +4180,9 @@ fn host_options(
             .unwrap_or_default(),
         // A host session asks the user first whatever this says.
         forward_agent_without_asking: false,
+        // A terminal opens the user's own forwards of the host, kept on
+        // this computer (#126; the core reads and checks them).
+        own_forwards: true,
     }
 }
 
@@ -4352,6 +4357,94 @@ fn log_ticket_needed(shell: State<'_, Shell>, target: ConnectTarget) -> bool {
 #[tauri::command]
 fn host_web_links(shell: State<'_, Shell>, id: HostId) -> Result<Vec<HostWebLink>, String> {
     Ok(resolved_host(&shell, &id)?.web_links())
+}
+
+/// The user's own forwards of the open workspace's host `id` (#126), kept
+/// on this computer and never in the workspace, and how the host is
+/// reached now.
+#[tauri::command]
+fn own_forwards_list(
+    shell: State<'_, Shell>,
+    manager: State<'_, SessionManager>,
+    id: HostId,
+) -> Result<HostOwnForwards, String> {
+    let own = manager.own_forwards();
+    read(&shell, |workspace| own.of_host(workspace, &id))?.map_err(|error| error.to_string())
+}
+
+/// Adds `forward` to the user's own forwards of the host `id` (#126), kept
+/// for `shown`, how the editor showed the host reached (refused if it is
+/// not so now); the forwards as kept.
+#[tauri::command]
+fn own_forward_add(
+    shell: State<'_, Shell>,
+    manager: State<'_, SessionManager>,
+    id: HostId,
+    forward: ForwardSetting,
+    shown: OwnTarget,
+) -> Result<HostOwnForwards, String> {
+    let own = manager.own_forwards();
+    read(&shell, |workspace| {
+        own.add(workspace, &id, &forward, &shown)
+    })?
+    .map_err(|error| error.to_string())
+}
+
+/// Changes the user's own forward `name` of the host `id` to `forward`
+/// (#126), kept for what it was kept for, `shown`; the forwards as kept.
+#[tauri::command]
+fn own_forward_change(
+    shell: State<'_, Shell>,
+    manager: State<'_, SessionManager>,
+    id: HostId,
+    name: String,
+    forward: String,
+    shown: OwnTarget,
+) -> Result<HostOwnForwards, String> {
+    let own = manager.own_forwards();
+    read(&shell, |workspace| {
+        own.change(workspace, &id, &name, &forward, &shown)
+    })?
+    .map_err(|error| error.to_string())
+}
+
+/// Removes the user's own forward `name` of the host `id` (#126); the
+/// forwards as kept.
+#[tauri::command]
+fn own_forward_remove(
+    shell: State<'_, Shell>,
+    manager: State<'_, SessionManager>,
+    id: HostId,
+    name: String,
+) -> Result<HostOwnForwards, String> {
+    let own = manager.own_forwards();
+    read(&shell, |workspace| own.remove(workspace, &id, &name))?.map_err(|error| error.to_string())
+}
+
+/// Keeps the user's own forward `name` of the host `id` for how the host
+/// is reached now, `shown` as the editor showed it (#126; refused if it is
+/// not so now); the forwards as kept.
+#[tauri::command]
+fn own_forward_keep_here(
+    shell: State<'_, Shell>,
+    manager: State<'_, SessionManager>,
+    id: HostId,
+    name: String,
+    shown: OwnTarget,
+) -> Result<HostOwnForwards, String> {
+    let own = manager.own_forwards();
+    read(&shell, |workspace| {
+        own.keep_here(workspace, &id, &name, &shown)
+    })?
+    .map_err(|error| error.to_string())
+}
+
+/// Why the forward `forward` named `name` cannot be used, as the core
+/// checks it before writing it (#126): in the workspace (`off` allowed)
+/// or as the user's own (`own`). `None`: it can.
+#[tauri::command]
+fn forward_check(name: String, forward: String, own: bool) -> Option<String> {
+    checked_forwards(&[ForwardSetting::new(name, forward)], !own).err()
 }
 
 /// The open workspace's host `id`, with its inherited settings.
@@ -6760,6 +6853,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 // The remote forwards always opened, in
                 // remote_forwards.json (#126).
                 .with_remote_forward_approvals(RemoteForwardApprovals::in_data_folder(&data_folder))
+                // The user's own forwards, in own_forwards.json (#126).
+                .with_own_forwards(OwnForwards::in_data_folder(&data_folder))
                 // A workspace's CA file for telnet over TLS is approved
                 // in approvals.json (#133).
                 .with_approvals(Approvals::in_data_folder(&data_folder));
@@ -7260,6 +7355,12 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             config_text_for_export,
             scrollback_save,
             host_web_links,
+            own_forwards_list,
+            own_forward_add,
+            own_forward_change,
+            own_forward_remove,
+            own_forward_keep_here,
+            forward_check,
             web_link_open,
             layout_reset,
             layout_edit,
