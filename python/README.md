@@ -435,6 +435,53 @@ refused rather than asked for. Pre-flight leaves out the hosts behind jump
 hosts that cannot be tunnelled (a broken chain, a jump host with no stored
 profile, telnet), with the reason.
 
+### Drive a session open in the app
+
+A script job can also type into a session you have open in the app and
+read what it shows, once you let it. `enodix.session("r1")` asks you, in
+the app, to let this run drive the open sessions of `r1` (a host's name
+or id), and waits for your answer:
+
+```python
+import enodix
+
+r1 = enodix.session("r1")          # a card in the app: tick r1, allow
+r1.send("terminal length 0")
+r1.send("show version")
+print(r1.expect("/r1[>#] ?$/", timeout=20))   # up to and including the prompt
+try:
+    r1.expect("never shows", timeout=5)
+except enodix.SessionTimedOut:
+    print("not there:", r1.read())
+```
+
+- `send(text, enter=True)` types the text, each line followed by Enter
+  (the last too unless `enter=False`), and returns how many lines went. It
+  goes as a paste of it would: the command guard asks about a line such
+  as `reload`, on a production host you see the lines and confirm them
+  before the first goes, and your paste settings apply. A line with a
+  control character is refused, and so is a session in the multi-send
+  group. A refusal raises `CliFailed`, and nothing was sent.
+- `expect(pattern, timeout=None)` waits until `pattern` shows (plain
+  text, or a regular expression between slashes) and returns what showed
+  up to and including it; after `timeout` seconds (30 by default, an
+  hour at most) it raises `SessionTimedOut` (`kind` `"timed_out"`, exit
+  status `EXIT_TIMED_OUT`), and what did show stays for the next read.
+  `read()` returns what showed since the last `read` or `expect`.
+  `dropped` is true when more than 1 MiB came unread and the oldest of it
+  was let go. A script that does not read never holds the session back.
+- `enodix.sessions("r1", "r2")` asks for several at once (none named: any
+  session of the job's workspace); `enodix.granted_sessions()` lists what
+  this run holds, with `ended` saying why a grant ended.
+
+Only sessions of the job's workspace are offered, and only to a script the
+app runs as a job (outside one, these raise `EnodixError` at once). Say no
+and the run can ask no more. A grant ends when the script ends, when the
+session closes or reconnects, when you take it back in the app, or when
+you type, paste or click in that session: the script's next call says so.
+What a script sends is in the session log and the activity record. The
+text goes to the binary on its standard input, never on a command line.
+
 ## Fill in from devices
 
 "Fill in from devices…" on a folder (or "Fill in from device…" on a host)

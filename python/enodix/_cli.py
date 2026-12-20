@@ -85,8 +85,9 @@ class VersionWarning(UserWarning):
     may still work; the message says what to install."""
 
 
-#: The headless binary's exit statuses. ``run`` and ``backup`` use all of
-#: them; the other commands only the first three.
+#: The headless binary's exit statuses. ``run`` and ``backup`` use the
+#: first six, ``session expect`` :data:`EXIT_TIMED_OUT`; the other commands
+#: only the first three.
 EXIT_OK = 0
 #: Refused or failed (for ``run`` and ``backup``: a host failed or was
 #: cancelled, nothing could run, the git store failed, the digest differs).
@@ -103,6 +104,8 @@ EXIT_NOT_KEPT = 4
 #: the vault, none can be read, the digest differs, or it could not be
 #: planned or started); the app's runs list it as a run that did not run.
 EXIT_NOT_RUN = 5
+#: ``session expect``: the pattern did not show within the timeout.
+EXIT_TIMED_OUT = 6
 
 #: What each exit status means, as :attr:`CliFailed.kind` names it.
 _KINDS = {
@@ -111,6 +114,7 @@ _KINDS = {
     EXIT_SKIPPED: "skipped",
     EXIT_NOT_KEPT: "not_kept",
     EXIT_NOT_RUN: "not_run",
+    EXIT_TIMED_OUT: "timed_out",
 }
 
 
@@ -119,7 +123,8 @@ class CliFailed(EnodixError):
     status, ``reason`` what it said, ``kind`` what the status means:
     ``"failed"``, ``"usage"``, ``"skipped"`` (hosts left out of a run whose
     other hosts finished), ``"not_kept"`` (a run that finished but could
-    not be kept whole) or ``"unknown"`` (a status this package does not
+    not be kept whole), ``"not_run"``, ``"timed_out"`` (an ``expect`` that
+    waited in vain) or ``"unknown"`` (a status this package does not
     know)."""
 
     def __init__(self, message: str, status: int, reason: str) -> None:
@@ -320,7 +325,7 @@ def _may_ask(args: Sequence[str]) -> bool:
         return _APPROVAL is None and not _SETTLED
 
 
-def run(args: Sequence[str]) -> Any:
+def run(args: Sequence[str], stdin: Optional[bytes] = None) -> Any:
     """Runs the binary with ``args`` and returns the JSON it printed.
 
     The terminal stays the binary's: with the app's vault locked or closed
@@ -331,14 +336,17 @@ def run(args: Sequence[str]) -> Any:
     earlier yes on its standard input (:data:`APPROVAL_OPTION`), and the
     one the app hands out is kept here, in memory only. While none is held,
     the runs that read credentials go one at a time, so that the user is
-    asked once."""
+    asked once.
+
+    ``stdin`` is more for its standard input (the text ``session send``
+    types), after the approval line outside a script job."""
     if _may_ask(args):
         with _ASKING:
-            return _run(args)
-    return _run(args)
+            return _run(args, stdin)
+    return _run(args, stdin)
 
 
-def _run(args: Sequence[str]) -> Any:
+def _run(args: Sequence[str], stdin: Optional[bytes] = None) -> Any:
     cli = find_cli()
     compare_version(cli)
     job = in_a_job()
@@ -346,7 +354,7 @@ def _run(args: Sequence[str]) -> Any:
     try:
         done = subprocess.run(
             command,
-            input=None if job else approval_line(),
+            input=stdin if job else approval_line() + (stdin or b""),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,

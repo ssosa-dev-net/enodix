@@ -4269,6 +4269,13 @@ async function main() {
 
   await pythonBridge({ evaluate, screenshot, step, ready: pythonInterpreter });
 
+  await scriptDrivesASession({
+    evaluate,
+    screenshot,
+    step,
+    ready: pythonInterpreter,
+  });
+
   await enrichment({ evaluate, screenshot, step, ready: pythonInterpreter });
 
   await sidePanels({ evaluate, mouse, centreOf, devtools, screenshot, step });
@@ -5812,6 +5819,199 @@ async function pythonBridge({ evaluate, screenshot, step, ready }) {
   } finally {
     rmSync(join(workspace, BRIDGE_SCRIPT), { force: true });
     rmSync(slowFile, { force: true });
+  }
+}
+
+/** The script of {@link scriptDrivesASession} and the host it drives, a
+ * telnet host on the example server's telnet device (both removed after). */
+const SESSION_SCRIPT = "Jobs/session_drive.py";
+const SESSION_HOST = "Jobs/session-telnet.yaml";
+
+/**
+ * It asks for the open session to session-telnet, says what it was granted,
+ * then waits until the grant ends (the user takes it back) and checks
+ * that nothing more goes: it never types into the device.
+ */
+const SESSION_SCRIPT_TEXT = `import time
+
+import enodix
+
+held = enodix.session("session-telnet")
+print("granted", held.name, flush=True)
+ended = None
+until = time.time() + 90
+while time.time() < until and ended is None:
+    for now in enodix.granted_sessions():
+        if now.id == held.id and now.ended:
+            ended = now.ended
+    time.sleep(0.3)
+print("ended", ended, flush=True)
+try:
+    held.send("never sent")
+    print("sent after the end")
+except enodix.CliFailed:
+    print("refused after the end")
+`;
+
+/**
+ * A script job drives an open session only once the user grants it (#161):
+ * with a session open to session-telnet, a script job asks for it; the grant
+ * card names the job and the session, ticks none, and takes no answer at
+ * first; ticked and allowed, the script holds it and the card lists it
+ * with Take back; taken back, the script is told and can send nothing.
+ * SKIPPED without Python.
+ */
+async function scriptDrivesASession({ evaluate, screenshot, step, ready }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const dialog = JOB_TAB;
+  const scriptFile = join(workspace, SESSION_SCRIPT);
+  const hostFile = join(workspace, SESSION_HOST);
+  const status = () =>
+    evaluate(
+      `document.querySelector("${SHOWN_SESSION} [role=status]")?.textContent ?? ""`,
+    );
+  const output = () =>
+    evaluate(
+      `document.querySelector('${dialog} [data-job-result="script"] [data-job-output]')?.textContent ?? ""`,
+    );
+  if (!ready) {
+    step(
+      "scriptDrivesASession SKIPPED: no Python 3.10 or newer on this machine",
+    );
+    return;
+  }
+  let tab = null;
+  try {
+    writeFileSync(scriptFile, SESSION_SCRIPT_TEXT);
+    writeFileSync(
+      hostFile,
+      `address: 127.0.0.1\nprotocol: telnet\nport: ${TELNET_PORT}\n`,
+    );
+    // A session to session-telnet, open in its tab.
+    const folderRow = 'nav button[data-item=folder][data-path="Jobs"]';
+    const hostRow = `nav [data-host="${SESSION_HOST}"]`;
+    await until("the Jobs folder in the tree", () => exists(folderRow));
+    await expandFolder(evaluate, folderRow);
+    await until("session-telnet in the tree", () => exists(hostRow));
+    await clickOn(hostRow);
+    await showDetails(evaluate);
+    await until("session-telnet's way in", () =>
+      exists(".side [data-ways-in] [data-connect=default]"),
+    );
+    await clickOn(".side [data-ways-in] [data-connect=default]");
+    await until(
+      "the session to session-telnet connected",
+      async () => (await status()) === "Connected",
+    );
+    tab = await evaluate(
+      `document.querySelector("${SHOWN_SESSION}")?.dataset.tab ?? null`,
+    );
+
+    await openScriptJob(evaluate);
+    await until("the session script listed", () =>
+      exists(`${dialog} [name=job-script] option[value="${SESSION_SCRIPT}"]`),
+    );
+    await evaluate(`(() => {
+      const select = document.querySelector("${dialog} [name=job-script]");
+      select.value = ${json(SESSION_SCRIPT)};
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await clickOn(`${dialog} [data-job=plan]`);
+    await until("the session script's pre-flight", () =>
+      exists(`${dialog}[data-step=preflight]`),
+    );
+    await clickOn(`${dialog} [name=job-confirm-production]`);
+    await until("the session script's start enabled", () =>
+      evaluate(
+        `!document.querySelector("${dialog} [data-job=start]").disabled`,
+      ),
+    );
+    await clickOn(`${dialog} [data-job=start]`);
+
+    // The grant card: the job and the session named, none ticked, held.
+    const card = "[data-script-question=grant]";
+    await until("the grant card", () => exists(card), 60000);
+    const shown = await evaluate(`(() => {
+      const card = document.querySelector("${card}");
+      return {
+        job: card.querySelector("[data-script-question-job]").textContent.replace(/\\s+/g, " "),
+        offered: [...card.querySelectorAll("[data-script-offered]")].map((o) => o.textContent.trim()),
+        ticked: card.querySelectorAll("[data-script-offered] input:checked").length,
+        allowDisabled: card.querySelector("[data-script-question-allow]").disabled,
+      };
+    })()`);
+    if (
+      !shown.job.includes(SESSION_SCRIPT) ||
+      !shown.job.includes("session-telnet") ||
+      shown.offered.length !== 1 ||
+      !shown.offered[0].startsWith("session-telnet") ||
+      shown.ticked !== 0 ||
+      !shown.allowDisabled
+    )
+      fail(`the grant card: ${json(shown)}`);
+    await until(
+      "the grant card takes answers",
+      async () => !(await exists(`${card}[data-card-held]`)),
+    );
+    await clickOn(`${card} [data-script-offered] input`);
+    await until("a session ticked", () =>
+      evaluate(
+        `!document.querySelector("${card} [data-script-question-allow]").disabled`,
+      ),
+    );
+    await screenshot("script-session-grant");
+    await clickOn(`${card} [data-script-question-allow]`);
+    await until("the script granted the session", async () =>
+      (await output()).includes("granted session-telnet"),
+    );
+    if (await exists(card)) fail("the grant card stayed after the answer");
+    step(
+      "a script job asks for an open session; the grant card names the job and the session, ticks none, and lets it drive what the user ticked (#161)",
+    );
+
+    // What scripts drive, with Take back.
+    const grant = "[data-script-grant]";
+    await until("the grant listed", () => exists(grant));
+    const listed = await evaluate(
+      `document.querySelector("${grant}").textContent.replace(/\\s+/g, " ")`,
+    );
+    if (!listed.includes(SESSION_SCRIPT) || !listed.includes("session-telnet"))
+      fail(`the grant listed as ${json(listed)}`);
+    await screenshot("script-session-held");
+    await clickOn(`${grant} [data-script-grant-revoke]`);
+    await until(
+      "the grant gone from the list",
+      async () => !(await exists(grant)),
+    );
+    await until(
+      "the script finished",
+      () => exists(`${dialog} [data-job-progress][data-finished]`),
+      60000,
+    );
+    const done = (await output()).split("\n").filter(Boolean);
+    for (const line of [
+      "granted session-telnet",
+      "ended the user took it back",
+      "refused after the end",
+    ])
+      if (!done.includes(line))
+        fail(`the session script's output lacks ${json(line)}: ${json(done)}`);
+    step(
+      "taken back from the list, the grant ends: the script is told and can send nothing more (#161)",
+    );
+    await clickOn(`${dialog} [data-job=close]`);
+    await until("the job tab closed", async () => !(await exists(dialog)));
+  } finally {
+    if (tab !== null) {
+      await showSessionTab(evaluate, "session-telnet").catch(() => {});
+      await sessionAction(evaluate, "disconnect").catch(() => {});
+      await closeTabOf(evaluate, `.slot[data-tab="${tab}"]`).catch(() => {});
+    }
+    rmSync(scriptFile, { force: true });
+    rmSync(hostFile, { force: true });
   }
 }
 

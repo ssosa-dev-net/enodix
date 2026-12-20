@@ -5,8 +5,9 @@
 //
 // It needs Python 3.10 or newer (ENODIX_TEST_PYTHON, else `py -3` on
 // Windows, else `python3`, else `python`); without one it says SKIPPED and
-// succeeds. It builds `enodix-cli` and the `test_ssh_server` example
-// (debug), builds the wheel (scripts/build-wheel.mjs), installs it into a
+// succeeds. It builds `enodix-cli`, the `test_ssh_server` example and the
+// `script_sessions_app` example (the stand-in app of `test_sessions.py`),
+// in debug, builds the wheel (scripts/build-wheel.mjs), installs it into a
 // virtual environment in `target/python-test/venv-<version>` together with Nornir and
 // nornir_netmiko, ncclient and scrapli (from the package index the first time, so that needs the
 // network), and runs the tests with that environment's Python.
@@ -84,10 +85,19 @@ console.log(`test:python: using Python ${found.version}, ${python}`);
 // Two builds: with `--example`, cargo builds only that example of every
 // package named, so the binary was built only when something else had.
 run("cargo", ["build", "-p", cliName()]);
-run("cargo", ["build", "-p", "enodix-core", "--example", "test_ssh_server"]);
+run("cargo", [
+  "build",
+  "-p",
+  "enodix-core",
+  "--example",
+  "test_ssh_server",
+  "--example",
+  "script_sessions_app",
+]);
 const debug = join(ROOT, "target", "debug");
 const cli = join(debug, `${cliName()}${EXE}`);
 const server = join(debug, "examples", `test_ssh_server${EXE}`);
+const scriptApp = join(debug, "examples", `script_sessions_app${EXE}`);
 
 const dist = join(WORK, "dist");
 rmSync(dist, { recursive: true, force: true });
@@ -131,6 +141,7 @@ run(
       ...process.env,
       ENODIX_CLI: cli,
       ENODIX_TEST_SSH_SERVER: server,
+      ENODIX_TEST_SCRIPT_APP: scriptApp,
       PYTHONDONTWRITEBYTECODE: "1",
     },
   },

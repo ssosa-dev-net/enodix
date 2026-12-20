@@ -18,6 +18,9 @@ does not install.
 Run by the app as a script job, a script finds its workspace in
 ``ENODIX_WORKSPACE`` (the default of every ``workspace`` argument here), and
 the binary shows it only the job's hosts and hands over only their logins.
+Such a script can also drive the sessions open in the app that the user
+grants it for that run: :func:`session` (``enodix.session("r1")``) gives a
+:class:`Session` to ``send`` to, ``read`` and ``expect`` from.
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ from ._cli import (
     EXIT_NOT_RUN,
     EXIT_OK,
     EXIT_SKIPPED,
+    EXIT_TIMED_OUT,
     EXIT_USAGE,
     CliFailed,
     CliNotFound,
@@ -43,6 +47,7 @@ from ._cli import (
     run,
     values,
 )
+from ._session import Session, SessionTimedOut, granted_sessions, session, sessions
 from ._tunnel import Endpoint, Tunnels, Unreachable, endpoint, host_key_options, ports_of
 
 try:
@@ -56,12 +61,15 @@ __all__ = [
     "EXIT_NOT_RUN",
     "EXIT_OK",
     "EXIT_SKIPPED",
+    "EXIT_TIMED_OUT",
     "EXIT_USAGE",
     "CliFailed",
     "CliNotFound",
     "Endpoint",
     "EnodixError",
     "LoginsRefused",
+    "Session",
+    "SessionTimedOut",
     "Tunnels",
     "Unreachable",
     "VersionWarning",
@@ -70,10 +78,13 @@ __all__ = [
     "endpoint",
     "job_workspace",
     "find_cli",
+    "granted_sessions",
     "host_credentials",
     "host_key_options",
     "inventory",
     "secret",
+    "session",
+    "sessions",
     "tunnels",
 ]
 

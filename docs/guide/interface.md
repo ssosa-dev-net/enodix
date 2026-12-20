@@ -40,9 +40,22 @@ it, and the terminals in tabs and split panes.
 - **Credential request notice** (bottom right): a program that is not a
   job of the app asked for a login or a secret; it names the program and
   what it got. **Dismiss** hides it.
+- **Script session cards** (bottom right, in the bottom notices): a script
+  job asks to drive sessions you have open. The card names the job and the
+  open sessions it may have (those of the job's workspace, marked when on
+  production or in the multi-send group); none is ticked for you. **Let it
+  drive** with the ones you tick, or **Refuse** (the run asks no more).
+  When what the script would type asks first, as a paste of it would (a
+  production host, a guarded command, several lines), a card shows the text
+  whole, with **Send** or **Cancel**. While a script holds sessions, a card
+  lists them, each with **Take back**; typing or clicking in the session
+  takes it back too (that first key is not sent), and the grant ends with
+  the script. Like the other
+  question cards, these take no answer for a moment after they appear.
 - **Bottom notices** (bottom right, over the status line): a job still
   running, a window not answering, the update card, the credential request
-  notice, the vault card and the restore bar's card are laid out in one
+  notice, the script session cards, the vault card and the restore bar's
+  card are laid out in one
   column, one above the other, so none covers another at any window width.
   The column scrolls when they outgrow the window.
 - **Command window** (under the terminals, over the button bar; Ctrl+Shift+Y

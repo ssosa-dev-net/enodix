@@ -70,6 +70,7 @@ class ExitStatus(BridgeTest):
                 enodix.EXIT_SKIPPED,
                 enodix.EXIT_NOT_KEPT,
                 enodix.EXIT_NOT_RUN,
+                enodix.EXIT_TIMED_OUT,
                 101,
             )
         }
@@ -81,6 +82,7 @@ class ExitStatus(BridgeTest):
                 3: "skipped",
                 4: "not_kept",
                 5: "not_run",
+                6: "timed_out",
                 101: "unknown",
             },
         )

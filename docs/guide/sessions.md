@@ -671,7 +671,9 @@ full, not a VRF named soft) and `format` as an output filter (`show run |
 format ...`); a command your workspace adds is matched as written, even
 then.
 
-The guard checks only lines that a paste, a snippet or the command window
+The guard checks only lines that a paste, a snippet, the command window or
+a script job you let drive the session
+([Drive a session open in the app](../../python/README.md#drive-a-session-open-in-the-app))
 sends, each line whole. A line with control characters in it is read the
 ways the device may take them: as it is, each one as a blank, `^U` or
 `^C` clearing what came before, backspace or `^?` rubbing out a
