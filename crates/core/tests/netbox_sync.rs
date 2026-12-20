@@ -1063,6 +1063,26 @@ async fn a_renamed_device_is_reported_and_followed_only_when_asked() {
     let rename = preview.hosts[0].rename.as_ref().expect("a rename");
     assert_eq!((rename.from.as_str(), rename.to.as_str()), ("r1", "r1-new"));
     assert_eq!(rename.refused, None);
+    // Renames stay opt-in: an apply without `rename` (or without `update`)
+    // leaves it for later, and says so; one that follows renames leaves
+    // none.
+    for (update, rename, left) in [
+        (false, false, 1),
+        (true, false, 1),
+        (false, true, 1),
+        (true, true, 0),
+    ] {
+        let options = NetBoxApply {
+            update,
+            rename,
+            ..NetBoxApply::default()
+        };
+        let not_followed = preview.renames_not_followed(&options);
+        assert_eq!(not_followed.len(), left, "update {update}, rename {rename}");
+        if left == 1 {
+            assert_eq!(&not_followed[0], preview.hosts[0].rename.as_ref().unwrap());
+        }
+    }
 
     // An update alone keeps the name.
     sync.run(&mut workspace, true).unwrap();
@@ -1102,6 +1122,10 @@ async fn a_rename_to_the_name_of_another_host_here_is_refused_and_said() {
             .is_some_and(|r| r.contains("Site A/r2.yaml")),
         "{refused:?}"
     );
+    // A rename no switch can make is not one left for later.
+    assert!(preview
+        .renames_not_followed(&NetBoxApply::default())
+        .is_empty());
     let options = NetBoxApply {
         update: true,
         rename: true,

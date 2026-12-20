@@ -56,6 +56,10 @@ pub struct Faults {
     /// Receiving, answers every EOT with a NAK: the end of the file is
     /// never confirmed, though every block was taken.
     pub refuse_eot: bool,
+    /// Sending YMODEM, the ACK of this file's second EOT (counting from 0)
+    /// is lost on the line: the device sends the EOT again, as a sender
+    /// whose wait ran out, and needs that one acknowledged.
+    pub lose_eot_ack: Option<usize>,
 }
 
 /// A byte lost on the line: byte `index` of data block `block` (0 is its
@@ -455,7 +459,8 @@ impl ModemDevice {
     }
 
     /// Sends `data` in blocks from block 1, then EOT (twice for YMODEM).
-    fn put_file(&mut self, data: &[u8], large: bool, batch: bool) -> Option<Ended> {
+    /// `lose_ack`: the EOT's ACK is lost once ([`Faults::lose_eot_ack`]).
+    fn put_file(&mut self, data: &[u8], large: bool, batch: bool, lose_ack: bool) -> Option<Ended> {
         let size = if large && self.crc { 1024 } else { 128 };
         for (index, chunk) in data.chunks(size).enumerate() {
             if let Some(ended) = self.stop_before(self.blocks + 1) {
@@ -476,6 +481,20 @@ impl ModemDevice {
             answer = self.byte(WAIT).expect("no answer to the second EOT");
         }
         assert_eq!(answer, ACK, "EOT acknowledged");
+        if lose_ack {
+            // The ACK never arrived, as far as the device knows: the EOT
+            // goes again. Start requests for the next file may come first.
+            self.write(&[EOT]);
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                match self.byte(wait) {
+                    Some(ACK) => break,
+                    Some(_) => {}
+                    None => panic!("the EOT sent again was never acknowledged"),
+                }
+            }
+        }
         None
     }
 
@@ -484,12 +503,12 @@ impl ModemDevice {
             return Ended::CancelledBySession;
         };
         self.crc = crc;
-        self.put_file(data, large, false)
+        self.put_file(data, large, false, false)
             .unwrap_or(Ended::Done(Vec::new()))
     }
 
     fn send_ymodem(&mut self, files: &[(String, Vec<u8>)]) -> Ended {
-        for (name, data) in files {
+        for (index, (name, data)) in files.iter().enumerate() {
             let Some(crc) = self.request() else {
                 return Ended::CancelledBySession;
             };
@@ -506,7 +525,8 @@ impl ModemDevice {
             if self.request().is_none() {
                 return Ended::CancelledBySession;
             }
-            if let Some(ended) = self.put_file(data, true, true) {
+            let lose_ack = self.faults.lose_eot_ack == Some(index);
+            if let Some(ended) = self.put_file(data, true, true, lose_ack) {
                 return ended;
             }
         }

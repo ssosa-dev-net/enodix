@@ -1967,7 +1967,9 @@ function startApp(env = {}) {
   netLogs.copies += 1;
   const browserArguments = `--remote-debugging-port=${DEVTOOLS_PORT} ${netLogArguments(netLogs.file)}`;
   if (process.env.SMOKE_WEBVIEW2_POLICY) webviewPolicy(browserArguments);
-  const app = spawn(join(APP_FOLDER, "enodix.exe"), [], {
+  // --smoke: only a test run honours the credential store and web links
+  // variables below, and its windows say so in a banner (#98).
+  const app = spawn(join(APP_FOLDER, "enodix.exe"), ["--smoke"], {
     stdio: "inherit",
     env: {
       ...process.env,
@@ -1989,6 +1991,33 @@ function startApp(env = {}) {
   children.push(app);
   apps.push(app);
   return app;
+}
+
+/**
+ * The test run's banner (#98): the app is started with `--smoke` (only
+ * then does it honour ENODIX_CREDENTIAL_STORE and ENODIX_WEB_LINKS_TO), and
+ * the window says so for the whole run, in a banner that takes no click.
+ */
+async function smokeRunBanner({ evaluate, step }) {
+  await until("the test run's banner", () =>
+    evaluate(`!!document.querySelector("[data-smoke-banner]")`),
+  );
+  const banner = await evaluate(`(() => {
+    const banner = document.querySelector("[data-smoke-banner]");
+    const box = banner.getBoundingClientRect();
+    return {
+      text: banner.textContent.trim(),
+      pointerEvents: getComputedStyle(banner).pointerEvents,
+      shown: box.width > 0 && box.height > 0,
+    };
+  })()`);
+  if (
+    !/Test run \(--smoke\)/.test(banner.text) ||
+    banner.pointerEvents !== "none" ||
+    !banner.shown
+  )
+    fail(`the test run's banner: ${JSON.stringify(banner)}`);
+  step("started with --smoke, the window shows the test run's banner");
 }
 
 /** Keeps what the network log of the copies so far shows. */
@@ -3155,6 +3184,9 @@ async function main() {
     );
   }
   step("the interface typeface and icons are bundled: no request left the app");
+
+  // Started with --smoke, the window says it is a test run (#98).
+  await smokeRunBanner({ evaluate, step });
 
   // The app draws its own frame (#80).
   await windowFrame({ evaluate, mouse, step });
@@ -19302,6 +19334,76 @@ async function screensOf080({
     rmSync(file);
     await until(`${row} gone from the tree`, async () => !(await exists(row)));
   };
+  // ---- The questions before a workspace's local and dynamic forwards
+  // open (#98), for the host `fwd-r1` below (`web: L FORWARD_PORT:...`,
+  // `proxy: D 0`): each in turn, before the session connects, naming
+  // where this computer listens and what it reaches; nothing listens
+  // until answered. Both are opened for this session.
+  const workspaceForwardQuestions = async ({ targetPort }) => {
+    const card = (name) => `${SHOWN_SESSION} [data-remote-question=${name}]`;
+    await until("the local forward's question", () =>
+      exists(`${card("web")} [data-decision=openThisSession]:not(:disabled)`),
+    );
+    if ((await status()) === "Connected") {
+      fail("the local forward's question came after the session connected");
+    }
+    const web = await evaluate(`(() => {
+      const card = document.querySelector(${JSON.stringify(card("web"))});
+      const text = (marker) => card.querySelector(marker)?.textContent.trim();
+      return {
+        kind: card.dataset.forwardQuestionKind,
+        listen: text("[data-remote-question-listen]"),
+        target: text("[data-remote-question-target]"),
+        anyone: text("[data-forward-question-anyone]"),
+      };
+    })()`);
+    if (
+      web.kind !== "local" ||
+      web.listen !== `127.0.0.1:${FORWARD_PORT}` ||
+      web.target !== `127.0.0.1:${targetPort}` ||
+      !/Any program on this computer/.test(web.anyone ?? "")
+    ) {
+      fail(`the local forward's question: ${JSON.stringify(web)}`);
+    }
+    // Not listening while it asks.
+    const early = await readFromPort(FORWARD_PORT).then(
+      () => "connected",
+      (error) => error.code,
+    );
+    if (early !== "ECONNREFUSED") {
+      fail(`the local forward listened before it was approved: ${early}`);
+    }
+    await screenshot("local-forward-question");
+    await mouseClick(
+      evaluate,
+      `${card("web")} [data-decision=openThisSession]`,
+    );
+    await until("the SOCKS proxy's question", () =>
+      exists(`${card("proxy")} [data-decision=openThisSession]:not(:disabled)`),
+    );
+    const proxy = await evaluate(`(() => {
+      const card = document.querySelector(${JSON.stringify(card("proxy"))});
+      return {
+        kind: card.dataset.forwardQuestionKind,
+        title: card.querySelector("h2")?.textContent.trim(),
+        anyone: card.querySelector("[data-forward-question-anyone]")?.textContent.trim(),
+      };
+    })()`);
+    if (
+      proxy.kind !== "dynamic" ||
+      !/SOCKS proxy/.test(proxy.title ?? "") ||
+      !/no login/.test(proxy.anyone ?? "")
+    ) {
+      fail(`the SOCKS proxy's question: ${JSON.stringify(proxy)}`);
+    }
+    await mouseClick(
+      evaluate,
+      `${card("proxy")} [data-decision=openThisSession]`,
+    );
+    step(
+      "a workspace's local forward and SOCKS proxy each asked before the session connected, and did not listen until opened",
+    );
+  };
 
   // ---- Local shell (#22), from quick connect's third mode.
   await until("the connect view", () => exists(".slot.connect"));
@@ -19411,6 +19513,8 @@ async function screensOf080({
       `forwards:\n  web: L ${FORWARD_PORT}:127.0.0.1:${targetPort}\n  proxy: D 0\n`,
     );
     await doubleClick(forwarding.row);
+    // A workspace's local and dynamic forwards ask first (#98).
+    await workspaceForwardQuestions({ targetPort });
     await connected();
     const marker = shown("[data-forwards-marker]");
     await until(

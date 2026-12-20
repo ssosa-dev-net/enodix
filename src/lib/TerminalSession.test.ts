@@ -1801,6 +1801,7 @@ describe("the forwarding questions are answered by their id (#350)", () => {
     port: 22,
     forward,
     spec,
+    kind: "remote" as const,
     listenAddress: "127.0.0.1",
     listenPort: 8080,
     listenLoopback: true,

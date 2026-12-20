@@ -667,6 +667,15 @@ Which device platforms and versions this was tried on is in the
 - Every file connection is one you started: opening a Files tab, sending
   or fetching a file in it, or starting a file job. Nothing connects in
   the background, and a tab that is closed has no connection.
+- A file is saved under the name the device gives it only if that is a
+  plain file name: one with a folder in it (`/`, `\`, `..`), a drive
+  (`C:`), a Windows device name (`NUL`, `COM1`), control characters or
+  `<>:"|?*`, a character that shows as nothing or turns the text around
+  (U+202E can make `cfg.exe` read as `exe.gfc`), a leading blank or a
+  trailing dot or blank is refused: rename it on the device first. The
+  TFTP server and the ZMODEM and YMODEM receives of a terminal
+  ([Files over the console line](sessions.md#files-over-the-console-line)) use
+  the same rule.
 - A downloaded file is a plain file where you put it, as readable as any
   other file there. An image or a config is as sensitive on your disk as
   on the device.

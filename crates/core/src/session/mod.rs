@@ -108,7 +108,8 @@ pub use record::{SessionRecord, SessionRecords};
 pub use relay::{Attached, Consumer, ConsumerGone, ConsumerKey, HandoverError, Relay, Reported};
 pub use relays::SessionRelays;
 pub use remote_approval::{
-    RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardKey, RemoteForwardQuestion,
+    ForwardQuestionKind, RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardKey,
+    RemoteForwardQuestion,
 };
 pub use serial::{
     PortNameRule, SerialLine, SerialParameters, SerialPortInfo, SerialPortKind, SerialPorts,
@@ -2628,14 +2629,16 @@ impl SessionManager {
         } else {
             entry.options.forwards.clone()
         };
-        // A remote forward lets the device reach this computer: one from a
-        // workspace host is requested only once the user approves it (on
-        // connecting, each in turn); a session opened by its target alone
-        // requests none (#126).
+        // A workspace host's forwards open only once the user approves them
+        // (on connecting, each in turn): a remote forward lets the device
+        // reach this computer (#126), a local or dynamic one opens a port
+        // here that any program on this computer can use (#98). A session
+        // opened by its target alone opens the local and dynamic forwards
+        // its caller gave, and no remote one.
         let mut remote_gates = Vec::new();
         match (&entry.target, &entry.origin) {
             (SessionTarget::Ssh(ssh), Some(origin)) => {
-                for forward in forward_options.iter().filter(|f| f.is_remote()) {
+                for forward in &forward_options {
                     remote_gates.push(remote_approval::Gate {
                         workspace: origin.workspace_identity(),
                         host: origin.host().to_string(),
@@ -2755,13 +2758,16 @@ impl SessionManager {
                     agent_live.store(target.agent_forwarding, Ordering::Release);
                     for gate in remote_gates {
                         let name = gate.forward.name.clone();
+                        let gate_remote = gate.forward.is_remote();
                         let Some(settled) = gate.settle(&mut link, target.connect_timeout).await
                         else {
                             break 'ssh CloseReason::ClosedLocally;
                         };
                         match settled {
                             remote_approval::Settled::Open(at) => {
-                                link.remote_targets.push((name, Ok(at)));
+                                if gate_remote {
+                                    link.remote_targets.push((name, Ok(at)));
+                                }
                             }
                             remote_approval::Settled::Unresolved(reason) => {
                                 link.remote_targets.push((name, Err(reason)));

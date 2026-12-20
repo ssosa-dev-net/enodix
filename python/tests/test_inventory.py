@@ -47,6 +47,17 @@ class Inventories(BridgeTest):
         self.assertEqual([group.name for group in lab.groups], ["Madrid"])
         self.assertEqual(lab.data, {"tags": ["lab"], "description": "Madrid lab"})
         self.assertEqual(inventory.groups["Madrid"].data["description"], "Madrid DC")
+        # What the app's Nornir import reads back as folders (#255): a group
+        # below another is named `<parent>/<its folder>`; one at the root has
+        # no parent and no `/`.
+        for name, group in inventory.groups.items():
+            parents = [parent.name for parent in group.groups]
+            if "/" in name:
+                parent, folder = name.rsplit("/", 1)
+                self.assertEqual(parents, [parent], name)
+                self.assertTrue(folder and "/" not in folder, name)
+            else:
+                self.assertEqual(parents, [], name)
 
         core = inventory.hosts["Madrid/core-r1.yaml"]
         self.assertEqual(core.hostname, "10.1.0.1")

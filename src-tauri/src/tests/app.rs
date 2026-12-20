@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
+use enodix_core::launch::Launch;
 use enodix_core::session::SerialPorts;
 use serde_json::{json, Value};
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponse, InvokeResponseBody};
@@ -88,7 +89,21 @@ impl TestApp {
         Self::build(serial_ports)
     }
 
+    /// [`TestApp::start`], with what it takes from the command line and
+    /// environment changed by `change` (#98): a run started with `--smoke`.
+    pub fn with_launch(change: impl FnOnce(&mut Launch)) -> Self {
+        let _starting = SAVER.read().unwrap_or_else(PoisonError::into_inner);
+        Self::build_with(None, change)
+    }
+
     fn build(serial_ports: Option<Arc<dyn SerialPorts>>) -> Self {
+        Self::build_with(serial_ports, |_| {})
+    }
+
+    fn build_with(
+        serial_ports: Option<Arc<dyn SerialPorts>>,
+        change: impl FnOnce(&mut Launch),
+    ) -> Self {
         let data = TempDir::new().unwrap();
         let routes = Routes::default();
         let delivered = routes.clone();
@@ -100,9 +115,14 @@ impl TestApp {
             }
             true
         });
-        let start = Start {
+        let mut launch = Launch {
             data_folder: Some(data.path().to_path_buf()),
             credential_store: Some("memory".into()),
+            ..Launch::default()
+        };
+        change(&mut launch);
+        let start = Start {
+            launch,
             serial_ports,
             updater_config: None,
             updater_plugin: false,
