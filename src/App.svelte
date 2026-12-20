@@ -170,7 +170,12 @@
     profiles,
     refreshProfiles,
   } from "./lib/profiles.svelte";
-  import { joinConfirmations, NO_SAFETY, type GuardedLine } from "./lib/paste";
+  import {
+    joinConfirmations,
+    NO_SAFETY,
+    type ControlLine,
+    type GuardedLine,
+  } from "./lib/paste";
   import {
     expandForMembers,
     GroupPaste,
@@ -406,6 +411,8 @@
     /** The group's members, or the sessions shown (#119). */
     scope: "group" | "shown";
     controls: boolean;
+    controlLines: ControlLine[];
+    controlLineCount: number;
     markerRemoved: boolean;
     guarded: GuardedLine[];
     answer: (send: boolean) => void;
@@ -2906,6 +2913,8 @@
                 members={question.members}
                 scope={question.scope}
                 controls={question.controls}
+                controlLines={question.controlLines}
+                controlLineCount={question.controlLineCount}
                 markerRemoved={question.markerRemoved}
                 guarded={question.guarded}
                 onsend={() => question.answer(true)}

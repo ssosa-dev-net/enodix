@@ -546,7 +546,11 @@ is put in at once: it runs nothing until you press Enter.
   or that reorder text on screen (zero-width ones, the byte order mark, the
   right-to-left controls). The card shows them as marks, `^[` for escape,
   `^H` for backspace, `^M` and a line break for a carriage return,
-  `\u{202e}` for the others, and says the paste holds them. Text copied
+  `\u{202e}` for the others, and says the paste holds them. Above the
+  text it names the first three lines that hold them, each with its
+  characters (`Line 390: ^[ (U+001B)`), and how many more lines do, so a
+  long paste cannot hide them below what the card shows: only the text
+  scrolls, never the line count, these warnings or the buttons. Text copied
   from a web page can hide a command this way. The
   bracketed-paste end marker (`ESC [ 201 ~`) is never sent: it would end the
   terminal's paste early, so the paste is cleaned of it and the card says so.
@@ -608,7 +612,8 @@ yes, and a paste typed into it a line at a time looks like typing.
 
 A paste, a snippet, a snippet's steps or a line from the command window
 that runs a command able to take a device down asks first, and the card
-names the line and the command it matched. **Cancel** has the focus. It is
+names the line and the command it matched. Above the list of lines, which
+scrolls when it is long, it names every command matched. **Cancel** has the focus. It is
 the same card as the paste's own question, never a second one.
 
 - On a production host it always asks.

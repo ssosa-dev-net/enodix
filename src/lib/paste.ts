@@ -21,6 +21,12 @@ export interface PastePlan {
   shown: string;
   /** The paste holds control characters other than tab and line breaks. */
   controls: boolean;
+  /** The lines that hold them, each with them named (the first 20), so
+   * the question says which and where however long the paste (#255).
+   * Absent from a plan made before. */
+  controlLines?: ControlLine[];
+  /** How many lines hold them, however many. */
+  controlLineCount?: number;
   /** The bracketed-paste end marker was in it and is not sent. */
   markerRemoved: boolean;
   /** The characters the device's encoding cannot hold (each would be sent
@@ -41,6 +47,41 @@ export interface PastePlan {
   /** What every line goes out with: the core sends no pasted line without
    * its plan's token, nor before the yes when the plan asks (#116). */
   token: string;
+}
+
+/** A line of a paste that holds control characters (the core's
+ * `paste::ControlLine`). */
+export interface ControlLine {
+  /** Which line, from 1, as the text shown counts them. */
+  number: number;
+  /** Each character once, named, never drawn: `^[ (U+001B)`, `U+202E`. */
+  characters: string[];
+}
+
+/** The lines that hold control characters in a paste to several sessions
+ * (each member's own plan): each line once, with every character any
+ * member's text has on it, in line order; and how many lines hold them
+ * (the most of any member). */
+export function controlLinesOf(
+  plans: { controlLines?: ControlLine[]; controlLineCount?: number }[],
+): { controlLines: ControlLine[]; controlLineCount: number } {
+  const lines: ControlLine[] = [];
+  let count = 0;
+  for (const plan of plans) {
+    count = Math.max(count, plan.controlLineCount ?? 0);
+    for (const line of plan.controlLines ?? []) {
+      const same = lines.find((each) => each.number === line.number);
+      if (!same) lines.push({ ...line, characters: [...line.characters] });
+      else
+        for (const character of line.characters)
+          if (!same.characters.includes(character))
+            same.characters.push(character);
+    }
+  }
+  return {
+    controlLines: lines.sort((a, b) => a.number - b.number),
+    controlLineCount: count,
+  };
 }
 
 /** A line that runs a command the command guard knows (#120; the core's

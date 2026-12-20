@@ -21,10 +21,12 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { Layout, TabId } from "./layout";
 import {
   approvePaste,
+  controlLinesOf,
   forgetPaste,
   guardedLines,
   planGroupPaste,
   planSessionsPaste,
+  type ControlLine,
   type GuardedLine,
 } from "./paste";
 import type { PasteMember } from "./PasteConfirm.svelte";
@@ -107,6 +109,9 @@ export interface GroupPasteQuestion {
   members: PasteMember[];
   /** Any member's text holds control characters (shown as marks). */
   controls: boolean;
+  /** The lines that hold them, named (#255), and how many do. */
+  controlLines: ControlLine[];
+  controlLineCount: number;
   markerRemoved: boolean;
   /** The lines that run a command that can take a device down (#120),
    * with the sessions they go to. */
@@ -315,6 +320,7 @@ export class GroupPaste {
         scope: "shown",
         environment: plan.environment,
         controls: plan.members.some((each) => each.controls),
+        ...controlLinesOf(plan.members),
         markerRemoved: plan.members.some((each) => each.markerRemoved),
         guarded: guardedLines(
           sessions.map((each, index) => ({
@@ -406,6 +412,7 @@ export class GroupPaste {
             scope: "group",
             environment: plan.environment,
             controls: plan.members.some((each) => each.controls),
+            ...controlLinesOf(plan.members),
             markerRemoved: plan.members.some((each) => each.markerRemoved),
             guarded: guardedLines(
               members.map((member, index) => ({

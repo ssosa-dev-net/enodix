@@ -1,7 +1,11 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import GuardedLines from "./GuardedLines.svelte";
-  import { ENVIRONMENT_NAMES, type GuardedLine } from "./paste";
+  import {
+    ENVIRONMENT_NAMES,
+    type ControlLine,
+    type GuardedLine,
+  } from "./paste";
   import type { Environment } from "./workspace";
 
   /** A session of the multi-send group the paste goes to. */
@@ -33,6 +37,12 @@
     scope?: "group" | "shown";
     /** The paste holds control characters, shown as marks (`^[`, `^H`). */
     controls?: boolean;
+    /** The lines that hold them, each with them named (#255): the card
+     * names the first few above the text, so a long paste cannot hide
+     * them where the text would have to be scrolled to. */
+    controlLines?: ControlLine[];
+    /** How many lines hold them, however many. */
+    controlLineCount?: number;
     /** The bracketed-paste end marker was taken out of it. */
     markerRemoved?: boolean;
     /** Its lines that run a command that can take a device down (#120). */
@@ -50,11 +60,20 @@
     members,
     scope = "group",
     controls = false,
+    controlLines = [],
+    controlLineCount = 0,
     markerRemoved = false,
     guarded = [],
     onsend,
     oncancel,
   }: Props = $props();
+
+  /** How many lines with control characters the card names. */
+  const NAMED_CONTROL_LINES = 3;
+  const named = $derived(controlLines.slice(0, NAMED_CONTROL_LINES));
+  const unnamed = $derived(
+    Math.max(controlLineCount, controlLines.length) - named.length,
+  );
 
   let cancel: HTMLButtonElement;
   let send: HTMLButtonElement;
@@ -116,11 +135,27 @@
       </p>
     {/if}
     {#if controls}
-      <p class="warning" data-paste-controls>
-        This paste holds control characters, shown as marks such as ^[ (escape)
-        and ^H (backspace). Check what they do before pasting.{#if markerRemoved}
-          The end of a bracketed paste was in it and has been left out.{/if}
-      </p>
+      <div class="warning" data-paste-controls={controlLineCount}>
+        <p>
+          This paste holds control characters, shown as marks such as ^[
+          (escape) and ^H (backspace). Check what they do before pasting.{#if markerRemoved}
+            The end of a bracketed paste was in it and has been left out.{/if}
+        </p>
+        {#if named.length > 0}
+          <ul class="control-lines">
+            {#each named as line (line.number)}
+              <li data-paste-control-line={line.number}>
+                Line {line.number}: {line.characters.join(", ")}
+              </li>
+            {/each}
+            {#if unnamed > 0}
+              <li class="muted" data-paste-control-more={unnamed}>
+                and {unnamed} more {unnamed === 1 ? "line" : "lines"}
+              </li>
+            {/if}
+          </ul>
+        {/if}
+      </div>
     {/if}
     {#if guarded.length > 0}
       <GuardedLines lines={guarded} />
@@ -170,11 +205,15 @@
     overflow: auto;
   }
 
+  /* What made the paste ask (the line count, production, the control
+     characters, the guarded lines) and the buttons always show: only the
+     text, and the members' list, give way when the card is short (#255). */
   .card {
     width: min(36rem, 100%);
     max-height: 100%;
-    display: grid;
-    grid-template-rows: auto auto minmax(0, 1fr) auto auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
     gap: var(--space-2-5);
     padding: var(--space-4);
     background: var(--dialog);
@@ -184,6 +223,19 @@
 
   .card.production {
     border: 2px solid var(--env-production);
+  }
+
+  .card > :global(*) {
+    flex: none;
+  }
+
+  .card > pre[data-paste-text] {
+    flex: 0 1 auto;
+  }
+
+  .card > .members {
+    flex: 0 1 auto;
+    min-height: 2.5rem;
   }
 
   h2 {
@@ -201,6 +253,15 @@
   .warning {
     color: var(--env-production);
     font-weight: var(--weight-semibold);
+    font-size: var(--text-sm);
+  }
+
+  .control-lines {
+    margin: var(--space-1) 0 0;
+    padding-left: var(--space-4);
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    overflow-wrap: anywhere;
   }
 
   .muted {
