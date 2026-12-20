@@ -1305,9 +1305,80 @@ fn the_keychain_variables_are_ignored_without_the_test_run_option() {
         );
     }
 
+    assert!(!said.contains("test run (--test-run)"), "{said}");
+
+    // A test run says, in one line, that a test prefix is in use.
     let output = run(true);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(!stderr(&output).contains("ignored"), "{}", stderr(&output));
+    let said = stderr(&output);
+    assert!(!said.contains("ignored"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "enodix-cli: test run (--test-run): keychain entries under the test prefix \"{}\"",
+            setup.keychain_prefix
+        )),
+        "{said}"
+    );
+}
+
+/// `clear-keychain` with a keychain variable set but no `--test-run`
+/// refuses (status 2), rather than removing the app's own entries in place
+/// of those the variable names, and before any store opens. Neither run
+/// here could remove anything if it did not refuse: one has no `--yes`,
+/// the other runs for a script job (refused with status 1 after the
+/// variables' check).
+#[test]
+fn clear_keychain_refuses_an_ignored_keychain_variable() {
+    let setup = Setup::new();
+    for (variables, named) in [
+        (
+            &["ENODIX_KEYCHAIN_PREFIX"][..],
+            "ENODIX_KEYCHAIN_PREFIX is set",
+        ),
+        (
+            &["ENODIX_FORMER_KEYCHAIN_PREFIXES"][..],
+            "ENODIX_FORMER_KEYCHAIN_PREFIXES is set",
+        ),
+        (
+            &["ENODIX_KEYCHAIN_PREFIX", "ENODIX_FORMER_KEYCHAIN_PREFIXES"][..],
+            "ENODIX_KEYCHAIN_PREFIX and ENODIX_FORMER_KEYCHAIN_PREFIXES are set",
+        ),
+    ] {
+        for (args, job) in [
+            (&["clear-keychain"][..], false),
+            (&["clear-keychain", "--yes"][..], true),
+        ] {
+            let mut command = Command::new(BINARY);
+            command
+                .args(args)
+                .env("ENODIX_DATA_DIR", &setup.data)
+                .env_remove("ENODIX_KEYCHAIN_PREFIX")
+                .env_remove("ENODIX_FORMER_KEYCHAIN_PREFIXES")
+                .env_remove("ENODIX_JOB_TARGETS");
+            for variable in variables {
+                command.env(variable, &setup.keychain_prefix);
+            }
+            if job {
+                command.env("ENODIX_JOB_TARGETS", setup.data.join("targets.json"));
+            }
+            without_terminal(&mut command);
+            let output = command.output().expect("the binary starts");
+            let said = stderr(&output);
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "{args:?} {variables:?}: {said}"
+            );
+            assert!(output.stdout.is_empty(), "{args:?} {variables:?}");
+            assert!(said.contains(named), "{said}");
+            assert!(
+                said.contains("only in a test run (started with --test-run)"),
+                "{said}"
+            );
+            assert!(said.contains("it removed nothing"), "{said}");
+            assert!(!said.contains("warning"), "{said}");
+        }
+    }
 }
 
 /// `--test-run` goes before the command, in either order with

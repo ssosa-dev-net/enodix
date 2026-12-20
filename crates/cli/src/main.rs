@@ -55,8 +55,7 @@ Usage:
   {NAME} proxy-login mark <workspace folder> <secret> [--yes]
   {NAME} proxy-login unmark <workspace folder> <secret>
   {NAME} clear-keychain --yes
-  {NAME} --approval-from-stdin <command> <arguments>
-  {NAME} --test-run <command> <arguments>
+  {NAME} [--test-run] [--approval-from-stdin] <command> <arguments>
   {NAME} --help | --version
 
 inventory   prints the workspace's hosts as JSON, each with the settings that
@@ -204,10 +203,12 @@ valid approval is answered with no question; keep it in memory only and
 give it to the next run the same way, never in an argument, a variable or
 a file.
 
---test-run, before the command, marks a run of {PRODUCT}'s own tests: only
-then are ENODIX_KEYCHAIN_PREFIX and ENODIX_FORMER_KEYCHAIN_PREFIXES (keychain
-entries under another name than {PRODUCT}'s) honoured. Set without it, they
-are ignored, with a warning on stderr. ENODIX_DATA_DIR (another data
+--test-run, before the command (with --approval-from-stdin in either
+order), marks a run of {PRODUCT}'s own tests: only then are
+ENODIX_KEYCHAIN_PREFIX and ENODIX_FORMER_KEYCHAIN_PREFIXES (keychain entries
+under another name than {PRODUCT}'s) honoured, and stderr says a test prefix
+is in use. Set without it, they are ignored, with a warning on stderr, and
+clear-keychain refuses to run (status 2). ENODIX_DATA_DIR (another data
 folder) is always honoured.
 "
     )
@@ -265,8 +266,14 @@ fn run(args: &[String]) -> Result<(), Failure> {
         }
         args = &args[1..];
     }
-    for warning in credentials::read_test_variables(test_run) {
-        eprintln!("{NAME}: warning: {warning}");
+    let test_variables = credentials::read_test_variables(test_run);
+    // Ignored, they would make it remove the app's own entries in place of
+    // those they name: refused before any store opens.
+    if args.first().map(String::as_str) == Some("clear-keychain") {
+        test_variables.refuse_clearing()?;
+    }
+    for line in test_variables.said() {
+        eprintln!("{NAME}: {line}");
     }
     command(args)
 }

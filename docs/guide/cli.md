@@ -545,10 +545,14 @@ uninstaller runs it when you tick the data box (see [Uninstall](install.md#unins
 - `ENODIX_KEYCHAIN_PREFIX` and `ENODIX_FORMER_KEYCHAIN_PREFIXES`: keychain
   entries under another name than enodix's, for enodix's own tests. They
   are honoured only when the command line starts with `--test-run`
-  (`enodix-cli --test-run credentials ...`); set without it, they are
-  ignored, with a warning on standard error, and the app's own entries are
-  used. This keeps a wrapper that sets them from pointing your scripts at
-  logins planted under another name (see [trust](../trust.md)).
+  (`enodix-cli --test-run credentials ...`), which then says on standard
+  error that a test prefix is in use. Set without it, they are ignored,
+  with a warning on standard error, and the app's own entries are used;
+  `clear-keychain` refuses to run (status 2) rather than remove the app's
+  entries in their place. This makes it harder for a program that sets
+  your scripts' environment to point them at logins planted under another
+  name, but does not stop it: it can still set `ENODIX_DATA_DIR` or, for
+  the Python package, `ENODIX_CLI` (see [trust](../trust.md)).
 
 ## Using it from Python
 

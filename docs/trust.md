@@ -1425,9 +1425,14 @@ check imports nothing before it has taken that folder off Python's path.
   `enodix-cli` follows the same rule: it honours `ENODIX_KEYCHAIN_PREFIX`
   and `ENODIX_FORMER_KEYCHAIN_PREFIXES` (keychain entries under another
   name than the app's, for its tests) only when it is run with
-  `--test-run`, so a wrapper that sets them cannot point your scripts at
-  logins planted under another name. Set without it, they are ignored, with
-  a warning on standard error. It always honours `ENODIX_DATA_DIR`, which
+  `--test-run`, and then says on standard error that a test prefix is in
+  use. Set without it, they are ignored, with a warning on standard error,
+  and `clear-keychain` refuses to run. This narrows what a wrapper that
+  sets your scripts' environment can do, it does not close it: such a
+  program can still point `ENODIX_DATA_DIR` at a folder whose credential
+  agent is a process of its own, or `ENODIX_CLI` at a program of its own
+  that the Python package runs in place of `enodix-cli` (and that can add
+  `--test-run`). It always honours `ENODIX_DATA_DIR`, which
   the app sets for its local shells and scripts so that they find it, and
   the variables the app gives a script job (`ENODIX_JOB_TARGETS` only
   narrows what a run reads; the app checks `ENODIX_AGENT_TOKEN` itself).

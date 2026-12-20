@@ -148,9 +148,11 @@ function StartCli([string]$folder) {
   $start.RedirectStandardInput = $true
   $start.RedirectStandardOutput = $true
   $start.CreateNoWindow = $true
-  # An empty workspace opens no store, so it needs no keychain prefix (nor
-  # --test-run, which the older release would not understand).
+  # An empty workspace opens no store. The prefix is still this check's own:
+  # an older release honours it without --test-run (which it would not
+  # understand); the new one ignores it, with a warning.
   $start.EnvironmentVariables["ENODIX_DATA_DIR"] = Join-Path $scratch "data"
+  $start.EnvironmentVariables["ENODIX_KEYCHAIN_PREFIX"] = "enodix-test-installer-check-$PID"
   $process = [System.Diagnostics.Process]::Start($start)
   $line = $process.StandardOutput.ReadLine()
   Write-Output "$cli is running (process $($process.Id)), it said: $line"
