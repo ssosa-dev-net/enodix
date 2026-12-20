@@ -625,9 +625,9 @@ reboot`, `poweroff` and `halt` (also as `systemctl isolate` or `start` of
 `reboot.target`, `poweroff.target` or `halt.target`), `init 0`/`6` and
 `telinit 0`/`6` (by any path, as `/sbin/reboot`, or as `\reboot`), and
 removing the BGP process, `no router bgp` with its AS number or without.
-Each built-in platform adds its own: on IOS `erase flash:`, `configure
-replace`, `factory-reset`, `install activate` and clearing every BGP
-session; on NX-OS `init system`, `install all`, `no feature bgp`; on EOS `zerotouch
+Each built-in platform adds its own: on IOS `erase` with anything after
+it (`erase flash:`, `erase /all nvram:`), `format`, `configure replace`,
+`factory-reset`, `install activate` and clearing every BGP session; on NX-OS `init system`, `install all`, `format`, `no feature bgp`; on EOS `zerotouch
 cancel`; on Junos `request vmhost reboot`, `load factory-default`, `restart
 routing`; on SR Linux `tools platform chassis reboot`. A host whose
 platform is not a built-in one (no platform, or one your workspace
@@ -642,8 +642,13 @@ is never typed, and never asked about: the session sends only a keepalive
 the device does not show. Any other anti-idle text is typed only once you
 approve it on this computer (see [Inventory](inventory.md)).
 
-Short forms count down to the shortest the app knows: `rel`, `wr e`,
-`era start`, `req sys reb`. So does a command run from another mode or
+Short forms count down to the shortest the app knows. On every host:
+`rel`, `wr e`, `era start`, `req sys reb`, `form`. Each platform's own
+are shorter where its parser takes them, as its vendor's documentation
+describes abbreviations: on IOS `er st`, `er nv`, `fo flash:`, `fa`; on
+Junos `req sy reb`, `req sy h`, `req sy z`, `lo fa`; on EOS `z c`. On a
+host with no platform (or one your workspace defines), `format` counts
+from `form`, so that a shell's `for` loop is not asked about. So does a command run from another mode or
 another command: `do reload` (IOS configuration mode), `run request system
 reboot` (Junos), `sudo reboot` (with its options, as `sudo -u root
 reboot`), `env`, `exec`, `nohup`, `command` and `bash` before it, options of
@@ -668,9 +673,11 @@ does not see:
 - a command split over two pastes, or over two lines;
 - a line edited with keys that move the cursor (`^A`, an Escape and a
   letter) and then text typed in the middle;
-- a form shorter than the app's: the shortest forms were written from
-  memory of each platform's parser and were not checked on a device, so a
-  device may accept a shorter one;
+- a form shorter than the app's: each platform's shortest forms come
+  from its vendor's documentation and have not yet been tried on a
+  device, and a host with no platform gets the longer forms of every
+  host for all but `erase`, `reload` and `write` (`req sys reb`, not
+  `req sy reb`; `form`, not `fo`), so a device may accept a shorter one;
 - aliases, macros and scripts on the device;
 - a command quoted or escaped inside the word (`'reboot'`, `"reboot"`,
   `r\eboot`, `bash -c "reboot"`);
@@ -1040,7 +1047,19 @@ that forward alone, and says so.
 
 Local and dynamic forwards listen on `127.0.0.1` (or `::1`) only, never on
 the network. While one is open, **any program on this computer can use its
-port**.
+port**, and on a shared computer (a jump server, say) so can every user
+logged in to it; a dynamic forward is a SOCKS proxy that asks for no login.
+So a forward written in the workspace asks first, as a remote one does (#98).
+The first time a session to the host would open it, the session's pane asks
+before anything listens, showing the forward as written, the device's
+address, where this computer would listen and what a connection reaches (the
+host and port as the device reaches them; for a dynamic forward, wherever the
+program connecting asks). The answers are those of a remote forward, below:
+**Connect without it**, **Open for this session**, or **Always open this
+forward on** *host*, kept in the same file and covering only that forward
+exactly as written: a forward changed in any way, or one added, asks again.
+A host with several forwards asks about each in turn. Forwards that opened
+without a question in earlier versions ask once.
 
 A remote forward lets the device reach a service through this computer, and
 a workspace is shared, so writing one in the workspace only asks. The first

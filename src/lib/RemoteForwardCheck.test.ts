@@ -31,6 +31,7 @@ const question: RemoteForwardQuestion = {
   port: 22,
   forward: "web",
   spec: "R 8080:127.0.0.1:3000",
+  kind: "remote",
   listenAddress: "127.0.0.1",
   listenPort: 8080,
   listenLoopback: true,
@@ -120,6 +121,99 @@ test("a port the device picks is said in words", async () => {
     "[data-remote-question-listen]",
   )?.textContent;
   expect(listen).toBe("127.0.0.1, a port the device picks");
+});
+
+// A workspace's local and dynamic forwards ask too (#98): this computer
+// would listen, and any program on it could use the port.
+const local: RemoteForwardQuestion = {
+  ...question,
+  forward: "gui",
+  spec: "L 8443:10.0.0.1:443",
+  kind: "local",
+  listenAddress: "127.0.0.1",
+  listenPort: 8443,
+  listenLoopback: true,
+  toHost: "10.0.0.1",
+  toAddresses: [],
+  toPort: 443,
+  toLoopback: false,
+};
+
+test("a local forward names where this computer listens and what the device reaches", async () => {
+  const ondecide = await show(local);
+  const card = target.querySelector("[data-remote-question=gui]");
+  expect(card?.getAttribute("data-forward-question-kind")).toBe("local");
+  expect(card?.getAttribute("aria-label")).toBe("Open a port forward?");
+  expect(target.querySelector("h2")?.textContent).toBe(
+    "Open a port to 10.0.0.1:443 through r1?",
+  );
+  expect(
+    target.querySelector("[data-remote-question-listen]")?.textContent,
+  ).toBe("127.0.0.1:8443");
+  expect(
+    target.querySelector("[data-remote-question-target]")?.textContent,
+  ).toBe("10.0.0.1:443");
+  expect(
+    target.querySelector("[data-remote-question-device]")?.textContent,
+  ).toBe("10.0.0.7:22");
+  expect(target.querySelector("[data-remote-question-spec]")?.textContent).toBe(
+    "L 8443:10.0.0.1:443",
+  );
+  expect(
+    target.querySelector("[data-forward-question-anyone]")?.textContent,
+  ).toContain("Any program on this computer");
+  // The remote forward's own warnings are not about this one.
+  expect(target.querySelector("[data-remote-question-elsewhere]")).toBeNull();
+  expect(target.querySelector("[data-remote-question-open]")).toBeNull();
+  // The safe answer has the keys, as for a remote forward.
+  expect(document.activeElement).toBe(decision("doNotOpen"));
+  expect(decision("alwaysOpen")?.textContent?.trim()).toBe(
+    "Always open this forward on r1",
+  );
+  decision("openThisSession")?.click();
+  expect(ondecide).toHaveBeenCalledExactlyOnceWith("openThisSession");
+});
+
+test("a dynamic forward is called a SOCKS proxy with no login, on a free port", async () => {
+  const ondecide = await show({
+    ...local,
+    forward: "proxy",
+    spec: "D 0",
+    kind: "dynamic",
+    listenPort: 0,
+    toHost: "",
+    toPort: 0,
+  });
+  expect(target.querySelector("h2")?.textContent).toBe(
+    "Open a SOCKS proxy through r1?",
+  );
+  expect(
+    target.querySelector("[data-remote-question-listen]")?.textContent,
+  ).toBe("127.0.0.1, a free port");
+  expect(target.querySelector("[data-remote-question-target]")).toBeNull();
+  expect(target.textContent).toContain("SOCKS5 proxy");
+  expect(
+    target.querySelector("[data-forward-question-anyone]")?.textContent,
+  ).toContain("asks for no login");
+  target
+    .querySelector("[data-remote-question]")
+    ?.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+  expect(ondecide).toHaveBeenCalledWith("doNotOpen");
+});
+
+test("a remote forward's card is still titled as one", async () => {
+  await show(question);
+  expect(target.querySelector("h2")?.textContent).toBe(
+    "Let r1 reach this computer?",
+  );
+  expect(
+    target
+      .querySelector("[data-remote-question]")
+      ?.getAttribute("data-forward-question-kind"),
+  ).toBe("remote");
+  expect(target.querySelector("[data-forward-question-anyone]")).toBeNull();
 });
 
 test("a new card takes no answer for a moment, so a double-click on the card before lands nowhere (#350)", async () => {
