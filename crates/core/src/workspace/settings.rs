@@ -1344,6 +1344,53 @@ fn read_forwards(document: &Mapping) -> Result<Vec<ForwardSetting>, String> {
 
 // Writing.
 
+/// `forwards` as they are written (to a settings file, or kept as the
+/// user's own on this computer, #126): names and forwards trimmed, a row
+/// with neither dropped, each checked ([`ForwardSetting::port_forward`]),
+/// each name once. `off` (dropping a forward set further up) only where
+/// `off_allowed`. The error says which forward is wrong and why.
+pub fn checked_forwards(
+    forwards: &[ForwardSetting],
+    off_allowed: bool,
+) -> Result<Vec<ForwardSetting>, String> {
+    let mut checked: Vec<ForwardSetting> = Vec::new();
+    for forward in forwards {
+        let forward = ForwardSetting::new(forward.name.trim(), forward.forward.trim());
+        match (forward.name.is_empty(), forward.forward.is_empty()) {
+            (true, true) => continue,
+            (true, false) => return Err("a forward has no name".into()),
+            (false, true) => {
+                return Err(format!(
+                    "forward `{}` says nothing to forward",
+                    forward.name
+                ))
+            }
+            (false, false) => {}
+        }
+        if forward.name.chars().any(char::is_control) {
+            return Err(format!(
+                "forward `{}`: a name cannot hold a line break or other control character",
+                forward.name.escape_default()
+            ));
+        }
+        if forward.is_off() && !off_allowed {
+            return Err(format!(
+                "forward `{}`: `off` drops a forward set in a folder above; give one of your own \
+                 as `L`, `D` or `R`",
+                forward.name
+            ));
+        }
+        if let Some(Err(problem)) = forward.port_forward() {
+            return Err(format!("forward `{}`: {problem}", forward.name));
+        }
+        if checked.iter().any(|seen| seen.name == forward.name) {
+            return Err(format!("forward `{}` appears twice", forward.name));
+        }
+        checked.push(forward);
+    }
+    Ok(checked)
+}
+
 /// `edit`'s settings, cleaned up (text trimmed, blank text unset) and
 /// checked.
 fn checked(edit: &Settings) -> Result<Settings, EditError> {
@@ -1493,34 +1540,7 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
         }
         web_links.push(link);
     }
-    let mut forwards: Vec<ForwardSetting> = Vec::new();
-    for forward in &edit.forwards {
-        let forward = ForwardSetting::new(forward.name.trim(), forward.forward.trim());
-        match (forward.name.is_empty(), forward.forward.is_empty()) {
-            (true, true) => continue,
-            (true, false) => return invalid("a forward has no name"),
-            (false, true) => {
-                return Err(EditError::Invalid(format!(
-                    "forward `{}` says nothing to forward",
-                    forward.name
-                )))
-            }
-            (false, false) => {}
-        }
-        if let Some(Err(problem)) = forward.port_forward() {
-            return Err(EditError::Invalid(format!(
-                "forward `{}`: {problem}",
-                forward.name
-            )));
-        }
-        if forwards.iter().any(|seen| seen.name == forward.name) {
-            return Err(EditError::Invalid(format!(
-                "forward `{}` appears twice",
-                forward.name
-            )));
-        }
-        forwards.push(forward);
-    }
+    let forwards = checked_forwards(&edit.forwards, true).map_err(EditError::Invalid)?;
     Ok(Settings {
         credential_profile: normalize(edit.credential_profile.as_deref()),
         jump_host: normalize(edit.jump_host.as_deref()),

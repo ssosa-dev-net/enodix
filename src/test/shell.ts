@@ -53,6 +53,9 @@ export interface FakeShell {
  */
 const DEFAULTS: Record<string, Answer> = {
   forwards_list: () => [],
+  // No forwards of the user's own (#126); a forward the core takes.
+  own_forwards_list: () => [],
+  forward_check: () => null,
   // No TFTP server (#137); a test gives one with `answer`.
   tftp_status: () => null,
   // An agent holding no keys (#122); a test gives its keys with `answer`.

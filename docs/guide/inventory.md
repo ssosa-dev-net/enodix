@@ -195,8 +195,39 @@ this computer reaches them (this computer, `127.0.0.1`, without a host).
 Every forward written in the workspace asks you on this computer before it
 opens (see [Port forwards](sessions.md#port-forwards)). Port `0`
 takes any free port. Forwards merge by name down the folders, as web links do;
-`name: "off"` drops one set further up. The settings panel lists the ones that
-apply and where each comes from; they are edited in the files.
+`name: "off"` drops one set further up.
+
+The host editor (and a folder's details) lists the forwards that apply and
+where each comes from, under **Port forwards**. Type a name and a forward and
+press **Add** to set one on the host or folder; change one set there in place,
+or remove it with its **×**. An inherited forward has **Turn off here**, which
+writes `off` for it (shown as **Off here**, with a **×** to turn it back on).
+The app checks a forward before taking it, as it checks the files: ports from
+1 to 65535 to reach (0 to listen takes any free port), an address to listen
+on that the workspace allows, a host name or address made of letters,
+digits, `.`, `-` and `_`, and a name with no line break; what it refuses is
+shown under the form. In the host editor these are edits like any other,
+written to the host's file on **Save**.
+
+#### Your own forwards
+
+A host's editor also has **Your forwards, on this computer**: forwards you
+keep for yourself, written the same way, that are never written to the
+workspace. They are kept in the app's data folder (`own_forwards.json`), so
+colleagues sharing the workspace never see them, and they are saved as soon
+as you add, change or remove one (not on **Save**). Since you wrote them, a
+session to the host opens them without asking, and one of yours replaces a
+workspace forward of the same name (the workspace's is marked "replaced by
+yours on this computer"). They follow the same rules as the workspace's;
+`off` is not one of them.
+
+They belong to that host of that workspace, open from that folder, at the
+address and port the host had when you saved them. Another copy of the
+workspace's files, in another folder, opens none of them, even with the same
+ids. If the host's address or port changes (in the editor, or in its file), a
+session asks about them as about a workspace forward, and the editor says
+where they were kept for, with **Keep for this address** to keep them for the
+new one. The forwards list of a session marks them **(yours)**.
 
 ### Keys the app does not know
 

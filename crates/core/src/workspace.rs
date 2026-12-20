@@ -102,11 +102,12 @@ use settings::{
     WEB_LINKS,
 };
 pub use settings::{
-    BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings, Encoding, EnterSends,
-    Environment, FlowControl, ForwardSetting, Interval, LocalEcho, LogTimeZone, Origin, Parity,
-    Protocol, SerialSettings, Settings, TerminalType, WebLink, DEFAULT_BAUD_RATE,
-    DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_DATA_BITS, DEFAULT_STOP_BITS, FORWARD_OFF,
-    MAX_ANTI_IDLE_SEND_BYTES, MAX_CONNECT_TIMEOUT_SECONDS, MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
+    checked_forwards, BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings,
+    Encoding, EnterSends, Environment, FlowControl, ForwardSetting, Interval, LocalEcho,
+    LogTimeZone, Origin, Parity, Protocol, SerialSettings, Settings, TerminalType, WebLink,
+    DEFAULT_BAUD_RATE, DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_DATA_BITS, DEFAULT_STOP_BITS,
+    FORWARD_OFF, MAX_ANTI_IDLE_SEND_BYTES, MAX_CONNECT_TIMEOUT_SECONDS, MAX_INTERVAL_SECONDS,
+    MAX_KEEPALIVE_MAX,
 };
 pub use snippets::{ExpandError, Snippet, SNIPPETS_FILE};
 pub use watch::{Changes, WatchError, WatchOptions, WorkspaceWatcher};

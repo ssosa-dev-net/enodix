@@ -16,7 +16,7 @@ use enodix_core::session::{
     SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshTarget, TerminalSize,
     SOCKS_HANDSHAKE_TIMEOUT,
 };
-use enodix_core::workspace::{ForwardSetting, HostId, Settings, Workspace};
+use enodix_core::workspace::{ForwardSetting, HostId, Origin, Settings, Workspace};
 use support::tcp::TcpService;
 use support::{next_state, TestSshServer, PASSWORD, USERNAME};
 use tempfile::TempDir;
@@ -647,4 +647,108 @@ fn forwards_are_edited_like_web_links() {
         .unwrap();
     let text = fs::read_to_string(&file).unwrap_or_default();
     assert!(!text.contains("forwards"), "{text}");
+}
+
+#[test]
+fn a_hosts_forwards_are_added_changed_and_removed_in_its_file() {
+    // As the host editor saves them (#126): the host's own forwards in its
+    // file, a folder's inherited, `off` dropping an inherited one here.
+    let (temp, mut workspace) = workspace(&[
+        ("lab/_folder.yaml", "forwards:\n  proxy: D 1080\n".into()),
+        ("lab/r1.yaml", "address: 10.0.0.1\n".into()),
+    ]);
+    let id = HostId::new("lab/r1.yaml");
+    let file = temp.path().join("forwards/lab/r1.yaml");
+    let save = |workspace: &mut Workspace, forwards: Vec<ForwardSetting>| {
+        let mut host = workspace.host(&id).unwrap().clone();
+        host.settings.forwards = forwards;
+        workspace.write_host(&host)
+    };
+
+    save(
+        &mut workspace,
+        vec![ForwardSetting::new("gui", "L 8443:10.0.0.1:443")],
+    )
+    .unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains("forwards:\n  gui: L 8443:10.0.0.1:443\n"),
+        "{text}"
+    );
+    let r1 = workspace.resolve_host(&id).unwrap();
+    let applied: Vec<(String, Origin)> = r1
+        .settings
+        .forwards
+        .iter()
+        .map(|f| (f.value.name.clone(), f.origin.clone()))
+        .collect();
+    assert_eq!(
+        applied,
+        [
+            ("proxy".into(), Origin::Folder { path: "lab".into() }),
+            ("gui".into(), Origin::Host)
+        ]
+    );
+    // A fresh open reads what was written.
+    assert_eq!(
+        Workspace::open(workspace.root())
+            .unwrap()
+            .host(&id)
+            .unwrap()
+            .settings
+            .forwards,
+        [ForwardSetting::new("gui", "L 8443:10.0.0.1:443")]
+    );
+
+    // Changed, and the inherited one turned off here.
+    save(
+        &mut workspace,
+        vec![
+            ForwardSetting::new("gui", "L 9443:10.0.0.1:443"),
+            ForwardSetting::new("proxy", "off"),
+        ],
+    )
+    .unwrap();
+    let specs: Vec<String> = workspace
+        .resolve_host(&id)
+        .unwrap()
+        .port_forwards()
+        .iter()
+        .map(|f| f.spec())
+        .collect();
+    assert_eq!(specs, ["L 9443:10.0.0.1:443"]);
+
+    // A forward the format cannot hold is refused, and the file kept.
+    let before = fs::read_to_string(&file).unwrap();
+    for (forward, says) in [
+        (
+            ForwardSetting::new("gui", "L 8443:10.0.0.1:0"),
+            "1 to 65535",
+        ),
+        (
+            ForwardSetting::new("gui", "L 8443:a/b:443"),
+            "not a host name",
+        ),
+        (ForwardSetting::new("gui", "D *:1080"), "every address"),
+        (ForwardSetting::new("a\tb", "D 1080"), "control character"),
+    ] {
+        let error = save(&mut workspace, vec![forward.clone()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(says), "{forward:?}: {error}");
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+
+    // Removed: the key goes, the folder's comes back.
+    save(&mut workspace, Vec::new()).unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("forwards"), "{text}");
+    let specs: Vec<String> = workspace
+        .resolve_host(&id)
+        .unwrap()
+        .port_forwards()
+        .iter()
+        .map(|f| f.spec())
+        .collect();
+    assert_eq!(specs, ["D 1080"]);
 }

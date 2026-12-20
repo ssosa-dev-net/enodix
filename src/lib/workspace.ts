@@ -192,6 +192,47 @@ export interface ForwardSetting {
   forward: string;
 }
 
+/**
+ * One of the user's own forwards of a host (#126): kept on this computer,
+ * never in the workspace, and opened without asking while the host is at
+ * the address and port it was saved for (`here`).
+ */
+export interface OwnForward {
+  name: string;
+  forward: string;
+  address: string;
+  port: number;
+  here: boolean;
+}
+
+/** The user's own forwards of the open workspace's host `id`. */
+export function ownForwards(id: string): Promise<OwnForward[]> {
+  return invoke<OwnForward[]>("own_forwards_list", { id });
+}
+
+/** Replaces the user's own forwards of the host `id` with `forwards`, as
+ * the core checks them (rejected with why not); the forwards as kept. */
+export function saveOwnForwards(
+  id: string,
+  forwards: ForwardSetting[],
+): Promise<OwnForward[]> {
+  return invoke<OwnForward[]>("own_forwards_save", { id, forwards });
+}
+
+/** Why the core would refuse the forward `forward` named `name`, in the
+ * workspace or as the user's own (`own`: `off` is refused); null if it
+ * would not. */
+export async function forwardProblem(
+  name: string,
+  forward: string,
+  own: boolean,
+): Promise<string | null> {
+  return (
+    (await invoke<string | null>("forward_check", { name, forward, own })) ??
+    null
+  );
+}
+
 /** Where an effective setting comes from. */
 export type Origin =
   { kind: "default" } | { kind: "host" } | { kind: "folder"; path: string };
