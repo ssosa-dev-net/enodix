@@ -269,9 +269,13 @@ jobs:
       # them: a build that left anything else, or lacks one, publishes
       # nothing (a Linux build cannot put a latest.json or an installer in
       # place of the Windows one, nor an x64 build an ARM64 file). The two
-      # Windows builds' latest.json are put together into one, with both
-      # platforms (scripts/release-files.mjs, which fails unless they name
-      # the same version and page and each its own platform).
+      # Windows builds' latest.json are put together into one
+      # (scripts/release-files.mjs), which fails unless they name the same
+      # version and page, together hold exactly the platforms
+      # windows-x86_64 and windows-aarch64 (each once, none empty), and each
+      # entry is exactly a non-empty signature and the url of its own
+      # architecture's installer (..._<version>_x64-setup.exe or
+      # ..._<version>_arm64-setup.exe).
       - name: Take each platform's files
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -294,7 +298,8 @@ jobs:
               "${product}_${VERSION}_${arch}-portable.zip" latest.json
             rm dist/latest.json
           done
-          node scripts/release-files.mjs latest dist/latest.json built/windows-x64/latest.json built/windows-arm64/latest.json
+          node scripts/release-files.mjs latest --platforms windows-x86_64,windows-aarch64 \
+            dist/latest.json built/windows-x64/latest.json built/windows-arm64/latest.json
           take linux-x64 "${product}_${VERSION}_amd64.deb" "${product}-${VERSION}-1.x86_64.rpm" \
             "${product}_${VERSION}_amd64.AppImage"
           take linux-arm64 "${product}_${VERSION}_arm64.deb" "${product}-${VERSION}-1.aarch64.rpm" \

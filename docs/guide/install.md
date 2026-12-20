@@ -100,6 +100,15 @@ Run the installer, or unpack the portable zip and run `enodix.exe`. The
 installer puts the program in `%LOCALAPPDATA%\enodix` and adds Start menu
 and desktop shortcuts.
 
+On Windows on ARM, the Python environment the app sets up (Preferences →
+Python) needs **Python 3.11 or newer** when that Python is an ARM64 one:
+Netmiko and NAPALM need `cryptography`, whose Windows ARM64 builds start
+at Python 3.11, and the setup installs only ready-made builds. With an
+ARM64 Python 3.10 the setup says so before it installs anything. An x64
+Python 3.10 still works (it runs under emulation, with x64 builds), and so
+does an interpreter of your own, into which the app installs nothing.
+Everywhere else, Python 3.10 or newer is enough.
+
 ### "Windows protected your PC" (SmartScreen)
 
 The releases are not code-signed yet. The first time you run the installer

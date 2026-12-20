@@ -53,7 +53,11 @@ its platform to `latest.json` and keeps the other architecture's entry of
 the same version (`scripts/release-files.mjs`); `SHA256SUMS.txt` is
 rewritten to list everything there, so the order of the builds does not
 matter. From your own computer you build your architecture's files; the
-release workflow builds all four on GitHub's x64 and ARM64 runners. The Linux packages are neither signed for the
+release workflow builds all four on GitHub's x64 and ARM64 runners, and
+its `collect` job puts the two Windows builds' `latest.json` together,
+refusing the result unless it holds exactly `windows-x86_64` and
+`windows-aarch64`, each with a non-empty signature and the url of its own
+architecture's installer (`npm run test:release-files`). The Linux packages are neither signed for the
 updater nor listed in `latest.json`: on Linux the app only announces a new
 version (see below), and people update with their package manager or a new
 AppImage.

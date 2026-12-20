@@ -4,10 +4,13 @@
 // Windows architecture (#172): each build adds its own, and the release
 // workflow puts the builds' manifests together.
 //
-//   node scripts/release-files.mjs latest <out> <latest.json>...
+//   node scripts/release-files.mjs latest [--platforms <a,b>] <out> <latest.json>...
 //
 // writes the manifests given, put together, to <out> (the release
-// workflow's `collect` job).
+// workflow's `collect` job); it fails unless they hold exactly the
+// platforms of `--platforms` (by default every Windows architecture a
+// release is built for, `UPDATER_PLATFORMS`), each with a signature and
+// the url of its own installer.
 
 import { createHash } from "node:crypto";
 import {
@@ -65,9 +68,40 @@ function writeManifest(file, manifest) {
   writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
+/** Every updater platform a release is built for (`windows-x86_64`,
+ * `windows-aarch64`): what the release's `latest.json` must hold. */
+export const UPDATER_PLATFORMS = Object.values(ARCHITECTURES).map(
+  (arch) => arch.updater,
+);
+
+/** Throws unless `entry` is what a build writes for `platform` of
+ * `version`: exactly a non-empty `signature` and a `url` to that
+ * architecture's installer (`..._<version>_<arch>-setup.exe`, the name
+ * `release.mjs` gives it). */
+function checkEntry(platform, entry, version) {
+  const arch = Object.values(ARCHITECTURES).find((a) => a.updater === platform);
+  if (!arch) throw new Error(`${platform} is not a platform a release builds`);
+  if (!entry || typeof entry !== "object" || Array.isArray(entry))
+    throw new Error(`${platform}'s entry is not an object`);
+  const keys = Object.keys(entry).sort();
+  if (keys.join() !== "signature,url")
+    throw new Error(
+      `${platform}'s entry must have exactly signature and url, not ${keys.join(", ") || "nothing"}`,
+    );
+  if (typeof entry.signature !== "string" || !entry.signature.trim())
+    throw new Error(`${platform} has no signature`);
+  const suffix = encodeURIComponent(`_${version}_${arch.windows}-setup.exe`);
+  if (typeof entry.url !== "string" || !entry.url.endsWith(suffix))
+    throw new Error(
+      `${platform}'s url ${JSON.stringify(entry.url)} is not its installer (…${suffix})`,
+    );
+}
+
 /** The manifests put together: one version, one page, each platform from
- * exactly one of them. Throws on anything else. */
-export function combineManifests(manifests) {
+ * exactly one of them, each manifest with at least one, each entry as a
+ * build writes it ([`checkEntry`]). With `platforms` (a list), the result
+ * must hold exactly those. Throws on anything else. */
+export function combineManifests(manifests, { platforms: expected } = {}) {
   if (!manifests.length) throw new Error("no manifest to put together");
   const [first] = manifests;
   const platforms = {};
@@ -78,14 +112,23 @@ export function combineManifests(manifests) {
           `the manifests name different ${field}s: ${first[field]} and ${manifest[field]}`,
         );
     }
-    for (const [platform, entry] of Object.entries(manifest.platforms ?? {})) {
+    const own = Object.entries(manifest.platforms ?? {});
+    if (!own.length) throw new Error("a manifest has no platform");
+    for (const [platform, entry] of own) {
       if (platforms[platform])
         throw new Error(`more than one manifest has ${platform}`);
+      checkEntry(platform, entry, manifest.version);
       platforms[platform] = entry;
     }
   }
-  if (!Object.keys(platforms).length)
-    throw new Error("the manifests have no platform");
+  if (expected) {
+    const have = Object.keys(platforms).sort().join(", ");
+    const want = [...expected].sort().join(", ");
+    if (have !== want)
+      throw new Error(
+        `the manifests have the platforms ${have}, where the release needs ${want}`,
+      );
+  }
   const pubDates = manifests.map((m) => m.pub_date).filter(Boolean);
   return {
     ...first,
@@ -132,16 +175,23 @@ if (
   process.argv[1] &&
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
-  const [command, out, ...inputs] = process.argv.slice(2);
-  if (command !== "latest" || !out || !inputs.length) {
+  const [command, ...rest] = process.argv.slice(2);
+  let expected = UPDATER_PLATFORMS;
+  if (rest[0] === "--platforms") {
+    expected = (rest[1] ?? "").split(",").filter(Boolean);
+    rest.splice(0, 2);
+  }
+  const [out, ...inputs] = rest;
+  if (command !== "latest" || !out || !inputs.length || !expected.length) {
     console.error(
-      "usage: node scripts/release-files.mjs latest <out> <latest.json>...",
+      "usage: node scripts/release-files.mjs latest [--platforms <a,b>] <out> <latest.json>...",
     );
     process.exit(2);
   }
   try {
     const manifest = combineManifests(
       inputs.map((file) => JSON.parse(readFileSync(file, "utf8"))),
+      { platforms: expected },
     );
     writeManifest(out, manifest);
     console.log(
