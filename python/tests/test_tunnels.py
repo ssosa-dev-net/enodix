@@ -247,6 +247,8 @@ class Tunnels(JumpHostsTest):
         script.write_text(
             "import json, sys, time\n"
             "import enodix\n"
+            "from enodix import _cli\n"
+            "_cli._TEST_RUN = True  # a test run, as in support.BridgeTest\n"
             "opened = enodix.tunnels(sys.argv[1], hosts=['behind/r1.yaml'])\n"
             "print(json.dumps(opened.hosts['behind/r1.yaml']['port']), flush=True)\n"
             "if sys.argv[2] == 'end':\n"

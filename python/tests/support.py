@@ -12,7 +12,9 @@ environment and runs these tests with:
   never reads a real keychain or vault.
 
 Every test runs with its own ``ENODIX_DATA_DIR`` and a
-``enodix-test-<hex>`` ``ENODIX_KEYCHAIN_PREFIX``.
+``enodix-test-<hex>`` ``ENODIX_KEYCHAIN_PREFIX``, and every run of the
+binary is a test run (``--test-run``): only then does it honour that
+prefix (#98).
 """
 
 from __future__ import annotations
@@ -259,6 +261,9 @@ class BridgeTest(unittest.TestCase):
 
         _cli._APPROVAL = None
         _cli._SETTLED = False
+        # The binary honours the keychain prefix below only in a test run.
+        _cli._TEST_RUN = True
+        self.addCleanup(setattr, _cli, "_TEST_RUN", False)
         # A test that hangs ends the run with every thread's traceback.
         faulthandler.dump_traceback_later(HANG_AFTER, exit=True)
         self.addCleanup(faulthandler.cancel_dump_traceback_later)
