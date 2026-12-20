@@ -54,6 +54,7 @@
 //! | `halt <ms> <text>`    | prints `<text>`, nothing for `<ms>`, then the line break, [`HALT_REST`] and the prompt |
 //! | `log <ms> <text>`     | the prompt, then after `<ms>` the text on a line of its own and the prompt again |
 //! | `prompt <name>` / `rename <name>` | the prompt shows `<name>` from now on (no name: the hostname) |
+//! | `prompt-as <text>`    | the prompt is `<text>` and a blank from now on, as written (no text: the device's own again) |
 //! | `show running-config` | prints [`device_config`]: two `! ` header lines (the second a [`CONFIG_TIME`] line that changes every time), `hostname <hostname>`, the lines `configure` added, `end`; unprivileged, [`INVALID_INPUT`] (as IOS) |
 //! | `configure <line>`    | adds `<line>` to the configuration (shared by every connection to the server; also [`TestSshServer::configure`]) |
 //!
@@ -1789,6 +1790,9 @@ struct ShellState {
     /// In device mode: the name its prompt shows instead of the device's
     /// hostname (`prompt <name>`: a prompt that changes, as in config mode).
     prompt_name: Option<String>,
+    /// In device mode: the whole prompt, as written (`prompt-as <text>`: a
+    /// shell's or another device's prompt).
+    prompt_as: Option<String>,
     /// While `sz` or `rz` runs (#135): where typed input goes (the device
     /// speaking ZMODEM), and whether it has ended.
     zmodem: Option<(std::net::TcpStream, Arc<AtomicBool>)>,
@@ -1808,6 +1812,7 @@ impl Default for ShellState {
             waiting: Waiting::Line,
             after_cr: false,
             prompt_name: None,
+            prompt_as: None,
             zmodem: None,
         }
     }
@@ -1884,6 +1889,9 @@ impl ScriptedShell {
     fn prompt(&self, channel: ChannelId) -> Vec<u8> {
         let state = self.channels.get(&channel);
         let privileged = state.is_none_or(|s| s.privileged);
+        if let Some(prompt) = state.and_then(|s| s.prompt_as.as_deref()) {
+            return format!("{prompt} ").into_bytes();
+        }
         match (state.and_then(|s| s.prompt_name.as_deref()), &self.device) {
             (Some(name), Some(_)) if privileged => device_prompt(name),
             (Some(name), Some(_)) => unprivileged_prompt(name),
@@ -2393,6 +2401,11 @@ impl ScriptedShell {
             // change the prompt.)
             Some("prompt" | "rename") if device => {
                 state.prompt_name = words.next().map(str::to_string);
+            }
+            // The prompt is the text as written from now on (no text: the
+            // device's own again).
+            Some("prompt-as") if device => {
+                state.prompt_as = words.next().map(str::to_string);
             }
             // Shows `text` (the rest of the line), says nothing for `ms`,
             // then the line's end, [`HALT_REST`] and the prompt: a table
