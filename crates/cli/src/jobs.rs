@@ -34,7 +34,7 @@ use std::path::Path;
 use enodix_core::app_state::resolved_path;
 use enodix_core::approvals::Approvals;
 use enodix_core::configs::{ConfigStore, GitOutcome, SaveOutcome};
-use enodix_core::credentials::{LoginPlaces, ProfileError, Profiles, StoreError};
+use enodix_core::credentials::{LoginPlaces, Profiles};
 use enodix_core::data_folders;
 use enodix_core::inventory::Limit;
 use enodix_core::job::results::RunStore;
@@ -600,8 +600,8 @@ fn unattended(
     if let Some(expected) = differs {
         if switches.scheduled.is_some() {
             // Logins that could not be read (a keychain locked with nobody
-            // logged in) leave hosts out, so the plan differs: say that,
-            // not that it needs reviewing again.
+            // logged in) leave hosts out, so the plan differs: say that
+            // first, as the job may not have changed at all.
             if let Some(reason) = logins_not_read(&planned.skipped) {
                 return not_run(target, planned.step.clone(), Some(digest), skipped, reason);
             }
@@ -725,19 +725,18 @@ fn unattended(
 
 /// Why a scheduled run did not run when hosts were left out because the
 /// credential store failed to read their logins (`SkipReason::Credentials`
-/// from `ProfileError::Store`: a keychain locked with nobody logged in, say):
+/// with the store's error: a keychain locked with nobody logged in, say):
 /// which hosts, and the store's error; `None` when none was. Other reasons
 /// a login cannot be had (a serial host with no port) are changes to the
-/// plan, reviewed again as such.
+/// plan, reviewed again as such. The core says which it was as data, never
+/// the wording, which may begin with a host id or folder name.
 fn logins_not_read(skipped: &[SkippedHost]) -> Option<String> {
-    // The core's own wording of a store failure, not a copy of it.
-    let failed = ProfileError::Store(StoreError(String::new())).to_string();
     let unread: Vec<(&str, &str)> = skipped
         .iter()
         .filter_map(|host| match &host.reason {
-            SkipReason::Credentials { error } => error
-                .strip_prefix(failed.as_str())
-                .map(|error| (host.name.as_str(), error)),
+            SkipReason::Credentials {
+                store: Some(error), ..
+            } => Some((host.name.as_str(), error.as_str())),
             _ => None,
         })
         .collect();
@@ -749,8 +748,9 @@ fn logins_not_read(skipped: &[SkippedHost]) -> Option<String> {
     errors.sort_unstable();
     errors.dedup();
     Some(format!(
-        "the credential store could not read the logins of {} ({}): nothing was run; the plan \
-         reviewed holds again once they can be read",
+        "the credential store could not read the logins of {} ({}): nothing was run; once they \
+         can be read the plan may still differ from the one reviewed, and then needs reviewing \
+         again",
         some_of(&names),
         errors.join("; ")
     ))
@@ -1003,10 +1003,11 @@ fn plural(count: usize) -> &'static str {
 mod tests {
     use super::*;
 
+    use enodix_core::credentials::{ProfileError, StoreError};
+
+    /// `name` left out for `error`, as the core plans it.
     fn left_out_for(name: &str, error: ProfileError) -> SkippedHost {
-        let reason = SkipReason::Credentials {
-            error: error.to_string(),
-        };
+        let reason = SkipReason::from(error);
         SkippedHost {
             id: HostId::new(format!("Site/{name}.yaml")),
             name: name.into(),
@@ -1040,6 +1041,25 @@ mod tests {
         );
         assert_eq!(logins_not_read(&hosts[2..]), None);
         assert_eq!(logins_not_read(&[]), None);
+    }
+
+    /// A host id or folder name that begins with the store's wording does
+    /// not make another reason a store failure (#329).
+    #[test]
+    fn workspace_text_is_not_taken_for_a_store_failure() {
+        let failed = ProfileError::Store(StoreError(String::new())).to_string();
+        let forged = format!("{failed}x/r4.yaml");
+        let hosts = [
+            left_out_for(
+                "r4",
+                ProfileError::NoSerialPort(HostId::new(forged.clone())),
+            ),
+            left_out_for("r5", ProfileError::Invalid(forged.clone())),
+        ];
+        for host in &hosts {
+            assert!(host.message.starts_with(&failed), "{}", host.message);
+        }
+        assert_eq!(logins_not_read(&hosts), None);
     }
 
     #[test]

@@ -8,10 +8,14 @@ Changed
   variable with no value, or a saved job that now runs a Python script.
   A saved job that is gone itself, or a run that cannot be written, is
   still exit 1 with nothing kept [329].
+- The name `--scheduled` takes loses the blanks at its ends, and a name of
+  only blanks is refused (exit 2): the rule the app's schedules follow
+  [329].
 
 Fixed
 
 - A scheduled run whose keychain is there but cannot read the logins (a
   keychain locked because nobody is logged in) now says so, naming the
-  hosts and the keychain's error, instead of asking for the plan to be
-  reviewed again [329].
+  hosts and the keychain's error, instead of only asking for the plan to
+  be reviewed again; once the logins can be read, the plan may still need
+  reviewing if the job was changed too [329].

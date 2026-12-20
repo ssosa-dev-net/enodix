@@ -358,8 +358,9 @@ skipped night shows where you look for the backups. That is when:
   keychain here;
 - the keychain is there but cannot read the logins (a keychain locked
   because nobody is logged in, say): the reason names the hosts and the
-  keychain's error, and the plan you reviewed holds again once it can read
-  them;
+  keychain's error; once it can read them the plan may still differ from
+  the one you reviewed (the job was changed too), and then needs reviewing
+  again with `--plan`;
 - the plan is not the one you reviewed: review it again with `--plan`;
 - it cannot be planned (the saved job's folder, snippet or filter is gone,
   or the folder, filter or host of `--folder`, `--filter` or `--host`);
@@ -372,8 +373,9 @@ say what would have run), the workspace is missing or has no id yet, the
 data folder cannot be found, and the run cannot be written (a full disk, a
 folder it cannot write to).
 
-The name is 1 to 100 characters once the blanks at its ends are dropped,
-none of them a control character, and given once (else exit 2).
+The name is 1 to 100 characters once the blanks at its ends are dropped
+(so a name of only blanks is refused), none of them a control character,
+and given once (else exit 2).
 
 ```powershell
 schtasks /Create /TN "enodix nightly backup" /SC DAILY /ST 02:00 /TR "\"%LOCALAPPDATA%\enodix\enodix-cli.exe\" backup C:\Work\inventory --scheduled Nightly --expect-digest <digest>"

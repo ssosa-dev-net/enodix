@@ -1464,8 +1464,10 @@ fn a_scheduled_run_that_cannot_be_planned_is_kept_when_it_can_say_what_it_was() 
 #[test]
 #[ignore = "holds every enodix program's turn at Credential Manager for over 30 s"]
 fn a_scheduled_run_whose_logins_cannot_be_read_says_so() {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, WAIT_ABANDONED, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
     let Some(keychain) = TestKeychain::new() else {
         return;
     };
@@ -1490,10 +1492,28 @@ fn a_scheduled_run_whose_logins_cannot_be_read_says_so() {
         .encode_utf16()
         .chain(Some(0))
         .collect();
-    // SAFETY: a NUL-terminated name, default security, owned on creation
-    // by this thread; released and closed below.
-    let turn = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
-    assert!(!turn.is_null());
+    // SAFETY: a NUL-terminated name, default security; owned on creation
+    // by this thread unless it already exists (then waited for below);
+    // released and closed below.
+    let (turn, existed) = unsafe {
+        let turn = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+        (turn, GetLastError() == ERROR_ALREADY_EXISTS)
+    };
+    assert!(!turn.is_null(), "the keychain's turn cannot be created");
+    if existed {
+        // Opened, not owned: another enodix program has it open. Wait for
+        // its turn to end rather than run without holding it.
+        // SAFETY: a handle to a mutex, open until closed below.
+        let waited = unsafe { WaitForSingleObject(turn, 60_000) };
+        if waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED {
+            // SAFETY: open, and not owned by this thread.
+            unsafe { CloseHandle(turn) };
+            panic!(
+                "another enodix program kept its turn at Credential Manager for 60 s \
+                 (waited: {waited:#x}); close the app and run this test alone"
+            );
+        }
+    }
     let output = keychain
         .command(
             &setup,
@@ -1510,7 +1530,7 @@ fn a_scheduled_run_whose_logins_cannot_be_read_says_so() {
         )
         .output()
         .unwrap();
-    // SAFETY: held by this thread since it was created.
+    // SAFETY: held by this thread since it was created or waited for.
     unsafe {
         ReleaseMutex(turn);
         CloseHandle(turn);
