@@ -464,6 +464,10 @@ describe("every paste goes through the paste path", () => {
         "show version^[[2K^H^H^H",
       );
       expect(document.querySelector("[data-paste-controls]")).not.toBeNull();
+      // Named above the text, from the core's plan (#255).
+      expect(
+        document.querySelector("[data-paste-control-line='1']")?.textContent,
+      ).toContain("Line 1: ^[ (U+001B), ^H (U+0008)");
       expect(pasted()).toEqual([]);
     });
   }

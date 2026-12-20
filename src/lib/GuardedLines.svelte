@@ -10,12 +10,16 @@
   }
 
   let { lines }: Props = $props();
+
+  /** The commands they match, each once: named above the list, which may
+   * scroll, so the card always says what can take a device down (#255). */
+  const commands = $derived([...new Set(lines.map((hit) => hit.command))]);
 </script>
 
 <div class="guarded" role="note" data-guarded={lines.length}>
-  <p class="warning">
-    {lines.length === 1 ? "This line runs" : "These lines run"} a command that can
-    take a device down:
+  <p class="warning" data-guarded-commands={commands.join(", ")}>
+    {lines.length === 1 ? "This line runs" : `These ${lines.length} lines run`} a
+    command that can take a device down ({commands.join(", ")}):
   </p>
   <ul>
     {#each lines as hit, index (index)}

@@ -148,6 +148,7 @@
   import {
     ENVIRONMENT_NAMES,
     approvePaste,
+    controlLinesOf,
     forgetPaste,
     onInputRefused,
     onPasteStopped,
@@ -155,6 +156,7 @@
     pasteWaitEnd,
     pasteWaitLine,
     planPaste,
+    type ShownControlLine,
     type GuardedLine,
     type PastePlan,
   } from "./paste";
@@ -488,6 +490,8 @@
     environment: Environment | null;
     lineDelayMs: number;
     controls: boolean;
+    controlLines: ShownControlLine[];
+    controlLineCount: number;
     markerRemoved: boolean;
     guarded: GuardedLine[];
     answer: (send: boolean) => void;
@@ -1851,6 +1855,7 @@
           environment: rules.environment,
           lineDelayMs: plan.lineDelayMs,
           controls: plan.controls,
+          ...controlLinesOf([plan]),
           markerRemoved: plan.markerRemoved,
           guarded: plan.guarded.map((hit) => ({ ...hit, sessions: [] })),
           answer,
@@ -3477,6 +3482,8 @@
         environment={pasteQuestion.environment}
         lineDelayMs={pasteQuestion.lineDelayMs}
         controls={pasteQuestion.controls}
+        controlLines={pasteQuestion.controlLines}
+        controlLineCount={pasteQuestion.controlLineCount}
         markerRemoved={pasteQuestion.markerRemoved}
         guarded={pasteQuestion.guarded}
         onsend={() => answerPaste(true)}

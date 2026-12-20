@@ -16344,6 +16344,67 @@ async function pasteSafety({
     step(
       "a paste with control characters showed ^H marks and asked on a lab host",
     );
+
+    // A long paste keeps what made it ask in view (#255): the lines with
+    // control characters named, the line count and the buttons on screen
+    // without scrolling the card, however far down those lines are.
+    const LONG = 400;
+    writeClipboard(
+      Array.from({ length: LONG }, (_, i) =>
+        i + 1 === 390
+          ? "later 0 long-esc\u001b[2K\n"
+          : i + 1 === 395
+            ? "later 0 long-\u202eboth\n"
+            : `later 0 long-${i + 1}\n`,
+      ).join(""),
+    );
+    await pasteKeys();
+    const long = await until("the long paste's question", () =>
+      evaluate(`(() => {
+        const card = document.querySelector("${SHOWN_SESSION} [data-paste-confirm]");
+        if (!card) return null;
+        const inView = (element) => {
+          if (!element) return false;
+          const box = element.getBoundingClientRect();
+          const of = card.getBoundingClientRect();
+          return box.height > 0 && box.top >= of.top - 1 &&
+            box.bottom <= of.bottom + 1 && box.top >= 0 &&
+            box.bottom <= window.innerHeight;
+        };
+        const named = [...card.querySelectorAll("[data-paste-control-line]")];
+        return {
+          lines: card.querySelector("[data-paste-lines]").dataset.pasteLines,
+          count: card.querySelector("[data-paste-controls]")?.dataset.pasteControls,
+          named: named.map((line) => line.textContent.trim()),
+          shown: [
+            card.querySelector("h2"),
+            ...named,
+            card.querySelector("[data-paste=send]"),
+            card.querySelector("[data-paste=cancel]"),
+          ].every(inView),
+          cardScrolls: card.scrollHeight > card.clientHeight + 1 ||
+            card.parentElement.scrollTop > 0,
+        };
+      })()`),
+    );
+    const longExpected = {
+      lines: String(LONG),
+      count: "2",
+      named: ["Line 390: ^[ (U+001B)", "Line 395: U+202E"],
+      shown: true,
+      cardScrolls: false,
+    };
+    if (json(long) !== json(longExpected)) {
+      fail(`the long paste's question shows ${json(long)}`);
+    }
+    await clickOn(`${SHOWN_SESSION} [data-paste=cancel]`);
+    await until("the confirmation gone", async () => !(await confirmation()));
+    await sleep(500);
+    if (await ran("long-1"))
+      fail("a cancelled long paste with control characters reached the device");
+    step(
+      `a paste of ${LONG} lines named its lines with control characters, the line count and the buttons in view`,
+    );
   } finally {
     writeClipboard(savedClipboard);
   }
