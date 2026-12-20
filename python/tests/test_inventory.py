@@ -528,7 +528,7 @@ class Approvals(BridgeTest):
         self.assertFalse(any(approval in value for value in os.environ.values()))
         for call in started.call_args_list:
             command = call.args[0]
-            self.assertEqual(command[1], _cli.APPROVAL_OPTION)
+            self.assertEqual(command[1:3], [_cli.TEST_RUN_OPTION, _cli.APPROVAL_OPTION])
             self.assertFalse(any(approval in part for part in command))
             self.assertIsNone(call.kwargs.get("env"))
         self.assertTrue(any(approval.encode() in (call.kwargs.get("input") or b"") for call in started.call_args_list))

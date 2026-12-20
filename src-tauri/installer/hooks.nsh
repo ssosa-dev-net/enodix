@@ -92,10 +92,12 @@ VIAddVersionKey "Comments" "${ENODIX_DESCRIPTION}"
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
     DetailPrint "$(enodixClearKeychain)"
-    ; The binary would take another prefix from ENODIX_KEYCHAIN_PREFIX (its
-    ; tests' own): left set in the user's environment, `git` say, the
-    ; uninstall would empty another program's saved logins. It is taken out
-    ; of the environment the binary inherits, so only the app's go.
+    ; ENODIX_KEYCHAIN_PREFIX names another prefix (its tests' own): left set
+    ; in the user's environment, `git` say, the uninstall would empty another
+    ; program's saved logins. The binary honours it only with --test-run
+    ; (#98), and without it clear-keychain refuses to run while it is set,
+    ; so both variables are taken out of the environment the binary
+    ; inherits: only the app's entries go.
     System::Call 'kernel32::SetEnvironmentVariable(t "ENODIX_KEYCHAIN_PREFIX", p 0)'
     System::Call 'kernel32::SetEnvironmentVariable(t "ENODIX_FORMER_KEYCHAIN_PREFIXES", p 0)'
     nsExec::ExecToLog '"$INSTDIR\${ENODIX_CLI}" clear-keychain --yes'
