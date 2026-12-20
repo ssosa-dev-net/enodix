@@ -40,10 +40,10 @@ name](#the-move-from-the-former-name).
   the engine with that sign-in off, and the connection has not been seen
   since; what that rests on, and what is still open, is under "The
   window" below.
-- It listens on the network only while you run its TFTP server, which
-  you start by hand for one folder, on one address, for a limited time,
-  and which answers only the devices of your open sessions unless you say
-  otherwise. Nothing in a workspace or a job can start it.
+- It listens on the network only while you run its TFTP or SFTP server,
+  which you start by hand for one folder, on one address, for a limited
+  time, and which answers only the devices of your open sessions unless
+  you say otherwise. Nothing in a workspace or a job can start either.
 - There is no telemetry, no account, no cloud service and no crash
   reporting.
 - The app cannot keep your logins from a program that runs as you: with
@@ -777,6 +777,7 @@ with other text, at most 1024 bytes at once).
 | Agent forwarding                       | You, with a host whose agent forwarding is on, once approved          | The device can ask your SSH agent to sign through the session   |
 | A remote port forward (`R`)            | You, by approving it in the session's pane (for the session, or always) | The device listens; each connection it takes reaches the service the forward names, as this computer reaches it |
 | The TFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (UDP, port 69 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address** |
+| The SFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (TCP, port 22 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address**; a device logs in with the user name and password made for that start |
 | The Python setup                       | You, after confirming its list                                        | The package index, only for libraries you ticked               |
 | A web link, a release's page           | You, with a click                                                     | Your web browser opens it, not the app                         |
 | The SSH agent                          | You, with a profile that uses it                                      | The agent on this computer (a pipe or local socket, not the network) |
@@ -1109,7 +1110,8 @@ for and refuses any other, and closes them all with the session.
 
 ### The TFTP server
 
-The one port the app can open to the network (#137), for devices that can
+One of the two ports the app can open to the network (#137), with the
+SFTP server below, for devices that can
 only fetch a file over TFTP or send one with `copy running-config tftp:`
 ([Files on a device](guide/files.md#a-tftp-server-for-devices-that-fetch-files)).
 It is off until you start it with **Start** in its panel, which only the
@@ -1185,6 +1187,76 @@ only what the devices need, and stop the server when they have it.
 The app adds no firewall rule. The first time it listens on an address
 of the network, Windows Firewall may ask whether to let enodix use it;
 the server works only on the kinds of network you allow.
+
+### The SFTP server
+
+The other port the app can open to the network (#137), for devices that
+copy a file over SFTP (`copy sftp: flash:`; `scp` is not served)
+([Files on a device](guide/files.md#an-sftp-server-for-devices-that-fetch-files)).
+It is started, limited and stopped as the TFTP server is: off until you
+click **Start** in its panel, which only the palette's **SFTP server** and
+the status line open (no workspace file, job, script or `enodix-cli`
+command can start one, and no setting names it); one address you chose
+(TCP; port 22 unless you change it, bound exclusively on Windows); one
+folder; a time limit of 30 minutes unless you change it, 2 hours at most,
+on both clocks, stopping if the computer sleeps; **Stop** in the status
+line, in every window, and quitting the app stop it; it answers only the
+devices of open sessions reached straight and the addresses you type,
+unless you tick **Answer any address**. A connection from any other
+address is closed before the server sends a byte (counted, and the first
+of each 10 seconds logged). Then:
+
+- **Login.** Each start makes a user name (8 characters) and a password
+  (16 characters, about 79 bits), from letters and digits that cannot be
+  mistaken for one another, shown in its panel while it listens: you
+  type them on the device. They are never stored, never written to a
+  file or the log, and go with the server; they are not your logins or
+  any profile's. Only a password login is taken: no public key, no
+  keyboard-interactive, no certificate, no agent. A wrong login is
+  answered after a second, a connection may try 3 times, and an address
+  that fails 10 times is refused until the server stops.
+- **Host keys.** Each start makes its own host keys (Ed25519, ECDSA P-256
+  and RSA 2048), held in memory only and never your SSH keys or the
+  app's. The panel shows their SHA-256 fingerprints, to compare with what
+  the device shows. As they change with each start, a device that keeps
+  known hosts will warn the next time: compare the fingerprint again.
+  The algorithms are russh's defaults (no SHA-1 key exchange, no CBC), so
+  a device that only speaks legacy SSH cannot connect.
+- **Only SFTP.** The `sftp` subsystem is the only thing served: a shell,
+  a command (so `scp` too), a terminal, an environment variable, X11,
+  agent forwarding and every port forward, either way, are refused and
+  logged. A connection may have 2 SFTP channels open at once.
+- **Read only** unless you tick **Let devices send new files**. Then a
+  device may only create a file, never replace, rename, remove or change
+  one, nor make or remove a folder or a link: the same rules as the TFTP
+  server (a free name `name (2)`, written as `<name>.enodix-partial` and
+  named once whole, at most 64 MB each and 1 GB and 200 files in all,
+  only with room on the disk, partial files removed on failure, stop and
+  quit, those of a killed run listed and never deleted).
+- **The folder.** `/` is the folder served: `/c2900.bin` and
+  `c2900.bin` are the same file. Every path goes through the TFTP
+  server's check (no `..`, drive, `\\server`, stream, device name,
+  invisible or direction character, link or junction on the way, checked
+  on what is opened). A listing
+  shows only plain files and folders (no link, no junction, no partial
+  file), 5000 entries at most.
+- **Limits.** 8 connections at once and 4 from one address; past 20
+  connections from one address in a minute (or 50 a second in all) a
+  connection is closed at once. A connection must log in within 30
+  seconds and is closed after 5 minutes without traffic. Each has 16
+  open files or folders at most (2 listings), reads 64 KB at a time, and
+  the log keeps its last 500 lines.
+- **Stop** ends every connection (each is told it is closed), removes the
+  uploads going on, and closes the port.
+- **The log** shows every connection refused, login, fetch, upload,
+  listing and refused request with the address and port and what came
+  of it, in memory only.
+
+Unlike TFTP, what SFTP carries is encrypted and a device must log in. A
+device (or anyone) that has the user name and password and reaches the
+server from an allowed address can still fetch every file of the folder
+while it runs: serve a folder that holds only what the devices need, and
+stop the server when they have it.
 
 ### The window
 
@@ -1384,11 +1456,12 @@ check imports nothing before it has taken that folder off Python's path.
   configs. Device output leaves the computer only if you copy it, or a
   script of yours sends it.
 - It opens no port reachable from the network unless you start the TFTP
-  server, and then only that server: its port on the address you chose
-  and, for each transfer, a port the system picks on the same address that
-  takes packets only from that transfer's device, until you stop it or its
-  time limit ends (see [The TFTP server](#the-tftp-server));
-  nothing else can start it. The other listening sockets are the
+  or SFTP server, and then only that server: the TFTP server's port on the
+  address you chose and, for each transfer, a port the system picks on the
+  same address that takes packets only from that transfer's device; the
+  SFTP server's one TCP port on the address you chose; until you stop it
+  or its time limit ends (see [The TFTP server](#the-tftp-server) and
+  [The SFTP server](#the-sftp-server)); nothing else can start them. The other listening sockets are the
   credential agent's pipe (on Linux its socket; your account only), a
   script's tunnel ports, the port forwards of open sessions and the
   one-connection port of a system ssh tab behind jump hosts (all on
@@ -1577,6 +1650,12 @@ check imports nothing before it has taken that folder off Python's path.
   replace one; at most 1 GB and 200 files); anyone on the path sees what
   is carried. Serve only what
   the devices need, and stop it when they have it.
+- **The SFTP server while it runs.** Whoever has the login shown in its
+  panel and reaches it from an allowed address can fetch every file of
+  the served folder and, if you let devices send files, add files to it.
+  Its host keys are new at each start, so the device's warning about a
+  changed key is expected: compare the fingerprint the panel shows. A
+  device that only speaks legacy SSH algorithms cannot use it.
 - **Tunnel and forward ports.** While a script's tunnel runs, or a
   session's port forward is open, anyone on this computer can use its ports
   (see above). A system ssh tab behind jump hosts listens for one

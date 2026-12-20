@@ -3,7 +3,9 @@
   import LockOpen from "@lucide/svelte/icons/lock-open";
   import KeyRound from "@lucide/svelte/icons/key-round";
   import GroupStatus from "./GroupStatus.svelte";
-  import TftpStatusItem from "./TftpStatusItem.svelte";
+  import ServerStatusItem from "./ServerStatusItem.svelte";
+  import { followSftp, sftp, stopSftp } from "./sftp.svelte";
+  import { followTftp, listening, stopTftp, tftp } from "./tftp.svelte";
   import type { LayoutEdit } from "./layout";
   import type { VaultStatus } from "./vault";
 
@@ -23,6 +25,8 @@
     /** Opens the TFTP panel (#137); without it the server's item only
      * shows (with its Stop button). */
     ontftp?: () => void;
+    /** Opens the SFTP panel (#137), as `ontftp` does the TFTP one. */
+    onsftp?: () => void;
   }
 
   let {
@@ -33,6 +37,7 @@
     onlock,
     onunlock,
     ontftp,
+    onsftp,
   }: Props = $props();
 
   const VAULT_TEXT: Record<VaultStatus, string> = {
@@ -88,7 +93,24 @@
       {onedit}
     />
   {/if}
-  <TftpStatusItem onopen={ontftp} />
+  <ServerStatusItem
+    marker="tftp"
+    name="TFTP"
+    status={listening(tftp.status) ? tftp.status : null}
+    follow={followTftp}
+    onstop={stopTftp}
+    onopen={ontftp}
+  />
+  <ServerStatusItem
+    marker="sftp"
+    name="SFTP"
+    status={sftp.status !== null && sftp.status.ended === null
+      ? sftp.status
+      : null}
+    follow={followSftp}
+    onstop={stopSftp}
+    onopen={onsftp}
+  />
   <span class="spacer"></span>
   {#if session}
     <span class="item name" data-status-session>{session.name}</span>

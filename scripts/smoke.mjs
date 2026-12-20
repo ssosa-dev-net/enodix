@@ -99,6 +99,8 @@ const FORWARD_PORT = 22729;
 // Where the temporary TFTP server listens (#137), on 127.0.0.1 (UDP): apart
 // from the run of TCP ports above, which other branches extend (22731, #133).
 const TFTP_PORT = 22740;
+// Where the temporary SFTP server listens (#137), on 127.0.0.1 (TCP).
+const SFTP_PORT = 22750;
 const DEVTOOLS_PORT = 9333;
 // A port of this computer nobody listens on, for the refused connection.
 const CLOSED_PORT = 1;
@@ -4165,6 +4167,8 @@ async function main() {
   await exportHosts({ evaluate, step });
 
   await tftpServer({ evaluate, screenshot, step });
+
+  await sftpServer({ evaluate, screenshot, step });
 
   await secureCrtImport({ evaluate, fillForm, text, screenshot, step });
 
@@ -8351,6 +8355,144 @@ async function tftpServer({ evaluate, screenshot, step }) {
   const after = await tftpGet(TFTP_PORT, "smoke.cfg", 1500);
   if (!after.noReply) fail(`the stopped TFTP server answered: ${json(after)}`);
   step("Stop in the status line closed the TFTP server's port");
+}
+
+/**
+ * What a TCP server on 127.0.0.1 sends first (its SSH identification line),
+ * or `{ refused }` when nothing listens.
+ */
+function tcpGreeting(port, wait = 3000) {
+  return new Promise((resolve) => {
+    const socket = tcpConnect(port, "127.0.0.1");
+    let text = "";
+    let settled = false;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(value);
+    };
+    const timer = setTimeout(() => done({ text, timedOut: true }), wait);
+    socket.on("data", (chunk) => {
+      text += chunk.toString("latin1");
+      if (text.includes("\n")) done({ text: text.split("\r\n")[0] });
+    });
+    socket.on("error", (error) => done({ refused: error.code ?? "error" }));
+    socket.on("close", () => done({ text, closed: true }));
+  });
+}
+
+/**
+ * The temporary SFTP server (#137): the palette opens its panel, which
+ * starts read only, for the open sessions' devices, on port 22 by default.
+ * Started on 127.0.0.1 answering any address, it shows the login and host
+ * keys made for this start and is in the status line; its port speaks SSH;
+ * Stop in the status line closes it.
+ */
+async function sftpServer({ evaluate, screenshot, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const folder = join(userData, "sftp");
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "smoke.cfg"), "hostname smoke\n");
+
+  await pressKey(evaluate, "k", "KeyK", CTRL);
+  await until("the palette", () => exists("input[name=palette-query]"));
+  await paletteChoose(evaluate, "sftp", '[data-palette-command="sftp-server"]');
+  await until("the SFTP panel's form", () =>
+    exists("[data-dialog=sftp] [data-sftp-form]"),
+  );
+  await until("the SFTP panel's addresses", () =>
+    evaluate(
+      `document.querySelectorAll("[name=sftp-address] option").length > 0`,
+    ),
+  );
+  const defaults = await evaluate(`(() => {
+    const field = (name) => document.querySelector("[name=" + name + "]");
+    return {
+      any: field("sftp-any-address").checked,
+      write: field("sftp-allow-write").checked,
+      port: field("sftp-port").value,
+      minutes: field("sftp-minutes").value,
+    };
+  })()`);
+  if (
+    defaults.any ||
+    defaults.write ||
+    defaults.port !== "22" ||
+    defaults.minutes !== "30"
+  )
+    fail(`the SFTP form's defaults: ${json(defaults)}`);
+  if (await exists("[data-status-line] [data-status-sftp]"))
+    fail("the status line shows an SFTP server before one started");
+
+  await evaluate(`(() => {
+    const set = (name, value, event) => {
+      const input = document.querySelector("[name=" + name + "]");
+      if (input.type === "checkbox") input.checked = value;
+      else input.value = value;
+      input.dispatchEvent(new Event(event, { bubbles: true }));
+    };
+    set("sftp-folder", ${json(folder)}, "input");
+    set("sftp-address", "127.0.0.1", "change");
+    set("sftp-port", ${json(String(SFTP_PORT))}, "input");
+    set("sftp-minutes", "5", "input");
+    set("sftp-any-address", true, "change");
+  })()`);
+  await until("the SFTP loopback note", () => exists("[data-sftp-loopback]"));
+  await mouseClick(evaluate, "[data-sftp-start]");
+  const address = `127.0.0.1:${SFTP_PORT}`;
+  await until("the SFTP server listening", async () => {
+    const error = await evaluate(
+      `document.querySelector("[data-sftp-error]")?.textContent ?? ""`,
+    );
+    if (error) fail(`the SFTP server did not start: ${error}`);
+    return exists(`[data-sftp-running="${address}"]`);
+  });
+  const login = await evaluate(`(() => {
+    const text = (selector) => document.querySelector(selector)?.textContent ?? "";
+    return {
+      username: text("[data-sftp-username]"),
+      password: text("[data-sftp-password]"),
+      keys: [...document.querySelectorAll("[data-sftp-host-key]")].map((key) => key.textContent),
+    };
+  })()`);
+  if (
+    login.username.length < 8 ||
+    login.password.length < 16 ||
+    login.keys.length === 0 ||
+    !login.keys.every((key) => key.startsWith("SHA256:"))
+  )
+    fail(`the SFTP server's login and host keys: ${json(login)}`);
+  await until("the SFTP server in the status line", () =>
+    exists(`[data-status-line] [data-status-sftp="${address}"]`),
+  );
+  const greeting = await tcpGreeting(SFTP_PORT);
+  if (!greeting.text?.startsWith("SSH-2.0-"))
+    fail(`the SFTP server's port does not speak SSH: ${json(greeting)}`);
+  await checkContrast(evaluate, "SFTP panel");
+  await screenshot("sftp-panel");
+  step(
+    "the SFTP panel started a server on 127.0.0.1 with a login and host keys of its own; its port speaks SSH; it is in the status line",
+  );
+
+  await mouseClick(evaluate, "[data-sftp-close]");
+  await until(
+    "the SFTP panel closed",
+    async () => !(await exists("[data-dialog=sftp]")),
+  );
+  await mouseClick(evaluate, "[data-status-line] [data-sftp-stop]");
+  await until(
+    "the SFTP server gone from the status line",
+    async () => !(await exists("[data-status-line] [data-status-sftp]")),
+  );
+  await until("the SFTP server's port closed", async () => {
+    const after = await tcpGreeting(SFTP_PORT, 1500);
+    return after.refused !== undefined;
+  });
+  step("Stop in the status line closed the SFTP server's port");
 }
 
 async function exportHosts({ evaluate, step }) {

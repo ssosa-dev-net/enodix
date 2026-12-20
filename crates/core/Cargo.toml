@@ -15,6 +15,9 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc", "zero
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 sha2 = "0.11"
 zeroize = "1"
+# The SFTP server's one-time login compared in constant time (#137);
+# already in the tree through the RustCrypto crates.
+subtle = "2"
 # Hashed host names of the known hosts (HMAC-SHA1, as OpenSSH writes them).
 base64ct = { version = "1", features = ["alloc"] }
 hmac = "0.13"

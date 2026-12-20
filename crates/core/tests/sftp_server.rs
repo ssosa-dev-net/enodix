@@ -1,0 +1,686 @@
+//! The temporary SFTP server (#137), driven by an SSH client the way a
+//! device drives it (`support::sftp_device`): the one-time login, files
+//! fetched, listed and sent, and everything a hostile device could try
+//! (paths outside the folder, links, a shell, a forward, an address not
+//! allowed, guessing the password), observed as what the device gets
+//! back, the files in the folder and the server's log.
+
+mod support;
+
+use std::fs;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use enodix_core::serve::sftp::{
+    SftpOperation, SftpOptions, SftpOutcome, SftpServer, SftpStartError, SftpStatus,
+    MAX_FAILED_LOGINS, MAX_TIME_LIMIT,
+};
+use enodix_core::serve::{Peers, ServerEnd};
+use enodix_core::session::{
+    SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, TerminalSize,
+};
+use russh::keys::{Algorithm, PrivateKey};
+use support::sftp_device::{SftpDevice, Unreached};
+use support::telnet::TestTelnetServer;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const LOOPBACK: &str = "127.0.0.1:0";
+
+/// A folder to serve (`served`, inside a temporary one that also holds
+/// `secret.txt`, outside it).
+struct Folder {
+    _temp: TempDir,
+    served: PathBuf,
+    outside: PathBuf,
+}
+
+fn folder() -> Folder {
+    let temp = TempDir::new().unwrap();
+    let served = temp.path().join("served");
+    fs::create_dir(&served).unwrap();
+    fs::write(temp.path().join("secret.txt"), b"not for devices").unwrap();
+    Folder {
+        outside: temp.path().to_path_buf(),
+        served,
+        _temp: temp,
+    }
+}
+
+fn options(folder: &Folder, peers: Peers) -> SftpOptions {
+    SftpOptions::new(&folder.served, LOOPBACK.parse().unwrap(), peers)
+}
+
+async fn start(options: SftpOptions) -> SftpServer {
+    SftpServer::start(options).await.unwrap()
+}
+
+/// A device logged in to `server` with the login it shows.
+async fn device(server: &SftpServer) -> SftpDevice {
+    let status = server.status();
+    SftpDevice::logged_in(server.address(), &status.username, &status.password).await
+}
+
+/// The log's last line for `file` (a path or a user name) and `operation`.
+fn last_for(status: &SftpStatus, operation: SftpOperation, file: &str) -> SftpOutcome {
+    status
+        .log
+        .iter()
+        .rev()
+        .find(|entry| entry.operation == operation && entry.file == file)
+        .unwrap_or_else(|| panic!("no {operation:?} line for {file:?}: {:?}", status.log))
+        .outcome
+        .clone()
+}
+
+/// Waits until the log's line for `file` is no longer in progress.
+async fn settled(server: &SftpServer, operation: SftpOperation, file: &str) -> SftpOutcome {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = server
+            .status()
+            .log
+            .iter()
+            .rev()
+            .find(|entry| entry.operation == operation && entry.file == file)
+            .map(|entry| entry.outcome.clone());
+        if let Some(outcome) = found {
+            if !matches!(outcome, SftpOutcome::InProgress { .. }) {
+                return outcome;
+            }
+        }
+        assert!(Instant::now() < until, "{file} not settled");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn refused(outcome: &SftpOutcome) -> String {
+    match outcome {
+        SftpOutcome::Refused { reason } => reason.clone(),
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+/// The names in `folder`, sorted.
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_device_logs_in_with_the_one_time_password_and_fetches_a_file() {
+    let folder = folder();
+    fs::write(folder.served.join("r1.cfg"), b"hostname r1\n").unwrap();
+    fs::create_dir(folder.served.join("images")).unwrap();
+    fs::write(
+        folder.served.join("images").join("ios.bin"),
+        vec![7u8; 200_000],
+    )
+    .unwrap();
+    let server = start(options(&folder, Peers::Any)).await;
+    let status = server.status();
+    assert_eq!(status.ended, None);
+    assert!(!status.allow_write);
+    assert_eq!(status.username.len(), 8);
+    assert_eq!(status.password.len(), 16);
+    let algorithms: Vec<&str> = status
+        .host_keys
+        .iter()
+        .map(|key| key.algorithm.as_str())
+        .collect();
+    assert_eq!(
+        algorithms,
+        ["ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-rsa"]
+    );
+
+    let device = device(&server).await;
+    // The key the device saw is one the panel shows.
+    let seen = device.host_key().expect("no host key seen");
+    assert!(
+        status.host_keys.iter().any(|key| key.fingerprint == seen),
+        "{seen} not among {:?}",
+        status.host_keys
+    );
+    let sftp = device.sftp().await.unwrap();
+    assert_eq!(sftp.canonicalize(".").await.unwrap(), "/");
+    assert_eq!(sftp.read("/r1.cfg").await.unwrap(), b"hostname r1\n");
+    assert_eq!(
+        sftp.read("images/ios.bin").await.unwrap(),
+        vec![7u8; 200_000]
+    );
+    let mut listed: Vec<(String, bool)> = sftp
+        .read_dir("/")
+        .await
+        .unwrap()
+        .map(|entry| (entry.file_name(), entry.file_type().is_dir()))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [("images".to_string(), true), ("r1.cfg".to_string(), false)]
+    );
+    let metadata = sftp.metadata("/images/ios.bin").await.unwrap();
+    assert_eq!(metadata.size, Some(200_000));
+    assert!(sftp.metadata("/images").await.unwrap().is_dir());
+
+    let status = server.status();
+    assert_eq!(
+        last_for(&status, SftpOperation::Login, &status.username),
+        SftpOutcome::LoggedIn
+    );
+    assert_eq!(
+        settled(&server, SftpOperation::Fetch, "/r1.cfg").await,
+        SftpOutcome::Sent { bytes: 12 }
+    );
+    assert_eq!(
+        settled(&server, SftpOperation::Fetch, "images/ios.bin").await,
+        SftpOutcome::Sent { bytes: 200_000 }
+    );
+    assert_eq!(
+        last_for(&status, SftpOperation::List, "/"),
+        SftpOutcome::Listed {
+            entries: 2,
+            cut: false
+        }
+    );
+    assert_eq!(status.connections, 1);
+}
+
+#[tokio::test]
+async fn a_wrong_password_user_name_or_any_key_is_refused() {
+    let folder = folder();
+    fs::write(folder.served.join("r1.cfg"), b"hostname r1\n").unwrap();
+    let server = start(options(&folder, Peers::Any)).await;
+    let status = server.status();
+
+    let mut device = SftpDevice::connect(server.address()).await.unwrap();
+    assert!(!device.log_in(&status.username, "wrong password").await);
+    assert!(!device.log_in("admin", &status.password).await);
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    assert!(!device.log_in_with_key(&status.username, key).await);
+    // A new connection (three tries per connection).
+    let mut device = SftpDevice::connect(server.address()).await.unwrap();
+    assert!(
+        !device
+            .log_in(&status.username, &status.password[..15])
+            .await
+    );
+    assert!(device.log_in(&status.username, &status.password).await);
+
+    let status = server.status();
+    assert_eq!(status.failed_logins, 3);
+    assert!(refused(&last_for(&status, SftpOperation::Login, "admin"))
+        .contains("wrong user name or password"));
+    assert!(status.barred.is_empty());
+}
+
+#[tokio::test]
+async fn an_address_that_fails_to_log_in_too_often_is_refused_until_the_server_stops() {
+    let folder = folder();
+    let server = start(options(&folder, Peers::Any)).await;
+    let status = server.status();
+    let mut failed = 0;
+    while failed < MAX_FAILED_LOGINS {
+        let mut device = SftpDevice::connect(server.address()).await.unwrap();
+        for _ in 0..3 {
+            if failed < MAX_FAILED_LOGINS {
+                assert!(!device.log_in(&status.username, "guess").await);
+                failed += 1;
+            }
+        }
+    }
+    let status = server.status();
+    assert_eq!(status.barred, vec!["127.0.0.1".parse::<IpAddr>().unwrap()]);
+    // Even the right password is refused now, and so are new connections.
+    match SftpDevice::connect(server.address()).await {
+        Err(Unreached::Closed(_)) => {}
+        Ok(mut device) => assert!(!device.log_in(&status.username, &status.password).await),
+        Err(Unreached::Refused) => panic!("the server stopped listening"),
+    }
+}
+
+#[tokio::test]
+async fn paths_that_leave_the_folder_or_name_a_device_are_refused() {
+    let folder = folder();
+    fs::write(folder.served.join("a.txt"), b"a").unwrap();
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    let server = start(options).await;
+    let device = device(&server).await;
+    let sftp = device.sftp().await.unwrap();
+    let secret = folder.outside.join("secret.txt");
+    let absolute = secret.to_string_lossy().into_owned();
+    let forward = absolute.replace('\\', "/");
+
+    for path in [
+        "../secret.txt",
+        "/../secret.txt",
+        "/sub/../../secret.txt",
+        "..\\secret.txt",
+        "\\..\\secret.txt",
+        absolute.as_str(),
+        forward.as_str(),
+        "\\\\localhost\\c$\\secret.txt",
+        "C:secret.txt",
+        "a.txt:stream",
+        "CON",
+        "/nul.txt",
+        "com1",
+    ] {
+        assert!(sftp.read(path).await.is_err(), "{path} was read");
+        assert!(
+            sftp.create(path).await.is_err(),
+            "{path} was opened for writing"
+        );
+        assert!(sftp.metadata(path).await.is_err(), "{path} was looked at");
+        assert!(sftp.read_dir(path).await.is_err(), "{path} was listed");
+    }
+    assert!(sftp.canonicalize("..").await.is_err());
+    assert!(sftp.canonicalize("/a/../..").await.is_err());
+    assert!(refused(&last_for(
+        &server.status(),
+        SftpOperation::Fetch,
+        "../secret.txt"
+    ))
+    .contains("outside"));
+    // Nothing was written anywhere.
+    assert_eq!(names_in(&folder.served), ["a.txt"]);
+    assert_eq!(names_in(&folder.outside), ["secret.txt", "served"]);
+    assert_eq!(fs::read(&secret).unwrap(), b"not for devices");
+}
+
+/// Makes `link` a link to the folder `target`: a junction on Windows
+/// (no privileges needed), a symbolic link elsewhere.
+fn folder_link(target: &Path, link: &Path) {
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// Makes `link` a link to the file `target`, if the system lets this
+/// account (Windows needs Developer Mode or privileges for one).
+fn file_link(target: &Path, link: &Path) -> bool {
+    #[cfg(windows)]
+    return std::os::windows::fs::symlink_file(target, link).is_ok();
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, link).is_ok();
+}
+
+#[tokio::test]
+async fn links_and_junctions_out_of_the_folder_are_refused_and_never_listed() {
+    let folder = folder();
+    let elsewhere = folder.outside.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("image.bin"), b"outside").unwrap();
+    fs::write(folder.served.join("ok.cfg"), b"ok").unwrap();
+    folder_link(&elsewhere, &folder.served.join("out"));
+    let file_linked = file_link(
+        &folder.outside.join("secret.txt"),
+        &folder.served.join("secret.txt"),
+    );
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    let server = start(options).await;
+    let device = device(&server).await;
+    let sftp = device.sftp().await.unwrap();
+
+    assert!(sftp.read("/out/image.bin").await.is_err());
+    assert!(refused(&last_for(
+        &server.status(),
+        SftpOperation::Fetch,
+        "/out/image.bin"
+    ))
+    .contains("link"));
+    assert!(sftp.read_dir("/out").await.is_err());
+    assert!(sftp.metadata("/out").await.is_err());
+    assert!(sftp.symlink_metadata("/out").await.is_err());
+    assert!(sftp.read_link("/out").await.is_err());
+    assert!(sftp.create("/out/new.bin").await.is_err());
+    assert!(!elsewhere.join("new.bin").exists());
+    let listed: Vec<String> = sftp
+        .read_dir("/")
+        .await
+        .unwrap()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(listed, ["ok.cfg"]);
+
+    if file_linked {
+        assert!(sftp.read("/secret.txt").await.is_err());
+        assert!(sftp.metadata("/secret.txt").await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn a_read_only_server_takes_no_file_and_changes_nothing() {
+    let folder = folder();
+    fs::write(folder.served.join("r1.cfg"), b"hostname r1\n").unwrap();
+    fs::create_dir(folder.served.join("images")).unwrap();
+    let server = start(options(&folder, Peers::Any)).await;
+    let device = device(&server).await;
+    let sftp = device.sftp().await.unwrap();
+
+    assert!(sftp.create("/new.cfg").await.is_err());
+    assert!(sftp.create("/r1.cfg").await.is_err());
+    assert!(sftp.write("/r1.cfg", b"changed").await.is_err());
+    assert!(sftp.remove_file("/r1.cfg").await.is_err());
+    assert!(sftp.rename("/r1.cfg", "/r2.cfg").await.is_err());
+    assert!(sftp.create_dir("/more").await.is_err());
+    assert!(sftp.remove_dir("/images").await.is_err());
+    assert!(sftp.symlink("/link", "/r1.cfg").await.is_err());
+
+    assert_eq!(names_in(&folder.served), ["images", "r1.cfg"]);
+    assert_eq!(
+        fs::read(folder.served.join("r1.cfg")).unwrap(),
+        b"hostname r1\n"
+    );
+    assert!(refused(&last_for(
+        &server.status(),
+        SftpOperation::Upload,
+        "/new.cfg"
+    ))
+    .contains("no uploads"));
+}
+
+#[tokio::test]
+async fn an_upload_is_taken_under_a_free_name_never_replacing_a_file() {
+    let folder = folder();
+    fs::write(folder.served.join("r1.cfg"), b"hostname r1\n").unwrap();
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    let server = start(options).await;
+    let device = device(&server).await;
+    let sftp = device.sftp().await.unwrap();
+
+    let mut file = sftp.create("/r1.cfg").await.unwrap();
+    file.write_all(b"hostname r1-new\n").await.unwrap();
+    file.close().await.unwrap();
+    let mut file = sftp.create("/r2.cfg").await.unwrap();
+    file.write_all(b"hostname r2\n").await.unwrap();
+    file.close().await.unwrap();
+
+    assert_eq!(
+        fs::read(folder.served.join("r1.cfg")).unwrap(),
+        b"hostname r1\n"
+    );
+    assert_eq!(
+        fs::read(folder.served.join("r1 (2).cfg")).unwrap(),
+        b"hostname r1-new\n"
+    );
+    assert_eq!(
+        fs::read(folder.served.join("r2.cfg")).unwrap(),
+        b"hostname r2\n"
+    );
+    assert_eq!(names_in(&folder.served), ["r1 (2).cfg", "r1.cfg", "r2.cfg"]);
+    assert_eq!(
+        settled(&server, SftpOperation::Upload, "/r1.cfg").await,
+        SftpOutcome::Received {
+            bytes: 16,
+            saved_as: "r1 (2).cfg".into()
+        }
+    );
+    let status = server.status();
+    assert_eq!((status.uploaded_files, status.uploaded_bytes), (2, 28));
+
+    // A file is never changed in place, added to or read back.
+    let mut flags = russh_sftp::protocol::OpenFlags::WRITE;
+    assert!(sftp.open_with_flags("/r1.cfg", flags).await.is_err());
+    flags |= russh_sftp::protocol::OpenFlags::APPEND | russh_sftp::protocol::OpenFlags::CREATE;
+    assert!(sftp.open_with_flags("/r1.cfg", flags).await.is_err());
+    assert_eq!(names_in(&folder.served), ["r1 (2).cfg", "r1.cfg", "r2.cfg"]);
+}
+
+#[tokio::test]
+async fn an_upload_over_the_size_cap_is_refused_and_removed() {
+    let folder = folder();
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    options.max_upload = 1000;
+    let server = start(options).await;
+    let device = device(&server).await;
+    let sftp = device.sftp().await.unwrap();
+
+    let mut file = sftp.create("/big.bin").await.unwrap();
+    let written = async {
+        file.write_all(&[1u8; 3000]).await?;
+        file.close().await
+    }
+    .await;
+    assert!(written.is_err());
+    assert!(matches!(
+        settled(&server, SftpOperation::Upload, "/big.bin").await,
+        SftpOutcome::Failed { .. }
+    ));
+    assert!(names_in(&folder.served).is_empty());
+    assert_eq!(server.status().uploaded_files, 0);
+}
+
+#[tokio::test]
+async fn only_sftp_is_served() {
+    let folder = folder();
+    let server = start(options(&folder, Peers::Any)).await;
+    let device = device(&server).await;
+
+    assert!(!device.shell().await);
+    assert!(!device.exec("scp -f /r1.cfg").await);
+    assert!(!device.agent_forwarding().await);
+    assert!(!device.forward("127.0.0.1", 22).await);
+    assert!(!device.remote_forward().await);
+    // The connection still serves SFTP.
+    assert!(device.sftp().await.is_ok());
+
+    let refusals: Vec<String> = server
+        .status()
+        .log
+        .iter()
+        .filter(|entry| entry.operation == SftpOperation::Other)
+        .map(|entry| entry.file.clone())
+        .collect();
+    assert!(refusals.contains(&"a shell".to_string()), "{refusals:?}");
+    assert!(refusals.contains(&"the command scp -f /r1.cfg".to_string()));
+    assert!(refusals.contains(&"port forwarding to 127.0.0.1:22".to_string()));
+}
+
+#[tokio::test]
+async fn an_address_not_allowed_is_closed_unanswered() {
+    let folder = folder();
+    let other: IpAddr = "192.0.2.1".parse().unwrap();
+    let server = start(options(&folder, Peers::Only(vec![other]))).await;
+
+    assert!(matches!(
+        SftpDevice::connect(server.address()).await,
+        Err(Unreached::Closed(_))
+    ));
+    let status = server.status();
+    assert_eq!(status.peers, Some(vec![other]));
+    assert_eq!(status.not_allowed, 1);
+    assert!(refused(&last_for(&status, SftpOperation::Connect, "")).contains("not allowed"));
+}
+
+/// Opens `target` in `manager` and waits until it has connected.
+async fn connected(manager: &SessionManager, target: SessionTarget) -> (SessionId, SessionEvents) {
+    let (id, mut events) = manager.open(target, TerminalSize { cols: 80, rows: 24 });
+    assert_eq!(
+        support::next_state(&mut events).await,
+        SessionState::Connecting
+    );
+    assert_eq!(
+        support::next_state(&mut events).await,
+        SessionState::Connected
+    );
+    (id, events)
+}
+
+/// Limited to the open sessions, it answers the address a session's socket
+/// is connected to (#352), from the moment it connects until it closes.
+#[tokio::test]
+async fn limited_to_the_open_sessions_it_answers_their_devices_only() {
+    let folder = folder();
+    fs::write(folder.served.join("image.bin"), b"image").unwrap();
+    let manager = support::manager();
+    let server = start(options(
+        &folder,
+        Peers::OpenSessions {
+            sessions: manager.clone(),
+            also: Vec::new(),
+        },
+    ))
+    .await;
+    assert!(server.status().peers_follow_sessions);
+    assert!(matches!(
+        SftpDevice::connect(server.address()).await,
+        Err(Unreached::Closed(_))
+    ));
+
+    let telnet = TestTelnetServer::start().await;
+    let (id, _events) = connected(&manager, SessionTarget::Telnet(telnet.target())).await;
+    let device = device(&server).await;
+    let sftp = device.sftp().await.unwrap();
+    assert_eq!(sftp.read("/image.bin").await.unwrap(), b"image");
+
+    manager.close(id).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while server.status().peers != Some(vec![]) {
+        assert!(
+            Instant::now() < until,
+            "the closed session's address is still allowed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(matches!(
+        SftpDevice::connect(server.address()).await,
+        Err(Unreached::Closed(_))
+    ));
+}
+
+#[tokio::test]
+async fn the_time_limit_stops_it_and_closes_its_connections() {
+    let folder = folder();
+    let mut options = options(&folder, Peers::Any);
+    options.time_limit = Duration::from_secs(3);
+    let server = start(options).await;
+    let address = server.address();
+    let status = server.status();
+    assert_eq!(status.stops_at - status.started_at, 3000);
+    let device = device(&server).await;
+
+    tokio::time::timeout(Duration::from_secs(10), server.stopped())
+        .await
+        .expect("still listening after its time limit");
+
+    assert!(!server.listening());
+    assert_eq!(server.status().ended, Some(ServerEnd::TimeUp));
+    assert!(device.closed_within(Duration::from_secs(5)).await);
+    assert_eq!(server.status().connections, 0);
+    assert!(matches!(
+        SftpDevice::connect(address).await,
+        Err(Unreached::Refused)
+    ));
+    std::net::TcpListener::bind(address).expect("the port is still held");
+}
+
+#[tokio::test]
+async fn a_longer_time_limit_than_allowed_is_cut() {
+    let folder = folder();
+    let mut options = options(&folder, Peers::Any);
+    options.time_limit = Duration::from_secs(24 * 60 * 60);
+    let server = start(options).await;
+    let status = server.status();
+    assert_eq!(
+        Duration::from_millis(status.stops_at - status.started_at),
+        MAX_TIME_LIMIT
+    );
+}
+
+#[tokio::test]
+async fn stopping_closes_the_connections_and_removes_the_uploads_going_on() {
+    let folder = folder();
+    fs::write(folder.served.join("image.bin"), vec![3u8; 100_000]).unwrap();
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    let server = start(options).await;
+    let device = device(&server).await;
+    let sftp = device.sftp().await.unwrap();
+    let mut upload = sftp.create("/half.bin").await.unwrap();
+    upload.write_all(&[1u8; 5000]).await.unwrap();
+    upload.flush().await.unwrap();
+    let mut fetch = sftp.open("/image.bin").await.unwrap();
+    let mut start = [0u8; 10];
+    fetch.read_exact(&mut start).await.unwrap();
+    assert!(names_in(&folder.served).contains(&"half.bin.enodix-partial".to_string()));
+
+    tokio::time::timeout(Duration::from_secs(10), server.stop())
+        .await
+        .expect("the stop did not end");
+
+    assert!(device.closed_within(Duration::from_secs(5)).await);
+    let status = server.status();
+    assert_eq!(status.ended, Some(ServerEnd::Stopped));
+    assert_eq!(status.connections, 0);
+    assert_eq!(names_in(&folder.served), ["image.bin"]);
+    assert!(matches!(
+        settled(&server, SftpOperation::Upload, "/half.bin").await,
+        SftpOutcome::Failed { .. }
+    ));
+    assert!(matches!(
+        SftpDevice::connect(status.address).await,
+        Err(Unreached::Refused)
+    ));
+}
+
+#[tokio::test]
+async fn each_start_has_its_own_login_and_host_keys() {
+    let folder = folder();
+    let first = start(options(&folder, Peers::Any)).await;
+    let second = start(options(&folder, Peers::Any)).await;
+    let (first, second) = (first.status(), second.status());
+    assert_ne!(first.username, second.username);
+    assert_ne!(first.password, second.password);
+    for key in &first.host_keys {
+        assert!(!second
+            .host_keys
+            .iter()
+            .any(|other| other.fingerprint == key.fingerprint));
+    }
+}
+
+#[tokio::test]
+async fn a_server_cannot_start_on_a_missing_folder_or_a_taken_port() {
+    let folder = folder();
+    let missing = SftpServer::start(SftpOptions::new(
+        folder.served.join("missing"),
+        LOOPBACK.parse().unwrap(),
+        Peers::Any,
+    ))
+    .await;
+    assert!(matches!(missing, Err(SftpStartError::Folder(_))));
+
+    let first = start(options(&folder, Peers::Any)).await;
+    let taken = SftpServer::start(SftpOptions::new(
+        &folder.served,
+        first.address(),
+        Peers::Any,
+    ))
+    .await;
+    match taken {
+        Err(SftpStartError::Listen { reason, .. }) => {
+            assert!(reason.contains("in use"), "{reason}")
+        }
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("a second server listens on the same port"),
+    }
+}

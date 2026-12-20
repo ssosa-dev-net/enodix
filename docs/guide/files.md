@@ -639,6 +639,60 @@ changes no line ends. Block size (up to 8192 bytes), transfer size and
 timeout options are answered (RFC 2347 to 2349; a timeout of at most 10
 seconds).
 
+## An SFTP server for devices that fetch files
+
+A device that can copy over SFTP (`copy sftp: flash:` on IOS-XE,
+`file copy sftp://...` on Junos, `copy sftp:` on NX-OS) can fetch a file
+from the app the same way, encrypted and with a login. **SFTP server** in
+the palette (Ctrl+K) opens its panel. Its **Folder**, **Address**,
+**Minutes**, **Answer any address** and **Also answer these addresses**
+work as the TFTP server's (above); its **Port** is 22, SSH's own, unless
+you change it (choose another if this computer runs an SSH server; on
+Linux a port above 1023).
+
+Once it listens, the panel shows:
+
+- **User name** and **Password**: made for this start, shown only here
+  while it runs, never stored. Type them on the device, for example
+  `copy sftp://user@192.0.2.10/c2900.bin flash:` (the device asks for the
+  password). The next start makes others.
+- The server's **host keys** (Ed25519, ECDSA and RSA), with their SHA-256
+  fingerprints, also made for this start. Compare the one the device
+  shows. As they change at each start, a device that remembers host keys
+  warns the next time: that is expected; compare again.
+- An example of the address to give the device, whom it answers and when
+  it stops.
+
+**Let devices send new files** is off by default, so it is read only. On,
+a device can create a file in the folder (or a folder in it that exists),
+with the TFTP server's rules: never replacing a file (`name (2).ext`),
+64 MB each, 1 GB and 200 files in all, written as
+`<name>.enodix-partial` until whole. It can never rename, remove or change
+a file, nor make a folder.
+
+While it listens, the status line shows **SFTP address:port · n min** with
+**Stop**, in every window. The panel's log shows every connection refused,
+login, fetch, upload, listing and refused request, with the address it
+came from and what came of it. Stop closes every connection at once.
+
+What a device cannot do:
+
+- Anything but SFTP: a shell, a command (so `scp`), a port forward or
+  agent forwarding is refused and logged.
+- Log in with a key, or guess: a wrong login waits a second, a
+  connection gets 3 tries, and an address that fails 10 times is refused
+  until the server stops.
+- Leave the folder: `/` is the folder, and `..`, a drive, a network path,
+  a stream, a link or junction or a device name is refused, as with TFTP.
+  A listing shows plain files and folders only, 5000 at most.
+- Keep the server busy: 8 connections at once and 4 from one address; an
+  address that connects more than 20 times in a minute is closed at once.
+  A connection that does not log in within 30 seconds, or is silent for
+  5 minutes, is closed.
+
+A device that only speaks legacy SSH algorithms (SHA-1 key exchange, CBC
+ciphers, as old IOS releases) cannot connect: use the TFTP server for it.
+
 ## Where files belong
 
 Each platform definition can name the folder where files belong on that
@@ -662,8 +716,8 @@ Which device platforms and versions this was tried on is in the
 
 - The Files tab and file jobs listen on nothing. No file server is
   started for them; every file moves over an SSH connection the app opens
-  to the device. The TFTP server (above) is the one exception, and only
-  while you run it.
+  to the device. The TFTP and SFTP servers (above) are the one exception,
+  and only while you run them.
 - Every file connection is one you started: opening a Files tab, sending
   or fetching a file in it, or starting a file job. Nothing connects in
   the background, and a tab that is closed has no connection.
@@ -673,7 +727,7 @@ Which device platforms and versions this was tried on is in the
   `<>:"|?*`, a character that shows as nothing or turns the text around
   (U+202E can make `cfg.exe` read as `exe.gfc`), a leading blank or a
   trailing dot or blank is refused: rename it on the device first. The
-  TFTP server and the ZMODEM and YMODEM receives of a terminal
+  TFTP and SFTP servers and the ZMODEM and YMODEM receives of a terminal
   ([Files over the console line](sessions.md#files-over-the-console-line)) use
   the same rule.
 - A downloaded file is a plain file where you put it, as readable as any

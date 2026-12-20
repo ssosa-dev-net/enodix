@@ -1,17 +1,26 @@
 //! Temporary servers for devices that can only fetch files (#137): a TFTP
-//! server ([`tftp`]) that serves one folder, on one address, for a limited
-//! time. FTP and SFTP are to follow.
+//! server ([`tftp`]) and an SFTP server ([`sftp`]), each serving one
+//! folder, on one address, for a limited time. FTP is to follow.
 //!
 //! These are the app's only ports reachable from the network, so each is
 //! off until the user starts it, by hand: nothing in a workspace file or a
 //! job can start one (no setting or job kind names them). The device side
-//! is taken as hostile: the server answers only the addresses it is told
-//! to ([`Peers`]), never hands out or writes a file outside its folder,
-//! and bounds what a device can make it hold (transfers at once, requests
-//! per address, the size of an upload, the lines of its log).
+//! is taken as hostile: a server answers only the addresses it is told
+//! to ([`Peers`]), never hands out or writes a file outside its folder
+//! (`names`), and bounds what a device can make it hold (transfers or
+//! connections at once, requests per address, the size of an upload, the
+//! lines of its log).
+//!
+//! What they share is here: whom they answer ([`Peers`]), their time limit
+//! and stop (`life`), the uploads' totals (`quota`), the rates (`rates`),
+//! the addresses offered (`addresses`) and the defaults below.
 
 mod addresses;
+mod life;
 pub(crate) mod names;
+mod quota;
+mod rates;
+pub mod sftp;
 pub mod tftp;
 
 use std::collections::BTreeSet;
@@ -21,7 +30,40 @@ use std::time::Duration;
 
 use crate::session::SessionManager;
 
-pub use addresses::{address_facing, machine_addresses, LocalAddress};
+pub use addresses::{
+    address_facing, machine_addresses, offer_addresses, AddressOffer, LocalAddress, OfferedAddress,
+};
+pub use life::{ServerEnd, ServerWatch, CLOCK_JUMP};
+
+/// How long a server listens when the user does not say.
+pub const DEFAULT_TIME_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// The longest a server may listen; a longer limit is cut to this.
+pub const MAX_TIME_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// The largest upload taken when the user does not say.
+pub const DEFAULT_MAX_UPLOAD: u64 = 64 * 1024 * 1024;
+
+/// The largest upload that can be allowed at all.
+pub const MAX_UPLOAD: u64 = 1024 * 1024 * 1024;
+
+/// All the uploads of one server may add up to this many bytes, unless
+/// the user says otherwise.
+pub const DEFAULT_MAX_TOTAL_UPLOAD: u64 = 1024 * 1024 * 1024;
+
+/// And to this many files.
+pub const DEFAULT_MAX_UPLOAD_FILES: u32 = 200;
+
+/// The room kept free on the disk beside an upload's size: an upload is
+/// refused before its file is made if the disk has less than its size
+/// (announced, or the largest allowed) and this.
+pub const FREE_SPACE_MARGIN: u64 = 16 * 1024 * 1024;
+
+/// The most partial uploads of an earlier run listed at start.
+pub const MAX_PARTIALS_LISTED: usize = 20;
+
+/// The lines a server's log keeps: the oldest go first.
+pub const MAX_LOG: usize = 500;
 
 /// Which addresses a server answers.
 #[derive(Clone)]
@@ -131,4 +173,75 @@ impl AllowedPeers {
 /// An IPv4 address written as IPv6 (`::ffff:192.0.2.1`) as plain IPv4.
 pub(crate) fn canonical(address: IpAddr) -> IpAddr {
     address.to_canonical()
+}
+
+/// The addresses the user typed, each an IP address (`[::1]` too); no
+/// name: nothing is looked up (#352).
+pub fn typed_addresses(typed: &[String]) -> Result<Vec<IpAddr>, String> {
+    typed
+        .iter()
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            text.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .map_err(|_| format!("{text} is not an IP address"))
+        })
+        .collect()
+}
+
+/// A server's socket, bound to `address`: on Windows with
+/// `SO_EXCLUSIVEADDRUSE`, so that no other program can bind the same
+/// address and port beside it (with `SO_REUSEADDR`) and take its requests
+/// or connections.
+pub(crate) fn bind_exclusive(
+    address: std::net::SocketAddr,
+    kind: socket2::Type,
+) -> std::io::Result<socket2::Socket> {
+    use socket2::{Domain, Socket};
+
+    let socket = Socket::new(Domain::for_address(address), kind, None)?;
+    #[cfg(windows)]
+    crate::session::exclusive_address_use(&socket)?;
+    socket.bind(&address.into())?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+/// Why `port` could not be listened on, in words; `server` names what
+/// else may hold it (`another TFTP server?`).
+pub(crate) fn listen_reason(error: &std::io::Error, port: u16, server: &str) -> String {
+    match error.kind() {
+        std::io::ErrorKind::AddrInUse => {
+            format!("port {port} is in use by another program ({server})")
+        }
+        std::io::ErrorKind::AddrNotAvailable => {
+            "that address is not one of this computer's".to_string()
+        }
+        std::io::ErrorKind::PermissionDenied if port < 1024 => format!(
+            "port {port} needs privileges on this system: choose a port above 1023, or let the program bind low ports"
+        ),
+        _ => error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_addresses_are_ip_addresses_only() {
+        let typed = |list: &[&str]| {
+            typed_addresses(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            typed(&[" 192.0.2.1 ", "", "[2001:db8::1]"]),
+            Ok(vec![
+                "192.0.2.1".parse().unwrap(),
+                "2001:db8::1".parse().unwrap()
+            ])
+        );
+        assert!(typed(&["router1"]).unwrap_err().contains("router1"));
+    }
 }
