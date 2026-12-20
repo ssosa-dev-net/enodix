@@ -7,6 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use enodix_core::app_state::resolved_path;
 use serde_json::{json, Value};
 
 use super::app::TestApp;
@@ -117,7 +118,9 @@ fn a_schedule_is_set_with_the_plan_shown_listed_and_removed_with_its_job() {
     assert_eq!(set["name"], "Nightly");
     assert_eq!(set["whenText"], "every day at 02:00");
     assert!(set["nextDue"]["clock"].as_str().unwrap().ends_with("02:00"));
-    assert_eq!(set["workspace"], json!(root));
+    // As the shell names it: resolved (a short 8.3 temporary folder, on CI,
+    // becomes its long name).
+    assert_eq!(set["workspace"], json!(resolved_path(&root)));
     // Written where a test run keeps its tasks, never registered.
     let tasks = app.data_folder().join("smoke-scheduled-tasks");
     assert!(fs::read_dir(&tasks).unwrap().any(|entry| entry
