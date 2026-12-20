@@ -5785,6 +5785,11 @@ fn session_input_now(
             answer = LineAnswer::Refused { reason };
         }
     }
+    // An Enter, ^U or ^C of the user's own ends what a script typed on
+    // those lines without Enter (#161).
+    if !matches!(origin, InputOrigin::Reply | InputOrigin::Script) {
+        scripts.user_wrote(&targets, &data);
+    }
     if recorded {
         recordings.input(SessionId(id), origin, &data);
     }

@@ -722,9 +722,10 @@ async fn a_guarded_command_split_across_sends_is_still_guarded() {
         assert!(shown.contains("reload"), "{shown}");
         assert!(lab.scripts.answer_question(question.id, false, &[]));
         assert!(refusal(task.await.unwrap()).contains("said no"));
-        // The user's own key clears the line the script left, as the
-        // device's line is the user's again: granted again afresh.
+        // The user takes the session back and clears the line the script
+        // left (^U), then grants it again.
         lab.scripts.user_input(vec![r1], InputOrigin::Typed);
+        lab.scripts.user_wrote(&[r1], b"\x15");
         lab.granted(&run, &["r1"]).await;
     }
 }
@@ -1055,4 +1056,85 @@ async fn a_question_says_when_the_run_asking_started() {
     assert!(question.run_started_ms <= question.at_ms);
     lab.scripts.answer_question(question.id, true, &[r1]);
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn two_sends_at_once_never_split_a_command_from_its_enter() {
+    let mut lab = Lab::new();
+    let (r1, shown) = lab.open("r1", Some(Environment::Lab)).await;
+    let (_grant, run) = lab.run();
+    lab.granted(&run, &["r1"]).await;
+    // While the Enter's send is being planned (its line read as empty), a
+    // second send types `reload` without Enter.
+    let other: Arc<Mutex<Option<tokio::task::JoinHandle<Result<_, ScriptError>>>>> = Arc::default();
+    let (scripts, typing, kept) = (lab.scripts.clone(), run.clone(), other.clone());
+    let runtime = tokio::runtime::Handle::current();
+    lab.on_look(0, move || {
+        let task = runtime.spawn(async move { scripts.send(&typing, r1, "reload", false).await });
+        *kept.lock().unwrap() = Some(task);
+        std::thread::sleep(Duration::from_millis(1000));
+    });
+    let scripts = lab.scripts.clone();
+    let sending = run.clone();
+    let enter = tokio::spawn(async move { scripts.send(&sending, r1, "", true).await });
+    if let Some(question) = asked(&mut lab, &enter).await {
+        // Asked about: it must show the command it runs.
+        let ScriptAsk::Send { shown, .. } = &question.ask else {
+            panic!("{question:?}");
+        };
+        assert!(shown.contains("reload"), "{shown}");
+        lab.scripts.answer_question(question.id, false, &[]);
+    }
+    let _ = enter.await.unwrap();
+    let typed = other
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the second send started");
+    let _ = typed.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !shown.text().contains("reload\r\n"),
+        "reload ran unasked: {:?}",
+        shown.text()
+    );
+}
+
+#[tokio::test]
+async fn a_line_left_without_its_enter_is_still_seen_by_the_next_grant() {
+    let mut lab = Lab::new();
+    let (r1, _) = lab.open("r1", Some(Environment::Lab)).await;
+    let (grant, run) = lab.run();
+    lab.granted(&run, &["r1"]).await;
+    lab.scripts.send(&run, r1, "reload", false).await.unwrap();
+    // Taken back, and the run ends: nothing cleared the device's line.
+    assert!(lab.scripts.revoke(run.id(), Some(r1)));
+    drop(grant);
+    let (_grant, later) = lab.run();
+    lab.granted(&later, &["r1"]).await;
+    let scripts = lab.scripts.clone();
+    let sending = later.clone();
+    let task = tokio::spawn(async move { scripts.send(&sending, r1, "", true).await });
+    let question = asked(&mut lab, &task)
+        .await
+        .expect("the Enter asks as the line it ends would");
+    let ScriptAsk::Send {
+        guarded,
+        shown,
+        continued,
+        ..
+    } = &question.ask
+    else {
+        panic!("{question:?}");
+    };
+    assert_eq!(guarded.len(), 1, "{guarded:?}");
+    assert!(shown.contains("reload"), "{shown}");
+    assert!(continued);
+    lab.scripts.answer_question(question.id, false, &[]);
+    assert!(refusal(task.await.unwrap()).contains("said no"));
+
+    // Once the user's own Enter went to the session, the line is theirs.
+    lab.scripts.user_wrote(&[r1], b"\r");
+    lab.scripts.send(&later, r1, "", true).await.unwrap();
+    assert!(lab.questions.try_recv().is_err(), "nobody was asked");
 }

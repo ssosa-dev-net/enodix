@@ -34,8 +34,10 @@
 //!   the first goes to a production host; there every send asks, with its
 //!   Enter or without), the user's paste preferences, characters the
 //!   session's encoding cannot hold. The guard and the question look at the
-//!   whole line the device will run: what the script sent on it before
-//!   without Enter, then this. Control characters are refused outright, as
+//!   whole line the device will run: what scripts typed on it before
+//!   without Enter (under this grant or an earlier one, until an Enter or
+//!   the user's Enter, ^U or ^C), then this; a hold's sends go one at a
+//!   time. Control characters are refused outright, as
 //!   in a snippet's steps (#342): never stripped, never asked about. A line
 //!   is checked and written under the lock that the user's input and a
 //!   take-back end the hold under: none goes after either.
@@ -433,11 +435,13 @@ impl Reader {
                 cut += 1;
             }
             self.done.drain(..cut);
+            // Only what was unread moving makes an expect look afresh:
+            // a session at the limit drains on every push.
             if self.from < cut {
                 self.dropped = true;
+                self.moves += 1;
             }
             self.from = self.from.saturating_sub(cut);
-            self.moves += 1;
         }
     }
 
@@ -537,10 +541,10 @@ struct Held {
     /// Raised once it has ended.
     stop: watch::Sender<bool>,
     reader: Arc<Mutex<Reader>>,
-    /// What the script sent on the device's line since its last line
-    /// break, in this hold: the guard and the questions look at it with
-    /// what the script sends next.
-    open_line: String,
+    /// Held by a send from reading the device's line to its last write:
+    /// sends on one hold go one at a time, so none plans over a line
+    /// another is changing.
+    sending: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Held {
@@ -586,6 +590,12 @@ struct State {
     /// The paste that took each session back from a script, and the
     /// script's job: none of its other lines reaches that session either.
     pastes: HashMap<SessionId, (u64, String)>,
+    /// What scripts typed on each session's line since a line break, and
+    /// the connection it was typed on: kept beyond the hold (a take-back
+    /// sends nothing that clears it), for the next grant's guard and
+    /// questions; cleared by a script's Enter or the user's
+    /// ([`ScriptSessions::user_wrote`]).
+    open_lines: HashMap<SessionId, (Option<u64>, String)>,
     questions: Vec<Waiting>,
     next_question: u64,
     timeout: Duration,
@@ -655,6 +665,7 @@ impl ScriptSessions {
                     runs: HashMap::new(),
                     ended: HashSet::new(),
                     pastes: HashMap::new(),
+                    open_lines: HashMap::new(),
                     questions: Vec::new(),
                     next_question: 1,
                     timeout: SCRIPT_QUESTION_TIMEOUT,
@@ -931,6 +942,24 @@ impl ScriptSessions {
         UserInput {
             targets: kept,
             withheld,
+        }
+    }
+
+    /// The user's own input `data` went to `targets` (as
+    /// [`Self::user_input_of`] let it): a line break, ^U or ^C in it ends
+    /// or clears the device's line, so what a script typed on it before
+    /// without Enter is no longer there. Anything else leaves it counted
+    /// (the guard and the question keep showing it).
+    pub fn user_wrote(&self, targets: &[SessionId], data: &[u8]) {
+        if !data
+            .iter()
+            .any(|byte| matches!(byte, b'\r' | b'\n' | 0x15 | 0x03))
+        {
+            return;
+        }
+        let mut state = self.state();
+        for target in targets {
+            state.open_lines.remove(target);
         }
     }
 
@@ -1223,7 +1252,7 @@ impl ScriptSessions {
                 ended: None,
                 stop,
                 reader: Arc::new(Mutex::new(Reader::new(watch))),
-                open_line: String::new(),
+                sending: Arc::default(),
             };
             {
                 let mut state = self.state();
@@ -1343,6 +1372,16 @@ impl ScriptSessions {
         enter: bool,
     ) -> Result<Sent, ScriptError> {
         let (name, _, mut stop) = self.held(run, session)?;
+        // One send at a time on a hold, from reading the device's line to
+        // its last write.
+        let sending = self
+            .sending(run, session)
+            .ok_or(ScriptError::NotGranted(session.0))?;
+        let _sending = tokio::select! {
+            biased;
+            _ = stop.changed() => return Err(self.ended_error(run, session)),
+            guard = sending.lock_owned() => guard,
+        };
         if text.len() > MAX_SEND_BYTES {
             return Err(ScriptError::TooLong);
         }
@@ -1517,14 +1556,33 @@ impl ScriptSessions {
         Ok(Sent { lines: sent })
     }
 
-    /// What the script sent on `session`'s line since its last line break.
+    /// What scripts typed on `session`'s line, on the connection `run`
+    /// holds it on, since its last line break.
     fn open_line(&self, run: &ScriptRun, session: SessionId) -> String {
+        let state = self.state();
+        let Some(connection) = state
+            .runs
+            .get(&run.id)
+            .and_then(|held| held.sessions.get(&session))
+            .map(|held| held.connection)
+        else {
+            return String::new();
+        };
+        state
+            .open_lines
+            .get(&session)
+            .filter(|(typed_on, _)| *typed_on == connection)
+            .map(|(_, line)| line.clone())
+            .unwrap_or_default()
+    }
+
+    /// The lock a send on `run`'s hold of `session` takes.
+    fn sending(&self, run: &ScriptRun, session: SessionId) -> Option<Arc<tokio::sync::Mutex<()>>> {
         self.state()
             .runs
             .get(&run.id)
             .and_then(|held| held.sessions.get(&session))
-            .map(|held| held.open_line.clone())
-            .unwrap_or_default()
+            .map(|held| held.sending.clone())
     }
 
     /// Writes one planned line (`data`, as the device gets it) of the plan
@@ -1544,13 +1602,23 @@ impl ScriptSessions {
         let mut ended = Vec::new();
         let written = {
             let mut state = self.state();
-            let held = state
-                .runs
+            let State {
+                runs, open_lines, ..
+            } = &mut *state;
+            let held = runs
                 .get_mut(&run.id)
                 .and_then(|held| held.sessions.get_mut(&session))
                 .filter(|held| held.ended.is_none());
             match held {
                 None => Err(Unwritten::Ended),
+                // Another connection than the one granted (a reconnect the
+                // hold's own watch has not ended yet): never its line.
+                Some(held) if manager.connection(session) != held.connection => {
+                    if end(held, RECONNECTED) {
+                        ended.push((session, run.job.clone(), RECONNECTED.to_string()));
+                    }
+                    Err(Unwritten::Cut(RECONNECTED.into()))
+                }
                 Some(held) if manager.step_run_sessions().contains(session) => {
                     if end(held, STEPS_STARTED) {
                         ended.push((session, run.job.clone(), STEPS_STARTED.to_string()));
@@ -1573,9 +1641,15 @@ impl ScriptSessions {
                             let fanout = manager.write_to_sessions(&[session], data.as_bytes());
                             if fanout.written.contains(&session) {
                                 if data.ends_with('\r') {
-                                    held.open_line.clear();
+                                    open_lines.remove(&session);
                                 } else {
-                                    held.open_line.push_str(line);
+                                    let open = open_lines
+                                        .entry(session)
+                                        .or_insert_with(|| (held.connection, String::new()));
+                                    if open.0 != held.connection {
+                                        *open = (held.connection, String::new());
+                                    }
+                                    open.1.push_str(line);
                                 }
                                 Ok(())
                             } else if fanout.full.contains(&session) {
