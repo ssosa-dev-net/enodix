@@ -3,6 +3,7 @@
 // edits. Every edit is made by the core, which writes the files and returns
 // the reloaded workspace.
 
+import { schedulesChanged } from "./scheduleNotice.svelte";
 import { untrack } from "svelte";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
@@ -216,13 +217,15 @@ export function renameJob(job: SavedJob) {
     confirm: "Rename",
     onconfirm: (values) =>
       inDialog(async () => {
-        apply(
-          await api.saveJob(job.name, {
-            name: values.name,
-            step: job.step,
-            target: job.target,
-            settings: job.settings ?? {},
-          }),
+        schedulesChanged(
+          apply(
+            await api.saveJob(job.name, {
+              name: values.name,
+              step: job.step,
+              target: job.target,
+              settings: job.settings ?? {},
+            }),
+          ),
         );
       }),
   };
@@ -232,13 +235,13 @@ export function renameJob(job: SavedJob) {
 export function removeJob(name: string) {
   inventory.dialog = {
     title: "Delete saved job",
-    message: `Delete the saved job ${name} from the workspace? Its past runs stay.`,
+    message: `Delete the saved job ${name} from the workspace? Its past runs stay; its schedules on this computer are removed.`,
     fields: [],
     confirm: "Delete",
     danger: true,
     onconfirm: () =>
       inDialog(async () => {
-        apply(await api.deleteJob(name));
+        schedulesChanged(apply(await api.deleteJob(name)));
       }),
   };
 }

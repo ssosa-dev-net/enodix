@@ -7,5 +7,4 @@ For contributors
   scheduled run. A schedule that cannot be used (a week with no days, an
   hour count out of range, a name the binary would not take) gets neither
   scheduler anything, and `enodix-cli`'s `--scheduled` checks a name by
-  the same rule. Nothing uses it yet: it waits for where schedules are kept
-  [329].
+  the same rule [329].

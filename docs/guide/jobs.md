@@ -328,6 +328,76 @@ or shows it.
 
 A config backup and a file send cannot be saved as jobs.
 
+## Schedules
+
+A saved job or a config backup can run by itself: every day at a time, on
+some days of the week at a time, or every few hours from a time of day.
+**Schedules** in the **Jobs** view lists the open workspace's, each with
+what it runs, when it is next due and how its last run went (click that to
+open the run).
+
+**New…** asks for a name, what it runs (a saved job, or the config backup),
+on which hosts (the job's own or every host, a folder, or a saved filter)
+and when. **Review the plan** then shows what each run will do, as
+`enodix-cli` will plan it: the hosts that run, the ones left out and why,
+and hosts whose key is not trusted yet (a scheduled run never trusts a
+key: connect once from a terminal first). Production hosts and the lines
+the command guard asks about are left out unless you tick **Run on
+production hosts too** or **Send the lines the command guard asks about**;
+ticking one shows the plan again. **Set schedule** keeps the plan you saw:
+each run checks that its plan is still that one, and when the job, its
+hosts or how they are reached change, it runs nothing and is listed as
+**not run**, with "The plan changed: review it again" beside the schedule.
+**Review…** shows the plan again and sets it.
+
+How the app runs it:
+
+- On Windows, a task in Task Scheduler, in the folder named after the app.
+  It runs as you, only while you are logged on, and stores no password, so
+  it reads your saved logins from Windows Credential Manager. It starts the
+  app's program, which opens no window, and that starts `enodix-cli` with
+  no console window, so nothing shows on screen.
+- On Linux, a systemd user timer and service (`enodix-schedule-<id>` in
+  `~/.config/systemd/user`). It reads your saved logins from the Secret
+  Service, which answers only while you are logged in.
+- A scheduled run never uses the vault or the open app's logins: with the
+  vault on, each run is kept as **not run** (the Schedules list says so
+  when you set one). Keep the logins a schedule needs in the system
+  keychain.
+- Schedules are kept on this computer, in the app's data folder, by the
+  workspace's id: never in the workspace, so a colleague's copy of it
+  never runs anything on their computer.
+- A schedule runs the folder it was set in. Copies of a workspace (another
+  clone, a colleague's copy) share its id: opened from another copy, the
+  Schedules list shows such a schedule as running that copy, in its
+  folder, and changes nothing; change it from there, or remove it. When
+  that folder can't be found (gone, or out of reach now: a network drive
+  offline, say) or holds another workspace (you moved the workspace), the
+  list says so: its runs fail until the folder is back, and **Run it
+  here** moves the schedule to the folder open now. That is refused when
+  what the schedule runs is not in the copy open now (its saved job was
+  renamed or deleted, say): remove the schedule and set it again.
+- Deleting a saved job removes its schedules in that folder; renaming it
+  takes them along. Taking a workspace off the list of workspaces removes
+  the schedules of its folder. A schedule's run is kept with the other
+  runs, naming its schedule.
+- When the app starts it checks the registered tasks: a schedule whose
+  task is gone (removed in Task Scheduler, say) is registered again, one
+  that differs (the app was installed elsewhere) is registered as it is
+  now, and a task the app registered that no schedule has any more is
+  removed. The Schedules list says what it did.
+- Uninstalling on Windows removes the tasks (the schedules stay with your
+  data, and a later install registers them again). On Linux run
+  `enodix-cli unregister-schedules --yes` before removing the package
+  ([enodix on Linux](linux.md#remove-it)).
+- The portable copy and the AppImage cannot set schedules (their folder
+  can move), and neither can the app on macOS yet.
+
+The times are this computer's clock. On the night the clock moves forward
+a time that does not exist (02:30, say) is shown as set, with "a time the
+clock skips": when it then runs is Task Scheduler's or systemd's choice.
+On the night it moves back, a time that happens twice runs once.
+
 ## Platform definitions
 
 A job needs to know how to talk to each kind of device: what its prompt looks
@@ -550,6 +620,9 @@ Two things to know about the folders:
 - Kept runs are not encrypted and are never pruned.
 - A saved job takes a snippet or a script, never a config backup, a file
   send or a file fetch.
+- A schedule runs a saved job that runs a snippet, or the config backup;
+  not a Python script. It runs only while you are logged on to this
+  computer, and a run missed then (the computer was off) is not made up.
 - A job runs a snippet's steps on each host but does not show which step
   each host is at while it runs: the result says where a host stopped.
 - While a snippet's steps run, a pager (`--More--`) is not answered: on a

@@ -422,6 +422,9 @@ async fn serve_connection<S: AsyncRead + AsyncWrite>(
 }
 
 #[cfg(windows)]
+pub(crate) use security::current_user_sid;
+
+#[cfg(windows)]
 mod security {
     //! A security descriptor that grants the current user everything
     //! and nobody else anything.
