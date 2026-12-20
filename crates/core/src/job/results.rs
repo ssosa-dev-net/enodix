@@ -93,7 +93,8 @@ pub struct StoredRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<String>,
     /// Why a scheduled run did not run at all (#329): nobody can unlock the
-    /// vault its logins are in, or its plan is no longer the one reviewed.
+    /// vault its logins are in, its plan is no longer the one reviewed, or
+    /// it could not be planned or started.
     /// Such a run has no hosts and ended when it started
     /// ([`RunStore::keep_not_run`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
