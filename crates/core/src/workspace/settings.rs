@@ -285,6 +285,13 @@ pub struct Settings {
     pub web_links: Vec<WebLink>,
     /// Port forwards set here, in file order; names are unique (#21).
     pub forwards: Vec<ForwardSetting>,
+    /// The names of the forwards set here that cannot be used, left out of
+    /// `forwards` when the file was read and named among the workspace's
+    /// problems (#126). Each still drops a forward of its name set further
+    /// up, so that name stays off for everything below until it is fixed.
+    /// Only ever read from a file: never written, never sent.
+    #[serde(skip)]
+    pub unusable_forwards: Vec<String>,
     /// The snippets pinned to the button bar here, by name, in order (#107).
     pub buttons: Vec<String>,
     pub serial: SerialSettings,
@@ -774,6 +781,12 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         }
     }
     for level in levels {
+        // A nearer forward that cannot be used is left out, and still
+        // shadows one of its name set further up (#126): the user meant to
+        // replace that one, never to fall back to it.
+        for name in &level.settings.unusable_forwards {
+            forwards.retain(|f| f.value.name != *name);
+        }
         for forward in &level.settings.forwards {
             forwards.retain(|f| f.value.name != forward.name);
             if !forward.is_off() {
@@ -919,7 +932,7 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
 /// workspace's problems name the forward.
 pub(super) fn settings_read(document: &Mapping) -> Result<(Settings, Vec<String>), String> {
     let mut dropped = Vec::new();
-    let forwards = read_forwards(document, &mut dropped)?;
+    let (forwards, unusable_forwards) = read_forwards(document, &mut dropped)?;
     let serial = match document.get(SERIAL) {
         None | Some(Value::Null) => SerialSettings::default(),
         Some(Value::Mapping(serial)) => serial_from_mapping(serial)?,
@@ -1006,6 +1019,7 @@ pub(super) fn settings_read(document: &Mapping) -> Result<(Settings, Vec<String>
         platform: detail_text(document, PLATFORM)?,
         web_links: read_web_links(document)?,
         forwards,
+        unusable_forwards,
         buttons: read_buttons(document)?,
         serial,
     })
@@ -1333,14 +1347,14 @@ fn read_buttons(document: &Mapping) -> Result<Vec<String>, String> {
     }
 }
 
-/// The forwards a document sets. One that cannot be used (an odd target
-/// host, a port out of range) is left out, never opened, and said in
-/// `dropped`; a `forwards` that is not a mapping of names to text is an
-/// error.
+/// The forwards a document sets, and the names of those that cannot be
+/// used. One that cannot be used (an odd target host, a port out of range)
+/// is left out, never opened, and said in `dropped`; a `forwards` that is
+/// not a mapping of names to text is an error.
 fn read_forwards(
     document: &Mapping,
     dropped: &mut Vec<String>,
-) -> Result<Vec<ForwardSetting>, String> {
+) -> Result<(Vec<ForwardSetting>, Vec<String>), String> {
     let error = || {
         format!(
             "`{FORWARDS}` must map forward names to forwards, such as `gui: L 8443:10.0.0.1:443` \
@@ -1348,25 +1362,29 @@ fn read_forwards(
         )
     };
     match document.get(FORWARDS) {
-        None | Some(Value::Null) => Ok(Vec::new()),
+        None | Some(Value::Null) => Ok((Vec::new(), Vec::new())),
         Some(Value::Mapping(forwards)) => {
             let mut read = Vec::new();
+            let mut unusable = Vec::new();
             for (name, forward) in forwards {
                 match (name, forward) {
                     (Value::String(name), Value::String(forward)) if !name.trim().is_empty() => {
                         let setting = ForwardSetting::new(name.trim(), forward.trim());
                         match setting.port_forward() {
-                            Some(Err(problem)) => dropped.push(format!(
-                                "forward `{}` is left out, never opened: {problem}",
-                                setting.name.escape_default()
-                            )),
+                            Some(Err(problem)) => {
+                                dropped.push(format!(
+                                    "forward `{}` is left out, never opened: {problem}",
+                                    setting.name.escape_default()
+                                ));
+                                unusable.push(setting.name);
+                            }
                             _ => read.push(setting),
                         }
                     }
                     _ => return Err(error()),
                 }
             }
-            Ok(read)
+            Ok((read, unusable))
         }
         Some(_) => Err(error()),
     }
@@ -1582,6 +1600,7 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
         anti_idle_send: edit.anti_idle_send.clone().filter(|text| !text.is_empty()),
         web_links,
         forwards,
+        unusable_forwards: Vec::new(),
         buttons: super::buttons::clean(&edit.buttons),
         serial: SerialSettings {
             port: normalize(edit.serial.port.as_deref()),
@@ -1833,16 +1852,48 @@ pub(super) fn apply_settings(
     }
 
     if edit.forwards != current.forwards {
-        if edit.forwards.is_empty() {
+        // A forward the file sets that cannot be used was left out when it
+        // was read (#126), so neither `current` nor the edit holds it: it
+        // stays in the file as written, still named among the problems,
+        // unless the edit sets a forward of its name.
+        let unusable = unusable_forwards(document)
+            .into_iter()
+            .filter(|(name, _)| !edit.forwards.iter().any(|f| f.name == *name));
+        let forwards: Mapping = edit
+            .forwards
+            .iter()
+            .map(|forward| {
+                (
+                    Value::from(forward.name.as_str()),
+                    Value::from(forward.forward.as_str()),
+                )
+            })
+            .chain(unusable.map(|(_, entry)| entry))
+            .collect();
+        if forwards.is_empty() {
             document.shift_remove(FORWARDS);
         } else {
-            let forwards = edit
-                .forwards
-                .into_iter()
-                .map(|forward| (forward.name.into(), forward.forward.into()))
-                .collect();
             set(document, FORWARDS, Value::Mapping(forwards));
         }
     }
     Ok(())
+}
+
+/// The forwards `document` sets that cannot be used ([`read_forwards`]
+/// leaves them out): each one's name, trimmed, and its entry as written.
+fn unusable_forwards(document: &Mapping) -> Vec<(String, (Value, Value))> {
+    let Some(Value::Mapping(forwards)) = document.get(FORWARDS) else {
+        return Vec::new();
+    };
+    forwards
+        .iter()
+        .filter_map(|(name, forward)| match (name, forward) {
+            (Value::String(text), Value::String(spec)) if !text.trim().is_empty() => {
+                let setting = ForwardSetting::new(text.trim(), spec.trim());
+                matches!(setting.port_forward(), Some(Err(_)))
+                    .then(|| (setting.name, (name.clone(), forward.clone())))
+            }
+            _ => None,
+        })
+        .collect()
 }

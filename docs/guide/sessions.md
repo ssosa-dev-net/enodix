@@ -1097,7 +1097,9 @@ forward is listed as not open, with why.
 - **Always open this forward on** *host*: from now on it opens without asking. This
   is kept in the app's data folder (`remote_forwards.json`), never in the  workspace, and covers only that forward exactly as written (both ends),
   with the addresses its service resolved to, of that host of that workspace
-  at that address and port.
+  open from that folder, at that address and port. A copy of the workspace
+  in another folder (the same id, a colleague's handed over, say) asks
+  again.
 
 Connecting without it also holds for the tab until it is closed. A host with
 several remote forwards asks about each in turn. Each new question takes no
@@ -1291,9 +1293,11 @@ the host and its address and port:
 - **Always forward to this host**: from now on this host is not asked
   about again on this computer. The answer is kept in the app's data
   folder (`agent_forwarding.json`), never in the workspace, and covers only
-  that workspace, host, address and port: if the host's address or port
-  changes, another host asks, or the same files are opened as another
-  workspace, you are asked again. Delete the file to forget every answer.
+  that workspace open from that folder, that host, address and port: if
+  the host's address or port changes, another host asks, the same files
+  are opened as another workspace, or a copy of the workspace (the same
+  id, a colleague's handed over, say) is open from another folder, you are
+  asked again. Delete the file to forget every answer.
 
 Connecting without forwarding also holds for the tab until it is closed;
 closing the tab while the question is open closes the session.

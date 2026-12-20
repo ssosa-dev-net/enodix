@@ -620,6 +620,166 @@ fn a_forward_that_cannot_be_used_leaves_the_rest_of_its_folder_settings() {
 }
 
 #[test]
+fn a_forward_that_cannot_be_used_leaves_the_rest_of_its_host_settings() {
+    // #126, as for a folder: one odd forward in a host file is left out
+    // alone, named among the problems; the host's other settings and other
+    // forwards still count.
+    let (_temp, workspace) = workspace(&[
+        (
+            "r1.yaml",
+            "address: 10.0.0.1\njump_host: bastion.yaml\ncredential_profile: lab\n\
+             forwards:\n  odd: L 8443:a/b:443\n  proxy: D 1080\n"
+                .into(),
+        ),
+        ("bastion.yaml", "address: 10.0.0.9\n".into()),
+    ]);
+    let problems: Vec<String> = workspace
+        .problems()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("r1.yaml"), "{problems:?}");
+    assert!(problems[0].contains("forward `odd`"), "{problems:?}");
+    let host = workspace.resolve_host(&HostId::new("r1.yaml")).unwrap();
+    assert_eq!(
+        host.settings.jump_host.as_ref().map(|s| s.value.as_str()),
+        Some("bastion.yaml")
+    );
+    assert_eq!(
+        host.settings
+            .credential_profile
+            .as_ref()
+            .map(|s| s.value.as_str()),
+        Some("lab")
+    );
+    let specs: Vec<String> = host.port_forwards().iter().map(|f| f.spec()).collect();
+    assert_eq!(specs, ["D 1080"]);
+}
+
+#[test]
+fn a_forward_that_cannot_be_used_still_shadows_one_of_its_name_further_up() {
+    // #126: a nearer forward that is left out never lets a farther one of
+    // the same name take its place; that name stays off for every host
+    // below until it is fixed. In a folder's settings and in a host file.
+    let (_temp, workspace) = workspace(&[
+        (
+            "_folder.yaml",
+            "forwards:\n  gui: L 8443:10.0.0.1:443\n  proxy: D 1080\n  \
+             back: R 8080:localhost:80\n"
+                .into(),
+        ),
+        (
+            "lab/_folder.yaml",
+            "forwards:\n  gui: L 8443:a/b:443\n".into(),
+        ),
+        ("lab/r1.yaml", "address: 10.0.0.1\n".into()),
+        ("lab/sub/r2.yaml", "address: 10.0.0.2\n".into()),
+        (
+            "r3.yaml",
+            "address: 10.0.0.3\nforwards:\n  proxy: D 70000\n".into(),
+        ),
+        ("r4.yaml", "address: 10.0.0.4\n".into()),
+    ]);
+    let names = |id: &str| -> Vec<String> {
+        workspace
+            .resolve_host(&HostId::new(id))
+            .unwrap()
+            .port_forwards()
+            .iter()
+            .map(|f| f.name.clone())
+            .collect()
+    };
+    assert_eq!(names("lab/r1.yaml"), ["proxy", "back"]);
+    assert_eq!(names("lab/sub/r2.yaml"), ["proxy", "back"]);
+    assert_eq!(names("r3.yaml"), ["gui", "back"]);
+    assert_eq!(names("r4.yaml"), ["gui", "proxy", "back"]);
+    let folder: Vec<String> = workspace
+        .resolve_folder("lab")
+        .unwrap()
+        .forwards
+        .iter()
+        .map(|f| f.value.name.clone())
+        .collect();
+    assert_eq!(folder, ["proxy", "back"]);
+    let problems = format!("{:?}", workspace.problems());
+    assert!(problems.contains("forward `gui`"), "{problems}");
+    assert!(problems.contains("forward `proxy`"), "{problems}");
+}
+
+#[test]
+fn editing_forwards_keeps_one_that_cannot_be_used_in_the_file() {
+    // #126: the editor never sees a forward left out as unusable, so saving
+    // the others (in a folder's settings or a host file) keeps it in the
+    // file as written, still named among the problems; setting one of its
+    // name replaces it.
+    let (temp, mut workspace) = workspace(&[
+        (
+            "lab/_folder.yaml",
+            "forwards:\n  odd: L 8443:a/b:443\n  proxy: D 1080\n".into(),
+        ),
+        (
+            "lab/r1.yaml",
+            "address: 10.0.0.1\nforwards:\n  bad: R 8080:host:0\n  gui: L 8443:10.0.0.1:443\n"
+                .into(),
+        ),
+    ]);
+    let folder_file = temp.path().join("forwards/lab/_folder.yaml");
+    let host_file = temp.path().join("forwards/lab/r1.yaml");
+    let id = HostId::new("lab/r1.yaml");
+    let problems = |workspace: &Workspace| format!("{:?}", workspace.problems());
+
+    // The folder's forwards edited: `proxy` changed, `web` added.
+    let mut settings = workspace.folder("lab").unwrap().settings.clone();
+    assert_eq!(settings.forwards, [ForwardSetting::new("proxy", "D 1080")]);
+    settings.forwards = vec![
+        ForwardSetting::new("proxy", "D 1081"),
+        ForwardSetting::new("web", "L 8080:10.0.0.1:80"),
+    ];
+    workspace.write_folder_settings("lab", &settings).unwrap();
+    let text = fs::read_to_string(&folder_file).unwrap();
+    assert!(text.contains("odd: L 8443:a/b:443"), "{text}");
+    assert!(text.contains("proxy: D 1081"), "{text}");
+    assert!(text.contains("web: L 8080:10.0.0.1:80"), "{text}");
+    let reopened = Workspace::open(workspace.root()).unwrap();
+    assert!(problems(&reopened).contains("forward `odd`"));
+
+    // Every forward the editor shows removed: the unusable one stays.
+    workspace
+        .write_folder_settings("lab", &Settings::default())
+        .unwrap();
+    let text = fs::read_to_string(&folder_file).unwrap();
+    assert!(
+        text.contains("forwards:\n  odd: L 8443:a/b:443\n"),
+        "{text}"
+    );
+    assert!(!text.contains("proxy"), "{text}");
+
+    // The host's forwards edited: `bad` stays as written.
+    let mut host = workspace.host(&id).unwrap().clone();
+    host.settings.forwards = vec![ForwardSetting::new("gui", "L 9443:10.0.0.1:443")];
+    workspace.write_host(&host).unwrap();
+    let text = fs::read_to_string(&host_file).unwrap();
+    assert!(text.contains("bad: R 8080:host:0"), "{text}");
+    assert!(text.contains("gui: L 9443:10.0.0.1:443"), "{text}");
+    let reopened = Workspace::open(workspace.root()).unwrap();
+    assert!(problems(&reopened).contains("forward `bad`"));
+
+    // A forward of its name set in the editor replaces it, and the problem
+    // goes.
+    let mut host = workspace.host(&id).unwrap().clone();
+    host.settings
+        .forwards
+        .push(ForwardSetting::new("bad", "R 8080:localhost:80"));
+    workspace.write_host(&host).unwrap();
+    let text = fs::read_to_string(&host_file).unwrap();
+    assert!(text.contains("bad: R 8080:localhost:80"), "{text}");
+    assert!(!text.contains("host:0"), "{text}");
+    let reopened = Workspace::open(workspace.root()).unwrap();
+    assert!(!problems(&reopened).contains("forward `bad`"));
+}
+
+#[test]
 fn a_forward_from_the_workspace_listens_on_loopback_only() {
     for (bind, says) in [
         ("*", "every address (`*`)"),
