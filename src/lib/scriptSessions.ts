@@ -43,6 +43,10 @@ export interface SendAsk {
   shown: string;
   /** The lines that run a command the command guard knows. */
   guarded: GuardHit[];
+  /** `shown` starts with text the script typed before without its Enter
+   * (on the device's line already): the command guard and the question
+   * look at the whole line. */
+  continued: boolean;
 }
 
 /** A question from a script run (the core's `ScriptQuestion`). */
@@ -51,6 +55,8 @@ export type ScriptQuestion = {
   /** The run asking, and its job's name (the script's path). */
   run: number;
   job: string;
+  /** When the run's job started (it tells two runs of a script apart). */
+  runStartedMs: number;
   atMs: number;
 } & (GrantAsk | SendAsk);
 
@@ -125,6 +131,12 @@ export function onScriptQuestionClosed(closed: (id: number) => void) {
 /** Calls `changed` whenever the grants change. */
 export function onScriptGrantsChanged(changed: () => void) {
   return listen(SCRIPT_GRANTS_EVENT, () => changed());
+}
+
+/** When the run asking `question` started, for the user: `run started
+ * 9:05:07 AM`. */
+export function runStartedText(question: ScriptQuestion): string {
+  return `run started ${new Date(question.runStartedMs).toLocaleTimeString()}`;
 }
 
 /** What the run asked for, for the user: `r1 and r2`, or any session. */

@@ -5931,7 +5931,8 @@ async function scriptDrivesASession({ evaluate, screenshot, step, ready }) {
     );
     await clickOn(`${dialog} [data-job=start]`);
 
-    // The grant card: the job and the session named, none ticked, held.
+    // The grant card: the job, when its run started and the session
+    // named, none ticked, held.
     const card = "[data-script-question=grant]";
     await until("the grant card", () => exists(card), 60000);
     const shown = await evaluate(`(() => {
@@ -5945,6 +5946,7 @@ async function scriptDrivesASession({ evaluate, screenshot, step, ready }) {
     })()`);
     if (
       !shown.job.includes(SESSION_SCRIPT) ||
+      !shown.job.includes("(run started ") ||
       !shown.job.includes("session-telnet") ||
       shown.offered.length !== 1 ||
       !shown.offered[0].startsWith("session-telnet") ||

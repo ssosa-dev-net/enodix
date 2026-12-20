@@ -41,16 +41,19 @@ it, and the terminals in tabs and split panes.
   job of the app asked for a login or a secret; it names the program and
   what it got. **Dismiss** hides it.
 - **Script session cards** (bottom right, in the bottom notices): a script
-  job asks to drive sessions you have open. The card names the job and the
-  open sessions it may have (those of the job's workspace, marked when on
-  production or in the multi-send group); none is ticked for you. **Let it
+  job asks to drive sessions you have open. The card names the job, when
+  its run started, and the open sessions it may have (those of the job's
+  workspace that no other run holds, marked when on production or in the
+  multi-send group); none is ticked for you. **Let it
   drive** with the ones you tick, or **Refuse** (the run asks no more).
   When what the script would type asks first, as a paste of it would (a
-  production host, a guarded command, several lines), a card shows the text
-  whole, with **Send** or **Cancel**. While a script holds sessions, a card
-  lists them, each with **Take back**; typing or clicking in the session
-  takes it back too (that first key is not sent), and the grant ends with
-  the script. Like the other
+  production host, where every text asks, a guarded command, several
+  lines), a card shows the text whole, with **Send** or **Cancel**; the
+  whole line, when the script typed its start before without Enter. While
+  a script holds sessions, a card lists them, each with **Take back**;
+  typing, pasting or clicking in the session takes it back too (that first
+  key, or that paste, is not sent), as do a break and a snippet's steps,
+  and the grant ends with the script or the session's connection. Like the other
   question cards, these take no answer for a moment after they appear.
 - **Bottom notices** (bottom right, over the status line): a job still
   running, a window not answering, the update card, the credential request

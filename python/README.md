@@ -458,10 +458,15 @@ except enodix.SessionTimedOut:
 - `send(text, enter=True)` types the text, each line followed by Enter
   (the last too unless `enter=False`), and returns how many lines went. It
   goes as a paste of it would: the command guard asks about a line such
-  as `reload`, on a production host you see the lines and confirm them
-  before the first goes, and your paste settings apply. A line with a
-  control character is refused, and so is a session in the multi-send
-  group. A refusal raises `CliFailed`, and nothing was sent.
+  as `reload`, on a production host you see the text and confirm it
+  before the first line goes (every send, with its Enter or without), and
+  your paste settings apply. The guard and that question look at the whole
+  line the device runs: `send("rel", enter=False)` then `send("oad")` is
+  asked about as `reload`. A line with a control character is refused, and
+  so is a session in the multi-send group; at most 32 KiB go in one send.
+  A refusal raises `CliFailed`: nothing was sent, unless the session
+  stopped taking the lines part way (you took it back, say), when the
+  message says how many went.
 - `expect(pattern, timeout=None)` waits until `pattern` shows (plain
   text, or a regular expression between slashes) and returns what showed
   up to and including it; after `timeout` seconds (30 by default, an
@@ -474,11 +479,14 @@ except enodix.SessionTimedOut:
   session of the job's workspace); `enodix.granted_sessions()` lists what
   this run holds, with `ended` saying why a grant ended.
 
-Only sessions of the job's workspace are offered, and only to a script the
-app runs as a job (outside one, these raise `EnodixError` at once). Say no
+Only sessions of the job's workspace are offered, never one another run
+holds, and only to a script the app runs as a job (outside one, these raise
+`EnodixError` at once). Say no, or leave two of its questions unanswered,
 and the run can ask no more. A grant ends when the script ends, when the
-session closes or reconnects, when you take it back in the app, or when
-you type, paste or click in that session: the script's next call says so.
+session closes or reconnects, when you take it back in the app, when you
+type, paste, click or send a break in that session (nothing of that paste
+goes), or when a snippet's steps start there: the script's next call says
+so.
 What a script sends is in the session log and the activity record. The
 text goes to the binary on its standard input, never on a command line.
 

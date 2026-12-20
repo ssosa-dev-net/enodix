@@ -504,8 +504,8 @@ and the open sessions of `r1`. Tick the ones it may type into and read;
 none is ticked for you. What it types goes through the same checks as a
 paste of it (the command guard, the production question showing the
 lines), never into the multi-send group. While it holds a session, a card
-lists it with **Take back**; typing or clicking in that session takes it
-back too. The grant ends with the run. See
+lists it with **Take back**; typing, pasting or clicking in that session
+takes it back too. The grant ends with the run. See
 [Drive a session open in the app](../../python/README.md#drive-a-session-open-in-the-app).
 
 ## Telnet hosts

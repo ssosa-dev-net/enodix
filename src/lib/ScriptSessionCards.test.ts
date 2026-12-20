@@ -20,12 +20,15 @@ import { fakeShell, settle, type FakeShell } from "../test/shell";
 let shell: FakeShell;
 let component: ReturnType<typeof mount> | null = null;
 let held: RunGrants[] = [];
+/** When the asking run started: 9:05:07 this morning. */
+const STARTED = new Date(2026, 11, 20, 9, 5, 7).getTime();
 
 function grant(changes: Partial<ScriptQuestion> = {}): ScriptQuestion {
   return {
     id: 1,
     run: 4,
     job: "scripts/drive.py",
+    runStartedMs: STARTED,
     atMs: Date.now(),
     kind: "grant",
     asked: ["r1"],
@@ -54,6 +57,7 @@ function send(changes: Partial<ScriptQuestion> = {}): ScriptQuestion {
     id: 2,
     run: 4,
     job: "scripts/drive.py",
+    runStartedMs: STARTED,
     atMs: Date.now(),
     kind: "send",
     session: 11,
@@ -64,6 +68,7 @@ function send(changes: Partial<ScriptQuestion> = {}): ScriptQuestion {
     guarded: [
       { number: 2, line: "reload", command: "reload", source: "everywhere" },
     ],
+    continued: false,
     ...changes,
   } as ScriptQuestion;
 }
@@ -127,7 +132,7 @@ test("a grant names the job and the sessions, ticks none, and sends only those t
   await settle();
   flushSync();
   expect(text("[data-script-question-job]")).toContain(
-    "The script job scripts/drive.py asks for the open sessions of r1",
+    `The script job scripts/drive.py (run started ${new Date(STARTED).toLocaleTimeString()}) asks for the open sessions of r1`,
   );
   expect(
     document.querySelectorAll("[data-script-offered] input:checked"),
@@ -269,4 +274,41 @@ test("a session window shows none of it", async () => {
   flushSync();
   expect(document.querySelector("[data-script-question]")).toBeNull();
   expect(shell.called("script_session_questions")).toHaveLength(0);
+});
+
+test("each card says when the asking run started, to tell two runs of a script apart", async () => {
+  await start();
+  const started = new Date(STARTED).toLocaleTimeString();
+  await shell.emit(SCRIPT_QUESTION_EVENT, grant());
+  await settle();
+  flushSync();
+  expect(text("[data-script-question-run]")).toBe(`run started ${started}`);
+  await shell.emit(SCRIPT_QUESTION_EVENT, send({ id: 3, run: 5 }));
+  await settle();
+  flushSync();
+  const runs = [...document.querySelectorAll("[data-script-question-run]")];
+  expect(runs.map((run) => run.textContent?.trim())).toEqual([
+    `run started ${started}`,
+    `run started ${started}`,
+  ]);
+});
+
+test("a send that ends a line the script typed before says the line is on the device already", async () => {
+  await start();
+  await shell.emit(
+    SCRIPT_QUESTION_EVENT,
+    send({ lines: 1, shown: "reload\n", continued: true }),
+  );
+  await settle();
+  flushSync();
+  expect(text("[data-script-question-text]")).toBe("reload");
+  expect(text("[data-script-question-continued]")).toContain(
+    "typed on the device's line already, without its Enter",
+  );
+  await shell.emit(SCRIPT_QUESTION_EVENT, send({ id: 9, run: 6 }));
+  await settle();
+  flushSync();
+  expect(
+    document.querySelectorAll("[data-script-question-continued]"),
+  ).toHaveLength(1);
 });

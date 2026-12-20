@@ -8,7 +8,11 @@
   // appears (#350), nothing in it is focused, and only a click answers.
   import { cardHold } from "./cardHold.svelte";
   import GuardedLines from "./GuardedLines.svelte";
-  import { askedText, type ScriptQuestion } from "./scriptSessions";
+  import {
+    askedText,
+    runStartedText,
+    type ScriptQuestion,
+  } from "./scriptSessions";
   import { visible } from "./visible";
 
   interface Props {
@@ -57,9 +61,13 @@
     </p>
     <div class="body">
       <p data-script-question-job>
-        The script job <strong>{visible(question.job)}</strong> asks for {askedText(
-          question.asked.map(visible),
-        )}. Tick those it may type into and read, for this run only.
+        The script job <strong>{visible(question.job)}</strong>
+        <span class="muted"
+          >(<span data-script-question-run>{runStartedText(question)}</span
+          >)</span
+        >
+        asks for {askedText(question.asked.map(visible))}. Tick those it may
+        type into and read, for this run only.
       </p>
       <ul class="sessions">
         {#each question.sessions as offered (offered.session)}
@@ -124,12 +132,22 @@
     </p>
     <div class="body">
       <p data-script-question-job>
-        The script job <strong>{visible(question.job)}</strong> sends {question.lines ===
-        1
+        The script job <strong>{visible(question.job)}</strong>
+        <span class="muted"
+          >(<span data-script-question-run>{runStartedText(question)}</span
+          >)</span
+        >
+        sends {question.lines === 1
           ? "this line"
           : `these ${question.lines} lines`}:
       </p>
       <pre data-script-question-text>{visible(question.shown)}</pre>
+      {#if question.continued}
+        <p class="muted" data-script-question-continued>
+          Its start was typed on the device's line already, without its Enter:
+          this send ends or adds to it.
+        </p>
+      {/if}
       {#if guarded.length > 0}
         <GuardedLines lines={guarded} />
       {/if}

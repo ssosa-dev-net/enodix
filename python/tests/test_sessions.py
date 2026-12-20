@@ -175,6 +175,33 @@ class ScriptSessions(unittest.TestCase):
         self.assertIn("show clock", questions[1]["shown"])
         self.assertIn("show clock\r", app["received"])
 
+    def test_a_command_split_from_its_enter_is_asked_about_whole(self) -> None:
+        calls = """
+            r1 = enodix.session("r-pass")
+            call("start", lambda: r1.send("rel", enter=False))
+            call("more", lambda: r1.send("oad", enter=False))
+            call("enter", lambda: r1.send(""))
+            """
+        # On production every send asks, the start of a line too, and the
+        # Enter shows the whole line it ends.
+        app = self.drive(calls, "--production")
+        result = app["result"]
+        self.assertEqual([result["start"], result["more"], result["enter"]], [1, 1, 1])
+        questions: List[Dict[str, Any]] = app["questions"]
+        self.assertEqual(
+            [question["kind"] for question in questions], ["grant", "send", "send", "send"]
+        )
+        self.assertIn("rel", questions[1]["shown"])
+        self.assertIn("reload", questions[2]["shown"])
+        self.assertIn("reload", questions[3]["shown"])
+        self.assertIn("reload\r", app["received"])
+        # Elsewhere the start of the line goes unasked; its Enter is asked
+        # about as the command guard sees the whole line.
+        app = self.drive(calls)
+        questions = app["questions"]
+        self.assertEqual([question["kind"] for question in questions], ["grant", "send"])
+        self.assertIn("reload", questions[1]["shown"])
+
     def test_a_no_is_final_for_the_run(self) -> None:
         app = self.drive(
             """

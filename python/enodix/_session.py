@@ -2,11 +2,12 @@
 (``enodix-cli session``, #161).
 
 The user grants them, in the app, for one run of the script: nothing is
-reachable before, and a grant ends when the run ends, the session closes,
-or the user takes it back (typing into the session does). What the script
-types goes through the same checks as a paste: the command guard, the
-production question, the paste settings; a line with a control character
-is refused, and the multi-send group never gets it.
+reachable before, and a grant ends when the run ends, the session closes or
+reconnects, or the user takes it back (typing or pasting into the session,
+sending a break or starting a snippet's steps there do too). What the
+script types goes through the same checks as a paste: the command guard,
+the production question, the paste settings; a line with a control
+character is refused, and the multi-send group never gets it.
 """
 
 from __future__ import annotations
@@ -72,12 +73,21 @@ class Session:
     def send(self, text: str, *, enter: bool = True) -> int:
         """Types ``text`` into the session, each line followed by Enter (the
         last too, unless ``enter`` is false), and returns how many lines
-        went. It goes as a paste of it would: on a production host the
-        user sees the lines in the app and confirms them first. The text
-        travels on the binary's standard input, never its command line.
-        Raises :class:`~enodix.CliFailed` when it is refused (a line with
-        a control character, the grant ended, the session in the
-        multi-send group, the user said no); nothing was sent then."""
+        went. It goes as a paste of it would: on a production host the user
+        sees the text in the app and confirms it first, every time, with its
+        Enter or without. The command guard and that question look at the
+        whole line the device runs, with what an earlier ``send`` left on it
+        without Enter. At most 32 KiB (UTF-8) go in one send, and in one
+        line built over several. The text travels on the binary's standard
+        input, never its command line.
+
+        Raises :class:`~enodix.CliFailed` when it is refused. Nothing was
+        sent when it is refused before the first line goes (a line with a
+        control character, text too long, the grant ended, the session in
+        the multi-send group, the user said no). When the session stops
+        taking the lines part way (the user takes it back, snippet steps
+        start there, the session closes), the message says how many of them
+        went (``r1 stopped taking the lines after 2 of 5: ...``)."""
         args = ["send", str(self.id)]
         if not enter:
             args.append("--no-enter")

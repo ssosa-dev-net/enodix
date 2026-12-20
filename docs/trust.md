@@ -756,15 +756,20 @@ A script the app runs as a job can ask to drive sessions you have open
   on a command line or in a file.
 - In a session it holds: it types as a paste of the same text would go.
   The command guard and the production question ask you first, showing the
-  lines; your paste settings apply; a line with a control character is
-  refused; a session in the multi-send group, or running a snippet's
-  steps, takes nothing; it never reaches another session. It reads what
-  the session shows (the text, at most 1 MiB held unread), without
-  holding the session back.
+  lines; on a production host every text it sends asks, with its Enter or
+  without. Both look at the whole line the device runs, with what the
+  script typed on it before without Enter, so a command split over several
+  sends is still caught at its Enter. Your paste settings apply; a line
+  with a control character is refused; a session in the multi-send group
+  takes nothing; it never reaches another session, nor one another run
+  holds. It reads what the session shows (the text, at most 1 MiB held
+  unread), without holding the session back.
 - Until any of these: the script ends, the session closes or reconnects,
-  you take it back from the card that lists it, or you type, paste or
-  click in the session (that first key only takes it back, and is not
-  sent). The script's next call says why.
+  you take it back from the card that lists it, you type, paste or click
+  in the session (that first key only takes it back, and is not sent; nor
+  is any line of that paste), you send a break there, or a snippet's
+  steps start there. No line of the script's goes after that. The card
+  shows the change at once; the script's next call says why.
 
 Each grant and each text a script sends is noted in the session log and in
 the activity record (the text there as a keyed digest, like the other
