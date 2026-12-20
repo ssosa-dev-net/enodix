@@ -773,7 +773,7 @@ with other text, at most 1024 bytes at once).
 | A script job, **Fill in from devices** | You, with **Start**                                                   | Whatever the script connects to (your code)                    |
 | A tunnel for a script                  | A script, through `enodix-cli tunnel`                                | Listens on `127.0.0.1`; reaches the device through the jump hosts, proxy or proxy command |
 | A system ssh tab behind jump hosts     | You, with **Open with the system ssh**                                | Each jump host in turn; a port on `127.0.0.1` that takes one connection, to the device through the last one |
-| A port forward                         | You, by opening a session to a host that sets `forwards`             | Listens on a loopback address only (`127.0.0.1` unless it names another); reaches what the device reaches |
+| A port forward                         | You, by approving it in the session's pane (for the session, or always) | Listens on a loopback address only (`127.0.0.1` unless it names another); reaches what the device reaches |
 | Agent forwarding                       | You, with a host whose agent forwarding is on, once approved          | The device can ask your SSH agent to sign through the session   |
 | A remote port forward (`R`)            | You, by approving it in the session's pane (for the session, or always) | The device listens; each connection it takes reaches the service the forward names, as this computer reaches it |
 | The TFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (UDP, port 69 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address** |
@@ -1074,8 +1074,17 @@ network. Nothing reaches
 the device until a program connects; then the device opens the connection, as
 `ssh -L` and `ssh -D` do. While a forward is open, **any program on this
 computer can connect to its port**, and reach through the device whatever the
-device can reach. A workspace from someone else can set forwards: read it
-first (below).
+device can reach; on a shared computer (a jump server) so can every user
+logged in to it, and a dynamic forward is a SOCKS proxy that asks for no
+login. So a workspace's local and dynamic forwards only ask (#98), as its
+remote ones do: the session's pane shows the forward as written, where this
+computer would listen and what it would reach (for a dynamic one, that it
+is a SOCKS proxy with no login) before anything listens. Nothing listens
+unless you say so on this computer, for the session or always (kept in the
+app's data folder, `remote_forwards.json`, never in the workspace, for that
+forward exactly as written, of that host at that address only): a forward
+changed in any way, or a new one, asks again. A forward that opened without
+a question in earlier versions asks once.
 
 A remote forward (`R`) makes the device listen instead, and carries each
 connection it takes there to a service this computer reaches: this computer
@@ -1413,10 +1422,11 @@ check imports nothing before it has taken that folder off Python's path.
   then unencrypted (see [Proxies](#proxies)). Its proxy
   commands are programs that would run as you: none runs until you have
   approved that exact program and arguments on this computer (see
-  [Proxy commands](#proxy-commands)). Its port forwards open ports on this computer
-  while a session to the host is open. Its remote forwards only ask: one
-  would let the device reach a service through this computer, and it opens
-  only once you say so on this computer. Its **Agent forwarding** setting
+  [Proxy commands](#proxy-commands)). Its port forwards only ask: a local
+  or dynamic one would open a port on this computer that any program on it
+  can use while a session to the host is open, a remote one would let the
+  device reach a service through this computer, and each opens only once
+  you say so on this computer. Its **Agent forwarding** setting
   only asks: a session to such a host asks you before the login whether to
   forward your SSH agent, and nothing is forwarded unless you say so on
   this computer (an "always" is kept in the app's data folder, never in the

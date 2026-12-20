@@ -16,10 +16,10 @@ use std::time::Duration;
 
 use enodix_core::credentials::Profiles;
 use enodix_core::session::{
-    ForwardState, ForwardStatus, HostSession, HostWay, OpenOptions, PortForward, QuestionId,
-    RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion, SessionEvent,
-    SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, TerminalSize,
-    REMOTE_CONNECTIONS_MAX,
+    ForwardQuestionKind, ForwardState, ForwardStatus, HostSession, HostWay, OpenOptions,
+    PortForward, QuestionId, RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion,
+    SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget,
+    TerminalSize, REMOTE_CONNECTIONS_MAX,
 };
 use enodix_core::workspace::HostId;
 use support::jobs::{host, Lab};
@@ -151,6 +151,7 @@ async fn the_question_shows_exactly_where_the_device_listens_and_what_it_reaches
             port: server.port(),
             forward: "web".into(),
             spec: "R 8080:127.0.0.1:3000".into(),
+            kind: ForwardQuestionKind::Remote,
             listen_address: "127.0.0.1".into(),
             listen_port: 8080,
             listen_loopback: true,

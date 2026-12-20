@@ -355,9 +355,12 @@ export type AgentForwardingDecision =
   "withoutForwarding" | "forwardThisSession" | "alwaysForward";
 
 /**
- * A remote port forward (`R`, #126) of a workspace host that the user has not
- * approved: the device would listen and reach a service on this computer's
- * side. Nothing reaches the device until answered.
+ * A port forward of a workspace host that the user has not approved, asked
+ * before it opens: a remote one (`R`, #126), where the device would listen
+ * and reach a service on this computer's side, or a local or dynamic one
+ * (`L`, `D`, #98), where this computer would listen and any program on it
+ * could reach what the device reaches. Nothing listens and nothing reaches
+ * the device until answered.
  */
 export interface RemoteForwardQuestion {
   /** Which question this is: the answer names it, and `spec` (#350). */
@@ -370,20 +373,30 @@ export interface RemoteForwardQuestion {
   /** The forward's name in the workspace, and as written. */
   forward: string;
   spec: string;
-  /** Where the device listens (`*`: every address; port 0: one it picks). */
+  /** Which kind of forward it is. */
+  kind: ForwardQuestionKind;
+  /** Where it listens: the device for a remote forward (`*`: every
+   * address; port 0: one it picks), this computer for the others (port 0:
+   * a free one). */
   listenAddress: string;
   listenPort: number;
-  /** Whether the device listens on its loopback address only. */
+  /** Whether it listens on a loopback address only. */
   listenLoopback: boolean;
-  /** The service the device reaches through this computer: its host as
-   * written, the addresses it resolved to (the only ones connected to), and
-   * its port. */
+  /** What a connection reaches. Remote: the service the device reaches
+   * through this computer, its host as written, the addresses it resolved
+   * to (the only ones connected to), and its port. Local: the host and port
+   * as the device reaches them (no addresses). Dynamic: empty and 0. */
   toHost: string;
   toAddresses: string[];
   toPort: number;
-  /** Whether every one of those addresses is this computer itself. */
+  /** Remote only: whether every one of those addresses is this computer. */
   toLoopback: boolean;
 }
+
+/** `remote`: the device listens (`R`); `local`: this computer listens and
+ * reaches one host and port through the device (`L`); `dynamic`: this
+ * computer listens as a SOCKS5 proxy through the device (`D`). */
+export type ForwardQuestionKind = "local" | "dynamic" | "remote";
 
 /**
  * The answer: connect without it (the default, and what closing the question

@@ -1040,7 +1040,19 @@ that forward alone, and says so.
 
 Local and dynamic forwards listen on `127.0.0.1` (or `::1`) only, never on
 the network. While one is open, **any program on this computer can use its
-port**.
+port**, and on a shared computer (a jump server, say) so can every user
+logged in to it; a dynamic forward is a SOCKS proxy that asks for no login.
+So a forward written in the workspace asks first, as a remote one does (#98).
+The first time a session to the host would open it, the session's pane asks
+before anything listens, showing the forward as written, the device's
+address, where this computer would listen and what a connection reaches (the
+host and port as the device reaches them; for a dynamic forward, wherever the
+program connecting asks). The answers are those of a remote forward, below:
+**Connect without it**, **Open for this session**, or **Always open this
+forward on** *host*, kept in the same file and covering only that forward
+exactly as written: a forward changed in any way, or one added, asks again.
+A host with several forwards asks about each in turn. Forwards that opened
+without a question in earlier versions ask once.
 
 A remote forward lets the device reach a service through this computer, and
 a workspace is shared, so writing one in the workspace only asks. The first
