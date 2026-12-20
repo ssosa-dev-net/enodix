@@ -25,7 +25,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use serde::{Deserialize, Serialize};
 
 use crate::inventory::Limit;
@@ -134,18 +134,6 @@ impl Day {
         Day::Sat,
         Day::Sun,
     ];
-
-    fn weekday(self) -> Weekday {
-        match self {
-            Day::Mon => Weekday::Mon,
-            Day::Tue => Weekday::Tue,
-            Day::Wed => Weekday::Wed,
-            Day::Thu => Weekday::Thu,
-            Day::Fri => Weekday::Fri,
-            Day::Sat => Weekday::Sat,
-            Day::Sun => Weekday::Sun,
-        }
-    }
 
     /// Its name, as people read it.
     pub fn name(self) -> &'static str {
