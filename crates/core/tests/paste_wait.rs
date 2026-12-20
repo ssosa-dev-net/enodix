@@ -12,7 +12,9 @@ use enodix_core::session::{
     SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget,
     TerminalSize,
 };
-use support::{device_prompt, known_hosts, next_state, output_ending_with, TestSshServer};
+use support::{
+    device_prompt, known_hosts, next_state, output_ending_with, TestSshServer, HALT_REST,
+};
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 const LONG: Duration = Duration::from_secs(20);
@@ -246,4 +248,25 @@ async fn a_line_whose_echo_ends_like_a_prompt_is_not_the_prompt() {
         matches!(waited, LineWait::TimedOut { line: 1, .. }),
         "the echo was taken for the prompt: {waited:?}"
     );
+}
+
+#[tokio::test]
+async fn a_progress_line_that_pauses_is_not_the_prompt() {
+    let (_server, manager, id, shown) = device().await;
+    let waits = PasteWaits::new();
+    waits.begin(&manager, id, None).unwrap();
+    // `halt` shows `Copying... 50%`, stays quiet for 800 ms, then ends the
+    // line and shows the rest and the prompt.
+    let line = "halt 800 Copying... 50%";
+    send(&manager, id, line);
+    let waited = waits
+        .after_line(id, 1, line, Duration::ZERO, Duration::from_secs(10))
+        .await;
+    assert_eq!(waited, LineWait::Ready);
+    let text = shown.text();
+    assert!(
+        text.ends_with(&format!("50%\r\n{HALT_REST}\r\nr1# ")),
+        "the progress figure was taken for the prompt: {text:?}"
+    );
+    waits.end(id);
 }
