@@ -649,14 +649,70 @@ async fn ymodem_receives_a_batch_into_a_folder_without_replacing_anything() {
     let folder = console.folder.path();
     assert_eq!(fs::read(folder.join("startup-config")).unwrap(), b"mine");
     assert_eq!(fs::read(folder.join("startup-config (2)")).unwrap(), first);
-    assert_eq!(fs::read(folder.join("escape.bin")).unwrap(), second);
+    // A path is not a plain file name: refused as ZMODEM refuses it
+    // (#421), and written nowhere, in the folder or above it.
+    assert_eq!(files_in(&console), ["startup-config", "startup-config (2)"]);
+    assert!(!folder.parent().unwrap().join("escape.bin").exists());
     let last = reported.last();
     assert_eq!(last.state, TransferState::Done);
+    assert_eq!(last.saved, vec![folder.join("startup-config (2)")]);
     assert_eq!(
-        last.saved,
-        vec![folder.join("startup-config (2)"), folder.join("escape.bin")]
+        last.skipped,
+        ["\"../../escape.bin\": a path, not a plain file name"]
     );
-    assert_eq!(last.bytes, 1702);
+    assert_eq!(last.files_skipped, 1);
+    assert_eq!(last.bytes, 1500);
+    terminal_is_back(&mut console).await;
+}
+
+#[tokio::test]
+async fn ymodem_skips_a_name_with_invisible_or_turning_characters_and_goes_on() {
+    let mut console = console().await;
+    let turned = contents(300, 10);
+    let hidden = contents(200, 11);
+    let plain = contents(100, 12);
+    // U+202E turns the text around: `cfg<U+202E>nib.exe` reads as
+    // `cfgexe.bin`. U+200B shows as nothing.
+    let device = ModemDevice::spawn(
+        &console.device,
+        Role::SendYmodem {
+            files: vec![
+                ("cfg\u{202e}nib.exe".into(), turned),
+                ("run\u{200b}ning-config".into(), hidden),
+                ("vlan.dat".into(), plain.clone()),
+            ],
+        },
+        Faults::default(),
+    );
+    start(
+        &console,
+        ModemProtocol::Ymodem,
+        TransferAction::Receive(console.folder.path().to_path_buf()),
+    )
+    .await;
+
+    let reported = until_ended(&mut console.events).await;
+    let seen = device.await.unwrap();
+    // The device sent the whole batch: nothing failed.
+    assert_eq!(seen.ended, Ended::Done(Vec::new()));
+    let folder = console.folder.path();
+    // Only the plain name was written; no part file is left either.
+    assert_eq!(files_in(&console), ["vlan.dat"]);
+    assert_eq!(fs::read(folder.join("vlan.dat")).unwrap(), plain);
+    let last = reported.last();
+    assert_eq!(last.state, TransferState::Done);
+    assert_eq!(last.saved, vec![folder.join("vlan.dat")]);
+    // In ZMODEM's words, the name escaped so what hides in it shows.
+    let why = "a character that shows as nothing or turns the text around";
+    assert_eq!(
+        last.skipped,
+        [
+            format!("\"cfg\\u{{202e}}nib.exe\": {why}"),
+            format!("\"run\\u{{200b}}ning-config\": {why}"),
+        ]
+    );
+    assert_eq!(last.files_skipped, 2);
+    assert_eq!(last.bytes, 100);
     terminal_is_back(&mut console).await;
 }
 

@@ -327,10 +327,11 @@ pub struct TransferStatus {
     /// The files written, receiving (in full: a file cut short by a
     /// cancel or a failure is removed).
     pub saved: Vec<PathBuf>,
-    /// ZMODEM: files refused or skipped, each as `name: why` (a receive
-    /// refuses a name that is not a plain file name, a file the disk has
-    /// no room for, and keeps a file that ended short of its stated size
-    /// apart; a device's `rz` may skip a file it has). The first 100.
+    /// ZMODEM and YMODEM: files refused or skipped, each as `name: why` (a
+    /// receive refuses a name that is not a plain file name, YMODEM's too
+    /// (#421); ZMODEM's skips a file the disk has no room for and keeps a
+    /// file that ended short of its stated size apart; a device's `rz` may
+    /// skip a file it has). The first 100.
     pub skipped: Vec<String>,
     /// How many files were refused or skipped, however many (#351).
     pub files_skipped: usize,
@@ -699,7 +700,7 @@ impl Transfer {
         self.status.state.ended()
     }
 
-    /// A file refused or skipped (ZMODEM): each one counted, the list of
+    /// A file refused or skipped (ZMODEM, YMODEM): each one counted, the list of
     /// them kept short.
     fn skip(&mut self, what: String) {
         if self.status.skipped.len() < 100 {
@@ -1245,6 +1246,9 @@ struct Receiver {
     /// XMODEM: the file already created at `to`.
     xmodem_file: Option<ReceiveFile>,
     current: Option<ReceiveFile>,
+    /// YMODEM: the file coming is refused for its name (#421); its blocks
+    /// are taken and dropped, so the batch goes on with the next one.
+    skipping: bool,
     expect: Expect,
     crc: bool,
     /// The number of the next data block.
@@ -1295,6 +1299,7 @@ impl Receiver {
             to,
             xmodem_file,
             current: None,
+            skipping: false,
             expect: if protocol.batch() {
                 Expect::Header
             } else {
@@ -1470,7 +1475,7 @@ impl Receiver {
             transfer.end(TransferState::Done);
             return;
         }
-        let given = String::from_utf8_lossy(&data[..name_end]).into_owned();
+        let given = &data[..name_end];
         let size = data.get(name_end + 1..).and_then(|rest| {
             let digits: Vec<u8> = rest
                 .iter()
@@ -1479,7 +1484,26 @@ impl Receiver {
                 .collect();
             std::str::from_utf8(&digits).ok()?.parse::<u64>().ok()
         });
-        let name = safe_name(&given);
+        // The one rule for a name a device gives, as ZMODEM checks it
+        // (#421): a name that is not a plain file name is refused, listed
+        // as skipped in ZMODEM's words, and the file's blocks dropped.
+        // YMODEM cannot skip a file, so the sender still sends it.
+        let name = match zmodem::checked_name(given) {
+            Ok(name) => name,
+            Err(reason) => {
+                transfer.skip(zmodem::refused_name(given, reason));
+                transfer.status.file = None;
+                transfer.status.file_size = size;
+                transfer.status.file_bytes = 0;
+                transfer.changed = true;
+                self.skipping = true;
+                self.number = 1;
+                self.expect = Expect::Data;
+                transfer.send(&[ACK, CRC_REQUEST]);
+                transfer.deadline = now + transfer.timeouts.reply;
+                return;
+            }
+        };
         let file = match free_file(&self.to, &name, size) {
             Ok(file) => file,
             Err(error) => {
@@ -1512,6 +1536,14 @@ impl Receiver {
             self.xmodem_file.as_mut()
         };
         let Some(file) = file else {
+            if self.skipping {
+                // A file refused for its name: taken and dropped.
+                transfer.status.blocks += 1;
+                self.number = self.number.wrapping_add(1);
+                transfer.send(&[ACK]);
+                transfer.deadline = now + transfer.timeouts.reply;
+                return;
+            }
             transfer.fail("a block came before the file's header");
             return;
         };
@@ -1569,6 +1601,7 @@ impl Receiver {
                     }
                 }
                 if transfer.protocol.batch() {
+                    self.skipping = false;
                     self.expect = Expect::Header;
                     self.started = false;
                     self.requests = 0;
@@ -1637,33 +1670,6 @@ impl Receiver {
     }
 }
 
-/// A name the device gave, made safe as a file name here: its last part
-/// only (no folders), without characters a file name cannot have.
-fn safe_name(given: &str) -> String {
-    let last = given.rsplit(['/', '\\']).next().unwrap_or_default().trim();
-    let cleaned: String = last
-        .chars()
-        .map(|char| {
-            if char.is_control() || "<>:\"|?*".contains(char) {
-                '_'
-            } else {
-                char
-            }
-        })
-        .collect();
-    let cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        return "received".to_string();
-    }
-    // Names Windows keeps for devices, with any extension: `NUL.txt` is
-    // the null device there. The one reserved-name rule (#359).
-    if crate::workspace::is_device_name(&cleaned) {
-        format!("_{cleaned}")
-    } else {
-        cleaned
-    }
-}
-
 fn create_new(path: &Path) -> io::Result<File> {
     fs::OpenOptions::new()
         .write(true)
@@ -1707,22 +1713,5 @@ mod tests {
     #[test]
     fn crc16_is_the_xmodem_one() {
         assert_eq!(crc16(b"123456789"), 0x31C3);
-    }
-
-    #[test]
-    fn names_from_the_device_stay_in_the_folder() {
-        assert_eq!(safe_name("../../etc/passwd"), "passwd");
-        assert_eq!(safe_name("C:\\boot\\ios.bin"), "ios.bin");
-        assert_eq!(safe_name(".."), "received");
-        assert_eq!(safe_name("a:b?.txt"), "a_b_.txt");
-        assert_eq!(safe_name("NUL.txt"), "_NUL.txt");
-        assert_eq!(safe_name("com3"), "_com3");
-        assert_eq!(safe_name("COM10.bin"), "COM10.bin");
-        assert_eq!(safe_name("console.log"), "console.log");
-        // The one reserved-name rule (#359): `COM0`, `LPT0` and the
-        // superscript digits too.
-        assert_eq!(safe_name("COM0"), "_COM0");
-        assert_eq!(safe_name("lpt0.txt"), "_lpt0.txt");
-        assert_eq!(safe_name("COM\u{b9}.bin"), "_COM\u{b9}.bin");
     }
 }

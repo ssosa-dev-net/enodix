@@ -1526,9 +1526,10 @@ check imports nothing before it has taken that folder off Python's path.
 - **Files from a device.** A file is downloaded under the name the device
   gives it. In the Files tab a name that could leave the folder you chose
   (`..\`, a drive, `\\server`) or that Windows cannot hold is refused:
-  rename it on the device first. ZMODEM skips such a file. A YMODEM receive
-  keeps only the last part of the name and replaces the characters Windows
-  cannot hold.
+  rename it on the device first. So is a name with a character that shows
+  as nothing or turns the text around (U+202E can make `cfg.exe` read as
+  `exe.gfc`). ZMODEM and YMODEM receives skip such a file by the same rule
+  and list it, and the TFTP server refuses it.
 - **The TFTP server while it runs.** TFTP has no login and no
   encryption. Whoever can send from an allowed address (or any address,
   if you ticked it), forged or not, can fetch every file of the served
