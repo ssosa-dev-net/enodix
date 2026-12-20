@@ -228,7 +228,10 @@ fn every_feature_says(
                 .find(|skipped| skipped.id.as_str() == host)
                 .unwrap_or_else(|| panic!("{step:?}: {host} not skipped: {plan:?}"));
             assert!(
-                matches!(skipped.reason, SkipReason::Credentials { .. }),
+                matches!(
+                    skipped.reason,
+                    SkipReason::Credentials { store: Some(_), .. }
+                ),
                 "{step:?}: {host}: {:?}",
                 skipped.reason
             );
