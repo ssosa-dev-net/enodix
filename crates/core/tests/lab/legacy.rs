@@ -26,6 +26,8 @@
 //!   Logging in with that client in a tab is the interface's and stays a
 //!   checklist item (`docs/dev/containerlab.md`).
 
+use std::path::Path;
+
 use enodix_core::session::{
     system_ssh_target, AlgorithmKind, ClientAlgorithms, CloseReason, NegotiationFailure, OpenError,
     SessionManager, SessionTarget, SystemSshHost, SYSTEM_SSH_PROGRAM,
@@ -414,7 +416,8 @@ async fn md5_with_the_switch_on(
         ));
     }
     let host = system_ssh_host(run, node)?;
-    let target = system_ssh_target(None, &host, None, Vec::new(), &ClientAlgorithms::default());
+    let target = system_ssh_target(None, &host, Vec::new(), &ClientAlgorithms::default());
+    let command = target.command(Path::new("."));
     let tail = [
         "-p".to_owned(),
         node.port.to_string(),
@@ -423,37 +426,36 @@ async fn md5_with_the_switch_on(
         "--".to_owned(),
         node.address.clone(),
     ];
-    if target.program != SYSTEM_SSH_PROGRAM || !target.args.ends_with(&tail) {
-        return Err(format!("unexpected system ssh command: {target:?}"));
+    if command.program != SYSTEM_SSH_PROGRAM || !command.args.ends_with(&tail) {
+        return Err(format!("unexpected system ssh command: {command:?}"));
     }
     Ok("hmac-md5 refused either way; the core offers the system ssh client".into())
 }
 
-/// The host as the app hands it to the system ssh client: through the
-/// profiles when the node is reached directly. The client skips jump
-/// hosts, so the core refuses a host behind one; the lab's nodes sit
-/// behind the containerlab server, and are described as the client would
-/// reach them from there.
+/// The host as the app hands it to the system ssh client, through the
+/// profiles: the node's address, port and login, and (since the system ssh
+/// tab goes through jump hosts) the containerlab server as its jump host
+/// when the lab has one.
 fn system_ssh_host(run: &LabRun, node: &LegacyNode) -> Result<SystemSshHost, String> {
-    let direct = SystemSshHost {
-        host: node.address.clone(),
-        port: node.port,
-        username: Some(node.username.clone()),
-    };
     let id = HostId::new(format!("{}.yaml", node.name));
-    match run.profiles().system_ssh_host(&id) {
-        Ok(host) if host == direct => Ok(host),
-        Ok(host) => Err(format!(
-            "the system ssh host is {host:?}, expected {direct:?}"
-        )),
-        Err(error) if run.lab.jump_host.is_some() => {
-            let text = error.to_string();
-            if text.contains("jump host") {
-                Ok(direct)
-            } else {
-                Err(format!("unexpected refusal of the system ssh host: {text}"))
-            }
-        }
-        Err(error) => Err(format!("no system ssh host: {error}")),
+    let host = run
+        .profiles()
+        .system_ssh_host(&id)
+        .map_err(|error| format!("no system ssh host: {error}"))?;
+    let jumps = host
+        .jumps
+        .as_ref()
+        .map_or(0, |jumps| jumps.jump_hosts.len());
+    let expected_jumps = usize::from(run.lab.jump_host.is_some());
+    if host.host != node.address
+        || host.port != node.port
+        || host.username.as_deref() != Some(node.username.as_str())
+        || jumps != expected_jumps
+    {
+        return Err(format!(
+            "the system ssh host is {host:?}, expected {}:{} as {} through {expected_jumps} jump host(s)",
+            node.address, node.port, node.username
+        ));
     }
+    Ok(host)
 }
