@@ -5731,8 +5731,29 @@ fn session_input_now(
     // then does not get it (#23).
     let targets = runs.user_input_of(targets, origin, paste);
     // And takes a session back from a script that drives it (#161): the
-    // key that does so is not sent either.
-    let targets = scripts.user_input(targets, origin);
+    // key that does so is not sent either, nor any line of a paste that
+    // does; the session's terminal says why the paste went nowhere.
+    let taken = scripts.user_input_of(targets, origin, paste);
+    let targets = taken.targets;
+    let own = taken
+        .withheld
+        .into_iter()
+        .find(|(session, _)| *session == SessionId(id));
+    if let Some((_, reason)) = own {
+        if matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste) {
+            let _ = app.emit(
+                PASTE_REFUSED_EVENT,
+                PasteNotSent {
+                    id,
+                    reason: reason.clone(),
+                },
+            );
+            // The window stops the paste: nothing of it went anywhere.
+            if targets.is_empty() {
+                return LineAnswer::Refused { reason };
+            }
+        }
+    }
     // Typed in the group: whoever joined or connected mid-line waits for
     // the next one (#118). Decided once for the whole group, before the
     // split below; input to one session never changes it.
@@ -5817,9 +5838,15 @@ fn session_resize(manager: State<'_, SessionManager>, id: u64, size: Size) -> Re
         .map_err(|error| error.to_string())
 }
 
-/// Sends a break on a serial session's line.
+/// Sends a break on a serial session's line. As the user's typing, it
+/// takes the session back from a script that drives it (#161).
 #[tauri::command]
-fn session_break(manager: State<'_, SessionManager>, id: u64) -> Result<(), String> {
+fn session_break(
+    manager: State<'_, SessionManager>,
+    scripts: State<'_, ScriptSessions>,
+    id: u64,
+) -> Result<(), String> {
+    scripts.user_break(SessionId(id));
     manager
         .send_break(SessionId(id))
         .map_err(|error| error.to_string())

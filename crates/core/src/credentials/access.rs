@@ -363,6 +363,8 @@ struct Grant {
     /// ([`JobGrant::in_workspace`]): the sessions its script may be granted
     /// are that workspace's.
     root: Option<PathBuf>,
+    /// When it was made (its job started), in milliseconds since 1970.
+    started_ms: u64,
     /// The profiles it may have, folded ([`names::folded`]).
     profiles: BTreeSet<String>,
     held: Held,
@@ -690,6 +692,9 @@ impl AgentAccess {
                 job: job.to_string(),
                 scope: scope.to_string(),
                 root: None,
+                started_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_millis() as u64),
                 profiles: profiles
                     .into_iter()
                     .map(|name| names::folded(name.trim()))
@@ -733,6 +738,7 @@ impl AgentAccess {
             &grant.job,
             &grant.scope,
             grant.root.clone(),
+            grant.started_ms,
         ))
     }
 
@@ -1104,6 +1110,7 @@ impl JobGrant {
             grant.map_or("", |grant| grant.job.as_str()),
             grant.map_or("", |grant| grant.scope.as_str()),
             grant.and_then(|grant| grant.root.clone()),
+            grant.map_or(0, |grant| grant.started_ms),
         )
     }
 

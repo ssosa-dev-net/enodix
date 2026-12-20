@@ -43,12 +43,19 @@ use super::{
     CredentialProfile, CredentialStore, ProfileAuth, SecretValue, StoreContents, StoreError,
     VaultError, VaultStatus,
 };
-use crate::script_sessions::{GrantedSession, ScriptError, ScriptSessions, Sent, Shown};
+use crate::script_sessions::{
+    GrantedSession, ScriptError, ScriptSessions, Sent, Shown, MAX_SEND_BYTES,
+};
 use crate::session::SessionId;
 use crate::workspace::HostId;
 
-/// The longest request line the agent reads (names and scopes are short).
-const MAX_REQUEST: u64 = 64 * 1024;
+/// The longest request line the agent reads: names and scopes are short;
+/// a script's send holds up to [`MAX_SEND_BYTES`] of text, each byte at
+/// most six once written as JSON (`\u001b`), with room for the rest. A
+/// longer line is answered that it is too long, and the connection ends
+/// there (its rest is never read as another request).
+const MAX_REQUEST: u64 = 256 * 1024;
+const _: () = assert!(MAX_REQUEST as usize >= 6 * MAX_SEND_BYTES + 4096);
 /// The longest answer line a client reads: what a session showed
 /// ([`crate::script_sessions::READ_LIMIT`]) with room for its escapes.
 const MAX_ANSWER: u64 = 8 * 1024 * 1024;
@@ -1303,8 +1310,12 @@ impl AgentSessions {
     }
 
     /// Sends `text` into `session`, each line followed by Enter (the last
-    /// too if `enter`): see [`ScriptSessions::send`].
+    /// too if `enter`): see [`ScriptSessions::send`]. Text longer than
+    /// [`MAX_SEND_BYTES`] is refused here, unsent.
     pub fn send(&self, session: u64, text: &str, enter: bool) -> Result<Sent, AgentError> {
+        if text.len() > MAX_SEND_BYTES {
+            return Err(AgentError::Refused(ScriptError::TooLong.to_string()));
+        }
         match self.call(SessionCall::Send {
             session,
             text: text.to_string(),

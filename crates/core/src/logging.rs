@@ -1813,6 +1813,20 @@ impl PlainText {
         line.trim_end().to_string()
     }
 
+    /// The unfinished last line as it shows now, its trailing blanks kept
+    /// up to the cursor: a prompt waiting after its blank (`Password: `)
+    /// shows it, a line wiped with blanks shows nothing. It stays
+    /// unfinished (#161).
+    pub fn current_line_to_cursor(&self) -> String {
+        let shown = self
+            .line
+            .iter()
+            .rposition(|c| !c.is_whitespace())
+            .map_or(0, |last| last + 1);
+        let end = self.cursor.max(shown).min(self.line.len());
+        self.line[..end].iter().collect()
+    }
+
     fn text(&mut self, text: &str, out: &mut String) {
         for c in text.chars() {
             self.char(c, out);

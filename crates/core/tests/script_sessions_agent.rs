@@ -23,7 +23,9 @@ use enodix_core::job::{
     ScriptOptions,
 };
 use enodix_core::paste::{PasteRules, SessionNow};
-use enodix_core::script_sessions::{ScriptAsk, ScriptQuestion, ScriptSessions, ScriptSessionsHost};
+use enodix_core::script_sessions::{
+    ScriptAsk, ScriptQuestion, ScriptSessions, ScriptSessionsHost, MAX_SEND_BYTES,
+};
 use enodix_core::session::{
     SessionEvent, SessionId, SessionManager, SessionRecord, SessionRecords, SessionState,
     SessionTarget, TerminalSize,
@@ -432,4 +434,34 @@ async fn an_agent_that_offers_no_sessions_says_so() {
     let mut job = lab.start(&out, "list", &[]);
     assert_done(&finish(&mut job).await);
     refused(&answers(&out)[0], "offers no live sessions");
+}
+
+#[tokio::test]
+async fn a_send_as_long_as_the_limit_reaches_the_app_whatever_its_characters() {
+    let lab = Lab::new(true);
+    let connect = || {
+        AgentSessions::connect_with(&AgentEndpoint::for_data_folder(&lab.data()), None)
+            .unwrap()
+            .expect("the agent listens")
+    };
+    // Quotes double once written as JSON, a control character takes six
+    // bytes, a non-ASCII letter two of UTF-8: each still one request the
+    // app reads (and refuses here, as this test is no job's process).
+    for text in [
+        "\"".repeat(MAX_SEND_BYTES),
+        "\u{1}".repeat(MAX_SEND_BYTES),
+        "\u{e9}".repeat(MAX_SEND_BYTES / 2),
+    ] {
+        match connect().send(1, &text, true) {
+            Err(AgentError::Refused(why)) => assert_eq!(why, REFUSED),
+            other => panic!("{other:?}"),
+        }
+    }
+    // A byte more is refused before it goes, saying the limit.
+    match connect().send(1, &"\u{e9}".repeat(MAX_SEND_BYTES / 2 + 1), true) {
+        Err(AgentError::Refused(why)) => {
+            assert!(why.contains(&format!("{MAX_SEND_BYTES} bytes")), "{why}")
+        }
+        other => panic!("{other:?}"),
+    }
 }

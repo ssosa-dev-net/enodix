@@ -818,6 +818,22 @@ impl Pattern {
             .map(|found| (found.start(), found.end()))
     }
 
+    /// Where it first shows in `text` from `start` on (what comes before
+    /// counts for `^` and `\b`): the start and end of the match.
+    pub(crate) fn find_at(&self, text: &str, start: usize) -> Option<(usize, usize)> {
+        self.regex
+            .find_at(text, start)
+            .map(|found| (found.start(), found.end()))
+    }
+
+    /// The longest text a match can be, in bytes, if that is known: the
+    /// text's own length for plain text, `None` for a regular expression.
+    pub(crate) fn longest_match(&self) -> Option<usize> {
+        let expression =
+            self.source.len() >= 2 && self.source.starts_with('/') && self.source.ends_with('/');
+        (!expression).then_some(self.source.len())
+    }
+
     /// What it keeps from `text` (#162): its first group if it has one and
     /// that took part in the match, else the whole match; white space
     /// around it (line breaks too) trimmed. `None` when it does not show.

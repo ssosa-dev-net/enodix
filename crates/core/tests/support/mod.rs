@@ -2388,6 +2388,19 @@ impl ScriptedShell {
                 drip_lines(channel, session, vec![rest], Duration::from_millis(millis));
                 return Ok(());
             }
+            // A progress line rewritten in place (carriage returns, no line
+            // break), `<ms>` apart: `progress 10%` to `progress 100%`, then
+            // `done` and the prompt.
+            Some("progress") if device => {
+                let millis: u64 = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                let mut lines: Vec<Vec<u8>> = (1..=9)
+                    .map(|n| format!("progress {}%\r", n * 10).into_bytes())
+                    .collect();
+                lines.push(b"progress 100%\r\ndone\r\n".to_vec());
+                lines.push(self.prompt(channel));
+                drip_lines(channel, session, lines, Duration::from_millis(millis));
+                return Ok(());
+            }
             Some("drip") if device => {
                 let count: u32 = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
                 let millis: u64 = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);

@@ -27,6 +27,8 @@ struct Shared {
     state: Mutex<State>,
     /// Raised on output and on the end.
     changed: Notify,
+    /// Raised for everyone waiting at the end ([`OutputEnd`]).
+    ended: Notify,
 }
 
 #[derive(Default)]
@@ -91,6 +93,44 @@ impl OutputWatch {
         OutputSignal {
             shared: self.shared.clone(),
         }
+    }
+
+    /// Something to wait on for the end of this watch's connection,
+    /// without taking its output (#161: a script's hold on a session ends
+    /// with the connection it was granted on, whether or not the script
+    /// reads).
+    pub fn end_signal(&self) -> OutputEnd {
+        OutputEnd {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+/// Resolves once a watch's connection has ended: see
+/// [`OutputWatch::end_signal`]. Any number may wait.
+pub struct OutputEnd {
+    shared: Arc<Shared>,
+}
+
+impl OutputEnd {
+    /// Waits until the connection has ended (at once if it has).
+    pub async fn ended(&self) {
+        loop {
+            let ended = self.shared.ended.notified();
+            tokio::pin!(ended);
+            // Registered before looking, so an end in between wakes it.
+            ended.as_mut().enable();
+            if self.shared.lock().closed {
+                return;
+            }
+            ended.await;
+        }
+    }
+}
+
+impl std::fmt::Debug for OutputEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputEnd").finish_non_exhaustive()
     }
 }
 
@@ -179,6 +219,7 @@ impl Watchers {
             if let Some(shared) = watch.upgrade() {
                 shared.lock().closed = true;
                 shared.changed.notify_one();
+                shared.ended.notify_waiters();
             }
         }
     }
