@@ -283,6 +283,86 @@ looked at on 2026-12-20:
    crypto; after turning it on the session opens and the header shows the
    "Legacy crypto" mark.
 
+## Logins that ask a question
+
+Added by #85. Built, deployed beside the main lab (as a lab of their own on
+its management network) and run on 2026-12-20: `lab_login_questions`
+passed on all four entries of the example lab file (pam1, pam1-expired,
+ceos-tacacs on cEOS 4.36.0.1F, frr1-behind-pam1), each wrong code one
+attempt and the right one accepted straight after. The first run found
+that `expired` was refused before its change request: with `nullok`, the
+code module answers PAM_IGNORE for an account with no secret file, which
+the stack sent to `authfail`; `lab/logins/pam/pam-sshd` now passes it on
+(`ignore=ignore`). Jobs, file jobs and tunnels never answer a login question
+(they leave the host out and say which question), so these nodes check the
+terminal and the reason a job gives.
+
+| Node (`lab/enodix-test.clab.yml`) | What it is | Built from |
+| --------------------------------- | ---------- | ---------- |
+| `pam1` (172.20.30.31) | OpenSSH on Debian 12, keyboard-interactive only, through PAM: account `otp` is asked its password and then `Verification code: ` (Google Authenticator's PAM module, fixed test secret `ENODIXLABTESTSEC`); account `expired` has the right password, expired with `chage -d 0` | `lab/logins/pam/`, Debian packages (`openssh-server`, `libpam-google-authenticator`), image `enodix-pam:latest` |
+| `tacacs1` (172.20.30.40) | tac_plus-ng with the PAM backend (`pammavis`), account `enodixtac`: password and the same one-time code | `lab/logins/tacacs/`, tac_plus-ng at commit `352a170f` of github.com/MarcJHuber/event-driven-servers, built from a source archive checked against its SHA-256, image `enodix-tacacs:latest` |
+| `ceos-tacacs` (172.20.30.41) | a second cEOS (the image `ceos1` uses) whose logins go to `tacacs1` (`lab/configs/ceos-tacacs.cfg`), local `admin` as the fallback | the owner's imported cEOS |
+
+What the owner must supply: Docker on the lab server for the two images, and
+the cEOS image already imported for `ceos1` (nothing else: no new licences,
+no vendor download). `ENODIX_LAB_PASSWORD` is every account's password, as
+for FRR. The one-time code is the TOTP of the lab's fixed test secret,
+`ENODIXLABTESTSEC`: the topology passes `pam1` and `tacacs1` only
+`ENODIX_LAB_PASSWORD`, so their start scripts (`lab/logins/*/start.sh`)
+use their default secret, and the suite assumes the same unless a
+`login_nodes` entry gives `otp_secret` (or a fixed `code`). That is how
+the nodes were deployed and run on 2026-12-20. To use another secret, add
+`ENODIX_LAB_OTP_SECRET` to the `env:` of both nodes in a copy of the
+topology and give the same value as `otp_secret` in the lab file. This
+computer's clock and the nodes' must agree to about 30 seconds.
+
+TACACS+ asks one question. tac_plus-ng cannot ask a separate code: its
+multi-factor support is a push to a phone. So the node asks `Password+OTP: `
+and takes the password with the six digits behind it (`forward_pass`); the
+app answers a question for the login's own password from the stored one and
+asks the user for any other, so this prompt (which is not the plain
+`Password:`) reaches the user. A RADIUS server with an Access-Challenge
+would ask two separate questions; there is none in the lab.
+
+The suite's check (`lab_login_questions`, `crates/core/tests/lab/logins.rs`)
+reads `login_nodes:` from the lab file (`lab/lab.example.yaml`; the test
+skips cleanly, printing `NOT CHECKED`, when there is none). Kinds `pam-otp`,
+`pam-expired`, `tacacs-otp` and `jump-otp` (a device behind the `pam-otp`
+node, which asks its code as a jump host; the example reaches FRR through
+`pam1`). For a code node:
+
+1. a terminal login shows the node's question (on `pam1` the code question;
+   the password was answered from the profile) and the right code logs in;
+2. a wrong code ends in "authentication failed" after one question, and
+   the right code works right after. Both PAM stacks lock an account at two
+   failed logins for 120 seconds (`pam_faillock`, `deny=2`), so the second
+   login works only if the app made exactly one attempt: this is the lockout
+   check. If it fails, unlock with `docker exec pam1 faillock --user otp
+   --reset` (`enodixtac` on `tacacs1`);
+3. a job on the host is left out and the reason names the question ("the
+   login asked "Verification code:" ...; a job never answers login
+   questions"); the jump host's question names the jump host as the one
+   that asks.
+
+For `pam-expired`: a terminal login shows the change request and the app
+answers nothing of it. OpenSSH's sshd with PAM runs the password change on
+the session's terminal, so the request normally shows in the terminal
+("You are required to change your password immediately"); a server that
+asks it as a login question is accepted too. A job must not finish the host
+(it has no terminal, and sshd refuses the change there). On the lab
+(2026-12-20) sshd asked it as a login question, through keyboard-interactive:
+"You are required to change your password immediately (administrator
+enforced). Changing password for expired. Current password:"; the app
+showed it and answered none of it, and the job named it as its reason.
+
+The in-process tests of the check (`tests/containerlab.rs`,
+`the_login_check_*`) run it against the test SSH server's two-question,
+expired-password and jump-host users on every `cargo test`. The core's own
+behaviour for them was already tested (`ssh_login.rs`: two prompts, a code,
+an expired password, a wrong answer; `jump_hosts.rs`: a jump host asking a
+code; `jobs.rs` and `file_jobs.rs`: a job naming the question); #85 only
+adds the assertion that a wrong code is exactly one login attempt.
+
 ## The lab file
 
 ```yaml
@@ -299,6 +379,12 @@ devices:
     address: 172.20.30.11
     port: 22
     password_env: ENODIX_LAB_SRL_PASSWORD # or agent: true
+login_nodes: # optional: logins that ask a question (#85)
+  - name: pam1 # letters, digits, - and _
+    kind: pam-otp # pam-otp | pam-expired | tacacs-otp | jump-otp
+    address: 172.20.30.31
+    # also: port, username, password_env, code (a fixed code) or otp_secret
+    # (base32), question (a word of what it asks), platform, via (jump-otp)
 ```
 
 `legacy_nodes` (optional) lists the [legacy SSH nodes](#legacy-ssh-nodes):

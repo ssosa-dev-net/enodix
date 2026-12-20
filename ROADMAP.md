@@ -47,7 +47,7 @@ These need hardware, devices or setups the project does not have.
   cEOS, FRR, IOS-XE (CSR 1000v) and cJunos Evolved. Not checked: Cisco NX-OS
   (its platform definition is a handful of values you can correct in the
   app), the flash names of physical Catalyst switches, transfer speeds on real
-  hardware, a jump host that asks for a typed login.
+  hardware.
 - **The vault locking with the computer** ([#96](https://github.com/ssosa-dev-net/enodix/issues/96)).
   The tests give the app the lock and sleep events themselves; a real
   Windows lock screen, suspend or hibernation, and logind's signals on a

@@ -23,6 +23,7 @@
 pub mod enrichment;
 pub mod files;
 pub mod legacy;
+pub mod logins;
 pub mod scripts;
 pub mod tunnel_ports;
 
@@ -318,6 +319,8 @@ struct LabFile {
     devices: Vec<DeviceFile>,
     #[serde(default)]
     legacy_nodes: Vec<legacy::LegacyFile>,
+    #[serde(default)]
+    login_nodes: Vec<logins::LoginFile>,
 }
 
 #[derive(Deserialize)]
@@ -401,6 +404,9 @@ pub struct Lab {
     /// The legacy SSH nodes (#82), checked by [`legacy`] and by no other
     /// check.
     pub legacy: Vec<legacy::LegacyNode>,
+    /// The nodes whose logins ask a question (#85), checked by [`logins`]
+    /// and by no other check.
+    pub logins: Vec<logins::LoginNode>,
 }
 
 pub struct LabJumpHost {
@@ -540,7 +546,7 @@ impl Lab {
     /// passwords a file names).
     pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Lab, String> {
         let file: LabFile = serde_norway::from_str(text).map_err(|error| error.to_string())?;
-        if file.devices.is_empty() && file.legacy_nodes.is_empty() {
+        if file.devices.is_empty() && file.legacy_nodes.is_empty() && file.login_nodes.is_empty() {
             return Err("it lists no devices".into());
         }
         let secret = |value: Option<String>, named: Option<String>, fallback: &str, what: &str| {
@@ -816,11 +822,24 @@ impl Lab {
             };
             legacy_nodes.push(legacy::LegacyNode::parse(node, &taken, &secret)?);
         }
+        let mut logins: Vec<logins::LoginNode> = Vec::new();
+        for node in file.login_nodes {
+            let taken = |name: &str| {
+                devices.iter().any(|d| d.name.eq_ignore_ascii_case(name))
+                    || legacy_nodes
+                        .iter()
+                        .any(|n| n.name.eq_ignore_ascii_case(name))
+                    || logins.iter().any(|n| n.name.eq_ignore_ascii_case(name))
+            };
+            let node = logins::LoginNode::parse(node, &logins, &taken, &secret)?;
+            logins.push(node);
+        }
         Ok(Lab {
             timeout: Duration::from_secs(file.timeout.unwrap_or(30).max(1)),
             jump_host,
             devices,
             legacy: legacy_nodes,
+            logins,
         })
     }
 }
@@ -923,6 +942,33 @@ impl LabRun {
                 device.command
             ));
         }
+        for node in &lab.logins {
+            let mut host = format!(
+                "address: {}
+port: {}
+credential_profile: {}
+platform: {}
+",
+                yaml_text(&node.address),
+                node.port,
+                node.name,
+                yaml_text(&node.platform)
+            );
+            if let Some(via) = &node.via {
+                host.push_str(&format!(
+                    "jump_host: {via}.yaml
+"
+                ));
+            }
+            write(&format!("{}.yaml", node.name), host)?;
+        }
+        if !lab.logins.is_empty() {
+            snippets.push_str(&format!(
+                "{}: echo enodix-login-probe
+",
+                logins::SNIPPET
+            ));
+        }
         for node in &lab.legacy {
             // One host file per switch position: the node's own settings
             // (switch off), and the same with legacy crypto on.
@@ -986,6 +1032,17 @@ credential_profile: {}
                     },
                 },
                 enable_secret: device.enable_secret.clone(),
+            };
+            store.put(&scope, &profile).map_err(|error| error.0)?;
+        }
+        for node in &lab.logins {
+            let profile = CredentialProfile {
+                name: node.name.clone(),
+                username: node.username.clone(),
+                auth: ProfileAuth::Password {
+                    password: node.password.clone(),
+                },
+                enable_secret: None,
             };
             store.put(&scope, &profile).map_err(|error| error.0)?;
         }
