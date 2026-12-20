@@ -122,8 +122,8 @@
         <p class="note">
           Any program on this computer can use a forwarded port while it is
           open; a remote forward (<code>R</code>) lets the device reach a
-          service through this computer. Forwards are set per host in the
-          workspace (<code>forwards</code>).
+          service through this computer. Forwards are set per host in the host
+          editor: the workspace's, or your own on this computer.
         </p>
         {#each sessions as session (session.id)}
           <section>
@@ -138,8 +138,13 @@
                   data-forward-row={forward.name}
                   data-forward-state={forward.state}
                   data-forward-connections={forward.connections}
+                  data-forward-own={forward.own || undefined}
                 >
-                  <span class="name">{forward.name}</span>
+                  <span class="name"
+                    >{forward.name}{#if forward.own}<span class="yours">
+                        (yours)</span
+                      >{/if}</span
+                  >
                   <code class="spec">{forward.spec}</code>
                   <span class="state" class:bad={forward.state === "failed"}
                     >{describe(forward)}</span
@@ -239,6 +244,10 @@
 
   .name {
     font-weight: var(--weight-medium);
+  }
+
+  .yours {
+    color: var(--muted);
   }
 
   code {
