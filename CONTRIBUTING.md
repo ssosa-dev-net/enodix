@@ -11,9 +11,10 @@ keys, addresses and configurations you would not publish.
 
 ## Building from source
 
-You need Node.js, a Rust toolchain and the
+You need Node.js, [rustup](https://rustup.rs/) and the
 [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) for your
-system. The tests run with [cargo-nextest](https://nexte.st/): install it
+system. rustup installs the Rust that `rust-toolchain.toml` names the first
+time `cargo` runs in the clone. The tests run with [cargo-nextest](https://nexte.st/): install it
 with `cargo install cargo-nextest --locked` or a prebuilt binary. Then, from
 a clone:
 

@@ -11,9 +11,13 @@
 #   maintainer's instruction, promotes the pre-release by hand once the
 #   evidence is attached, then runs distribute.yml (the wheel on PyPI, the
 #   installer in winget).
+# - Beside the packages it publishes CycloneDX bills of materials (the Rust
+#   tree of the app and of enodix-cli for each platform, and the npm tree),
+#   and, from a tag, GitHub attests where each published file was built
+#   (build provenance, `gh attestation verify`; docs/guide/install.md) (#175).
 # - Run by hand (Actions, Release, Run workflow), it builds the same files
-#   and keeps them as the run's artifacts. It never publishes: only a tag
-#   does, so what is published is always a tagged commit.
+#   and keeps them as the run's artifacts. It never publishes and attests
+#   nothing: only a tag does, so what is published is always a tagged commit.
 #
 # The updater key never leaves GitHub's secrets: TAURI_SIGNING_PRIVATE_KEY
 # (the key file's contents) and TAURI_SIGNING_PRIVATE_KEY_PASSWORD, kept in
@@ -102,10 +106,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Rust (stable)
+      - name: Rust (rust-toolchain.toml)
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install --no-self-update
+          rustc --version
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
@@ -147,10 +151,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential pkg-config \
             libudev-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
             libxdo-dev libssl-dev patchelf file xdg-utils rpm2cpio cpio squashfs-tools
-      - name: Rust (stable)
+      - name: Rust (rust-toolchain.toml)
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install --no-self-update
+          rustc --version
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
@@ -169,15 +173,69 @@ jobs:
             !target/dist/${{ needs.version.outputs.version }}/SHA256SUMS.txt
           if-no-files-found: error
 
-  publish:
-    name: Publish
-    needs: [version, gate, windows, linux]
-    # Only a tag publishes.
-    if: github.ref_type == 'tag'
+  # The bills of materials (CycloneDX 1.5, JSON) of what each platform's
+  # build is made of: the Rust tree of the app and of enodix-cli for each
+  # target (Cargo.lock resolved for that target, build dependencies
+  # included), and the npm tree (package-lock.json, development packages
+  # included: the interface is compiled with them). Needs no secret.
+  sbom:
+    name: Bills of materials
+    needs: [version, gate]
     runs-on: ubuntu-24.04
-    # The only job that may write: it creates the release, as a pre-release.
-    permissions:
-      contents: write
+    timeout-minutes: 30
+    env:
+      # cargo-cyclonedx, pinned: `cargo install --locked` builds this version
+      # with its own Cargo.lock, and cargo checks each crate it downloads
+      # against the checksum in the crates.io index. Not cached, so a
+      # release never runs a binary an earlier run left.
+      CARGO_CYCLONEDX_VERSION: 0.5.10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install --no-self-update
+          rustc --version
+      # npm's own `npm sbom` reads package-lock.json only: no npm ci.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Install cargo-cyclonedx
+        run: cargo install cargo-cyclonedx --locked --version "$CARGO_CYCLONEDX_VERSION"
+      - name: Write the bills of materials
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          OUT: ${{ runner.temp }}/sbom
+        run: |
+          product=$(node -p "require('./src-tauri/tauri.conf.json').productName")
+          mkdir -p "$OUT"
+          # Dated by the commit, not the run: the same commit gives the same files.
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          # Fails unless Cargo.lock is the one the builds use as it is.
+          cargo metadata --locked --format-version 1 > /dev/null
+          # One file per workspace crate, beside its Cargo.toml; the core's is
+          # left out (it is in both programs' trees).
+          for target in x86_64-pc-windows-msvc x86_64-unknown-linux-gnu; do
+            cargo cyclonedx --format json --spec-version 1.5 --target "$target" --target-in-filename
+            mv "src-tauri/enodix_$target.cdx.json" "$OUT/${product}_${VERSION}_sbom-rust-app_$target.cdx.json"
+            mv "crates/cli/enodix-cli_$target.cdx.json" "$OUT/${product}_${VERSION}_sbom-rust-cli_$target.cdx.json"
+          done
+          npm sbom --sbom-format cyclonedx --sbom-type application --package-lock-only \
+            > "$OUT/${product}_${VERSION}_sbom-npm.cdx.json"
+          node -e 'for (const f of process.argv.slice(1)) { const b = require(f); if (b.bomFormat !== "CycloneDX" || !b.components?.length) throw new Error(f + ": no components"); console.log(f, b.specVersion, b.components.length) }' "$OUT"/*.cdx.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/sbom/*
+          if-no-files-found: error
+
+  # Puts together the files a release publishes, from a tag or a run by hand
+  # alike, so that a run by hand tries this step too.
+  collect:
+    name: Release files
+    needs: [version, windows, linux, sbom]
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -208,12 +266,64 @@ jobs:
             "${product}_${VERSION}_x64-portable.zip" latest.json
           take linux "${product}_${VERSION}_amd64.deb" "${product}-${VERSION}-1.x86_64.rpm" \
             "${product}_${VERSION}_amd64.AppImage"
-          ls -l dist
-      - name: Checksums and release notes
+          sbom="${product}_${VERSION}_sbom"
+          take sbom "${sbom}-rust-app_x86_64-pc-windows-msvc.cdx.json" "${sbom}-rust-cli_x86_64-pc-windows-msvc.cdx.json" \
+            "${sbom}-rust-app_x86_64-unknown-linux-gnu.cdx.json" "${sbom}-rust-cli_x86_64-unknown-linux-gnu.cdx.json" \
+            "${sbom}-npm.cdx.json"
+          (cd dist && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/*
+          if-no-files-found: error
+
+  # Build provenance for every file the release publishes (SHA256SUMS.txt
+  # and the bills of materials included): a signed statement, kept by
+  # GitHub, that this workflow built the file from the tagged commit.
+  # `gh attestation verify <file> --repo <owner>/<repo>` checks it
+  # (docs/guide/install.md). Only from a tag: a run by hand publishes
+  # nothing, so it attests nothing. The only job with id-token and
+  # attestations: it checks out nothing and holds no other permission.
+  attest:
+    name: Attest the files
+    needs: [collect]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+  publish:
+    name: Publish
+    needs: [version, collect, attest]
+    # Only a tag publishes.
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    # The only job that may write: it creates the release, as a pre-release.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The same files the attest job attested.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Release notes
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          (cd dist && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          ls -l dist
           awk -v v="## $VERSION" '$0 == v {on=1; next} on && /^## / {exit} on' CHANGELOG.md > notes.md
           { echo; echo '```'; echo 'SHA256SUMS.txt'; cat dist/SHA256SUMS.txt; echo '```'; } >> notes.md
       - name: Publish the release

@@ -61,7 +61,9 @@ curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy
 cargo install cargo-nextest --locked
 ```
 
-`libudev-dev` is for the `serialport` crate. Rust must be 1.90 or newer.
+`libudev-dev` is for the `serialport` crate. The tree's `rust-toolchain.toml`
+names the Rust it is built with; rustup installs it the first time `cargo`
+runs in the copy (or run `rustup toolchain install` there).
 The Python suite installs Nornir from the package index the first time;
 the first package build downloads the AppImage tools.
 

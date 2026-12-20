@@ -42,6 +42,7 @@ two commands above, and there is no `latest.json` to publish.
 | `enodix-<version>-1.x86_64.rpm`     | Fedora/RHEL/openSUSE package, the same files.                                    |
 | `enodix_<version>_amd64.AppImage`   | One file that runs without installing; `enodix-cli` and the wheel are inside it. |
 | `SHA256SUMS.txt`                     | SHA-256 of every other file, in `sha256sum` format.                              |
+| `enodix_<version>_sbom-*.cdx.json`  | CycloneDX bills of materials, written by the release workflow only (below).      |
 
 Each platform's build replaces only its own files in the folder, and
 `SHA256SUMS.txt` is rewritten to list everything there, so the order of the
@@ -54,6 +55,10 @@ The script also checks the installer's signature against the public key
 the app is built with, the same way the updater will, and stops if they do
 not match (a release signed with the wrong key would strand every installed
 copy).
+
+The release workflow also writes the bills of materials (CycloneDX 1.5,
+JSON) and, from a tag, attests every published file (below, "Releasing
+with GitHub Actions"); `npm run release` does neither.
 
 Releases are not code-signed (Authenticode) yet; the README explains the
 SmartScreen prompt. Signing through Azure Artifact Signing starts at the
@@ -166,6 +171,41 @@ backup is recorded there as the maintainer's password manager only.
 > opened once after it was made. The agent that wrote this section did not
 > look for the key or its backup and invented no location.
 
+### A second key the app already trusts (not built yet)
+
+#175 asks for a way out of the "lost or leaked" cases above that needs no
+reinstall: a second key that installed copies already trust. What the
+updater allows, as of `tauri-plugin-updater` 2.14.1 (the version in
+`Cargo.lock`):
+
+- Its configuration takes **one** public key (`plugins.updater.pubkey`, a
+  string), and its check of a download (`verify_signature`) tries that one
+  key. `latest.json` carries one signature per platform. So a second key
+  cannot be added through the configuration or the manifest.
+- It lets the app choose the key when it runs: `UpdaterBuilder::pubkey`
+  replaces the configured key, and `Update::verify(bytes)` checks a
+  download against it without installing anything.
+
+A plan that fits, which needs a change to the app (a ticket of its own):
+
+1. Make a standby key pair the same way as the release key, with its own
+   password. Its private half is kept **offline only** (the encrypted USB
+   stick and the password manager), never as a repository secret until it
+   is needed.
+2. Build both public halves into the app (`src-tauri/updater-key.pub` and a
+   standby file beside it). The shell's install command checks the
+   download against the release key first and, only if that check fails,
+   builds the updater again with the standby key and checks with it;
+   `update::updater_config_installs` holds the standby key to the same
+   rules. Releases keep signing with the release key.
+3. If the release key is lost or leaks, sign the next release with the
+   standby key: every copy built after step 2 installs it by itself. That
+   release then carries a new standby key, and the old release key is
+   dropped from the app.
+
+Copies older than step 2 still need the hand-installed release of "If the
+updater key is lost or leaks".
+
 ## Checking the update path
 
 The installer check in Windows Sandbox also checks the update path (#88),
@@ -221,6 +261,22 @@ release gate"). It refuses a tag that does not match the version in
 `Cargo.toml`, or a version the changelog has no section for, and, before
 building anything, one that fails the gate's automatic checks.
 
+Beside the builds (#175):
+
+- The `sbom` job writes the bills of materials with `cargo-cyclonedx`
+  (pinned in the job, installed fresh each run) and npm's own `npm sbom`:
+  the Rust tree of the app and of `enodix-cli` for each target the release
+  builds, Cargo.lock resolved for that target, and the npm tree from
+  `package-lock.json`. They are dated by the commit, so the same commit
+  gives the same files.
+- The `collect` job takes each build's files (below) and writes
+  `SHA256SUMS.txt`; a run by hand stops there.
+- From a tag, the `attest` job (the only one with `id-token: write` and
+  `attestations: write`, and nothing else) has GitHub attest every file
+  `collect` gathered, with `actions/attest-build-provenance`, before
+  `publish` uploads those same files. Users check a file with
+  `gh attestation verify` (`docs/guide/install.md`, "Verify a download").
+
 1. On a branch, set the version and the changelog (step 1 of "Each release"
    below), open a pull request and merge it once CI passes.
 2. On a computer of the maintainer's, from the merged `main`: the checks CI
@@ -242,8 +298,20 @@ building anything, one that fails the gate's automatic checks.
    git push origin v<version>
    ```
 
-5. Attach the evidence to the release's ticket and promote the pre-release
-   (see "The release gate"). Then step 6 below (an installed copy of the
+5. Check the attestations on the pre-release's files, from a folder with
+   every file of the release downloaded
+   (`gh release download v<version> --repo ssosa-dev-net/enodix`):
+
+   ```sh
+   for f in enodix_*; do gh attestation verify "$f" --repo ssosa-dev-net/enodix \
+     --signer-workflow ssosa-dev-net/enodix/.github/workflows/release.yml \
+     --source-ref refs/tags/v<version> --deny-self-hosted-runners || echo "FAILED: $f"; done
+   ```
+
+   Each file must say `Verification succeeded!` (also `latest.json` and
+   `SHA256SUMS.txt`), and each `*.cdx.json` must open as JSON listing
+   components. Then attach the evidence to the release's ticket and promote
+   the pre-release (see "The release gate"). Then step 6 below (an installed copy of the
    previous version offers the update) and step 7 (clean up).
 6. After promoting, run the Distribute workflow by hand (next section). Check
    that its run is green, and follow the winget pull request it opens until
@@ -286,7 +354,8 @@ when the lab is reachable. Nothing is tagged until all of this holds:
 4. **Two settings of the repository are not set today**: a required reviewer
    on the `release` environment, and a tag ruleset on `v*` so that only the
    maintainer can create those tags. They are optional hardening, not a
-   condition of a release; a workflow cannot make them (see the ticket).
+   condition of a release; a workflow cannot make them (#175, and "What the
+   maintainer sets by hand" below).
 
 The maintainer, or an agent acting on the maintainer's instruction, checks
 these, tags, promotes and runs Distribute.
@@ -307,6 +376,35 @@ as warnings and goes on, since it publishes nothing. It cannot tell whether
 the smoke and lab output exist, or whether the wave is over: those are for
 whoever cuts the release.
 
+### What the maintainer sets by hand (#175)
+
+No workflow or agent can set these; each is the maintainer's, in the
+repository's settings or offline:
+
+1. **A required reviewer on the `release` environment** (Settings,
+   Environments, release, Required reviewers: the maintainer). The Windows
+   job then waits for an approval before it can read the updater key, so a
+   pushed tag alone cannot sign anything.
+2. **A ruleset for `v*` tags** (Settings, Rules, Rulesets, New tag ruleset:
+   target `v*`; restrict creations, updates and deletions; the maintainer
+   alone on the bypass list). Only the maintainer can then push a tag that
+   starts a release.
+3. **An offline copy of the updater key**: the key file and its password on
+   a medium that is not online (the encrypted USB stick of step 3 above),
+   recorded in the OWNER TODO of "If the updater key is lost or leaks".
+4. **A plan for a second key**: "A second key the app already trusts"
+   above. It needs a ticket for the app's side before the standby key
+   means anything.
+
+### The Rust toolchain
+
+`rust-toolchain.toml` names the Rust every build uses: CI, the release
+workflow and your own computer (rustup installs it the first time `cargo`
+runs in the tree). To move to a newer Rust, raise `channel` there in a pull
+request of its own; CI then checks the tree with it, and the next release
+is built with exactly the Rust CI passed. `rust-version` in `Cargo.toml` is
+the oldest Rust the code builds with, a separate thing.
+
 ### Review of every pull request before it merges
 
 Each pull request gets this before a squash merge. The verdict goes in a
@@ -317,7 +415,8 @@ comment on the pull request.
   checks the standing rules of `CLAUDE.md`. Blocking findings go back to the
   implementer and are reviewed again after the fix. For a `security` issue the reviewer also writes a test of their
   own that tries to break the fix, and says what happened.
-- **Mechanical checks from a clean clone**, after `rustup update stable`:
+- **Mechanical checks from a clean clone**, with the Rust of
+  `rust-toolchain.toml` (rustup installs it on the first `cargo` there):
   `npm run format:check`, `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo nextest run --workspace`, `npm run lint`, and `npm run test:python` when
   `python/` or `crates/cli/` changed. CI must be green on Ubuntu and Windows.
@@ -507,6 +606,9 @@ not on PyPI.
    from `target/dist/<version>/`, and paste the version's section of
    `CHANGELOG.md` and `SHA256SUMS.txt` into the release notes. Make `latest.json` reachable at `ENODIX_UPDATE_ENDPOINT` **last**,
    once the installer can be downloaded.
+   A release published this way has no attestations (only the release
+   workflow can make them) and no bills of materials unless you write them
+   with the commands of the workflow's `sbom` job; say so in its notes.
 
 6. Check: an installed copy of the previous version shows the notice
    (**Check now** in Preferences), and installing works. On Linux, install
