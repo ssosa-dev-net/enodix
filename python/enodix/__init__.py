@@ -29,6 +29,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 from ._cli import (
     EXIT_FAILED,
     EXIT_NOT_KEPT,
+    EXIT_NOT_RUN,
     EXIT_OK,
     EXIT_SKIPPED,
     EXIT_USAGE,
@@ -52,6 +53,7 @@ except ImportError:  # the source tree
 __all__ = [
     "EXIT_FAILED",
     "EXIT_NOT_KEPT",
+    "EXIT_NOT_RUN",
     "EXIT_OK",
     "EXIT_SKIPPED",
     "EXIT_USAGE",

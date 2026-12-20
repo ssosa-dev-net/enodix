@@ -47,7 +47,9 @@ use enodix_core::session::SessionManager;
 use enodix_core::workspace::Workspace;
 use serde::Serialize;
 
-use crate::credentials::{approval_to_print, data_folder, local_folder, open_store};
+use crate::credentials::{
+    approval_to_print, data_folder, local_folder, open_store, open_store_unasked,
+};
 use crate::{
     arguments_and_limit, option_and_value, option_value, print, Failure, END_OF_OPTIONS, NAME,
 };
@@ -61,6 +63,13 @@ pub(crate) const SKIPPED_STATUS: u8 = 3;
 /// The exit status of a run whose hosts that ran all finished, but which
 /// could not be kept whole with the app's runs (#362).
 pub(crate) const NOT_KEPT_STATUS: u8 = 4;
+/// The exit status of a scheduled run (`--scheduled`, #329) that did not
+/// run at all: nobody can unlock the vault its logins are in, or its plan
+/// is not the one reviewed. It is kept with the app's runs, saying why.
+pub(crate) const NOT_RUN_STATUS: u8 = 5;
+
+/// The longest name `--scheduled` takes, in characters.
+const MOST_SCHEDULE_NAME: usize = 100;
 
 /// The options of `run` and `backup` besides the limit, as given.
 #[derive(Default)]
@@ -71,6 +80,8 @@ struct Switches {
     plan: bool,
     allow_skipped: bool,
     expect: Option<String>,
+    /// The schedule that started the run (#329).
+    scheduled: Option<String>,
 }
 
 const PRODUCTION: &str = "--production";
@@ -79,6 +90,7 @@ const JSON: &str = "--json";
 const PLAN: &str = "--plan";
 const EXPECT: &str = "--expect-digest";
 const ALLOW_SKIPPED: &str = "--allow-skipped";
+const SCHEDULED: &str = "--scheduled";
 
 /// `run <workspace> <saved job> [limit] [switches]`.
 pub fn run(args: &[String]) -> Result<(), Failure> {
@@ -89,6 +101,11 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
             root,
             &switches,
             Some(name),
+            |workspace| {
+                let (target, job) =
+                    job::saved_job_within(workspace, name, &limit).map_err(|e| e.to_string())?;
+                Ok((target, job.step.clone()))
+            },
             |workspace, profiles, allowed| {
                 job::plan_saved_within(workspace, profiles, name, &limit, allowed)
                     .map_err(|e| e.to_string())
@@ -104,19 +121,28 @@ pub fn backup(args: &[String]) -> Result<(), Failure> {
     let (args, switches) = switches(args)?;
     with_json_errors(&switches, || {
         let ([root], limit) = arguments_and_limit(&args, ["workspace folder"])?;
-        let done = unattended(root, &switches, None, |workspace, profiles, allowed| {
-            let target = job::target_of(workspace, &limit).map_err(|e| e.to_string())?;
-            let plan = job::plan_unattended(
-                workspace,
-                profiles,
-                &target,
-                &JobStep::ConfigBackup,
-                None,
-                allowed,
-            )
-            .map_err(|e| e.to_string())?;
-            Ok((target, plan))
-        })?;
+        let done = unattended(
+            root,
+            &switches,
+            None,
+            |workspace| {
+                let target = job::target_of(workspace, &limit).map_err(|e| e.to_string())?;
+                Ok((target, JobStep::ConfigBackup))
+            },
+            |workspace, profiles, allowed| {
+                let target = job::target_of(workspace, &limit).map_err(|e| e.to_string())?;
+                let plan = job::plan_unattended(
+                    workspace,
+                    profiles,
+                    &target,
+                    &JobStep::ConfigBackup,
+                    None,
+                    allowed,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok((target, plan))
+            },
+        )?;
         Ok((done, "the config backup".to_string()))
     })
 }
@@ -170,9 +196,14 @@ fn switches(args: &[String]) -> Result<(Vec<String>, Switches), Failure> {
             break;
         }
         let (option, attached) = option_and_value(arg);
-        if option == EXPECT {
+        if option == EXPECT || option == SCHEDULED {
             let value = option_value(option, attached, &mut args)?;
-            if switches.expect.replace(value.trim().to_string()).is_some() {
+            let slot = if option == EXPECT {
+                &mut switches.expect
+            } else {
+                &mut switches.scheduled
+            };
+            if slot.replace(value.trim().to_string()).is_some() {
                 return Err(Failure::Usage(format!("{option} given twice")));
             }
             continue;
@@ -200,6 +231,28 @@ fn switches(args: &[String]) -> Result<(Vec<String>, Switches), Failure> {
             "{GUARDED} needs {EXPECT} <digest>, the digest {PLAN} shows for the lines you looked at: \
              it never says yes to lines nobody has seen"
         )));
+    }
+    if let Some(name) = &switches.scheduled {
+        if switches.plan {
+            return Err(Failure::Usage(format!(
+                "{SCHEDULED} is for a run a schedule starts, not for {PLAN}"
+            )));
+        }
+        if switches.expect.is_none() {
+            return Err(Failure::Usage(format!(
+                "{SCHEDULED} needs {EXPECT} <digest>, the digest {PLAN} shows for the plan that \
+                 was reviewed: a schedule never runs a plan nobody has seen"
+            )));
+        }
+        if name.is_empty()
+            || name.chars().count() > MOST_SCHEDULE_NAME
+            || name.chars().any(char::is_control)
+        {
+            return Err(Failure::Usage(format!(
+                "{SCHEDULED} takes the schedule's name: 1 to {MOST_SCHEDULE_NAME} characters, \
+                 none of them a control character"
+            )));
+        }
     }
     Ok((rest, switches))
 }
@@ -281,10 +334,12 @@ struct Summary {
     step: JobStep,
     #[serde(rename = "target")]
     target: JobTarget,
-    /// The plan's review digest.
+    /// The plan's review digest; `None` for a scheduled run that could
+    /// not read the logins to plan with (#329).
     #[serde(rename = "digest")]
-    digest: String,
-    /// The kept run's id; `None` when nothing ran (no run is kept).
+    digest: Option<String>,
+    /// The kept run's id; `None` when nothing ran (no run is kept), but a
+    /// scheduled run that did not run is kept (#329).
     #[serde(rename = "run")]
     run: Option<String>,
     /// Every host that ran, in plan order.
@@ -310,6 +365,12 @@ struct Summary {
     /// written with the app's runs.
     #[serde(rename = "unkept", skip_serializing_if = "Option::is_none")]
     unkept: Option<String>,
+    /// The schedule that started it (`--scheduled`, #329).
+    #[serde(rename = "schedule", skip_serializing_if = "Option::is_none")]
+    schedule: Option<String>,
+    /// Why a scheduled run did not run at all (#329); it is kept so.
+    #[serde(rename = "not_run", skip_serializing_if = "Option::is_none")]
+    not_run: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -347,10 +408,16 @@ struct SkippedShown {
 /// Opens the workspace and the stores, plans with `plan` (production hosts
 /// and guarded lines left out as the switches say), and shows the plan
 /// (`--plan`) or runs it and keeps the run.
+///
+/// A scheduled run (`--scheduled`, #329) never asks for logins: when it
+/// cannot have them, or its plan is not the one expected, it keeps a run
+/// that did not run, saying why, with the target and step `intended` names
+/// (no login read for them).
 fn unattended(
     root: &str,
     switches: &Switches,
     job: Option<&str>,
+    intended: impl FnOnce(&Workspace) -> Result<(JobTarget, JobStep), String>,
     plan: impl FnOnce(&Workspace, &Profiles<'_>, &Unattended) -> Result<(JobTarget, JobPlan), String>,
 ) -> Result<Done, Failure> {
     // Running jobs from a script job would reach past its hosts.
@@ -379,7 +446,57 @@ fn unattended(
     let settings = data_folder()?;
     let folders = data_folders::located(&settings, &local_folder()?);
     let preferences = Preferences::load(&settings);
-    let store = open_store()?;
+    let shown_workspace = || WorkspaceShown {
+        root: workspace.root().display().to_string(),
+        id: id.clone(),
+    };
+    let job = job.map(|name| {
+        workspace
+            .saved_job(name)
+            .map_or_else(|| name.trim().to_string(), |job| job.name.clone())
+    });
+    let mut runs = RunStore::new(folders.jobs.clone()).with_app_version(env!("CARGO_PKG_VERSION"));
+    if let Some(schedule) = &switches.scheduled {
+        runs = runs.with_schedule(schedule);
+    }
+    // A scheduled run that cannot run is kept, saying why (#329).
+    let not_run = |target: JobTarget, step: JobStep, digest: Option<String>, reason: String| {
+        wait_for_operator();
+        let run = runs
+            .keep_not_run(&id, &target, &step, &reason)
+            .map_err(|error| {
+                Failure::Error(format!("{reason}; and it could not be kept: {error}"))
+            })?;
+        Ok(Done::Run(Summary {
+            format: FORMAT,
+            workspace: shown_workspace(),
+            job: job.clone(),
+            step,
+            target,
+            digest,
+            run: Some(run),
+            hosts: Vec::new(),
+            skipped: Vec::new(),
+            git: None,
+            ok: false,
+            approval: None,
+            error: None,
+            unkept: None,
+            schedule: switches.scheduled.clone(),
+            not_run: Some(reason),
+        }))
+    };
+    let store = if switches.scheduled.is_some() {
+        match open_store_unasked(&settings) {
+            Ok(store) => store,
+            Err(reason) => {
+                let (target, step) = intended(&workspace).map_err(Failure::Error)?;
+                return not_run(target, step, None, reason);
+            }
+        }
+    } else {
+        open_store()?
+    };
     let profiles = Profiles::new(store.store(), &workspace)
         .for_command_line()
         .with_places(LoginPlaces::in_data_folder(&settings))
@@ -398,15 +515,6 @@ fn unattended(
         ));
     }
     let digest = planned.review_digest();
-    let shown_workspace = || WorkspaceShown {
-        root: workspace.root().display().to_string(),
-        id: id.clone(),
-    };
-    let job = job.map(|name| {
-        workspace
-            .saved_job(name)
-            .map_or_else(|| name.trim().to_string(), |job| job.name.clone())
-    });
     let skipped: Vec<SkippedShown> = planned
         .skipped
         .iter()
@@ -426,7 +534,7 @@ fn unattended(
         return Ok(Done::Plan(PlanShown {
             format: FORMAT,
             workspace: shown_workspace(),
-            job,
+            job: job.clone(),
             step: planned.step.clone(),
             target,
             digest,
@@ -447,6 +555,13 @@ fn unattended(
         }));
     }
     if let Some(expected) = differs {
+        if switches.scheduled.is_some() {
+            let reason = format!(
+                "the plan is not the one reviewed for this schedule (expected digest {expected}, \
+                 now {digest}): nothing was run; review it again"
+            );
+            return not_run(target, planned.step.clone(), Some(digest), reason);
+        }
         return Err(Failure::Error(format!(
             "the plan is not the one expected (expected digest {expected}, now {digest}): nothing \
              was run; look at it with {PLAN}"
@@ -456,10 +571,10 @@ fn unattended(
     let mut summary = Summary {
         format: FORMAT,
         workspace: shown_workspace(),
-        job,
+        job: job.clone(),
         step: planned.step.clone(),
         target: target.clone(),
-        digest,
+        digest: Some(digest),
         run: None,
         hosts: Vec::new(),
         skipped,
@@ -468,6 +583,8 @@ fn unattended(
         approval: approval_to_print(&store).map(|approval| approval.as_str().to_string()),
         error: None,
         unkept: None,
+        schedule: switches.scheduled.clone(),
+        not_run: None,
     };
 
     let configs = ConfigStore::new(folders.configs.clone());
@@ -480,11 +597,7 @@ fn unattended(
         approvals: Approvals::in_data_folder(&settings),
         ..JobOptions::default()
     };
-    // The run names who ran it: no window to keep answering here, so wait
-    // for the system's answer (started in `main`) a while, rather than
-    // record the environment's (#363).
-    enodix_core::logging::wait_for_operator_lookup(std::time::Duration::from_secs(10));
-    let runs = RunStore::new(folders.jobs.clone()).with_app_version(env!("CARGO_PKG_VERSION"));
+    wait_for_operator();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -546,6 +659,13 @@ fn unattended(
     Ok(Done::Run(summary))
 }
 
+/// The run names who ran it: no window to keep answering here, so wait for
+/// the system's answer (started in `main`) a while, rather than record the
+/// environment's (#363).
+fn wait_for_operator() {
+    enodix_core::logging::wait_for_operator_lookup(std::time::Duration::from_secs(10));
+}
+
 /// Prints what was done (of `what`) and fails unless it went well.
 fn report(done: Done, what: &str, switches: &Switches) -> Result<(), Failure> {
     let summary = match done {
@@ -562,6 +682,12 @@ fn report(done: Done, what: &str, switches: &Switches) -> Result<(), Failure> {
     }
     if let Some(error) = summary.error {
         return Err(Failure::Error(error));
+    }
+    if let Some(reason) = summary.not_run {
+        return Err(Failure::Incomplete {
+            status: NOT_RUN_STATUS,
+            message: format!("the scheduled run did not run: {reason}"),
+        });
     }
     if let (Some(unkept), Some(run)) = (&summary.unkept, &summary.run) {
         let message = format!("the run {run} is not kept whole: {unkept}");
@@ -657,6 +783,14 @@ fn report_plan(plan: PlanShown, what: &str, switches: &Switches) -> Result<(), F
 /// The summary for a person.
 fn text(summary: &Summary, what: &str) -> String {
     let mut out = String::new();
+    if let (Some(reason), Some(run)) = (&summary.not_run, &summary.run) {
+        let schedule = summary.schedule.as_deref().unwrap_or_default();
+        out.push_str(&format!(
+            "Did not run {what} (schedule {schedule:?}): {reason}.\nKept as run {run} with the \
+             app's runs.\n"
+        ));
+        return out;
+    }
     match &summary.run {
         Some(run) => out.push_str(&format!(
             "Ran {what} on {} host{}: run {run}, kept with the app's runs.\n",
@@ -749,7 +883,7 @@ mod tests {
             target: JobTarget::Folder {
                 path: String::new(),
             },
-            digest: "0".repeat(64),
+            digest: Some("0".repeat(64)),
             run: Some("run-1".into()),
             hosts: vec![HostShown {
                 id: "r1.yaml".into(),
@@ -770,6 +904,8 @@ mod tests {
             approval: None,
             error: None,
             unkept: unkept.map(str::to_string),
+            schedule: None,
+            not_run: None,
         }
     }
 

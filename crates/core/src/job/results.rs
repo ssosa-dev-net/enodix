@@ -88,6 +88,16 @@ pub struct StoredRun {
     /// (#153). `None` for a run kept before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<Operator>,
+    /// The schedule that started it (#329), as the headless binary was
+    /// told (`--scheduled`); `None` for a run started any other way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    /// Why a scheduled run did not run at all (#329): nobody can unlock the
+    /// vault its logins are in, or its plan is no longer the one reviewed.
+    /// Such a run has no hosts and ended when it started
+    /// ([`RunStore::keep_not_run`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_run: Option<String>,
 }
 
 /// Who ran something, as the operating system and the app say (#153): what
@@ -292,6 +302,8 @@ pub struct RunStore {
     root: PathBuf,
     /// The app's version a run is recorded with (#153).
     app_version: String,
+    /// The schedule every run begun here names (#329).
+    schedule: Option<String>,
     active: Active,
     listed: Listed,
 }
@@ -356,6 +368,7 @@ impl RunStore {
         Self {
             root: root.into(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
+            schedule: None,
             active: Active::default(),
             listed: Listed::default(),
         }
@@ -367,6 +380,56 @@ impl RunStore {
     pub fn with_app_version(mut self, version: &str) -> Self {
         self.app_version = version.to_string();
         self
+    }
+
+    /// The same store, recording every run as started by the schedule
+    /// `name` (#329): the headless binary's `--scheduled`.
+    #[must_use]
+    pub fn with_schedule(mut self, name: &str) -> Self {
+        self.schedule = Some(name.to_string());
+        self
+    }
+
+    /// Keeps a run that did not run at all (#329), for `reason`: a
+    /// scheduled run whose logins nobody can unlock, or whose plan is no
+    /// longer the one reviewed. It is listed like any other run, ended when
+    /// it started, with no hosts, the step (without secret-looking
+    /// answers) and the target it would have run, and `reason` as its
+    /// [`StoredRun::not_run`]. Its id.
+    pub fn keep_not_run(
+        &self,
+        workspace: &str,
+        target: &JobTarget,
+        step: &JobStep,
+        reason: &str,
+    ) -> Result<String, ResultsError> {
+        let parent = self.workspace_folder(workspace)?;
+        crate::private::make_folders(&parent).map_err(io_error(&parent))?;
+        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+        let (id, folder) = create_unused(&parent, &stamp).map_err(io_error(&parent))?;
+        let at = now();
+        let run = StoredRun {
+            id: id.clone(),
+            workspace: workspace.to_string(),
+            target: target.clone(),
+            step: crate::workspace::without_secret_answers(step),
+            started: at.clone(),
+            ended: Some(at),
+            hosts: Vec::new(),
+            skipped: Vec::new(),
+            targets: Vec::new(),
+            facts: None,
+            file: None,
+            cancel_reason: None,
+            operator: Some(Operator::here(&self.app_version)),
+            schedule: self.schedule.clone(),
+            not_run: Some(reason.to_string()),
+        };
+        if let Err(error) = write_description(&folder, &run) {
+            let _ = fs::remove_dir_all(&folder);
+            return Err(error);
+        }
+        Ok(id)
     }
 
     /// The runs of `workspace` still being recorded (their jobs run), in
@@ -497,6 +560,8 @@ impl RunStore {
             }),
             cancel_reason: None,
             operator: Some(Operator::here(&self.app_version)),
+            schedule: self.schedule.clone(),
+            not_run: None,
         };
         let mut recorder = RunRecorder {
             folder,
@@ -1085,16 +1150,22 @@ impl RunRecorder {
     fn save(&mut self) -> Result<(), ResultsError> {
         self.saved = Instant::now();
         self.unsaved = false;
-        let text = serde_norway::to_string(&self.run).map_err(|error| ResultsError::Damaged {
-            run: self.run.id.clone(),
-            reason: error.to_string(),
-        })?;
-        let path = self.folder.join(RUN_FILE);
-        let temporary = self.folder.join(format!(".{RUN_FILE}.tmp"));
-        crate::private::write(&temporary, text)
-            .and_then(|()| fs::rename(&temporary, &path))
-            .map_err(io_error(&path))
+        write_description(&self.folder, &self.run)
     }
+}
+
+/// Writes `run`'s description into its `folder`, whole (a temporary file
+/// renamed), so that it is never read half written.
+fn write_description(folder: &Path, run: &StoredRun) -> Result<(), ResultsError> {
+    let text = serde_norway::to_string(run).map_err(|error| ResultsError::Damaged {
+        run: run.id.clone(),
+        reason: error.to_string(),
+    })?;
+    let path = folder.join(RUN_FILE);
+    let temporary = folder.join(format!(".{RUN_FILE}.tmp"));
+    crate::private::write(&temporary, text)
+        .and_then(|()| fs::rename(&temporary, &path))
+        .map_err(io_error(&path))
 }
 
 fn held_listed(listed: &Listed) -> MutexGuard<'_, HashMap<PathBuf, (Stamp, StoredRun)>> {
