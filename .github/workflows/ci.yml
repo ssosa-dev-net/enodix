@@ -2,7 +2,7 @@
 # `npm run check` (format check, clippy, svelte-check, the interface tests,
 # every Rust test) and
 # `npm run test:python` (the Python bridge against the headless binary), on
-# Linux and on Windows. The containerlab suite and the installer checks
+# Linux and on Windows, each on x64 and on ARM64 (#172). The containerlab suite and the installer checks
 # need a lab or Windows Sandbox and stay local (docs/dev/releasing.md); the
 # smoke test has a job of its own below.
 name: CI
@@ -34,7 +34,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest]
+        # GitHub's ARM64 runners for public repositories: the releases are
+        # built for ARM64 too (#172).
+        os: [ubuntu-24.04, windows-latest, ubuntu-24.04-arm, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -55,6 +57,12 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           rustc --version
+
+      # ring builds for Windows on ARM with clang only (its BUILDING.md).
+      - name: clang for ring (Windows on ARM)
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
+        shell: bash
+        run: scripts/windows-arm-clang.sh
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -90,6 +98,9 @@ jobs:
       - name: Release gate tests
         if: runner.os == 'Linux'
         run: npm run test:release-gate
+
+      - name: Release files tests (latest.json, the architectures)
+        run: npm run test:release-files
 
       - name: Lint (clippy, svelte-check)
         run: npm run lint

@@ -18,7 +18,7 @@
 # It builds nothing. It downloads the release's files and checks them against
 # the release's SHA256SUMS.txt, so PyPI gets the wheel that is in the
 # portable zip, byte for byte, and the winget manifest is checked to name the
-# installer's published SHA-256 before its pull request is opened.
+# installers' published SHA-256 (x64 and ARM64) before its pull request is opened.
 name: Distribute
 
 on:
@@ -194,18 +194,25 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
           REPO: ${{ github.repository }}
           VERSION: ${{ inputs.version }}
+        # Every installer the release has: x64 and, from the first release
+        # built for it, ARM64 (#172). Komac reads each one's architecture
+        # from the file.
         run: |
-          installer=$(grep -o '[^ ]*_x64-setup\.exe$' release/SHA256SUMS.txt)
+          urls=()
+          for installer in $(grep -oE '[^ ]*_(x64|arm64)-setup\.exe$' release/SHA256SUMS.txt); do
+            urls+=("https://github.com/$REPO/releases/download/v$VERSION/$installer")
+          done
+          printf '%s\n' "${urls[@]}"
           "$KOMAC" update "$WINGET_ID" --version "$VERSION" \
-            --urls "https://github.com/$REPO/releases/download/v$VERSION/$installer" \
+            --urls "${urls[@]}" \
             --release-notes-url "https://github.com/$REPO/releases/tag/v$VERSION" \
             --output manifests --exit
-      - name: Check that the manifest names the published installer
+      - name: Check that the manifest names the published installers
         if: steps.package.outputs.exists == 'true'
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          expected=$(grep '_x64-setup\.exe$' release/SHA256SUMS.txt | cut -d ' ' -f 1)
+          expected=$(grep -E '_(x64|arm64)-setup\.exe$' release/SHA256SUMS.txt | cut -d ' ' -f 1 | sort -u)
           folder=$(find manifests -type d -path "*/$VERSION" | head -n 1)
           test -n "$folder" || { echo "Komac wrote no manifest for $VERSION"; exit 1; }
           echo "MANIFESTS=$folder" >> "$GITHUB_ENV"
