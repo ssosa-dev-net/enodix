@@ -1055,6 +1055,70 @@ fn a_scheduled_run_whose_logins_are_in_the_vault_is_kept_as_not_run() {
     assert_eq!(device.logins(), 0);
 }
 
+/// The arguments the app gives the system's scheduler for a schedule
+/// (`ScheduledRun::arguments`) are taken by the binary as they are meant:
+/// the schedule, the digest and the limit (here the run is kept as not
+/// run, its logins being in the vault).
+#[test]
+fn the_arguments_a_schedule_registers_are_understood() {
+    use enodix_core::inventory::Limit;
+    use enodix_core::schedule::{ScheduledRun, ScheduledWork};
+
+    let device = Device::start("r1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        ("Site/r2.yaml", host(&device, "")),
+        ("_snippets.yaml", "Hello: echo hello\n".into()),
+        (
+            "_jobs.yaml",
+            "Greet:\n  snippet: Hello\n  folder: Site\n".into(),
+        ),
+    ]);
+    make_vault(&setup);
+    let scheduled = |work: ScheduledWork, limit: Limit| ScheduledRun {
+        name: "Every night".into(),
+        work,
+        workspace: setup.workspace.clone(),
+        limit,
+        digest: "0".repeat(64),
+        production: true,
+        guarded: true,
+        allow_skipped: true,
+    };
+    let runs = [
+        scheduled(ScheduledWork::Backup, Limit::Folder("site".into())),
+        scheduled(
+            ScheduledWork::SavedJob {
+                name: "Greet".into(),
+            },
+            Limit::Hosts(vec!["Site/r2.yaml".into()]),
+        ),
+    ];
+    for run in &runs {
+        let arguments = run.arguments();
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let output = setup.command(&arguments).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(5),
+            "{arguments:?}: {}",
+            stderr(&output)
+        );
+    }
+    let kept = setup.runs();
+    assert_eq!(kept.len(), 2);
+    assert!(kept
+        .iter()
+        .all(|run| run.schedule.as_deref() == Some("Every night")));
+    let targets: Vec<Value> = kept
+        .iter()
+        .map(|run| serde_json::to_value(&run.target).unwrap())
+        .collect();
+    assert!(targets.contains(&serde_json::json!({"kind": "folder", "path": "Site"})));
+    assert!(targets.contains(&serde_json::json!({"kind": "hosts", "ids": ["Site/r2.yaml"]})));
+    assert_eq!(device.logins(), 0);
+}
+
 /// With its logins in the keychain, a scheduled run runs the plan that was
 /// reviewed and names its schedule in the kept run; once the plan is no
 /// longer that one, it runs nothing and is kept as not run (#329). The
