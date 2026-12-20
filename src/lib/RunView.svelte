@@ -352,7 +352,9 @@
           ? "running"
           : runState(run) === "interrupted"
             ? "interrupted"
-            : `${counts(run).done} done`}{counts(run).failed
+            : run.not_run
+              ? "not run"
+              : `${counts(run).done} done`}{counts(run).failed
           ? `, ${counts(run).failed} failed`
           : ""}{counts(run).cancelled
           ? `, ${counts(run).cancelled} cancelled`
@@ -360,6 +362,17 @@
       >
     </header>
     <section class="run" data-run-details={run.id}>
+      {#if run.schedule}
+        <!-- Started by a schedule, through enodix-cli (#329). -->
+        <p class="note" data-run-schedule={run.schedule}>
+          Started by the schedule “{run.schedule}”.
+        </p>
+      {/if}
+      {#if run.not_run}
+        <p class="note" data-run-not-run>
+          Did not run: {run.not_run}.
+        </p>
+      {/if}
       {#if run.cancel_reason}
         <!-- Not cancelled by the user (#124). -->
         <p class="note" data-run-cancel-reason>

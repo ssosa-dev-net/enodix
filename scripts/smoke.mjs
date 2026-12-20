@@ -4714,9 +4714,72 @@ async function vault({ app, devtools, evaluate, step }) {
     "the headless binary was refused while the vault was locked, and got the login from the unlocked app once the user allowed it",
   );
 
+  await scheduledRunNotRun(again, step);
+
   await lockWhileRunning({ current: next, step });
 
   return vaultUpkeep({ current: next, vaultFile, hostRow, step });
+}
+
+/**
+ * A scheduled run (#329) with the vault on: the headless binary started as
+ * a scheduler would (`--scheduled`, no console) never asks the unlocked
+ * app, runs nothing and exits 5; the Jobs side view lists the run it kept
+ * as not run, and its tab names the schedule and why.
+ */
+async function scheduledRunNotRun(evaluate, step) {
+  const result = spawnSync(
+    join(APP_FOLDER, "enodix-cli.exe"),
+    [
+      "backup",
+      workspace,
+      "--folder",
+      "Lab",
+      "--scheduled",
+      "Smoke nightly",
+      "--expect-digest",
+      "0".repeat(64),
+      "--json",
+    ],
+    {
+      encoding: "utf8",
+      windowsHide: true,
+      env: { ...process.env, ENODIX_DATA_DIR: appData },
+      timeout: 30_000,
+    },
+  );
+  if (result.status !== 5) {
+    fail(
+      `enodix-cli --scheduled with the vault on: ${result.status} ${result.stderr} ${result.error ?? ""}`,
+    );
+  }
+  const summary = JSON.parse(result.stdout);
+  if (!summary.run || !String(summary.not_run).includes("vault")) {
+    fail(`enodix-cli --scheduled kept ${result.stdout}`);
+  }
+  if (await evaluate(`!!document.querySelector("[data-agent-question]")`)) {
+    fail("a scheduled run asked the app for the logins");
+  }
+  await showSideView(evaluate, "jobs");
+  const row = `${JOBS_SIDE} [data-run="${summary.run}"]`;
+  await until("the scheduled run listed as not run", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(row)})?.matches("[data-run-not-run][data-run-scheduled='Smoke nightly']") ?? false`,
+    ),
+  );
+  await openRun(evaluate, summary.run);
+  const details = `${RUN_TAB} [data-run-details="${summary.run}"]`;
+  if (
+    !(await evaluate(
+      `!!document.querySelector(${JSON.stringify(`${details} [data-run-schedule="Smoke nightly"]`)}) && (document.querySelector(${JSON.stringify(`${details} [data-run-not-run]`)})?.textContent ?? "").includes("vault")`,
+    ))
+  ) {
+    fail("the scheduled run's tab does not say its schedule and why");
+  }
+  await closeTabOf(evaluate, details);
+  step(
+    "a scheduled run with the vault on ran nothing, asked nobody, and is listed as not run with its schedule and why",
+  );
 }
 
 /**
