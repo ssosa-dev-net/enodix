@@ -1014,8 +1014,9 @@ system's certificate authorities).
   path); set when a release runs, it replaces the release's own address
   too. The app honours it only when it is an HTTPS address, or plain HTTP
   to this computer (loopback). Any other value is ignored, with a warning
-  in the app's log, and the release's own address is asked as if the
-  variable were not set: a bad value never turns the check off. The release
+  printed on standard error (which a Windows release build, having no
+  console, does not show), and the release's own address is asked as if
+  the variable were not set: a bad value never turns the check off. The release
   key's signature check and the version check below hold whatever address
   answers.
 - Nothing is downloaded until you click **Install and restart**, and only
@@ -1409,8 +1410,9 @@ check imports nothing before it has taken that folder off Python's path.
   (credentials in memory, or no keychain) and `ENODIX_WEB_LINKS_TO` (web
   links written to a file, not opened), and every window shows a banner
   saying it is a test run for as long as it runs. A variable set without
-  `--smoke` is ignored, with a warning in the app's log. The same holds in
-  every build. The vault keeps the passwords encrypted on disk, not
+  `--smoke` is ignored, with a warning printed on standard error, which a
+  Windows release build does not show: the banner's absence is what says
+  the variable was not honoured. The same holds in every build. The vault keeps the passwords encrypted on disk, not
   from a program that runs while it is unlocked.
 - **Plain files.** Session logs, job results and config backups are as
   readable as any file of yours: on a shared or synced disk, in a backup,

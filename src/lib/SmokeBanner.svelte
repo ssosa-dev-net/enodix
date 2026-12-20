@@ -18,7 +18,10 @@
     top: 0;
     left: 50%;
     transform: translateX(-50%);
-    z-index: 30;
+    /* Above every overlay, the vault's unlock screen (100) included, so it
+       shows for the whole run; app.css has no z-index tokens. It takes no
+       click, so nothing under it is lost. */
+    z-index: 1000;
     pointer-events: none;
     padding: var(--space-0-5) var(--space-2);
     border: 1px solid var(--warning-border);

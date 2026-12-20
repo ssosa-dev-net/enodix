@@ -60,7 +60,8 @@ pub struct Launch {
     /// [`UPDATE_ENDPOINT_VARIABLE`], when it is an address the release
     /// server may have.
     pub update_endpoint: Option<String>,
-    /// One line for the app's log per variable set and ignored.
+    /// One line per variable set and ignored; the shell prints them on
+    /// standard error.
     pub warnings: Vec<String>,
 }
 

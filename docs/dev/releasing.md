@@ -586,7 +586,8 @@ old key. A silent upgrade (`/S`) of a copy installed elsewhere than
   server (the smoke test points it at a local server; owner step 1 at a
   pre-release's `latest.json`). It needs no `--smoke`. Only an `https://`
   address or plain http to this computer is honoured; anything else is
-  ignored with a warning on the app's stderr, and the built-in address is
+  ignored with a warning on the app's stderr (not shown by a Windows
+  release build, which has no console), and the built-in address is
   asked instead (#98). A release build's updater refuses to install over
   http anyway. `ENODIX_CREDENTIAL_STORE` and `ENODIX_WEB_LINKS_TO` are
   honoured only when the app is started with `--smoke`, as the smoke test

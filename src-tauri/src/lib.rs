@@ -6374,7 +6374,9 @@ pub fn run() {
     if let Some(updater) = updater {
         builder = builder.plugin(updater);
     }
-    // What a variable set and ignored is told in the app's log (#98).
+    // A variable set and ignored is told on standard error (#98), like the
+    // shell's other warnings: the app keeps no log of its own, and a
+    // Windows release build has no console to show it.
     let launch = Launch::of_this_process();
     for warning in &launch.warnings {
         eprintln!("{warning}");

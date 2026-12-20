@@ -31,6 +31,34 @@ test("a run started with --smoke shows the banner, which takes no click", async 
   expect(shell.called("smoke_run")).toHaveLength(1);
 });
 
+/** The style sources of the interface, by path. */
+const styles = import.meta.glob<string>(["/src/**/*.svelte", "/src/**/*.css"], {
+  eager: true,
+  query: "?raw",
+  import: "default",
+});
+
+test("the banner sits above every other layer, the unlock screen's included", async () => {
+  fakeShell().answer("smoke_run", () => true);
+  await showSmokeBanner(target);
+  await settle();
+
+  const banner = target.querySelector<HTMLElement>("[data-smoke-banner]")!;
+  const own = Number(getComputedStyle(banner).zIndex);
+  const others = Object.entries(styles)
+    .filter(([path]) => !path.endsWith("/SmokeBanner.svelte"))
+    .flatMap(([path, source]) =>
+      [...source.matchAll(/z-index:\s*(\d+)/g)].map(
+        ([, value]) => [path, Number(value)] as const,
+      ),
+    );
+  // The unlock screen (100) is the highest overlay today.
+  expect(others.length).toBeGreaterThan(0);
+  for (const [path, value] of others) {
+    expect(own, path).toBeGreaterThan(value);
+  }
+});
+
 test("a run started without --smoke shows no banner", async () => {
   fakeShell().answer("smoke_run", () => false);
 
