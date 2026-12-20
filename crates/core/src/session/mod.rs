@@ -2714,6 +2714,7 @@ impl SessionManager {
                 Some(agent_approval::Gate {
                     key: AgentForwardingKey {
                         workspace: origin.workspace_identity(),
+                        folder: crate::app_state::resolved_path(origin.workspace()),
                         host: origin.host().to_string(),
                         address: ssh.host.clone(),
                         port: ssh.port,
