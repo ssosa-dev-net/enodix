@@ -519,6 +519,22 @@ under the one only test builds had, and says how many. Without `--yes` it only s
 it would remove, and removes nothing. The vault is not touched. The
 uninstaller runs it when you tick the data box (see [Uninstall](install.md#uninstall)).
 
+## The environment it reads
+
+- `ENODIX_DATA_DIR`: the data folder, in place of the per-user one, as for
+  the app (a portable install, a separate profile). The app sets it for the
+  local shells and scripts it starts, so that `enodix-cli` finds it.
+- `ENODIX_JOB_TARGETS` and `ENODIX_AGENT_TOKEN`: set by the app for a
+  script job. The first limits every command to the job's hosts; the
+  second is the job's token, which the app checks.
+- `ENODIX_KEYCHAIN_PREFIX` and `ENODIX_FORMER_KEYCHAIN_PREFIXES`: keychain
+  entries under another name than enodix's, for enodix's own tests. They
+  are honoured only when the command line starts with `--test-run`
+  (`enodix-cli --test-run credentials ...`); set without it, they are
+  ignored, with a warning on standard error, and the app's own entries are
+  used. This keeps a wrapper that sets them from pointing your scripts at
+  logins planted under another name (see [trust](../trust.md)).
+
 ## Using it from Python
 
 The Python package in `python/` uses `enodix-cli` for you: see

@@ -56,6 +56,7 @@ Usage:
   {NAME} proxy-login unmark <workspace folder> <secret>
   {NAME} clear-keychain --yes
   {NAME} --approval-from-stdin <command> <arguments>
+  {NAME} --test-run <command> <arguments>
   {NAME} --help | --version
 
 inventory   prints the workspace's hosts as JSON, each with the settings that
@@ -194,6 +195,12 @@ line: none), and when {PRODUCT} hands out one the JSON has \"approval\". A
 valid approval is answered with no question; keep it in memory only and
 give it to the next run the same way, never in an argument, a variable or
 a file.
+
+--test-run, before the command, marks a run of {PRODUCT}'s own tests: only
+then are ENODIX_KEYCHAIN_PREFIX and ENODIX_FORMER_KEYCHAIN_PREFIXES (keychain
+entries under another name than {PRODUCT}'s) honoured. Set without it, they
+are ignored, with a warning on stderr. ENODIX_DATA_DIR (another data
+folder) is always honoured.
 "
     )
 }
@@ -232,14 +239,34 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String]) -> Result<(), Failure> {
+    // The options before the command, in any order, each once (see
+    // `credentials`).
+    let mut args = args;
+    let mut test_run = false;
+    loop {
+        match args.first().map(String::as_str) {
+            Some(credentials::APPROVAL_OPTION) => credentials::read_approval()?,
+            Some(credentials::TEST_RUN_OPTION) if test_run => {
+                return Err(Failure::Usage(format!(
+                    "{} given twice",
+                    credentials::TEST_RUN_OPTION
+                )));
+            }
+            Some(credentials::TEST_RUN_OPTION) => test_run = true,
+            _ => break,
+        }
+        args = &args[1..];
+    }
+    for warning in credentials::read_test_variables(test_run) {
+        eprintln!("{NAME}: warning: {warning}");
+    }
+    command(args)
+}
+
+fn command(args: &[String]) -> Result<(), Failure> {
     match args.first().map(String::as_str) {
         None => Err(Failure::Usage("no command given".into())),
         Some("--help" | "-h" | "help") => print(&usage()),
-        // Only before the command (see `credentials`).
-        Some(credentials::APPROVAL_OPTION) => {
-            credentials::read_approval()?;
-            run(&args[1..])
-        }
         Some("--version" | "-V") => print(&format!("{NAME} {}\n", env!("CARGO_PKG_VERSION"))),
         Some("inventory") => inventory(&args[1..]),
         Some("credentials") => credentials::host(&args[1..]),

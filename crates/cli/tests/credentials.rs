@@ -79,6 +79,7 @@ impl Setup {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(BINARY);
         command
+            .arg("--test-run")
             .args(args)
             .env("ENODIX_DATA_DIR", &self.data)
             .env("ENODIX_KEYCHAIN_PREFIX", &self.keychain_prefix);
@@ -734,6 +735,7 @@ impl Terminal {
             })
             .unwrap();
         let mut command = CommandBuilder::new(BINARY);
+        command.arg("--test-run");
         command.args(args);
         command.env("ENODIX_DATA_DIR", &setup.data);
         command.env("ENODIX_KEYCHAIN_PREFIX", &setup.keychain_prefix);
@@ -1019,7 +1021,7 @@ fn the_data_is_found_under_a_former_name_until_it_moves() {
         let run = || {
             let mut command = Command::new(BINARY);
             command
-                .args(["credentials", setup.ws(), "site/r1.yaml"])
+                .args(["--test-run", "credentials", setup.ws(), "site/r1.yaml"])
                 .env_remove("ENODIX_DATA_DIR")
                 .env("ENODIX_KEYCHAIN_PREFIX", &setup.keychain_prefix)
                 .env("APPDATA", &roaming)
@@ -1260,6 +1262,95 @@ fn the_approval_option_goes_before_the_command_once() {
     );
     assert_eq!(twice.status.code(), Some(2), "{}", stderr(&twice));
     let after = setup.run_with_input(&["secret", setup.ws(), "x", "--approval-from-stdin"], "\n");
+    assert_eq!(after.status.code(), Some(2), "{}", stderr(&after));
+}
+
+/// The keychain variables (another prefix for the keychain entries) are
+/// honoured only in a run started with `--test-run` (#98). Set without
+/// it, each is ignored, with a warning on stderr, and the command still
+/// runs. Seen through `inventory`, which opens no store: the warning, not
+/// the keychain, is what shows it (no test reads the app's real entries).
+/// That a test run reads its own prefix is what every keychain test here
+/// shows (`with_the_app_closed_it_reads_the_keychain`).
+#[test]
+fn the_keychain_variables_are_ignored_without_the_test_run_option() {
+    let setup = Setup::new();
+    let run = |test_run: bool| {
+        let mut command = Command::new(BINARY);
+        if test_run {
+            command.arg("--test-run");
+        }
+        command
+            .args(["inventory", setup.ws()])
+            .env("ENODIX_DATA_DIR", &setup.data)
+            .env("ENODIX_KEYCHAIN_PREFIX", &setup.keychain_prefix)
+            .env(
+                "ENODIX_FORMER_KEYCHAIN_PREFIXES",
+                format!("{}.former", setup.keychain_prefix),
+            )
+            .env_remove("ENODIX_JOB_TARGETS");
+        without_terminal(&mut command);
+        command.output().expect("the binary starts")
+    };
+
+    let output = run(false);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let said = stderr(&output);
+    for name in ["ENODIX_KEYCHAIN_PREFIX", "ENODIX_FORMER_KEYCHAIN_PREFIXES"] {
+        assert!(
+            said.contains(&format!(
+                "enodix-cli: warning: {name} is set but ignored: it is honoured only in a test run, started with --test-run"
+            )),
+            "{said}"
+        );
+    }
+
+    let output = run(true);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("ignored"), "{}", stderr(&output));
+}
+
+/// `--test-run` goes before the command, in either order with
+/// `--approval-from-stdin` (the Python bridge's tests put it first), and
+/// once.
+#[test]
+fn the_test_run_option_goes_before_the_command_once() {
+    let setup = Setup::new();
+    let _app = setup.serve(memory_store());
+    let run = |args: &[&str]| {
+        let mut command = Command::new(BINARY);
+        command
+            .args(args)
+            .env("ENODIX_DATA_DIR", &setup.data)
+            .env("ENODIX_KEYCHAIN_PREFIX", &setup.keychain_prefix)
+            .env_remove("ENODIX_JOB_TARGETS")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        without_terminal(&mut command);
+        let mut child = command.spawn().expect("the binary starts");
+        let _ = child.stdin.take().unwrap().write_all(b"\n");
+        child.wait_with_output().unwrap()
+    };
+    let ws = setup.ws();
+    for options in [
+        ["--test-run", "--approval-from-stdin"],
+        ["--approval-from-stdin", "--test-run"],
+    ] {
+        let output = run(&[&options[..], &["secret", ws, "netbox-token"]].concat());
+        let mut printed = answered(&output);
+        printed.as_object_mut().unwrap().remove("approval");
+        assert_eq!(printed, netbox_token(), "{options:?}");
+        assert!(!stderr(&output).contains("ignored"), "{}", stderr(&output));
+    }
+    let twice = run(&["--test-run", "--test-run", "secret", ws, "netbox-token"]);
+    assert_eq!(twice.status.code(), Some(2), "{}", stderr(&twice));
+    assert!(
+        stderr(&twice).contains("--test-run given twice"),
+        "{}",
+        stderr(&twice)
+    );
+    let after = run(&["secret", ws, "netbox-token", "--test-run"]);
     assert_eq!(after.status.code(), Some(2), "{}", stderr(&after));
 }
 

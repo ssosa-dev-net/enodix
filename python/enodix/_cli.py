@@ -42,6 +42,13 @@ APPROVAL_OPTION = "--approval-from-stdin"
 #: The variable a script job's processes find the job's token in: they ask
 #: with it, never with an approval.
 AGENT_TOKEN_VARIABLE = "ENODIX_AGENT_TOKEN"
+#: Put before the command in the package's own tests only: the binary then
+#: honours their keychain prefix (``ENODIX_KEYCHAIN_PREFIX``), which it
+#: ignores otherwise.
+TEST_RUN_OPTION = "--test-run"
+#: Set by the package's tests (never from the environment): every run of
+#: the binary is a test run (:data:`TEST_RUN_OPTION`).
+_TEST_RUN = False
 #: The commands that read credentials (the others never ask the app).
 _ASKING_COMMANDS = frozenset({"credentials", "secret", "tunnel"})
 
@@ -262,6 +269,15 @@ def in_a_job() -> bool:
     return bool(os.environ.get(AGENT_TOKEN_VARIABLE, "").strip())
 
 
+def leading_options(job: bool) -> List[str]:
+    """What goes before the command: :data:`TEST_RUN_OPTION` in the
+    package's tests, then :data:`APPROVAL_OPTION` outside a script job."""
+    options = [TEST_RUN_OPTION] if _TEST_RUN else []
+    if not job:
+        options.append(APPROVAL_OPTION)
+    return options
+
+
 def approval_line() -> bytes:
     """What the binary reads on its standard input after
     :data:`APPROVAL_OPTION`: the approval held, or an empty line."""
@@ -321,7 +337,7 @@ def _run(args: Sequence[str]) -> Any:
     cli = find_cli()
     compare_version(cli)
     job = in_a_job()
-    command = [str(cli), *args] if job else [str(cli), APPROVAL_OPTION, *args]
+    command = [str(cli), *leading_options(job), *args]
     try:
         done = subprocess.run(
             command,

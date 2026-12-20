@@ -76,6 +76,7 @@ impl Setup {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(BINARY);
         command
+            .arg("--test-run")
             .args(args)
             .env("ENODIX_DATA_DIR", &self.data)
             .env("ENODIX_KEYCHAIN_PREFIX", "enodix-test-jobs-never-used")

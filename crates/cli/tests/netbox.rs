@@ -139,6 +139,7 @@ impl Setup {
     fn run(&self, args: &[&str]) -> Output {
         let mut command = Command::new(BINARY);
         command
+            .arg("--test-run")
             .args(args)
             .env("ENODIX_DATA_DIR", &self.data)
             .env("ENODIX_KEYCHAIN_PREFIX", &self.keychain_prefix);

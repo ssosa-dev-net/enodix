@@ -1421,7 +1421,17 @@ check imports nothing before it has taken that folder off Python's path.
   saying it is a test run for as long as it runs. A variable set without
   `--smoke` is ignored, with a warning printed on standard error, which a
   Windows release build does not show: the banner's absence is what says
-  the variable was not honoured. The same holds in every build. The vault keeps the passwords encrypted on disk, not
+  the variable was not honoured. The same holds in every build.
+  `enodix-cli` follows the same rule: it honours `ENODIX_KEYCHAIN_PREFIX`
+  and `ENODIX_FORMER_KEYCHAIN_PREFIXES` (keychain entries under another
+  name than the app's, for its tests) only when it is run with
+  `--test-run`, so a wrapper that sets them cannot point your scripts at
+  logins planted under another name. Set without it, they are ignored, with
+  a warning on standard error. It always honours `ENODIX_DATA_DIR`, which
+  the app sets for its local shells and scripts so that they find it, and
+  the variables the app gives a script job (`ENODIX_JOB_TARGETS` only
+  narrows what a run reads; the app checks `ENODIX_AGENT_TOKEN` itself).
+  The vault keeps the passwords encrypted on disk, not
   from a program that runs while it is unlocked.
 - **Plain files.** Session logs, job results and config backups are as
   readable as any file of yours: on a shared or synced disk, in a backup,

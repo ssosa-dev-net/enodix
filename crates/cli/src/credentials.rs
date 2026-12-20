@@ -14,6 +14,7 @@
 //! Python package keeps it in memory and gives it to the next run. Without
 //! it (by hand), every run is asked again.
 
+use std::ffi::OsString;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -93,12 +94,21 @@ const IDENTIFIER: &str = env!("ENODIX_IDENTIFIER");
 /// Overrides the per-user data folder, as for the app.
 const DATA_DIR_VARIABLE: &str = "ENODIX_DATA_DIR";
 /// Overrides the keychain entries' prefix (the tests' own, never the app's
-/// real entries).
+/// real entries). Honoured with [`TEST_RUN_OPTION`] only.
 const KEYCHAIN_PREFIX_VARIABLE: &str = "ENODIX_KEYCHAIN_PREFIX";
 /// With [`KEYCHAIN_PREFIX_VARIABLE`], the prefixes that stand for the
 /// app's former identifiers (#185), oldest first and separated by commas;
-/// alone it is not read.
+/// alone it is not read. Honoured with [`TEST_RUN_OPTION`] only.
 const FORMER_KEYCHAIN_PREFIXES_VARIABLE: &str = "ENODIX_FORMER_KEYCHAIN_PREFIXES";
+/// The option, before the command, that marks a test run (#98): only then
+/// are [`KEYCHAIN_PREFIX_VARIABLE`] and [`FORMER_KEYCHAIN_PREFIXES_VARIABLE`]
+/// honoured. A wrapper that sets them could otherwise point scripts at
+/// keychain entries planted under another prefix. Without it they are
+/// ignored, with a warning. The app's `--smoke` is the same rule.
+pub const TEST_RUN_OPTION: &str = "--test-run";
+/// The keychain prefixes of a test run ([`read_test_variables`]); `None`
+/// (or unset): the app's own.
+static TEST_PREFIXES: OnceLock<Option<(String, Vec<String>)>> = OnceLock::new();
 /// How many times a wrong master password may be typed.
 const PASSWORD_ATTEMPTS: usize = 3;
 
@@ -319,25 +329,60 @@ fn counted(count: usize, noun: &str) -> String {
     }
 }
 
+/// Reads the tests' keychain variables once, before the command runs:
+/// honoured in a test run ([`TEST_RUN_OPTION`]), else ignored. Returns one
+/// warning per variable set and ignored, for standard error.
+pub(crate) fn read_test_variables(test_run: bool) -> Vec<String> {
+    let (prefixes, warnings) = test_prefixes(test_run, |name| std::env::var_os(name));
+    let _ = TEST_PREFIXES.set(prefixes);
+    warnings
+}
+
+/// The keychain prefixes `variable` names ([`KEYCHAIN_PREFIX_VARIABLE`],
+/// with [`FORMER_KEYCHAIN_PREFIXES_VARIABLE`] if set) when `test_run`, and
+/// the warnings for those set but ignored.
+fn test_prefixes(
+    test_run: bool,
+    variable: impl Fn(&str) -> Option<OsString>,
+) -> (Option<(String, Vec<String>)>, Vec<String>) {
+    if !test_run {
+        let warnings = [KEYCHAIN_PREFIX_VARIABLE, FORMER_KEYCHAIN_PREFIXES_VARIABLE]
+            .into_iter()
+            .filter(|name| variable(name).is_some())
+            .map(|name| {
+                format!(
+                    "{name} is set but ignored: it is honoured only in a test run, \
+                     started with {TEST_RUN_OPTION}"
+                )
+            })
+            .collect();
+        return (None, warnings);
+    }
+    let Some(prefix) =
+        variable(KEYCHAIN_PREFIX_VARIABLE).and_then(|value| value.into_string().ok())
+    else {
+        return (None, Vec::new());
+    };
+    let formers = variable(FORMER_KEYCHAIN_PREFIXES_VARIABLE)
+        .and_then(|value| value.into_string().ok())
+        .map(|formers| {
+            formers
+                .split(',')
+                .filter(|former| !former.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    (Some((prefix, formers)), Vec::new())
+}
+
 /// The prefixes of the app's entries in the keychain, under its identifier
-/// and its former ones (oldest first), or the tests' own
-/// ([`KEYCHAIN_PREFIX_VARIABLE`], with [`FORMER_KEYCHAIN_PREFIXES_VARIABLE`]
-/// if set).
+/// and its former ones (oldest first), or, in a test run, the tests' own
+/// ([`read_test_variables`]).
 fn prefixes() -> (String, Vec<String>) {
-    match std::env::var(KEYCHAIN_PREFIX_VARIABLE) {
-        Ok(prefix) => (
-            prefix,
-            std::env::var(FORMER_KEYCHAIN_PREFIXES_VARIABLE)
-                .map(|formers| {
-                    formers
-                        .split(',')
-                        .filter(|former| !former.is_empty())
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default(),
-        ),
-        Err(_) => (
+    match TEST_PREFIXES.get().cloned().flatten() {
+        Some(prefixes) => prefixes,
+        None => (
             IDENTIFIER.into(),
             FORMER_IDENTIFIERS.iter().map(|&name| name.into()).collect(),
         ),
@@ -698,4 +743,78 @@ fn no_terminal(app_locked: bool, why: &str) -> Failure {
     Failure::Error(format!(
         "the credentials are in {PRODUCT}'s vault, and {why}: {how}, or run this from a terminal"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn environment(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let pairs: Vec<(String, OsString)> = pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), OsString::from(value)))
+            .collect();
+        move |name| {
+            pairs
+                .iter()
+                .find(|(set, _)| set == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    /// Without the test run's option, the tests' keychain prefixes are
+    /// ignored (the app's own are used) and each set one is warned about.
+    #[test]
+    fn the_keychain_variables_are_ignored_outside_a_test_run() {
+        let (prefixes, warnings) = test_prefixes(
+            false,
+            environment(&[
+                (KEYCHAIN_PREFIX_VARIABLE, "planted"),
+                (FORMER_KEYCHAIN_PREFIXES_VARIABLE, "planted-former"),
+            ]),
+        );
+        assert_eq!(prefixes, None);
+        assert_eq!(
+            warnings,
+            [
+                "ENODIX_KEYCHAIN_PREFIX is set but ignored: it is honoured only in a test run, started with --test-run",
+                "ENODIX_FORMER_KEYCHAIN_PREFIXES is set but ignored: it is honoured only in a test run, started with --test-run",
+            ]
+        );
+
+        let (prefixes, warnings) = test_prefixes(false, environment(&[]));
+        assert_eq!(prefixes, None);
+        assert!(warnings.is_empty());
+    }
+
+    /// In a test run they are honoured, with no warning; the former
+    /// prefixes only with the current one.
+    #[test]
+    fn a_test_run_honours_the_keychain_variables() {
+        let (prefixes, warnings) = test_prefixes(
+            true,
+            environment(&[
+                (KEYCHAIN_PREFIX_VARIABLE, "enodix-test-1"),
+                (
+                    FORMER_KEYCHAIN_PREFIXES_VARIABLE,
+                    "enodix-test-a,,enodix-test-b",
+                ),
+            ]),
+        );
+        assert_eq!(
+            prefixes,
+            Some((
+                "enodix-test-1".to_string(),
+                vec!["enodix-test-a".to_string(), "enodix-test-b".to_string()]
+            ))
+        );
+        assert!(warnings.is_empty());
+
+        let (prefixes, warnings) = test_prefixes(
+            true,
+            environment(&[(FORMER_KEYCHAIN_PREFIXES_VARIABLE, "enodix-test-a")]),
+        );
+        assert_eq!(prefixes, None);
+        assert!(warnings.is_empty());
+    }
 }
