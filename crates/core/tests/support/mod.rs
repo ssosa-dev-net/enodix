@@ -104,6 +104,7 @@ pub mod algorithms;
 pub mod checksum;
 pub mod console;
 pub mod credentials;
+pub mod forwards;
 pub mod http;
 pub mod jobs;
 pub mod keychain;

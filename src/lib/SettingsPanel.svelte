@@ -4,6 +4,7 @@
   import Info from "@lucide/svelte/icons/info";
   import X from "@lucide/svelte/icons/x";
   import Button from "./Button.svelte";
+  import ForwardsSetting from "./ForwardsSetting.svelte";
   import IconButton from "./IconButton.svelte";
   import {
     describeOrigin,
@@ -1440,22 +1441,7 @@
     </form>
   </section>
 
-  {#if (effective?.forwards ?? []).length > 0}
-    <section aria-label="Port forwards" data-forwards-setting>
-      <h4>Port forwards</h4>
-      {#each effective?.forwards ?? [] as forward (forward.value.name)}
-        <div class="link" data-forward={forward.value.name}>
-          <span class="name">{forward.value.name}</span>
-          <span class="url">{forward.value.forward}</span>
-          <span class="origin">{describeOrigin(forward.origin, item)}</span>
-        </div>
-      {/each}
-      <p class="note">
-        Opened with each SSH session; set in the workspace files under
-        <code>forwards</code>.
-      </p>
-    </section>
-  {/if}
+  <ForwardsSetting {item} {settings} {effective} {onchange} />
 
   {#if (effective?.buttons ?? []).length > 0}
     <section aria-label="Buttons" data-buttons-setting>
