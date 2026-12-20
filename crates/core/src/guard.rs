@@ -9,7 +9,9 @@
 //!   definition, or a name nothing defines), the commands of every
 //!   built-in platform that begin with a word destructive on every
 //!   platform ([`DESTRUCTIVE_WORDS`]: `erase`, `format`, `reload`,
-//!   `write`), so that `erase /all nvram:` asks there too (#354);
+//!   `write`), so that `erase /all nvram:` asks there too (#354), but
+//!   `format` from `form` ([`NO_PLATFORM_SHORTEST`]), so that a shell's
+//!   `for` loop passes;
 //! - the commands the app ships for the host's built-in platform
 //!   (`BuiltInPlatform::guarded_commands`): those of the built-in
 //!   definition the host's platform finds in the workspace (as the
@@ -55,9 +57,11 @@
 //! cannot tell a command from its arguments as it is typed. A line pasted
 //! with no line break (it runs nothing until Enter is typed), and a command
 //! split over two pastes. Abbreviations shorter than the shortest form
-//! given. The shortest forms were written from memory of the platforms'
-//! parsers and have not been checked on a device (#354): some may be
-//! longer than what a device accepts. A line edited with keys that move
+//! given. The platforms' own shortest forms come from vendor documentation
+//! (each one's source is noted beside it in `platform.rs`); none has been
+//! tried on a device yet (#354), and [`EVERYWHERE`] keeps longer forms, as
+//! it guards Linux shells too, so a device may accept a shorter form on a
+//! host with no platform. A line edited with keys that move
 //! the cursor and then text typed in the middle (a line with control
 //! characters is otherwise read as the device may run it, #375). Aliases (`alias exec r reload`), macros, EEM applets,
 //! scripts on the device, and commands written inside quotes or another
@@ -74,8 +78,9 @@ use crate::platform::{
 use crate::workspace::Environment;
 
 /// The commands guarded on every host, whatever its platform. Their
-/// shortest forms are from memory of the platforms' parsers, not checked
-/// on a device (#354).
+/// shortest forms stay long enough not to catch a Linux shell's words
+/// (`fo` would catch `for`); each platform's list has its own, shorter
+/// forms where its parser takes them (#354).
 pub const EVERYWHERE: &[&str] = &[
     "rel[oad]",
     "wr[ite] e[rase]",
@@ -113,6 +118,12 @@ pub const EVERYWHERE: &[&str] = &[
 /// a host with no built-in platform gets every built-in platform's
 /// commands that begin with one of them (see the module).
 pub const DESTRUCTIVE_WORDS: &[&str] = &["erase", "format", "reload", "write"];
+
+/// First words whose shortest form on a host with no built-in platform is
+/// this one, however short a platform's own list writes it: such a host
+/// may be a Linux shell, where `fo` would also catch a `for` loop (#354,
+/// decided 2026-12-20).
+pub const NO_PLATFORM_SHORTEST: &[&str] = &["form[at]"];
 
 /// Lines that begin as a guarded command but do not take a device down.
 const NOT_GUARDED: &[&str] = &["rel[oad] can[cel]"];
@@ -292,11 +303,23 @@ impl CommandGuard {
     }
 
     /// Every built-in platform's commands that begin with one of
-    /// [`DESTRUCTIVE_WORDS`], as every host's.
+    /// [`DESTRUCTIVE_WORDS`], as every host's, their first word no shorter
+    /// than [`NO_PLATFORM_SHORTEST`] says.
     fn add_destructive(&mut self) {
         for shipped in &BUILT_IN_PLATFORMS {
             for command in shipped.guarded_commands {
-                let command = GuardedCommand::parse(command, GuardSource::Everywhere)
+                let mut text = (*command).to_string();
+                let first = text.split_whitespace().next().unwrap_or_default();
+                let first_word =
+                    Word::parse(first).expect("the shipped guarded commands are well written");
+                if let Some(floor) = NO_PLATFORM_SHORTEST.iter().find(|floor| {
+                    Word::parse(floor).is_ok_and(|floor| {
+                        floor.full == first_word.full && floor.least.len() > first_word.least.len()
+                    })
+                }) {
+                    text = format!("{floor}{}", &text[first.len()..]);
+                }
+                let command = GuardedCommand::parse(&text, GuardSource::Everywhere)
                     .expect("the shipped guarded commands are well written");
                 if DESTRUCTIVE_WORDS.contains(&command.words[0].full.as_str()) {
                     self.add(command);
