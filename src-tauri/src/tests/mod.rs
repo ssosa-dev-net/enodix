@@ -18,6 +18,7 @@ mod layouts;
 mod paste;
 mod retention;
 mod sessions;
+mod test_run;
 mod tftp;
 mod updater;
 mod vault_lock;

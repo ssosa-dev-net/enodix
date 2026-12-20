@@ -208,7 +208,7 @@ fn the_built_in_floor_survives_a_workspace_that_tries_to_clear_it() {
         assert_eq!(matched(&guard, "reload"), Some("rel[oad]".into()), "{host}");
         assert_eq!(
             matched(&guard, "erase flash:"),
-            Some("era[se] fla[sh:]".into()),
+            Some("er[ase] <what>".into()),
             "{host}"
         );
     }
@@ -859,10 +859,22 @@ fn a_host_without_a_built_in_platform_gets_every_platforms_erase_format_reload_a
             destructive.contains(&first.as_str())
         })
         .collect();
-    assert!(union.contains(&"era[se] /all"), "{union:?}");
+    assert!(union.contains(&"er[ase] <what>"), "{union:?}");
+    assert!(union.contains(&"fo[rmat]"), "{union:?}");
     for host in ["bare.yaml", "own.yaml", "unknown.yaml"] {
         let guard = guard_of(&workspace, host);
         for command in &union {
+            // `format` from `form` there (decided on #354): such a host
+            // may be a shell, where `fo` is also a `for` loop.
+            if command.starts_with("fo[") {
+                assert_eq!(matched(&guard, "fo flash:"), None, "{host}");
+                assert_eq!(
+                    matched(&guard, "form flash:").as_deref(),
+                    Some("form[at]"),
+                    "{host}"
+                );
+                continue;
+            }
             let line = shortest_line(command);
             assert_eq!(
                 matched(&guard, &line).as_deref(),
@@ -870,8 +882,17 @@ fn a_host_without_a_built_in_platform_gets_every_platforms_erase_format_reload_a
                 "{host}: {line:?}"
             );
         }
-        for line in ["erase /all nvram:", "erase flash:", "era boo"] {
+        for line in [
+            "erase /all nvram:",
+            "erase flash:",
+            "era boo",
+            "er st",
+            "er nv",
+        ] {
             assert!(matched(&guard, line).is_some(), "{host}: {line:?} passed");
+        }
+        for line in ["for x in a b; do echo $x; done", "for host in $(cat hosts)"] {
+            assert_eq!(matched(&guard, line), None, "{host}: {line:?} was guarded");
         }
         // Only those words: another platform's other commands stay its own.
         assert_eq!(matched(&guard, "configure replace flash:a"), None, "{host}");
@@ -889,7 +910,7 @@ fn a_host_without_a_built_in_platform_gets_every_platforms_erase_format_reload_a
     );
     assert_eq!(
         matched(&guard_of(&workspace, "ios.yaml"), "erase /all nvram:").as_deref(),
-        Some("era[se] /all")
+        Some("er[ase] <what>")
     );
 }
 
@@ -944,4 +965,102 @@ fn every_shipped_command_is_still_caught_with_control_characters_around_it() {
             }
         }
     }
+}
+
+// #354: each built-in platform's shortest forms, as its vendor's
+// documentation gives them (the source is noted beside each list in
+// `platform.rs`). Every one is caught from that form; the same line on a
+// host with no platform, or another platform, is caught only where that
+// host's own lists take it.
+#[test]
+fn each_platform_guards_its_own_shortest_forms_from_its_documentation() {
+    let (_temp, workspace) = workspace(
+        "",
+        &[
+            ("bare.yaml", None),
+            ("ios.yaml", Some("ios")),
+            ("nxos.yaml", Some("nxos")),
+            ("junos.yaml", Some("junos")),
+            ("eos.yaml", Some("eos")),
+        ],
+    );
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "ios.yaml",
+            &[
+                ("er st", "er[ase] <what>"),
+                ("er nv", "er[ase] <what>"),
+                ("er /all nvram:", "er[ase] <what>"),
+                ("er flash:", "er[ase] <what>"),
+                ("fo flash:", "fo[rmat]"),
+                ("fa all", "fa[ctory-reset]"),
+                ("in ac", "in[stall] ac[tivate]"),
+                ("conf rep flash:base.cfg", "conf[igure] rep[lace]"),
+            ],
+        ),
+        (
+            "nxos.yaml",
+            &[
+                ("ins al nxos bootflash:n9k.bin", "ins[tall] al[l]"),
+                ("fo bootflash:", "fo[rmat]"),
+                ("ini sys", "ini[t] sys[tem]"),
+            ],
+        ),
+        (
+            "junos.yaml",
+            &[
+                ("req sy reb", "req[uest] sy[stem] reb[oot]"),
+                ("req sy h", "req[uest] sy[stem] h[alt]"),
+                ("req sy pow", "req[uest] sy[stem] pow[er-off]"),
+                ("req sy z", "req[uest] sy[stem] z[eroize]"),
+                ("req vm reb", "req[uest] vm[host] reb[oot]"),
+                (
+                    "req sy sof add /var/tmp/x.tgz",
+                    "req[uest] sy[stem] sof[tware] add",
+                ),
+                ("lo fa", "lo[ad] fa[ctory-default]"),
+            ],
+        ),
+        (
+            "eos.yaml",
+            &[
+                ("z c", "z[erotouch] c[ancel]"),
+                ("conf re flash:base.cfg", "conf[igure] re[place]"),
+            ],
+        ),
+    ];
+    for (host, lines) in cases {
+        let guard = guard_of(&workspace, host);
+        for (line, command) in lines.iter() {
+            assert_eq!(
+                matched(&guard, line).as_deref(),
+                Some(*command),
+                "{host}: {line:?}"
+            );
+        }
+    }
+    // Junos's short forms stay Junos's: on IOS and on a bare host
+    // `req sy reb` is not `request system reboot` (`sys` is every host's).
+    for host in ["bare.yaml", "ios.yaml"] {
+        assert_eq!(
+            matched(&guard_of(&workspace, host), "req sy reb"),
+            None,
+            "{host}"
+        );
+        assert!(
+            matched(&guard_of(&workspace, host), "req sys reb").is_some(),
+            "{host}"
+        );
+    }
+    // IOS's `er` is not EOS's: there every host's `era[se]` holds.
+    let eos = guard_of(&workspace, "eos.yaml");
+    assert_eq!(matched(&eos, "er st"), None);
+    assert_eq!(
+        matched(&eos, "era st").as_deref(),
+        Some("era[se] st[artup-config]")
+    );
+    // On IOS `fo` is `format` (it has no `for` loop); a soft filter still
+    // passes.
+    let ios = guard_of(&workspace, "ios.yaml");
+    assert_eq!(matched(&ios, "show run | format"), None);
 }

@@ -1,11 +1,20 @@
-//! Remote port forwards the user approves (#126): a workspace's `R`
-//! forward lets the device reach a service on this computer, and a
+//! Port forwards the user approves. A workspace's `R` forward (#126) lets
+//! the device reach a service on this computer; its `L` and `D` forwards
+//! (#98) open a port on this computer that any program here, and on a
+//! shared computer any user logged in to it, can use to reach what the
+//! device reaches (a `D` forward is a SOCKS proxy with no login). A
 //! workspace is shared, so writing one in its files only asks. A terminal
-//! session to a workspace host asks the device to listen for an `R`
-//! forward only once the user has said so on this computer, seeing the
-//! exact address the device listens on and the exact service on this
-//! computer it reaches: for that tab (until it is closed), or always for
-//! that forward of that host.
+//! session to a workspace host opens a forward only once the user has said
+//! so on this computer, seeing exactly where it listens and what it
+//! reaches: for that tab (until it is closed), or always for that forward
+//! of that host. The types keep the name of the remote forwards they were
+//! made for; [`RemoteForwardQuestion::kind`] says which kind is asked
+//! about.
+//!
+//! A forward the session's caller gives without a workspace host (a
+//! session opened by its target alone) opens as given: the user set it
+//! there, so there is nothing to ask. Only `R` forwards never open on such
+//! a session.
 //!
 //! As for agent forwarding ([`super::AgentApprovals`]), "always" is kept in
 //! the per-user application data folder, in [`FILE_NAME`], never in a
@@ -34,7 +43,10 @@ use super::forward::{is_this_computer, ForwardKind, PortForward};
 pub const FILE_NAME: &str = "remote_forwards.json";
 
 /// What one approval covers: this forward, exactly as shown, for this host
-/// of this workspace at this address.
+/// of this workspace at this address. The forward as written starts with
+/// its kind (`L`, `D` or `R`), so an approval of one kind never covers
+/// another, and a forward changed in any way (where it listens, what it
+/// reaches) asks again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteForwardKey {
     /// The workspace's identity: its id (`_workspace.yaml`), or, for one
@@ -48,13 +60,32 @@ pub struct RemoteForwardKey {
     /// The forward as written ([`PortForward::spec`]): where the device
     /// listens and the service on this computer it reaches.
     pub forward: String,
-    /// The addresses the service's host resolved to when approved, sorted.
+    /// The addresses the service's host resolved to when approved, sorted
+    /// (a remote forward's; none for a local or dynamic one, whose target
+    /// the device looks up).
     #[serde(default)]
     pub to_addresses: Vec<String>,
 }
 
-/// The question a session asks before requesting an `R` forward; nothing
-/// is sent to the device until it is answered
+/// Which kind of forward a [`RemoteForwardQuestion`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ForwardQuestionKind {
+    /// `L`: this computer listens; each connection reaches a host and port
+    /// as the device reaches them.
+    Local,
+    /// `D`: this computer listens as a SOCKS5 proxy with no login; each
+    /// connection reaches wherever the program connecting asks, as the
+    /// device reaches it.
+    Dynamic,
+    /// `R`: the device listens; each connection reaches a service as this
+    /// computer reaches it.
+    Remote,
+}
+
+/// The question a session asks before opening a workspace's port forward
+/// (`R` since #126, `L` and `D` since #98); nothing listens, and nothing is
+/// sent to the device, until it is answered
 /// ([`super::SessionManager::decide_remote_forward`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,27 +102,34 @@ pub struct RemoteForwardQuestion {
     /// The forward's name in the workspace, and as written.
     pub forward: String,
     pub spec: String,
-    /// Where the device listens: its address (`*` for every one) and port
-    /// (0: one the device picks).
+    /// Which kind of forward it is.
+    pub kind: ForwardQuestionKind,
+    /// Where it listens: for a remote forward the device's address (`*`
+    /// for every one) and port (0: one the device picks); for a local or
+    /// dynamic one this computer's (0: a free port).
     pub listen_address: String,
     pub listen_port: u16,
-    /// Whether the device listens on its loopback address only.
+    /// Whether it listens on a loopback address only.
     pub listen_loopback: bool,
-    /// The service the device reaches through this computer: its host as
-    /// written, the addresses that resolved to (the only ones connected
-    /// to, in this order), and its port.
+    /// What a connection reaches. Remote: the service the device reaches
+    /// through this computer, its host as written, the addresses that
+    /// resolved to (the only ones connected to, in this order), and its
+    /// port. Local: the host as written and port, as the device reaches
+    /// them (no addresses: the device looks the name up). Dynamic: empty
+    /// and 0 (wherever the program connecting asks).
     pub to_host: String,
     pub to_addresses: Vec<String>,
     pub to_port: u16,
-    /// Whether every one of those addresses is this computer itself (a
-    /// loopback address, or one of its own); otherwise the device may
-    /// reach another machine this computer reaches.
+    /// Remote only: whether every one of those addresses is this computer
+    /// itself (a loopback address, or one of its own); otherwise the
+    /// device may reach another machine this computer reaches. False for
+    /// a local or dynamic forward.
     pub to_loopback: bool,
 }
 
 impl RemoteForwardQuestion {
-    /// The question about `forward` (a remote one) for the host `name` at
-    /// `host:port`, its service at `target`.
+    /// The question about `forward` for the host `name` at `host:port`; a
+    /// remote forward's service at `target` (empty for the other kinds).
     pub(super) fn about(
         name: &str,
         host: &str,
@@ -99,14 +137,14 @@ impl RemoteForwardQuestion {
         forward: &PortForward,
         target: &[SocketAddr],
     ) -> Self {
-        let to_port = match &forward.kind {
-            ForwardKind::Remote { port, .. } => *port,
-            _ => 0,
+        let (kind, to_host, to_port) = match &forward.kind {
+            ForwardKind::Local { host, port } => (ForwardQuestionKind::Local, host.clone(), *port),
+            ForwardKind::Dynamic => (ForwardQuestionKind::Dynamic, String::new(), 0),
+            ForwardKind::Remote { host, port } => {
+                (ForwardQuestionKind::Remote, host.clone(), *port)
+            }
         };
-        let to_host = match &forward.kind {
-            ForwardKind::Remote { host, .. } => host.clone(),
-            _ => String::new(),
-        };
+        let remote = kind == ForwardQuestionKind::Remote;
         Self {
             id: super::QuestionId::default(),
             name: name.to_owned(),
@@ -114,10 +152,11 @@ impl RemoteForwardQuestion {
             port,
             forward: forward.name.clone(),
             spec: forward.spec(),
+            kind,
             listen_address: forward.listen_text(),
             listen_port: forward.port,
             listen_loopback: forward.bind.is_loopback(),
-            to_loopback: target.iter().all(|at| is_this_computer(at.ip())),
+            to_loopback: remote && target.iter().all(|at| is_this_computer(at.ip())),
             to_host,
             to_addresses: target.iter().map(|at| at.ip().to_string()).collect(),
             to_port,
@@ -125,7 +164,7 @@ impl RemoteForwardQuestion {
     }
 }
 
-/// The user's answer to a [`RemoteForwardQuestion`].
+/// The user's answer to a [`RemoteForwardQuestion`], whatever its kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RemoteForwardDecision {
@@ -139,8 +178,9 @@ pub enum RemoteForwardDecision {
     AlwaysOpen,
 }
 
-/// The remote forwards the user always opens. Cloning gives another handle
-/// to the same approvals.
+/// The workspace forwards the user always opens, of every kind (kept in
+/// [`FILE_NAME`], whose name is from the remote forwards it first kept).
+/// Cloning gives another handle to the same approvals.
 #[derive(Clone)]
 pub struct RemoteForwardApprovals {
     kept: KeptKeys<RemoteForwardKey>,
@@ -173,11 +213,11 @@ impl RemoteForwardApprovals {
     }
 }
 
-/// What a tab answered about its remote forwards, kept for its reconnects:
-/// each answer holds while its key stays the same.
+/// What a tab answered about its workspace forwards, kept for its
+/// reconnects: each answer holds while its key stays the same.
 pub(super) type TabAnswers = Arc<Mutex<Vec<(RemoteForwardKey, bool)>>>;
 
-/// What a session to a workspace host needs to settle one `R` forward
+/// What a session to a workspace host needs to settle one of its forwards
 /// before connecting.
 pub(super) struct Gate {
     /// The workspace's identity and the host's id, name, address and port.
@@ -192,11 +232,12 @@ pub(super) struct Gate {
     pub(super) answers: TabAnswers,
 }
 
-/// How a remote forward was settled.
+/// How a forward was settled.
 pub(super) enum Settled {
-    /// Opened, its service at these addresses (never looked up again).
+    /// Opened; a remote forward's service at these addresses (never looked
+    /// up again), none for the other kinds.
     Open(Vec<SocketAddr>),
-    /// Not opened: not requested of the device.
+    /// Not opened: it never listens, nor is it requested of the device.
     Denied,
     /// Its service's host could not be looked up, and why: not asked about,
     /// not requested.
@@ -204,18 +245,22 @@ pub(super) enum Settled {
 }
 
 impl Gate {
-    /// Looks the forward's service up (within `timeout`), then whether to
-    /// request it this connection: as remembered, as the tab answered, or
-    /// as the user answers now (asked through `link`). `None`: the session
-    /// was closed while asking.
+    /// Looks a remote forward's service up (within `timeout`), then
+    /// whether to open the forward this connection: as remembered, as the
+    /// tab answered, or as the user answers now (asked through `link`).
+    /// `None`: the session was closed while asking.
     pub(super) async fn settle(
         self,
         link: &mut super::Link,
         timeout: std::time::Duration,
     ) -> Option<Settled> {
-        let target = match self.forward.resolve_target(timeout).await {
-            Ok(target) => target,
-            Err(reason) => return Some(Settled::Unresolved(reason)),
+        let target = if self.forward.is_remote() {
+            match self.forward.resolve_target(timeout).await {
+                Ok(target) => target,
+                Err(reason) => return Some(Settled::Unresolved(reason)),
+            }
+        } else {
+            Vec::new()
         };
         let key = RemoteForwardKey {
             workspace: self.workspace,

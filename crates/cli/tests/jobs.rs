@@ -28,6 +28,12 @@ use enodix_core::workspace::HostId;
 use serde_json::Value;
 use tempfile::TempDir;
 
+/// Whether there is a keychain to test against, and the sweep of what
+/// killed test processes left in Credential Manager.
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "../../core/tests/support/keychain.rs"]
+mod keychain_support;
+
 const BINARY: &str = env!("CARGO_BIN_EXE_enodix-cli");
 const SCOPE: &str = "cli-jobs-test";
 /// The device's host key (the core's RSA test fixture's public key), as
@@ -893,6 +899,20 @@ fn what_it_refuses_before_running_anything() {
         "given twice",
     );
     usage(&["backup", ws, "--everything"], "unknown option");
+    // A schedule pins the plan reviewed (#329).
+    usage(
+        &["backup", ws, "--scheduled", "Nightly"],
+        "needs --expect-digest",
+    );
+    usage(
+        &["backup", ws, "--scheduled", "Nightly", "--plan"],
+        "not for --plan",
+    );
+    usage(
+        &["backup", ws, "--scheduled", " ", "--expect-digest", "00"],
+        "the schedule's name",
+    );
+    usage(&["backup", ws, "--scheduled"], "--scheduled");
     usage(
         &["run", ws, "Greet", "--folder", "Site", "--host", "x"],
         "only one of",
@@ -931,6 +951,218 @@ fn what_it_refuses_before_running_anything() {
     assert!(!setup.data.join("jobs").exists());
 }
 
+/// A vault at `setup`'s data folder, locked (nobody types its password).
+fn make_vault(setup: &Setup) {
+    drop(
+        Vault::create_with(
+            &vault_file(&setup.data),
+            "password",
+            KdfParams {
+                memory_kib: 8 * 1024,
+                iterations: 1,
+                parallelism: 1,
+            },
+            StoreContents::default(),
+        )
+        .unwrap(),
+    );
+}
+
+/// A scheduled run (#329) never asks anyone: with its logins in the vault
+/// it runs nothing, even with the app running and saying yes to every
+/// question, and is kept as a run that did not run, naming its schedule
+/// and why, with exit status 5.
+#[test]
+fn a_scheduled_run_whose_logins_are_in_the_vault_is_kept_as_not_run() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        ("_snippets.yaml", "Hello: echo hello\n".into()),
+        (
+            "_jobs.yaml",
+            "Greet:\n  snippet: Hello\n  folder: Site\n".into(),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    make_vault(&setup);
+    // The app runs (its vault unlocked) and would say yes: never asked.
+    let _app = setup.serve();
+    let digest = "0".repeat(64);
+
+    let output = setup.run(
+        "backup",
+        &[
+            "--folder",
+            "site",
+            "--scheduled",
+            "Nightly backup",
+            "--expect-digest",
+            &digest,
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    let summary = json(&output);
+    assert_eq!(summary["schedule"], "Nightly backup");
+    assert_eq!(summary["digest"], Value::Null);
+    assert_eq!(summary["ok"], false);
+    assert_eq!(summary["hosts"], serde_json::json!([]));
+    let reason = summary["not_run"].as_str().unwrap();
+    assert!(reason.contains("vault"), "{reason}");
+    assert!(
+        stderr(&output).contains("did not run"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(device.logins(), 0);
+
+    // Kept where the app lists its runs, ended, with what it would have run.
+    let runs = setup.runs();
+    assert_eq!(runs.len(), 1);
+    let run = &runs[0];
+    assert_eq!(summary["run"], run.id.as_str());
+    assert_eq!(run.schedule.as_deref(), Some("Nightly backup"));
+    assert_eq!(run.not_run.as_deref(), Some(reason));
+    assert!(run.ended.is_some());
+    assert!(run.hosts.is_empty());
+    assert_eq!(
+        serde_json::to_value(&run.target).unwrap(),
+        serde_json::json!({"kind": "folder", "path": "Site"})
+    );
+
+    // A saved job, as text: the job's own target and step.
+    let output = setup.run(
+        "run",
+        &["Greet", "--scheduled", "Hourly", "--expect-digest", &digest],
+    );
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("Did not run the saved job \"Greet\" (schedule \"Hourly\")"),
+        "{text}"
+    );
+    let runs = setup.runs();
+    assert_eq!(runs.len(), 2);
+    let run = runs
+        .iter()
+        .find(|run| run.schedule.as_deref() == Some("Hourly"))
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&run.step).unwrap()["kind"],
+        "snippet",
+        "{run:?}"
+    );
+    assert_eq!(device.logins(), 0);
+}
+
+/// With its logins in the keychain, a scheduled run runs the plan that was
+/// reviewed and names its schedule in the kept run; once the plan is no
+/// longer that one, it runs nothing and is kept as not run (#329). The
+/// keychain entries are under this test's own prefix, removed afterwards.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_scheduled_run_runs_only_the_plan_reviewed() {
+    use enodix_core::credentials::KeychainStore;
+
+    struct Cleanup(KeychainStore);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.0.remove_all();
+        }
+    }
+
+    if !keychain_support::keychain_here() {
+        return;
+    }
+    keychain_support::sweep_leftovers();
+    let device = Device::start("r1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        ("_snippets.yaml", "Hello: echo hello\n".into()),
+        (
+            "_jobs.yaml",
+            "Greet:\n  snippet: Hello\n  folder: Site\n".into(),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let random: u64 =
+        std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 1);
+    let prefix = format!("enodix-test-{random:016x}");
+    let keychain = Cleanup(KeychainStore::new(prefix.clone()));
+    keychain
+        .0
+        .put(
+            SCOPE,
+            &CredentialProfile {
+                name: "lab".into(),
+                username: "admin".into(),
+                auth: ProfileAuth::Password {
+                    password: "s3cret".into(),
+                },
+                enable_secret: None,
+            },
+        )
+        .unwrap();
+    let run = |args: &[&str]| {
+        let mut all = vec!["run", setup.ws(), "Greet"];
+        all.extend_from_slice(args);
+        setup
+            .command(&all)
+            .env("ENODIX_KEYCHAIN_PREFIX", &prefix)
+            .output()
+            .unwrap()
+    };
+
+    let plan = run(&["--plan", "--json"]);
+    assert!(plan.status.success(), "{}", stderr(&plan));
+    let digest = json(&plan)["digest"].as_str().unwrap().to_string();
+
+    let output = run(&[
+        "--scheduled",
+        "Nightly",
+        "--expect-digest",
+        &digest,
+        "--json",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let summary = json(&output);
+    assert_eq!(summary["schedule"], "Nightly");
+    assert_eq!(summary["digest"], digest.as_str());
+    assert_eq!(
+        entry(&summary, "hosts", "Site/r1.yaml")["state"]["kind"],
+        "done"
+    );
+    let runs = setup.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].schedule.as_deref(), Some("Nightly"));
+    assert_eq!(runs[0].not_run, None);
+    assert_eq!(device.received("echo hello"), 1);
+
+    // The snippet changes: the plan is no longer the one reviewed.
+    fs::write(setup.workspace.join("_snippets.yaml"), "Hello: echo bye\n").unwrap();
+    let logins = device.logins();
+    let output = run(&[
+        "--scheduled",
+        "Nightly",
+        "--expect-digest",
+        &digest,
+        "--json",
+    ]);
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    let summary = json(&output);
+    let reason = summary["not_run"].as_str().unwrap();
+    assert!(reason.contains("not the one reviewed"), "{reason}");
+    assert!(reason.contains(&digest), "{reason}");
+    assert_ne!(summary["digest"], digest.as_str());
+    assert_eq!(device.logins(), logins);
+    let runs = setup.runs();
+    assert_eq!(runs.len(), 2);
+    assert!(runs
+        .iter()
+        .any(|run| run.not_run.as_deref() == Some(reason) && run.hosts.is_empty()));
+    assert_eq!(device.received("echo bye"), 0);
+}
+
 #[test]
 fn the_help_lists_the_commands() {
     let output = Command::new(BINARY).arg("--help").output().unwrap();
@@ -948,6 +1180,7 @@ fn the_help_lists_the_commands() {
         "1  a host failed",
         "3  every host",
         "4  every host",
+        "5  with --scheduled",
     ] {
         assert!(help.contains(status), "{status}: {help}");
     }

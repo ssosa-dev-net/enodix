@@ -1579,12 +1579,7 @@ impl Receiver {
         let name = match checked_name(given) {
             Ok(name) => name,
             Err(reason) => {
-                let shown: String = String::from_utf8_lossy(given)
-                    .chars()
-                    .take(80)
-                    .flat_map(char::escape_default)
-                    .collect();
-                return self.refuse(transfer, format!("\"{shown}\": {reason}"), now);
+                return self.refuse(transfer, refused_name(given, reason), now);
             }
         };
         if size.is_some_and(|size| size > u64::from(u32::MAX)) {
@@ -1936,6 +1931,19 @@ pub(super) fn checked_name(given: &[u8]) -> Result<String, &'static str> {
         return Err("a name this app keeps for a file cut short");
     }
     Ok(name.to_string())
+}
+
+/// How a receive lists a file it refused for its name (`given`, as the
+/// device sent it): the name escaped and cut to 80 characters, so what
+/// hides in it shows, then why (`"cfg\u{202e}nib.exe": a character that
+/// shows as nothing or turns the text around`). ZMODEM's and YMODEM's.
+pub(super) fn refused_name(given: &[u8], reason: &str) -> String {
+    let shown: String = String::from_utf8_lossy(given)
+        .chars()
+        .take(80)
+        .flat_map(char::escape_default)
+        .collect();
+    format!("\"{shown}\": {reason}")
 }
 
 #[cfg(test)]

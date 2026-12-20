@@ -66,6 +66,31 @@ The packages (.deb, .rpm, AppImage) install the same app. [enodix on
 Linux](linux.md) says how it differs from the Windows one (logins, updates,
 where files are) and how to remove it.
 
+## A data folder of your own (portable installs, separate profiles)
+
+The app keeps its data in your user's folders (listed under
+[Uninstall](#uninstall)). Set the environment variable `ENODIX_DATA_DIR` to
+a folder before starting the app, and it keeps everything there instead:
+settings, the vault, known host keys, approvals, logs, job results, config
+backups and the Python environment. Saved logins stay in the system's
+keychain.
+
+- **A portable install**: unpack the portable zip on a USB stick and start
+  it from a small script that sets `ENODIX_DATA_DIR` to a folder beside it,
+  so that its data travels with it.
+- **Separate profiles**: one folder per customer or per role, each with its
+  own known hosts, approvals and vault, started from its own shortcut.
+
+```powershell
+$env:ENODIX_DATA_DIR = "D:\enodix-data"
+& "D:\enodix\enodix.exe"
+```
+
+Whoever can write that folder can give the app approvals and trusted host
+keys, as for your own data folder: keep it somewhere only you can write.
+`enodix-cli`, and the shells and scripts the app starts, use the same
+folder.
+
 ## Updates
 
 The installed app checks for a new version once when it starts. When one is

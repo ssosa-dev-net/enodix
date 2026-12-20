@@ -84,8 +84,11 @@ pub const DEFAULT_WAIT_TIMEOUT_SECS: u32 = 30;
 /// The longest a wait may be given, in seconds (a day).
 pub const MAX_WAIT_TIMEOUT_SECS: u32 = 24 * 60 * 60;
 /// The prompt waited for on a session whose host has no platform (or no
-/// host): a word ending in `>`, `#`, `$` or `%` at the end of the line.
-pub const DEFAULT_PROMPT: &str = r"\S*[>#$%]";
+/// host): a word ending in `>`, `#`, `$` or `%` at the end of the line,
+/// unless it is a copy's progress (#162): a word ending in `%` counts only
+/// with a letter in it (`router1%`, not `50%` or `[12.5%`) or alone (`%`),
+/// and one ending in `##` (a bar, `|#####`) does not count.
+pub const DEFAULT_PROMPT: &str = r"(?:^|\s)(?:\S*[>$]|(?:\S*[^\s#])?#|\S*[\p{L}_]\S*%|%)";
 /// How long the device must stay quiet at its prompt for the prompt to
 /// count: a line merely ending like a prompt for a moment does not (the
 /// job engine's rule, [`crate::job::PROMPT_SETTLE`]).

@@ -511,9 +511,10 @@ fn the_release_server_must_be_reached_over_https() {
 }
 
 #[test]
-fn an_override_replaces_the_built_in_release_server_and_a_bad_one_means_no_check() {
+fn an_override_replaces_the_built_in_release_server_and_a_bad_one_is_ignored() {
     let built_in = Some("https://releases.example.invalid/latest.json");
     let local = "http://127.0.0.1:9/latest.json";
+    let other = "https://mirror.example.invalid/latest.json";
 
     let chosen = |over: Option<&str>, built: Option<&str>| {
         UpdateSource::choose(over, built).map(|source| source.url().to_string())
@@ -521,11 +522,17 @@ fn an_override_replaces_the_built_in_release_server_and_a_bad_one_means_no_check
 
     assert_eq!(chosen(None, built_in).as_deref(), built_in);
     assert_eq!(chosen(Some(local), built_in).as_deref(), Some(local));
-    // Never a fall-back to somewhere else.
-    assert_eq!(
-        chosen(Some("http://192.168.0.1/latest.json"), built_in),
-        None
-    );
+    assert_eq!(chosen(Some(other), built_in).as_deref(), Some(other));
+    // A bad override never silences the check (#98): the built-in server
+    // is asked, as if the variable were not set.
+    for bad in [
+        "http://192.168.0.1/latest.json",
+        "ftp://releases.example.invalid/latest.json",
+        "not a url",
+    ] {
+        assert_eq!(chosen(Some(bad), built_in).as_deref(), built_in, "{bad}");
+        assert_eq!(chosen(Some(bad), None), None, "{bad}");
+    }
     assert_eq!(chosen(None, Some("http://releases.example.invalid/")), None);
     assert_eq!(chosen(None, None), None);
 }

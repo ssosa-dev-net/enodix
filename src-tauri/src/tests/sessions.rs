@@ -162,6 +162,79 @@ fn a_remote_forward_answer_names_its_question_and_the_forward_shown() {
 }
 
 #[test]
+fn a_workspace_local_forward_asks_through_the_forward_question() {
+    // #98: a host's `L` forward asks as its `R` ones do, on the same
+    // channel and command, and says which kind it is; it listens only once
+    // opened.
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&[(
+        "r1.yaml",
+        format!(
+            "address: 127.0.0.1\nport: {}\ncredential_profile: lab\nforwards:\n  web: L 0:127.0.0.1:3000\n",
+            server.port()
+        ),
+    )]);
+    let app = TestApp::start();
+    open(&app, &root);
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    let session = app.open_session(json!({ "kind": "host", "id": host("r1.yaml") }));
+    let question = session.remote_forward_question();
+    assert_eq!(question["kind"], "local", "{question}");
+    assert_eq!(question["spec"], "L 0:127.0.0.1:3000", "{question}");
+    assert_eq!(question["listenAddress"], "127.0.0.1", "{question}");
+    assert_eq!(question["toHost"], "127.0.0.1", "{question}");
+    assert_eq!(question["toPort"], 3000, "{question}");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(server.connections(), 0, "still asking");
+    assert_eq!(
+        app.call("forwards_list", json!({})),
+        json!([]),
+        "nothing listens while it asks"
+    );
+
+    app.call(
+        "session_decide_remote_forward",
+        json!({
+            "id": session.id,
+            "question": question["id"],
+            "spec": question["spec"],
+            "decision": "openThisSession",
+        }),
+    );
+    let key = session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "question": key["id"], "decision": "trustOnce" }),
+    );
+    session.connected();
+    let started = std::time::Instant::now();
+    let listed = loop {
+        let listed = app.call("forwards_list", json!({}));
+        if listed.to_string().contains("listening") || started.elapsed().as_secs() > 10 {
+            break listed;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(
+        listed.to_string().contains("L 0:127.0.0.1:3000")
+            && listed.to_string().contains("listening"),
+        "{listed}"
+    );
+    app.workspace_answers();
+    session.close();
+}
+
+#[test]
 fn a_key_passphrase_the_user_saves_goes_into_the_sessions_profile() {
     // #121: the shell's saver stores it where the profile's secrets go.
     const PASSPHRASE: &str = "open sesame";

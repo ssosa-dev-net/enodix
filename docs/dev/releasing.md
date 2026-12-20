@@ -197,7 +197,8 @@ only you hold the real key:
    computer with the previous signed release **installed from its setup.exe**
    (a copy of a pre-release has no updater), set
    `ENODIX_UPDATE_ENDPOINT` to the pre-release's `latest.json` (the app reads this variable when it runs and it
-   then asks that address instead of the built-in one; only the manifest's
+   then asks that address instead of the built-in one, if it is an `https://`
+   address, as a release's is; only the manifest's
    source changes, since the public key built into the app still checks
    every signature),
    start the app, and see the notice and **Install and restart** work. It
@@ -582,6 +583,12 @@ old key. A silent upgrade (`/S`) of a copy installed elsewhere than
   has an installer the app updates itself with, so there the updater
   plugin is not even loaded.
 - `ENODIX_UPDATE_ENDPOINT` set when the app runs overrides the release
-  server (the smoke test points it at a local server). Plain http is
-  accepted only for this computer, and a release build's updater refuses
-  to install over http anyway.
+  server (the smoke test points it at a local server; owner step 1 at a
+  pre-release's `latest.json`). It needs no `--smoke`. Only an `https://`
+  address or plain http to this computer is honoured; anything else is
+  ignored with a warning on the app's stderr (not shown by a Windows
+  release build, which has no console), and the built-in address is
+  asked instead (#98). A release build's updater refuses to install over
+  http anyway. `ENODIX_CREDENTIAL_STORE` and `ENODIX_WEB_LINKS_TO` are
+  honoured only when the app is started with `--smoke`, as the smoke test
+  and `measure.mjs` start it.

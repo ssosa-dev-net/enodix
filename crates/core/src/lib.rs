@@ -24,6 +24,7 @@ pub mod job;
 pub mod keymap;
 pub mod keys;
 pub mod known_hosts;
+pub mod launch;
 pub mod layout;
 pub mod logging;
 mod names;

@@ -5,6 +5,8 @@
     "key": false,
     "plan": {
       "confirm": false,
+      "controlLineCount": 0,
+      "controlLines": [],
       "controls": false,
       "guarded": [],
       "lineDelayMs": 0,
@@ -26,6 +28,8 @@
     "key": false,
     "plan": {
       "confirm": false,
+      "controlLineCount": 0,
+      "controlLines": [],
       "controls": false,
       "guarded": [],
       "lineDelayMs": 0,
@@ -47,6 +51,8 @@
     "key": false,
     "plan": {
       "confirm": true,
+      "controlLineCount": 0,
+      "controlLines": [],
       "controls": false,
       "guarded": [],
       "lineDelayMs": 0,
@@ -69,6 +75,8 @@
     "key": false,
     "plan": {
       "confirm": true,
+      "controlLineCount": 0,
+      "controlLines": [],
       "controls": false,
       "guarded": [],
       "lineDelayMs": 0,
@@ -91,6 +99,8 @@
     "key": false,
     "plan": {
       "confirm": true,
+      "controlLineCount": 0,
+      "controlLines": [],
       "controls": false,
       "guarded": [
         {
@@ -120,6 +130,8 @@
     "key": false,
     "plan": {
       "confirm": true,
+      "controlLineCount": 0,
+      "controlLines": [],
       "controls": false,
       "guarded": [
         {
@@ -149,6 +161,8 @@
     "key": false,
     "plan": {
       "confirm": false,
+      "controlLineCount": 0,
+      "controlLines": [],
       "controls": false,
       "guarded": [],
       "lineDelayMs": 0,
@@ -170,6 +184,8 @@
     "key": false,
     "plan": {
       "confirm": true,
+      "controlLineCount": 0,
+      "controlLines": [],
       "controls": false,
       "guarded": [
         {
@@ -198,6 +214,8 @@
     "key": false,
     "plan": {
       "confirm": true,
+      "controlLineCount": 0,
+      "controlLines": [],
       "controls": false,
       "guarded": [
         {
@@ -226,6 +244,15 @@
     "key": false,
     "plan": {
       "confirm": true,
+      "controlLineCount": 1,
+      "controlLines": [
+        {
+          "characters": [
+            "^M (U+000D)"
+          ],
+          "number": 1
+        }
+      ],
       "controls": true,
       "guarded": [
         {
@@ -254,6 +281,16 @@
     "key": false,
     "plan": {
       "confirm": true,
+      "controlLineCount": 1,
+      "controlLines": [
+        {
+          "characters": [
+            "^[ (U+001B)",
+            "^H (U+0008)"
+          ],
+          "number": 1
+        }
+      ],
       "controls": true,
       "guarded": [],
       "lineDelayMs": 0,
@@ -275,6 +312,15 @@
     "key": false,
     "plan": {
       "confirm": true,
+      "controlLineCount": 1,
+      "controlLines": [
+        {
+          "characters": [
+            "^M (U+000D)"
+          ],
+          "number": 1
+        }
+      ],
       "controls": true,
       "guarded": [],
       "lineDelayMs": 0,
@@ -297,6 +343,15 @@
     "key": false,
     "plan": {
       "confirm": true,
+      "controlLineCount": 1,
+      "controlLines": [
+        {
+          "characters": [
+            "U+202E"
+          ],
+          "number": 1
+        }
+      ],
       "controls": true,
       "guarded": [],
       "lineDelayMs": 0,
@@ -318,6 +373,8 @@
     "key": false,
     "plan": {
       "confirm": true,
+      "controlLineCount": 0,
+      "controlLines": [],
       "controls": true,
       "guarded": [
         {
@@ -347,6 +404,8 @@
     "key": false,
     "plan": {
       "confirm": false,
+      "controlLineCount": 0,
+      "controlLines": [],
       "controls": false,
       "guarded": [],
       "lineDelayMs": 0,
@@ -368,6 +427,17 @@
     "key": false,
     "plan": {
       "confirm": true,
+      "controlLineCount": 1,
+      "controlLines": [
+        {
+          "characters": [
+            "U+200B",
+            "U+202E",
+            "U+009D"
+          ],
+          "number": 1
+        }
+      ],
       "controls": true,
       "guarded": [],
       "lineDelayMs": 0,
@@ -389,6 +459,8 @@
     "key": false,
     "plan": {
       "confirm": false,
+      "controlLineCount": 0,
+      "controlLines": [],
       "controls": false,
       "guarded": [],
       "lineDelayMs": 0,
@@ -410,6 +482,8 @@
     "key": true,
     "plan": {
       "confirm": false,
+      "controlLineCount": 0,
+      "controlLines": [],
       "controls": false,
       "guarded": [],
       "lineDelayMs": 0,
@@ -431,6 +505,15 @@
     "key": true,
     "plan": {
       "confirm": false,
+      "controlLineCount": 1,
+      "controlLines": [
+        {
+          "characters": [
+            "^U (U+0015)"
+          ],
+          "number": 1
+        }
+      ],
       "controls": true,
       "guarded": [],
       "lineDelayMs": 0,
@@ -452,6 +535,15 @@
     "key": true,
     "plan": {
       "confirm": true,
+      "controlLineCount": 1,
+      "controlLines": [
+        {
+          "characters": [
+            "^U (U+0015)"
+          ],
+          "number": 1
+        }
+      ],
       "controls": true,
       "guarded": [],
       "lineDelayMs": 0,
@@ -473,6 +565,15 @@
     "key": true,
     "plan": {
       "confirm": true,
+      "controlLineCount": 1,
+      "controlLines": [
+        {
+          "characters": [
+            "^U (U+0015)"
+          ],
+          "number": 1
+        }
+      ],
       "controls": true,
       "guarded": [
         {

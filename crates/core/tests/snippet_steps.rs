@@ -31,7 +31,7 @@ use support::serial::VirtualSerialPorts;
 use support::telnet::{TestTelnetServer, PASSWORD_PROMPT, TELNET_PROMPT, USERNAME_PROMPT};
 use support::{
     device_prompt, known_hosts, next_state, output_ending_with, unprivileged_prompt, TestSshServer,
-    CONFIRM, CONFIRMED, ENABLE_SECRET, INVALID_INPUT, PASSWORD, USERNAME, WAIT,
+    CONFIRM, CONFIRMED, ENABLE_SECRET, HALT_REST, INVALID_INPUT, PASSWORD, USERNAME, WAIT,
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -1903,4 +1903,65 @@ async fn the_echo_of_a_line_ending_like_a_prompt_does_not_end_its_wait() {
         text.contains("r1# retype 800 100%\r\nr1# echo next"),
         "the echo was taken for the prompt: {text:?}"
     );
+}
+
+#[tokio::test]
+async fn a_progress_line_that_pauses_is_not_taken_for_the_prompt() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    // `halt` shows its text, stays quiet for 800 ms, then ends the line
+    // and shows the rest and the prompt: a copy that pauses at `50%`, then
+    // one whose bar of `#` pauses. With no platform on the host, either
+    // taken for the prompt sent the next line while the copy went on.
+    let mut events = start(
+        &runs,
+        &manager,
+        id,
+        plan(Steps::new(vec![
+            Step::send("halt 800 Copying... 50%"),
+            Step::send("halt 800 Copying |#####"),
+            Step::send("echo next"),
+        ])),
+    );
+    let (_, end) = ended(&mut events).await;
+    assert_eq!(end, RunEnd::Finished, "{}", shown.text());
+    let text = shown.text();
+    assert!(
+        text.contains(&format!(
+            "Copying... 50%\r\n{HALT_REST}\r\nr1# halt 800 Copying |#####"
+        )),
+        "the progress figure was taken for the prompt: {text:?}"
+    );
+    assert!(
+        text.contains(&format!("Copying |#####\r\n{HALT_REST}\r\nr1# echo next")),
+        "the progress bar was taken for the prompt: {text:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_of_any_usual_kind_still_ends_the_wait_with_no_platform() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    // `prompt-as` makes the device show that prompt from then on: each
+    // step waits for it, so a prompt not taken for one times the run out.
+    let prompts = [
+        "router1%",
+        "user@host:~$",
+        "#",
+        "%",
+        "r1(config-if)#",
+        "Switch>",
+        "[admin@edge]>",
+    ];
+    let mut steps: Vec<Step> = prompts
+        .iter()
+        .map(|prompt| Step::send(format!("prompt-as {prompt}")).within(5))
+        .collect();
+    steps.push(Step::send("prompt-as").within(5));
+    steps.push(Step::send("echo done").within(5));
+    let mut events = start(&runs, &manager, id, plan(Steps::new(steps)));
+    let (_, end) = ended(&mut events).await;
+    assert_eq!(end, RunEnd::Finished, "{}", shown.text());
+    let text = shown.text();
+    assert!(text.ends_with("done\r\nr1# "), "{text:?}");
 }
