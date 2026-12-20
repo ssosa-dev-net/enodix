@@ -593,6 +593,10 @@ impl SystemSshTarget {
 
     fn session_command(&self, folder: &Path, tunnel: Option<u16>) -> LocalTarget {
         let mut args = self.start();
+        // TEMPORARY DIAGNOSTIC (#439): remove before merge.
+        if std::env::var_os("ENODIX_DIAG_SSH_VERBOSE").is_some() {
+            args.insert(0, "-vvv".into());
+        }
         for (option, value) in [
             ("StrictHostKeyChecking", "yes"),
             ("UserKnownHostsFile", KNOWN_HOSTS_FILE),

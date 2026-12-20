@@ -1,0 +1,91 @@
+# TEMPORARY DIAGNOSTIC (#439): remove before merge.
+name: Diag system ssh agent key
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  diag:
+    name: Diag (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The client
+        shell: pwsh
+        run: |
+          $ssh = 'C:\Windows\System32\OpenSSH\ssh.exe'
+          & $ssh -V
+          (Get-Item $ssh).VersionInfo | Format-List FileVersion, ProductVersion
+          $bytes = [System.IO.File]::ReadAllBytes($ssh)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          '{0:X4} (8664 x64, AA64 arm64, 014C x86)' -f [BitConverter]::ToUInt16($bytes, $pe + 4)
+          Get-ChildItem 'C:\Windows\System32\OpenSSH'
+          [System.Environment]::OSVersion
+          Get-Service ssh-agent -ErrorAction SilentlyContinue | Format-List Name, Status, StartType
+      - name: Rust
+        run: rustup toolchain install --no-self-update
+      - name: clang for ring (Windows on ARM)
+        if: runner.arch == 'ARM64'
+        shell: bash
+        run: scripts/windows-arm-clang.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the test
+        run: cargo test -p enodix-core --test system_ssh_agent_key --no-run
+      - name: One at a time, quiet client, 40 runs
+        shell: bash
+        run: |
+          fails=0
+          for i in $(seq 40); do
+            if ! cargo test -q -p enodix-core --test system_ssh_agent_key -- the_installed_client > "run-$i.log" 2>&1; then
+              fails=$((fails+1)); echo "=== run $i failed"; cat "run-$i.log"
+            fi
+          done
+          echo "quiet sequential failures: $fails/40"
+      - name: One at a time, -vvv client, 40 runs
+        shell: bash
+        env:
+          ENODIX_DIAG_SSH_VERBOSE: "1"
+        run: |
+          fails=0
+          for i in $(seq 40); do
+            if ! cargo test -q -p enodix-core --test system_ssh_agent_key -- the_installed_client > "vrun-$i.log" 2>&1; then
+              fails=$((fails+1)); echo "=== run $i failed"; cat "vrun-$i.log"
+            fi
+          done
+          echo "verbose sequential failures: $fails/40"
+          echo "=== a passing run for comparison"; cat vrun-1.log | head -c 20000
+      - name: Eight at once, -vvv client, 6 rounds
+        shell: bash
+        env:
+          ENODIX_DIAG_SSH_VERBOSE: "1"
+        run: |
+          fails=0
+          for r in $(seq 6); do
+            pids=()
+            for j in $(seq 8); do
+              cargo test -q -p enodix-core --test system_ssh_agent_key -- the_installed_client > "prun-$r-$j.log" 2>&1 &
+              pids+=($!)
+            done
+            for j in $(seq 8); do
+              if ! wait "${pids[$((j-1))]}"; then
+                fails=$((fails+1)); echo "=== round $r copy $j failed"; cat "prun-$r-$j.log"
+              fi
+            done
+          done
+          echo "parallel failures: $fails/48"

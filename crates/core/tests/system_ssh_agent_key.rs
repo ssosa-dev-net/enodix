@@ -171,6 +171,7 @@ fn trusting(server: &TestSshServer) -> KnownHosts {
 /// The session's output until it holds `wanted` (answering the cursor
 /// queries a Windows console sends); fails if it closes first.
 async fn output_until(
+    server: &TestSshServer,
     manager: &SessionManager,
     id: SessionId,
     events: &mut SessionEvents,
@@ -201,7 +202,16 @@ async fn output_until(
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("still waiting: {:?}", String::from_utf8_lossy(&received)));
+    .unwrap_or_else(|_| {
+        panic!(
+            "still waiting: {:?} (DIAG: connections {} logins {} keys_tried {:?} shell_requests {})",
+            String::from_utf8_lossy(&received),
+            server.connections(),
+            server.logins(),
+            server.quirks().keys_tried(),
+            server.shell_requests()
+        )
+    });
     received
 }
 
@@ -221,7 +231,7 @@ async fn the_installed_client_offers_only_the_named_agent_key() {
     let (id, mut events) = manager.open(SessionTarget::SystemSsh(target), SIZE);
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
-    output_until(&manager, id, &mut events, PROMPT).await;
+    output_until(&server, &manager, id, &mut events, PROMPT).await;
     assert_eq!(server.quirks().keys_tried(), vec![accepted]);
     manager.close(id).unwrap();
 }
@@ -244,7 +254,7 @@ async fn the_installed_client_never_offers_another_agent_key_when_the_named_one_
     let (id, mut events) = manager.open(SessionTarget::SystemSsh(target), SIZE);
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
-    output_until(&manager, id, &mut events, b"assword:").await;
+    output_until(&server, &manager, id, &mut events, b"assword:").await;
     assert_eq!(server.quirks().keys_tried(), vec![fingerprint(&decoy)]);
     manager.close(id).unwrap();
 }
