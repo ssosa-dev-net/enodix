@@ -574,13 +574,13 @@ async fn limited_to_the_open_sessions_it_answers_their_devices_only() {
 #[tokio::test]
 async fn the_time_limit_stops_it_and_closes_its_connections() {
     let folder = folder();
-    let mut options = options(&folder, Peers::Any);
-    options.time_limit = Duration::from_secs(3);
-    let server = start(options).await;
+    let mut limited = options(&folder, Peers::Any);
+    limited.time_limit = Duration::from_secs(3);
+    let server = start(limited).await;
     let address = server.address();
     let status = server.status();
     assert_eq!(status.stops_at - status.started_at, 3000);
-    let device = device(&server).await;
+    let closing = device(&server).await;
 
     tokio::time::timeout(Duration::from_secs(10), server.stopped())
         .await
@@ -588,13 +588,26 @@ async fn the_time_limit_stops_it_and_closes_its_connections() {
 
     assert!(!server.listening());
     assert_eq!(server.status().ended, Some(ServerEnd::TimeUp));
-    assert!(device.closed_within(Duration::from_secs(5)).await);
+    assert!(closing.closed_within(Duration::from_secs(5)).await);
     assert_eq!(server.status().connections, 0);
     assert!(matches!(
         SftpDevice::connect(address).await,
         Err(Unreached::Refused)
     ));
     std::net::TcpListener::bind(address).expect("the port is still held");
+
+    // Its port is free for it again at once, though the connection it
+    // closed lingers there in TIME_WAIT.
+    fs::write(folder.served.join("image.bin"), b"image").unwrap();
+    let mut again = options(&folder, Peers::Any);
+    again.address = address;
+    let again = SftpServer::start(again)
+        .await
+        .expect("the port cannot be listened on again");
+    assert_eq!(again.address(), address);
+    let reader = device(&again).await;
+    let sftp = reader.sftp().await.unwrap();
+    assert_eq!(sftp.read("/image.bin").await.unwrap(), b"image");
 }
 
 #[tokio::test]

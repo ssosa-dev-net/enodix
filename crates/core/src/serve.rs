@@ -195,6 +195,15 @@ pub fn typed_addresses(typed: &[String]) -> Result<Vec<IpAddr>, String> {
 /// `SO_EXCLUSIVEADDRUSE`, so that no other program can bind the same
 /// address and port beside it (with `SO_REUSEADDR`) and take its requests
 /// or connections.
+///
+/// Elsewhere a TCP port gets `SO_REUSEADDR`, as std's and tokio's
+/// listeners do: the connections a server closes itself linger in
+/// TIME_WAIT on its port, and on Linux, unless both the old sockets and
+/// the new one ask for it, nothing can bind the port again while they last
+/// (a minute), not even the server started again. There it never lets a
+/// socket bind beside one that still listens. UDP has no TIME_WAIT, and on
+/// Linux `SO_REUSEADDR` would let a second UDP socket share the port, so
+/// the TFTP port does without.
 pub(crate) fn bind_exclusive(
     address: std::net::SocketAddr,
     kind: socket2::Type,
@@ -204,6 +213,10 @@ pub(crate) fn bind_exclusive(
     let socket = Socket::new(Domain::for_address(address), kind, None)?;
     #[cfg(windows)]
     crate::session::exclusive_address_use(&socket)?;
+    #[cfg(not(windows))]
+    if kind == socket2::Type::STREAM {
+        socket.set_reuse_address(true)?;
+    }
     socket.bind(&address.into())?;
     socket.set_nonblocking(true)?;
     Ok(socket)
