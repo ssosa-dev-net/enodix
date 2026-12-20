@@ -1055,20 +1055,32 @@ fn workspaces_list(shell: State<'_, Shell>) -> Vec<KnownWorkspace> {
 }
 
 /// Takes the workspace at `path` off the known workspaces. Its folder is
-/// left as it is; its schedules on this computer go (#329). The open
-/// workspace cannot be taken off.
+/// left as it is; its schedules on this computer go (#329), off the main
+/// thread (the system's scheduler can take a while). The open workspace
+/// cannot be taken off.
 #[tauri::command]
-fn workspace_forget(
-    shell: State<'_, Shell>,
-    schedules: State<'_, schedules::Schedules>,
-    path: PathBuf,
+async fn workspace_forget(app: AppHandle, path: PathBuf) -> Result<Vec<KnownWorkspace>, String> {
+    off_app(app, move |app| {
+        workspace_forget_now(
+            &app.state::<Shell>(),
+            &app.state::<schedules::Schedules>(),
+            &path,
+        )
+    })
+    .await?
+}
+
+fn workspace_forget_now(
+    shell: &Shell,
+    schedules: &schedules::Schedules,
+    path: &Path,
 ) -> Result<Vec<KnownWorkspace>, String> {
     let open = shell.workspace().as_ref().map(|w| w.root().to_path_buf());
     shell
-        .update_state(|state| state.forget(&path, open.as_deref()))
+        .update_state(|state| state.forget(path, open.as_deref()))
         .map_err(|error| format!("the list of workspaces could not be saved: {error}"))?
         .map_err(|error| error.to_string())?;
-    schedules::workspace_forgotten(&schedules, &resolved_path(&path));
+    schedules::workspace_forgotten(schedules, &resolved_path(path));
     Ok(shell.known_workspaces())
 }
 
@@ -3134,23 +3146,39 @@ fn job_run_again_now(
 
 /// Saves a job under a name in the workspace's jobs file, in place of the
 /// one called `previous` (a rename or a change), or as a new one. A rename
-/// takes the job's schedules along (#329); the result says so, or why it
-/// could not.
+/// takes the job's schedules in this folder along (#329), off the main
+/// thread; the result says so, or why it could not.
 #[tauri::command]
-fn saved_job_save(
-    shell: State<'_, Shell>,
-    schedules: State<'_, schedules::Schedules>,
+async fn saved_job_save(
+    app: AppHandle,
     previous: Option<String>,
     job: SavedJob,
 ) -> Result<Edited<Option<String>>, String> {
-    let workspace_id = workspace_id(&shell).ok();
-    let edited = edit(&shell, |workspace| {
+    off_app(app, move |app| {
+        saved_job_save_now(
+            &app.state::<Shell>(),
+            &app.state::<schedules::Schedules>(),
+            previous,
+            job,
+        )
+    })
+    .await?
+}
+
+fn saved_job_save_now(
+    shell: &Shell,
+    schedules: &schedules::Schedules,
+    previous: Option<String>,
+    job: SavedJob,
+) -> Result<Edited<Option<String>>, String> {
+    let workspace = schedules::open_workspace(shell).ok();
+    let edited = edit(shell, |workspace| {
         workspace.save_job(previous.as_deref(), &job)
     })?;
     let result = previous
         .filter(|previous| *previous != job.name)
         .and_then(|previous| {
-            schedules::job_renamed(&schedules, workspace_id.as_deref(), &previous, &job.name)
+            schedules::job_renamed(schedules, workspace.as_ref(), &previous, &job.name)
         });
     Ok(Edited {
         workspace: edited.workspace,
@@ -3166,18 +3194,30 @@ fn saved_job_secret_answers(step: JobStep) -> Vec<String> {
 }
 
 /// Deletes the saved job `name` from the workspace's jobs file, and its
-/// schedules (#329); the result says so, or why they could not go.
+/// schedules in this folder (#329), off the main thread; the result says
+/// so, or why they could not go.
 #[tauri::command]
-fn saved_job_delete(
-    shell: State<'_, Shell>,
-    schedules: State<'_, schedules::Schedules>,
-    name: String,
+async fn saved_job_delete(app: AppHandle, name: String) -> Result<Edited<Option<String>>, String> {
+    off_app(app, move |app| {
+        saved_job_delete_now(
+            &app.state::<Shell>(),
+            &app.state::<schedules::Schedules>(),
+            &name,
+        )
+    })
+    .await?
+}
+
+fn saved_job_delete_now(
+    shell: &Shell,
+    schedules: &schedules::Schedules,
+    name: &str,
 ) -> Result<Edited<Option<String>>, String> {
-    let workspace_id = workspace_id(&shell).ok();
-    let edited = edit(&shell, |workspace| workspace.delete_job(&name))?;
+    let workspace = schedules::open_workspace(shell).ok();
+    let edited = edit(shell, |workspace| workspace.delete_job(name))?;
     Ok(Edited {
         workspace: edited.workspace,
-        result: schedules::job_deleted(&schedules, workspace_id.as_deref(), &name),
+        result: schedules::job_deleted(schedules, workspace.as_ref(), name),
     })
 }
 
@@ -7120,6 +7160,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             schedules::schedule_plan,
             schedules::schedule_set,
             schedules::schedule_remove,
+            schedules::schedule_move_here,
             job_runs,
             activity_day,
             job_run,

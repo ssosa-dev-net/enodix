@@ -186,10 +186,14 @@ unregister-schedules
             removes from the system's scheduler (Task Scheduler on Windows,
             the user's systemd timers on Linux) every task {PRODUCT}
             registered on this computer for its schedules, of every
-            workspace. The schedules themselves stay in the data folder, and
-            {PRODUCT} registers them again when it next starts. Without
-            --yes it only says how many it would remove. Uninstalling
-            {PRODUCT} runs it; on Linux, run it before removing the package.
+            workspace, and every other task in {PRODUCT}'s own place there
+            (its Task Scheduler folder, its systemd units named
+            <product>-schedule-<id>), set from another data folder say;
+            nothing outside it. The schedules themselves stay in the data
+            folder, and {PRODUCT} registers them again when it next starts.
+            Without --yes it only says how many it would remove.
+            Uninstalling {PRODUCT} runs it; on Linux, run it before
+            removing the package.
 
 A value that starts with - goes after --, which ends the options
 (`{NAME} secret -- <workspace folder> -ro`); an option's value can always be
@@ -220,8 +224,10 @@ order), marks a run of {PRODUCT}'s own tests: only then are
 ENODIX_KEYCHAIN_PREFIX and ENODIX_FORMER_KEYCHAIN_PREFIXES (keychain entries
 under another name than {PRODUCT}'s) honoured, and stderr says a test prefix
 is in use. Set without it, they are ignored, with a warning on stderr, and
-clear-keychain refuses to run (status 2). ENODIX_DATA_DIR (another data
-folder) is always honoured.
+clear-keychain refuses to run (status 2). In a test run,
+unregister-schedules removes the task files a test wrote in the data
+folder's test-scheduled-tasks folder, never a task of the system's
+scheduler. ENODIX_DATA_DIR (another data folder) is always honoured.
 "
     )
 }
@@ -287,10 +293,10 @@ fn run(args: &[String]) -> Result<(), Failure> {
     for line in test_variables.said() {
         eprintln!("{NAME}: {line}");
     }
-    command(args)
+    command(args, test_run)
 }
 
-fn command(args: &[String]) -> Result<(), Failure> {
+fn command(args: &[String], test_run: bool) -> Result<(), Failure> {
     match args.first().map(String::as_str) {
         None => Err(Failure::Usage("no command given".into())),
         Some("--help" | "-h" | "help") => print(&usage()),
@@ -303,7 +309,7 @@ fn command(args: &[String]) -> Result<(), Failure> {
         Some("run") => jobs::run(&args[1..]),
         Some("backup") => jobs::backup(&args[1..]),
         Some("clear-keychain") => credentials::clear_keychain(&args[1..]),
-        Some("unregister-schedules") => schedules::unregister(&args[1..]),
+        Some("unregister-schedules") => schedules::unregister(&args[1..], test_run),
         Some("logins") => approvals::logins(&args[1..]),
         Some("proxy-login") => approvals::proxy_login(&args[1..]),
         Some(other) => Err(Failure::Usage(format!("unknown command {other:?}"))),

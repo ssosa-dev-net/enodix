@@ -1371,25 +1371,61 @@ fn the_plan_reviewed_for_a_schedule_is_the_one_its_run_expects() {
 }
 
 /// `unregister-schedules` removes nothing it was not asked to, and with
-/// nothing registered says so. (A data folder of the test's own, with no
-/// schedules: it never reaches the system's scheduler.)
+/// nothing registered says so; with --yes it removes every task in the
+/// product's own place, set from this data folder or another, and nothing
+/// named otherwise. A test run (`--test-run`, as every run here) never
+/// reaches the system's scheduler: its tasks are files in the data
+/// folder's `test-scheduled-tasks`.
 #[test]
 fn unregister_schedules_says_what_it_would_remove() {
     let setup = Setup::new(&[]);
     let output = setup.command(&["unregister-schedules"]).output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     let said = stdout(&output);
-    if cfg!(target_os = "macos") {
-        assert!(said.contains("nothing to remove"), "{said}");
-    } else {
-        assert!(said.contains("registered no scheduled task"), "{said}");
-        let output = setup
-            .command(&["unregister-schedules", "--yes"])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", stderr(&output));
-        assert!(stdout(&output).contains("removed 0 scheduled tasks"));
+    assert!(said.contains("registered no scheduled task"), "{said}");
+    assert!(stderr(&output).contains("test-scheduled-tasks"));
+    let output = setup
+        .command(&["unregister-schedules", "--yes"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("removed 0 scheduled tasks"));
+
+    // Tasks set from another data folder (this one records none of them),
+    // beside files that are not a schedule's.
+    let tasks = setup.data.join("test-scheduled-tasks");
+    fs::create_dir_all(&tasks).unwrap();
+    let others = ["0123456789abcdef.xml", "fedcba9876543210.service"];
+    let decoys = ["not-a-schedule.xml", "ABCDEF0123456789.xml", "notes.txt"];
+    for name in others.iter().chain(&decoys) {
+        fs::write(
+            tasks.join(name),
+            "# schedule-fingerprint 0011223344556677\n",
+        )
+        .unwrap();
     }
+    let output = setup.command(&["unregister-schedules"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("would remove 2 scheduled tasks"),
+        "{}",
+        stderr(&output)
+    );
+    let output = setup
+        .command(&["unregister-schedules", "--yes"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("removed 2 scheduled tasks"));
+    let mut left: Vec<String> = fs::read_dir(&tasks)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    let mut expected: Vec<String> = decoys.iter().map(|name| name.to_string()).collect();
+    expected.sort();
+    assert_eq!(left, expected);
+
     for wrong in [
         &["unregister-schedules", "--yes", "x"][..],
         &["unregister-schedules", "--no"],

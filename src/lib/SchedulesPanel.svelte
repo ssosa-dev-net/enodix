@@ -22,6 +22,7 @@
     leftOut,
     limitText,
     listSchedules,
+    moveScheduleHere,
     nextDueText,
     planSchedule,
     removeSchedule,
@@ -69,7 +70,7 @@
   async function refresh() {
     try {
       view = await listSchedules();
-      error = view.problem;
+      error = null;
     } catch (reason) {
       error = String(reason);
     }
@@ -195,8 +196,20 @@
     } catch (reason) {
       error = String(reason);
     }
+    const removed = error;
     await refresh();
-    if (error === null && view?.problem) error = view.problem;
+    error ??= removed;
+  }
+
+  async function moveHere(id: string) {
+    let failed: string | null = null;
+    try {
+      await moveScheduleHere(id);
+    } catch (reason) {
+      failed = String(reason);
+    }
+    await refresh();
+    error ??= failed;
   }
 
   async function dismiss() {
@@ -532,7 +545,10 @@
         <ul>
           {#each schedules as schedule (schedule.id)}
             {@const last = lastOutcome(schedule.name, runs)}
-            <li data-schedule={schedule.id}>
+            <li
+              data-schedule={schedule.id}
+              data-schedule-folder={schedule.folder}
+            >
               <div class="row">
                 <span class="name">{schedule.name}</span>
                 <span class="meta"
@@ -563,6 +579,23 @@
                     >The plan changed: review it again.</span
                   >
                 {/if}
+                {#if schedule.folder === "other"}
+                  <span
+                    class="meta"
+                    data-schedule-elsewhere="other"
+                    title={schedule.workspace}
+                    >Runs another copy of this workspace, in {schedule.workspace}:
+                    change it from there.</span
+                  >
+                {:else if schedule.folder === "left"}
+                  <span
+                    class="warning"
+                    data-schedule-elsewhere="left"
+                    title={schedule.workspace}
+                    >Set for {schedule.workspace}, which is gone or holds
+                    another workspace now: its runs fail.</span
+                  >
+                {/if}
               </div>
               {#if confirming === schedule.id}
                 <Button
@@ -578,7 +611,17 @@
                   onclick={() => (confirming = null)}>Keep</Button
                 >
               {:else}
-                {#if !view?.refused}
+                {#if !view?.refused && schedule.folder === "left"}
+                  <Button
+                    variant="ghost"
+                    size="compact"
+                    class="row-action"
+                    data-schedule-move-here={schedule.id}
+                    title="Run it on this folder from now on"
+                    onclick={() => void moveHere(schedule.id)}
+                    >Run it here</Button
+                  >
+                {:else if !view?.refused && schedule.folder === "here"}
                   <Button
                     variant="ghost"
                     size="compact"

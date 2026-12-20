@@ -149,7 +149,8 @@ It also removes from Task Scheduler the tasks enodix registered for your
 [schedules](jobs.md#schedules), whether or not you delete your data: they
 would start a program that is no longer there. The schedules themselves stay
 with your data, so a later install registers them again when it first
-starts. An update keeps them as they are.
+starts. An update keeps them as they are, and so does the uninstall the
+installer runs when you upgrade with **Uninstall before installing**.
 On Linux the package manager removes it ([enodix on Linux](linux.md),
 "Remove it").
 

@@ -181,3 +181,68 @@ fn removing_a_schedule_removes_its_task() {
     assert_eq!(fs::read_dir(&tasks).unwrap().count(), 0);
     assert!(app.invoke("schedule_remove", json!({ "id": id })).is_err());
 }
+
+#[test]
+fn opening_another_copy_of_the_workspace_leaves_its_schedules_where_they_were_set() {
+    let app = TestApp::with_launch(|launch| launch.smoke = true);
+    let folder = tempfile::tempdir().unwrap();
+    let mine = workspace(&folder.path().join("mine"));
+    app.open_workspace(&mine);
+    save_lab(&app);
+    let digest = plan(&app)["digest"].as_str().unwrap().to_string();
+    let set = app.call("schedule_set", new_schedule(&digest));
+    let id = set["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        app.call("schedules_list", json!({}))["schedules"][0]["folder"],
+        "here"
+    );
+    let tasks = app.data_folder().join("smoke-scheduled-tasks");
+    let written = |tasks: &Path| {
+        let mut files: Vec<(String, Vec<u8>)> = fs::read_dir(tasks)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = written(&tasks);
+
+    // A colleague's copy, or another clone: the same workspace id.
+    let theirs = workspace(&folder.path().join("theirs"));
+    fs::copy(mine.join("_workspace.yaml"), theirs.join("_workspace.yaml")).unwrap();
+    app.open_workspace(&theirs);
+    let view = app.call("schedules_list", json!({}));
+    let listed = &view["schedules"][0];
+    assert_eq!(listed["id"], id.as_str(), "{view}");
+    assert_eq!(listed["folder"], "other");
+    assert_eq!(listed["workspace"], json!(resolved_path(&mine)));
+    assert_eq!(written(&tasks), before, "nothing registered again");
+    // Nothing done in that copy moves or removes it.
+    let refused = app
+        .invoke("schedule_move_here", json!({ "id": id }))
+        .unwrap_err();
+    assert!(refused.as_str().unwrap().contains("copy"), "{refused}");
+    let deleted = app.call("saved_job_delete", json!({ "name": "Greet" }));
+    assert_eq!(deleted["result"], Value::Null, "{deleted}");
+    let view = app.call("schedules_list", json!({}));
+    assert_eq!(
+        view["schedules"][0]["workspace"],
+        json!(resolved_path(&mine))
+    );
+    assert_eq!(written(&tasks), before);
+
+    // Its folder is gone (the workspace was moved): the user moves it here.
+    fs::remove_dir_all(&mine).unwrap();
+    let view = app.call("schedules_list", json!({}));
+    assert_eq!(view["schedules"][0]["folder"], "left", "{view}");
+    let moved = app.call("schedule_move_here", json!({ "id": id }));
+    assert_eq!(moved["folder"], "here");
+    assert_eq!(moved["workspace"], json!(resolved_path(&theirs)));
+    assert_ne!(written(&tasks), before, "registered again");
+}

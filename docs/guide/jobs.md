@@ -366,12 +366,18 @@ How the app runs it:
   keychain.
 - Schedules are kept on this computer, in the app's data folder, by the
   workspace's id: never in the workspace, so a colleague's copy of it
-  never runs anything on their computer. A workspace opened from another
-  folder takes its schedules along.
-- Deleting a saved job removes its schedules; renaming it takes them
-  along. Taking a workspace off the list of workspaces removes its
-  schedules. A schedule's run is kept with the other runs, naming its
-  schedule.
+  never runs anything on their computer.
+- A schedule runs the folder it was set in. Copies of a workspace (another
+  clone, a colleague's copy) share its id: opened from another copy, the
+  Schedules list shows such a schedule as running that copy, in its
+  folder, and changes nothing; change it from there, or remove it. When
+  that folder is gone or holds another workspace (you moved the
+  workspace), the list says so and **Run it here** moves the schedule to
+  the folder open now.
+- Deleting a saved job removes its schedules in that folder; renaming it
+  takes them along. Taking a workspace off the list of workspaces removes
+  the schedules of its folder. A schedule's run is kept with the other
+  runs, naming its schedule.
 - When the app starts it checks the registered tasks: a schedule whose
   task is gone (removed in Task Scheduler, say) is registered again, one
   that differs (the app was installed elsewhere) is registered as it is

@@ -90,4 +90,9 @@ impl SystemScheduler for MemoryScheduler {
             .get(id)
             .map(|task| task.fingerprint.clone()))
     }
+
+    /// Every task registered: the fake's whole place is the app's.
+    fn listed(&self) -> Result<Vec<String>, String> {
+        Ok(self.0.lock().unwrap().tasks.keys().cloned().collect())
+    }
 }

@@ -337,6 +337,12 @@ pub(crate) fn system_task(
             if command.contains('%') {
                 return Err(TaskProblem::Percent(command));
             }
+            // The relay starts in Task Scheduler's own folder: a relative
+            // data folder would be another one there (refused, as for
+            // systemd).
+            if let Some(folder) = &settings.data_folder {
+                absolute_text(folder, true)?;
+            }
             let token = relay_token(&RelayedRun {
                 arguments,
                 data_folder: settings.data_folder.clone(),

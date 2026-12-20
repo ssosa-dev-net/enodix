@@ -14,10 +14,12 @@ use std::path::PathBuf;
 use chrono::{DateTime, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
 use enodix_core::inventory::Limit;
 use enodix_core::schedule::{
-    next_due, read_relay_token, relay_token, scheduling_for, systemd_word, windows_argument,
-    xml_text, Day, NewSchedule, RelayRefused, RelayedRun, Runner, RunnerSettings, Schedule,
-    ScheduleWhen, ScheduledWork, Scheduling, SchedulingError, SchedulingPlace, TaskDefinition,
-    TaskProblem, TimeOfDay, PORTABLE_REFUSED, RELAY_ARGUMENT,
+    is_schedule_id, next_due, read_relay_token, relay_token, schedule_folder, scheduling_for,
+    systemd_word, windows_argument, xml_text, Day, FolderScheduler, NewSchedule, RelayRefused,
+    RelayedRun, Runner, RunnerSettings, Schedule, ScheduleFolder, ScheduleWhen, ScheduledWork,
+    Scheduling, SchedulingError, SchedulingPlace, StoreError, SystemScheduler, SystemdUser,
+    TaskDefinition, TaskProblem, TaskScheduler, TimeOfDay, PORTABLE_REFUSED, REGISTERED_FILE,
+    RELAY_ARGUMENT,
 };
 use enodix_core::update::InstallKind;
 use support::schedule::MemoryScheduler;
@@ -634,7 +636,7 @@ fn a_deleted_or_renamed_job_and_a_forgotten_workspace_take_their_schedules_along
     .unwrap();
 
     let renamed = scheduling
-        .rename_job(WS, "Save Configs", "Configs")
+        .rename_job(WS, &place.workspace, "Save Configs", "Configs")
         .unwrap();
     assert_eq!(renamed.len(), 2);
     for schedule in scheduling.list(WS).unwrap() {
@@ -651,7 +653,9 @@ fn a_deleted_or_renamed_job_and_a_forgotten_workspace_take_their_schedules_along
         }
     }
 
-    let gone = scheduling.remove_job(WS, "configs").unwrap();
+    let gone = scheduling
+        .remove_job(WS, &place.workspace, "configs")
+        .unwrap();
     assert_eq!(gone.len(), 2);
     let left: Vec<String> = scheduling
         .list(WS)
@@ -662,11 +666,30 @@ fn a_deleted_or_renamed_job_and_a_forgotten_workspace_take_their_schedules_along
     assert_eq!(left, [backup.id.clone(), other.id.clone()]);
     assert!(!memory.tasks().contains_key(&first.id));
 
-    // The workspace is opened from another folder: its schedules follow.
+    // The workspace was moved (its old folder holds no workspace now): the
+    // user moves its schedules to where it is open from now.
     let moved = place.workspace.with_file_name("moved");
-    let followed = scheduling.follow_workspace(WS, &moved).unwrap();
-    assert_eq!(followed.len(), 2);
-    assert!(scheduling.follow_workspace(WS, &moved).unwrap().is_empty());
+    std::fs::create_dir_all(&moved).unwrap();
+    for id in [&backup.id, &other.id] {
+        assert_eq!(
+            scheduling.move_here(WS, id, &moved).unwrap().workspace,
+            moved
+        );
+    }
+    let calls = memory.calls().len();
+    assert_eq!(
+        scheduling
+            .move_here(WS, &backup.id, &moved)
+            .unwrap()
+            .workspace,
+        moved,
+        "already there"
+    );
+    assert_eq!(memory.calls().len(), calls, "nothing registered again");
+    assert_eq!(
+        scheduling.move_here(WS, "0123456789abcdef", &moved),
+        Err(SchedulingError::NoSuchSchedule)
+    );
     let TaskDefinition::Systemd { service, .. } = &memory.tasks()[&backup.id].definition else {
         panic!()
     };
@@ -827,6 +850,393 @@ fn a_portable_copy_and_macos_cannot_set_a_schedule_and_a_test_run_writes_to_a_fo
     assert_eq!(std::fs::read_dir(&tasks).unwrap().count(), 0);
 }
 
+/// A folder holding a workspace of the id `id` (a copy, another clone).
+fn copy_of(parent: &std::path::Path, name: &str, id: &str) -> PathBuf {
+    let folder = parent.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("_workspace.yaml"), format!("id: {id}\n")).unwrap();
+    folder
+}
+
+#[test]
+fn opening_another_copy_of_a_workspace_leaves_its_schedules_where_they_were_set() {
+    let place = place();
+    let memory = MemoryScheduler::new();
+    let scheduling = Scheduling::new(&place.folder, systemd(None), memory.boxed());
+    let parent = place.workspace.parent().unwrap().to_path_buf();
+    let mine = copy_of(&parent, "mine", WS);
+    let theirs = copy_of(&parent, "theirs", WS);
+    let set_in = |folder: &PathBuf, new: NewSchedule| {
+        scheduling
+            .set(WS, folder, new, today(), "2026-12-20T10:00:00+01:00")
+            .unwrap()
+    };
+    let nightly = set_in(&mine, new("Nightly", job("Save configs"), Limit::All));
+    let file = place.folder.join(format!("{WS}.yaml"));
+    let kept = std::fs::read(&file).unwrap();
+    let tasks = memory.tasks();
+    let calls = memory.calls();
+
+    // Seen from the other copy: listed as another folder's, and nothing
+    // that copy does moves or changes it.
+    let listed = scheduling.list(WS).unwrap();
+    assert_eq!(listed, std::slice::from_ref(&nightly));
+    assert_eq!(
+        schedule_folder(&listed[0], WS, &theirs),
+        ScheduleFolder::Other
+    );
+    assert_eq!(schedule_folder(&listed[0], WS, &mine), ScheduleFolder::Here);
+    let refused = scheduling.move_here(WS, &nightly.id, &theirs).unwrap_err();
+    assert!(matches!(refused, SchedulingError::OtherFolder { .. }));
+    assert!(refused.to_string().contains(&mine.display().to_string()));
+    assert!(scheduling
+        .rename_job(WS, &theirs, "Save configs", "Renamed")
+        .unwrap()
+        .is_empty());
+    assert!(scheduling
+        .remove_job(WS, &theirs, "Save configs")
+        .unwrap()
+        .is_empty());
+    let mut change = new("Nightly", ScheduledWork::Backup, Limit::All);
+    change.id = Some(nightly.id.clone());
+    assert!(matches!(
+        scheduling.set(WS, &theirs, change, today(), ""),
+        Err(SchedulingError::OtherFolder { .. })
+    ));
+    assert!(scheduling.remove_workspace(&theirs).unwrap().is_empty());
+    assert_eq!(std::fs::read(&file).unwrap(), kept, "the file is as it was");
+    assert_eq!(memory.tasks(), tasks);
+    assert_eq!(memory.calls(), calls, "nothing registered or removed");
+
+    // The other copy can have schedules of its own, beside it.
+    let theirs_too = set_in(&theirs, new("Weekly", ScheduledWork::Backup, Limit::All));
+    assert_eq!(scheduling.list(WS).unwrap().len(), 2);
+    assert_eq!(
+        scheduling.list(WS).unwrap()[0].workspace,
+        mine,
+        "still where it was set"
+    );
+
+    // Once the first copy's folder holds another workspace (or none), the
+    // user can move its schedule to where the workspace is open now.
+    std::fs::write(mine.join("_workspace.yaml"), "id: another-workspace\n").unwrap();
+    assert_eq!(
+        schedule_folder(&scheduling.list(WS).unwrap()[0], WS, &theirs),
+        ScheduleFolder::Left
+    );
+    let moved = scheduling.move_here(WS, &nightly.id, &theirs).unwrap();
+    assert_eq!(moved.workspace, theirs);
+    assert_eq!(
+        memory.calls().last().unwrap(),
+        &format!("+{}", nightly.id),
+        "registered again"
+    );
+    assert_eq!(scheduling.list(WS).unwrap()[1], theirs_too);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_never_written_over_and_its_tasks_stay() {
+    let place = place();
+    let memory = MemoryScheduler::new();
+    let scheduling = Scheduling::new(&place.folder, systemd(None), memory.boxed());
+    let kept = set(
+        &scheduling,
+        &place,
+        new("Kept", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
+    let other = scheduling
+        .set(
+            "other-workspace",
+            &place.workspace,
+            new("Other", ScheduledWork::Backup, Limit::All),
+            today(),
+            "",
+        )
+        .unwrap();
+    assert_eq!(memory.tasks().len(), 2);
+
+    // Another workspace's file is damaged: its schedule's task stays, the
+    // file is left as it is, and the start says so.
+    let damaged = place.folder.join("other-workspace.yaml");
+    std::fs::write(&damaged, "format: 1\nschedules: [ {").unwrap();
+    let found = scheduling.reconcile();
+    assert!(memory.tasks().contains_key(&other.id), "{found:?}");
+    assert!(found.removed.is_empty());
+    assert_eq!(found.failed.len(), 1);
+    assert!(found.failed[0].reason.contains("other-workspace.yaml"));
+    assert_eq!(
+        std::fs::read_to_string(&damaged).unwrap(),
+        "format: 1\nschedules: [ {"
+    );
+    assert!(scheduling.store().registered().unwrap().contains(&other.id));
+
+    // A newer version's file likewise.
+    let newer = "format: 2\nschedules: []\nsomething: new\n";
+    std::fs::write(&damaged, newer).unwrap();
+    assert!(matches!(
+        scheduling.list("other-workspace"),
+        Err(SchedulingError::Store(StoreError::Newer { format: 2, .. }))
+    ));
+    assert!(matches!(
+        scheduling.remove("other-workspace", &other.id),
+        Err(SchedulingError::Store(StoreError::Newer { .. }))
+    ));
+    let found = scheduling.reconcile();
+    assert!(found.removed.is_empty());
+    assert!(memory.tasks().contains_key(&other.id));
+    assert_eq!(std::fs::read_to_string(&damaged).unwrap(), newer);
+
+    // The record itself cannot be read: no task is removed, the record is
+    // left as it is, setting a schedule still works.
+    std::fs::remove_file(&damaged).unwrap();
+    let record = place.folder.join(REGISTERED_FILE);
+    std::fs::write(&record, "tasks: {").unwrap();
+    let found = scheduling.reconcile();
+    assert!(found.removed.is_empty(), "{found:?}");
+    assert!(memory.tasks().contains_key(&other.id));
+    assert!(found
+        .failed
+        .iter()
+        .any(|failure| failure.reason.contains(REGISTERED_FILE)));
+    set(
+        &scheduling,
+        &place,
+        new("Another", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
+    scheduling.remove(WS, &kept.id).unwrap();
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "tasks: {");
+    let _ = scheduling.unregister_all();
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "tasks: {");
+    std::fs::write(&record, "format: 9\ntasks: []\n").unwrap();
+    assert!(matches!(
+        scheduling.store().registered(),
+        Err(StoreError::Newer { format: 9, .. })
+    ));
+    let _ = scheduling.reconcile();
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        "format: 9\ntasks: []\n"
+    );
+}
+
+/// Ids a schedules file or the record could hold that would name a task
+/// or a unit file outside the app's own.
+const BAD_IDS: [&str; 3] = [
+    r"..\..\0123456789",
+    "../../0123456789ab",
+    "0123456789abcde/",
+];
+
+#[test]
+fn an_id_the_app_does_not_write_never_reaches_the_scheduler() {
+    let place = place();
+    let memory = MemoryScheduler::new();
+    let scheduling = Scheduling::new(&place.folder, systemd(None), memory.boxed());
+    let good = set(
+        &scheduling,
+        &place,
+        new("Good", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(place.folder.join(format!("{WS}.yaml"))).unwrap();
+    for (index, bad) in BAD_IDS.iter().enumerate() {
+        let tampered = text.replace(&good.id, bad);
+        let workspace = format!("tampered-{index}");
+        std::fs::write(place.folder.join(format!("{workspace}.yaml")), &tampered).unwrap();
+        assert!(matches!(
+            scheduling.list(&workspace),
+            Err(SchedulingError::Store(StoreError::Read { .. }))
+        ));
+        assert!(scheduling.remove(&workspace, bad).is_err());
+        assert!(scheduling
+            .remove_job(&workspace, &place.workspace, "x")
+            .is_err());
+    }
+    let (all, errors) = scheduling.store().all();
+    assert_eq!(all.len(), 1);
+    assert_eq!(errors.len(), BAD_IDS.len());
+    std::fs::write(
+        place.folder.join(REGISTERED_FILE),
+        format!(
+            "format: 1\ntasks:\n{}  - {}\n",
+            BAD_IDS
+                .iter()
+                .map(|bad| format!("  - '{bad}'\n"))
+                .collect::<String>(),
+            good.id
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        scheduling.store().registered().unwrap(),
+        std::slice::from_ref(&good.id)
+    );
+    assert!(scheduling.remove_workspace(&place.workspace).is_err());
+    let _ = scheduling.reconcile();
+    assert_eq!(
+        scheduling.unregister_all().unwrap(),
+        std::slice::from_ref(&good.id)
+    );
+    for call in memory.calls() {
+        assert!(is_schedule_id(&call[1..]), "{call}");
+    }
+
+    // The schedulers refuse such an id themselves too.
+    let outside = place.folder.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("0123456789ab.xml"), "kept").unwrap();
+    let tasks = place.folder.join("tasks");
+    std::fs::create_dir_all(&tasks).unwrap();
+    let folder = FolderScheduler::new(&tasks);
+    let units = SystemdUser::new("enodix", &tasks);
+    for bad in BAD_IDS.iter().chain(&["../outside/0123456789ab"]) {
+        assert!(folder.unregister(bad).is_err());
+        assert!(folder.fingerprint(bad).is_err());
+        assert!(units.unregister(bad).is_err());
+        assert!(units.fingerprint(bad).is_err());
+    }
+    assert_eq!(
+        std::fs::read_to_string(outside.join("0123456789ab.xml")).unwrap(),
+        "kept"
+    );
+}
+
+#[test]
+fn a_relative_data_folder_is_refused_for_either_scheduler_and_made_whole_by_the_app() {
+    let place = place();
+    for settings in [
+        RunnerSettings {
+            data_folder: Some(PathBuf::from("data")),
+            ..windows(r"C:\Program Files\enodix\enodix.exe")
+        },
+        systemd(Some("data")),
+        systemd(Some(r"data\x")),
+    ] {
+        let scheduling = Scheduling::new(&place.folder, settings, MemoryScheduler::new().boxed());
+        assert!(matches!(
+            set(
+                &scheduling,
+                &place,
+                new("Nightly", ScheduledWork::Backup, Limit::All)
+            ),
+            Err(SchedulingError::Task(TaskProblem::NotAbsolute(_)))
+        ));
+    }
+    let full = RunnerSettings {
+        data_folder: Some(PathBuf::from(r"C:\Users\pat\data")),
+        ..windows(r"C:\Program Files\enodix\enodix.exe")
+    };
+    let scheduling = Scheduling::new(&place.folder, full, MemoryScheduler::new().boxed());
+    set(
+        &scheduling,
+        &place,
+        new("Nightly", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
+
+    // The app makes a relative data folder whole, from where it runs.
+    let data = tempfile::tempdir().unwrap();
+    let smoke = scheduling_for(SchedulingPlace {
+        local_folder: data.path().to_path_buf(),
+        program: data.path().join("enodix.exe"),
+        cli: data.path().join("enodix-cli"),
+        install: InstallKind::Installed,
+        data_folder: Some(PathBuf::from("relative-data")),
+        product: "enodix".into(),
+        smoke_folder: Some(data.path().join("tasks")),
+    });
+    let schedule = smoke
+        .set(
+            WS,
+            &place.workspace,
+            new("Nightly", ScheduledWork::Backup, Limit::All),
+            today(),
+            "",
+        )
+        .unwrap();
+    let whole = std::path::absolute("relative-data").unwrap();
+    match smoke.task(&schedule).unwrap().definition {
+        TaskDefinition::TaskXml(xml) => {
+            let arguments = split_windows(&xml_unescape(xml_element(&xml, "Arguments")));
+            let run = read_relay_token(&arguments[1]).unwrap();
+            assert_eq!(run.data_folder, Some(whole));
+        }
+        TaskDefinition::Systemd { service, .. } => {
+            assert!(service.contains(&whole.display().to_string()), "{service}");
+        }
+    }
+}
+
+#[test]
+fn uninstalling_removes_the_tasks_of_another_data_folder_and_nothing_named_otherwise() {
+    let place = place();
+    let memory = MemoryScheduler::new();
+    let scheduling = Scheduling::new(&place.folder, systemd(None), memory.boxed());
+    let mine = set(
+        &scheduling,
+        &place,
+        new("Mine", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
+    // Set from another data folder: this one has no record of it.
+    let elsewhere = Scheduling::new(
+        place.folder.with_file_name("other-data"),
+        systemd(None),
+        memory.boxed(),
+    );
+    let theirs = elsewhere
+        .set(
+            WS,
+            &place.workspace,
+            new("Theirs", ScheduledWork::Backup, Limit::All),
+            today(),
+            "",
+        )
+        .unwrap();
+    let mut expected = vec![mine.id.clone(), theirs.id.clone()];
+    expected.sort();
+    assert_eq!(scheduling.tasks_to_unregister(), expected);
+    let mut removed = scheduling.unregister_all().unwrap();
+    removed.sort();
+    assert_eq!(removed, expected);
+    assert!(memory.tasks().is_empty());
+
+    // The real schedulers list only their own place, named exactly.
+    let tasks = TaskScheduler::new("enodix", place.folder.join("scratch"));
+    let listing = "\u{feff}\"\\enodix\\0123456789abcdef\",\"N/A\",\"Ready\"\r\n\
+                   \"\\enodix\\0123456789ABCDEF\",\"N/A\",\"Ready\"\r\n\
+                   \"\\enodix\\sub\\fedcba9876543210\",\"N/A\",\"Ready\"\r\n\
+                   \"\\enodix-other\\1111111111111111\",\"N/A\",\"Ready\"\r\n\
+                   \"\\Microsoft\\Windows\\2222222222222222\",\"N/A\",\"Ready\"\r\n\
+                   \"\\enodix\\3333333333333333x\",\"N/A\",\"Ready\"\r\n\
+                   \"\\ENODIX\\4444444444444444\",\"N/A\",\"Disabled\"\r\n\
+                   INFO: something else\r\n";
+    assert_eq!(
+        tasks.ids_in_listing(listing),
+        ["0123456789abcdef", "4444444444444444"]
+    );
+    let units = place.folder.join("units");
+    std::fs::create_dir_all(&units).unwrap();
+    for name in [
+        "enodix-schedule-0123456789abcdef.timer",
+        "enodix-schedule-0123456789abcdef.service",
+        "enodix-schedule-fedcba9876543210.service",
+        "enodix-schedule-ABCDEF0123456789.timer",
+        "other-schedule-1111111111111111.timer",
+        "enodix-schedule-2222222222222222.timer.bak",
+        "enodix-backup.timer",
+        "enodix-schedule-3333333333333333x.timer",
+    ] {
+        std::fs::write(units.join(name), "").unwrap();
+    }
+    assert_eq!(
+        SystemdUser::new("enodix", &units).ids_in_folder(),
+        ["0123456789abcdef", "fedcba9876543210"]
+    );
+}
+
 /// A time zone whose clock moves as most of Europe's does in 2027: forward
 /// from 02:00 to 03:00 on 28 March, back from 03:00 to 02:00 on 31
 /// October.
@@ -915,16 +1325,17 @@ fn the_next_due_time_says_when_the_clock_skips_it_and_takes_the_first_of_two() {
 }
 
 /// The real Task Scheduler takes the task's XML (awkward values and all),
-/// shows back its fingerprint, and removes it. It registers a real task
-/// for this user, in a folder named `enodix-test-<random>`, and removes
-/// the task and the folder again, so it is ignored: run it by hand,
+/// shows back its fingerprint, lists it, and removes it; uninstalling
+/// removes one this data folder has no record of, then the folder. It
+/// registers a real task for this user, in a folder named
+/// `enodix-test-<random>`, and removes the task and the folder again, so
+/// it is ignored: run it by hand,
 /// `cargo nextest run -p enodix-core --test schedule_registration
 /// --run-ignored only task_scheduler`.
 #[cfg(windows)]
 #[test]
 #[ignore = "registers a real task with Task Scheduler (and removes it)"]
 fn task_scheduler_takes_the_task_and_removes_it() {
-    use enodix_core::schedule::TaskScheduler;
     let place = place();
     let mut random = [0u8; 6];
     getrandom::fill(&mut random).unwrap();
@@ -955,29 +1366,48 @@ fn task_scheduler_takes_the_task_and_removes_it() {
         )
         .unwrap();
         let task = scheduling.task(&schedule).unwrap();
-        use enodix_core::schedule::SystemScheduler;
         assert_eq!(
             scheduler.fingerprint(&schedule.id).unwrap(),
             Some(task.fingerprint.clone())
         );
         assert!(scheduling.reconcile().is_empty());
+        assert_eq!(
+            scheduler.listed().unwrap(),
+            std::slice::from_ref(&schedule.id)
+        );
         scheduling.remove(WS, &schedule.id).unwrap();
         assert_eq!(scheduler.fingerprint(&schedule.id).unwrap(), None);
+        // Uninstalling: a task this data folder has no record of (set from
+        // another one) goes too, and then the folder.
+        set(
+            &scheduling,
+            &place,
+            new("Other", ScheduledWork::Backup, Limit::All),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&place.folder).unwrap();
+        assert_eq!(scheduling.unregister_all().unwrap().len(), 1);
+        assert!(scheduler.listed().unwrap().is_empty());
     }));
     let _ = scheduling.unregister_all();
-    // schtasks cannot remove a folder: Task Scheduler's own object can.
-    let _ = std::process::Command::new("powershell")
+    // Whether the folder is still there; removed if it is.
+    let folder_left = std::process::Command::new("powershell")
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
             &format!(
                 "$s = New-Object -ComObject Schedule.Service; $s.Connect(); \
-                 $s.GetFolder('\\').DeleteFolder('{product}', 0)"
+                 $root = $s.GetFolder('\\'); \
+                 try {{ $null = $root.GetFolder('{product}') }} catch {{ exit 0 }}; \
+                 $root.DeleteFolder('{product}', 0); exit 1"
             ),
         ])
-        .status();
+        .status()
+        .map(|status| !status.success())
+        .unwrap_or(false);
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
+    assert!(!folder_left, "the task folder stayed after the last task");
 }

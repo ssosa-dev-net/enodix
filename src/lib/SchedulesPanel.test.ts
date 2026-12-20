@@ -62,6 +62,7 @@ const nightly = (over: Partial<Schedule> = {}): Schedule => ({
     at: "2026-12-21T02:00:00+01:00",
     clock: "2026-12-21 02:00",
   },
+  folder: "here",
   ...over,
 });
 
@@ -70,7 +71,6 @@ const listed = (over: Partial<SchedulesView> = {}): SchedulesView => ({
   vault: false,
   schedules: [],
   checked: null,
-  problem: null,
   ...over,
 });
 
@@ -333,6 +333,58 @@ test("removing a schedule asks first", async () => {
     id: "0123456789abcdef",
   });
   expect(document.querySelector("[data-schedules-empty]")).not.toBeNull();
+});
+
+test("a schedule of another copy of the workspace is listed as such, and one whose folder was left is moved here only when asked", async () => {
+  await show(
+    listed({
+      schedules: [
+        nightly({ folder: "other", workspace: "D:/their-copy" }),
+        nightly({
+          id: "fedcba9876543210",
+          name: "Weekly",
+          folder: "left",
+          workspace: "C:/old-place",
+        }),
+      ],
+    }),
+  );
+  expect(shell.called("schedule_move_here")).toHaveLength(0);
+  const other = document.querySelector("[data-schedule='0123456789abcdef']")!;
+  expect(other.getAttribute("data-schedule-folder")).toBe("other");
+  expect(
+    other.querySelector("[data-schedule-elsewhere='other']")?.textContent,
+  ).toContain("D:/their-copy");
+  expect(other.querySelector("[data-schedule-edit]")).toBeNull();
+  expect(other.querySelector("[data-schedule-move-here]")).toBeNull();
+  expect(other.querySelector("[data-schedule-remove]")).not.toBeNull();
+
+  const left = document.querySelector("[data-schedule='fedcba9876543210']")!;
+  expect(
+    left.querySelector("[data-schedule-elsewhere='left']")?.textContent,
+  ).toContain("C:/old-place");
+  expect(left.querySelector("[data-schedule-edit]")).toBeNull();
+  shell.answer("schedule_move_here", () =>
+    nightly({ id: "fedcba9876543210", name: "Weekly" }),
+  );
+  shell.answer("schedules_list", () =>
+    listed({
+      schedules: [
+        nightly({ folder: "other", workspace: "D:/their-copy" }),
+        nightly({ id: "fedcba9876543210", name: "Weekly" }),
+      ],
+    }),
+  );
+  click("[data-schedule-move-here='fedcba9876543210']");
+  await settle();
+  flushSync();
+  expect(shell.called("schedule_move_here")[0].args).toEqual({
+    id: "fedcba9876543210",
+  });
+  const moved = document.querySelector("[data-schedule='fedcba9876543210']")!;
+  expect(moved.getAttribute("data-schedule-folder")).toBe("here");
+  expect(moved.querySelector("[data-schedule-edit]")).not.toBeNull();
+  expect(document.querySelector("[data-schedules-error]")).toBeNull();
 });
 
 test("the last outcome is the newest run that names the schedule", () => {

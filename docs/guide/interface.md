@@ -146,6 +146,8 @@ it, and the terminals in tabs and split panes.
   next due and how its last run went (click it to open that run); **New…**
   sets one and **Review…** changes one or shows its plan again, both
   showing the plan before **Set schedule**; × removes one (asked first).
+  One set in another copy of the workspace says so (change it from
+  there); one whose folder the workspace has left offers **Run it here**.
   See [Schedules](jobs.md#schedules).
 - **Scheduled runs**: a run that `enodix-cli run` or `backup` made with
   `--scheduled <name>` (a schedule, or see [the headless binary](cli.md#on-a-schedule))

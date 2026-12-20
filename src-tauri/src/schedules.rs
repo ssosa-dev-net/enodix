@@ -1,7 +1,9 @@
 //! Schedules (#329): the shell's commands over `enodix_core::schedule`.
 //! The core keeps them (this computer's data folder, by workspace id) and
 //! registers them with the system's scheduler; here they are listed for the
-//! open workspace, planned for review, set and removed.
+//! open workspace, planned for review, set, moved to the folder open now
+//! when the user says so, and removed. Each command that reaches the
+//! system's scheduler runs off the app's main thread.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -10,7 +12,8 @@ use enodix_core::credentials::VaultStatus;
 use enodix_core::inventory::Limit;
 use enodix_core::job::{JobPlan, JobTarget, Unattended};
 use enodix_core::schedule::{
-    self, NewSchedule, NextDue, Reconciled, Schedule, ScheduledWork, Scheduling,
+    self, schedule_folder, NewSchedule, NextDue, Reconciled, Schedule, ScheduleFolder,
+    ScheduledWork, Scheduling,
 };
 use enodix_core::session::SessionManager;
 use serde::Serialize;
@@ -59,12 +62,18 @@ pub(crate) struct ShownSchedule {
     /// When it runs, in words.
     when_text: String,
     next_due: Option<NextDue>,
+    /// Whether it runs the folder open now, another copy's, or a folder
+    /// the workspace has left.
+    folder: ScheduleFolder,
 }
 
-fn shown(schedule: Schedule) -> ShownSchedule {
+/// `schedule` of the workspace `workspace` (an id), as shown with the
+/// workspace open from `open`.
+fn shown(schedule: Schedule, workspace: &str, open: &Path) -> ShownSchedule {
     ShownSchedule {
         when_text: schedule.when.to_string(),
         next_due: schedule::next_due_here(&schedule.when),
+        folder: schedule_folder(&schedule, workspace, open),
         schedule,
     }
 }
@@ -80,13 +89,10 @@ pub(crate) struct SchedulesView {
     schedules: Vec<ShownSchedule>,
     /// What the start's check found, until dismissed.
     checked: Option<Reconciled>,
-    /// The open workspace's schedules could not be followed to where it is
-    /// now.
-    problem: Option<String>,
 }
 
 /// The open workspace's id and folder.
-fn open_workspace(shell: &Shell) -> Result<(String, PathBuf), String> {
+pub(crate) fn open_workspace(shell: &Shell) -> Result<(String, PathBuf), String> {
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
     let id = workspace.id().ok_or_else(no_workspace_id)?.to_string();
@@ -97,32 +103,30 @@ fn vault_on(shell: &Shell) -> bool {
     shell.credentials.status() != VaultStatus::Off
 }
 
-/// The open workspace's schedules, when each is next due, and whether
-/// schedules can be set here.
+/// The schedules of the open workspace's id, when each is next due, which
+/// folder each runs, and whether schedules can be set here. Changes
+/// nothing: a schedule set in another copy of the workspace (the same id)
+/// is listed as such, never moved here.
 #[tauri::command]
-pub(crate) fn schedules_list(
-    shell: State<'_, Shell>,
-    schedules: State<'_, Schedules>,
-) -> Result<SchedulesView, String> {
+pub(crate) async fn schedules_list(app: AppHandle) -> Result<SchedulesView, String> {
+    off_app(app, move |app| {
+        schedules_list_now(&app.state::<Shell>(), &app.state::<Schedules>())
+    })
+    .await?
+}
+
+fn schedules_list_now(shell: &Shell, schedules: &Schedules) -> Result<SchedulesView, String> {
     let checked = schedules.checked().clone();
     let refused = schedules.scheduling.refused().map(str::to_string);
-    let vault = vault_on(&shell);
-    let Ok((id, root)) = open_workspace(&shell) else {
+    let vault = vault_on(shell);
+    let Ok((id, root)) = open_workspace(shell) else {
         return Ok(SchedulesView {
             refused,
             vault,
             schedules: Vec::new(),
             checked,
-            problem: None,
         });
     };
-    // Opened from another folder than the one its schedules run (moved):
-    // they follow it.
-    let problem = schedules
-        .scheduling
-        .follow_workspace(&id, &root)
-        .err()
-        .map(|error| error.to_string());
     let list = schedules
         .scheduling
         .list(&id)
@@ -130,10 +134,31 @@ pub(crate) fn schedules_list(
     Ok(SchedulesView {
         refused,
         vault,
-        schedules: list.into_iter().map(shown).collect(),
+        schedules: list
+            .into_iter()
+            .map(|schedule| shown(schedule, &id, &root))
+            .collect(),
         checked,
-        problem,
     })
+}
+
+/// Moves the schedule `id` to the folder the workspace is open from now,
+/// when the user says so: refused while its own folder still holds the
+/// workspace (another copy's schedule).
+#[tauri::command]
+pub(crate) async fn schedule_move_here(
+    app: AppHandle,
+    id: String,
+) -> Result<ShownSchedule, String> {
+    off_app(app, move |app| {
+        let (workspace, root) = open_workspace(&app.state::<Shell>())?;
+        app.state::<Schedules>()
+            .scheduling
+            .move_here(&workspace, &id, &root)
+            .map(|schedule| shown(schedule, &workspace, &root))
+            .map_err(|error| error.to_string())
+    })
+    .await?
 }
 
 /// Forgets what the start's check found.
@@ -249,7 +274,7 @@ pub(crate) async fn schedule_set(
         schedules
             .scheduling
             .set_now(&id, &root, schedule)
-            .map(shown)
+            .map(|schedule| shown(schedule, &id, &root))
             .map_err(|error| error.to_string())
     })
     .await?
@@ -269,15 +294,16 @@ pub(crate) async fn schedule_remove(app: AppHandle, id: String) -> Result<(), St
     .await?
 }
 
-/// After the saved job `job` of the workspace `workspace` was deleted: its
-/// schedules go too. What to tell the user, if anything.
+/// After the saved job `job` of the workspace `workspace` (its id and
+/// folder) was deleted: its schedules in that folder go too. What to tell
+/// the user, if anything.
 pub(crate) fn job_deleted(
     schedules: &Schedules,
-    workspace: Option<&str>,
+    workspace: Option<&(String, PathBuf)>,
     job: &str,
 ) -> Option<String> {
-    let workspace = workspace?;
-    match schedules.scheduling.remove_job(workspace, job) {
+    let (workspace, folder) = workspace?;
+    match schedules.scheduling.remove_job(workspace, folder, job) {
         Ok(gone) if gone.is_empty() => None,
         Ok(gone) => Some(format!(
             "its {} removed too: {}",
@@ -292,16 +318,17 @@ pub(crate) fn job_deleted(
     }
 }
 
-/// After the saved job `from` was renamed `to`: its schedules run it under
-/// its new name. What to tell the user, if anything.
+/// After the saved job `from` was renamed `to` in the workspace
+/// `workspace` (its id and folder): its schedules in that folder run it
+/// under its new name. What to tell the user, if anything.
 pub(crate) fn job_renamed(
     schedules: &Schedules,
-    workspace: Option<&str>,
+    workspace: Option<&(String, PathBuf)>,
     from: &str,
     to: &str,
 ) -> Option<String> {
-    let workspace = workspace?;
-    match schedules.scheduling.rename_job(workspace, from, to) {
+    let (workspace, folder) = workspace?;
+    match schedules.scheduling.rename_job(workspace, folder, from, to) {
         Ok(changed) if changed.is_empty() => None,
         Ok(changed) => Some(format!(
             "its schedules follow the new name: {}",

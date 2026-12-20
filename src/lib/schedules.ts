@@ -66,7 +66,15 @@ export interface Schedule {
   /** When it runs, in words. */
   whenText: string;
   nextDue: NextDue | null;
+  /**
+   * The folder it runs, seen from the one open: this one, another copy of
+   * the workspace (the same id), or a folder the workspace has left (gone,
+   * or holding another workspace now).
+   */
+  folder: ScheduleFolder;
 }
+
+export type ScheduleFolder = "here" | "other" | "left";
 
 export interface ScheduleNote {
   workspace: string;
@@ -90,7 +98,6 @@ export interface SchedulesView {
   vault: boolean;
   schedules: Schedule[];
   checked: ScheduleCheck | null;
-  problem: string | null;
 }
 
 export interface SchedulePlan {
@@ -142,6 +149,14 @@ export function setSchedule(schedule: NewSchedule) {
 
 export function removeSchedule(id: string) {
   return invoke<void>("schedule_remove", { id });
+}
+
+/**
+ * Moves the schedule `id` to the folder the workspace is open from now
+ * (refused while its own folder still holds the workspace).
+ */
+export function moveScheduleHere(id: string) {
+  return invoke<Schedule>("schedule_move_here", { id });
 }
 
 /** What a schedule runs, in words. */

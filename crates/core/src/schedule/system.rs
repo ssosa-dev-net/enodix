@@ -9,7 +9,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use super::task::{fingerprint_in, task_folder, unit_name, SystemTask, TaskDefinition};
+use super::stored::is_schedule_id;
+use super::task::{
+    fingerprint_in, task_folder, unit_name, unit_prefix, SystemTask, TaskDefinition,
+};
 
 /// Where the system keeps what runs by itself, as the app uses it.
 pub trait SystemScheduler: Send + Sync {
@@ -21,6 +24,25 @@ pub trait SystemScheduler: Send + Sync {
     /// (`Some("")` when it has none the app can read), or `None` when
     /// there is no such task.
     fn fingerprint(&self, id: &str) -> Result<Option<String>, String>;
+    /// The schedule ids of every task in the app's own place (Task
+    /// Scheduler's folder named after it, the units named
+    /// `<prefix>-schedule-<id>`), whichever copy or data folder registered
+    /// them: what uninstalling removes. Never a task outside that place,
+    /// nor one named otherwise.
+    fn listed(&self) -> Result<Vec<String>, String>;
+    /// After the last task went (uninstalling): the app's own place goes
+    /// too when the scheduler keeps one and it is empty. Best effort.
+    fn tidy(&self) {}
+}
+
+/// Refused unless `id` is a schedule's id (the task's name and the units'
+/// files are made from it).
+fn checked(id: &str) -> Result<(), String> {
+    if is_schedule_id(id) {
+        Ok(())
+    } else {
+        Err(format!("{id:?} is not a schedule id"))
+    }
 }
 
 /// What a program printed, for a message: its error output, else its
@@ -102,6 +124,29 @@ impl TaskScheduler {
             |root| PathBuf::from(root).join("System32").join("schtasks.exe"),
         )
     }
+
+    /// The schedule ids in `listing`, what `schtasks /Query /TN
+    /// \<folder>\ /FO CSV /NH` prints: each line's first field, kept
+    /// only when it is `\<folder>\<schedule id>` exactly (so never a
+    /// task of another folder, of a folder inside it, or named otherwise).
+    pub fn ids_in_listing(&self, listing: &str) -> Vec<String> {
+        let prefix = format!("\\{}\\", self.folder);
+        let mut ids: Vec<String> = listing
+            .lines()
+            .filter_map(|line| line.trim_start_matches('\u{feff}').strip_prefix('"'))
+            .filter_map(|line| line.split('"').next())
+            .filter_map(|name| {
+                let rest = name
+                    .get(..prefix.len())
+                    .filter(|start| start.eq_ignore_ascii_case(&prefix))?;
+                let id = &name[rest.len()..];
+                is_schedule_id(id).then(|| id.to_string())
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
 }
 
 impl SystemScheduler for TaskScheduler {
@@ -109,6 +154,7 @@ impl SystemScheduler for TaskScheduler {
         let TaskDefinition::TaskXml(xml) = &task.definition else {
             return Err("Task Scheduler takes a task's XML".into());
         };
+        checked(&task.id)?;
         crate::private::make_folders(&self.scratch)
             .map_err(|error| format!("{}: {error}", self.scratch.display()))?;
         let file = self.scratch.join(format!("task-{}.xml", task.id));
@@ -134,6 +180,7 @@ impl SystemScheduler for TaskScheduler {
     }
 
     fn unregister(&self, id: &str) -> Result<(), String> {
+        checked(id)?;
         if self.fingerprint(id)?.is_none() {
             return Ok(());
         }
@@ -150,6 +197,7 @@ impl SystemScheduler for TaskScheduler {
     }
 
     fn fingerprint(&self, id: &str) -> Result<Option<String>, String> {
+        checked(id)?;
         let output = run(Command::new(Self::schtasks())
             .arg("/Query")
             .arg("/TN")
@@ -164,6 +212,52 @@ impl SystemScheduler for TaskScheduler {
         Ok(Some(
             fingerprint_in(&decode(&output.stdout)).unwrap_or_default(),
         ))
+    }
+
+    fn listed(&self) -> Result<Vec<String>, String> {
+        let output = run(Command::new(Self::schtasks())
+            .arg("/Query")
+            .arg("/TN")
+            .arg(format!("\\{}\\", self.folder))
+            .arg("/FO")
+            .arg("CSV")
+            .arg("/NH"))?;
+        if !output.status.success() {
+            // No such folder (said in the user's language): no task.
+            return Ok(Vec::new());
+        }
+        Ok(self.ids_in_listing(&decode(&output.stdout)))
+    }
+
+    /// The folder goes when it holds no task and no folder: schtasks
+    /// cannot remove one, Task Scheduler's own object can (through
+    /// PowerShell; the folder's name holds only letters, digits, blanks,
+    /// `-`, `_` and `.`).
+    fn tidy(&self) {
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             $service = New-Object -ComObject Schedule.Service; $service.Connect(); \
+             $root = $service.GetFolder('\\'); $folder = $root.GetFolder('{folder}'); \
+             if ($folder.GetTasks(1).Count -eq 0 -and $folder.GetFolders(0).Count -eq 0) \
+             {{ $root.DeleteFolder('{folder}', 0) }}",
+            folder = self.folder
+        );
+        let powershell = std::env::var_os("SystemRoot").map_or_else(
+            || PathBuf::from("powershell.exe"),
+            |root| {
+                PathBuf::from(root)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe")
+            },
+        );
+        let _ = run(Command::new(powershell).args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ]));
     }
 }
 
@@ -193,6 +287,29 @@ impl SystemdUser {
         Some(config.join("systemd").join("user"))
     }
 
+    /// The schedule ids of the units in `units` named
+    /// `<prefix>-schedule-<schedule id>.timer` or `.service` exactly.
+    pub fn ids_in_folder(&self) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(&self.units) else {
+            return Vec::new();
+        };
+        let start = format!("{}-schedule-", unit_prefix(&self.product));
+        let mut ids: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .filter_map(|name| {
+                let unit = name
+                    .strip_suffix(".timer")
+                    .or_else(|| name.strip_suffix(".service"))?;
+                let id = unit.strip_prefix(&start)?;
+                is_schedule_id(id).then(|| id.to_string())
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
     fn files(&self, id: &str) -> (PathBuf, PathBuf) {
         let name = unit_name(&self.product, id);
         (
@@ -216,6 +333,7 @@ impl SystemScheduler for SystemdUser {
         let TaskDefinition::Systemd { service, timer } = &task.definition else {
             return Err("systemd takes a service and a timer".into());
         };
+        checked(&task.id)?;
         crate::private::make_folders(&self.units)
             .map_err(|error| format!("{}: {error}", self.units.display()))?;
         let (service_file, timer_file) = self.files(&task.id);
@@ -231,6 +349,7 @@ impl SystemScheduler for SystemdUser {
     }
 
     fn unregister(&self, id: &str) -> Result<(), String> {
+        checked(id)?;
         let (service_file, timer_file) = self.files(id);
         if !service_file.exists() && !timer_file.exists() {
             return Ok(());
@@ -253,6 +372,7 @@ impl SystemScheduler for SystemdUser {
     }
 
     fn fingerprint(&self, id: &str) -> Result<Option<String>, String> {
+        checked(id)?;
         let (service_file, timer_file) = self.files(id);
         if !timer_file.is_file() {
             return Ok(None);
@@ -266,6 +386,10 @@ impl SystemScheduler for SystemdUser {
             (Some(one), Some(other)) if one == other => one,
             _ => String::new(),
         }))
+    }
+
+    fn listed(&self) -> Result<Vec<String>, String> {
+        Ok(self.ids_in_folder())
     }
 }
 
@@ -284,8 +408,9 @@ impl FolderScheduler {
         }
     }
 
-    fn files(&self, id: &str) -> [PathBuf; 3] {
-        ["xml", "service", "timer"].map(|kind| self.folder.join(format!("{id}.{kind}")))
+    fn files(&self, id: &str) -> Result<[PathBuf; 3], String> {
+        checked(id)?;
+        Ok(["xml", "service", "timer"].map(|kind| self.folder.join(format!("{id}.{kind}"))))
     }
 }
 
@@ -294,7 +419,7 @@ impl SystemScheduler for FolderScheduler {
         crate::private::make_folders(&self.folder)
             .map_err(|error| format!("{}: {error}", self.folder.display()))?;
         self.unregister(&task.id)?;
-        let [xml, service_file, timer_file] = self.files(&task.id);
+        let [xml, service_file, timer_file] = self.files(&task.id)?;
         let written: Vec<(PathBuf, &String)> = match &task.definition {
             TaskDefinition::TaskXml(text) => vec![(xml, text)],
             TaskDefinition::Systemd { service, timer } => {
@@ -308,7 +433,7 @@ impl SystemScheduler for FolderScheduler {
     }
 
     fn unregister(&self, id: &str) -> Result<(), String> {
-        for file in self.files(id) {
+        for file in self.files(id)? {
             match fs::remove_file(&file) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     return Err(format!("{}: {error}", file.display()))
@@ -320,12 +445,30 @@ impl SystemScheduler for FolderScheduler {
     }
 
     fn fingerprint(&self, id: &str) -> Result<Option<String>, String> {
-        let [xml, service, _] = self.files(id);
+        let [xml, service, _] = self.files(id)?;
         for file in [xml, service] {
             if let Ok(text) = fs::read_to_string(&file) {
                 return Ok(Some(fingerprint_in(&text).unwrap_or_default()));
             }
         }
         Ok(None)
+    }
+
+    fn listed(&self) -> Result<Vec<String>, String> {
+        let Ok(entries) = fs::read_dir(&self.folder) else {
+            return Ok(Vec::new());
+        };
+        let mut ids: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .filter_map(|name| {
+                let (id, kind) = name.split_once('.')?;
+                (matches!(kind, "xml" | "service" | "timer") && is_schedule_id(id))
+                    .then(|| id.to_string())
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
     }
 }

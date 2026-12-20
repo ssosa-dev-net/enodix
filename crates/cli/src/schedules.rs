@@ -1,7 +1,11 @@
 //! `unregister-schedules --yes` (#329): removes from the system's scheduler
-//! every task the app registered on this computer for its schedules. The
-//! uninstaller runs it; on Linux the user runs it before removing the
-//! package (a system package cannot reach each user's systemd units).
+//! every task the app registered on this computer for its schedules: those
+//! of this data folder, and every one in the product's own place (Task
+//! Scheduler's folder named after it, the user's systemd units named
+//! `<product>-schedule-<id>`), whichever data folder set it, and nothing
+//! outside it. The uninstaller runs it; on Linux the user runs it before
+//! removing the package (a system package cannot reach each user's systemd
+//! units).
 
 use std::path::PathBuf;
 
@@ -10,10 +14,16 @@ use enodix_core::launch::DATA_DIR_VARIABLE;
 use enodix_core::schedule::{scheduling_for, SchedulingPlace};
 use enodix_core::update::InstallKind;
 
-use crate::credentials::{local_folder, PRODUCT};
-use crate::{print, unknown_option, Failure};
+use crate::credentials::{local_folder, PRODUCT, TEST_RUN_OPTION};
+use crate::{print, unknown_option, Failure, NAME};
 
-pub fn unregister(args: &[String]) -> Result<(), Failure> {
+/// Where a test run (`--test-run`) keeps the task files it stands for the
+/// system's scheduler with, in the data folder.
+pub const TEST_TASKS_FOLDER: &str = "test-scheduled-tasks";
+
+/// `unregister-schedules [--yes]`; a test run never reaches the system's
+/// scheduler: it removes the files in [`TEST_TASKS_FOLDER`] instead.
+pub fn unregister(args: &[String], test_run: bool) -> Result<(), Failure> {
     let confirmed = match args {
         [] => false,
         [yes] if yes == "--yes" => true,
@@ -30,9 +40,17 @@ pub fn unregister(args: &[String]) -> Result<(), Failure> {
     }
     let program = std::env::current_exe()
         .map_err(|error| Failure::Error(format!("cannot tell where this program is: {error}")))?;
+    let local_folder = local_folder()?;
+    let test_tasks = test_run.then(|| local_folder.join(TEST_TASKS_FOLDER));
+    if let Some(folder) = &test_tasks {
+        eprintln!(
+            "{NAME}: test run ({TEST_RUN_OPTION}): the task files in {}, not the system's scheduler",
+            folder.display()
+        );
+    }
     // Only removing: what a task would start does not matter here.
     let scheduling = scheduling_for(SchedulingPlace {
-        local_folder: local_folder()?,
+        local_folder,
         program: program.clone(),
         cli: program,
         // Removing is right for any copy: only setting is refused to a
@@ -40,16 +58,14 @@ pub fn unregister(args: &[String]) -> Result<(), Failure> {
         install: InstallKind::Installed,
         data_folder: std::env::var_os(DATA_DIR_VARIABLE).map(PathBuf::from),
         product: PRODUCT.to_string(),
-        smoke_folder: None,
+        smoke_folder: test_tasks,
     });
     if let Some(reason) = scheduling.refused() {
         return print(&format!("{reason}: nothing to remove\n"));
     }
-    let (schedules, _) = scheduling.store().all();
-    let mut ids = scheduling.store().registered().unwrap_or_default();
-    ids.extend(schedules.into_iter().map(|(_, schedule)| schedule.id));
-    ids.sort();
-    ids.dedup();
+    // Recorded here, of a schedule kept here, or in the product's own
+    // place in the system's scheduler (set from another data folder).
+    let ids = scheduling.tasks_to_unregister();
     if !confirmed {
         if ids.is_empty() {
             return print(&format!(

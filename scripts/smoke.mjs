@@ -15684,6 +15684,14 @@ async function schedules({ evaluate, screenshot, step }) {
     `document.querySelector(${json(`${panel} [data-schedule-next]`)}).getAttribute("data-schedule-next")`,
   );
   if (!/ 02:00$/.test(next)) fail(`the schedule is next due ${json(next)}`);
+  // Set here, it runs this folder (a copy's would say so, #329).
+  if (
+    !(await exists(
+      `${panel} [data-schedule="${id}"][data-schedule-folder="here"]`,
+    ))
+  ) {
+    fail("the schedule set here is not listed as running this folder");
+  }
   if (!taskFiles().some((name) => name.startsWith(id))) {
     fail(`no task was written for the schedule ${id}: ${json(taskFiles())}`);
   }

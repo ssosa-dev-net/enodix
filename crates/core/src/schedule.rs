@@ -43,15 +43,17 @@ mod task;
 
 pub use relay::relay;
 pub use scheduling::{
-    scheduling_for, NewSchedule, ReconcileFailure, Reconciled, ScheduleNote, Scheduling,
-    SchedulingError, SchedulingPlace, MAC_REFUSED, PORTABLE_REFUSED, SCHEDULES_FOLDER,
+    schedule_folder, scheduling_for, NewSchedule, ReconcileFailure, Reconciled, ScheduleFolder,
+    ScheduleNote, Scheduling, SchedulingError, SchedulingPlace, MAC_REFUSED, PORTABLE_REFUSED,
+    SCHEDULES_FOLDER,
 };
 pub use stored::{is_schedule_id, Schedule, ScheduleStore, StoreError, REGISTERED_FILE};
 pub use system::{FolderScheduler, SystemScheduler, SystemdUser, TaskScheduler};
 pub use task::{
     fingerprint_in, read_relay_token, relay_token, systemd_environment, systemd_word, task_folder,
-    unit_name, windows_argument, xml_text, RelayRefused, RelayedRun, Runner, RunnerSettings,
-    SystemTask, TaskDefinition, TaskProblem, FINGERPRINT_MARK, MOST_TOKEN_BYTES, RELAY_ARGUMENT,
+    unit_name, unit_prefix, windows_argument, xml_text, RelayRefused, RelayedRun, Runner,
+    RunnerSettings, SystemTask, TaskDefinition, TaskProblem, FINGERPRINT_MARK, MOST_TOKEN_BYTES,
+    RELAY_ARGUMENT,
 };
 
 /// The most hours "every N hours" takes: a day less one.

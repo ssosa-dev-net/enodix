@@ -152,6 +152,11 @@ pub enum StoreError {
     Read { path: String, reason: String },
     #[error("could not write {path}: {reason}")]
     Write { path: String, reason: String },
+    #[error(
+        "{path} was written by a newer version of the app (format {format}): this one leaves it \
+         as it is"
+    )]
+    Newer { path: String, format: u32 },
 }
 
 /// The schedules folder: `<workspace id>.yaml` for each workspace with
@@ -180,9 +185,32 @@ impl ScheduleStore {
     }
 
     /// The schedules of `workspace` (an id), in the order they were set.
+    /// A file written by a newer version, or holding a schedule whose id is
+    /// not one the app writes (its task's name and unit files are made from
+    /// it), is refused whole: nothing in it is registered, removed or
+    /// written over.
     pub fn list(&self, workspace: &str) -> Result<Vec<Schedule>, StoreError> {
-        read_yaml::<SchedulesFile>(&self.file(workspace)?)
-            .map(|file| file.map(|file| file.schedules).unwrap_or_default())
+        let path = self.file(workspace)?;
+        let Some(file) = read_yaml::<SchedulesFile>(&path)? else {
+            return Ok(Vec::new());
+        };
+        if file.format > FORMAT {
+            return Err(StoreError::Newer {
+                path: path.display().to_string(),
+                format: file.format,
+            });
+        }
+        if let Some(bad) = file
+            .schedules
+            .iter()
+            .find(|schedule| !is_schedule_id(&schedule.id))
+        {
+            return Err(StoreError::Read {
+                path: path.display().to_string(),
+                reason: format!("{:?} is not a schedule id the app writes", bad.id),
+            });
+        }
+        Ok(file.schedules)
     }
 
     /// Every workspace's schedules, by workspace id; a file that cannot be
@@ -234,18 +262,29 @@ impl ScheduleStore {
     }
 
     /// The ids of the tasks this computer's app registered and has not
-    /// removed since.
+    /// removed since (an id that is not one the app writes is left out).
+    /// A file that cannot be read, or that a newer version wrote, is an
+    /// error: it is then never written over.
     pub fn registered(&self) -> Result<Vec<String>, StoreError> {
-        let file = read_yaml::<RegisteredFile>(&self.folder.join(REGISTERED_FILE))?;
+        let path = self.folder.join(REGISTERED_FILE);
+        let Some(file) = read_yaml::<RegisteredFile>(&path)? else {
+            return Ok(Vec::new());
+        };
+        if file.format > FORMAT {
+            return Err(StoreError::Newer {
+                path: path.display().to_string(),
+                format: file.format,
+            });
+        }
         Ok(file
-            .map(|file| file.tasks)
-            .unwrap_or_default()
+            .tasks
             .into_iter()
             .filter(|id| is_schedule_id(id))
             .collect())
     }
 
-    /// Records `ids` as the tasks registered.
+    /// Records `ids` as the tasks registered (only once [`Self::registered`]
+    /// has read the file as it is: an unreadable one is never written over).
     pub fn record_registered(&self, ids: &[String]) -> Result<(), StoreError> {
         let mut ids = ids.to_vec();
         ids.sort();
