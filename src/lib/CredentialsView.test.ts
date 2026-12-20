@@ -26,7 +26,9 @@ const listed = (hasPassphrase: boolean): ProfilesView => ({
   ],
   missing: [],
   secrets: [],
+  proxy_logins: [],
   needs_vault: false,
+  no_keychain: null,
 });
 
 let shell: FakeShell;
@@ -87,4 +89,67 @@ test("opened after a session saved the passphrase, the view shows it stored", as
   await settle();
 
   expect((await editForm()).placeholder).toBe("Unchanged");
+});
+
+// On Linux without a Secret Service (#97) the view says why there is no
+// keychain; with one it says nothing about it.
+test("without a keychain, the view says why", async () => {
+  const reason =
+    "no Secret Service (GNOME Keyring, KWallet) answers in this session";
+  shell.answer("profiles_list", () => ({
+    ...listed(false),
+    no_keychain: reason,
+  }));
+  shown = mount(CredentialsView, { target });
+  await settle();
+
+  const note = target.querySelector("[data-profiles-no-keychain]");
+  expect(note?.textContent).toContain(reason);
+  expect(note?.textContent).toContain("only in the vault");
+});
+
+test("with a keychain, nothing is said about one missing", async () => {
+  shown = mount(CredentialsView, { target });
+  await settle();
+
+  expect(target.querySelector("[data-profiles-no-keychain]")).toBeNull();
+});
+
+// A secret is sent to a proxy only once marked as a proxy login (#344):
+// the view says which are, and the user marks or unmarks one in place.
+test("a secret is marked as a proxy login in the list, and unmarked", async () => {
+  let marked = ["corp-proxy"];
+  const withSecrets = (): ProfilesView => ({
+    ...listed(false),
+    secrets: ["corp-proxy", "netbox"],
+    proxy_logins: marked,
+  });
+  shell.answer("profiles_list", withSecrets);
+  shell.answer("secret_proxy_login", (args) => {
+    const name = String(args.name);
+    marked = args.proxyLogin
+      ? [...marked, name]
+      : marked.filter((each) => each !== name);
+    return withSecrets();
+  });
+  shown = mount(CredentialsView, { target });
+  await settle();
+
+  const row = (name: string) =>
+    target.querySelector<HTMLElement>(`[data-secret="${name}"]`)!;
+  const toggle = (name: string) =>
+    row(name).querySelector<HTMLInputElement>("[data-secret-proxy-toggle]")!;
+  expect(row("corp-proxy").dataset.secretProxyLogin).toBe("true");
+  expect(row("corp-proxy").textContent).toContain("Proxy login");
+  expect(row("netbox").dataset.secretProxyLogin).toBe("false");
+  expect(toggle("netbox").checked).toBe(false);
+
+  toggle("corp-proxy").click();
+  await settle();
+  expect(shell.called("secret_proxy_login").at(-1)?.args).toEqual({
+    name: "corp-proxy",
+    proxyLogin: false,
+  });
+  expect(row("corp-proxy").dataset.secretProxyLogin).toBe("false");
+  expect(toggle("corp-proxy").checked).toBe(false);
 });

@@ -8,7 +8,12 @@
 //! first value of each keyword winning. `Include` lines are followed when
 //! the config is read from a file ([`SshConfig::read`]): relative to
 //! `~/.ssh`, with globs, up to [`MAX_INCLUDE_DEPTH`] levels, a file that
-//! includes itself again is not read twice. Imported:
+//! includes itself again is not read twice. An `Include` inside a `Host`
+//! block is in force only where that block is (ssh_config(5): "Include
+//! directive may appear inside a Match or Host block to perform conditional
+//! inclusion"): the included file's lines, its own `Host` blocks too, apply
+//! only to names the including block takes, and a `Host` name of it that
+//! the including block does not take is listed, not imported. Imported:
 //!
 //! - `HostName` is the management address (the name itself without one,
 //!   as for `ssh name`); `%h` in it stands for the name, `%%` for `%`;
@@ -24,7 +29,9 @@
 //!   is a name of the file, a host that is not (a host of its own is made,
 //!   named by the hop's address, with the lines ssh applies to that name)
 //!   or `none`. A user or port of a hop that differs from the host's own
-//!   makes a jump host entry of its own (`user@host`, `host-port`);
+//!   makes a jump host entry of its own (`user@host`, `host-port`). A
+//!   `ProxyJump` with a token (`%h`) is refused with why, and one that
+//!   comes after the name's first `ProxyCommand` is not used, as in `ssh`;
 //! - `KexAlgorithms`, `HostKeyAlgorithms` and `PubkeyAcceptedAlgorithms`
 //!   naming a legacy algorithm turn legacy crypto on;
 //! - `LocalForward` and `DynamicForward` are the host's forwards;
@@ -32,7 +39,8 @@
 //!   settings.
 //!
 //! Never imported, each reported once per keyword as skipped: `Match`
-//! blocks (once each, with why), `ProxyCommand` and every other keyword.
+//! blocks (once each, with why), `ProxyCommand` and every other keyword;
+//! each name reached by a `ProxyCommand` is listed too.
 //! Hosts that exist already are handled as in every import (see
 //! [`crate::import`]).
 
@@ -111,6 +119,11 @@ struct Block {
     /// The line of its `Host` or `Match` (0 for the global block).
     line: usize,
     applies: Applies,
+    /// The patterns of the `Host` blocks whose `Include` lines brought it
+    /// in, outermost first: its lines apply only to a name that matches
+    /// each of them too, as `ssh` reads an included file only while the
+    /// block of its `Include` is in force.
+    within: Vec<Vec<String>>,
     lines: Vec<Line>,
 }
 
@@ -155,7 +168,7 @@ impl SshConfig {
             .stack
             .push(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
         config.read = 1;
-        config.feed(&text, 0, 0);
+        config.feed(&text, 0, 0, &[]);
         Ok(config)
     }
 
@@ -173,7 +186,7 @@ impl SshConfig {
         let mut config = Self::empty();
         config.home = home_folder();
         config.files.push(String::new());
-        config.feed(text, 0, 0);
+        config.feed(text, 0, 0, &[]);
         config
     }
 
@@ -183,6 +196,7 @@ impl SshConfig {
                 file: 0,
                 line: 0,
                 applies: Applies::All,
+                within: Vec::new(),
                 lines: Vec::new(),
             }],
             files: Vec::new(),
@@ -194,8 +208,9 @@ impl SshConfig {
         }
     }
 
-    /// Adds the lines of `text`, the contents of file number `file`.
-    fn feed(&mut self, text: &str, file: usize, depth: usize) {
+    /// Adds the lines of `text`, the contents of file number `file`, read
+    /// while the `Host` blocks of `within` are in force.
+    fn feed(&mut self, text: &str, file: usize, depth: usize, within: &[Vec<String>]) {
         // Notepad and other Windows editors may start the file with a
         // byte-order mark, which would hide the first keyword.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -209,6 +224,7 @@ impl SshConfig {
                     file,
                     line: line.line,
                     applies: Applies::Host(line.args),
+                    within: within.to_vec(),
                     lines: Vec::new(),
                 });
             } else if line.is("Match") {
@@ -216,6 +232,7 @@ impl SshConfig {
                     file,
                     line: line.line,
                     applies: Applies::Match,
+                    within: within.to_vec(),
                     lines: Vec::new(),
                 });
             } else if line.is("Include")
@@ -233,16 +250,27 @@ impl SshConfig {
     }
 
     /// Follows an `Include` line: the lines of the files join the block it
-    /// is in, and the block goes on after them, as `ssh` does.
+    /// is in, their own blocks apply only where that block does, and the
+    /// block goes on after them, as `ssh` does.
     fn include(&mut self, line: &Line, depth: usize) {
         let open = self.blocks.last().map(|block| {
             (
                 block.file,
                 block.line,
                 block.applies.clone(),
+                block.within.clone(),
                 self.blocks.len(),
             )
         });
+        // The conditions the included files are read under: those of the
+        // block the `Include` is in, and its own patterns.
+        let mut nested = Vec::new();
+        if let Some((_, _, applies, within, _)) = &open {
+            nested.clone_from(within);
+            if let Applies::Host(patterns) = applies {
+                nested.push(patterns.clone());
+            }
+        }
         for pattern in &line.args {
             let note = |name: String, reason: Option<String>| ReportEntry {
                 line: Some(line.line),
@@ -290,18 +318,19 @@ impl SshConfig {
                         self.files.push(shown);
                         let file = self.files.len() - 1;
                         self.stack.push(canonical);
-                        self.feed(&text, file, depth + 1);
+                        self.feed(&text, file, depth + 1, &nested);
                         self.stack.pop();
                     }
                 }
             }
         }
-        if let Some((file, line, applies, count)) = open {
+        if let Some((file, line, applies, within, count)) = open {
             if self.blocks.len() != count {
                 self.blocks.push(Block {
                     file,
                     line,
                     applies,
+                    within,
                     lines: Vec::new(),
                 });
             }
@@ -352,10 +381,14 @@ impl SshConfig {
 
     /// The names to import, each with the line of the `Host` that first
     /// gives it and that line's file, in file order; each once (ignoring
-    /// case).
-    fn names(&self) -> Vec<(String, usize, usize)> {
+    /// case). A name is one only where its block applies to it: a `Host`
+    /// of a file included from inside another `Host` block names a host
+    /// only when that block takes the name too. The names that `ssh` never
+    /// applies their block to come second, as report entries.
+    fn names(&self) -> (Vec<(String, usize, usize)>, Vec<ReportEntry>) {
         let mut seen = HashSet::new();
         let mut names = Vec::new();
+        let mut unreached = Vec::new();
         for block in &self.blocks {
             let Applies::Host(patterns) = &block.applies else {
                 continue;
@@ -364,24 +397,55 @@ impl SshConfig {
                 if pattern.starts_with('!') || pattern.contains(['*', '?']) {
                     continue;
                 }
-                if seen.insert(pattern.to_lowercase()) {
+                if !block_applies(block, pattern) {
+                    unreached.push((pattern.clone(), block));
+                } else if seen.insert(pattern.to_lowercase()) {
                     names.push((pattern.clone(), block.line, block.file));
                 }
             }
         }
-        names
+        let mut listed = HashSet::new();
+        let unreached = unreached
+            .into_iter()
+            .filter(|(name, _)| {
+                !seen.contains(&name.to_lowercase()) && listed.insert(name.to_lowercase())
+            })
+            .map(|(name, block)| {
+                let own = matches!(&block.applies, Applies::Host(patterns) if host_matches(patterns, &name));
+                let reason = if own {
+                    let under = block
+                        .within
+                        .iter()
+                        .map(|patterns| format!("Host {}", patterns.join(" ")))
+                        .collect::<Vec<_>>()
+                        .join(", then ");
+                    format!(
+                        "not a host: its file is included inside {under}, and ssh reads an \
+                         included file only for the names that block takes, which {name} is not; \
+                         not imported"
+                    )
+                } else {
+                    format!("not a host: a ! pattern of its own Host line leaves {name} out")
+                };
+                ReportEntry {
+                    line: Some(block.line),
+                    name: match self.files.get(block.file) {
+                        Some(file) if block.file != 0 => format!("{file}: {name}"),
+                        _ => name.clone(),
+                    },
+                    host: None,
+                    reason: Some(reason),
+                }
+            })
+            .collect();
+        (names, unreached)
     }
 
     /// The lines that apply to `name`, in the order `ssh` reads them.
     fn lines_for(&self, name: &str) -> Vec<&Line> {
         let mut lines = Vec::new();
         for block in &self.blocks {
-            let applies = match &block.applies {
-                Applies::All => true,
-                Applies::Host(patterns) => host_matches(patterns, name),
-                Applies::Match => false,
-            };
-            if applies {
+            if block_applies(block, name) {
                 lines.extend(&block.lines);
             }
         }
@@ -394,6 +458,22 @@ impl SshConfig {
         match self.files.get(line.file) {
             Some(file) if line.file != 0 => format!("{file}: {text}"),
             _ => text.to_string(),
+        }
+    }
+
+    /// The entry that lists `name` as reached by `command`, a `ProxyCommand`
+    /// line, which the import does not run.
+    fn by_command(&self, name: &str, command: &Line) -> ReportEntry {
+        ReportEntry {
+            line: Some(command.line),
+            name: self.at(command, &format!("{name}: ProxyCommand")),
+            host: None,
+            reason: Some(format!(
+                "{name} is reached by a command, which the import does not bring over: it is \
+                 imported with no jump host and no proxy command (set its Proxy command by \
+                 hand), and a ProxyJump after the command is not used, as ssh takes the first \
+                 of the two"
+            )),
         }
     }
 
@@ -531,6 +611,20 @@ fn split_args(text: &str) -> Vec<String> {
         args.push(current);
     }
     args
+}
+
+/// Whether the lines of `block` apply to `name`: its own `Host` patterns
+/// and those of every block it was included from take the name.
+fn block_applies(block: &Block, name: &str) -> bool {
+    let own = match &block.applies {
+        Applies::All => true,
+        Applies::Host(patterns) => host_matches(patterns, name),
+        Applies::Match => false,
+    };
+    own && block
+        .within
+        .iter()
+        .all(|patterns| host_matches(patterns, name))
 }
 
 /// Whether a `Host` line's patterns take `name`: one matches it and no
@@ -844,7 +938,9 @@ impl SshConfigImport {
             logins: HashMap::new(),
         };
 
-        for (name, line, file) in config.names() {
+        let (names, unreached) = config.names();
+        skipped.extend(unreached);
+        for (name, line, file) in names {
             let file = (file != 0).then(|| config.files[file].clone());
             let lines = config.lines_for(&name);
             let preview = |outcome, host, username, login| SshConfigPreviewHost {
@@ -873,7 +969,10 @@ impl SshConfigImport {
             };
             let key = names::folded(&host.name);
             let outcome = outcome_for(&existing, &key, target, &host.name);
-            let proxy = lines.iter().find(|line| line.is("ProxyJump")).copied();
+            let (proxy, command) = route(&lines);
+            if let Some(command) = command {
+                skipped.push(config.by_command(&name, command));
+            }
             state.ids.insert(key.clone(), hosts.len());
             state.logins.insert(
                 login_key(&key, username.as_deref(), host.settings.port),
@@ -918,7 +1017,18 @@ impl SshConfigImport {
                     reason: Some(cap_reason(&reason)),
                 });
             };
-            let hops = match parse_hops(&proxy.args.join(" ")) {
+            let value = proxy.args.join(" ");
+            if value.contains('%') {
+                left_out(
+                    format!(
+                        "ProxyJump {value} uses a token, which the import does not expand; \
+                         set the host's Jump host by hand"
+                    ),
+                    &mut skipped,
+                );
+                continue;
+            }
+            let hops = match parse_hops(&value) {
                 Ok(hops) => hops,
                 Err(reason) => {
                     left_out(reason, &mut skipped);
@@ -1041,6 +1151,10 @@ impl SshConfigImport {
             let values = self
                 .host_values(&hop.host, &lines, skipped)
                 .map_err(|reason| format!("{} cannot be made a host: {reason}", hop.host))?;
+            let (proxy, command) = route(&lines);
+            if let Some(command) = command {
+                skipped.push(self.config.by_command(&hop.host, command));
+            }
             state.bases.insert(
                 key.clone(),
                 Base {
@@ -1048,7 +1162,7 @@ impl SshConfigImport {
                     username: values.username,
                     login: values.login,
                     identity: values.identity,
-                    proxy: lines.iter().find(|line| line.is("ProxyJump")).copied(),
+                    proxy,
                     file: false,
                     made: Vec::new(),
                 },
@@ -1417,6 +1531,8 @@ impl SshConfigImport {
                 settings,
                 tags: Vec::new(),
                 custom: Vec::new(),
+                sync: None,
+                rename: false,
             },
             username,
             login,
@@ -1443,6 +1559,31 @@ fn login_for(username: Option<&str>, identity: &Identity) -> Option<ProfileLogin
         (Some(path), _) => Some(ProfileLogin::KeyFile { path: path.clone() }),
         (None, true) => Some(ProfileLogin::Agent),
         (None, false) => None,
+    }
+}
+
+/// How `ssh` reaches a name with these lines: the first `ProxyJump` or
+/// `ProxyCommand` line wins over the other (ssh_config(5), `ProxyJump`:
+/// "whichever is specified first will prevent later instances of the other
+/// from taking effect"). The `ProxyJump` line when it is the one, else the
+/// `ProxyCommand`
+/// line when it is and is not `none` (with `none` the host is reached
+/// directly, and a later `ProxyJump` is not used either).
+fn route<'a>(lines: &[&'a Line]) -> (Option<&'a Line>, Option<&'a Line>) {
+    match lines
+        .iter()
+        .find(|line| line.is("ProxyJump") || line.is("ProxyCommand"))
+    {
+        Some(line) if line.is("ProxyJump") => (Some(line), None),
+        Some(line)
+            if !line
+                .args
+                .first()
+                .is_some_and(|value| value.eq_ignore_ascii_case("none")) =>
+        {
+            (None, Some(line))
+        }
+        _ => (None, None),
     }
 }
 

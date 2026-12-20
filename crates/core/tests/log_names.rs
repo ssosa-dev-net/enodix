@@ -557,45 +557,38 @@ fn a_folder_that_is_not_a_full_path_is_never_used() {
     assert!(approve_suggestion(&workspace, "logs/here", &approvals).is_err());
 }
 
-/// A tab through the system's `ssh` is a local program to the core; its log
-/// says it is a connection to the host (#129).
-#[cfg(unix)]
-#[tokio::test]
-async fn a_system_ssh_tab_is_logged_as_a_connection_to_its_host() {
-    use enodix_core::session::LocalTarget;
-
-    let (_temp, workspace) = workspace(&[("r1.yaml", "address: 10.9.9.9\n".into())]);
-    let log_root = TempDir::new().unwrap();
-    let logs =
-        LogFolder::new(log_root.path()).with_name_template(template("{host}_{protocol}_{address}"));
-    let log = logs
-        .host_log(&workspace, &HostId::new("r1.yaml"))
-        .unwrap()
-        .describing("system ssh", "10.9.9.9");
-    let manager = support::manager();
-    let target = SessionTarget::Local(LocalTarget {
-        program: "/bin/sh".into(),
-        args: vec!["-c".into(), "echo from-the-device".into()],
-        folder: None,
-        environment: Vec::new(),
-    });
-    let (_session, mut events) = manager.open_logged(target, SIZE, Some(log));
-    loop {
-        match next_state(&mut events).await {
-            SessionState::Closed(_) => break,
-            _ => continue,
-        }
+/// A workspace may not suggest a folder on a network share (looking at it
+/// would send this user's Windows login to the server it names): never
+/// used, never approved. The user's own folder may be on one.
+#[test]
+fn a_workspace_never_suggests_a_folder_on_a_share() {
+    let default = TempDir::new().unwrap();
+    let approvals = Approvals::in_memory();
+    for share in [
+        r"\\example.invalid\s",
+        "//example.invalid/s",
+        r"\\?\UNC\example.invalid\s",
+        r"\\.\pipe\logs",
+    ] {
+        let (_temp, workspace) = workspace(&[(
+            "_workspace.yaml",
+            format!("id: {ID_A}\nlog_folder: '{share}'\n"),
+        )]);
+        let root = choose_root(default.path(), "", Some(&workspace), &approvals);
+        assert_eq!(root.source, LogRootSource::Default);
+        let problem = root.suggestion.unwrap().problem.unwrap();
+        assert!(problem.contains("network share"), "{share}: {problem}");
+        let error = approve_suggestion(&workspace, share, &approvals).unwrap_err();
+        assert!(error.contains("network share"), "{share}: {error}");
+        assert_eq!(
+            choose_root(default.path(), "", Some(&workspace), &approvals).source,
+            LogRootSource::Default
+        );
     }
-    let files = files_below(log_root.path());
-    assert_eq!(files.len(), 1, "{files:?}");
-    assert_eq!(
-        files[0].file_name().unwrap().to_string_lossy(),
-        "r1_system ssh_10.9.9.9.log"
-    );
-    let text = fs::read_to_string(&files[0]).unwrap();
-    assert!(text.contains("# Protocol: system ssh\n"), "{text}");
-    assert!(text.contains("# Address: 10.9.9.9\n"), "{text}");
-    assert!(text.contains("from-the-device"), "{text}");
+    let own = choose_root(default.path(), r"\\example.invalid\mine", None, &approvals);
+    if cfg!(windows) {
+        assert_eq!(own.source, LogRootSource::Preference);
+    }
 }
 
 /// A long name in a script that takes three bytes a character still gives a

@@ -37,6 +37,11 @@ fn definition(name: &str, prompt: &str) -> PlatformDefinition {
         command_timeout: None,
         checksum_command: None,
         checksum_algorithm: None,
+        guarded_commands: None,
+        username_prompt: None,
+        password_prompt: None,
+        logout_command: None,
+        secret_patterns: None,
     }
 }
 
@@ -768,4 +773,65 @@ fn a_hosts_file_folder_follows_its_effective_platform() {
     assert_eq!(folder("u1.yaml"), None);
     assert_eq!(folder("n1.yaml"), None);
     assert_eq!(folder("missing.yaml"), None);
+}
+
+/// A blank `logout_command` is kept (#134): it clears the built-in default
+/// supplied in code, which nothing else could say.
+#[test]
+fn a_blank_logout_command_is_kept_to_clear_the_default() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("_platforms.yaml"),
+        "ios:\n  logout_command: ''\n",
+    )
+    .unwrap();
+    let workspace = enodix_core::workspace::Workspace::open(dir.path()).unwrap();
+    let ios = workspace
+        .platforms()
+        .iter()
+        .find(|listed| listed.definition.name == "ios")
+        .unwrap();
+    assert_eq!(ios.definition.logout_command.as_deref(), Some(""));
+    assert_eq!(
+        enodix_core::platform::logout_command(&ios.definition, ios.source),
+        None
+    );
+    let built = enodix_core::platform::built_in_platforms()
+        .into_iter()
+        .find(|listed| listed.definition.name == "ios")
+        .unwrap();
+    assert_eq!(
+        enodix_core::platform::logout_command(&built.definition, built.source).as_deref(),
+        Some("exit")
+    );
+}
+
+/// #346: a definition adds its own secret patterns to the masking; one
+/// that cannot be used is an error, as for any pattern.
+#[test]
+fn secret_patterns_are_read_and_checked() {
+    let (_temp, workspace) = workspace_with(concat!(
+        "eos:\n",
+        "  secret_patterns: 'cloud-token (\\S+)'\n",
+        "mine:\n",
+        "  prompt: x\n",
+        "  secret_patterns: '(unclosed'\n",
+    ));
+    let eos = listed(&workspace, "eos");
+    assert_eq!(eos.error, None);
+    assert_eq!(
+        eos.definition.secret_patterns.as_deref(),
+        Some(r"cloud-token (\S+)")
+    );
+    assert_eq!(eos.source, PlatformSource::Changed);
+    let mine = listed(&workspace, "mine");
+    assert!(
+        mine.error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("secret_patterns"),
+        "{:?}",
+        mine.error
+    );
+    assert_eq!(matched(&workspace, "mine"), None);
 }

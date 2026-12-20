@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use enodix_core::guard::CommandGuard;
 use enodix_core::paste::{
     is_mouse_report, is_typing, PasteGate, PasteRefused, PasteRules, PasteSafety, PasteToken,
     SessionNow, MAX_TYPED_BYTES,
@@ -36,6 +37,7 @@ const R3: SessionId = SessionId(3);
 fn on(safety: PasteSafety) -> SessionNow {
     SessionNow {
         safety,
+        guard: CommandGuard::everywhere(),
         connection: Some(1),
     }
 }
@@ -99,6 +101,81 @@ fn a_cancelled_plan_sends_nothing() {
         gate.pasted(Some(&planned.token), R1, b"a\r", None, lab()),
         Err(PasteRefused::Unknown)
     );
+}
+
+// #353: a paste in flight is stopped in the core. Its plan is forgotten
+// (no approval left behind) and no line of it goes out after the stop.
+#[test]
+fn a_stopped_paste_sends_nothing_more() {
+    let gate = PasteGate::new();
+    let planned = gate.plan(R1, "a\nb\nc\n", lab(), PasteRules::default());
+    assert!(gate.approve(&planned.token));
+    let token = Some(&planned.token);
+    gate.pasted(token, R1, b"a\r", None, lab()).unwrap();
+    assert!(!gate.is_stopped(&planned.token));
+    gate.stop(&planned.token);
+    assert!(gate.is_stopped(&planned.token));
+    assert_eq!(
+        gate.pasted(token, R1, b"b\r", None, lab()),
+        Err(PasteRefused::Stopped)
+    );
+    assert_eq!(
+        gate.pasted(token, R1, b"c\r", None, lab()),
+        Err(PasteRefused::Stopped)
+    );
+    // The grant is gone: it cannot be approved again.
+    assert!(!gate.approve(&planned.token));
+    // Stopping again, or a token never given, does no harm.
+    gate.stop(&planned.token);
+    gate.stop(&PasteToken::from_text("never given"));
+}
+
+#[test]
+fn a_stopped_group_paste_sends_nothing_more_to_any_member() {
+    let gate = PasteGate::new();
+    let planned = gate.plan_group(
+        &[(R1, Some("a\nb\n"), lab()), (R2, Some("a\nb\n"), lab())],
+        PasteRules::OFF,
+        3,
+    );
+    let token = Some(&planned.token);
+    gate.pasted(token, R1, b"a\r", Some(3), lab()).unwrap();
+    gate.stop(&planned.token);
+    for member in [R1, R2] {
+        assert_eq!(
+            gate.pasted(token, member, b"a\r", Some(3), lab()),
+            Err(PasteRefused::Stopped)
+        );
+        assert_eq!(
+            gate.pasted(token, member, b"b\r", Some(3), lab()),
+            Err(PasteRefused::Stopped)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_line_waiting_on_a_paste_gives_up_when_it_is_stopped() {
+    let gate = Arc::new(PasteGate::new());
+    let planned = gate.plan(R1, "a\nb\n", lab(), PasteRules::OFF);
+    let waiting = {
+        let gate = Arc::clone(&gate);
+        let token = planned.token.clone();
+        tokio::spawn(async move { gate.until_stopped(&token).await })
+    };
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished());
+    // Another paste's stop does not end it.
+    let other = gate.plan(R1, "x\ny\n", lab(), PasteRules::OFF);
+    gate.stop(&other.token);
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished());
+    gate.stop(&planned.token);
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+        .await
+        .expect("the wait ends at the stop")
+        .unwrap();
+    // A wait that begins after the stop ends at once.
+    gate.until_stopped(&planned.token).await;
 }
 
 #[test]
@@ -194,6 +271,7 @@ fn a_plan_made_before_a_reconnect_is_not_sent_after_it() {
     let planned = gate.plan(R1, "show run\n", lab(), PasteRules::OFF);
     let reconnected = SessionNow {
         safety: LAB,
+        guard: CommandGuard::everywhere(),
         connection: Some(2),
     };
     assert_eq!(
@@ -371,6 +449,7 @@ fn a_paste_to_several_sessions_stops_for_one_that_reconnected() {
     );
     let reconnected = SessionNow {
         safety: LAB,
+        guard: CommandGuard::everywhere(),
         connection: Some(2),
     };
     assert_eq!(
@@ -453,7 +532,7 @@ fn a_paste_the_devices_encoding_cannot_hold_is_never_sent() {
     let gate = PasteGate::new();
     // `€` has no place in ISO-8859-1: it would go out as `?`.
     let latin = in_encoding(Encoding::Iso8859_1);
-    let planned = gate.plan(R1, "price 5€\n", latin, PasteRules::OFF);
+    let planned = gate.plan(R1, "price 5€\n", latin.clone(), PasteRules::OFF);
     assert_eq!(planned.plan.unencodable, "€");
     // The window cannot say yes to it, and no line goes out.
     assert!(!gate.approve(&planned.token));
@@ -463,7 +542,7 @@ fn a_paste_the_devices_encoding_cannot_hold_is_never_sent() {
             R1,
             "price 5€\r".as_bytes(),
             None,
-            latin
+            latin.clone()
         ),
         Err(PasteRefused::NotApproved)
     );
@@ -501,7 +580,7 @@ fn a_group_paste_one_members_encoding_cannot_hold_is_never_sent() {
 fn a_planned_line_is_checked_as_the_bytes_that_go_out() {
     let gate = PasteGate::new();
     let latin = in_encoding(Encoding::Iso8859_1);
-    let planned = gate.plan(R1, "café\n", latin, PasteRules::OFF);
+    let planned = gate.plan(R1, "café\n", latin.clone(), PasteRules::OFF);
     assert!(planned.plan.unencodable.is_empty());
     // The window sends UTF-8; what reaches the device is one byte for é.
     gate.pasted(Some(&planned.token), R1, "café\r".as_bytes(), None, latin)

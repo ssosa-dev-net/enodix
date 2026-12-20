@@ -107,6 +107,17 @@ impl Workspace {
         Ok(chain)
     }
 
+    /// The host this computer connects to first on the way to `host`
+    /// (#127): its first jump host, else `host` itself (also when the
+    /// chain cannot be worked out: connecting says why). Its own `proxy`
+    /// is the one the way goes through.
+    pub fn first_hop(&self, host: &ResolvedHost) -> ResolvedHost {
+        self.jump_chain(host)
+            .ok()
+            .and_then(|chain| chain.into_iter().next())
+            .unwrap_or_else(|| host.clone())
+    }
+
     /// The id of the host `reference` names: exactly, else ignoring case
     /// and Unicode form.
     pub(crate) fn find_host_id(&self, reference: &str) -> Option<HostId> {

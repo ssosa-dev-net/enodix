@@ -42,10 +42,7 @@ fn with_answers(name: &str, answers: &[(&str, &str)]) -> JobStep {
 }
 
 fn enable_profile(name: &str, secret: &str) -> CredentialProfile {
-    CredentialProfile {
-        enable_secret: Some(secret.into()),
-        ..profile(name, "admin")
-    }
+    profile(name, "admin").with_enable_secret(secret)
 }
 
 /// A lab of two eos hosts and one frr host (no privilege command, a

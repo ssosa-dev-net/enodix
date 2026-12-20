@@ -89,9 +89,12 @@ The mapping:
 - Logins (in the connection options of the plugins above, see "Who gets a
   login"): a password profile sets ``username`` and ``password``; a key
   profile ``username`` and the key file and its passphrase; an agent profile
-  only ``username`` (the libraries use the SSH agent themselves and try every
-  key it holds: the key an agent profile names, and "only this key", are not
-  passed on). An
+  ``username`` and, if it names an agent key (#262), that key: Netmiko and
+  NAPALM get it as ``pkey`` (with "only this key", alone: ``allow_agent`` and
+  ``use_keys`` false; else first, then the agent's other keys), scrapli with
+  "only this key" its public half as ``auth_private_key`` with
+  ``IdentitiesOnly=yes``; "only this key" with a key the agent does not hold
+  gives no login (``enodix.login_withheld`` says why). An
   enable secret goes to those options too (``secret``,
   ``auth_secondary``). ``enodix.login_plugins`` lists the plugins given a
   login, ``enodix.unchecked_plugins`` those given one unchecked.
@@ -104,7 +107,12 @@ and reached through loopback tunnels (:func:`enodix.tunnels`, opened by
 device's host key against the keys the app trusts (the plugins above). A host that cannot be
 tunnelled keeps its own address and gets ``enodix.tunnel_error``, and a
 warning names it: a telnet host with a jump host too (only SSH is
-tunnelled), even when no tunnel is opened.
+tunnelled), even when no tunnel is opened. A host reached through a proxy
+(the export's ``proxy``, #127) is tunnelled the same way, with or without
+jump hosts; one that is not (a telnet or raw host, a failed tunnel, or
+tunnels off) is never connected to directly: its ``hostname`` and
+``port`` are ``None`` and it gets no login, so its tasks fail, and
+``enodix.tunnel_error`` says why.
 """
 
 from __future__ import annotations
@@ -123,9 +131,10 @@ from nornir.core.inventory import (
     ParentGroups,
 )
 
-from . import Folder, EnodixError, Tunnels, credentials, inventory, tunnels
+from . import CliFailed, Folder, EnodixError, LoginsRefused, Tunnels, host_credentials, inventory, tunnels
+from ._agent_key import AgentKeyRefused, AgentKeys, login_options as _agent_login_options
 from ._tunnel import (
-    TELNET_REASON,
+    no_chain_reason,
     Unreachable,
     _behind_any,
     answer,
@@ -283,26 +292,35 @@ def _allowed(value: Any) -> Dict[str, frozenset]:
 
 
 def _logins(exported: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """Each host's login (by host id), asked once per credential profile."""
+    """Each host's login (by host id), each from a check of that host
+    (#395): never one host's answer for another of the same profile. A
+    refused host stops the load, naming every refused host and why."""
     root = exported["workspace"]["root"]
-    by_profile: Dict[str, Dict[str, Any]] = {}
-    logins: Dict[str, Dict[str, Any]] = {}
-    for host in exported["hosts"]:
-        profile = host["settings"]["credential_profile"]
-        if not profile:
-            continue
-        key = profile.lower()
-        if key not in by_profile:
-            try:
-                by_profile[key] = credentials(root, host["id"])
-            except EnodixError as error:
-                raise EnodixError(
-                    f"cannot get the login of {host['id']} (credential profile {profile}): "
-                    f"{error}. Set the profile up, limit the inventory to other hosts, "
-                    "or load it with credentials=False"
-                ) from error
-        logins[host["id"]] = by_profile[key]
-    return logins
+    ids = [host["id"] for host in exported["hosts"] if host["settings"]["credential_profile"]]
+    if not ids:
+        return {}
+    try:
+        answers = host_credentials(root, ids)
+    except CliFailed as error:
+        raise CliFailed(
+            f"cannot get the logins of the inventory's hosts: {error}. Set the profile up, "
+            "limit the inventory to other hosts, or load it with credentials=False",
+            error.status,
+            error.reason,
+        ) from error
+    refused = {host: answer["refused"] for host, answer in answers.items() if answer["login"] is None}
+    missing = [host for host in ids if host not in answers]
+    for host in missing:
+        refused[host] = "enodix-cli gave no answer for it"
+    if refused:
+        raise LoginsRefused(
+            f"the login of {len(refused)} host(s) was refused, so nothing was loaded: "
+            + "; ".join(f"{host}: {reason}" for host, reason in refused.items())
+            + ". Confirm a waiting login in the app or with enodix-cli logins accept, set the "
+            "profile up, limit the inventory to other hosts, or load it with credentials=False",
+            refused,
+        )
+    return {host: answers[host]["login"] for host in ids}
 
 
 def build_inventory(
@@ -338,8 +356,11 @@ def build_inventory(
             group.groups = ParentGroups([groups[parent]])
 
     hosts = Hosts()
+    # The agent's keys, listed once if a profile names one (#262).
+    agent_keys = AgentKeys()
     refused: List[str] = []
     unchecked: List[str] = []
+    agent_refused: List[str] = []
     allowed: List[str] = []
     napalm_withheld: List[str] = []
     for named in sorted(set(allow) - {"*"} - {host["id"] for host in exported["hosts"]}):
@@ -351,7 +372,7 @@ def build_inventory(
     for exported_host in exported["hosts"]:
         tunnel = dict(tunnelled.get(exported_host["id"]) or {})
         # Why a host behind jump hosts with no tunnel entry has none.
-        missing = TELNET_REASON if _telnet_behind(exported_host) else tunnel_failure or "it is not tunnelled"
+        missing = no_chain_reason(exported_host) if _telnet_behind(exported_host) else tunnel_failure or "it is not tunnelled"
         if _behind_any(exported_host) and not tunnel:
             tunnel = {"error": missing}
         ports = _ports(exported_host, tunnel_ports, tunnelled.get(exported_host["id"]), missing)
@@ -363,14 +384,24 @@ def build_inventory(
             groups,
             defaults,
             allow.get("*", frozenset()) | allow.get(exported_host["id"], frozenset()),
+            agent_keys,
         )
         hosts[host.name] = host
         error = host.data["enodix"]["tunnel_error"]
         if error:
             refused.append(f"{host.name} ({error})")
-        if host.data["enodix"]["login_withheld"]:
-            unchecked.append(host.name)
+        # A proxied host with no tunnel has no address: its reason is the
+        # tunnel's, not a host key.
+        cut_off = bool(exported_host.get("proxy")) and host.data["enodix"]["tunnel"] is None
         data = host.data["enodix"]
+        if data["login_withheld"] and not cut_off:
+            # Withheld for its agent key (#262) once its host key is checked
+            # (or it has none to check), else for its host key.
+            ssh = exported_host["settings"].get("protocol") == "ssh"
+            if data["login"] == "agent" and (data["host_key_checked"] or not ssh):
+                agent_refused.append(f"{host.name} ({data['login_withheld']})")
+            else:
+                unchecked.append(host.name)
         if (
             data["login_plugins"]
             and "napalm" not in data["login_plugins"]
@@ -389,6 +420,13 @@ def build_inventory(
             "allow_unchecked_host_keys to send the login unchecked: %s",
             len(unchecked),
             ", ".join(unchecked),
+        )
+    if agent_refused:
+        LOG.warning(
+            "%d host(s) log in with an SSH agent key that is the only one their profile "
+            "allows, and it cannot be used, so they were given NO login: %s",
+            len(agent_refused),
+            "; ".join(agent_refused),
         )
     if allowed:
         LOG.warning(
@@ -410,8 +448,9 @@ def build_inventory(
         )
     if refused:
         LOG.warning(
-            "%d host(s) behind jump hosts could not be tunnelled and keep their own address "
-            "(enodix.tunnel_error): %s",
+            "%d host(s) behind jump hosts or a proxy could not be tunnelled (enodix.tunnel_error); "
+            "those behind jump hosts keep their own address, those behind a proxy get none and "
+            "no login, so their tasks fail: %s",
             len(refused),
             "; ".join(refused),
         )
@@ -452,6 +491,7 @@ def _host(
     groups: Groups,
     defaults: Defaults,
     allowed: frozenset = frozenset(),
+    agent_keys: Optional[AgentKeys] = None,
 ) -> Host:
     settings = exported["settings"]
     custom = dict(exported["custom"])
@@ -462,6 +502,10 @@ def _host(
             data[field] = exported[field]
     data["tags"] = list(exported["tags"])
     listening = "port" in tunnel
+    # Reached through a proxy and not tunnelled (#127): never connected to
+    # directly, which would skip the proxy and look its name up here. It
+    # gets no address, no port and no login; its tasks fail.
+    cut_off = bool(exported.get("proxy")) and not listening
     data["enodix"] = {
         "id": exported["id"],
         "name": exported["name"],
@@ -489,13 +533,22 @@ def _host(
     elif not _behind_any(exported) and ssh:
         checked = direct_host_keys(exported)
     data["enodix"]["host_key_checked"] = checked is not None
-    username, password, extras = _login(login)
+    # "Only this key" with a key the agent does not hold: no login (#262).
+    agent_refusal: Optional[str] = None
+    try:
+        username, password, extras = _login(login, agent_keys, ssh)
+    except AgentKeyRefused as error:
+        agent_refusal = str(error)
+        username, password, extras = None, None, {}
     options: Dict[str, ConnectionOptions] = {}
     granted: List[str] = []
     unchecked: List[str] = []
+    # "Only this key": the plugins that cannot be held to it get no login.
+    only_key = ssh and login is not None and _only_this_key(login)
+    only_key_withheld: List[str] = []
     host_username: Optional[str] = None
     host_password: Optional[str] = None
-    if login is None:
+    if login is None or cut_off or agent_refusal is not None:
         pass
     elif not ssh:
         # Telnet and serial have no host key to check: the login stays on
@@ -520,6 +573,10 @@ def _host(
             )
             if not checks and plugin not in allowed:
                 continue
+            if only_key and not _honours_one_key(plugin, settings.get("platform")):
+                # It would offer the agent's other keys (#262): no login.
+                only_key_withheld.append(plugin)
+                continue
             values = dict(extras.get(plugin, {}))
             if checks:
                 values.update(key_options[plugin])
@@ -527,20 +584,38 @@ def _host(
                 unchecked.append(plugin)
             options[plugin] = _plugin_options(plugin, username, password, values)
             granted.append(plugin)
+    if only_key_withheld:
+        LOG.warning(
+            "%s logs in with only one SSH agent key, which %s cannot be held to: %s given no login",
+            exported["id"],
+            ", ".join(only_key_withheld),
+            "it is" if len(only_key_withheld) == 1 else "they are",
+        )
+        if not granted and agent_refusal is None:
+            agent_refusal = (
+                f"its profile allows only one SSH agent key, which {', '.join(only_key_withheld)} "
+                "cannot be held to"
+            )
     data["enodix"]["login_plugins"] = granted
     data["enodix"]["unchecked_plugins"] = unchecked
     data["enodix"]["login_withheld"] = (
-        _withheld_reason("host_keys" in exported)
+        f"it is reached through a proxy and not tunnelled: {tunnel.get('error') or 'no tunnel'}"
+        if login is not None and cut_off
+        else _withheld_reason("host_keys" in exported)
+        if login is not None and ssh and checked is None and not granted
+        else agent_refusal
+        if agent_refusal is not None
+        else _withheld_reason("host_keys" in exported)
         if login is not None and ssh and not granted
         else None
     )
     folder = exported["folder"]
     return Host(
         name=exported["id"],
-        hostname=tunnel["address"] if listening else exported["address"],
+        hostname=tunnel["address"] if listening else None if cut_off else exported["address"],
         username=host_username,
         password=host_password,
-        port=tunnel["port"] if listening else settings["port"],
+        port=tunnel["port"] if listening else None if cut_off else settings["port"],
         platform=settings["platform"],
         groups=ParentGroups([groups[folder]] if folder in groups else []),
         data=data,
@@ -575,11 +650,33 @@ def _plugin_options(
     )
 
 
+def _only_this_key(login: Mapping[str, Any]) -> bool:
+    """Whether ``login`` is an agent login held to the one key it names."""
+    auth = login.get("auth") or {}
+    return auth.get("kind") == "agent" and bool((auth.get("key") or "").strip()) and bool(auth.get("only_this_key"))
+
+
+def _honours_one_key(plugin: str, platform: Optional[str]) -> bool:
+    """Whether ``plugin`` can be held to one agent key (#262): Netmiko and
+    scrapli, and NAPALM on its Netmiko-based drivers (the others, PyEZ and
+    ncclient among them, read no ``pkey`` and use the whole agent and
+    ``~/.ssh`` keys themselves)."""
+    if plugin == "napalm":
+        return platform in NAPALM_CHECKED_DRIVERS
+    return plugin in ("netmiko", "scrapli")
+
+
 def _login(
     login: Optional[Mapping[str, Any]],
+    agent_keys: Optional[AgentKeys] = None,
+    ssh: bool = True,
 ) -> "tuple[Optional[str], Optional[str], Dict[str, Dict[str, Any]]]":
     """Username, password and each library's connection extras for a
-    login (``napalm``'s go into its ``optional_args``)."""
+    login (``napalm``'s go into its ``optional_args``). An agent login that
+    names a key gets it (:func:`enodix._agent_key.login_options`, #262);
+    raises :class:`enodix._agent_key.AgentKeyRefused` when it allows only
+    that key and the agent does not hold it. Not over telnet or serial
+    (``ssh`` false), where no key is used."""
     if not login:
         return None, None, {}
     auth = login["auth"]
@@ -597,11 +694,12 @@ def _login(
             netmiko["passphrase"] = auth["passphrase"]
             scrapli["auth_private_key_passphrase"] = auth["passphrase"]
             napalm["passphrase"] = auth["passphrase"]
-    elif auth["kind"] == "agent":
-        # Known limit (#122): ``auth["key"]`` and ``only_this_key`` are not
-        # honoured; paramiko tries every key the agent holds.
-        netmiko.update(use_keys=True, allow_agent=True)
-        napalm.update(use_keys=True, allow_agent=True)
+    elif auth["kind"] == "agent" and ssh:
+        # The key the profile names, alone or first (#262).
+        agent = _agent_login_options(auth, agent_keys)
+        netmiko.update(agent["paramiko"])
+        napalm.update(agent["paramiko"])
+        scrapli.update(agent["scrapli"])
     if login.get("enable_secret") is not None:
         netmiko["secret"] = login["enable_secret"]
         scrapli["auth_secondary"] = login["enable_secret"]

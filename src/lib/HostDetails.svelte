@@ -3,6 +3,7 @@
   import Archive from "@lucide/svelte/icons/archive";
   import ExternalLink from "@lucide/svelte/icons/external-link";
   import FileCode from "@lucide/svelte/icons/file-code";
+  import FileDown from "@lucide/svelte/icons/file-down";
   import FileUp from "@lucide/svelte/icons/file-up";
   import FolderInput from "@lucide/svelte/icons/folder-input";
   import FolderOpen from "@lucide/svelte/icons/folder-open";
@@ -19,6 +20,7 @@
   import SettingsPanel from "./SettingsPanel.svelte";
   import TagEditor from "./TagEditor.svelte";
   import { ENVIRONMENT_NAMES } from "./paste";
+  import { proxyOf } from "./proxy";
   import { EDIT_HOST_SHORTCUT, openHostEditor } from "./views";
   import {
     jumpHostOf,
@@ -37,6 +39,7 @@
     openFiles,
     openJob,
     openScript,
+    openFetchFile,
     openSendFile,
     remove,
     renameTo,
@@ -101,6 +104,9 @@
   /** Why the host's own way in cannot be used (serial without a port). */
   const ownBlocked = $derived(ownWayBlocked(effective.current));
   const jumpHost = $derived(jumpHostOf(host.id, effective.current));
+  // Behind a jump host, the jump host's own proxy carries the way (#127):
+  // the host's own is said only when it is reached directly.
+  const proxy = $derived(jumpHost ? null : proxyOf(effective.current));
   const environment = $derived(effective.current?.environment?.value ?? null);
 
   const target = $derived({ kind: "hosts" as const, ids: [host.id] });
@@ -160,6 +166,14 @@
       title: "Send a file from this computer to this host, as a job",
       attributes: { "data-host-send-file": "" },
       run: () => openSendFile(target, host.name),
+    },
+    {
+      label: "Fetch file…",
+      icon: FileDown,
+      title:
+        "Fetch a named file from this host into a folder on this computer, as a job",
+      attributes: { "data-host-fetch-file": "" },
+      run: () => openFetchFile(target, host.name),
     },
     {
       label: "Back up config",
@@ -382,6 +396,13 @@
       {#if jumpHost}
         <span class="via" title="Reached through this jump host"
           >via {jumpHost}</span
+        >
+      {/if}
+      {#if proxy}
+        <span
+          class="via"
+          data-details-proxy={proxy}
+          title="Reached through this proxy">via proxy {proxy}</span
         >
       {/if}
     </span>

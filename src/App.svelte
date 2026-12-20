@@ -2,6 +2,8 @@
   import { tick, untrack } from "svelte";
   import FolderOpen from "@lucide/svelte/icons/folder-open";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
+  import Lock from "@lucide/svelte/icons/lock";
+  import LockOpen from "@lucide/svelte/icons/lock-open";
   import PanelLeft from "@lucide/svelte/icons/panel-left";
   import ServerPlus from "@lucide/svelte/icons/server-plus";
   import SquareTerminal from "@lucide/svelte/icons/square-terminal";
@@ -31,10 +33,17 @@
     settleUnsavedSnippets,
     snippetsWithUnsaved,
   } from "./lib/snippetDrafts.svelte";
-  import { activeTransfers } from "./lib/fileTransfers.svelte";
+  import {
+    activeTransfers,
+    unsavedEdit,
+    unsavedEdits,
+  } from "./lib/fileTransfers.svelte";
   import { addressBesides, hostConnection } from "./lib/hostConnect";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import CredentialsPrompt from "./lib/CredentialsPrompt.svelte";
+  import AddressCheck from "./lib/AddressCheck.svelte";
+  import FolderApprovalNotice from "./lib/FolderApprovalNotice.svelte";
+  import LoginsWaitingNotice from "./lib/LoginsWaitingNotice.svelte";
   import CredentialsView from "./lib/CredentialsView.svelte";
   import Dialog from "./lib/Dialog.svelte";
   import DetailsSheet from "./lib/DetailsSheet.svelte";
@@ -67,6 +76,8 @@
     closeMainWindow,
     closeWorkspaceSessionsElsewhere,
     liveInSessionWindows,
+    filesInSessionWindows,
+    closeSessionWindowFiles,
     onBackUpHost,
     onDockConfigs,
     onDockRun,
@@ -96,8 +107,10 @@
     commandWindow,
     type CommandTarget,
   } from "./lib/commandWindow.svelte";
-  import { jumpHostOf } from "./lib/ways";
+  import { jumpHostOf, throughJumpHost } from "./lib/ways";
   import UnlockVault from "./lib/UnlockVault.svelte";
+  import VaultUnlockCard from "./lib/VaultUnlockCard.svelte";
+  import { followUserInput } from "./lib/userInput";
   import UpdateNotice from "./lib/UpdateNotice.svelte";
   import DataNotice from "./lib/DataNotice.svelte";
   import VaultNotice from "./lib/VaultNotice.svelte";
@@ -106,8 +119,10 @@
   import AgentRequestNotice from "./lib/AgentRequestNotice.svelte";
   import AgentQuestionCard from "./lib/AgentQuestionCard.svelte";
   import { startUpdates } from "./lib/updates.svelte";
-  import { vaultStatus } from "./lib/vault";
+  import { lockVault, vaultStatus } from "./lib/vault";
   import WorkspacesDialog from "./lib/WorkspacesDialog.svelte";
+  import TftpPanel from "./lib/TftpPanel.svelte";
+  import Server from "@lucide/svelte/icons/server";
   import Welcome from "./lib/Welcome.svelte";
   import JobsSideView from "./lib/JobsSideView.svelte";
   import { stepTitle } from "./lib/jobs";
@@ -144,10 +159,18 @@
     workspaceChanged,
     type Item,
   } from "./lib/inventory.svelte";
-  import { hostLogin } from "./lib/credentials";
+  import {
+    acceptLoginAddress,
+    hostLogin,
+    type AddressChange,
+  } from "./lib/credentials";
   import { trackHighlightRules } from "./lib/highlight.svelte";
-  import { profiles, refreshProfiles } from "./lib/profiles.svelte";
-  import { joinConfirmations, NO_SAFETY } from "./lib/paste";
+  import {
+    followProfiles,
+    profiles,
+    refreshProfiles,
+  } from "./lib/profiles.svelte";
+  import { joinConfirmations, NO_SAFETY, type GuardedLine } from "./lib/paste";
   import {
     expandForMembers,
     GroupPaste,
@@ -204,7 +227,19 @@
   import LayoutPanelTop from "@lucide/svelte/icons/layout-panel-top";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import { askForKeys, givingKeys, keyMark, keysAsked } from "./lib/keys";
-  import { bindingOf, typedLetter } from "./lib/keyBindings";
+  import {
+    activeKeys,
+    bindingOf,
+    mappedKey,
+    markRawKey,
+    typedLetter,
+  } from "./lib/keyBindings";
+  import {
+    armedStep,
+    dispatchMapped,
+    stillArmed,
+    typingElsewhere,
+  } from "./lib/keymapDispatch";
   import {
     allHosts,
     expandSnippet,
@@ -221,6 +256,7 @@
     type Role,
     type WorkspaceView,
   } from "./lib/workspace";
+  import { addRecorded, type Recorded } from "./lib/recordedSnippets";
 
   /** What the active pane shows when it shows no session. */
   type View =
@@ -233,6 +269,14 @@
         missingProfile: string | null;
         /** Why the host's profile could not log in, and its username. */
         fallback?: { reason: string; username: string };
+      }
+    | {
+        /** Its stored password would go to a new address (#93): asked
+         * in the pane before anything is sent. */
+        kind: "moved";
+        host: Host;
+        protocol: Protocol | null;
+        changes: AddressChange[];
       };
 
   /** A tab's session with its terminal, shown or kept running out of sight. */
@@ -307,6 +351,15 @@
   const terminals: Record<TabId, TerminalSession | null> = {};
   /** Whether the workspace switcher is open. */
   let switcher = $state(false);
+  /** Whether the TFTP panel is open (#137). */
+  let tftpPanel = $state(false);
+  /**
+   * "Send the next key as it is" (#101) is armed for this tab: the next key
+   * that is not a modifier goes to its session as xterm.js sends it. Ends
+   * with that key, the same key again, a click, the window losing focus,
+   * another tab, a dialog or a session that is no longer connected.
+   */
+  let nextKey = $state<TabId | null>(null);
   /** A switch waiting for the user to keep or close the open sessions. */
   let switching = $state<{
     from: string;
@@ -315,6 +368,8 @@
     elsewhere: number;
     /** Transfers the Files tabs have running or waiting (#106). */
     transfers: number;
+    /** Files tabs with edited text not saved (#167). */
+    edits: number;
     decide: (choice: "keep" | "close" | "cancel") => void;
   } | null>(null);
   /** A folder of other things waiting for the user's yes before it
@@ -352,6 +407,7 @@
     scope: "group" | "shown";
     controls: boolean;
     markerRemoved: boolean;
+    guarded: GuardedLine[];
     answer: (send: boolean) => void;
   } | null>(null);
 
@@ -498,6 +554,12 @@
     void edit({ kind: "openView", view: view.view, subject: view.subject });
   }
   setViewOpener(openViewTab);
+
+  /** A session's recording stopped (#162): its steps open in a snippet
+   * tab as a new snippet, unsaved until the user saves it. */
+  function showRecorded(recorded: Recorded) {
+    openViewTab({ view: "snippet", subject: addRecorded(recorded) });
+  }
 
   // A host renamed or moved (#99): the sessions to it and its config
   // history tab follow it to its new id.
@@ -858,6 +920,8 @@
         return { kind: "host", host: target.id, protocol: "own", name };
       case "telnet":
         return { kind: "host", host: target.id, protocol: "telnet", name };
+      case "raw":
+        return { kind: "host", host: target.id, protocol: "raw", name };
       case "serial":
         return { kind: "host", host: target.id, protocol: "serial", name };
       case "local":
@@ -942,7 +1006,7 @@
     session.restored = undefined;
     if (session.hostId && session.source.kind === "target") {
       const { target } = session.source;
-      if (target.kind === "host" || target.kind === "telnet") {
+      if (throughJumpHost(target)) {
         const hostId = session.hostId;
         resolveSettings({ kind: "host", id: hostId }).then(
           (settings) => {
@@ -964,9 +1028,11 @@
       const target: ConnectTarget =
         saved.protocol === "telnet"
           ? { kind: "telnet", id: saved.host }
-          : saved.protocol === "serial"
-            ? { kind: "serial", id: saved.host }
-            : { kind: "host", id: saved.host, credentials: null };
+          : saved.protocol === "raw"
+            ? { kind: "raw", id: saved.host }
+            : saved.protocol === "serial"
+              ? { kind: "serial", id: saved.host }
+              : { kind: "host", id: saved.host, credentials: null };
       const host = inventory.workspace
         ? findHost(inventory.workspace.tree, saved.host)
         : null;
@@ -1076,6 +1142,49 @@
     }
     savedLayouts = await layoutNames().catch(() => savedLayouts);
   }
+
+  /** The vault's master password asked over the window: the status
+   * line's or the palette's Unlock (#96). */
+  let vaultAsked = $state(false);
+  /** Why the vault could not be locked, shown in a notice. */
+  let lockFailure = $state<string | null>(null);
+
+  /** Locks the vault now (#96): open sessions stay connected. */
+  function lockTheVault() {
+    lockFailure = null;
+    lockVault().then(
+      () => void refreshProfiles(),
+      (error) =>
+        (lockFailure = `The vault could not be locked: ${error?.message ?? error}`),
+    );
+  }
+
+  /** The palette's Lock or Unlock, as the vault is now (#96). */
+  const vaultActions = $derived<PaletteAction[]>(
+    profiles.vault === "unlocked"
+      ? [
+          {
+            id: "vault-lock",
+            label: "Lock the vault",
+            words: "lock vault master password credentials away secure",
+            detail: "Open sessions stay connected",
+            icon: Lock,
+            run: lockTheVault,
+          },
+        ]
+      : profiles.vault === "locked"
+        ? [
+            {
+              id: "vault-unlock",
+              label: "Unlock the vault",
+              words: "unlock vault master password credentials",
+              detail: "Type the master password",
+              icon: LockOpen,
+              run: () => (vaultAsked = true),
+            },
+          ]
+        : [],
+  );
 
   /** The palette's entries for kept layouts. */
   const layoutActions = $derived<PaletteAction[]>(
@@ -1326,7 +1435,7 @@
       if (
         shows.view === "files" &&
         shows.subject &&
-        activeTransfers(shows.subject) > 0
+        (activeTransfers(shows.subject) > 0 || unsavedEdit(shows.subject))
       )
         closingFiles = { tab, host: shows.subject };
       else closeViewTab(tab);
@@ -1625,6 +1734,14 @@
       run: () => openViewTab({ view: "snippet", subject: null }),
     },
     {
+      id: "tftp-server",
+      label: "TFTP server",
+      words: "tftp serve files folder image firmware config upload copy device",
+      detail: "Serve a folder to devices for a while",
+      icon: Server,
+      run: () => (tftpPanel = true),
+    },
+    {
       id: "switch-workspace",
       label: "Switch workspace",
       words: "open create add workspaces folder",
@@ -1741,6 +1858,7 @@
     elsewhere: number;
     transfers: number;
     jobs: number;
+    edits: number;
   } | null>(null);
 
   // Closing the main window (its Close button, Alt+F4, the taskbar) closes
@@ -1762,12 +1880,15 @@
       return;
     const elsewhere = await liveInSessionWindows();
     const live = liveSessions + elsewhere;
-    // Files tabs are in this window only (#106).
-    const transfers = activeTransfers();
+    // Files tabs: this window's (#106), and the session windows' (#167).
+    const remote = await filesInSessionWindows();
+    const transfers = activeTransfers() + remote.transfers;
     // Jobs of every workspace: the shell keeps them all.
     const jobs = runningCount() + runningCount(true);
-    if (live + transfers + jobs === 0) await closeMainWindow();
-    else quitting = { live, elsewhere, transfers, jobs };
+    // And the text edited in a Files tab and not saved (#167).
+    const edits = unsavedEdits() + remote.edits;
+    if (live + transfers + jobs + edits === 0) await closeMainWindow();
+    else quitting = { live, elsewhere, transfers, jobs, edits };
   });
 
   // Changes from outside the app (a git pull) show without a restart. The
@@ -1787,6 +1908,11 @@
       inventory.openError = `Could not reopen the last workspace: ${error}`;
     });
   }
+
+  // Lock and unlock, in any window, show in the status line (#96); the
+  // idle lock counts from this window's input too.
+  void followProfiles();
+  followUserInput();
 
   vaultStatus().then(
     (status) => {
@@ -1833,15 +1959,21 @@
     // Those in session windows are asked about alike (#88).
     const elsewhere = current ? await liveInSessionWindows(current.root) : 0;
     // Files tabs close with the workspace, cancelling their transfers.
-    const transfers = current ? activeTransfers() : 0;
+    // The session windows' too (#167).
+    const remote = current
+      ? await filesInSessionWindows()
+      : { transfers: 0, edits: 0 };
+    const transfers = current ? activeTransfers() + remote.transfers : 0;
+    const edits = current ? unsavedEdits() + remote.edits : 0;
     let choice: "keep" | "close" | "cancel" = "keep";
-    if (current && live.length + elsewhere + transfers > 0) {
+    if (current && live.length + elsewhere + transfers + edits > 0) {
       choice = await new Promise((decide) => {
         switching = {
           from: current.tree.name,
           live: live.length + elsewhere,
           elsewhere,
           transfers,
+          edits,
           decide,
         };
       });
@@ -1863,6 +1995,12 @@
         inventory.editError = `Cannot close the sessions in session windows: ${error}`;
       });
     }
+    // The Files tabs of session windows name hosts of the workspace left:
+    // they close whatever was chosen about the sessions (#167).
+    if (current && next.root !== current.root)
+      await closeSessionWindowFiles().catch((error) => {
+        inventory.editError = `Cannot close the Files tabs in session windows: ${error}`;
+      });
     settled();
     // Saved or discarded above; what is left belongs to no host now.
     if (current && next.root !== current.root) revertAll();
@@ -1990,8 +2128,8 @@
           role: hostId ? hostRole(hostId) : null,
           profileLogin,
         };
-        // Serial never goes through one; SSH and telnet do.
-        if (hostId && (target.kind === "host" || target.kind === "telnet")) {
+        // Serial and a local shell never go through one (`throughJumpHost`).
+        if (hostId && throughJumpHost(target)) {
           resolveSettings({ kind: "host", id: hostId }).then(
             (settings) => {
               const jump = jumpHostOf(hostId, settings);
@@ -2152,6 +2290,17 @@
       inventory.editError = `Cannot read the credential profiles: ${error}`;
       login = { kind: "prompt" } as const;
     }
+    if (login.kind === "moved") {
+      // Several at once: not opened, and not asked about here.
+      if (quiet) return false;
+      void showConnectView({
+        kind: "moved",
+        host,
+        protocol,
+        changes: login.changes,
+      });
+      return true;
+    }
     const connection = hostConnection(host, login);
     if (connection) {
       const { target, title, username } = connection;
@@ -2260,8 +2409,14 @@
       showDetails({ kind: "host", id: host.id });
       return;
     }
-    if (request.kind === "files") {
-      openFiles(host.id);
+    // A session window's failed tab (#129): the system ssh tab opens
+    // here; that window closes its own tab.
+    if (request.kind === "systemSsh") {
+      connect(
+        { kind: "systemSsh", id: host.id },
+        host.name,
+        `${host.name} (system ssh)`,
+      );
       return;
     }
     // From a session window's palette (#88): a host whose credentials are
@@ -2380,13 +2535,46 @@
   function shortcut(event: KeyboardEvent): (() => void) | null {
     const tab = layout ? (activePane?.active ?? null) : null;
     {
-      const { shortcuts, snippetKeys } = preferences.current;
-      const bound = bindingOf(
+      const { shortcuts, snippetKeys, keymap, keymapResolved } =
+        preferences.current;
+      const reserved = reservedKeys.list.map((each) => each.chord);
+      const inForce = activeKeys(keymap, keymapResolved);
+      // The user's own mapping wins over the app's default keys (#101).
+      const connected =
+        tab !== null && !!sessions[tab] && states[tab] === "connected";
+      const mapped = dispatchMapped(
         event,
-        shortcuts,
-        snippetKeys,
-        reservedKeys.list.map((each) => each.chord),
+        keymap,
+        keymapResolved,
+        reserved,
+        connected,
       );
+      // A key typed in a text field outside the terminal, or with no
+      // session to send to, is not the mapping's.
+      if (mapped.kind === "pass") return null;
+      // One press, one send: a held key sends nothing more (and does not
+      // reach the device either).
+      if (mapped.kind === "swallow") return () => {};
+      if (mapped.kind === "type") {
+        const chunks = mapped.chunks;
+        return () => void terminals[tab!]?.typeKeys(chunks);
+      }
+      // A line with its Enter is a paste (#341): the paste path and its
+      // gates (production, the guard, the group's one question).
+      if (mapped.kind === "paste") {
+        const { text, chord } = mapped;
+        return () => void terminals[tab!]?.pasteKeys(text, chord);
+      }
+      if (mapped.kind === "snippet") {
+        const name = mapped.name;
+        return () => void sendSnippet(name, {}, tab!);
+      }
+      if (mapped.kind === "break")
+        return () => void terminals[tab!]?.sendBreakKey();
+      const bound =
+        mapped.kind === "action"
+          ? { action: mapped.id, snippet: null }
+          : bindingOf(event, shortcuts, snippetKeys, reserved, inForce);
       switch (bound.action) {
         case "quick-open":
           return inventory.workspace ? () => (inventory.palette = true) : null;
@@ -2412,6 +2600,12 @@
           return inventory.selected ? () => showDetails() : null;
         case "command-window":
           return toggleCommandWindow;
+        case "send-next-key":
+          // Pressed again while armed, it cancels.
+          if (nextKey !== null) return () => (nextKey = null);
+          return connected && !typingElsewhere(event)
+            ? () => (nextKey = tab)
+            : null;
       }
       const snippet = bound.snippet;
       if (snippet !== null) {
@@ -2477,6 +2671,40 @@
     return null;
   }
 
+  /** Whether a press is a key of "send the next key as it is". */
+  function shortcutIsNextKey(event: KeyboardEvent): boolean {
+    const { shortcuts, snippetKeys, keymap, keymapResolved } =
+      preferences.current;
+    const reserved = reservedKeys.list.map((each) => each.chord);
+    const mapped = mappedKey(event, keymap, keymapResolved, reserved);
+    if (mapped)
+      return (
+        mapped.action.kind === "action" && mapped.action.id === "send-next-key"
+      );
+    return (
+      bindingOf(
+        event,
+        shortcuts,
+        snippetKeys,
+        reserved,
+        activeKeys(keymap, keymapResolved),
+      ).action === "send-next-key"
+    );
+  }
+
+  // "Send the next key as it is" ends when the window loses its focus or a
+  // click moves the focus: Escape cannot cancel it, as Escape may be the
+  // key to send.
+  function cancelNextKey() {
+    nextKey = null;
+  }
+
+  $effect(() => {
+    if (nextKey === null) return;
+    const tab = nextKey;
+    if (!stillArmed(tab, activePane?.active, states[tab])) nextKey = null;
+  });
+
   // Shortcuts work from anywhere, the terminal included, so they are caught
   // before the focused element sees them.
   function onkeydowncapture(event: KeyboardEvent) {
@@ -2490,12 +2718,38 @@
       inventory.dialog ||
       inventory.palette ||
       switcher ||
+      tftpPanel ||
       switching ||
       adopting ||
       quitting ||
       closingFiles !== null ||
       joining ||
       closing !== null;
+    if (nextKey !== null) {
+      // The press that comes after "send the next key as it is" goes to the
+      // terminal marked raw, unless it is the key that arms it (a second
+      // press cancels), the focus is not in that terminal, or something is
+      // asking a question.
+      const step = armedStep(
+        event,
+        nextKey,
+        activePane?.active ?? null,
+        !!busy,
+        shortcutIsNextKey(event),
+      );
+      if (step === "raw") {
+        nextKey = null;
+        markRawKey(event);
+        return;
+      }
+      if (step === "swallow") {
+        // A held arming key neither cancels nor arms twice.
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (step === "cancel") nextKey = null;
+    }
     const action = zoomShortcut(event) ?? (busy ? null : shortcut(event));
     if (!action) return;
     event.preventDefault();
@@ -2504,7 +2758,12 @@
   }
 </script>
 
-<svelte:window {onkeydowncapture} bind:innerWidth={windowWidth} />
+<svelte:window
+  {onkeydowncapture}
+  onmousedowncapture={cancelNextKey}
+  onblur={cancelNextKey}
+  bind:innerWidth={windowWidth}
+/>
 
 <div class="window">
   <div class="layout" style:grid-template-columns={columns}>
@@ -2605,7 +2864,7 @@
                 ontogglegroup={() => toggleGroup(tab)}
                 onendgroup={() =>
                   void edit({ kind: "endGroup" }, undefined, false)}
-                ongrouppaste={(text) => groupPaste.paste(tab, text)}
+                ongrouppaste={(text, key) => groupPaste.paste(tab, text, key)}
                 title={session.title}
                 address={session.address}
                 jumpHost={session.jumpHost}
@@ -2627,11 +2886,13 @@
                 ondetails={detailsOf(session)}
                 onsaveashost={saveAsHostOf(session)}
                 onfiles={filesOf(session)}
+                onrecorded={inventory.workspace ? showRecorded : undefined}
                 moves={windowMoves(
                   (into) => void openInWindow(tab, into),
                   "Ctrl+Shift+N",
                 )}
                 windowQuestion={windowQuestionOf(tab)}
+                nextKeyArmed={nextKey === tab}
               />
             {/if}
             {#if groupPasteQuestion?.tab === tab}
@@ -2646,6 +2907,7 @@
                 scope={question.scope}
                 controls={question.controls}
                 markerRemoved={question.markerRemoved}
+                guarded={question.guarded}
                 onsend={() => question.answer(true)}
                 oncancel={() => question.answer(false)}
               />
@@ -2835,6 +3097,7 @@
               environment={hostSafety(question.host)?.environment ?? null}
               files
               transfers={activeTransfers(question.host)}
+              unsaved={unsavedEdit(question.host)}
               onclose={() => {
                 // Read before clearing: `question` follows `closingFiles`.
                 const tab = question.tab;
@@ -2883,7 +3146,25 @@
             style:width="{connectRect.width}px"
             style:height="{connectRect.height}px"
           >
-            {#if view.kind === "prompt"}
+            {#if view.kind === "moved"}
+              {@const host = view.host}
+              {@const protocol = view.protocol}
+              {@const changes = view.changes}
+              {#key host.id}
+                <AddressCheck
+                  {changes}
+                  ongo={() =>
+                    void acceptLoginAddress({ host: host.id, changes }).then(
+                      () => prompt(host, protocol),
+                      (error) => {
+                        inventory.editError = `The new address of ${host.name} could not be kept: ${error}`;
+                        view = { kind: "quick" };
+                      },
+                    )}
+                  onstop={() => (view = { kind: "quick" })}
+                />
+              {/key}
+            {:else if view.kind === "prompt"}
               {@const host = view.host}
               {@const protocol = view.protocol}
               {#key host.id}
@@ -2967,6 +3248,9 @@
     session={statusSession}
     {layout}
     onedit={(change) => void edit(change, undefined, false)}
+    onlock={lockTheVault}
+    onunlock={() => (vaultAsked = true)}
+    ontftp={() => (tftpPanel = true)}
   />
 </div>
 
@@ -3002,12 +3286,24 @@
     onconnect={prompt}
     onsnippet={(snippet) => void sendSnippetFromView(snippet)}
     target={snippetTarget}
-    actions={[...paletteActions, ...layoutActions]}
+    actions={[...paletteActions, ...vaultActions, ...layoutActions]}
     onclose={() => (inventory.palette = false)}
   />
 {/if}
 
 <BottomNotices>
+  {#if lockFailure}
+    <JobNotice role="alert" data-vault-lock-failure>
+      <span>{lockFailure}</span>
+      <button
+        type="button"
+        class="compact dismiss"
+        aria-label="Dismiss"
+        onclick={() => (lockFailure = null)}
+        ><X size={14} aria-hidden="true" /></button
+      >
+    </JobNotice>
+  {/if}
   {#if jobNotice}
     {@const notice = jobNotice}
     <JobNotice role="status" data-job-still-running={notice.run}>
@@ -3069,6 +3365,15 @@
   {/if}
   <UpdateNotice live={liveSessions} />
   <AgentRequestNotice />
+  <FolderApprovalNotice
+    root={inventory.workspace?.root ?? null}
+    revision={inventory.workspace?.revision ?? null}
+    onapproved={() => void refreshProfiles()}
+  />
+  <LoginsWaitingNotice
+    root={inventory.workspace?.root ?? null}
+    revision={inventory.workspace?.revision ?? null}
+  />
   <VaultNotice
     unlocks={vaultUnlocks}
     onlocked={() => {
@@ -3099,6 +3404,15 @@
   />
 {/if}
 
+{#if tftpPanel}
+  <TftpPanel
+    onclose={() => {
+      tftpPanel = false;
+      requestKeys();
+    }}
+  />
+{/if}
+
 {#if unsavedQuestion.current}
   {@const asked = unsavedQuestion.current}
   <ConfirmUnsaved
@@ -3113,13 +3427,14 @@
 {/if}
 
 {#if quitting}
-  {@const { live, elsewhere, transfers, jobs } = quitting}
+  {@const { live, elsewhere, transfers, jobs, edits } = quitting}
   <ConfirmQuit
     product={name}
     {live}
     {elsewhere}
     {transfers}
     {jobs}
+    {edits}
     onquit={() => void closeMainWindow()}
     oncancel={() => {
       quitting = null;
@@ -3129,12 +3444,13 @@
 {/if}
 
 {#if switching}
-  {@const { from, live, elsewhere, transfers, decide } = switching}
+  {@const { from, live, elsewhere, transfers, edits, decide } = switching}
   <ConfirmSwitch
     {from}
     {live}
     {elsewhere}
     {transfers}
+    {edits}
     onkeep={() => decide("keep")}
     onclosesessions={() => decide("close")}
     oncancel={() => decide("cancel")}
@@ -3162,6 +3478,18 @@
       vaultLocked = false;
       reopenWorkspace();
     }}
+  />
+{/if}
+
+{#if vaultAsked && !vaultLocked}
+  <VaultUnlockCard
+    window
+    reason="Stored logins wait for the master password. Open sessions stayed connected."
+    onunlocked={() => {
+      vaultAsked = false;
+      void refreshProfiles();
+    }}
+    oncancel={() => (vaultAsked = false)}
   />
 {/if}
 

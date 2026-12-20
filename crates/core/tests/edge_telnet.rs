@@ -277,12 +277,15 @@ async fn a_megabyte_pasted_into_a_slow_device_arrives_whole_and_closing_does_not
 /// A telnet target behind `link`, with the short timeout.
 fn through(link: &LinkProxy) -> TelnetTarget {
     TelnetTarget {
+        line: Default::default(),
+        tls: None,
         anti_idle: None,
         host: "127.0.0.1".into(),
         port: link.port(),
         connect_timeout: SHORT,
         jump_hosts: Vec::new(),
         terminal_type: Default::default(),
+        proxy: None,
     }
 }
 
@@ -335,6 +338,8 @@ async fn a_telnet_device_that_never_answers_a_timing_mark_is_not_taken_for_dead(
     let device = RawDevice::sending(pieces).await;
     let manager = support::manager();
     let target = TelnetTarget {
+        line: Default::default(),
+        tls: None,
         anti_idle: None,
         connect_timeout: SHORT,
         ..device.telnet_target()
@@ -363,6 +368,8 @@ async fn a_device_that_never_negotiates_is_never_probed() {
     let device = RawDevice::sending(vec![(Duration::ZERO, b"login: ".to_vec())]).await;
     let manager = support::manager();
     let target = TelnetTarget {
+        line: Default::default(),
+        tls: None,
         anti_idle: None,
         connect_timeout: SHORT,
         ..device.telnet_target()
@@ -384,6 +391,8 @@ async fn a_telnet_session_held_back_for_several_timeouts_is_not_taken_for_dead()
     let server = TestTelnetServer::start().await;
     let manager = support::manager();
     let target = TelnetTarget {
+        line: Default::default(),
+        tls: None,
         anti_idle: None,
         connect_timeout: SHORT,
         ..server.target()
@@ -557,6 +566,65 @@ async fn a_paste_that_waits_for_room_arrives_whole_at_a_device_that_reads_late()
         device.received()[9..] == expected[..],
         "the paste arrived out of order or cut short"
     );
+}
+
+/// A line written to a device that reads nothing is not handed on (#353):
+/// the wait for it holds until the device reads, so a paste keeps its
+/// next lines, where a stop can drop them. Closing the session ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_is_handed_on_only_once_the_device_reads() {
+    let device = RawDevice::reading_when_let_go().await;
+    let manager = support::manager();
+    let (id, _events) = open(&manager, device.telnet_target()).await;
+
+    // A line the device's socket takes at once: handed on.
+    manager.write(id, b"first".to_vec()).unwrap();
+    tokio::time::timeout(WAIT, manager.input_handed_on(id))
+        .await
+        .expect("a line was not handed on while the socket had room");
+
+    // Fill what the socket and the session hold, then one more line.
+    let piece = vec![b'a'; 1 << 20];
+    // Until the session holds its limit (never without end).
+    for _ in 0..(2 * MAX_INPUT_QUEUED) >> 20 {
+        if manager.write(id, piece.clone()).is_err() {
+            break;
+        }
+    }
+    let handed_on = manager.input_handed_on(id);
+    tokio::pin!(handed_on);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), handed_on.as_mut())
+            .await
+            .is_err(),
+        "handed on while the device reads nothing"
+    );
+    device.let_go();
+    tokio::time::timeout(WAIT * 3, handed_on)
+        .await
+        .expect("never handed on once the device read");
+}
+
+/// Closing a session ends a wait for its input to be handed on.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_session_ends_the_wait_for_its_input_to_be_handed_on() {
+    let device = RawDevice::reading_when_let_go().await;
+    let manager = support::manager();
+    let (id, mut events) = open(&manager, device.telnet_target()).await;
+    let piece = vec![b'a'; 1 << 20];
+    // Until the session holds its limit (never without end).
+    for _ in 0..(2 * MAX_INPUT_QUEUED) >> 20 {
+        if manager.write(id, piece.clone()).is_err() {
+            break;
+        }
+    }
+    let handed_on = manager.input_handed_on(id);
+    manager.close(id).unwrap();
+    let (_, reason) = output_until_closed(&mut events, WAIT).await;
+    assert_eq!(reason, CloseReason::ClosedLocally);
+    tokio::time::timeout(WAIT, handed_on)
+        .await
+        .expect("the wait went on after the session closed");
 }
 
 /// Closing a session ends a wait for its room.

@@ -146,6 +146,8 @@ async fn start_with(
                 protocol,
                 action,
                 timeouts,
+                resume: false,
+                limits: enodix_core::session::ReceiveLimits::default(),
             },
         )
         .await
@@ -888,6 +890,88 @@ async fn sending_to_a_device_that_falls_silent_gives_up_after_the_retries() {
 }
 
 #[tokio::test]
+async fn a_device_that_takes_every_block_but_not_the_end_is_said_to_maybe_have_the_file() {
+    let mut console = console().await;
+    // Three blocks of 128 bytes; the device acknowledges them all, then
+    // never answers the EOT (as a receiver that ends at once and loses its
+    // last ACK does).
+    let file = write_file(&console, "image.bin", &contents(300, 13));
+    let device = ModemDevice::spawn(
+        &console.device,
+        Role::ReceiveXmodem,
+        Faults {
+            silent_after: Some(3),
+            ..Faults::default()
+        },
+    );
+    start_with(
+        &console,
+        ModemProtocol::Xmodem,
+        TransferAction::Send(vec![file]),
+        QUICK,
+    )
+    .await;
+
+    let reported = until_ended(&mut console.events).await;
+    assert_eq!(device.await.unwrap().ended, Ended::Silent);
+    let last = reported.last();
+    assert_eq!(last.blocks, 3);
+    assert_eq!(last.retries, u64::from(QUICK.retries) + 1);
+    let TransferState::Failed { reason } = &last.state else {
+        panic!("expected a failure, got {:?}", last.state);
+    };
+    assert!(
+        reason.contains("every block of image.bin was acknowledged"),
+        "{reason}"
+    );
+    assert!(reason.contains("did not confirm the end"), "{reason}");
+    assert!(reason.contains("may have the whole file"), "{reason}");
+    assert!(!reason.contains("stopped answering"), "{reason}");
+    terminal_is_back(&mut console).await;
+}
+
+#[tokio::test]
+async fn a_device_that_takes_every_block_but_refuses_the_end_is_said_to_maybe_have_the_file() {
+    let mut console = console().await;
+    // Three blocks of 128 bytes, all acknowledged; every EOT is answered
+    // with a NAK.
+    let file = write_file(&console, "image.bin", &contents(300, 14));
+    let device = ModemDevice::spawn(
+        &console.device,
+        Role::ReceiveXmodem,
+        Faults {
+            refuse_eot: true,
+            ..Faults::default()
+        },
+    );
+    start_with(
+        &console,
+        ModemProtocol::Xmodem,
+        TransferAction::Send(vec![file]),
+        QUICK,
+    )
+    .await;
+
+    let reported = until_ended(&mut console.events).await;
+    // The session's cancel ends the device's side.
+    assert_eq!(device.await.unwrap().ended, Ended::CancelledBySession);
+    let last = reported.last();
+    assert_eq!(last.blocks, 3);
+    assert_eq!(last.retries, u64::from(QUICK.retries) + 1);
+    let TransferState::Failed { reason } = &last.state else {
+        panic!("expected a failure, got {:?}", last.state);
+    };
+    assert!(
+        reason.contains("every block of image.bin was acknowledged"),
+        "{reason}"
+    );
+    assert!(reason.contains("kept refusing the end"), "{reason}");
+    assert!(reason.contains("may have the whole file"), "{reason}");
+    assert!(!reason.contains("the file's blocks"), "{reason}");
+    terminal_is_back(&mut console).await;
+}
+
+#[tokio::test]
 async fn receiving_from_a_device_that_never_starts_gives_up() {
     let mut console = console().await;
     let to = console.folder.path().join("nothing.bin");
@@ -922,6 +1006,8 @@ async fn transfers_that_cannot_start_say_why() {
         protocol,
         action,
         timeouts: QUICK,
+        resume: false,
+        limits: enodix_core::session::ReceiveLimits::default(),
     };
     let one = write_file(&console, "a.txt", b"a");
     let two = write_file(&console, "b.txt", b"b");
@@ -992,6 +1078,8 @@ async fn a_receive_refused_while_another_runs_leaves_no_file_behind() {
         protocol: ModemProtocol::Xmodem,
         action: TransferAction::Receive(to),
         timeouts: QUICK,
+        resume: false,
+        limits: enodix_core::session::ReceiveLimits::default(),
     };
     let folder = console.folder.path();
     console
@@ -1029,6 +1117,8 @@ async fn telnet_sessions_do_not_transfer_files() {
                     protocol: ModemProtocol::Xmodem,
                     action: TransferAction::Receive(folder.path().join("x")),
                     timeouts: QUICK,
+                    resume: false,
+                    limits: enodix_core::session::ReceiveLimits::default(),
                 },
             )
             .await,

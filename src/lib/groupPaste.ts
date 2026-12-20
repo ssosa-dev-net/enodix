@@ -22,8 +22,10 @@ import type { Layout, TabId } from "./layout";
 import {
   approvePaste,
   forgetPaste,
+  guardedLines,
   planGroupPaste,
   planSessionsPaste,
+  type GuardedLine,
 } from "./paste";
 import type { PasteMember } from "./PasteConfirm.svelte";
 import type { Environment, PasteSafety } from "./workspace";
@@ -71,6 +73,9 @@ export interface GroupPasteLines {
   lineDelayMs: number;
   /** The group plan's token, which the lines go out with (#116). */
   token: string;
+  /** The plan is a mapped key's, as the core says (#374): the lines go
+   * out without the bracketed-paste markers. */
+  mappedKey?: boolean;
 }
 
 /** Calls `handler` with each member's lines another window sends to one of
@@ -103,20 +108,34 @@ export interface GroupPasteQuestion {
   /** Any member's text holds control characters (shown as marks). */
   controls: boolean;
   markerRemoved: boolean;
+  /** The lines that run a command that can take a device down (#120),
+   * with the sessions they go to. */
+  guarded: GuardedLine[];
   /** Whose members they are: the group's, or the sessions the window
    * shows (#119). */
   scope: "group" | "shown";
 }
 
+/** A group paste handed to its members (#376): its plan's token, and
+ * whether the tab it was pasted in is one of them (its own part arrives
+ * as the others' do). */
+export interface HandedOn {
+  token: string;
+  own: boolean;
+}
+
 /** A window's terminal, as a member's lines go through it. */
 export interface MemberTerminal {
   sessionId(): number | null;
-  /** `group` false: a part of a paste to the sessions shown (#119). */
+  /** `group` false: a part of a paste to the sessions shown (#119).
+   * `mappedKey`: a mapped key's line, sent without the bracketed-paste
+   * markers (#374). */
   pasteLines(
     lines: string[],
     lineDelayMs: number,
     token: string,
     group?: boolean,
+    mappedKey?: boolean,
   ): Promise<void>;
 }
 
@@ -175,7 +194,14 @@ export class GroupPaste {
   }
 
   /** A member's lines of a paste confirmed in any window (this one too). */
-  #receive({ tab, session, lines, lineDelayMs, token }: GroupPasteLines) {
+  #receive({
+    tab,
+    session,
+    lines,
+    lineDelayMs,
+    token,
+    mappedKey,
+  }: GroupPasteLines) {
     const terminal = this.#terminal(tab, session);
     if (!terminal) {
       this.hooks.failed(
@@ -183,7 +209,9 @@ export class GroupPaste {
       );
       return;
     }
-    terminal.pasteLines(lines, lineDelayMs, token).catch(this.hooks.failed);
+    terminal
+      .pasteLines(lines, lineDelayMs, token, true, mappedKey === true)
+      .catch(this.hooks.failed);
   }
 
   /** The group's revision in this window's newest layout. */
@@ -224,17 +252,20 @@ export class GroupPaste {
     };
   }
 
-  /** Pastes `text` into every member, as pasted in `from`. */
-  paste(from: TabId, text: string) {
-    this.#queue(async () =>
-      this.#send(from, await this.receiving(from), () => text),
+  /** Pastes `text` into every member, as pasted in `from`; `key`: the
+   * chord of the mapped key that pastes it (#374, #375), for the core to
+   * plan it as that key's. Resolves once it was handed to the members
+   * (null: cancelled, refused or failed, said by `failed`). */
+  paste(from: TabId, text: string, key?: string): Promise<HandedOn | null> {
+    return this.#queue(async () =>
+      this.#send(from, await this.receiving(from), () => text, key),
     );
   }
 
   /** Pastes each member's own text (`texts`, by session: a snippet filled
    * per member) into `receiving`'s members, as sent from `from`. */
   pasteEach(from: TabId, receiving: GroupMembers, texts: Map<number, string>) {
-    this.#queue(() =>
+    void this.#queue(() =>
       this.#send(from, receiving, (member) => texts.get(member.session)),
     );
   }
@@ -253,7 +284,7 @@ export class GroupPaste {
    * does: only the line delay is kept.
    */
   pasteShown(from: TabId, shown: ShownSession[], text: string) {
-    this.#queue(
+    void this.#queue(
       () => this.#sendShown(from, shown, text),
       this.hooks.failedShown ?? this.hooks.failed,
     );
@@ -285,6 +316,12 @@ export class GroupPaste {
         environment: plan.environment,
         controls: plan.members.some((each) => each.controls),
         markerRemoved: plan.members.some((each) => each.markerRemoved),
+        guarded: guardedLines(
+          sessions.map((each, index) => ({
+            name: each.name,
+            guarded: plan.members[index].guarded,
+          })),
+        ),
         members: sessions.map((each, index) => ({
           name: each.name,
           environment: each.safety.environment,
@@ -316,18 +353,27 @@ export class GroupPaste {
     }
   }
 
-  #queue(
-    send: () => Promise<void>,
+  #queue<T>(
+    send: () => Promise<T | void>,
     failed: (reason: unknown) => void = this.hooks.failed,
-  ) {
-    this.#chain = this.#chain.then(send).catch(failed);
+  ): Promise<T | null> {
+    const step = this.#chain.then(send).then(
+      (sent) => sent ?? null,
+      (reason) => {
+        failed(reason);
+        return null;
+      },
+    );
+    this.#chain = step.then(() => {});
+    return step;
   }
 
   async #send(
     from: TabId,
     { revision, members: receiving }: GroupMembers,
     textOf: (member: GroupMember) => string | undefined,
-  ) {
+    key?: string,
+  ): Promise<HandedOn | void> {
     const members = receiving.filter((member) => textOf(member) !== undefined);
     if (members.length === 0) return;
     const plan = await planGroupPaste(
@@ -336,6 +382,7 @@ export class GroupPaste {
         session: member.session,
         text: textOf(member) ?? "",
       })),
+      key,
     );
     // A member whose device cannot hold a character would get `?` (the
     // help key) for it: nothing is sent to any member.
@@ -360,6 +407,12 @@ export class GroupPaste {
             environment: plan.environment,
             controls: plan.members.some((each) => each.controls),
             markerRemoved: plan.members.some((each) => each.markerRemoved),
+            guarded: guardedLines(
+              members.map((member, index) => ({
+                name: member.name,
+                guarded: plan.members[index].guarded,
+              })),
+            ),
             members: members.map((member, index) => {
               const text = plan.members[index].shown;
               return {
@@ -400,6 +453,12 @@ export class GroupPaste {
       })),
       token: plan.token,
     });
+    return {
+      token: plan.token,
+      own: members.some(
+        (member) => member.window === this.window && member.tab === from,
+      ),
+    };
   }
 }
 

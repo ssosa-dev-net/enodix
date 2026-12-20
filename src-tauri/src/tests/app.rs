@@ -106,6 +106,7 @@ impl TestApp {
             serial_ports,
             updater_config: None,
             updater_plugin: false,
+            watch_computer: false,
         };
         let mut app = with_app(builder, start)
             .build(mock_context(noop_assets()))
@@ -204,6 +205,12 @@ impl TestApp {
         hearing
     }
 
+    /// Tells the app the computer locked or is going to sleep, as the
+    /// system would (#96). Whether the vault was locked.
+    pub fn computer_event(&self, event: crate::computer_lock::ComputerEvent) -> bool {
+        crate::computer_lock::computer_event(self._app.handle(), event)
+    }
+
     /// The app's data folder (where its credential agent listens).
     pub fn data_folder(&self) -> &Path {
         self._data.path()
@@ -256,6 +263,7 @@ impl TestApp {
             states: channels.states,
             prompts: channels.prompts,
             host_keys: channels.host_keys,
+            remote_forwards: channels.remote_forwards,
             seen: Vec::new(),
             answered: 0,
         }
@@ -280,6 +288,7 @@ impl TestApp {
         let (on_prompt, prompts) = self.channel();
         let (on_host_key, host_keys) = self.channel();
         let (on_agent_forwarding, _) = self.channel();
+        let (on_remote_forward, remote_forwards) = self.channel();
         let (on_algorithms, _) = self.channel();
         let (on_log_failure, _) = self.channel();
         let (on_backup, _) = self.channel();
@@ -290,6 +299,7 @@ impl TestApp {
             "onPrompt": on_prompt,
             "onHostKey": on_host_key,
             "onAgentForwarding": on_agent_forwarding,
+            "onRemoteForward": on_remote_forward,
             "onAlgorithms": on_algorithms,
             "onLogFailure": on_log_failure,
             "onBackup": on_backup,
@@ -299,6 +309,7 @@ impl TestApp {
             states,
             prompts,
             host_keys,
+            remote_forwards,
         };
         (args, channels)
     }
@@ -310,6 +321,7 @@ struct Channels {
     states: Receiver<InvokeResponseBody>,
     prompts: Receiver<InvokeResponseBody>,
     host_keys: Receiver<InvokeResponseBody>,
+    remote_forwards: Receiver<InvokeResponseBody>,
 }
 
 /// A session opened through `session_open`, read as a terminal reads it:
@@ -324,6 +336,7 @@ pub struct TestSession<'a> {
     states: Receiver<InvokeResponseBody>,
     prompts: Receiver<InvokeResponseBody>,
     host_keys: Receiver<InvokeResponseBody>,
+    remote_forwards: Receiver<InvokeResponseBody>,
     /// Every byte of output so far.
     seen: Vec<u8>,
     /// Cursor position requests answered so far.
@@ -366,6 +379,11 @@ impl TestSession<'_> {
     /// The next host key question.
     pub fn host_key_question(&self) -> Value {
         json_of(next(&self.host_keys, "a host key question"))
+    }
+
+    /// The next question whether to open a remote forward.
+    pub fn remote_forward_question(&self) -> Value {
+        json_of(next(&self.remote_forwards, "a remote forward question"))
     }
 
     /// Reads output until `text` shows (escape sequences left out), and
@@ -436,6 +454,7 @@ impl TestSession<'_> {
         self.states = channels.states;
         self.prompts = channels.prompts;
         self.host_keys = channels.host_keys;
+        self.remote_forwards = channels.remote_forwards;
         self.seen.clear();
         self.answered = 0;
         Ok(reconnected)

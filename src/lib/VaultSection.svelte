@@ -5,16 +5,25 @@
   // the only store: it has to be on to keep anything, and cannot be turned
   // off.
   import { refreshProfiles } from "./profiles.svelte";
+  import { changePreferences, preferences } from "./preferences.svelte";
   import TurnOnVaultForm from "./TurnOnVaultForm.svelte";
   import {
     changeVaultPassword,
+    computerWatchStatus,
     forgetMissingVault,
+    onComputerWatchChanged,
+    onVaultChanged,
     turnOffVault,
     vaultFailure,
     vaultKeychain,
     vaultStatus,
+    type ComputerWatch,
     type VaultStatus,
   } from "./vault";
+
+  /** The minutes offered for the idle lock where the computer locking is
+   * not heard. */
+  const OFFERED_IDLE_MINUTES = 15;
 
   /** The form shown: turning on, changing the password, turning off. */
   type Mode = "on" | "change" | "off";
@@ -48,9 +57,38 @@
     (value) => (status = value),
     (failure) => (error = String(failure)),
   );
+  // Locked or unlocked from the status line, the palette or the idle lock.
+  $effect(() => {
+    const stop = onVaultChanged((value) => (status = value));
+    return () => void stop.then((unlisten) => unlisten());
+  });
   vaultKeychain().then(
     (value) => (keychain = value),
     (failure) => (error = String(failure)),
+  );
+
+  /** What the app watches of the computer (#355): never assumed. */
+  let watch = $state<ComputerWatch | null>(null);
+  /** A change came: newer than the first answer, which then counts not. */
+  let changed = false;
+  computerWatchStatus().then(
+    (value) => {
+      if (!changed) watch = value ?? null;
+    },
+    () => {},
+  );
+  $effect(() => {
+    const stop = onComputerWatchChanged((value) => {
+      changed = true;
+      watch = value;
+    });
+    return () => void stop.then((unlisten) => unlisten());
+  });
+  /** The option is on, but the computer locking is not heard. */
+  const notWatched = $derived(
+    preferences.current.vaultLockWithComputer &&
+      watch !== null &&
+      !watch.locking,
   );
 
   function turnedOn(next: VaultStatus) {
@@ -161,6 +199,74 @@
     <p>
       Credential profiles and secrets of every workspace are kept in the vault,
       behind the master password.
+    </p>
+    <div class="idle">
+      <label for="vault-lock-minutes">Lock the vault after</label>
+      <input
+        id="vault-lock-minutes"
+        name="vault-lock-minutes"
+        type="number"
+        min="0"
+        max="1440"
+        step="1"
+        value={preferences.current.vaultLockMinutes}
+        onchange={(event) => {
+          const minutes = Number(event.currentTarget.value);
+          if (Number.isInteger(minutes) && minutes >= 0)
+            void changePreferences({
+              vaultLockMinutes: Math.min(minutes, 1440),
+            });
+          else
+            event.currentTarget.value = String(
+              preferences.current.vaultLockMinutes,
+            );
+        }}
+      />
+      <span>minutes without input (0: never)</span>
+    </div>
+    <label class="check">
+      <input
+        type="checkbox"
+        name="vault-lock-with-computer"
+        checked={preferences.current.vaultLockWithComputer}
+        onchange={(event) =>
+          void changePreferences({
+            vaultLockWithComputer: event.currentTarget.checked,
+          })}
+      />
+      Lock when the computer locks or sleeps
+    </label>
+    {#if notWatched && watch}
+      <p
+        class="warning"
+        role="status"
+        data-computer-watch={watch.sleeping ? "sleep-only" : "none"}
+      >
+        {watch.sleeping
+          ? "Only sleep is heard here, not the computer locking"
+          : "The computer locking and sleeping are not heard here"}{watch.problem
+          ? ` (${watch.problem})`
+          : ""}.
+        {#if preferences.current.vaultLockMinutes === 0}
+          Lock after some minutes without input instead:
+          <button
+            type="button"
+            data-computer-watch-idle
+            onclick={() =>
+              void changePreferences({
+                vaultLockMinutes: OFFERED_IDLE_MINUTES,
+              })}>Lock after {OFFERED_IDLE_MINUTES} minutes</button
+          >
+        {:else}
+          The vault still locks after {preferences.current.vaultLockMinutes}
+          minutes without input.
+        {/if}
+      </p>
+    {/if}
+    <p>
+      Locking wipes the master key and the stored logins from memory; open
+      sessions stay connected, and a reconnect that needs a stored login asks
+      for the master password first. The status line's Lock locks it now.
     </p>
     {#if !mode && status === "unlocked"}
       <div class="buttons">
@@ -313,6 +419,23 @@
     padding-top: var(--space-2);
     border-top: 1px solid var(--border);
     font-size: var(--text-sm);
+  }
+
+  .idle {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .idle input {
+    width: 5rem;
+  }
+
+  .check {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
   }
 
   h3 {

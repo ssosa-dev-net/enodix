@@ -15,7 +15,9 @@
 //! each get their own. Nor is one typed while a snippet's steps run on the
 //! session ([`SessionManager::step_run_sessions`](super::SessionManager)):
 //! it would land between the lines of the run. Anti-idle is for sessions a
-//! user works in: jobs and config backups never get it.
+//! user works in: jobs and config backups never get it. A string comes
+//! from a workspace, which others may write, so it is typed only once the
+//! user approved that very text on this computer ([`AntiIdleText`], #340).
 //!
 //! Neither counts as user input anywhere: anti-idle traffic is written
 //! straight to the transport, so it never goes through the session's input
@@ -29,7 +31,10 @@ use std::time::Duration;
 
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
-use super::SessionId;
+use super::{HostKeyAsker, HostKeyDecision, HostKeyQuestion, QuestionId, SessionId};
+use crate::approvals::Approvals;
+use crate::guard::CommandGuard;
+use crate::known_hosts::HostKey;
 
 /// How many keepalives may go unanswered when nothing sets it.
 pub const DEFAULT_KEEPALIVE_MAX: u32 = 2;
@@ -64,9 +69,279 @@ pub struct AntiIdle {
     /// The time between two.
     pub every: Duration,
     /// What to send. `None`: nothing the device shows (an SSH keepalive
-    /// request that asks for no answer, a telnet NOP). `Some`: these bytes,
-    /// as typed input, never to a session in the multi-send group.
-    pub send: Option<Vec<u8>>,
+    /// request that asks for no answer, a telnet NOP). `Some`: this text,
+    /// as typed input, never to a session in the multi-send group, and
+    /// only once the user approved it (#340, [`AntiIdleText`]); until then
+    /// the session sends what it would send without a text.
+    pub send: Option<AntiIdleText>,
+}
+
+/// The algorithm a [`HostKeyQuestion`] about an anti-idle text names
+/// (#340): its key is then the text's SHA-256.
+pub const ANTI_IDLE_TEXT_ALGORITHM: &str = "anti-idle text";
+
+/// The tab's answers about anti-idle texts (#340), by digest: kept across
+/// its reconnects, so that a reconnect does not ask again, unless the host
+/// has become production since.
+pub(crate) type TabAnswers = Arc<Mutex<Vec<TabAnswer>>>;
+
+/// One answer of a tab about an anti-idle text.
+#[derive(Debug, Clone)]
+pub(crate) struct TabAnswer {
+    digest: String,
+    /// Whether the host was production when the tab answered.
+    production: bool,
+    send: bool,
+}
+
+/// An anti-idle text (`anti_idle_send`, #111), with what the user is told
+/// before it is first typed into a device (#340).
+///
+/// A workspace is files other people write: the text is typed into the
+/// device, Enter included, as if the user typed it. So it is never sent
+/// until the user agreed to this very text on this computer: always
+/// (`approvals.json`, by [digest](Self::digest), so a changed text asks
+/// again) or for the tab. A text that runs a guarded command
+/// ([`Self::guarded`]) is never sent and never asked about. A text with a
+/// line break or another control character (NUL included), or with a character
+/// that shows as nothing ([`Self::why_asked_every_time`]), is never
+/// remembered: it is asked about in each tab that would send it. Until
+/// the text is approved, or when it is refused, the session sends what it
+/// would send without one (an SSH keepalive request, a telnet NOP).
+///
+/// Two are equal when their text, environment and guard hit are.
+#[derive(Debug, Clone)]
+pub struct AntiIdleText {
+    text: String,
+    production: bool,
+    guarded: Option<String>,
+    /// The approvals of this computer: in memory only unless given; a
+    /// terminal session uses its manager's.
+    pub(crate) approvals: Approvals,
+    /// The tab's answers ([`TabAnswers`]).
+    pub(crate) answers: TabAnswers,
+}
+
+impl PartialEq for AntiIdleText {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+            && self.production == other.production
+            && self.guarded == other.guarded
+    }
+}
+
+impl Eq for AntiIdleText {}
+
+impl AntiIdleText {
+    /// `text`, approved nowhere yet, for a host that is not production and
+    /// whose guard it does not hit.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            production: false,
+            guarded: None,
+            approvals: Approvals::in_memory(),
+            answers: TabAnswers::default(),
+        }
+    }
+
+    /// The same text, for a host that is production or not: the question
+    /// says so.
+    pub fn on_production(mut self, production: bool) -> Self {
+        self.production = production;
+        self
+    }
+
+    /// The same text, checked against the host's command guard (#120):
+    /// each of its lines, as the guard reads a pasted line. Control
+    /// characters cannot hide a command: the lines are checked as written,
+    /// with control characters dropped, with them read as spaces, and as a
+    /// device's line editor would leave them (backspace and DEL erase a
+    /// character, Ctrl-W a word, Ctrl-U the line); a hit in any refuses it.
+    pub fn guarded_by(mut self, guard: &CommandGuard) -> Self {
+        let dropped: String = self.text.chars().filter(|c| !is_hiding(*c)).collect();
+        let spaced: String = self
+            .text
+            .chars()
+            .map(|c| if is_hiding(c) { ' ' } else { c })
+            .collect();
+        let edited = line_edited(&self.text);
+        self.guarded = [self.text.as_str(), &dropped, &spaced, &edited]
+            .into_iter()
+            .find_map(|variant| {
+                guard
+                    .check(variant.split(['\r', '\n']))
+                    .into_iter()
+                    .next()
+                    .map(|hit| hit.command)
+            });
+        self
+    }
+
+    /// The same text, its approval looked up and kept in `approvals`.
+    pub fn with_approvals(mut self, approvals: Approvals) -> Self {
+        self.approvals = approvals;
+        self
+    }
+
+    /// The text as the workspace writes it.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether the host is production.
+    pub fn production(&self) -> bool {
+        self.production
+    }
+
+    /// The guarded command the text runs, as the guard writes it, if it
+    /// runs one: the text is then never sent.
+    pub fn guarded(&self) -> Option<&str> {
+        self.guarded.as_deref()
+    }
+
+    /// The SHA-256 of the text's UTF-8 bytes, lower-case hexadecimal: what
+    /// an approval covers.
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(self.text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// Why the text is asked about in every tab rather than approved for
+    /// good, if it is: it holds a line break, another control character
+    /// (NUL included), or a character that shows as nothing or turns the
+    /// text around.
+    pub fn why_asked_every_time(&self) -> Option<&'static str> {
+        let mut chars = self.text.chars();
+        if chars.clone().any(|c| c == '\r' || c == '\n') {
+            Some("it holds a line break, so it runs what is on the command line")
+        } else if chars.any(|c| c.is_control() || crate::platform::invisible(c)) {
+            Some("it holds a control character or one that shows as nothing")
+        } else {
+            None
+        }
+    }
+
+    /// The text as the user is shown it: a backslash doubled, `\r`, `\n`,
+    /// `\t` and `\0` written so, any other control character or one that
+    /// shows as nothing as `\u{…}`.
+    pub fn shown(&self) -> String {
+        let mut shown = String::new();
+        for c in self.text.chars() {
+            match c {
+                '\\' => shown.push_str("\\\\"),
+                '\r' => shown.push_str("\\r"),
+                '\n' => shown.push_str("\\n"),
+                '\t' => shown.push_str("\\t"),
+                '\0' => shown.push_str("\\0"),
+                c if c.is_control() || crate::platform::invisible(c) => {
+                    shown.push_str(&format!("\\u{{{:04X}}}", u32::from(c)));
+                }
+                c => shown.push(c),
+            }
+        }
+        shown
+    }
+
+    /// The bytes typed, before the device's encoding.
+    pub(super) fn bytes(&self) -> &[u8] {
+        self.text.as_bytes()
+    }
+}
+
+/// An anti-idle text from a host's settings, as the user is asked about it
+/// before a session first types it (#340).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntiIdleQuestion {
+    /// The text, control characters written out ([`AntiIdleText::shown`]).
+    pub shown: String,
+    /// Its length in bytes.
+    pub bytes: usize,
+    /// How often it would be typed, in seconds.
+    pub every_secs: u64,
+    /// The host is production.
+    pub production: bool,
+}
+
+/// Whether the session may type `plan`'s text (#340): approved on this
+/// computer, or answered for this tab, else asked through `asker`. A
+/// guarded text is refused without asking; nobody answering is a no.
+pub(super) async fn settle(
+    plan: &AntiIdle,
+    host: &str,
+    port: u16,
+    asker: &mut HostKeyAsker,
+) -> bool {
+    let Some(text) = &plan.send else {
+        return true;
+    };
+    if text.guarded.is_some() {
+        return false;
+    }
+    let digest = text.digest();
+    let once_only = text.why_asked_every_time();
+    if once_only.is_none() && text.approvals.anti_idle_text_approved(&digest) {
+        return true;
+    }
+    // An answer given before the host became production does not hold.
+    let answered = text
+        .answers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|kept| kept.digest == digest && (kept.production || !text.production))
+        .map(|kept| kept.send);
+    if let Some(send) = answered {
+        return send;
+    }
+    let question = HostKeyQuestion {
+        id: QuestionId::default(),
+        host: host.to_owned(),
+        port,
+        key: HostKey {
+            algorithm: ANTI_IDLE_TEXT_ALGORITHM.into(),
+            fingerprint: digest.clone(),
+        },
+        stored: Vec::new(),
+        certificate: None,
+        moved: None,
+        unvouched: false,
+        cannot_remember: once_only.map(Box::from),
+        ca_file: None,
+        tls: None,
+        proxy_command: None,
+        anti_idle: Some(Box::new(AntiIdleQuestion {
+            shown: text.shown(),
+            bytes: text.text.len(),
+            every_secs: plan.every.as_secs(),
+            production: text.production,
+        })),
+    };
+    let send = match asker.ask(question).await {
+        Some(HostKeyDecision::TrustAndRemember) if once_only.is_none() => {
+            // Not kept: it is still sent in this tab, and asked again.
+            let _ = text.approvals.approve_anti_idle_text(&text.text);
+            true
+        }
+        Some(HostKeyDecision::TrustAndRemember | HostKeyDecision::TrustOnce) => true,
+        Some(HostKeyDecision::Cancel) => false,
+        // The asker is gone (the session's owner stopped listening, so the
+        // question can never be answered): nothing kept, nothing typed.
+        // While the card waits, the session stays connecting.
+        None => return false,
+    };
+    let mut answers = text.answers.lock().unwrap_or_else(PoisonError::into_inner);
+    answers.retain(|kept| kept.digest != digest);
+    answers.push(TabAnswer {
+        digest,
+        production: text.production,
+        send,
+    });
+    send
 }
 
 /// The sessions whose tabs are in the multi-send group. The layout
@@ -146,4 +421,39 @@ impl AntiIdleTimer {
             None => std::future::pending().await,
         }
     }
+}
+
+/// A character that could hide a command from the guard: a control
+/// character other than a line break, or one that shows as nothing.
+fn is_hiding(c: char) -> bool {
+    (c.is_control() && c != '\r' && c != '\n') || crate::platform::invisible(c)
+}
+
+/// `text` as a line editor leaves it: backspace and DEL erase the
+/// character before, Ctrl-W the word before, Ctrl-U the line so far; other
+/// hiding characters are dropped.
+fn line_edited(text: &str) -> String {
+    let mut edited = String::new();
+    for c in text.chars() {
+        match c {
+            '\u{8}' | '\u{7f}' => {
+                if !edited.ends_with(['\r', '\n']) {
+                    edited.pop();
+                }
+            }
+            '\u{15}' => {
+                let start = edited.rfind(['\r', '\n']).map_or(0, |at| at + 1);
+                edited.truncate(start);
+            }
+            '\u{17}' => {
+                let kept = edited.trim_end_matches(' ').len();
+                edited.truncate(kept);
+                let start = edited.rfind([' ', '\r', '\n']).map_or(0, |at| at + 1);
+                edited.truncate(start);
+            }
+            c if is_hiding(c) => {}
+            c => edited.push(c),
+        }
+    }
+    edited
 }

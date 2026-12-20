@@ -8,8 +8,9 @@ mod support;
 use std::fs;
 
 use chrono::{TimeZone, Utc};
+use enodix_core::approvals::{RetentionKey, RetentionKind};
 use enodix_core::configs::{
-    ConfigError, ConfigStore, LastBackup, Retention, SaveOutcome, VERSION_EXTENSION,
+    ConfigError, ConfigStore, LastBackup, PruneHeld, Retention, SaveOutcome, VERSION_EXTENSION,
 };
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
@@ -20,6 +21,7 @@ use enodix_core::job::{
     self, HostResult, HostState, JobEvent, JobOptions, JobPlan, JobReport, JobStep, JobTarget,
     SkipReason, StartError,
 };
+use enodix_core::retention;
 use enodix_core::workspace::{HostId, Workspace};
 use support::workspaces::files;
 use support::{TestSshServer, CONFIG_TIME, PASSWORD, USERNAME, WAIT};
@@ -100,17 +102,39 @@ fn options(configs: &ConfigStore) -> JobOptions {
 /// Runs `plan` to the end, keeping configurations in `configs`; the
 /// report, after checking that every `Backup` event matches it.
 async fn back_up(plan: JobPlan, configs: &ConfigStore) -> JobReport {
+    back_up_approving(plan, configs, &[]).await.0
+}
+
+/// [`back_up`], with the retentions `approved` (#357) approved too; the
+/// report and what each backup said of its retention.
+async fn back_up_approving(
+    plan: JobPlan,
+    configs: &ConfigStore,
+    approved: &[RetentionKey],
+) -> (JobReport, Vec<(HostId, Option<String>)>) {
     // The tests' own definitions, approved as in pre-flight (#89).
+    let approvals = support::jobs::approving(&plan);
+    for key in approved {
+        approvals.approve_retention(key.clone()).unwrap();
+    }
     let options = JobOptions {
-        approvals: support::jobs::approving(&plan),
+        approvals,
         ..options(configs)
     };
     let mut job = job::start(&support::manager(), plan, options).unwrap();
     let mut outcomes = Vec::new();
+    let mut notes = Vec::new();
     let report = tokio::time::timeout(WAIT * 3, async {
         loop {
             match job.next().await.expect("the job ended without a report") {
-                JobEvent::Backup { host, outcome } => outcomes.push((host, outcome)),
+                JobEvent::Backup {
+                    host,
+                    outcome,
+                    retention,
+                } => {
+                    notes.push((host.clone(), retention));
+                    outcomes.push((host, outcome));
+                }
                 JobEvent::Finished(report) => return report,
                 _ => {}
             }
@@ -128,7 +152,8 @@ async fn back_up(plan: JobPlan, configs: &ConfigStore) -> JobReport {
     outcomes.sort_by(|(a, _), (b, _)| a.cmp(b));
     reported.sort_by(|(a, _), (b, _)| a.cmp(b));
     assert_eq!(outcomes, reported);
-    report
+    notes.sort();
+    (report, notes)
 }
 
 fn result<'a>(report: &'a JobReport, id: &str) -> &'a HostResult {
@@ -1375,6 +1400,7 @@ fn nothing_is_pruned_unless_a_retention_is_set() {
     assert!(configs
         .prune("ws", &host, Retention::from_settings(0, 0))
         .unwrap()
+        .removed
         .is_empty());
     assert_eq!(kept_ids(&configs, &host), ids);
 }
@@ -1385,7 +1411,8 @@ fn keeping_n_versions_deletes_the_older_ones_and_never_the_newest() {
     let (configs, host, ids) = four_days(&temp);
     let removed = configs
         .prune("ws", &host, Retention::from_settings(2, 0))
-        .unwrap();
+        .unwrap()
+        .removed;
     assert_eq!(removed, [ids[2].clone(), ids[3].clone()]);
     assert_eq!(kept_ids(&configs, &host), ids[..2]);
     // The files are gone, the kept ones read.
@@ -1395,6 +1422,7 @@ fn keeping_n_versions_deletes_the_older_ones_and_never_the_newest() {
     assert!(configs
         .prune("ws", &host, Retention::from_settings(2, 0))
         .unwrap()
+        .removed
         .is_empty());
     // 1 keeps the newest alone.
     configs
@@ -1409,18 +1437,93 @@ fn keeping_n_days_deletes_the_older_ones_but_the_newest_stays_however_old() {
     let (configs, host, ids) = four_days(&temp);
     // Now is 2026-06-04 12:00Z: one day keeps 06-04 and 06-03 (exactly a
     // day old stays).
-    let removed = configs
+    let pruned = configs
         .prune("ws", &host, Retention::from_settings(0, 1))
         .unwrap();
-    assert_eq!(removed, [ids[2].clone(), ids[3].clone()]);
+    assert_eq!(pruned.removed, [ids[2].clone(), ids[3].clone()]);
+    assert_eq!(pruned.held, None);
+    // Again: the newest (06-04) and 06-03 stay; one more day on, 06-03
+    // goes, but never the newest, however old.
+    let later = ConfigStore::new(temp.path())
+        .with_clock(|| Utc.with_ymd_and_hms(2026, 6, 5, 13, 0, 0).unwrap());
+    let pruned = later
+        .prune("ws", &host, Retention::from_settings(0, 1))
+        .unwrap();
+    assert_eq!(pruned.removed, [ids[1].clone()]);
+    assert_eq!(kept_ids(&later, &host), ids[..1]);
+}
 
-    // A clock a year on: everything is old, but the newest stays.
+/// Deleting by age is held (#357) when the clock reads far past the newest
+/// version: all the others would go at once. It says why; nothing goes.
+#[test]
+fn deleting_by_age_is_held_when_the_newest_version_is_older_than_the_days_kept() {
+    let temp = TempDir::new().unwrap();
+    let (_configs, host, ids) = four_days(&temp);
+    // A clock a year on.
     let later = ConfigStore::new(temp.path())
         .with_clock(|| Utc.with_ymd_and_hms(2027, 6, 4, 12, 0, 0).unwrap());
-    later
+    let pruned = later
         .prune("ws", &host, Retention::from_settings(0, 7))
         .unwrap();
-    assert_eq!(kept_ids(&later, &host), ids[..1]);
+    assert!(pruned.removed.is_empty());
+    let held = pruned.held.expect("held");
+    assert_eq!(
+        held,
+        PruneHeld::NewestTooOld {
+            newest_days: 365,
+            keep_days: 7,
+            would_remove: 3
+        }
+    );
+    assert!(
+        held.explanation().contains("the clock may be ahead"),
+        "{}",
+        held.explanation()
+    );
+    assert_eq!(kept_ids(&later, &host), ids);
+    // The number of versions kept still applies.
+    let pruned = later
+        .prune("ws", &host, Retention::from_settings(2, 7))
+        .unwrap();
+    assert_eq!(pruned.removed, ids[2..]);
+    assert!(pruned.held.is_some());
+    // The preview counts what the days would remove (the one left), hold
+    // or not.
+    assert_eq!(
+        later
+            .prune_preview("ws", &host, Retention::from_settings(0, 7))
+            .unwrap(),
+        ids[1..2]
+    );
+}
+
+/// Deleting by age is held (#357) when one pass would remove more than
+/// half of a host's versions, even with the clock right.
+#[test]
+fn deleting_by_age_is_held_when_it_would_remove_more_than_half_at_once() {
+    let temp = TempDir::new().unwrap();
+    let (configs, host, ids) = four_days(&temp);
+    // A fifth version on 06-05 11:00Z: keeping 1 day would remove the
+    // three before 06-04 11:00Z, 3 of 5.
+    let at = std::sync::Arc::new(std::sync::Mutex::new(
+        Utc.with_ymd_and_hms(2026, 6, 5, 11, 0, 0).unwrap(),
+    ));
+    let clocked = clocked(temp.path(), &at);
+    clocked.save("ws", &host, "hostname r5\n", None).unwrap();
+    let pruned = clocked
+        .prune("ws", &host, Retention::from_settings(0, 1))
+        .unwrap();
+    assert!(pruned.removed.is_empty(), "{pruned:?}");
+    assert_eq!(
+        pruned.held,
+        Some(PruneHeld::TooMany {
+            would_remove: 3,
+            versions: 5,
+            keep_days: 1
+        })
+    );
+    assert_eq!(kept_ids(&configs, &host).len(), 5);
+    assert_eq!(kept_ids(&configs, &host)[1..], ids);
 }
 
 #[test]
@@ -1442,7 +1545,8 @@ fn both_limits_apply_and_what_is_not_a_version_is_left_alone() {
 }
 
 #[tokio::test]
-async fn a_backup_prunes_after_it_is_stored_and_a_host_without_a_setting_keeps_all() {
+async fn a_backup_prunes_only_what_is_approved_after_it_is_stored_and_a_host_without_a_setting_keeps_all(
+) {
     let server = TestSshServer::start_device("r1").await;
     let temp = TempDir::new().unwrap();
     let workspace = workspace(
@@ -1464,15 +1568,47 @@ backup_keep_versions: 2
     );
     let store = store(&workspace);
     let configs = ConfigStore::new(temp.path().join("configs"));
-    for n in 0..4 {
+    let ws = id(&workspace).to_string();
+    let keep = |value| RetentionKey {
+        workspace: ws.clone(),
+        host: "Site/r1.yaml".into(),
+        kind: RetentionKind::BackupVersions,
+        value,
+    };
+    // Not approved on this computer (#357): nothing is deleted, and the
+    // backup says why. Approving 3 does not cover 2 (it would delete more);
+    // approving 1 does (2 keeps more).
+    let approved = [vec![], vec![], vec![keep(3)], vec![keep(3)], vec![keep(1)]];
+    for (n, approved) in approved.iter().enumerate() {
         if n > 0 {
             server.configure(&format!("interface Loopback{n}"));
         }
-        let report = back_up(plan(&workspace, &store, &site()), &configs).await;
+        let (report, notes) =
+            back_up_approving(plan(&workspace, &store, &site()), &configs, approved).await;
         assert!(matches!(
             outcome(&report, "Site/r1.yaml"),
             SaveOutcome::Saved { .. }
         ));
+        let r1 = &notes[0];
+        assert_eq!(r1.0, HostId::new("Site/r1.yaml"));
+        if n < 4 {
+            let note = r1.1.as_deref().expect("a note");
+            assert!(
+                note.contains("asks to keep only 2 versions: not approved on this computer"),
+                "{note}"
+            );
+            assert_eq!(
+                configs
+                    .versions(id(&workspace), &HostId::new("Site/r1.yaml"))
+                    .unwrap()
+                    .len(),
+                n + 1
+            );
+        } else {
+            assert_eq!(r1.1, None);
+        }
+        // r2 keeps all: nothing to say.
+        assert_eq!(notes[1].1, None);
     }
     // r1 inherits 2 from the folder; r2 sets 0 for itself and keeps all.
     let count = |host: &str| {
@@ -1482,7 +1618,7 @@ backup_keep_versions: 2
             .len()
     };
     assert_eq!(count("Site/r1.yaml"), 2);
-    assert_eq!(count("Site/r2.yaml"), 4);
+    assert_eq!(count("Site/r2.yaml"), 5);
     // The newest of r1 is the last configuration.
     let newest = &configs
         .versions(id(&workspace), &HostId::new("Site/r1.yaml"))
@@ -1491,7 +1627,7 @@ backup_keep_versions: 2
     let text = configs
         .read(id(&workspace), &HostId::new("Site/r1.yaml"), newest)
         .unwrap();
-    assert!(text.contains("interface Loopback3"), "{text}");
+    assert!(text.contains("interface Loopback4"), "{text}");
 }
 
 #[test]
@@ -1527,4 +1663,261 @@ fn a_utc_name_outranks_an_old_local_name_of_the_same_second() {
             version: saved.version().to_string()
         }
     );
+}
+
+/// Two stores on one folder (the app and the headless binary, #159) saving
+/// the same host in the same second, from many threads at once: every
+/// configuration is kept as a version of its own, none written over.
+#[test]
+fn two_stores_saving_one_host_at_once_keep_every_version() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("configs");
+    let at = || Utc.with_ymd_and_hms(2027, 6, 4, 12, 0, 0).unwrap();
+    let stores = [
+        ConfigStore::new(&root).with_clock(at),
+        ConfigStore::new(&root).with_clock(at),
+    ];
+    let host = HostId::new("Site/r1.yaml");
+    let texts: Vec<String> = (0..16).map(|n| format!("hostname r1\n! {n}\n")).collect();
+    std::thread::scope(|scope| {
+        for (n, text) in texts.iter().enumerate() {
+            let store = &stores[n % 2];
+            let host = &host;
+            scope.spawn(move || store.save("ws", host, text, None).unwrap());
+        }
+    });
+    let versions = stores[0].versions("ws", &host).unwrap();
+    assert_eq!(versions.len(), texts.len());
+    let mut kept: Vec<String> = versions
+        .iter()
+        .map(|version| stores[1].read("ws", &host, &version.id).unwrap())
+        .collect();
+    kept.sort();
+    let mut expected = texts.clone();
+    expected.sort();
+    assert_eq!(kept, expected);
+    // No temporary file is left.
+    let folder = root.join("ws").join("Site").join("r1");
+    let left: Vec<_> = fs::read_dir(&folder)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// What a host's retention asks of this computer (#357): each value not
+/// approved, with what it would delete now; approving one removes it from
+/// the list, for every host of the workspace asking that much or less.
+#[test]
+fn a_host_lists_the_retentions_it_asks_for_until_they_are_approved() {
+    let temp = TempDir::new().unwrap();
+    let workspace = workspace(
+        &temp,
+        &[
+            (
+                "Site/_folder.yaml",
+                "backup_keep_versions: 2\nbackup_keep_days: 30\nlog_keep_days: 7\n".into(),
+            ),
+            ("Site/r1.yaml", "address: 10.0.0.1\n".into()),
+            (
+                "Site/r2.yaml",
+                "address: 10.0.0.2\nbackup_keep_versions: 0\n".into(),
+            ),
+        ],
+    );
+    let ws = id(&workspace).to_string();
+    let r1 = HostId::new("Site/r1.yaml");
+    let at = std::sync::Arc::new(std::sync::Mutex::new(
+        Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap(),
+    ));
+    let configs = clocked(&temp.path().join("configs"), &at);
+    for day in 1..=4 {
+        *at.lock().unwrap() = Utc.with_ymd_and_hms(2026, 6, day, 12, 0, 0).unwrap();
+        configs
+            .save(&ws, &r1, &format!("hostname r{day}\n"), None)
+            .unwrap();
+    }
+    *at.lock().unwrap() = Utc.with_ymd_and_hms(2026, 7, 2, 18, 0, 0).unwrap();
+    let logs = enodix_core::logging::LogFolder::new(temp.path().join("logs"));
+    let approvals = enodix_core::approvals::Approvals::in_memory();
+
+    let asks = retention::asks(&workspace, &r1, &approvals, &configs, &logs);
+    let listed: Vec<_> = asks
+        .iter()
+        .map(|ask| (ask.setting, ask.value, ask.would_delete))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("backup_keep_versions", 2, 2),
+            ("backup_keep_days", 30, 2),
+            ("log_keep_days", 7, 0)
+        ]
+    );
+    assert!(
+        asks[0]
+            .question
+            .contains("keep only 2 versions of this host's configuration; 2 versions"),
+        "{}",
+        asks[0].question
+    );
+
+    retention::approve(
+        &workspace,
+        &r1,
+        RetentionKind::BackupVersions,
+        2,
+        &approvals,
+    )
+    .unwrap();
+    retention::approve(&workspace, &r1, RetentionKind::LogDays, 3, &approvals).unwrap();
+    let left: Vec<_> = retention::asks(&workspace, &r1, &approvals, &configs, &logs)
+        .into_iter()
+        .map(|ask| ask.kind)
+        .collect();
+    assert_eq!(left, [RetentionKind::BackupDays]);
+    // r2 keeps all its versions; r1's approvals are not its own.
+    let r2: Vec<_> = retention::asks(
+        &workspace,
+        &HostId::new("Site/r2.yaml"),
+        &approvals,
+        &configs,
+        &logs,
+    )
+    .into_iter()
+    .map(|ask| ask.kind)
+    .collect();
+    assert_eq!(r2, [RetentionKind::BackupDays, RetentionKind::LogDays]);
+}
+
+/// A retention approved on one host (#357) does not reach another host
+/// that a later change of a folder gives the same value: that host asks for
+/// itself, with its own count, and its backups delete nothing meanwhile.
+#[test]
+fn a_retention_approved_on_one_host_does_not_cover_another_a_folder_reaches() {
+    let temp = TempDir::new().unwrap();
+    let workspace = workspace(
+        &temp,
+        &[
+            (
+                "Site/r1.yaml",
+                "address: 10.0.0.1\nbackup_keep_versions: 3\n".into(),
+            ),
+            ("Site/r2.yaml", "address: 10.0.0.2\n".into()),
+        ],
+    );
+    let ws = id(&workspace).to_string();
+    let (r1, r2) = (HostId::new("Site/r1.yaml"), HostId::new("Site/r2.yaml"));
+    let configs = ConfigStore::new(temp.path().join("configs"));
+    for n in 0..6 {
+        configs
+            .save(&ws, &r2, &format!("hostname r2-{n}\n"), None)
+            .unwrap();
+    }
+    let logs = enodix_core::logging::LogFolder::new(temp.path().join("logs"));
+    let approvals = enodix_core::approvals::Approvals::in_memory();
+    // r1 is near empty: nothing would go; the user allows it there.
+    let asks = retention::asks(&workspace, &r1, &approvals, &configs, &logs);
+    assert_eq!(asks[0].would_delete, 0);
+    retention::approve(
+        &workspace,
+        &r1,
+        RetentionKind::BackupVersions,
+        3,
+        &approvals,
+    )
+    .unwrap();
+    assert!(retention::asks(&workspace, &r1, &approvals, &configs, &logs).is_empty());
+
+    // A pull sets 3 on the folder: r2 now resolves to it and asks itself.
+    fs::write(
+        workspace.root().join("Site/_folder.yaml"),
+        "backup_keep_versions: 3\n",
+    )
+    .unwrap();
+    let workspace = Workspace::open(workspace.root()).unwrap();
+    let asks = retention::asks(&workspace, &r2, &approvals, &configs, &logs);
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    assert_eq!(
+        (
+            asks[0].kind,
+            asks[0].value,
+            asks[0].would_delete,
+            asks[0].held
+        ),
+        (RetentionKind::BackupVersions, 3, 3, false)
+    );
+    // Its backups delete nothing until then.
+    let allowed = approvals.allowed_retention(&ws, r2.as_str(), Retention::from_settings(3, 0));
+    assert!(allowed.keeps_everything());
+}
+
+/// A long history (#357): an approved deleting by age that would remove
+/// more than half at once is held on every pass; the host's settings ask
+/// once more with the exact count, and a yes to that count deletes them.
+#[test]
+fn a_held_deleting_by_age_is_asked_once_more_and_goes_after_the_yes() {
+    let temp = TempDir::new().unwrap();
+    let workspace = workspace(
+        &temp,
+        &[(
+            "Site/r1.yaml",
+            "address: 10.0.0.1\nbackup_keep_days: 2\n".into(),
+        )],
+    );
+    let ws = id(&workspace).to_string();
+    let r1 = HostId::new("Site/r1.yaml");
+    let at = std::sync::Arc::new(std::sync::Mutex::new(
+        Utc.with_ymd_and_hms(2026, 3, 1, 12, 0, 0).unwrap(),
+    ));
+    let configs = clocked(&temp.path().join("configs"), &at);
+    // Forty days of history, one version a day.
+    for day in 0..40 {
+        *at.lock().unwrap() =
+            Utc.with_ymd_and_hms(2026, 3, 1, 12, 0, 0).unwrap() + chrono::Duration::days(day);
+        configs
+            .save(&ws, &r1, &format!("hostname r1-{day}\n"), None)
+            .unwrap();
+    }
+    let logs = enodix_core::logging::LogFolder::new(temp.path().join("logs"));
+    let approvals = enodix_core::approvals::Approvals::in_memory();
+    retention::approve(&workspace, &r1, RetentionKind::BackupDays, 2, &approvals).unwrap();
+    let allowed = approvals.allowed_retention(&ws, r1.as_str(), Retention::from_settings(0, 2));
+    assert_eq!(allowed, Retention::from_settings(0, 2));
+
+    // Held, pass after pass.
+    for _ in 0..3 {
+        let pruned = configs.prune(&ws, &r1, allowed).unwrap();
+        assert!(pruned.removed.is_empty());
+        assert!(matches!(pruned.held, Some(PruneHeld::TooMany { .. })));
+    }
+    // Asked once more, with the exact count.
+    let asks = retention::asks(&workspace, &r1, &approvals, &configs, &logs);
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    let ask = &asks[0];
+    assert!(ask.held);
+    assert_eq!(
+        (ask.kind, ask.value, ask.would_delete),
+        (RetentionKind::BackupDays, 2, 37)
+    );
+    assert!(
+        ask.question.contains("would delete 37 versions"),
+        "{}",
+        ask.question
+    );
+
+    // A yes to another count, or another value, deletes nothing.
+    assert!(retention::delete_held(&workspace, &r1, 2, 36, &approvals, &configs).is_err());
+    assert!(retention::delete_held(&workspace, &r1, 3, 37, &approvals, &configs).is_err());
+    assert_eq!(configs.versions(&ws, &r1).unwrap().len(), 40);
+    // The yes to what was shown deletes them; the next pass holds nothing.
+    assert_eq!(
+        retention::delete_held(&workspace, &r1, 2, 37, &approvals, &configs),
+        Ok(37)
+    );
+    assert_eq!(configs.versions(&ws, &r1).unwrap().len(), 3);
+    assert_eq!(configs.prune(&ws, &r1, allowed).unwrap().held, None);
+    assert!(retention::asks(&workspace, &r1, &approvals, &configs, &logs).is_empty());
 }

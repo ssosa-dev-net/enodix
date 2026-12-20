@@ -384,6 +384,54 @@ fn a_serial_port_saved_with_its_description_is_the_port() {
 }
 
 #[test]
+fn a_serial_session_saved_with_only_a_description_has_no_port_and_is_skipped() {
+    let lines = [
+        "unplugged=#131#8%-2%9600%3%0%0%1%2%(USB Serial Port)#MobaFont%10#0# #-1\n".to_string(),
+        "refused=#131#8%-2%9600%3%0%0%1%2%C:\\Windows\\x#MobaFont%10#0# #-1\n".to_string(),
+    ];
+    let moba = parse(&lines);
+    let unplugged = session(&moba, "unplugged");
+    assert_eq!(unplugged.address, "");
+    assert_eq!(unplugged.settings.serial.port, None);
+    assert_eq!(
+        unplugged.unsupported.as_deref(),
+        Some("the session has no serial port")
+    );
+    let refused = session(&moba, "refused");
+    assert_eq!(refused.settings.serial.port, None);
+    assert!(
+        refused
+            .unsupported
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not usable")),
+        "{:?}",
+        refused.unsupported
+    );
+    // Neither becomes a host: both are skipped with their reason.
+    let (_temp, _root, workspace) = workspace();
+    let preview = SessionImport {
+        sessions: moba.sessions.clone(),
+        target: String::new(),
+        profiles: Vec::new(),
+        existing_profiles: Vec::new(),
+    }
+    .preview(&workspace)
+    .unwrap();
+    assert_eq!(outcome(&preview, "unplugged"), "skip");
+    assert_eq!(outcome(&preview, "refused"), "skip");
+    let unplugged = preview
+        .hosts
+        .iter()
+        .find(|host| host.name == "unplugged")
+        .unwrap();
+    assert!(
+        matches!(&unplugged.outcome, PreviewOutcome::Skip { reason } if reason == "the session has no serial port"),
+        "{:?}",
+        unplugged.outcome
+    );
+}
+
+#[test]
 fn a_gateway_is_matched_with_its_username() {
     let moba = parse(&[
         ssh_line("bastion", "gw.example.net", "netops", None),

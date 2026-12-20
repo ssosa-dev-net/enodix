@@ -29,6 +29,12 @@
     ["Checksum command", "checksumCommand"],
     ["Checksum", "checksumAlgorithm"],
     ["File folder", "fileFolder"],
+    // Only adds to what the app always guards (#120).
+    ["Guarded commands (added)", "guardedCommands"],
+    ["Username question", "usernamePrompt"],
+    ["Password question", "passwordPrompt"],
+    ["Logout command", "logoutCommand"],
+    ["Secret patterns", "secretPatterns"],
   ];
 
   const definition = $derived(platform.definition);

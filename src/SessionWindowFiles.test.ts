@@ -1,0 +1,221 @@
+// A Files tab in a session window (#167): it shows beside the sessions with
+// its own connection, tells the shell what closing it would lose, asks
+// before closing the tab or the window, and a window with only Files tabs
+// closes with a question of its own.
+
+import { flushSync, mount, unmount } from "svelte";
+import type { Channel } from "@tauri-apps/api/core";
+import { afterEach, beforeEach, expect, test } from "vitest";
+import SessionWindow from "./SessionWindow.svelte";
+import { setActiveTransfers, setUnsavedEdit } from "./lib/fileTransfers.svelte";
+import type { Layout } from "./lib/layout";
+import { profiles } from "./lib/profiles.svelte";
+import type { BrowserEvent } from "./lib/files";
+import { fakeShell, settle, type FakeShell } from "./test/shell";
+
+// jsdom lays nothing out: the shown tab scrolls into view as a no-op.
+Element.prototype.scrollIntoView = () => {};
+
+let shell: FakeShell;
+let shown: ReturnType<typeof mount> | null = null;
+let opened: Channel<BrowserEvent>[];
+
+/** A layout of one pane holding a Files tab for each of `tabs` (`r<tab>`). */
+function layout(revision = 1, tabs = [1]): Layout {
+  return {
+    root: { kind: "pane", id: 1, tabs, active: tabs[0] ?? null },
+    activePane: 1,
+    group: [],
+    groupSize: 0,
+    groupRevision: 0,
+    kinds: Object.fromEntries(
+      tabs.map((tab) => [
+        String(tab),
+        { kind: "view", view: "files", subject: `r${tab}` },
+      ]),
+    ),
+    labels: {},
+    revision,
+  } as Layout;
+}
+
+/** The workspace the app has open, with the hosts the tabs name. */
+const WORKSPACE = {
+  revision: 1,
+  root: "/ws",
+  tree: {
+    name: "Lab",
+    path: "",
+    folders: [],
+    hosts: [
+      { id: "r1", name: "r1" },
+      { id: "r2", name: "r2" },
+    ],
+  },
+  host_safety: {},
+  host_roles: {},
+  reconnecting_hosts: [],
+};
+
+beforeEach(() => {
+  shell = fakeShell("session-1");
+  opened = [];
+  shell.answer("app_name", () => "enodix");
+  shell.answer("session_window_take", () => ({
+    sessions: [],
+    layout: layout(),
+  }));
+  shell.answer("workspace_current", () => WORKSPACE);
+  shell.answer("files_open", (args) => {
+    opened.push(args.onEvent as Channel<BrowserEvent>);
+    return opened.length;
+  });
+  shell.answer("host_login", () => ({
+    kind: "profile",
+    profile: "lab",
+    username: "admin",
+  }));
+  profiles.vault = "unlocked";
+});
+
+afterEach(() => {
+  if (shown) unmount(shown);
+  shown = null;
+  setActiveTransfers("r1", 0);
+  setUnsavedEdit("r1", false);
+  profiles.vault = null;
+});
+
+async function show() {
+  shown = mount(SessionWindow, { target: document.body });
+  await settle();
+  // The Files tab shows once the workspace it needs is read (the palette
+  // and a Files tab open read it afresh).
+  flushSync();
+}
+
+async function closeRequested() {
+  await shell.emit("tauri://close-requested", null);
+  await settle();
+  flushSync();
+}
+
+const slot = () =>
+  document.body.querySelector<HTMLElement>("[data-view-slot=files]");
+const question = () =>
+  document.body.querySelector<HTMLElement>("[data-confirm-close-window]");
+
+test("a Files tab shows in the window with its host's name", async () => {
+  await show();
+
+  expect(slot()).not.toBeNull();
+  const tab = document.body.querySelector("[data-tab-view=files]");
+  expect(tab?.textContent).toContain("Files");
+});
+
+test("each Files tab tells the shell what closing it would lose", async () => {
+  await show();
+  shell.calls.length = 0;
+
+  setActiveTransfers("r1", 2);
+  await settle();
+  setUnsavedEdit("r1", true);
+  await settle();
+
+  expect(shell.called("files_activity").map((call) => call.args)).toEqual([
+    { tab: 1, transfers: 2, unsaved: false },
+    { tab: 1, transfers: 2, unsaved: true },
+  ]);
+});
+
+test("closing the window with nothing to lose closes it at once", async () => {
+  await show();
+
+  await closeRequested();
+
+  expect(question()).toBeNull();
+  expect(shell.called("session_window_close")).toHaveLength(1);
+});
+
+test("closing the window asks about transfers and unsaved text, and Cancel keeps it", async () => {
+  await show();
+  setActiveTransfers("r1", 2);
+  setUnsavedEdit("r1", true);
+  await settle();
+
+  await closeRequested();
+
+  const asked = question()!;
+  expect(asked.dataset.closeWindowTransfers).toBe("2");
+  expect(asked.dataset.closeWindowEdits).toBe("1");
+  expect(asked.textContent).toContain("2 transfers");
+  expect(asked.textContent).toContain("unsaved changes");
+  // Only Files tabs to ask about: nothing to dock back.
+  expect(asked.querySelector("[data-close-window=dock]")).toBeNull();
+  expect(document.activeElement).toBe(
+    asked.querySelector("[data-close-window=cancel]"),
+  );
+  asked.querySelector<HTMLButtonElement>("[data-close-window=cancel]")!.click();
+  await settle();
+  flushSync();
+  expect(question()).toBeNull();
+  expect(shell.called("session_window_close")).toHaveLength(0);
+});
+
+test("Close in that question closes the window", async () => {
+  await show();
+  setActiveTransfers("r1", 1);
+  await settle();
+  await closeRequested();
+
+  question()!
+    .querySelector<HTMLButtonElement>("[data-close-window=close]")!
+    .click();
+  await settle();
+
+  expect(shell.called("session_window_close")).toHaveLength(1);
+});
+
+test("closing a Files tab with transfers running asks first, over its pane", async () => {
+  shell.answer("session_window_take", () => ({
+    sessions: [],
+    layout: layout(1, [1, 2]),
+  }));
+  shell.answer("layout_edit", () => ({
+    layout: layout(2, [2]),
+    created: null,
+  }));
+  await show();
+  setActiveTransfers("r1", 1);
+  await settle();
+
+  document.body
+    .querySelector<HTMLButtonElement>("[data-tab='1'] [data-tab-close]")!
+    .click();
+  await settle();
+  flushSync();
+
+  const asked = document.body.querySelector<HTMLElement>(
+    "[data-confirm-close][data-confirm-transfers]",
+  );
+  expect(asked?.dataset.confirmTransfers).toBe("1");
+  expect(shell.called("layout_edit")).toHaveLength(0);
+
+  asked!.querySelector<HTMLButtonElement>("[data-confirm=close]")!.click();
+  await settle();
+
+  expect(shell.called("layout_edit").map((call) => call.args.edit)).toEqual([
+    { kind: "closeTab", tab: 1 },
+  ]);
+});
+
+test("closing the only tab, a Files tab, closes the window", async () => {
+  await show();
+
+  document.body
+    .querySelector<HTMLButtonElement>("[data-tab='1'] [data-tab-close]")!
+    .click();
+  await settle();
+
+  expect(shell.called("session_window_close")).toHaveLength(1);
+});

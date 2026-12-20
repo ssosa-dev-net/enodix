@@ -18,6 +18,9 @@
 //! | `hex <x>`   | prints the bytes of `x` as received, in hex              |
 //! | `binary`    | prints the bytes `A`, `0xFF`, `B` and a new line         |
 //! | `flood`     | prints [`FLOOD_LINE`] without end until Ctrl+C           |
+//! | `pause <ms>` | prints nothing for `<ms>` milliseconds, then the prompt |
+//! | `terminal length 0` | prints nothing (paging off, for jobs, #134)      |
+//! | `show running-config` | prints [`TELNET_CONFIG`] (for config backups, #134) |
 //! | `exit`      | closes the connection                                    |
 //! | other       | prints [`UNKNOWN_COMMAND`] and the line as received      |
 //!
@@ -29,25 +32,43 @@
 //! reading stops a flood once the TCP buffers fill, as on a real device.
 //!
 //! Login takes [`USERNAME`] and [`PASSWORD`]; anything else prints
-//! [`LOGIN_INCORRECT`] and asks again. The password is never echoed.
+//! [`LOGIN_INCORRECT`] and asks again. The password is never echoed. Each
+//! attempt is kept ([`TestTelnetServer::logins`]), and the banner before
+//! the first question can be given ([`TestTelnetServer::start_with_banner`]),
+//! in pieces sent a moment apart, as a slow device writes it (#131).
+//!
+//! [`TestTelnetServer::start_tls`] serves the same device over TLS (#133),
+//! with a certificate from [`super::tls`]; it counts the handshakes that
+//! finished ([`TestTelnetServer::handshakes`]): a client that refused the
+//! certificate never finishes one.
 
 use enodix_core::session::{TelnetTarget, TerminalType, DEFAULT_CONNECT_TIMEOUT};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::OwnedWriteHalf;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+use tokio_rustls::TlsAcceptor;
 
 use super::{CTRL_C, FLOOD_LINE, INTERRUPTED, PASSWORD, USERNAME};
 
 pub const TELNET_PROMPT: &[u8] = b"test-telnet> ";
+/// The prompt once `enable` was answered with [`ENABLE_SECRET`].
+pub const TELNET_PRIVILEGED_PROMPT: &[u8] = b"test-telnet# ";
+/// The secret the device's `enable` asks for (#131).
+pub const ENABLE_SECRET: &str = "staple battery";
+/// What the device says to a wrong enable secret, before its prompt.
+pub const ENABLE_DENIED: &[u8] = b"\r\n% Access denied\r\n";
 pub const USERNAME_PROMPT: &[u8] = b"Username: ";
 pub const PASSWORD_PROMPT: &[u8] = b"Password: ";
 pub const BANNER: &[u8] = b"Test telnet device\r\n\r\n";
 pub const LOGIN_INCORRECT: &[u8] = b"\r\n% Login invalid\r\n\r\n";
 pub const UNKNOWN_COMMAND: &[u8] = b"% Unknown command: ";
+/// What `show running-config` prints (#134), lines ending in CR LF.
+pub const TELNET_CONFIG: &str =
+    "hostname test-telnet\r\n!\r\ninterface Ethernet1\r\n description uplink\r\n!\r\nend\r\n";
 
 const IAC: u8 = 255;
 const DONT: u8 = 254;
@@ -78,13 +99,28 @@ pub enum EchoMode {
     /// only while asking for the password, echoing nothing then, so the
     /// client stops its own echo: as old line-mode devices do.
     Line,
+    /// Like [`Self::Remote`], but echoes the password and the enable secret
+    /// too, as a badly behaved device does (#134).
+    Careless,
 }
+
+/// The pause between the pieces of a banner given in pieces.
+pub const BANNER_PAUSE: Duration = Duration::from_millis(60);
+
+/// A login attempt: the username and password the device received.
+pub type Login = (String, String);
+
+/// What the device received for a password, a login's or `enable`'s.
+pub type Secrets = Arc<Mutex<Vec<String>>>;
 
 pub struct TestTelnetServer {
     port: u16,
     task: tokio::task::JoinHandle<()>,
     probes: Arc<AtomicUsize>,
     nops: Arc<AtomicUsize>,
+    logins: Arc<Mutex<Vec<Login>>>,
+    enables: Secrets,
+    handshakes: Arc<AtomicUsize>,
 }
 
 impl TestTelnetServer {
@@ -110,18 +146,90 @@ impl TestTelnetServer {
         Self::start_listening(port, mode, true).await
     }
 
+    /// A server whose device shows `banner` before its first question, in
+    /// the pieces given, [`BANNER_PAUSE`] apart.
+    pub async fn start_with_banner(mode: EchoMode, banner: &[&[u8]]) -> Self {
+        let banner = banner.iter().map(|piece| piece.to_vec()).collect();
+        Self::start_with_script(0, mode, true, banner).await
+    }
+
     /// `asks`: the device asks for the window size and terminal type.
     async fn start_listening(port: u16, mode: EchoMode, asks: bool) -> Self {
+        Self::start_with_script(port, mode, asks, vec![BANNER.to_vec()]).await
+    }
+
+    /// The device over TLS (#133) on a free loopback port, presenting what
+    /// `tls` was made with ([`super::tls::Identity::acceptor`]).
+    pub async fn start_tls(tls: TlsAcceptor) -> Self {
+        Self::start_tls_on(0, tls).await
+    }
+
+    /// The same on the given loopback port (0 picks a free one).
+    pub async fn start_tls_on(port: u16, tls: TlsAcceptor) -> Self {
+        Self::start_serving(
+            port,
+            EchoMode::Remote,
+            true,
+            vec![BANNER.to_vec()],
+            Some(tls),
+        )
+        .await
+    }
+
+    async fn start_with_script(
+        port: u16,
+        mode: EchoMode,
+        asks: bool,
+        banner: Vec<Vec<u8>>,
+    ) -> Self {
+        Self::start_serving(port, mode, asks, banner, None).await
+    }
+
+    async fn start_serving(
+        port: u16,
+        mode: EchoMode,
+        asks: bool,
+        banner: Vec<Vec<u8>>,
+        tls: Option<TlsAcceptor>,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let probes = Arc::<AtomicUsize>::default();
         let counted = probes.clone();
         let nops = Arc::<AtomicUsize>::default();
         let nopped = nops.clone();
+        let logins = Arc::<Mutex<Vec<Login>>>::default();
+        let tried = logins.clone();
+        let enables = Secrets::default();
+        let enabled = enables.clone();
+        let banner = Arc::new(banner);
+        let handshakes = Arc::<AtomicUsize>::default();
+        let shaken = handshakes.clone();
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let _ = socket.set_nodelay(true);
-                tokio::spawn(serve(socket, mode, asks, counted.clone(), nopped.clone()));
+                let counters = Counters {
+                    probes: counted.clone(),
+                    nops: nopped.clone(),
+                    logins: tried.clone(),
+                    enables: enabled.clone(),
+                };
+                let banner = banner.clone();
+                match tls.clone() {
+                    None => {
+                        tokio::spawn(serve(socket, mode, asks, banner, counters));
+                    }
+                    Some(tls) => {
+                        let shaken = shaken.clone();
+                        tokio::spawn(async move {
+                            // A client that refuses the certificate ends it.
+                            if let Ok(stream) = tls.accept(socket).await {
+                                shaken.fetch_add(1, Ordering::SeqCst);
+                                serve(stream, mode, asks, banner, counters).await;
+                            }
+                        });
+                    }
+                }
             }
         });
         Self {
@@ -129,7 +237,26 @@ impl TestTelnetServer {
             task,
             probes,
             nops,
+            logins,
+            enables,
+            handshakes,
         }
+    }
+
+    /// How many TLS handshakes finished, over every connection (#133).
+    pub fn handshakes(&self) -> usize {
+        self.handshakes.load(Ordering::SeqCst)
+    }
+
+    /// Every login attempt, on every connection, in order.
+    pub fn logins(&self) -> Vec<Login> {
+        self.logins.lock().unwrap().clone()
+    }
+
+    /// Every answer to the `enable` command's password question, on every
+    /// connection, in order.
+    pub fn enables(&self) -> Vec<String> {
+        self.enables.lock().unwrap().clone()
     }
 
     /// How many timing marks (`DO TIMING-MARK`) it has answered, on every
@@ -150,12 +277,15 @@ impl TestTelnetServer {
     /// A target for this server.
     pub fn target(&self) -> TelnetTarget {
         TelnetTarget {
+            line: Default::default(),
             anti_idle: None,
             host: "127.0.0.1".into(),
             port: self.port,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             jump_hosts: Vec::new(),
             terminal_type: TerminalType::default(),
+            tls: None,
+            proxy: None,
         }
     }
 }
@@ -172,6 +302,8 @@ enum Stage {
     Username,
     Password,
     Shell,
+    /// `enable` asked for its secret.
+    Enable,
 }
 
 /// The parser's position in the client's byte stream.
@@ -210,16 +342,36 @@ struct Device {
     probes: Arc<AtomicUsize>,
     /// `IAC NOP` received.
     nops: Arc<AtomicUsize>,
+    /// Login attempts.
+    logins: Arc<Mutex<Vec<Login>>>,
+    /// Answers to `enable`.
+    enables: Secrets,
+    /// `enable` was answered with [`ENABLE_SECRET`].
+    privileged: bool,
+}
+
+/// What the server counts over its connections.
+struct Counters {
+    probes: Arc<AtomicUsize>,
+    nops: Arc<AtomicUsize>,
+    logins: Arc<Mutex<Vec<Login>>>,
+    enables: Secrets,
 }
 
 async fn serve(
-    socket: TcpStream,
+    socket: impl AsyncRead + AsyncWrite + Send + 'static,
     mode: EchoMode,
     asks: bool,
-    probes: Arc<AtomicUsize>,
-    nops: Arc<AtomicUsize>,
+    banner: Arc<Vec<Vec<u8>>>,
+    counters: Counters,
 ) {
-    let (mut reader, writer) = socket.into_split();
+    let Counters {
+        probes,
+        nops,
+        logins,
+        enables,
+    } = counters;
+    let (mut reader, writer) = tokio::io::split(socket);
     // Bounded, so that a flood waits for the client like a real device.
     let (output, queued) = mpsc::channel(4);
     tokio::spawn(write_out(writer, queued));
@@ -230,7 +382,7 @@ async fn serve(
         stage: Stage::Username,
         line: Vec::new(),
         username: Vec::new(),
-        echoing: mode == EchoMode::Remote,
+        echoing: mode != EchoMode::Line,
         cols: 0,
         rows: 0,
         terminal_type: String::new(),
@@ -240,6 +392,9 @@ async fn serve(
         asks,
         probes,
         nops,
+        logins,
+        enables,
+        privileged: false,
     };
     let mut greeting = if asks {
         vec![IAC, DO, TTYPE, IAC, DO, NAWS]
@@ -247,13 +402,26 @@ async fn serve(
         Vec::new()
     };
     greeting.extend_from_slice(&[IAC, WILL, SGA]);
-    if mode == EchoMode::Remote {
+    if mode != EchoMode::Line {
         greeting.extend_from_slice(&[IAC, WILL, ECHO]);
     }
-    greeting.extend_from_slice(BANNER);
-    greeting.extend_from_slice(USERNAME_PROMPT);
-    if device.send(greeting).await.is_err() {
-        return;
+    // The first piece goes with the negotiation, the question with the
+    // last piece.
+    let mut pieces: Vec<Vec<u8>> = banner.iter().cloned().collect();
+    if pieces.is_empty() {
+        pieces.push(Vec::new());
+    }
+    pieces[0].splice(0..0, greeting);
+    if let Some(last) = pieces.last_mut() {
+        last.extend_from_slice(USERNAME_PROMPT);
+    }
+    for (at, piece) in pieces.into_iter().enumerate() {
+        if at > 0 {
+            tokio::time::sleep(BANNER_PAUSE).await;
+        }
+        if device.send(piece).await.is_err() {
+            return;
+        }
     }
     let mut buffer = vec![0; 4096];
     loop {
@@ -271,7 +439,7 @@ async fn serve(
     }
 }
 
-async fn write_out(mut writer: OwnedWriteHalf, mut queued: mpsc::Receiver<Vec<u8>>) {
+async fn write_out(mut writer: impl AsyncWrite + Unpin, mut queued: mpsc::Receiver<Vec<u8>>) {
     while let Some(bytes) = queued.recv().await {
         if writer.write_all(&bytes).await.is_err() {
             return;
@@ -425,7 +593,7 @@ impl Device {
             return Ok(true);
         }
         self.line.push(byte);
-        if self.echoing && self.stage != Stage::Password {
+        if self.echoing && (!self.secret() || self.mode == EchoMode::Careless) {
             self.send(escape(&[byte])).await?;
         }
         Ok(true)
@@ -436,7 +604,7 @@ impl Device {
             return Ok(true);
         }
         let line = std::mem::take(&mut self.line);
-        if self.echoing && self.stage != Stage::Password {
+        if self.echoing && (!self.secret() || self.mode == EchoMode::Careless) {
             self.send(b"\r\n".to_vec()).await?;
         }
         match self.stage {
@@ -458,6 +626,10 @@ impl Device {
                     reply.extend_from_slice(&[IAC, WONT, ECHO]);
                     self.echoing = false;
                 }
+                self.logins.lock().unwrap().push((
+                    String::from_utf8_lossy(&self.username).into_owned(),
+                    String::from_utf8_lossy(&line).into_owned(),
+                ));
                 let accepted = self.username == USERNAME.as_bytes() && line == PASSWORD.as_bytes();
                 if accepted {
                     reply.extend_from_slice(b"\r\n");
@@ -470,9 +642,51 @@ impl Device {
                 }
                 self.send(reply).await?;
             }
+            Stage::Enable => {
+                let mut reply = Vec::new();
+                if self.mode == EchoMode::Line {
+                    reply.extend_from_slice(&[IAC, WONT, ECHO]);
+                    self.echoing = false;
+                }
+                let secret = String::from_utf8_lossy(&line).into_owned();
+                self.privileged = secret == ENABLE_SECRET;
+                self.enables.lock().unwrap().push(secret);
+                reply.extend_from_slice(if self.privileged {
+                    b"\r\n"
+                } else {
+                    ENABLE_DENIED
+                });
+                reply.extend_from_slice(self.prompt());
+                self.stage = Stage::Shell;
+                self.send(reply).await?;
+            }
+            Stage::Shell if line == b"enable" && !self.privileged => {
+                let mut ask = Vec::new();
+                if self.mode == EchoMode::Line {
+                    ask.extend_from_slice(&[IAC, WILL, ECHO]);
+                    self.echoing = true;
+                }
+                ask.extend_from_slice(PASSWORD_PROMPT);
+                self.stage = Stage::Enable;
+                self.send(ask).await?;
+            }
             Stage::Shell => return self.run(&line).await,
         }
         Ok(true)
+    }
+
+    /// Whether the device is reading a secret (not echoed).
+    fn secret(&self) -> bool {
+        matches!(self.stage, Stage::Password | Stage::Enable)
+    }
+
+    /// The prompt: privileged once `enable` was answered.
+    fn prompt(&self) -> &'static [u8] {
+        if self.privileged {
+            TELNET_PRIVILEGED_PROMPT
+        } else {
+            TELNET_PROMPT
+        }
     }
 
     /// Runs a shell command; `false` closes the connection.
@@ -501,14 +715,30 @@ impl Device {
                 self.flood = Some(start_flood(self.output.clone()));
                 return Ok(true);
             }
+            pause if pause.starts_with(b"pause ") => {
+                tokio::time::sleep(pause_of(&String::from_utf8_lossy(pause))).await;
+                Vec::new()
+            }
+            b"terminal length 0" => Vec::new(),
+            b"show running-config" => TELNET_CONFIG.as_bytes().to_vec(),
             b"exit" => return Ok(false),
             b"" => Vec::new(),
             other => escape(&[UNKNOWN_COMMAND, other, b"\r\n"].concat()),
         };
-        reply.extend_from_slice(TELNET_PROMPT);
+        reply.extend_from_slice(self.prompt());
         self.send(reply).await?;
         Ok(true)
     }
+}
+
+/// How long `pause <ms>` pauses.
+pub fn pause_of(line: &str) -> Duration {
+    let ms = line
+        .trim()
+        .strip_prefix("pause ")
+        .and_then(|ms| ms.trim().parse().ok())
+        .unwrap_or(0);
+    Duration::from_millis(ms)
 }
 
 /// Sends [`FLOOD_LINE`] until the returned sender is dropped, then the

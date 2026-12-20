@@ -1,29 +1,39 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import {
     baseName,
     MODEM_PROTOCOLS,
     pickFilesToSend,
     pickReceiveTarget,
+    RECEIVE_LIMITS,
+    sendsNames,
     type ModemProtocol,
     type TransferAction,
   } from "./modem";
+  import { sizeText } from "./files";
 
   interface Props {
     direction: "send" | "receive";
     /** The session's name, such as its host's. */
     target: string;
+    /** The protocols the session speaks (ZMODEM alone over SSH). */
+    protocols: ModemProtocol[];
+    /** The one chosen first (ZMODEM when the device offered it). */
+    initial: ModemProtocol;
     /** Starts the transfer; resolves to why it could not, or null. */
     onstart: (
       protocol: ModemProtocol,
       action: TransferAction,
+      resume: boolean,
     ) => Promise<string | null>;
     oncancel: () => void;
   }
 
-  let { direction, target, onstart, oncancel }: Props = $props();
+  let { direction, target, protocols, initial, onstart, oncancel }: Props =
+    $props();
 
-  let protocol = $state<ModemProtocol>("xmodem1k");
+  let protocol = $state<ModemProtocol>(untrack(() => initial));
+  let resume = $state(false);
   let files = $state<string[]>([]);
   let receiveTo = $state<string | null>(null);
   let problem = $state<string | null>(null);
@@ -33,7 +43,7 @@
   const sending = $derived(direction === "send");
   const ready = $derived(
     sending
-      ? files.length === 1 || (files.length > 1 && protocol === "ymodem")
+      ? files.length === 1 || (files.length > 1 && sendsNames(protocol))
       : receiveTo !== null,
   );
 
@@ -42,13 +52,13 @@
   function changeProtocol() {
     // A file name chosen for XMODEM is no folder for YMODEM, and back.
     receiveTo = null;
-    if (protocol !== "ymodem" && files.length > 1) files = files.slice(0, 1);
+    if (!sendsNames(protocol) && files.length > 1) files = files.slice(0, 1);
   }
 
   async function choose() {
     problem = null;
     if (sending) {
-      const picked = await pickFilesToSend(protocol === "ymodem");
+      const picked = await pickFilesToSend(sendsNames(protocol));
       if (picked.length > 0) files = picked;
     } else {
       receiveTo = (await pickReceiveTarget(protocol)) ?? receiveTo;
@@ -61,7 +71,11 @@
     const action: TransferAction = sending
       ? { kind: "send", path: files }
       : { kind: "receive", path: receiveTo ?? "" };
-    problem = await onstart(protocol, action);
+    problem = await onstart(
+      protocol,
+      action,
+      protocol === "zmodem" && !sending && resume,
+    );
     starting = false;
   }
 
@@ -101,7 +115,7 @@
         onchange={changeProtocol}
         data-modem-protocol
       >
-        {#each MODEM_PROTOCOLS as choice (choice.id)}
+        {#each MODEM_PROTOCOLS.filter( (choice) => protocols.includes(choice.id) ) as choice (choice.id)}
           <option value={choice.id}>{choice.name}</option>
         {/each}
       </select>
@@ -112,10 +126,10 @@
     <div class="field">
       <span
         >{sending
-          ? protocol === "ymodem"
+          ? sendsNames(protocol)
             ? "Files"
             : "File"
-          : protocol === "ymodem"
+          : sendsNames(protocol)
             ? "Into the folder"
             : "Save as"}</span
       >
@@ -133,8 +147,27 @@
         >
       </div>
     </div>
+    {#if protocol === "zmodem" && !sending}
+      <label class="check">
+        <input type="checkbox" bind:checked={resume} data-modem-resume />
+        <span
+          >Keep a file cut short, and go on with it the next time it is sent</span
+        >
+      </label>
+    {/if}
     <p class="muted">
-      {#if sending}
+      {#if protocol === "zmodem"}
+        Run <code>{sending ? "rz" : "sz"}</code> on the device first, then Start
+        here. Its file names never leave the folder nor replace a file in it.
+        {#if !sending}
+          <span data-modem-limits
+            >It takes up to {RECEIVE_LIMITS.files} files and {sizeText(
+              RECEIVE_LIMITS.bytes,
+            )}, then asks before more; a file the disk has no room for is
+            skipped.</span
+          >
+        {/if}
+      {:else if sending}
         Start the device's receive first (for example <code>xmodem</code> or
         <code>copy xmodem: flash:</code> in ROMMON), then Start here.
       {:else}
@@ -204,6 +237,13 @@
     overflow-wrap: anywhere;
     font-family: var(--font-mono);
     font-size: var(--text-xs);
+  }
+
+  .check {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--text-sm);
   }
 
   .muted {

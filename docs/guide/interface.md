@@ -66,7 +66,7 @@ it, and the terminals in tabs and split panes.
   follows the selection and goes back to the tree with "Back to the tree"
   or Escape. It shows one item only: it closes when several hosts are
   selected. A host shows as a summary that fits the sheet without
-  scrolling: name, environment, address, jump host, Connect (and the
+  scrolling: name, environment, address, jump host and proxy, Connect (and the
   other protocols), the Open, Run and More menus, a short list (vendor,
   model, site, platform, credential profile) and Edit host (Ctrl+Shift+E),
   which opens the host editor tab with every field.
@@ -77,8 +77,8 @@ it, and the terminals in tabs and split panes.
   Hosts view says how many are selected, with a button to clear them;
   Escape in the tree clears them too. The context menu on one of them
   offers Connect (a tab for each host; more than 5 ask first, production
-  hosts ask again), the jobs (Run snippet…, Run script…, Send file…, Back
-  up configs, Fill in from devices), each on exactly those hosts, and
+  hosts ask again), the jobs (Run snippet…, Run script…, Send file…, Fetch
+  file…, Back up configs, Fill in from devices), each on exactly those hosts, and
   Edit setting… (one setting written to each, the files that will change
   listed first), Move to… and Delete… (which names the count). A folder's
   menu has Connect to all hosts. A plain
@@ -96,13 +96,17 @@ it, and the terminals in tabs and split panes.
 - **Terminal area**: tabs and split panes. A tab holds a session or a view.
   A session's tab can be renamed, is marked when it printed or rang while not
   shown, and a pane with several tabs has a list of them (see Sessions).
-  Each session has one header line (role, name, address, jump host,
+  Each session has one header line (role, name, address, jump host, proxy,
   protocol, markers, status) and a menu with its actions; the same menu is
   the tab's context menu. Its **Hex view** entry opens a panel below the
   terminal with the last 64 KiB the session received, from then on, as
-  offset, hex and ASCII (see [Sessions](sessions.md)). While an SSH session forwards ports, its header
+  offset, hex and ASCII (see [Sessions](sessions.md)). Its **Record…** entry
+  (main window, with a workspace open) records what you type and the
+  prompts seen; the header then shows **Recording** with **Stop**, which
+  opens the steps as a new unsaved snippet in a snippet tab, and
+  **Discard** (see [Snippets](snippets.md#record-the-steps-from-a-session)). While an SSH session forwards ports, its header
   shows **Forwarding n**; clicking it lists every open forward of every
-  session, each with **Stop** (see [Port forwards](sessions.md#port-forwards)). With back up on login, the header says **Back up?** while the backup asks its first question (a bar under the terminal names the lines it would send), **Backing up** while it runs out of sight, then **Backed up** or **Not backed up** (see [Back up on login](config-backups.md#back-up-on-login)). An empty pane offers the palette and quick
+  session, each with **Stop** (see [Port forwards](sessions.md#port-forwards)); before a remote forward (`R`) of a workspace host first opens, the session's pane asks whether to open it. With back up on login, the header says **Back up?** while the backup asks its first question (a bar under the terminal names the lines it would send), **Backing up** while it runs out of sight, then **Backed up** or **Not backed up** (see [Back up on login](config-backups.md#back-up-on-login)). A telnet or serial session that answered the device's login questions from the credential profile says **Login answered**, or **Login and enable answered** once it entered privileged mode with the profile's enable secret (see [Sessions](sessions.md)). An empty pane offers the palette and quick
   connect (SSH with a password, a key file or the agent, Telnet, serial or a local shell on your own computer; so the **+**
   button of a pane reaches a local shell too). In a narrow pane at the window's top-right, the pane's
   buttons (new connection, multi-send, split right and down, close pane)
@@ -120,7 +124,10 @@ it, and the terminals in tabs and split panes.
   its own pre-flight lists, after its own production question. A
   pre-flight that is no longer current (another workspace was opened, or
   many jobs were planned since) refuses to start and offers Plan again.
-  Pre-flight also warns of a host whose host key the app has not trusted
+  In a snippet or backup job, a host reached over telnet is marked
+  **telnet (unencrypted)** (or **raw TCP (unencrypted)**) in its
+  row; a host on a serial console names its port and whether the job logs
+  out of the console at the end. Pre-flight also warns of a host whose host key the app has not trusted
   yet, the device's or a jump host's on the way (every kind of job;
   for a script or fill-in job only hosts behind a jump host, which its
   tunnel reaches): the host stays in the list with the key named and "the
@@ -143,19 +150,48 @@ it, and the terminals in tabs and split panes.
   answer is no longer used and should be removed from the file, and that
   the app cannot remove it from the git history; the app never uses or
   shows it and leaves the file as it is.
+- **Today** (the bottom of the Jobs view) lists what was sent to devices
+  from this computer today, newest first: job runs, snippet steps and the
+  pastes you confirmed (to one session or to several), each with the time,
+  the operating system user and computer that did it, and the hosts or
+  sessions it went to. Runs also show how they came out. It lists only
+  what the app did, never the text sent: a paste shows its line count. The
+  refresh button looks again (steps and pastes are not announced). Job
+  runs write nothing to a session log; steps and pastes write a note there
+  only when the session is logged and **Log what the app did**
+  (`log_actions`) is on (see Session logs in [Sessions](sessions.md)). A
+  session log the disk had not finished writing when its session closed is
+  listed too ("Session log", with its file), as it may be missing its end.
+  The user is the account the app runs as, asked of the system; a name the
+  system did not give (taken from the environment) is marked so.
 - **Send a file to many hosts**: **Send file…** sits beside Run snippet
   and Run script (a folder's or host's details sheet, the tree's context
   menu, a saved filter's actions) and opens a job tab with a pre-flight
   list and a per-host result.
+- **Fetch a file from many hosts**: **Fetch file…** sits beside Send file…
+  in the same places and opens a job tab that asks for the path on the
+  devices and a folder on this computer, then shows a pre-flight list and a
+  per-host result; each host's file goes into a folder of its name.
 - **Send file… / Receive file…** in a connected serial session's menu move a
-  file over the console line with XMODEM or YMODEM; a bar under its terminal
-  shows the progress and has Cancel ([Sessions](sessions.md#files-over-the-console-line)).
+  file over the console line with XMODEM, YMODEM or ZMODEM, and in an SSH
+  session's with ZMODEM (telnet, raw TCP and local sessions have neither
+  entry); a bar under its terminal shows the progress and has
+  Cancel ([Sessions](sessions.md#files-over-the-console-line)). When the
+  device starts `sz` or `rz`, a bar under the terminal offers the transfer:
+  **Receive…** or **Send…**, or **Refuse** ([ZMODEM](sessions.md#zmodem)).
 - **Files tab**: an SSH host's files, titled "Files" and the host's name,
   opened from the host's details sheet, the tree's context menu, and a
-  session's menu or its tab's menu. It lives in the main window only: from
-  a session window it opens there, and the main window comes forward. It is
+  session's menu or its tab's menu. It opens in the window you asked in,
+  the main window or a session window, each Files tab with a connection of
+  its own. It is
   not offered for telnet or serial hosts, quick connections or local shells; asking
-  again shows the open tab. [Files on a device](files.md) covers both: what
+  again shows the open tab. Its toolbar holds Upload, Upload folder,
+  Synchronise… (a dialog over the tab that compares a local folder with the
+  folder shown), Download and Local pane (a folder of this computer beside
+  the device's listing, to upload from and download into). Edit on a file
+  opens it in a text editor in place of the listing; Permissions… on a row
+  shows and sets its mode; Keep file times (header, on) gives SFTP transfers their
+  source's modification time. [Files on a device](files.md) covers all of it: what
   each platform needs, transfers and the limits.
 - **Real windows**: a job run and a host's config history can open in a
   window of their own ("Open in window") and dock back. Closing the main
@@ -178,7 +214,12 @@ it, and the terminals in tabs and split panes.
   window has tabs and split panes like the main window (split right or
   down, close pane, drag tabs between panes; the tab shortcuts work on
   its own tabs), each session with its header and terminal, and the
-  status line; no rail, side views or new-tab button. Its
+  status line; no rail, side views or new-tab button, and no view tabs but
+  Files: a session's "Files" opens the host's Files tab in that window.
+  Closing the window while its Files tabs have transfers running or text
+  edited and not saved asks too (with only those to ask about, "Close this
+  window?" with Cancel and Close). Switching workspace closes the Files tabs
+  of session windows. Its
   title names the session of its active tab. Duplicate there opens the
   new session beside the original, in that window. "Dock back" (its
   menu, Ctrl+Shift+N) returns one session to a tab of the main window;
@@ -237,21 +278,44 @@ it, and the terminals in tabs and split panes.
   whichever window it is in: the view names it, and its questions appear
   over that pane, in that window, which comes forward. Details on a moved
   session's header opens the details sheet in the main window.
-- **Status line** (foot of the window): the vault's state, **Multi-send: n
+- **Status line** (foot of the window): the vault's state with **Lock**
+  or **Unlock** beside it (main window only), **Multi-send: n
   sessions, m production** while the multi-send group has members (in every
-  window; it opens the list of members with Leave and End group) and the
-  active session's size.
+  window; it opens the list of members with Leave and End group), **TFTP
+  address:port · n min** with **Stop** for as long as a TFTP server
+  listens (in every window; in the main window a click opens its panel, see
+  [Files on a device](files.md#a-tftp-server-for-devices-that-fetch-files))
+  and the active session's size.
 - **Vault card** (bottom right, among the bottom notices): when the vault
   is on but its file is gone (**Look again**, **Turn the vault off**), or
   when the vault file just unlocked is older than the one this computer
   last saw (**Use this file as it is**, **Not now**). It blocks nothing;
   Preferences, Security says the same about a missing file.
+- **Folder approval card** (bottom right, among the bottom notices): when
+  the open workspace's id was approved for its stored profiles at another
+  folder on this computer (a copy, or another workspace writing the same
+  id). **Use them here** approves this folder; **Not now** leaves its hosts
+  asking for the login. It blocks nothing.
+- **Waiting logins card** (bottom right, among the bottom notices): stored
+  logins of the open workspace that would go where they have not gone from
+  this computer (a host new here, a new address, another profile, another
+  way, TLS turned off). One line until **Review** shows them, grouped by
+  profile; open a profile's list, then **Send it to N hosts** confirms that
+  list as opened; **Not now** leaves
+  them asking, and the card comes back only for another one. It blocks
+  nothing
+  ([credentials.md](credentials.md)).
 - **Palette** (Ctrl+K): hosts, snippets (`>`), and every action that has
   no button of its own any more: each side view, fold the side view, new
-  host or folder, a new local shell, both imports, switch workspace, Preferences, platform
-  definitions, highlight rules, Python setup.
-- **Questions**: those about one terminal (host key, login questions, the
+  host or folder, a new local shell, the imports (CSV, Nornir, SSH config,
+  SecureCRT, MobaXterm, PuTTY or KiTTY), Command window, TFTP server, Lock
+  or Unlock the vault, Save layout as… and each saved layout's Open and
+  Delete, switch workspace, Preferences, platform definitions, highlight
+  rules, Python setup.
+- **Questions**: those about one terminal (host key, a telnet device's TLS certificate, login questions, the
   ticket for the log file's name,
+  a host whose address (or profile, way of logging in, TLS) changed since
+  its stored password last went there, or one new on this computer,
   paste confirmation, a snippet's variables, a snippet's steps, closing a
   live tab, joining multi-send) cover only that terminal's pane; the other panes stay usable.
   So do a Files tab's (its login, host key, names, production, upload
@@ -292,12 +356,14 @@ it, and the terminals in tabs and split panes.
   sits at the bottom of the terminal, so the banner stays readable (and
   scrollable) above it. Jobs, config backups, the backup on login and the
   Files tab never show or keep it.
-- **A paste in flight**: while a paste of several lines goes out, a bar
-  under its terminal names it (its first line), counts the lines sent and
-  says when it waits for the device's prompt (the host's `paste_wait_prompt`
-  setting), with **Stop**. Typing in the terminal stops it too, without
-  sending the key. If the prompt does not come in time the bar says after
-  which line the paste stopped, until you dismiss it. See
+- **A paste in flight**: while a paste of several lines goes out (at any
+  line delay), a bar under its terminal names it (its first line), counts
+  the lines sent and says when it waits for the device's prompt (the host's
+  `paste_wait_prompt` setting), with **Stop**. Typing in the terminal stops it too, without
+  sending the key. Stop holds back the lines the connection has not taken
+  yet; what the device already buffered still runs. If the prompt does not
+  come in time, or the app refuses a line, the bar says after which line
+  the paste ended, until you dismiss it. See
   [Sessions](sessions.md#paste-safety).
 - **Snippet steps**: while a snippet's steps run on a session, a bar under
   its terminal names the snippet, the step and what it waits for, with
@@ -309,7 +375,7 @@ it, and the terminals in tabs and split panes.
   the address for a name that does not resolve, the Port setting for a
   refused port, the username and password (and the Credentials view) for a
   refused login, the agent for an agent login; a jump host's failure
-  says it is the jump host's. A device that stops answering is named
+  says it is the jump host's, and a proxy's names the proxy. A device that stops answering is named
   with the step it stopped at: no TCP connection to the address
   and port (through which jump host, if one), connected but no SSH
   identification line, no key exchange, no answer to the login, no
@@ -359,6 +425,7 @@ it, and the terminals in tabs and split panes.
 | Ctrl+Shift+W                          | Close the tab                       |
 | Ctrl+Shift+M                          | Join or leave multi-send            |
 | Ctrl+Shift+Y                          | Open or close the command window    |
+| Ctrl+Shift+Q                          | Send the next key as it is (Ctrl+V sends ^V) |
 | Ctrl+Shift+N                          | Open the session in a window / Dock back |
 | Ctrl+= / Ctrl+- / Ctrl+0, Ctrl+scroll | Terminal font size                  |
 | Ctrl+Shift+F                          | Search the terminal's scrollback    |
@@ -375,4 +442,5 @@ connection it can make are in [Trust and privacy](../trust.md).
   Win+Z and the Win+arrow keys still work.
 - Session windows have been tried on Windows; on Linux they are built but
   not yet tried on a desktop.
-- A Files tab lives in the main window only.
+- A Files tab does not move to another window: close it and open it where
+  you want it.

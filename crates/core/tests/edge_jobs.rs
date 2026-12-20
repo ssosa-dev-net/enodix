@@ -11,7 +11,6 @@ mod support;
 use std::fs;
 use std::time::Duration;
 
-use enodix_core::credentials::CredentialProfile;
 use enodix_core::job::results::{OutputRef, RunStore};
 use enodix_core::job::{
     self, HostState, JobEvent, JobOptions, JobStep, JobTarget, SkipReason, HIDDEN_SECRET,
@@ -112,18 +111,14 @@ async fn hosts_failing_in_every_way_at_once_each_end_with_their_own_reason() {
         ("endless.yaml", at_device(&command("flood"))),
         ("unknown-command.yaml", at_device(&command("frobnicate"))),
     ]);
-    lab.put(CredentialProfile {
-        auth: enodix_core::credentials::ProfileAuth::Password {
+    lab.put(profile("wrong", USERNAME).with_auth(
+        enodix_core::credentials::ProfileAuth::Password {
             password: "not the password".into(),
         },
-        ..profile("wrong", USERNAME)
-    });
+    ));
     lab.put(profile("otp", OTP_USERNAME));
     lab.put(profile("stalled", STALLING_USERNAME));
-    lab.put(CredentialProfile {
-        enable_secret: Some("not the secret".into()),
-        ..profile("wrong-enable", USERNAME)
-    });
+    lab.put(profile("wrong-enable", USERNAME).with_enable_secret("not the secret"));
     lab.reload();
 
     // Every server but `unknown` is trusted; `changed` with another's key.
@@ -775,10 +770,7 @@ async fn the_privileged_prompt_counts_after_the_longer_settle() {
             host(&device, "eos", "credential_profile: enable\n"),
         ),
     ]);
-    lab.put(CredentialProfile {
-        enable_secret: Some(ENABLE_SECRET.into()),
-        ..profile("enable", USERNAME)
-    });
+    lab.put(profile("enable", USERNAME).with_enable_secret(ENABLE_SECRET));
     let plan = lab.plan(&folder(""), &snippet("Show"));
     let ran = run(&support::manager(), plan, JobOptions::default(), WAIT * 3).await;
     let r1 = ran.result("r1.yaml");
@@ -1017,10 +1009,7 @@ async fn the_enable_secret_and_the_password_are_never_shown() {
             host(&device, "eos", "credential_profile: enable\n"),
         ),
     ]);
-    lab.put(CredentialProfile {
-        enable_secret: Some(ENABLE_SECRET.into()),
-        ..profile("enable", USERNAME)
-    });
+    lab.put(profile("enable", USERNAME).with_enable_secret(ENABLE_SECRET));
     let plan = lab.plan(&folder(""), &snippet("Show"));
     let shown = serde_json::to_string(&plan).unwrap() + &format!("{plan:?}");
     for secret in [ENABLE_SECRET, PASSWORD] {
@@ -1073,10 +1062,7 @@ async fn text_equal_to_the_enable_secret_shown_later_is_kept_as_it_is() {
             host(&device, "eos", "credential_profile: enable\n"),
         ),
     ]);
-    lab.put(CredentialProfile {
-        enable_secret: Some(ENABLE_SECRET.into()),
-        ..profile("enable", USERNAME)
-    });
+    lab.put(profile("enable", USERNAME).with_enable_secret(ENABLE_SECRET));
     let plan = lab.plan(&folder(""), &snippet("Say"));
     let job = job::start(&support::manager(), plan, JobOptions::default()).unwrap();
     let ran = follow(job, WAIT * 3, |_, _| {}).await;

@@ -11,7 +11,7 @@
 //! [`VirtualDevice`]: super::serial::VirtualDevice
 
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,9 @@ pub struct Faults {
     pub damage_start: Option<u64>,
     /// Sending, drops one byte of a data block on the line.
     pub drop_byte: Option<DropByte>,
+    /// Receiving, answers every EOT with a NAK: the end of the file is
+    /// never confirmed, though every block was taken.
+    pub refuse_eot: bool,
 }
 
 /// A byte lost on the line: byte `index` of data block `block` (0 is its
@@ -136,8 +139,6 @@ impl ModemDevice {
         faults: Faults,
     ) -> tokio::task::JoinHandle<Seen> {
         let line = device.line().expect("the device has no line");
-        line.set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
         tokio::task::spawn_blocking(move || {
             let mut device = ModemDevice {
                 line,
@@ -188,10 +189,12 @@ impl ModemDevice {
                 return None;
             }
             let mut buffer = [0; 2048];
-            match self.line.read(&mut buffer) {
-                Ok(0) => return None,
-                Ok(count) => self.pending.extend(&buffer[..count]),
-                Err(error) if is_timeout(&error) => {}
+            // Never on a read timeout (`support::line`, #394).
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match super::line::read_within(&self.line, &mut buffer, wait) {
+                Ok(Some(0)) => return None,
+                Ok(Some(count)) => self.pending.extend(&buffer[..count]),
+                Ok(None) => {}
                 Err(error) => panic!("the device cannot read: {error}"),
             }
         }
@@ -281,6 +284,10 @@ impl ModemDevice {
                     }
                 }
                 match self.byte(WAIT).expect("the session stopped sending") {
+                    EOT if self.faults.refuse_eot => {
+                        eots += 1;
+                        self.write(&[NAK]);
+                    }
                     EOT if batch && eots == 0 => {
                         eots = 1;
                         self.write(&[NAK]);

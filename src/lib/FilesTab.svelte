@@ -15,32 +15,58 @@
   // is open. A device without SFTP gets a form that sends and fetches by
   // path over SCP. The connection and the transfers end with the tab.
   //
+  // The Local pane (#167) shows a folder of this computer beside the device's:
+  // its ticked files upload into the device's folder, and Download puts the
+  // device's selection into the pane's folder; both ask what the tab's own
+  // transfers ask.
+  //
+  // Edit (#167) on a file opens it in a text editor in place of the panes
+  // (`FileEditor`), and over SCP a path typed in the fetch form does; the
+  // core reads and writes it through the transfer engine.
+  //
+  // Permissions… on an entry (#167) shows its mode and sets a new one over
+  // SFTP (`PermissionsDialog`); over SCP the tab says it cannot. Keep file
+  // times (on) gives each finished transfer its source's modification time.
+  //
   // Over SCP each transfer logs in again (#109): what that login asks (a
   // one-time code, a host key trusted once) comes as the browser's events
   // and is asked over the tab with the same components; Cancel fails that
   // transfer alone.
-  import { onDestroy, onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import ArrowDown from "@lucide/svelte/icons/arrow-down";
   import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import FolderSync from "@lucide/svelte/icons/folder-sync";
   import Download from "@lucide/svelte/icons/download";
   import FileIcon from "@lucide/svelte/icons/file";
   import Folder from "@lucide/svelte/icons/folder";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
   import Link from "@lucide/svelte/icons/link";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import PanelLeft from "@lucide/svelte/icons/panel-left";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import Upload from "@lucide/svelte/icons/upload";
+  import SyncDialog from "./SyncDialog.svelte";
   import CopyButton from "./CopyButton.svelte";
   import HostKeyCheck from "./HostKeyCheck.svelte";
   import LoginQuestions from "./LoginQuestions.svelte";
-  import { hostLogin } from "./credentials";
-  import { setActiveTransfers } from "./fileTransfers.svelte";
+  import { addressChangeText, hostLogin } from "./credentials";
+  import { setActiveTransfers, setUnsavedEdit } from "./fileTransfers.svelte";
+  import FileEditor from "./FileEditor.svelte";
+  import FreeSpace from "./FreeSpace.svelte";
+  import PermissionsDialog from "./PermissionsDialog.svelte";
+  import LocalPane from "./LocalPane.svelte";
+  import NotEnoughSpace from "./NotEnoughSpace.svelte";
   import TransferVerification from "./TransferVerification.svelte";
+  import VaultUnlockCard from "./VaultUnlockCard.svelte";
+  import { profiles } from "./profiles.svelte";
+  import { onVaultChanged } from "./vault";
   import {
     answerFiles,
     baseName,
     cancelFiles,
+    cancelFolder,
     cancelTransfer,
     checkResume,
     closeFiles,
@@ -56,26 +82,57 @@
     openFiles,
     presentFiles,
     renameFile,
+    setKeepTimes,
+    setKeepTimesScp,
+    setParallel,
+    getParallel,
+    PARALLEL_DEFAULT,
+    PARALLEL_MAX,
+    type Permissions,
     resumeTransfer,
     sendFile,
     sendFileInPlace,
+    sendFileAnyway,
+    resumeTransferAnyway,
+    folderSpace,
+    discardFolderPlan,
+    folderSummary,
+    planDownloadFolder,
+    planUploadFolder,
+    startFolder,
+    startSync,
     sizeText,
     timeText,
     uploadFiles,
     type Added,
     type BrowserEvent,
+    type FolderPlan,
+    type FolderStarted,
+    type SyncPlan,
+    type Skipped,
     type Listing,
     type RemoteEntry,
+    type Space,
     type TransferState,
     type TransferUpdate,
   } from "./files";
+  import {
+    ended as folderEnded,
+    finish as finishFolder,
+    left as folderLeft,
+    newFolderRun,
+    noteStarted,
+    noteState,
+    running as folderRunning,
+    type FolderRun,
+  } from "./folderRun";
   import { hostSafety, inventory } from "./inventory.svelte";
   import type {
     HostKeyDecision,
     HostKeyQuestion,
     LoginPrompt,
   } from "./session";
-  import { findHost } from "./workspace";
+  import { findHost, resolveSettings } from "./workspace";
 
   interface Props {
     /** The host whose files are shown. */
@@ -115,6 +172,10 @@
   let typed: { username: string; password: string } | null = null;
   /** The login being tried. */
   let trying: { username: string; password: string } | null = null;
+  /** The vault is locked (#96): a new login waits for the master password. */
+  const vaultLocked = $derived(profiles.vault === "locked");
+  /** The master password is asked, to connect again. */
+  let unlocking = $state(false);
   /** The host ids browsers were opened for (one, unless it was renamed),
    * whose transfers end with the tab. */
   const opened = new Set<string>();
@@ -124,12 +185,32 @@
   let questions = 0;
 
   let listing = $state<Listing | null>(null);
+  /** The free space of the folder shown (#167); null is unknown, undefined
+   * is not asked yet (a new folder, or the connection is lost). */
+  let space = $state<Space | null | undefined>(undefined);
   let path = $state("");
   let notice = $state<string | null>(null);
   let error = $state<string | null>(null);
   let busy = $state(false);
   /** The files of the listing chosen for Download, by name. */
   let selected = $state<string[]>([]);
+  /** The entry whose permissions are being looked at (#167). */
+  let permissioning = $state<RemoteEntry | null>(null);
+  /** Transfers keep the files' modification time (#167): on as the tab
+   * opens, and told to each browser it opens. */
+  let keepTimes = $state(true);
+  /** SCP sends the time too (`scp -p`): off unless chosen, since some
+   * devices refuse the flag. */
+  let keepTimesScp = $state(false);
+  /** How many transfers to this host run at once (#167): 1 to 8, told to
+   * each browser the tab opens. */
+  let parallel = $state(PARALLEL_DEFAULT);
+  /** What the user typed, sent to each browser the tab opens (even 3); the
+   * box shows what the core says it runs, which a device that refused an
+   * extra session may have lowered. */
+  let chosenParallel = $state<number | null>(null);
+  /** The path of the file open in the editor (#167), if one is. */
+  let editing = $state<string | null>(null);
 
   /** A name being typed: for a new folder, or a rename of `entry`. */
   let naming = $state<{ entry: RemoteEntry | null; value: string } | null>(
@@ -154,7 +235,22 @@
     run: () => void;
     /** More to say before the question's buttons. */
     detail?: string;
+    /** Asked even with nothing to replace (a folder: its counts). */
+    always?: boolean;
+    /** What a folder leaves out, and why. */
+    skipped?: Skipped[];
+    /** How many were left out in all (`skipped` holds the first few). */
+    skippedCount?: number;
+    /** A plan to drop when the answer is no. */
+    plan?: number;
   } | null>(null);
+  /** The last folder run (#165): one row for the whole folder, counted
+   * while it runs and summarised by the core when it ends. Its files are
+   * not listed one by one. */
+  let folderResult = $state<FolderRun | null>(null);
+  const FOLDER_SHOWN = 10;
+  /** Synchronise… is open (#165, part 2). */
+  let syncing = $state(false);
   let nameInput = $state<HTMLInputElement>();
   let cancelButton = $state<HTMLButtonElement>();
   let transferCancel = $state<HTMLButtonElement>();
@@ -173,12 +269,20 @@
   }
 
   let transfers = $state<Row[]>([]);
+  /** The rows by transfer id, so an update finds its row at once. */
+  const rowById = new Map<number, Row>();
   /** States that arrived before their transfer was listed. */
   const early = new Map<number, TransferState>();
   /** The folder the last download went into. */
   let downloadFolder = $state<string | null>(null);
   /** Files are being dragged over this tab. */
   let dragging = $state(false);
+  /** The local pane is shown beside the device's listing (#167), and the
+   * folder it shows: a download goes there, with no folder to pick. */
+  let localOpen = $state(false);
+  let localFolder = $state<string | null>(null);
+  /** Counted up when a transfer ends, so the local pane lists again. */
+  let localRefresh = $state(0);
 
   /** The SCP form's fields. */
   let sendLocal = $state("");
@@ -198,14 +302,26 @@
       { text: "Username", echo: true },
       { text: "Password", echo: false },
     ],
+    // The app's own question (#345).
+    device: null,
   };
 
   let unlistenDrops: (() => void) | null = null;
+  let unlistenVault: (() => void) | null = null;
   let destroyed = false;
   let ticker: ReturnType<typeof setInterval> | undefined;
 
   onMount(() => {
     void start(null);
+    // A lock drops the login typed here too, as the core drops its own.
+    void onVaultChanged((status) => {
+      if (status !== "locked") return;
+      typed = null;
+      trying = null;
+    }).then((unlisten) => {
+      if (destroyed) unlisten();
+      else unlistenVault = unlisten;
+    });
     // A transfer that moves no byte sends no state: its speed falls here.
     ticker = setInterval(() => {
       for (const row of transfers)
@@ -221,7 +337,9 @@
   onDestroy(() => {
     destroyed = true;
     clearInterval(ticker);
+    setUnsavedEdit(host, false);
     unlistenDrops?.();
+    unlistenVault?.();
     generation += 1;
     // Closes the browsers too, once a cancelled upload removed its partial
     // file over their connection.
@@ -240,17 +358,37 @@
     const counted = host;
     setActiveTransfers(
       counted,
-      transfers.filter((row) => isActive(row.state)).length,
+      transfers.filter((row) => isActive(row.state)).length +
+        (folderResult && folderRunning(folderResult)
+          ? Math.max(1, folderLeft(folderResult))
+          : 0),
     );
     // A host renamed meanwhile leaves no count behind.
     return () => setActiveTransfers(counted, 0);
   });
+
+  const RAW_FILES_REASON =
+    "This host is reached over raw TCP, and files go over SSH (SFTP or SCP): " +
+    "a raw port does not speak it. Set the host's protocol to SSH, with its SSH port, to use files.";
 
   /** Connects as the host logs in, starting in `folder` (else where the
    * host's platform puts files). A typed login is kept for reconnects. */
   async function start(folder: string | null) {
     if (typed) return open(typed, folder);
     phase = { kind: "starting" };
+    // A raw TCP port speaks neither SFTP nor SCP (#133): say so at once,
+    // rather than ask for a login that cannot be used.
+    try {
+      if (
+        (await resolveSettings({ kind: "host", id: host })).protocol.value ===
+        "raw"
+      ) {
+        phase = { kind: "failed", reason: RAW_FILES_REASON };
+        return;
+      }
+    } catch {
+      // The connection says more if the host is unusable.
+    }
     let login;
     try {
       login = await hostLogin(host, "ssh");
@@ -265,7 +403,9 @@
         why:
           login.kind === "notSetUp"
             ? `The profile ${login.profile} is not set up on this computer.`
-            : null,
+            : login.kind === "moved"
+              ? `${login.changes.map(addressChangeText).join("; ")}: its stored password is not sent to a new address from here. Type the login, or connect to it from the Hosts view to confirm the address.`
+              : null,
       };
   }
 
@@ -284,6 +424,7 @@
     hostKey = null;
     prompt = null;
     naming = null;
+    permissioning = null;
     confirming = null;
     transferQuestion = null;
     error = null;
@@ -294,8 +435,11 @@
       const id = await openFiles(host, credentials, folder, (event) => {
         if (mine === generation) onevent(event);
       });
-      if (mine === generation) browser = id;
-      else void closeFiles(id);
+      if (mine === generation) {
+        browser = id;
+        if (!keepTimes) void setKeepTimes(id, false);
+        if (keepTimesScp) void setKeepTimesScp(id, true);
+      } else void closeFiles(id);
     } catch (reason) {
       if (mine === generation)
         phase = { kind: "failed", reason: String(reason) };
@@ -312,6 +456,8 @@
         break;
       case "notice":
         notice = event.text;
+        // The device may have lowered how many run at once.
+        if (browser !== null) void readParallel(browser);
         break;
       case "connected":
         typed = trying;
@@ -352,6 +498,7 @@
         naming = null;
         confirming = null;
         transferQuestion = null;
+        space = undefined;
         phase = { kind: "lost", reason: event.reason };
         break;
       case "questionClosed":
@@ -361,18 +508,70 @@
     }
   }
 
+  /** The core's number of transfers at once, shown in the box. */
+  async function readParallel(id: number) {
+    try {
+      const now = await getParallel(id);
+      if (typeof now === "number" && browser === id) parallel = now;
+    } catch {
+      // The box keeps what it shows.
+    }
+  }
+
+  // Once a browser is connected (its protocol known): send the choice, if
+  // there is one, and show what the core runs.
+  $effect(() => {
+    const id = browser;
+    const kind = phase.kind;
+    if (id === null || (kind !== "connected" && kind !== "transferOnly"))
+      return;
+    const chosen = untrack(() => chosenParallel);
+    void (async () => {
+      if (chosen !== null) {
+        try {
+          await setParallel(id, chosen);
+        } catch {
+          // The core keeps its own number.
+        }
+      }
+      await readParallel(id);
+    })();
+  });
+
   function show(next: Listing) {
     if (next.folder !== listing?.folder) selected = [];
     else
       selected = selected.filter((name) =>
         next.entries.some((entry) => entry.name === name),
       );
+    if (next.folder !== listing?.folder) space = undefined;
     listing = next;
     path = next.folder;
+    void refreshSpace(next.folder);
+  }
+
+  /** Asks the free space of `folder`, after each listing (so after every
+   * transfer too): what the device says, else unknown (#167). */
+  async function refreshSpace(folder: string) {
+    const id = browser;
+    if (id === null) return;
+    let answer: Space | null = null;
+    try {
+      answer = await folderSpace(id, folder);
+    } catch {
+      // Unknown: the listing already says what is wrong.
+    }
+    if (browser === id && listing?.folder === folder) space = answer;
   }
 
   function reconnect() {
     void start(listing?.folder ?? null);
+  }
+
+  /** The vault is unlocked again: connects as before. */
+  function unlocked() {
+    unlocking = false;
+    reconnect();
   }
 
   function decide(decision: HostKeyDecision) {
@@ -503,6 +702,7 @@
    * upload), or runs `run` when there is nothing to ask. */
   function askTransfer(question: NonNullable<typeof transferQuestion>) {
     const ask =
+      question.always ||
       question.replaced.length > 0 ||
       (question.kind === "upload" && production);
     if (!ask) return question.run();
@@ -519,6 +719,141 @@
     const question = transferQuestion;
     transferQuestion = null;
     if (go && question) question.run();
+    else if (question?.plan !== undefined)
+      void discardFolderPlan(question.plan);
+  }
+
+  const plural = (count: number, one: string, many = `${one}s`) =>
+    `${count} ${count === 1 ? one : many}`;
+
+  /** Asks about a folder planned by the core: its counts and total size
+   * first, what is left out, then yes. */
+  function askFolder(plan: FolderPlan) {
+    const up = plan.direction === "upload";
+    const short = plan.notEnoughSpace;
+    const parts = [
+      `${plural(plan.files, "file")} (${sizeText(plan.bytes)})`,
+      plan.folders > 0 ? plural(plan.folders, "folder") : null,
+    ].filter((part) => part !== null);
+    let detail = `${parts.join(" in ")} will be ${up ? "uploaded" : "downloaded"}. Files of the same name are replaced.`;
+    if (plan.note) detail += ` ${plan.note}.`;
+    if (short)
+      detail += ` The device says it has ${sizeText(short.free)} free, and the folder is ${sizeText(short.needed)}: it may not fit.`;
+    const verb = up ? "Upload" : "Download";
+    askTransfer({
+      kind: plan.direction,
+      title: `${verb} the folder ${plan.name} ${up ? "to" : "into"} ${plan.target}?`,
+      replaced: [],
+      where: "",
+      label: short ? `${verb} anyway` : verb,
+      detail,
+      always: true,
+      skipped: plan.skipped,
+      skippedCount: plan.skippedCount,
+      plan: plan.id,
+      run: () => void runFolder(plan, short !== null),
+    });
+  }
+
+  /** Starts a confirmed folder, then shows how it ended. The folder's
+   * files do not become rows: one summary row counts them, and the listing
+   * is read again a few seconds apart while it runs and once at the end,
+   * not at every file. */
+  async function runFolder(plan: FolderPlan, anyway: boolean) {
+    await runStarted(plan.name, plan.files, plan.id, "folder", (update) =>
+      startFolder(plan.id, anyway, update),
+    );
+  }
+
+  /** Starts a confirmed synchronisation: the same row and summary as a
+   * folder's, with the deletions only when they were said yes to. */
+  async function runSync(
+    plan: SyncPlan,
+    anyway: boolean,
+    del: boolean,
+    clocks: boolean,
+  ) {
+    syncing = false;
+    const total = plan.upCount + plan.downCount;
+    await runStarted(
+      plan.local.split(/[/\\]/).filter(Boolean).pop() ?? plan.local,
+      total,
+      plan.id,
+      "sync",
+      (update) => startSync(plan.id, anyway, del, clocks, update),
+    );
+  }
+
+  async function runStarted(
+    label: string,
+    total: number,
+    plan: number,
+    kind: "folder" | "sync",
+    start: (update: (each: TransferUpdate) => void) => Promise<FolderStarted>,
+  ) {
+    // One run at a time: its row is the one on screen.
+    if (folderRunning(folderResult)) {
+      void discardFolderPlan(plan);
+      return;
+    }
+    error = null;
+    const result: FolderRun = $state(newFolderRun(label, total, kind));
+    folderResult = result;
+    const names = new Map<number, string>();
+    let refresh: ReturnType<typeof setTimeout> | null = null;
+    const update = (each: TransferUpdate) => {
+      if (!noteState(result, each.id, each.state, names)) return;
+      refresh ??= setTimeout(() => {
+        refresh = null;
+        void refreshListing();
+      }, 2000);
+    };
+    try {
+      const started = await start(update);
+      noteStarted(result, started, names);
+      try {
+        finishFolder(result, await folderSummary(started.run));
+      } catch (reason) {
+        // The row ends with what it counted; the reason is said too.
+        error = String(reason);
+        finishFolder(result, null);
+      }
+    } catch (reason) {
+      error = String(reason);
+      if (folderResult === result) folderResult = null;
+    }
+    if (refresh) clearTimeout(refresh);
+    void refreshListing();
+  }
+
+  async function chooseUploadFolder() {
+    const id = browser;
+    const folder =
+      phase.kind === "transferOnly" ? phase.folder : listing?.folder;
+    if (id === null || !folder) return;
+    const local = await chooseFolder(`Upload a folder to ${folder} on ${name}`);
+    if (!local) return;
+    error = null;
+    try {
+      askFolder(await planUploadFolder(id, folder, local));
+    } catch (reason) {
+      error = String(reason);
+    }
+  }
+
+  async function chooseDownloadFolder(entry: RemoteEntry) {
+    const id = browser;
+    const folder = listing?.folder;
+    if (id === null || folder === undefined) return;
+    const into = await chooseFolder(`Download the folder ${entry.name} into`);
+    if (!into) return;
+    downloadFolder = into;
+    error = null;
+    try {
+      askFolder(await planDownloadFolder(id, folder, entry.name, into));
+    } catch (reason) {
+      error = String(reason);
+    }
   }
 
   /** Lists transfers the core added, applying states that came first. */
@@ -527,11 +862,12 @@
       const state = early.get(each.id) ?? { kind: "waiting" };
       early.delete(each.id);
       transfers.push({ added: each, state, speed: null, sample: null });
+      rowById.set(each.id, transfers[transfers.length - 1]);
     }
   }
 
   function track(update: TransferUpdate) {
-    const row = transfers.find((row) => row.added.id === update.id);
+    const row = rowById.get(update.id);
     if (!row) {
       early.set(update.id, update.state);
       return;
@@ -545,9 +881,13 @@
     row.state = state;
     if (removing.delete(row.added.id) && state.kind === "cancelled") {
       transfers.splice(transfers.indexOf(row), 1);
+      rowById.delete(row.added.id);
       return;
     }
-    if (isActive(was) && !isActive(state)) void refreshListing();
+    if (isActive(was) && !isActive(state)) {
+      void refreshListing();
+      localRefresh += 1;
+    }
   }
 
   /** Works out `row`'s speed from the bytes `done` now, at most every
@@ -629,7 +969,11 @@
     const folder = listing?.folder;
     const names = [...selected];
     if (id === null || folder === undefined || names.length === 0) return;
-    const into = await chooseFolder(`Download ${filesText(names)} into`);
+    // With the local pane open, into the folder it shows.
+    const into =
+      localOpen && localFolder
+        ? localFolder
+        : await chooseFolder(`Download ${filesText(names)} into`);
     if (!into) return;
     downloadFolder = into;
     error = null;
@@ -680,6 +1024,24 @@
     ]);
   }
 
+  /** Sends again an upload the device said it has no room for, which the
+   * user now wants tried anyway (#167). */
+  function sendAnyway(row: Row) {
+    const id = browser;
+    if (id === null || row.state.kind !== "failed") return;
+    row.retried = true;
+    if (row.state.resumable) {
+      // The kept part already takes room: go on from it, not from scratch.
+      const was = row.added.id;
+      void startTransfers(async () => [await resumeTransferAnyway(was, track)]);
+      return;
+    }
+    const { local, remote } = row.added;
+    void startTransfers(async () => [
+      await sendFileAnyway(id, local, remote, track),
+    ]);
+  }
+
   /** Goes on from the part a failed or cancelled transfer kept, once it
    * is compared with the device's side and the user says yes (#164). */
   async function resume(row: Row) {
@@ -693,13 +1055,20 @@
       return;
     }
     const what = row.added.name;
+    const over = offer.startsOver;
+    // A device that gives no size has a total of 0: no size is shown then.
+    const wholeSize = offer.total > 0 ? ` (${sizeText(offer.total)})` : "";
     transferQuestion = {
       kind: row.added.direction,
-      title: `Go on with ${what} from ${sizeText(offer.bytes)} of ${sizeText(offer.total)}?`,
+      title: over
+        ? `Send ${what} again from the start?`
+        : `Go on with ${what} from ${sizeText(offer.bytes)} of ${sizeText(offer.total)}?`,
       replaced: [],
       where: "",
-      label: "Resume",
-      detail: `The ${sizeText(offer.bytes)} already there were checked: the size, and the last ${sizeText(offer.compared)} read back from both sides were equal. Only the rest is sent again.`,
+      label: over ? "Send again" : "Resume",
+      detail: over
+        ? `The part already there cannot be gone on from: ${over}. The whole file${wholeSize} is sent again.`
+        : `The ${sizeText(offer.bytes)} already there were checked: the file's size and time are as they were when it was started, and the last ${sizeText(offer.compared)} read back from both sides were equal. Only the rest is sent again.`,
       run: () => {
         void startTransfers(async () => {
           const added = await resumeTransfer(row.added.id, track);
@@ -879,6 +1248,75 @@
     {#if production}
       <span class="production" data-files-production>PROD</span>
     {/if}
+    <details class="settings" data-files-settings>
+      <summary>Settings</summary>
+      <div class="settings-body">
+        <label
+          class="keep-times"
+          title="Uploads and downloads give the finished file its source's modification time"
+        >
+          <input
+            type="checkbox"
+            name="files-keep-times"
+            data-files-keep-times
+            checked={keepTimes}
+            onchange={(event) => {
+              keepTimes = event.currentTarget.checked;
+              if (browser !== null) void setKeepTimes(browser, keepTimes);
+            }}
+          />
+          Keep file times
+        </label>
+        <label
+          class="keep-times"
+          title={phase.kind === "transferOnly"
+            ? "How many transfers run at once (1 to 8). Over SCP each transfer is a separate login, and a one-time code is asked for each: 1 is the default"
+            : "How many transfers to this host run at once (1 to 8). Use 1 for a device that takes one at a time"}
+        >
+          At once
+          <input
+            type="number"
+            name="files-parallel"
+            data-files-parallel
+            min="1"
+            max={PARALLEL_MAX}
+            value={parallel}
+            onchange={(event) => {
+              const typed = Math.round(Number(event.currentTarget.value));
+              parallel = Math.min(
+                PARALLEL_MAX,
+                Math.max(1, Number.isFinite(typed) ? typed : parallel),
+              );
+              chosenParallel = parallel;
+              event.currentTarget.value = String(parallel);
+              if (browser !== null) void setParallel(browser, parallel);
+            }}
+          />
+          {#if phase.kind === "transferOnly"}
+            <span data-files-parallel-note>(a separate login for each)</span>
+          {/if}
+        </label>
+        {#if phase.kind === "transferOnly"}
+          <label
+            class="keep-times"
+            title="Asks the device's scp to keep the file's time (scp -p). Some devices refuse the flag and then the transfer fails"
+          >
+            <input
+              type="checkbox"
+              name="files-keep-times-scp"
+              data-files-keep-times-scp
+              checked={keepTimesScp}
+              onchange={(event) => {
+                keepTimesScp = event.currentTarget.checked;
+                if (browser !== null)
+                  void setKeepTimesScp(browser, keepTimesScp);
+              }}
+            />
+            Send file times over SCP (some devices refuse)
+          </label>
+        {/if}
+      </div>
+    </details>
     <span class="status" role="status" data-files-status>
       {#if phase.kind === "connecting" || phase.kind === "starting"}
         Connecting…
@@ -952,11 +1390,42 @@
       <button
         type="button"
         class="text"
+        data-files-action="local-pane"
+        aria-pressed={localOpen}
+        title={localOpen
+          ? "Hide this computer's folder"
+          : "Show a folder of this computer beside the device's"}
+        onclick={() => (localOpen = !localOpen)}
+        ><PanelLeft size={15} aria-hidden="true" />Local pane</button
+      >
+      <button
+        type="button"
+        class="text"
         data-files-action="upload"
         title="Upload files into this folder (or drop them on the tab)"
         disabled={phase.kind !== "connected"}
         onclick={chooseUploads}
         ><Upload size={15} aria-hidden="true" />Upload</button
+      >
+      <button
+        type="button"
+        class="text"
+        data-files-action="upload-folder"
+        title="Upload a whole folder into this folder"
+        disabled={phase.kind !== "connected" || folderRunning(folderResult)}
+        onclick={chooseUploadFolder}
+        ><Upload size={15} aria-hidden="true" />Upload folder</button
+      >
+      <button
+        type="button"
+        class="text"
+        data-files-action="sync"
+        title="Compare a local folder with this folder and bring them level"
+        disabled={phase.kind !== "connected" ||
+          !listing ||
+          folderRunning(folderResult)}
+        onclick={() => (syncing = true)}
+        ><FolderSync size={15} aria-hidden="true" />Synchronise…</button
       >
       <button
         type="button"
@@ -972,6 +1441,27 @@
           : ""}</button
       >
     </form>
+  {/if}
+
+  {#if vaultLocked && (phase.kind === "lost" || phase.kind === "failed" || phase.kind === "transferOnly")}
+    <div class="banner" role="alert" data-files-vault-locked>
+      <span
+        >The vault is locked: this tab logs in again once it is unlocked.</span
+      >
+      <button
+        class="primary"
+        data-files-action="unlock"
+        onclick={() => (unlocking = true)}>Unlock</button
+      >
+    </div>
+  {/if}
+  {#if unlocking}
+    <VaultUnlockCard
+      window
+      reason={`The vault is locked. Type the master password to connect to ${name} again.`}
+      onunlocked={unlocked}
+      oncancel={() => (unlocking = false)}
+    />
   {/if}
 
   {#if phase.kind === "lost"}
@@ -996,8 +1486,103 @@
   {#if error}
     <p class="error" role="alert" data-files-error>{error}</p>
   {/if}
+  {#if folderResult}
+    {@const result = folderResult}
+    {@const summary = result.summary}
+    {@const failed = summary?.failed ?? result.failures}
+    {@const failedCount = summary?.failedCount ?? result.failed}
+    {@const left = summary?.skipped ?? []}
+    {@const leftCount = summary?.skippedCount ?? 0}
+    {@const shownFailed = result.expanded
+      ? failed
+      : failed.slice(0, FOLDER_SHOWN)}
+    {@const shownLeft = result.expanded ? left : left.slice(0, FOLDER_SHOWN)}
+    <section
+      class="note folder-result"
+      data-files-folder-summary={summary ? "done" : "running"}
+    >
+      {#if summary}
+        <p data-files-folder-line>
+          {result.kind === "sync" ? "Synchronise" : "Folder"}
+          {result.name}: {plural(summary.done, "file")} done ({sizeText(
+            summary.bytes,
+          )}){summary.deleted > 0
+            ? `, ${plural(summary.deleted, "item")} deleted`
+            : ""}{failedCount > 0
+            ? `, ${failedCount} failed`
+            : ""}{summary.cancelled > 0
+            ? `, ${summary.cancelled} cancelled`
+            : ""}{leftCount > 0 ? `, ${leftCount} skipped` : ""}.
+        </p>
+      {:else}
+        <p data-files-folder-line>
+          {result.kind === "sync" ? "Synchronise" : "Folder"}
+          {result.name}: {folderEnded(result)} of {result.total} ended ({result.done}
+          done, {result.failed} failed{result.skipped > 0
+            ? `, ${result.skipped} skipped`
+            : ""}, {folderLeft(result)} left)
+        </p>
+        <progress max={Math.max(1, result.total)} value={folderEnded(result)}
+        ></progress>
+        <button
+          type="button"
+          data-files-folder-action="cancel"
+          disabled={result.run === null}
+          title="Stop this folder: files not begun never start"
+          onclick={() => result.run !== null && void cancelFolder(result.run)}
+          >Cancel folder</button
+        >
+      {/if}
+      {#if summary?.deletesHeld}
+        <p data-files-folder-held>{summary.deletesHeld}</p>
+      {/if}
+      {#if shownFailed.length > 0}
+        <ul data-files-folder-failed>
+          {#each shownFailed as each, at (at)}
+            <li data-files-folder-failure={each.path}>
+              {each.path}: {each.reason}
+            </li>
+          {/each}
+          {#if failedCount > shownFailed.length}
+            <li data-files-folder-more>
+              and {failedCount - shownFailed.length} more
+            </li>
+          {/if}
+        </ul>
+      {/if}
+      {#if shownLeft.length > 0}
+        <ul data-files-folder-skipped>
+          {#each shownLeft as each, at (at)}
+            <li data-files-folder-skip={each.path}>
+              {each.path}: {each.reason}
+            </li>
+          {/each}
+          {#if leftCount > shownLeft.length}
+            <li data-files-folder-more>
+              and {leftCount - shownLeft.length} more
+            </li>
+          {/if}
+        </ul>
+      {/if}
+      {#if failed.length > FOLDER_SHOWN || left.length > FOLDER_SHOWN}
+        <button
+          type="button"
+          data-files-folder-action="expand"
+          onclick={() => (result.expanded = !result.expanded)}
+          >{result.expanded ? "Show fewer" : "Show more"}</button
+        >
+      {/if}
+      {#if summary}
+        <button
+          type="button"
+          data-files-folder-action="dismiss"
+          onclick={() => (folderResult = null)}>Dismiss</button
+        >
+      {/if}
+    </section>
+  {/if}
 
-  {#if phase.kind === "transferOnly"}
+  {#if phase.kind === "transferOnly" && editing === null}
     <div class="scp" data-files-transfer-only>
       <div class="banner">
         <span
@@ -1009,6 +1594,10 @@
       {#if phase.hint}
         <p class="note" data-files-hint>{phase.hint}</p>
       {/if}
+      <p class="note" data-files-permissions-unavailable>
+        Permissions cannot be changed here: this device offers transfer only
+        (SCP, no SFTP).
+      </p>
       <form
         class="scp-form"
         data-files-send
@@ -1046,6 +1635,13 @@
           />
         </label>
         <div class="actions">
+          <button
+            type="button"
+            data-files-action="send-folder"
+            title="Send the files directly inside a folder, one by one, into the folder shown above"
+            disabled={!phase.folder || folderRunning(folderResult)}
+            onclick={chooseUploadFolder}>Send folder files…</button
+          >
           <button
             type="submit"
             data-files-action="send"
@@ -1089,6 +1685,13 @@
         </label>
         <div class="actions">
           <button
+            type="button"
+            data-files-action="edit-path"
+            title="Open this text file in the editor"
+            disabled={!fetchRemote.trim()}
+            onclick={() => (editing = fetchRemote.trim())}>Edit</button
+          >
+          <button
             type="submit"
             data-files-action="fetch"
             disabled={!fetchRemote.trim() || !fetchInto.trim()}>Fetch</button
@@ -1102,103 +1705,168 @@
     </div>
   {/if}
 
-  {#if listing && (phase.kind === "connected" || phase.kind === "lost")}
-    <div class="table" data-files-folder={listing.folder}>
-      <table>
-        <thead>
-          <tr>
-            <th scope="col" class="select"
-              ><span class="visually-hidden">Selected</span></th
-            >
-            <th scope="col">Name</th>
-            <th scope="col" class="number">Size</th>
-            <th scope="col">Modified</th>
-            <th scope="col">Permissions</th>
-            <th scope="col"><span class="visually-hidden">Actions</span></th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each listing.entries as entry (entry.name)}
-            <tr
-              data-files-entry={entry.name}
-              data-kind={entry.kind}
-              data-selected={selected.includes(entry.name) || undefined}
-            >
-              <td class="select">
-                {#if entry.kind === "file"}
-                  <input
-                    type="checkbox"
-                    data-files-select={entry.name}
-                    aria-label="Select {entry.name}"
-                    checked={selected.includes(entry.name)}
-                    disabled={phase.kind !== "connected"}
-                    onchange={() => toggle(entry)}
-                  />
-                {/if}
-              </td>
-              <td class="name">
-                {#if entry.kind === "folder" || entry.kind === "link"}
-                  <button
-                    class="link"
-                    data-files-open={entry.name}
-                    title={entry.kind === "link"
-                      ? "A link: open what it points to"
-                      : "Open this folder"}
-                    disabled={busy || phase.kind !== "connected"}
-                    onclick={() => go(entry.name)}
-                  >
-                    {#if entry.kind === "folder"}
-                      <Folder size={14} aria-hidden="true" />
-                    {:else}
-                      <Link size={14} aria-hidden="true" />
+  {#if editing !== null}
+    <FileEditor
+      {browser}
+      path={editing}
+      host={name}
+      {production}
+      ondirty={(dirty) => setUnsavedEdit(host, dirty)}
+      onclose={() => {
+        editing = null;
+        void refreshListing();
+      }}
+    />
+  {:else if listing && (phase.kind === "connected" || phase.kind === "lost")}
+    <div class="panes" data-files-panes={localOpen ? "two" : "one"}>
+      {#if localOpen}
+        <LocalPane
+          bind:folder={localFolder}
+          connected={phase.kind === "connected"}
+          deviceName={name}
+          deviceFolder={listing.folder}
+          downloadCount={selected.length}
+          refresh={localRefresh}
+          onupload={(paths) => void upload(paths)}
+          ondownload={() => void download()}
+        />
+      {/if}
+      <div class="device">
+        <FreeSpace {space} />
+        <div class="table" data-files-folder={listing.folder}>
+          <table>
+            <thead>
+              <tr>
+                <th scope="col" class="select"
+                  ><span class="visually-hidden">Selected</span></th
+                >
+                <th scope="col">Name</th>
+                <th scope="col" class="number">Size</th>
+                <th scope="col">Modified</th>
+                <th scope="col">Permissions</th>
+                <th scope="col"><span class="visually-hidden">Actions</span></th
+                >
+              </tr>
+            </thead>
+            <tbody>
+              {#each listing.entries as entry (entry.name)}
+                <tr
+                  data-files-entry={entry.name}
+                  data-kind={entry.kind}
+                  data-selected={selected.includes(entry.name) || undefined}
+                >
+                  <td class="select">
+                    {#if entry.kind === "file"}
+                      <input
+                        type="checkbox"
+                        data-files-select={entry.name}
+                        aria-label="Select {entry.name}"
+                        checked={selected.includes(entry.name)}
+                        disabled={phase.kind !== "connected"}
+                        onchange={() => toggle(entry)}
+                      />
                     {/if}
-                    {entry.name}</button
+                  </td>
+                  <td class="name">
+                    {#if entry.kind === "folder" || entry.kind === "link"}
+                      <button
+                        class="link"
+                        data-files-open={entry.name}
+                        title={entry.kind === "link"
+                          ? "A link: open what it points to"
+                          : "Open this folder"}
+                        disabled={busy || phase.kind !== "connected"}
+                        onclick={() => go(entry.name)}
+                      >
+                        {#if entry.kind === "folder"}
+                          <Folder size={14} aria-hidden="true" />
+                        {:else}
+                          <Link size={14} aria-hidden="true" />
+                        {/if}
+                        {entry.name}</button
+                      >
+                    {:else}
+                      <span class="plain"
+                        ><FileIcon
+                          size={14}
+                          aria-hidden="true"
+                        />{entry.name}</span
+                      >
+                    {/if}
+                  </td>
+                  <td class="number"
+                    >{entry.kind === "folder" ? "" : sizeText(entry.size)}</td
                   >
-                {:else}
-                  <span class="plain"
-                    ><FileIcon size={14} aria-hidden="true" />{entry.name}</span
-                  >
-                {/if}
-              </td>
-              <td class="number"
-                >{entry.kind === "folder" ? "" : sizeText(entry.size)}</td
-              >
-              <td>{timeText(entry.modified)}</td>
-              <td class="mono">{entry.permissions ?? ""}</td>
-              <td class="actions">
-                <div>
-                  <button
-                    data-files-entry-action="rename"
-                    disabled={busy || phase.kind !== "connected"}
-                    onclick={() => startNaming(entry)}>Rename</button
-                  >
-                  <button
-                    class="danger"
-                    data-files-entry-action="delete"
-                    title={entry.kind === "folder"
-                      ? "Delete this folder (it must be empty)"
-                      : "Delete this file"}
-                    disabled={busy || phase.kind !== "connected"}
-                    onclick={() => remove(entry)}>Delete</button
-                  >
-                </div>
-              </td>
-            </tr>
-          {:else}
-            <tr
-              ><td colspan="6" class="muted" data-files-empty
-                >This folder is empty.</td
-              ></tr
-            >
-          {/each}
-        </tbody>
-      </table>
+                  <td>{timeText(entry.modified)}</td>
+                  <td class="mono">{entry.permissions ?? ""}</td>
+                  <td class="actions">
+                    <div>
+                      {#if entry.kind === "file"}
+                        <button
+                          data-files-entry-action="edit"
+                          title="Open this text file in the editor"
+                          disabled={busy || phase.kind !== "connected"}
+                          onclick={() =>
+                            (editing = joinPath(listing!.folder, entry.name))}
+                          ><Pencil size={12} aria-hidden="true" /> Edit</button
+                        >
+                      {/if}
+                      {#if entry.kind === "folder"}
+                        <button
+                          data-files-entry-action="download-folder"
+                          title="Download this folder and everything in it"
+                          disabled={busy ||
+                            phase.kind !== "connected" ||
+                            folderRunning(folderResult)}
+                          onclick={() => chooseDownloadFolder(entry)}
+                          >Download</button
+                        >
+                      {/if}
+                      <button
+                        data-files-entry-action="permissions"
+                        title="See and change the mode of this {entry.kind ===
+                        'folder'
+                          ? 'folder'
+                          : 'file'}"
+                        disabled={busy || phase.kind !== "connected"}
+                        onclick={() => (permissioning = entry)}
+                        >Permissions…</button
+                      >
+                      <button
+                        data-files-entry-action="rename"
+                        disabled={busy || phase.kind !== "connected"}
+                        onclick={() => startNaming(entry)}>Rename</button
+                      >
+                      <button
+                        class="danger"
+                        data-files-entry-action="delete"
+                        title={entry.kind === "folder"
+                          ? "Delete this folder (it must be empty)"
+                          : "Delete this file"}
+                        disabled={busy || phase.kind !== "connected"}
+                        onclick={() => remove(entry)}>Delete</button
+                      >
+                    </div>
+                  </td>
+                </tr>
+              {:else}
+                <tr
+                  ><td colspan="6" class="muted" data-files-empty
+                    >This folder is empty.</td
+                  ></tr
+                >
+              {/each}
+            </tbody>
+          </table>
+        </div>
+        {#if phase.kind === "connected" && files.length > 0 && selected.length === 0}
+          <p class="note hint">
+            Tick files to download them; drop files on the tab to upload them
+            here.
+          </p>
+        {/if}
+      </div>
     </div>
-    {#if phase.kind === "connected" && files.length > 0 && selected.length === 0}
-      <p class="note hint">
-        Tick files to download them; drop files on the tab to upload them here.
-      </p>
-    {/if}
   {/if}
 
   {#if transfers.length > 0}
@@ -1250,6 +1918,8 @@
                   <span data-transfer-verifying>Checking on the device…</span>
                 {:else if state.kind === "done"}
                   Done, {sizeText(state.bytes)}
+                {:else if state.kind === "failed" && state.leftOut}
+                  <span data-transfer-left-out>Skipped</span>
                 {:else if state.kind === "failed"}
                   Failed
                 {:else}
@@ -1296,6 +1966,16 @@
                   {sentence(state.placed)}
                 </p>
               {/if}
+              {#if state.time}
+                <p class="outcome note" data-transfer-time>
+                  {sentence(state.time)}
+                </p>
+              {/if}
+              {#if state.restarted}
+                <p class="outcome note" data-transfer-restarted>
+                  Sent whole again: {state.restarted}.
+                </p>
+              {/if}
               <TransferVerification verification={state.verification} />
               {#if state.hashes}
                 <dl class="hashes">
@@ -1320,16 +2000,23 @@
                 </dl>
               {/if}
             {:else if state.kind === "failed"}
-              <p class="outcome error" data-transfer-outcome>
-                <span data-transfer-reason>{state.reason}</span>
-              </p>
+              {#if !state.notEnoughSpace}
+                <p
+                  class="outcome {state.leftOut ? 'note' : 'error'}"
+                  data-transfer-outcome
+                >
+                  <span data-transfer-reason>{state.reason}</span>
+                </p>
+              {/if}
               <TransferVerification mismatch={state.checksum} />
               {#if state.hint}
                 <p class="outcome note" data-transfer-hint>{state.hint}</p>
               {/if}
-              <p class="outcome note" data-transfer-partial>
-                {sentence(state.partial)}
-              </p>
+              {#if !state.notEnoughSpace || state.resumable}
+                <p class="outcome note" data-transfer-partial>
+                  {sentence(state.partial)}
+                </p>
+              {/if}
               {#if state.resumable && !row.retried}
                 <button
                   type="button"
@@ -1342,6 +2029,22 @@
                 <p class="outcome note" data-transfer-resume-note>
                   {row.added.resumeNote}
                 </p>
+              {/if}
+              {#if state.notEnoughSpace}
+                <NotEnoughSpace
+                  space={state.notEnoughSpace}
+                  kept={state.resumable}
+                >
+                  {#if !row.retried}
+                    <button
+                      type="button"
+                      class="small"
+                      data-transfer-action="send-anyway"
+                      title="Send it even though the device says there is no room"
+                      onclick={() => sendAnyway(row)}>Try anyway</button
+                    >
+                  {/if}
+                </NotEnoughSpace>
               {/if}
               {#if state.inPlaceOnly && !row.retried}
                 <button
@@ -1383,6 +2086,7 @@
         prompt={{
           ...LOGIN_PROMPT,
           name: `Log in to ${name}`,
+          sentTo: { host: name },
           instructions: phase.why ?? "",
         }}
         ready={true}
@@ -1410,6 +2114,22 @@
         oncancel={cancelPrompt}
       />
     {/key}
+  {/if}
+  {#if permissioning && browser !== null && listing}
+    <PermissionsDialog
+      id={browser}
+      folder={listing.folder}
+      entry={permissioning.name}
+      {name}
+      {production}
+      onchanged={(changed: Permissions) => {
+        const was = permissioning?.name;
+        permissioning = null;
+        notice = `The permissions of ${was} are now ${changed.text} (${changed.octal}).`;
+        void refreshListing();
+      }}
+      onclose={() => (permissioning = null)}
+    />
   {/if}
   {#if naming}
     {@const current = naming}
@@ -1491,6 +2211,21 @@
       </div>
     </div>
   {/if}
+  {#if syncing && browser !== null && listing}
+    <SyncDialog
+      id={browser}
+      folder={listing.folder}
+      {name}
+      {production}
+      choose={() =>
+        chooseFolder(
+          `Synchronise a folder with ${listing?.folder ?? ""} on ${name}`,
+        )}
+      onstart={(plan, anyway, del, clocks) =>
+        void runSync(plan, anyway, del, clocks)}
+      onclose={() => (syncing = false)}
+    />
+  {/if}
   {#if transferQuestion}
     {@const question = transferQuestion}
     {@const asksProduction = question.kind === "upload" && production}
@@ -1508,6 +2243,24 @@
         <h3 id="files-transfer-title">{question.title}</h3>
         {#if question.detail}
           <p data-files-transfer-detail>{question.detail}</p>
+        {/if}
+        {#if question.skipped && question.skipped.length > 0}
+          <p data-files-folder-left-out>
+            {plural(question.skippedCount ?? question.skipped.length, "item")} left
+            out:
+          </p>
+          <ul class="replaced" data-files-folder-skipped>
+            {#each question.skipped.slice(0, 8) as each, at (at)}
+              <li data-files-folder-skip={each.path}>
+                {each.path}: {each.reason}
+              </li>
+            {/each}
+            {#if (question.skippedCount ?? question.skipped.length) > 8}
+              <li>
+                and {(question.skippedCount ?? question.skipped.length) - 8} more
+              </li>
+            {/if}
+          </ul>
         {/if}
         {#if asksProduction}
           <p data-files-transfer-production>{name} is a production host.</p>
@@ -1558,7 +2311,10 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
-    padding: var(--space-3);
+    /* Clear of the side view's fold handle, which hangs 7px into this view
+       from the panel edge and would sit over the select boxes. */
+    padding: var(--space-3) var(--space-3) var(--space-3)
+      calc(var(--space-3) + 10px);
     overflow: hidden;
     background: var(--bg);
     font-size: var(--text-sm);
@@ -1575,7 +2331,8 @@
 
   header {
     display: flex;
-    gap: var(--space-2);
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-2);
     align-items: baseline;
   }
 
@@ -1602,8 +2359,50 @@
     background: var(--env-production);
   }
 
-  .status {
+  /* The settings sit in a menu, so that they add no line to the header
+     (800x520: the panes need the height). */
+  .settings {
+    position: relative;
     margin-left: auto;
+    font-size: var(--text-xs);
+    color: var(--muted);
+  }
+
+  .settings summary {
+    cursor: pointer;
+    list-style: none;
+  }
+
+  .settings summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .settings-body {
+    position: absolute;
+    right: 0;
+    z-index: 5;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1-5);
+    margin-top: var(--space-1);
+    padding: var(--space-2);
+    width: max-content;
+    max-width: 24rem;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--surface-raised);
+    box-shadow: var(--shadow-small);
+  }
+
+  .keep-times {
+    display: inline-flex;
+    gap: var(--space-1);
+    align-items: center;
+    font-size: var(--text-xs);
+    color: var(--muted);
+  }
+
+  .status {
     color: var(--muted);
     text-align: right;
   }
@@ -1612,6 +2411,19 @@
     display: flex;
     gap: var(--space-1-5);
     align-items: center;
+    /* One row, scrolled sideways when narrow: a wrapped toolbar took the
+       height the panes' listings need (800x520). */
+    overflow-x: auto;
+    scrollbar-width: thin;
+    flex: none;
+  }
+
+  .bar > :global(*) {
+    flex-shrink: 0;
+  }
+
+  .bar > input {
+    flex-shrink: 1;
   }
 
   .bar input {
@@ -1663,6 +2475,24 @@
     margin: 0;
     color: var(--danger);
     overflow-wrap: anywhere;
+  }
+
+  .panes {
+    flex: 1;
+    /* The listings stay usable whatever is above and below them; the
+       transfers list gives way (the tab scrolls its own overflow). */
+    min-height: 9rem;
+    display: flex;
+    gap: var(--space-3);
+  }
+
+  .device {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
   }
 
   .table {
@@ -1795,7 +2625,7 @@
   }
 
   .transfers {
-    flex: none;
+    flex: 0 1 auto;
     max-height: 40%;
     display: grid;
     grid-template-rows: auto 1fr;
@@ -1891,6 +2721,14 @@
 
   .hashes code {
     overflow-wrap: anywhere;
+    font-family: var(--font-mono);
+  }
+
+  .folder-result ul {
+    margin: var(--space-2) 0;
+    padding-left: var(--space-4);
+    max-height: 10rem;
+    overflow: auto;
     font-family: var(--font-mono);
   }
 

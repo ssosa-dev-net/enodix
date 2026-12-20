@@ -29,9 +29,58 @@ export interface PastePlan {
   /** Those characters as the user can read them (`€ (U+20AC)`, `U+200B`):
    * an invisible or right-to-left one is named by its code, never drawn. */
   unencodableShown: string;
+  /** The lines, sent with their line break, that run a command the
+   * command guard knows (#120): when it asks, the question names them. */
+  guarded: GuardHit[];
+  /** The text is the user's own mapping of a key, as the core found it in
+   * the keymap (#374, #375): the control characters written in it asked
+   * nothing by themselves, and its lines go out without the
+   * bracketed-paste markers, so that a CLI with bracketed paste on runs
+   * the line as it ran the key typed. */
+  mappedKey: boolean;
   /** What every line goes out with: the core sends no pasted line without
    * its plan's token, nor before the yes when the plan asks (#116). */
   token: string;
+}
+
+/** A line that runs a command the command guard knows (#120; the core's
+ * `guard::GuardHit`). */
+export interface GuardHit {
+  /** Which line, from 1. */
+  number: number;
+  /** The line, without its line break. */
+  line: string;
+  /** The guarded command it matched, as written (`rel[oad]`). */
+  command: string;
+  /** Where that command comes from: every host's, the host's built-in
+   * platform's, or what the workspace's definition adds. */
+  source: "everywhere" | "platform" | "workspace";
+}
+
+/** A guarded line as a question names it: in a paste to several sessions,
+ * the sessions it goes to. */
+export interface GuardedLine extends GuardHit {
+  /** Empty for a paste into one session. */
+  sessions: string[];
+}
+
+/** The guarded lines of a paste to several sessions (each with its own
+ * plan's hits), each line once with the sessions it goes to, in line
+ * order. */
+export function guardedLines(
+  members: { name: string; guarded: GuardHit[] }[],
+): GuardedLine[] {
+  const lines: GuardedLine[] = [];
+  for (const member of members) {
+    for (const hit of member.guarded) {
+      const same = lines.find(
+        (line) => line.number === hit.number && line.line === hit.line,
+      );
+      if (same) same.sessions.push(member.name);
+      else lines.push({ ...hit, sessions: [member.name] });
+    }
+  }
+  return lines.sort((a, b) => a.number - b.number);
 }
 
 /** For sessions without an inventory host (quick connect). */
@@ -67,8 +116,9 @@ export interface GroupPastePlan {
 export function planGroupPaste(
   tab: number,
   members: { session: number; text: string }[],
+  key?: string,
 ): Promise<GroupPastePlan> {
-  return invoke<GroupPastePlan>("paste_plan_group", { tab, members });
+  return invoke<GroupPastePlan>("paste_plan_group", { tab, members, key });
 }
 
 /** How one text goes out to several sessions that are not the multi-send
@@ -107,6 +157,23 @@ export function forgetPaste(token: string) {
 }
 
 /**
+ * Stops the paste of `token` in flight (#353): the core sends none of its
+ * lines not yet sent, to any session, gives up a line of it waiting for
+ * room, and forgets its plan. Every window hears of it (`onPasteStopped`).
+ */
+export function stopPasteInCore(token: string) {
+  return invoke<void>("paste_stop", { token });
+}
+
+/** Calls `stopped` with the token of each paste stopped, in any window;
+ * resolves to the function that stops listening. */
+export function onPasteStopped(stopped: (token: string) => void) {
+  return listen<{ token: string }>("paste-stopped", (event) =>
+    stopped(event.payload.token),
+  );
+}
+
+/**
  * Which of the tabs about to join the multi-send group the user confirms
  * first (the core decides: production ones).
  */
@@ -117,13 +184,17 @@ export function joinConfirmations(
 }
 
 /** How `text` is pasted into the session `id` (the core takes its safety
- * from its own record of the host; `safety` is what the window shows). */
+ * from its own record of the host; `safety` is what the window shows).
+ * `key`: the chord of the mapped key that pastes `text` (#374, #375); the
+ * core plans it as that key's only if the user's keymap maps it to this
+ * very text. */
 export function planPaste(
   text: string,
   safety: PasteSafety,
   id: number,
+  key?: string,
 ): Promise<PastePlan> {
-  return invoke<PastePlan>("paste_plan", { id, text, safety });
+  return invoke<PastePlan>("paste_plan", { id, text, safety, key });
 }
 
 /** How a wait for the prompt after a pasted line ended (the core's words). */

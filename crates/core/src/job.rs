@@ -25,6 +25,40 @@
 //! names it. One host's failure never stops the others. Job sessions are
 //! never logged and never touch open terminals (each is its own session).
 //!
+//! A snippet or config backup also runs on a host reached over telnet,
+//! directly or through its SSH jump hosts (#134), when its `answer_login`
+//! setting is on: the session answers the device's own username and
+//! password questions from the credential profile ([`crate::session`]'s
+//! login answers, #131), and the job then drives it as over SSH. The
+//! setting is the job's rule too: a job cannot type, so a telnet host
+//! without it is skipped ([`SkipReason::NoLoginAnswers`]) rather than left
+//! to time out at its username question. Pre-flight marks telnet hosts
+//! ([`PlannedHost::protocol`]): their login goes unencrypted.
+//!
+//! A host reached on a serial console runs the same way (#134, part 2),
+//! with the same rule: `answer_login` on, a profile with a password. The
+//! job wakes the console with Enter, since a console says nothing until
+//! then. Each port is one job's host at a time
+//! ([`crate::session::SessionManager::claim_serial_port`]): hosts on the
+//! same port, in one job or in jobs running at once, wait their turn, and
+//! a port a terminal has open fails the host before anything is sent.
+//! Closing a port does not log out of the console, so at the end of the
+//! host the job sends its platform's
+//! [logout command](crate::platform::PlatformDefinition::logout_command),
+//! or says in the output that it left the console logged in.
+//!
+//! A snippet with steps (#23, #162) is never sent as lines: once the host
+//! is ready (privileged mode, paging off), the core's step runner
+//! ([`crate::steps`]) runs its steps on the host's session, each host with
+//! its own values and its own kept values. Pre-flight shows the steps'
+//! preview for each host ([`LineKind::Step`]); the plan's digest covers the
+//! steps exactly as filled, the command guard checks the lines they send,
+//! and production hosts are confirmed as for any job. A stop pattern (or,
+//! unless the job carries on after errors, a line the platform's error
+//! patterns match), a wait that passes its timeout (a question nothing
+//! answers), a kept value that does not show or is refused: each fails
+//! that host with the step it reached, and the other hosts carry on.
+//!
 //! The [`JobStep::ConfigBackup`] step sends the definition's show-config
 //! command instead of a snippet and keeps what it showed (the command's
 //! echo and the final prompt left out) in a [`crate::configs::ConfigStore`]
@@ -43,7 +77,9 @@
 //! listed newest first, searched, compared line by line, exported, deleted,
 //! and planned again on the same target with [`plan_again`].
 
+mod fetch;
 mod file;
+mod held;
 mod kept;
 mod live;
 mod login;
@@ -52,6 +88,7 @@ mod run;
 mod running;
 pub mod script;
 mod settings;
+mod unattended;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -62,32 +99,44 @@ use crate::approvals::Approvals;
 use crate::configs::Retention;
 use crate::credentials::{HostLogin, ProfileError, Profiles};
 use crate::files::{Algorithm, UploadCheck};
+
+use crate::guard::{CommandGuard, GuardHit};
 use crate::known_hosts::KnownHosts;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformInUse};
-use crate::session::{SshAuth, SshTarget};
+use crate::session::{
+    HostOrigin, HostWay, JumpHost, SerialTarget, SessionTarget, SshAuth, SshTarget, TelnetTarget,
+};
+use crate::steps::StepsPlan;
 use crate::template::{Template, Variables};
 use crate::workspace::{
     EffectiveSettings, Environment, ExpandError, Folder, HostId, Protocol, ResolvedHost, SavedJob,
     ScriptError, Workspace,
 };
 
-pub use kept::{KeptPlan, KeptPlans, PlanId, PlanRefused, MAX_KEPT_PLANS};
+pub use fetch::folder_name as fetch_folder_name;
+pub use held::HOST_VAULT_LOCKED;
+pub use kept::{GuardAnswer, KeptPlan, KeptPlans, PlanId, PlanRefused, MAX_KEPT_PLANS};
 pub use live::{LiveJob, LiveJobs, NewLiveJob};
 pub use login::{
     LoginBackup, LoginBackupDecision, LoginBackupGate, LoginBackupOutcome, LoginBackupQuestion,
-    NotAsking, SessionLogin,
+    NotAsking, SessionLogin, BACKUP_VAULT_LOCKED,
 };
 pub use run::{
-    check, output_cut, start, HostResult, HostState, Job, JobCanceller, JobEvent, JobOptions,
-    JobReport, SentFile, StartError, DEFAULT_COMMAND_LIMIT, DEFAULT_COMMAND_TIMEOUT,
-    DEFAULT_OUTPUT_LIMIT, DEFAULT_PARALLEL, HIDDEN_SECRET, JOB_TERMINAL_SIZE, MAX_PARALLEL,
-    PROGRESS_EVERY, PROMPT_CHANGE_SETTLE, PROMPT_DOUBT_SETTLE, PROMPT_SETTLE,
+    check, console_left_logged_in, console_may_be_logged_in, output_cut, start, FetchedFile,
+    HostResult, HostState, Job, JobCanceller, JobEvent, JobOptions, JobReport, SentFile,
+    StartError, DEFAULT_COMMAND_LIMIT, DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT,
+    DEFAULT_PARALLEL, HIDDEN_SECRET, JOB_TERMINAL_SIZE, MAX_PARALLEL, PROGRESS_EVERY,
+    PROMPT_CHANGE_SETTLE, PROMPT_DOUBT_SETTLE, PROMPT_SETTLE,
 };
 /// The reasons an unattended file connection gives for a refused question.
 pub(crate) use run::{host_key_refused, login_question_refused};
 pub use running::{FollowedRun, RunningJobs, APP_CLOSED, APP_CLOSE_WAIT};
 pub use script::{ScriptOptions, ScriptTargets, SCRIPT_OUTPUT};
 pub use settings::{HostTimeouts, JobSettings, Timeout, TimeoutSource};
+pub use unattended::{
+    plan_saved_within, plan_unattended, run_unattended, target_of, Unattended, UnattendedError,
+    UnattendedOutcome, UnattendedRunError, INTERRUPTED,
+};
 
 /// Which hosts a job runs on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,7 +158,8 @@ pub enum JobTarget {
 pub enum JobStep {
     /// Sends the saved snippet `name`, line by line, its variables filled
     /// from each host's values and then from `answers` (the same for every
-    /// host; an empty answer counts).
+    /// host; an empty answer counts). A snippet with steps runs its steps
+    /// on each host instead (#162).
     Snippet {
         name: String,
         #[serde(default)]
@@ -144,6 +194,19 @@ pub enum JobStep {
         file: String,
         #[serde(default)]
         destination: String,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    /// Fetches the file at `path` on each host (host variables such as
+    /// `{{name}}` may be used in it) into `<folder>/<host>/`, through the
+    /// transfer engine over an unattended file connection of its own: for
+    /// tech-support bundles and crash files. The file keeps the name it
+    /// has on the device. A file already there is never replaced: the new
+    /// one gets a numbered name (`name (2).ext`), unless `overwrite` says
+    /// to replace it.
+    FetchFile {
+        path: String,
+        folder: String,
         #[serde(default)]
         overwrite: bool,
     },
@@ -214,6 +277,10 @@ pub struct PlannedFile {
     /// is still the one planned (#137).
     #[serde(skip)]
     modified: Option<std::time::SystemTime>,
+    /// Its SHA-256 when the plan pinned its content
+    /// ([`JobPlan::pin_file`], #159): the run refuses to send other bytes.
+    #[serde(skip)]
+    sha256: Option<String>,
 }
 
 /// How many hosts a file job sends to at once when the run says nothing
@@ -252,11 +319,13 @@ impl JobPlan {
     /// of range.
     pub fn with_settings(mut self, settings: &JobSettings) -> Result<Self, PlanError> {
         settings.check().map_err(PlanError::Settings)?;
-        self.default_parallel = settings.parallel.unwrap_or(if self.file.is_some() {
-            DEFAULT_FILE_PARALLEL
-        } else {
-            DEFAULT_PARALLEL
-        });
+        self.default_parallel = settings.parallel.unwrap_or(
+            if self.file.is_some() || matches!(self.step, JobStep::FetchFile { .. }) {
+                DEFAULT_FILE_PARALLEL
+            } else {
+                DEFAULT_PARALLEL
+            },
+        );
         for host in &mut self.hosts {
             if host.timeouts.is_some() {
                 host.timeouts = Some(HostTimeouts::resolve(&host.work.pace, settings));
@@ -438,6 +507,26 @@ pub struct PlannedHost {
     /// The management address it is reached at (perhaps through jump
     /// hosts).
     pub address: String,
+    /// For a snippet or config backup job, which reaches the host itself:
+    /// how it does (#134). Pre-flight marks a host reached over telnet,
+    /// whose login and commands go unencrypted. `None` for a script, fill
+    /// in or file job (the script picks its own way; files go over SSH).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<Protocol>,
+    /// Telnet runs over TLS for it (#133): encrypted, so pre-flight does
+    /// not mark it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tls: bool,
+    /// For a host a snippet or config backup reaches on a serial console:
+    /// its port (#134). Pre-flight names it: one job's host at a time runs
+    /// on a port, and a port open in a terminal fails the host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial_port: Option<String>,
+    /// For a host on a serial console: the line the job sends to log out
+    /// of it at the end (#134); `None` there: the console stays logged in,
+    /// and pre-flight says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logout: Option<String>,
     /// The environment it is marked with; production hosts are confirmed
     /// before the job starts.
     pub environment: Option<Environment>,
@@ -457,6 +546,13 @@ pub struct PlannedHost {
     /// For sending a file: the path it gets on the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    /// For fetching a file: the path it is fetched from on the host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetch_from: Option<String>,
+    /// For fetching a file: the local folder the host's file goes into
+    /// (`<folder>/<host>`), the host's name made safe as a folder name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetch_into: Option<String>,
     /// For sending a file: whether the upload is checked on the device
     /// afterwards, and with which command (#166). Set again by
     /// [`JobPlan::check_platforms`], which knows what is approved.
@@ -482,6 +578,14 @@ pub struct PlannedHost {
     /// Whether these lines differ from those most hosts get (the first
     /// group of equal lines, when there is a tie).
     pub differs: bool,
+    /// Which of [`Self::lines`] run a command the command guard knows on
+    /// this host (#120), numbered as those lines (from 1), shown with
+    /// secrets hidden. Pre-flight lists them; the start needs them
+    /// confirmed where the guard asks ([`JobPlan::guard_asks`]).
+    pub guarded: Vec<GuardHit>,
+    /// What the command guard asks about on this host.
+    #[serde(skip)]
+    guard: CommandGuard,
     /// What the job sends and how it connects: not shown.
     #[serde(skip)]
     work: HostWork,
@@ -502,6 +606,25 @@ pub enum LineKind {
     Line,
     /// A config backup's show-config command.
     Show,
+    /// What a snippet with steps does (#162), a line of its preview: an
+    /// answer it gives, a pattern it stops at, or one step (what it sends,
+    /// waits for, keeps, and when it runs).
+    Step,
+}
+
+impl LineKind {
+    /// A fixed name for what the digests hash: renaming a variant must not
+    /// change a digest kept in a run.
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Privilege => "privilege",
+            Self::EnableSecret => "enable-secret",
+            Self::Paging => "paging",
+            Self::Line => "line",
+            Self::Show => "show",
+            Self::Step => "step",
+        }
+    }
 }
 
 /// One thing a host will be sent, as pre-flight shows it.
@@ -517,6 +640,31 @@ pub struct PlannedLine {
 type Sent = (LineKind, String, String);
 
 impl PlannedHost {
+    /// A digest of what the host is sent as pre-flight shows it, secrets
+    /// hidden, for the record of a run (#153): SHA-256 in hex over each
+    /// line's kind and shown text. `None` for a job that sends no lines (a
+    /// script, a file) or while variables are missing.
+    fn sent_digest(&self, missing: bool) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let sent = self.sent(missing);
+        if sent.is_empty() {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        for (kind, shown, _) in &sent {
+            for text in [kind.tag().to_string(), shown.clone()] {
+                hash.update((text.len() as u64).to_le_bytes());
+                hash.update(text.as_bytes());
+            }
+        }
+        Some(
+            hash.finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    }
+
     /// What the run sends, in the order it sends it.
     fn sent(&self, missing: bool) -> Vec<Sent> {
         let work = &self.work;
@@ -544,6 +692,11 @@ impl PlannedHost {
                 .map_or(HIDDEN_SECRET, String::as_str);
             out.push((LineKind::Line, shown.to_string(), line.clone()));
         }
+        if let Some(steps) = &work.steps {
+            for (shown, step) in steps.shown.preview().into_iter().zip(steps.plan.preview()) {
+                out.push((LineKind::Step, shown, step));
+            }
+        }
         if let Some(backup) = &work.backup {
             out.push((
                 LineKind::Show,
@@ -556,6 +709,27 @@ impl PlannedHost {
 }
 
 impl JobPlan {
+    /// The logins its hosts would run with dropped, wiped from memory
+    /// (#96): each host's target (its password or key passphrase, its jump
+    /// hosts' too), its enable secret, a telnet or serial console's login
+    /// answers (and a telnet one's jump hosts' logins), and the lines it
+    /// would send (the
+    /// answers to secret-looking variables among them). What is left
+    /// shows the job (names, addresses, what was shown before the start)
+    /// and cannot run it: for the record of a job that has started.
+    pub fn forget_logins(&mut self) {
+        for host in &mut self.hosts {
+            host.work.forget_logins();
+        }
+    }
+
+    /// Whether any host still holds a login to run with (a target, an
+    /// enable secret, a telnet or serial console's login answers): see
+    /// [`Self::forget_logins`].
+    pub fn holds_logins(&self) -> bool {
+        self.hosts.iter().any(|host| host.work.holds_logins())
+    }
+
     /// Fills in each host's [`PlannedHost::lines`] and
     /// [`PlannedHost::differs`] from what the run will send.
     fn fill_lines(&mut self) {
@@ -593,12 +767,53 @@ impl JobPlan {
             .map(|one| common.is_some_and(|(common, _)| one != common))
             .collect();
         for ((host, lines), differs) in self.hosts.iter_mut().zip(sent).zip(differs) {
+            // Checked as sent, named as shown (a secret stays hidden); the
+            // enable secret is never a command, and a step's preview line
+            // is checked by what it sends (below).
+            host.guarded = host
+                .guard
+                .check(lines.iter().map(|(kind, _, sent)| match kind {
+                    LineKind::EnableSecret | LineKind::Step => "",
+                    _ => sent.as_str(),
+                }))
+                .into_iter()
+                .map(|hit| GuardHit {
+                    line: lines[hit.number - 1].1.clone(),
+                    ..hit
+                })
+                .collect();
+            if let Some(steps) = &host.work.steps {
+                let before = lines
+                    .iter()
+                    .filter(|(kind, _, _)| *kind != LineKind::Step)
+                    .count();
+                host.guarded.extend(
+                    steps
+                        .plan
+                        .guarded_in_preview(&steps.shown, &host.guard)
+                        .into_iter()
+                        .map(|hit| GuardHit {
+                            number: before + hit.number,
+                            ..hit
+                        }),
+                );
+            }
             host.lines = lines
                 .into_iter()
                 .map(|(kind, text, _)| PlannedLine { kind, text })
                 .collect();
             host.differs = differs;
         }
+    }
+
+    /// Whether the start needs the user's yes to the lines that run a
+    /// command the command guard knows (#120, [`PlannedHost::guarded`]):
+    /// when a production host has one, always; when another host has one,
+    /// if `outside_production` (the user's preference) says so.
+    pub fn guard_asks(&self, outside_production: bool) -> bool {
+        self.hosts
+            .iter()
+            .any(|host| crate::guard::asks(&host.guarded, host.environment, outside_production))
     }
 
     /// What identifies exactly what the job will send each host, unhidden:
@@ -628,8 +843,15 @@ impl JobPlan {
             field("\0host");
             field(&host.id.to_string());
             for (kind, _, text) in host.sent(missing) {
-                field(&format!("{kind:?}"));
+                field(kind.tag());
                 field(&text);
+            }
+            // A snippet's steps exactly as filled (#162): every line,
+            // answer, pattern, wait, timeout, condition and value kept,
+            // and the prompt.
+            if let Some(steps) = host.work.steps.as_ref().filter(|_| !missing) {
+                field("\0steps");
+                field(&steps.plan.digest());
             }
             field(host.work.error_patterns.as_deref().unwrap_or("\0none"));
             field(host.work.pace.pager.as_deref().unwrap_or("\0none"));
@@ -742,19 +964,25 @@ impl KeyPlace {
     /// The keys `target`'s session checks: each jump host's, then the
     /// device's.
     fn of(target: &SshTarget) -> Vec<Self> {
-        target
-            .jump_hosts
+        let mut places = Self::of_jumps(&target.jump_hosts);
+        places.push(Self {
+            jump_host: None,
+            host: target.host.clone(),
+            port: target.port,
+        });
+        places
+    }
+
+    /// The keys a session through `jump_hosts` checks on the way: each
+    /// jump host's (a telnet device has none of its own, #134).
+    fn of_jumps(jump_hosts: &[JumpHost]) -> Vec<Self> {
+        jump_hosts
             .iter()
             .map(|jump| Self {
                 jump_host: Some(jump.name.clone()),
                 host: jump.host.clone(),
                 port: jump.port,
             })
-            .chain(std::iter::once(Self {
-                jump_host: None,
-                host: target.host.clone(),
-                port: target.port,
-            }))
             .collect()
     }
 
@@ -795,6 +1023,9 @@ struct HostWork {
     /// hidden: what a failure reason and the kept output may show of them
     /// (#94). Equal to `lines` when there are none.
     shown_lines: Vec<String>,
+    /// For a snippet with steps (#162): the steps the core runs on the
+    /// host in place of lines; `None` while variables are missing.
+    steps: Option<JobSteps>,
     /// For a snippet that does not carry on after errors: the pattern of
     /// the platform's error lines (#156). `None`: nothing stops the host
     /// (carry on, or the platform has none).
@@ -807,6 +1038,8 @@ struct HostWork {
     napalm_driver: Option<&'static str>,
     /// For sending a file: the path the file gets on the host.
     remote: Option<String>,
+    /// For fetching a file: where it comes from and goes.
+    fetch: Option<fetch::FetchWork>,
     /// For sending a file: the host's platform definition, if one applies
     /// (for the SCP hint after a fall back).
     definition: Option<PlatformDefinition>,
@@ -827,6 +1060,90 @@ struct HostWork {
     /// run sends them: a job runs the host only if it is built in or
     /// approved ([`Approvals::trusts`]).
     platform: Option<PlatformInUse>,
+    /// For a host reached over telnet (#134): its session, which logs in
+    /// by answering the device's questions from the credential profile.
+    /// `None`: the host is reached over SSH, with `target`.
+    console: Option<Console>,
+}
+
+/// The steps of a snippet a job runs on one host (#162), as planned for it.
+#[derive(Debug, Clone)]
+struct JobSteps {
+    /// Filled with the host's values and the job's answers: what runs.
+    plan: StepsPlan,
+    /// The same, the answers to secret-looking variables hidden (#94):
+    /// what pre-flight shows.
+    shown: StepsPlan,
+    /// The host's paste line delay, kept after a step that waits for
+    /// nothing.
+    line_delay: std::time::Duration,
+    /// The answers to secret-looking variables, kept out of the host's
+    /// output and failure reason should the device echo them.
+    secrets: Vec<String>,
+}
+
+impl PartialEq for JobSteps {
+    fn eq(&self, other: &Self) -> bool {
+        self.plan.digest() == other.plan.digest()
+            && self.shown.preview() == other.shown.preview()
+            && self.line_delay == other.line_delay
+            && self.secrets == other.secrets
+    }
+}
+
+impl Eq for JobSteps {}
+
+/// A telnet or serial session a job opens to a host (#134), as worked out
+/// at plan time: its target (a telnet one with its jump hosts, or a serial
+/// one) and its origin, which carries the login answers (never entering
+/// enable mode: the job does that).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Console {
+    target: ConsoleTarget,
+    origin: HostOrigin,
+    /// For a serial console: the command that logs out of it at the end
+    /// of the host (the platform's), if one is known.
+    logout: Option<String>,
+}
+
+/// Where a [`Console`] connects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConsoleTarget {
+    Telnet(Box<TelnetTarget>),
+    Serial(SerialTarget),
+}
+
+impl Console {
+    /// The serial port it opens, if it is a serial console.
+    fn serial_port(&self) -> Option<&str> {
+        match &self.target {
+            ConsoleTarget::Serial(serial) => Some(&serial.port),
+            ConsoleTarget::Telnet(_) => None,
+        }
+    }
+
+    /// Its login answers dropped (wiped as they go), and a telnet
+    /// console's jump hosts' logins (#96).
+    fn forget_logins(&mut self) {
+        self.origin.forget_login_answers();
+        if let ConsoleTarget::Telnet(telnet) = &mut self.target {
+            telnet.forget_secrets();
+        }
+    }
+
+    /// Whether it holds login answers, or a jump host's login.
+    fn holds_logins(&self) -> bool {
+        self.origin.login_answers().is_some()
+            || matches!(&self.target, ConsoleTarget::Telnet(telnet) if telnet.holds_secret())
+    }
+
+    /// The session's target.
+    fn session_target(&self) -> SessionTarget {
+        match &self.target {
+            ConsoleTarget::Telnet(telnet) => SessionTarget::Telnet(telnet.as_ref().clone()),
+            ConsoleTarget::Serial(serial) => SessionTarget::Serial(serial.clone()),
+        }
+    }
 }
 
 /// The definition's pager pattern and timeouts, as a host's run uses them.
@@ -876,6 +1193,9 @@ struct BackupWork {
     ignored_lines: Option<String>,
     /// How many versions and days the host's history keeps (#163).
     retention: Retention,
+    /// The definition's secret patterns, added to the masking rules of
+    /// what the git store commits (#346).
+    secret_patterns: Option<String>,
 }
 
 /// An enable secret, kept out of `Debug` and wiped when dropped.
@@ -885,6 +1205,59 @@ struct EnableSecret(String);
 impl std::fmt::Debug for EnableSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("EnableSecret(<hidden>)")
+    }
+}
+
+/// The masking rules of a host's backup: its platform's secret patterns
+/// added to the built-in ones (#346).
+fn masking_of(work: &HostWork) -> crate::configs::MaskRules {
+    crate::configs::MaskRules::with_pattern(
+        work.backup
+            .as_ref()
+            .and_then(|backup| backup.secret_patterns.as_deref()),
+    )
+    .unwrap_or_default()
+}
+
+impl HostWork {
+    /// The logins it holds dropped, wiped: see [`JobPlan::forget_logins`].
+    fn forget_logins(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(mut target) = self.target.take() {
+            target.wipe();
+        }
+        self.enable_secret = None;
+        for line in &mut self.lines {
+            line.zeroize();
+        }
+        self.lines.clear();
+        // Its answers may hold secrets too (each plan wipes its lines and
+        // answers as it is dropped).
+        if let Some(mut steps) = self.steps.take() {
+            for secret in &mut steps.secrets {
+                secret.zeroize();
+            }
+        }
+        if let Some(console) = &mut self.console {
+            console.forget_logins();
+        }
+    }
+
+    /// Whether it still holds a login: see [`JobPlan::holds_logins`].
+    fn holds_logins(&self) -> bool {
+        self.target.is_some()
+            || self.enable_secret.is_some()
+            || self.console.as_ref().is_some_and(Console::holds_logins)
+    }
+}
+
+impl Drop for HostWork {
+    /// The login it was planned with is overwritten in memory, not only let
+    /// go (#96: a plan dropped when the vault locks, a job's host whose
+    /// login was never taken): the lines too, which may hold answers to
+    /// secret-looking variables.
+    fn drop(&mut self) {
+        self.forget_logins();
     }
 }
 
@@ -920,9 +1293,26 @@ pub enum SkipReason {
     /// reload, say).
     #[error("it is no longer in the workspace")]
     Gone,
-    /// Jobs only run over SSH.
-    #[error("it is reached over {}, and jobs only run over SSH", .protocol.as_str())]
+    /// A job that runs only over SSH (sending a file, filling in from
+    /// devices), and the host is reached another way.
+    #[error("it is reached over {}, and this job runs only over SSH", .protocol.as_str())]
     NotSsh { protocol: Protocol },
+    /// A snippet or config backup, and the host is reached over telnet or
+    /// on a serial console with its `answer_login` setting off (#134): the
+    /// device asks for the login in its output, and a job cannot type it.
+    #[error("it is reached {} and does not answer the device's login questions from its credential profile (the Answer the login setting is off), and a job cannot type a login", reached(*.protocol))]
+    NoLoginAnswers { protocol: Protocol },
+    /// A snippet or config backup, and the host is reached over raw TCP
+    /// (#133): it has no login a job could answer, and no prompt to
+    /// recognise without one.
+    #[error("it is reached over raw TCP, which has no login a job can answer, and jobs do not run over raw TCP")]
+    RawTcp,
+    /// A snippet or config backup over telnet or on a serial console, and
+    /// the host's credential profile logs in with a key or the agent
+    /// (#134): it has no password to answer the device's password question
+    /// with.
+    #[error("it answers the device's login questions, and its credential profile {profile} has no password (it logs in with a key or the agent) to answer the password question with")]
+    NoLoginPassword { profile: String },
     /// No platform applies to it, or the one that applies names no usable
     /// definition.
     #[error("{}", no_platform(.platform))]
@@ -972,6 +1362,13 @@ pub enum SkipReason {
     /// no file folder.
     #[error("{}", no_destination(.platform))]
     NoDestination { platform: Option<String> },
+    /// Fetching a file whose path (variables filled in) names no file.
+    #[error("the path {path:?} to fetch names no file")]
+    NoFetchFile { path: String },
+    /// A snippet with steps (#162) whose steps cannot be made ready for
+    /// the host (its platform's prompt pattern cannot be used, say).
+    #[error("the snippet's steps cannot run on it: {error}")]
+    Steps { error: String },
     /// Sending a file, and the destination uses host variables the host
     /// has no value for.
     #[error("the destination uses {}, which it has no value for", braced(.names))]
@@ -979,6 +1376,38 @@ pub enum SkipReason {
     /// The credential store could not be read (a locked vault, say).
     #[error("{error}")]
     Credentials { error: String },
+    /// Its stored password would go to another address than it last went
+    /// to on this computer (#93): a job never sends it there unasked.
+    #[error("{changes}: a job does not send its stored password to a new address; connect to it once from the Hosts view and confirm the address")]
+    AddressChanged { changes: String },
+    /// A run with nobody to confirm it (#159, [`Unattended`]), and the
+    /// host is marked production: left out unless the run was told to
+    /// include production hosts.
+    #[error("it is marked production, and a run with nobody to confirm it leaves production hosts out unless it is told to include them")]
+    Production,
+    /// A run with nobody to confirm it (#159, [`Unattended`]), and the
+    /// host would be sent lines the command guard asks about (#120): left
+    /// out unless the run was told to send them.
+    #[error("the command guard asks before sending it {}, and a run with nobody to confirm it leaves the host out unless it is told to send them", quoted(.lines))]
+    Guarded { lines: Vec<String> },
+}
+
+/// `lines` quoted, joined: `"reload", "erase startup-config"`.
+fn quoted(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|line| format!("{line:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl SkipReason {
+    fn address_changed(changes: &crate::credentials::AddressChanges) -> Self {
+        let said: Vec<String> = changes.changes.iter().map(ToString::to_string).collect();
+        Self::AddressChanged {
+            changes: said.join("; "),
+        }
+    }
 }
 
 /// Why `host` has no usable platform definition: the one its platform
@@ -1045,23 +1474,26 @@ pub enum PlanError {
     /// A snippet step that the workspace does not have.
     #[error("there is no snippet called {0}")]
     NoSuchSnippet(String),
-    /// A snippet step whose snippet has steps (#23): those run on an open
-    /// session, not in a job.
-    #[error("the snippet {0} has steps, which run on an open session, not in a job")]
-    SnippetHasSteps(String),
     /// A script step whose script the workspace does not have.
     #[error("{0}")]
     NoSuchScript(#[from] ScriptError),
     /// Sending a file that cannot be read here.
     #[error("the file {path} cannot be sent: {reason}")]
     LocalFile { path: String, reason: String },
+    /// Fetching files into a folder that cannot be used.
+    #[error("files cannot be fetched into {path}: {reason}")]
+    LocalFolder { path: String, reason: String },
+    /// Fetching a file with no path typed.
+    #[error("it names no file to fetch")]
+    NoFetchPath,
     /// A job setting out of range (#157).
     #[error("{0}")]
     Settings(String),
 }
 
 /// Works out the pre-flight list of running `step` on `target`, connecting
-/// to nothing. A host runs if it is reached over SSH, a usable platform
+/// to nothing. A host runs if it is reached over SSH (or, for a snippet or
+/// config backup, over telnet with `answer_login` on), a usable platform
 /// definition applies to it, its credential profile is stored, and its jump
 /// hosts (if any) all have stored profiles too; every other host is
 /// skipped with the first of those reasons that applies.
@@ -1116,6 +1548,10 @@ fn plan_hosts(
         JobStep::SendFile { file, .. } => Some(local_file(file)?),
         _ => None,
     };
+    let fetch_folder = match step {
+        JobStep::FetchFile { path, folder, .. } => Some(fetch::planned_folder(path, folder)?),
+        _ => None,
+    };
 
     let mut plan = JobPlan {
         step: step.clone(),
@@ -1125,7 +1561,7 @@ fn plan_hosts(
         missing_variables: Vec::new(),
         workspace: workspace.id().map(str::to_string),
         script,
-        default_parallel: if file.is_some() {
+        default_parallel: if file.is_some() || fetch_folder.is_some() {
             DEFAULT_FILE_PARALLEL
         } else {
             DEFAULT_PARALLEL
@@ -1151,8 +1587,13 @@ fn plan_hosts(
                 let name = plan.file.as_ref().map_or("", |file| file.name.as_str());
                 file_runnable(workspace, profiles, &host, destination, name)
             }
+            JobStep::FetchFile { path, .. } => {
+                let folder = fetch_folder.as_deref().expect("a fetch plans its folder");
+                fetch_runnable(workspace, profiles, &host, path, folder)
+            }
             _ => runnable(workspace, profiles, &host, step),
         };
+        let guard = workspace.command_guard(&id);
         match runs {
             Ok((work, platform)) => {
                 let environment = host.settings.environment.as_ref().map(|e| e.value);
@@ -1163,15 +1604,32 @@ fn plan_hosts(
                     id,
                     name: host.host.name.clone(),
                     address: host.host.address.clone(),
+                    protocol: matches!(step, JobStep::Snippet { .. } | JobStep::ConfigBackup)
+                        .then_some(host.settings.protocol.value),
+                    tls: host.settings.protocol.value == Protocol::Telnet
+                        && host.settings.telnet_tls.value,
+                    serial_port: work
+                        .console
+                        .as_ref()
+                        .and_then(Console::serial_port)
+                        .map(str::to_string),
+                    logout: work
+                        .console
+                        .as_ref()
+                        .and_then(|console| console.logout.clone()),
                     environment,
                     platform,
                     platform_in_use: work.platform.clone(),
                     platform_warning: None,
                     destination: work.remote.clone(),
+                    fetch_from: work.fetch.as_ref().map(|fetch| fetch.remote.clone()),
+                    fetch_into: None,
                     verification: upload_verification(&work, None),
                     host_keys: None,
                     lines: Vec::new(),
                     differs: false,
+                    guarded: Vec::new(),
+                    guard,
                     on_error: match step {
                         JobStep::Snippet { carry_on: true, .. } => Some(ErrorRule::CarryOn),
                         JobStep::Snippet { .. } => Some(match &work.error_patterns {
@@ -1199,35 +1657,44 @@ fn plan_hosts(
     if let Some(script) = &mut plan.script {
         script.profiles = script_profiles(workspace, &plan.hosts);
     }
+    if let Some(folder) = &fetch_folder {
+        fetch::assign_folders(folder, &mut plan.hosts);
+    }
 
     let JobStep::Snippet { name, answers, .. } = step else {
         return Ok(plan);
     };
-    // Whatever hosts it runs on, none at all included.
-    if let Some(snippet) = workspace.snippet(name).filter(|s| s.steps.is_some()) {
-        return Err(PlanError::SnippetHasSteps(snippet.name.clone()));
-    }
     let step_answers = answers;
     let answers: Variables = answers.iter().collect();
+    // The secret-looking answers, and the answers again with those hidden,
+    // for what is shown and kept of them (#94).
+    let secret =
+        |name: &str, answer: &str| crate::import::is_secret_name(name) && !answer.is_empty();
+    let hidden: Variables = step_answers
+        .iter()
+        .map(|(name, answer)| {
+            (
+                name,
+                if secret(name, answer) {
+                    run::HIDDEN_SECRET
+                } else {
+                    answer.as_str()
+                },
+            )
+        })
+        .collect();
+    if workspace.snippet(name).is_some_and(|s| s.steps.is_some()) {
+        let secrets = step_answers
+            .iter()
+            .filter(|(name, answer)| secret(name, answer))
+            .map(|(_, answer)| answer.clone())
+            .collect();
+        plan_steps(workspace, name, &mut plan, &answers, &hidden, secrets)?;
+        return Ok(plan);
+    }
     let ids: Vec<Option<HostId>> = plan.hosts.iter().map(|h| Some(h.id.clone())).collect();
     match workspace.expand_snippet_for_each(name, &ids, &answers) {
         Ok(lines) => {
-            // The lines again with the secret-looking answers hidden, for
-            // what is kept of them (#94).
-            let hidden: Variables = step_answers
-                .iter()
-                .map(|(name, answer)| {
-                    let hide = crate::import::is_secret_name(name) && !answer.is_empty();
-                    (
-                        name,
-                        if hide {
-                            run::HIDDEN_SECRET
-                        } else {
-                            answer.as_str()
-                        },
-                    )
-                })
-                .collect();
             // Failing closed: if the second expansion cannot be made as
             // wanted, every line is shown as hidden whole.
             let mut shown = workspace
@@ -1245,14 +1712,87 @@ fn plan_hosts(
         }
         Err(ExpandError::Missing(missing)) => plan.missing_variables = missing.names,
         Err(ExpandError::NoSuchSnippet(name)) => return Err(PlanError::NoSuchSnippet(name)),
-        Err(ExpandError::HasSteps(name)) => return Err(PlanError::SnippetHasSteps(name)),
-        Err(ExpandError::NoSteps(_) | ExpandError::BadSteps { .. }) => {
-            unreachable!("expanding a snippet as lines never asks for its steps")
+        Err(ExpandError::HasSteps(_) | ExpandError::NoSteps(_) | ExpandError::BadSteps { .. }) => {
+            unreachable!("a snippet with steps is planned as steps")
         }
         // Every host that runs was just resolved.
         Err(ExpandError::NoSuchHost(_)) => unreachable!("a planned host is in the workspace"),
     }
     Ok(plan)
+}
+
+/// Fills the steps of the snippet `name` (#162) for each host of `plan`,
+/// with its own values and then `answers` (`hidden`: the same with the
+/// answers to secret-looking variables hidden, for what pre-flight shows),
+/// waiting for its platform's prompt. Without a value for every variable on
+/// every host, the variables some host lacks, once each in the snippet's
+/// order, are missing. A host its steps cannot be made ready for (its
+/// platform's prompt pattern cannot be used) is skipped with why.
+fn plan_steps(
+    workspace: &Workspace,
+    name: &str,
+    plan: &mut JobPlan,
+    answers: &Variables,
+    hidden: &Variables,
+    secrets: Vec<String>,
+) -> Result<(), PlanError> {
+    let mut missing: Vec<String> = Vec::new();
+    let mut hosts = Vec::with_capacity(plan.hosts.len());
+    for mut host in std::mem::take(&mut plan.hosts) {
+        let filled = workspace
+            .plan_snippet_steps(name, Some(&host.id), answers)
+            .and_then(|real| {
+                let shown = workspace.plan_snippet_steps(name, Some(&host.id), hidden)?;
+                Ok((real, shown))
+            });
+        match filled {
+            Ok((plan, shown)) => {
+                let line_delay = workspace
+                    .resolve_host(&host.id)
+                    .map_or(0, |resolved| resolved.settings.paste_line_delay.value);
+                host.work.steps = Some(JobSteps {
+                    plan,
+                    shown,
+                    line_delay: std::time::Duration::from_millis(u64::from(line_delay)),
+                    secrets: secrets.clone(),
+                });
+                hosts.push(host);
+            }
+            Err(ExpandError::Missing(lacking)) => {
+                missing.extend(lacking.names);
+                hosts.push(host);
+            }
+            Err(ExpandError::BadSteps { problem, .. }) => {
+                plan.production.retain(|id| *id != host.id);
+                let reason = SkipReason::Steps { error: problem };
+                plan.skipped.push(SkippedHost {
+                    id: host.id.clone(),
+                    name: host.name.clone(),
+                    message: reason.to_string(),
+                    reason,
+                });
+            }
+            Err(ExpandError::NoSuchSnippet(name)) => return Err(PlanError::NoSuchSnippet(name)),
+            // Every host that runs was just resolved; the snippet has steps.
+            Err(
+                ExpandError::NoSuchHost(_) | ExpandError::NoSteps(_) | ExpandError::HasSteps(_),
+            ) => {
+                unreachable!("a planned host's steps are planned")
+            }
+        }
+    }
+    plan.hosts = hosts;
+    if !missing.is_empty() {
+        let variables = workspace
+            .snippet(name)
+            .map(|snippet| snippet.variables())
+            .unwrap_or_default();
+        plan.missing_variables = variables
+            .into_iter()
+            .filter(|variable| missing.contains(variable))
+            .collect();
+    }
+    Ok(())
 }
 
 /// Plans the step of the kept run `run` again on its target, as the
@@ -1314,7 +1854,10 @@ pub fn plan_saved(
 }
 
 /// The hosts `target` names, each once, in order.
-fn target_hosts(workspace: &Workspace, target: &JobTarget) -> Result<Vec<HostId>, PlanError> {
+pub(crate) fn target_hosts(
+    workspace: &Workspace,
+    target: &JobTarget,
+) -> Result<Vec<HostId>, PlanError> {
     match target {
         JobTarget::Folder { path } => {
             let folder = workspace
@@ -1368,9 +1911,16 @@ fn runnable(
 ) -> Result<(HostWork, String), SkipReason> {
     let id = &host.host.id;
     let protocol = host.settings.protocol.value;
-    if protocol != Protocol::Ssh {
-        return Err(SkipReason::NotSsh { protocol });
-    }
+    // Over telnet a job logs in only by the answers the session gives the
+    // device's login questions from the profile (#131): it cannot type.
+    // So on a serial console too (#134, part 2).
+    let console_way = match protocol {
+        Protocol::Ssh => None,
+        Protocol::Telnet if host.settings.answer_login.value => Some(HostWay::Telnet),
+        Protocol::Serial if host.settings.answer_login.value => Some(HostWay::Serial),
+        Protocol::Raw => return Err(SkipReason::RawTcp),
+        Protocol::Telnet | Protocol::Serial => return Err(SkipReason::NoLoginAnswers { protocol }),
+    };
     let listed = workspace
         .host_platform_listed(id)
         .ok_or_else(|| no_platform_reason(workspace, host))?;
@@ -1379,19 +1929,37 @@ fn runnable(
         JobStep::Snippet { .. }
         | JobStep::Script { .. }
         | JobStep::Enrich
-        | JobStep::SendFile { .. } => None,
+        | JobStep::SendFile { .. }
+        | JobStep::FetchFile { .. } => None,
         JobStep::ConfigBackup => Some(BackupWork {
             command: given(&definition.show_config).ok_or_else(|| SkipReason::NoShowConfig {
                 platform: definition.name.clone(),
             })?,
             ignored_lines: given(&definition.ignored_lines),
             retention: retention_of(&host.settings),
+            secret_patterns: given(&definition.secret_patterns),
         }),
     };
-    let profile = match profiles.login_with(id, Protocol::Ssh).map_err(skip)? {
+    let profile = match profiles.login_with(id, protocol).map_err(skip)? {
         HostLogin::Profile { profile, .. } => profile,
         HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
-        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Serial => {
+        HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
+        HostLogin::Telnet | HostLogin::Serial if console_way.is_some() => {
+            let named = host
+                .settings
+                .credential_profile
+                .as_ref()
+                .ok_or(SkipReason::NoProfile)?;
+            match profiles.profile(&named.value).map_err(skip)? {
+                Some(stored) => stored.name.clone(),
+                None => {
+                    return Err(SkipReason::ProfileNotSetUp {
+                        profile: named.value.clone(),
+                    })
+                }
+            }
+        }
+        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Raw | HostLogin::Serial => {
             return Err(SkipReason::NoProfile)
         }
     };
@@ -1401,21 +1969,46 @@ fn runnable(
         .and_then(|stored| stored.enable_secret.clone())
         .filter(|secret| !secret.is_empty())
         .map(EnableSecret);
-    let jump_hosts = profiles.jump_hosts(id).map_err(skip)?;
+    // A serial console has no jump hosts, whatever its folder says.
+    let jump_hosts = match protocol {
+        Protocol::Serial => Vec::new(),
+        Protocol::Ssh | Protocol::Telnet | Protocol::Raw => {
+            profiles.jump_hosts(id).map_err(skip)?
+        }
+    };
     if let Some(jump) = jump_hosts.iter().find(|j| j.auth == SshAuth::Prompt) {
         return Err(SkipReason::JumpHostNeedsLogin {
             jump_host: jump.name.clone(),
         });
     }
-    let target = profiles.profile_target(id).map_err(skip)?;
-    if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
-        return Err(SkipReason::KeyNeedsPassphrase {
-            key_file: key_file.display().to_string(),
-        });
-    }
+    let (target, console, keys) = if let Some(way) = console_way {
+        // Only the jump hosts have keys of their own to unlock.
+        let mut hops = host.ssh_target_with(String::new(), SshAuth::Prompt);
+        hops.jump_hosts = jump_hosts;
+        if let Some(key_file) = crate::session::key_needing_passphrase(&hops) {
+            return Err(SkipReason::KeyNeedsPassphrase {
+                key_file: key_file.display().to_string(),
+            });
+        }
+        let console = console_session(profiles, id, way, listed)?;
+        let keys = match &console.target {
+            ConsoleTarget::Telnet(telnet) => KeyPlace::of_jumps(&telnet.jump_hosts),
+            ConsoleTarget::Serial(_) => Vec::new(),
+        };
+        (None, Some(console), keys)
+    } else {
+        let target = profiles.profile_target(id).map_err(skip)?;
+        if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
+            return Err(SkipReason::KeyNeedsPassphrase {
+                key_file: key_file.display().to_string(),
+            });
+        }
+        let keys = KeyPlace::of(&target);
+        (Some(target), None, keys)
+    };
     let work = HostWork {
-        keys: KeyPlace::of(&target),
-        target: Some(target),
+        keys,
+        target,
         profile: Some(profile),
         enable_secret,
         prompt: definition.prompt.clone(),
@@ -1424,6 +2017,7 @@ fn runnable(
         disable_paging: given(&definition.disable_paging),
         lines: Vec::new(),
         shown_lines: Vec::new(),
+        steps: None,
         error_patterns: match step {
             JobStep::Snippet {
                 carry_on: false, ..
@@ -1434,12 +2028,66 @@ fn runnable(
         backup,
         napalm_driver: None,
         remote: None,
+        fetch: None,
         definition: None,
         upload_check: UploadCheck::Off,
         listed: None,
         platform: Some(PlatformInUse::from(listed)),
+        console,
     };
     Ok((work, definition.name.clone()))
+}
+
+/// The telnet or serial session a job opens to the host `id` (#134):
+/// telnet through its jump hosts, logging in with the answers its profile
+/// gives (the session never enters enable mode: the job does), never
+/// typing anti-idle text; on a serial console, logging out at the end with
+/// the platform's logout command, if it has one
+/// ([`crate::platform::logout_command`]).
+fn console_session(
+    profiles: &Profiles<'_>,
+    id: &HostId,
+    way: HostWay,
+    listed: &ListedPlatform,
+) -> Result<Console, SkipReason> {
+    let session = profiles.job_console_session(id, way).map_err(skip)?;
+    let Some(answers) = session.origin.login_answers() else {
+        return Err(SkipReason::NoProfile);
+    };
+    // A key or agent profile answers only the username: the device's
+    // password question would wait the whole quiet time unanswered.
+    if !answers.has_password() {
+        return Err(SkipReason::NoLoginPassword {
+            profile: answers.profile.clone(),
+        });
+    }
+    let (target, logout) = match session.target {
+        SessionTarget::Telnet(mut telnet) => {
+            // A job never types anti-idle text (#111): only a terminal does.
+            telnet.anti_idle = None;
+            // Closing the connection ends the device's line.
+            (ConsoleTarget::Telnet(Box::new(telnet)), None)
+        }
+        SessionTarget::Serial(serial) => (
+            ConsoleTarget::Serial(serial),
+            crate::platform::logout_command(&listed.definition, listed.source),
+        ),
+        _ => unreachable!("a telnet or serial session"),
+    };
+    Ok(Console {
+        target,
+        origin: session.origin,
+        logout,
+    })
+}
+
+/// How a host reached over `protocol` is: "over telnet", "on a serial
+/// console".
+fn reached(protocol: Protocol) -> String {
+    match protocol {
+        Protocol::Serial => "on a serial console".into(),
+        _ => format!("over {}", protocol.as_str()),
+    }
 }
 
 /// How `host` takes part in a script job (nothing to drive: the script
@@ -1474,15 +2122,18 @@ fn script_runnable(
         disable_paging: None,
         lines: Vec::new(),
         shown_lines: Vec::new(),
+        steps: None,
         error_patterns: None,
         pace: Pace::default(),
         backup: None,
         napalm_driver: None,
         remote: None,
+        fetch: None,
         definition: None,
         upload_check: UploadCheck::Off,
         listed: None,
         platform: None,
+        console: None,
     };
     let platform = host
         .settings
@@ -1517,7 +2168,8 @@ fn enrich_runnable(
     let profile = match profiles.login_with(id, Protocol::Ssh).map_err(skip)? {
         HostLogin::Profile { profile, .. } => profile,
         HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
-        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Serial => {
+        HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
+        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Raw | HostLogin::Serial => {
             return Err(SkipReason::NoProfile)
         }
     };
@@ -1539,15 +2191,18 @@ fn enrich_runnable(
         disable_paging: None,
         lines: Vec::new(),
         shown_lines: Vec::new(),
+        steps: None,
         error_patterns: None,
         pace: Pace::default(),
         backup: None,
         napalm_driver: Some(driver),
         remote: None,
+        fetch: None,
         definition: None,
         upload_check: UploadCheck::Off,
         listed: None,
         platform: None,
+        console: None,
     };
     Ok((work, definition.name.clone()))
 }
@@ -1573,7 +2228,96 @@ fn local_file(path: &str) -> Result<PlannedFile, PlanError> {
         size: metadata.len(),
         path: full,
         modified: metadata.modified().ok(),
+        sha256: None,
     })
+}
+
+/// The credential profile a file job logs in to `host` with, or why it
+/// cannot: it is not reached over SSH, has no stored profile, or sits
+/// behind a jump host that would ask for a login.
+fn file_login(profiles: &Profiles<'_>, host: &ResolvedHost) -> Result<String, SkipReason> {
+    let id = &host.host.id;
+    let protocol = host.settings.protocol.value;
+    if protocol != Protocol::Ssh {
+        return Err(SkipReason::NotSsh { protocol });
+    }
+    let profile = match profiles.login_with(id, Protocol::Ssh).map_err(skip)? {
+        HostLogin::Profile { profile, .. } => profile,
+        HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
+        HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
+        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Raw | HostLogin::Serial => {
+            return Err(SkipReason::NoProfile)
+        }
+    };
+    let jump_hosts = profiles.jump_hosts(id).map_err(skip)?;
+    if let Some(jump) = jump_hosts.iter().find(|j| j.auth == SshAuth::Prompt) {
+        return Err(SkipReason::JumpHostNeedsLogin {
+            jump_host: jump.name.clone(),
+        });
+    }
+    Ok(profile)
+}
+
+/// How `host` takes part in fetching the file `path` (host variables
+/// filled in) into the local folder `folder`: its target and where the file
+/// comes from, or why it cannot (as for sending a file; or the path uses a
+/// variable the host has no value for, or names no file).
+fn fetch_runnable(
+    workspace: &Workspace,
+    profiles: &Profiles<'_>,
+    host: &ResolvedHost,
+    path: &str,
+    folder: &std::path::Path,
+) -> Result<(HostWork, String), SkipReason> {
+    let id = &host.host.id;
+    let profile = file_login(profiles, host)?;
+    let remote = Template::parse(path.trim())
+        .fill(&host.variables())
+        .map_err(|missing| SkipReason::DestinationVariables {
+            names: missing.names,
+        })?;
+    let remote = remote.trim().to_string();
+    if fetch::file_name(&remote).is_none() {
+        return Err(SkipReason::NoFetchFile { path: remote });
+    }
+    let listed = workspace.host_platform_listed(id);
+    let definition = listed.map(|listed| listed.definition.clone());
+    let platform = host.settings.platform.as_ref().map(|p| p.value.clone());
+    let target = profiles.profile_target(id).map_err(skip)?;
+    if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
+        return Err(SkipReason::KeyNeedsPassphrase {
+            key_file: key_file.display().to_string(),
+        });
+    }
+    let work = HostWork {
+        keys: KeyPlace::of(&target),
+        target: Some(target),
+        profile: Some(profile),
+        enable_secret: None,
+        prompt: String::new(),
+        privilege_command: None,
+        privilege_prompt: None,
+        disable_paging: None,
+        lines: Vec::new(),
+        shown_lines: Vec::new(),
+        steps: None,
+        error_patterns: None,
+        pace: Pace::default(),
+        backup: None,
+        napalm_driver: None,
+        remote: None,
+        fetch: Some(fetch::FetchWork {
+            remote,
+            folder: folder.to_path_buf(),
+            dir: String::new(),
+        }),
+        upload_check: UploadCheck::Off,
+        listed: None,
+        definition,
+        platform: None,
+        console: None,
+    };
+    Ok((work, platform.unwrap_or_default()))
 }
 
 /// How `host` takes part in sending the file `name` (its target and the
@@ -1590,23 +2334,7 @@ fn file_runnable(
     name: &str,
 ) -> Result<(HostWork, String), SkipReason> {
     let id = &host.host.id;
-    let protocol = host.settings.protocol.value;
-    if protocol != Protocol::Ssh {
-        return Err(SkipReason::NotSsh { protocol });
-    }
-    let profile = match profiles.login_with(id, Protocol::Ssh).map_err(skip)? {
-        HostLogin::Profile { profile, .. } => profile,
-        HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
-        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Serial => {
-            return Err(SkipReason::NoProfile)
-        }
-    };
-    let jump_hosts = profiles.jump_hosts(id).map_err(skip)?;
-    if let Some(jump) = jump_hosts.iter().find(|j| j.auth == SshAuth::Prompt) {
-        return Err(SkipReason::JumpHostNeedsLogin {
-            jump_host: jump.name.clone(),
-        });
-    }
+    let profile = file_login(profiles, host)?;
     let listed = workspace.host_platform_listed(id);
     let definition = listed.map(|listed| listed.definition.clone());
     let platform = host.settings.platform.as_ref().map(|p| p.value.clone());
@@ -1658,15 +2386,18 @@ fn file_runnable(
         disable_paging: None,
         lines: Vec::new(),
         shown_lines: Vec::new(),
+        steps: None,
         error_patterns: None,
         pace: Pace::default(),
         backup: None,
         napalm_driver: None,
         remote: Some(crate::files::join_path(&folder, name)),
+        fetch: None,
         upload_check: UploadCheck::of(definition.as_ref(), host.settings.verify_uploads.value),
         listed: listed.cloned(),
         definition,
         platform: from_definition,
+        console: None,
     };
     Ok((work, platform.unwrap_or_default()))
 }
@@ -1689,7 +2420,7 @@ fn tunnelled(
     }
     match workspace.jump_chain(host) {
         Ok(chain) if chain.is_empty() => return Ok(Vec::new()),
-        _ if protocol == Protocol::Telnet => {
+        _ if matches!(protocol, Protocol::Telnet | Protocol::Raw) => {
             return Err(SkipReason::TelnetBehindJumpHost {
                 jump_host: host
                     .settings
@@ -1747,6 +2478,7 @@ fn skip(error: ProfileError) -> SkipReason {
             error: error.to_string(),
         },
         ProfileError::NotSetUp(profile) => SkipReason::ProfileNotSetUp { profile },
+        ProfileError::AddressChanged(changes) => SkipReason::address_changed(&changes),
         other => SkipReason::Credentials {
             error: other.to_string(),
         },

@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::Serialize;
 
 use super::{SessionId, Transport};
+use crate::guard::CommandGuard;
 use crate::keys::KeyMap;
 use crate::layout::InputOrigin;
 use crate::paste::PasteSafety;
@@ -28,6 +29,9 @@ pub struct SessionRecord {
     pub address: Option<String>,
     /// The jump host an SSH or telnet session to the host goes through.
     pub jump_host: Option<String>,
+    /// The proxy its first hop goes through (#127), as the host's setting
+    /// writes it (never with a login).
+    pub proxy: Option<String>,
     /// The workspace host it goes to; `None` for a quick connection.
     pub host: Option<HostId>,
     /// The root of that host's workspace (host ids mean something only in
@@ -35,6 +39,10 @@ pub struct SessionRecord {
     pub workspace: Option<PathBuf>,
     /// The host's environment and paste line delay.
     pub safety: PasteSafety,
+    /// What the command guard asks about on the host (#120), as it was
+    /// when the session opened; the core's, not shown.
+    #[serde(skip)]
+    pub guard: CommandGuard,
     /// What the host's Backspace and Delete keys send (#100); the interface
     /// does not need it, the core rewrites the keys.
     #[serde(skip)]
@@ -45,6 +53,10 @@ pub struct SessionRecord {
     /// the system's ssh client with outdated algorithms (#27). The header
     /// shows it as a marker.
     pub insecure: Option<String>,
+    /// The host's `local_echo` is `on` for a telnet or raw session (#357):
+    /// the session itself shows what is typed, so the header says so.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub local_echo: bool,
 }
 
 impl SessionRecord {
@@ -56,13 +68,24 @@ impl SessionRecord {
             title: title.into(),
             address: None,
             jump_host: None,
+            proxy: None,
             host: None,
             workspace: None,
             safety: PasteSafety::default(),
+            guard: CommandGuard::everywhere(),
             keys: KeyMap::default(),
             role: None,
             insecure: None,
+            local_echo: false,
         }
+    }
+
+    /// The same record, with the proxy `target` actually goes through
+    /// (#127): what the header shows, from the core's target rather than
+    /// the settings.
+    pub fn through(mut self, target: &super::SessionTarget) -> Self {
+        self.proxy = target.proxy().map(ToString::to_string);
+        self
     }
 
     /// The same record, marked insecure for `warning` (#27).
@@ -85,12 +108,19 @@ impl SessionRecord {
         let title = title.into();
         let address = &resolved.host.address;
         let jump_host = match transport {
-            Transport::Ssh | Transport::Telnet => resolved
+            Transport::Ssh | Transport::Telnet | Transport::Raw => resolved
                 .settings
                 .jump_host
                 .as_ref()
                 .map(|jump| jump.value.clone())
                 .filter(|jump| !jump.eq_ignore_ascii_case(id.as_str())),
+            Transport::Serial | Transport::Local => None,
+        };
+        let proxy = match transport {
+            Transport::Ssh | Transport::Telnet | Transport::Raw => workspace
+                .first_hop(&resolved)
+                .proxy_route()
+                .map(|proxy| proxy.to_string()),
             Transport::Serial | Transport::Local => None,
         };
         Some(Self {
@@ -99,18 +129,23 @@ impl SessionRecord {
                 .then(|| address.clone()),
             title,
             jump_host,
+            proxy,
             host: Some(id.clone()),
             workspace: Some(workspace.root().to_path_buf()),
             safety: resolved.paste_safety(),
+            guard: workspace.command_guard(id),
             keys: match transport {
                 // Only these announce the terminal type (#109).
                 Transport::Ssh | Transport::Telnet => KeyMap::of(&resolved.settings),
-                Transport::Serial | Transport::Local => {
+                // Raw TCP announces no terminal type either (#133).
+                Transport::Raw | Transport::Serial | Transport::Local => {
                     KeyMap::of(&resolved.settings).without_terminal()
                 }
             },
             role: workspace.host_role(id),
             insecure: None,
+            local_echo: matches!(transport, Transport::Telnet | Transport::Raw)
+                && resolved.settings.local_echo.value == crate::workspace::LocalEcho::On,
         })
     }
 
@@ -138,6 +173,17 @@ impl SessionRecord {
         self.host_in(workspace)
             .and_then(|host| workspace.resolve_host(host))
             .map_or(self.safety, |resolved| resolved.paste_safety())
+    }
+
+    /// What the command guard asks about on the session's host (#120), as
+    /// `workspace` sets it now, while that is the workspace it came from
+    /// and has the host; otherwise what it opened with (as
+    /// [`Self::safety_in`]).
+    pub fn guard_in(&self, workspace: &Workspace) -> CommandGuard {
+        match self.host_in(workspace) {
+            Some(host) => workspace.command_guard(host),
+            None => self.guard.clone(),
+        }
     }
 }
 
@@ -182,6 +228,20 @@ impl SessionRecords {
             return PasteSafety::default();
         };
         workspace.map_or(record.safety, |workspace| record.safety_in(workspace))
+    }
+
+    /// What the command guard asks about on `session`'s host (#120): its
+    /// record's [`SessionRecord::guard_in`] the open `workspace`, or what it
+    /// opened with when none is open; every host's commands for a session
+    /// without a record.
+    pub fn command_guard(&self, session: SessionId, workspace: Option<&Workspace>) -> CommandGuard {
+        let Some(record) = self.get(session) else {
+            return CommandGuard::everywhere();
+        };
+        match workspace {
+            Some(workspace) => record.guard_in(workspace),
+            None => record.guard,
+        }
     }
 
     /// `session` connects again (a reconnect by hand, Enter on a closed

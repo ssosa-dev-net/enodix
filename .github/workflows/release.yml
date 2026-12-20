@@ -7,9 +7,10 @@
 #   with the changelog's section for the version and SHA256SUMS.txt. Before
 #   anything is built, the gate job checks what a workflow can of the release
 #   gate (docs/dev/releasing.md, "The release gate"): CI green on the tagged
-#   commit and 48 hours since the last feature merge. The maintainer promotes
-#   the pre-release by hand once the smoke and lab output is attached, then
-#   runs distribute.yml (the wheel on PyPI, the installer in winget).
+#   commit and no changelog fragment left. The maintainer, or an agent on the
+#   maintainer's instruction, promotes the pre-release by hand once the
+#   evidence is attached, then runs distribute.yml (the wheel on PyPI, the
+#   installer in winget).
 # - Run by hand (Actions, Release, Run workflow), it builds the same files
 #   and keeps them as the run's artifacts. It never publishes: only a tag
 #   does, so what is published is always a tagged commit.
@@ -20,8 +21,9 @@
 # release script takes them out of its environment before it builds and
 # gives them to the signer alone, after the build. The smoke test is
 # part of CI (its "Smoke test (Windows)" job), which the release gate
-# requires green on the tagged commit; the containerlab suite and the
-# installer checks run on the maintainer's computer before the tag is pushed.
+# requires green on the tagged commit; the containerlab suite (when the lab
+# is reachable) and the installer checks run on the maintainer's computer
+# before the tag is pushed.
 name: Release
 
 on:
@@ -78,9 +80,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # The history and the tags, to find the last feature merge.
+          # The full history: the gate refuses a shallow clone.
           fetch-depth: 0
-      - name: CI green and 48 hours since the last feature merge
+      - name: CI green and no changelog fragment left
         env:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ github.ref_type == 'tag' && 'tag' || 'dry-run' }}

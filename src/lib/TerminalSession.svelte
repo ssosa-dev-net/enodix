@@ -1,16 +1,71 @@
 <script module lang="ts">
+  import { stopPasteInCore } from "./paste";
+
   /**
-   * The members of a group paste in this window share its stop: Stop, or a
-   * key typed in any member's terminal, stops every member's part (the
-   * group plan's token names it). A part that has not begun yet finds the
-   * token stopped and sends nothing.
+   * The parts of a paste in this window (each member's of a group paste,
+   * each session's of a paste to the sessions shown) share its stop, named
+   * by the plan's token: Stop, or a key typed in any member's terminal,
+   * stops every part. A part that has not begun yet finds the token
+   * stopped and sends nothing.
    */
-  const groupStops = new Map<string, Set<() => void>>();
-  const groupStopped = new Set<string>();
-  function stopGroupPaste(token: string) {
-    groupStopped.add(token);
-    for (const stop of [...(groupStops.get(token) ?? [])]) stop();
+  const pasteStops = new Map<string, Set<() => void>>();
+  const pastesStopped = new Set<string>();
+  /** The parts of a paste to several sessions queued here and not over. */
+  const partsQueued = new Map<string, number>();
+  /** Forgets the paste `token` here once no part of it is left. */
+  function forgetPasteHere(token: string) {
+    if (!pasteStops.has(token) && !partsQueued.has(token))
+      pastesStopped.delete(token);
   }
+  /** A part of the paste `token` is queued here (#353). */
+  function partQueued(token: string) {
+    partsQueued.set(token, (partsQueued.get(token) ?? 0) + 1);
+  }
+  /** A part of the paste `token` is over. */
+  function partDone(token: string) {
+    const left = (partsQueued.get(token) ?? 1) - 1;
+    if (left > 0) partsQueued.set(token, left);
+    else partsQueued.delete(token);
+    forgetPasteHere(token);
+  }
+  /** Ends the parts of the paste `token` that this window is sending. */
+  function stopPasteHere(token: string) {
+    pastesStopped.add(token);
+    for (const stop of [...(pasteStops.get(token) ?? [])]) stop();
+  }
+  /**
+   * Stops the paste `token` (#353): in the core, which sends none of its
+   * lines not yet sent to any session and tells every window, and here at
+   * once.
+   */
+  function stopPasteEverywhere(token: string) {
+    stopPasteHere(token);
+    void stopPasteInCore(token).catch(() => {});
+  }
+
+  /** A paste of a tab's own being planned or sent, as Ctrl+C typed while
+   * keys wait for it cancels it (#376): its lines not sent yet are not. */
+  interface PasteCancel {
+    cancelled: boolean;
+    /** The plan's token, once it has one. */
+    token?: string;
+  }
+  /** A paste typed keys wait for (#376). */
+  interface Hold {
+    done: boolean;
+    /** Sent whole. */
+    sent: boolean;
+    /** Ctrl+C can cancel it (a group paste's hold cannot). */
+    cancellable: boolean;
+    cancel(): void;
+  }
+  /** Keys held longer than this are said on the terminal (#376). */
+  const HELD_NOTE_MS = 1000;
+  /** How long a group paste's keys wait for the tab's own part to arrive
+   * once the paste was handed to the members; then they are dropped. */
+  const OWN_PART_WAIT_MS = 10_000;
+  /** How long a part's outcome is kept for a wait that comes later. */
+  const OWN_PART_KEPT_MS = 120_000;
 </script>
 
 <script lang="ts">
@@ -24,7 +79,14 @@
   import { gitOutcomeText } from "./jobs";
   import ForwardsMarker from "./ForwardsMarker.svelte";
   import MultiSendWaiting from "./MultiSendWaiting.svelte";
-  import { isTyping, terminalInput, type TerminalInput } from "./terminalInput";
+  import { isRawKey } from "./keyBindings";
+  import type { HandedOn } from "./groupPaste";
+  import {
+    isTyping,
+    terminalInput,
+    type Input,
+    type TerminalInput,
+  } from "./terminalInput";
   import { unserializedModes } from "./handover";
   import { giveKeys } from "./keys";
   import { typedLetter } from "./keyBindings";
@@ -35,9 +97,17 @@
   import HexView from "./HexView.svelte";
   import { highlighting, highlightTerminal } from "./highlight.svelte";
   import AgentForwardingCheck from "./AgentForwardingCheck.svelte";
+  import RemoteForwardCheck from "./RemoteForwardCheck.svelte";
   import LoginBackupCheck from "./LoginBackupCheck.svelte";
   import HostKeyCheck from "./HostKeyCheck.svelte";
   import LogTicketQuestion from "./LogTicketQuestion.svelte";
+  import AddressCheck from "./AddressCheck.svelte";
+  import VaultUnlockCard from "./VaultUnlockCard.svelte";
+  import {
+    acceptLoginAddress,
+    type AddressChange,
+    type AddressChanges,
+  } from "./credentials";
   import LoginQuestions from "./LoginQuestions.svelte";
   import RoleIcon from "./RoleIcon.svelte";
   import SessionMenu, {
@@ -50,10 +120,15 @@
   import PasteConfirm from "./PasteConfirm.svelte";
   import StepsConfirm from "./StepsConfirm.svelte";
   import ModemTransfer from "./ModemTransfer.svelte";
+  import TransferQuestionCard from "./TransferQuestionCard.svelte";
   import {
+    answerTransfer,
     cancelTransfer,
     followTransfers,
+    followZmodemOffers,
     protocolName,
+    protocolsFor,
+    refuseZmodem,
     startTransfer,
     transferEnded,
     baseName,
@@ -62,16 +137,25 @@
     type TransferStatus,
   } from "./modem";
   import { sizeText } from "./files";
-  import { startSteps, stepsPreview, stopSteps } from "./steps";
+  import {
+    recordDiscard,
+    recordStart,
+    recordStop,
+    startSteps,
+    stepsPreview,
+    stopSteps,
+  } from "./steps";
   import {
     ENVIRONMENT_NAMES,
     approvePaste,
     forgetPaste,
     onInputRefused,
+    onPasteStopped,
     pasteWaitBegin,
     pasteWaitEnd,
     pasteWaitLine,
     planPaste,
+    type GuardedLine,
     type PastePlan,
   } from "./paste";
   import {
@@ -88,13 +172,18 @@
     newPasteId,
     reconnectFailure,
     enableAutoReconnect,
+    followLoginAnswers,
     restartAutoReconnect,
     stopAutoReconnect,
     type AgentForwardingDecision,
     type AgentForwardingQuestion,
+    type RemoteForwardDecision,
+    type RemoteForwardQuestion,
     logTicketNeeded,
     type HostKeyDecision,
     type HostKeyQuestion,
+    type LineAnswer,
+    type LoginAnswered,
     type LoginPrompt,
     type LoginBackupOutcome,
     type NegotiatedAlgorithms,
@@ -105,6 +194,7 @@
   import { groupView } from "./groupState.svelte";
   import type { TabId } from "./layout";
   import type { Environment, PasteSafety, Role } from "./workspace";
+  import type { Recorded } from "./recordedSnippets";
 
   interface Props {
     source: SessionSource;
@@ -125,9 +215,15 @@
     /**
      * Takes a paste (or snippet text) made here while the tab is in the
      * multi-send group: the group's paste is planned and confirmed once for
-     * every member, then sent to each with `pasteLines` (#36).
+     * every member, then sent to each with `pasteLines` (#36). `key`: the
+     * chord of the mapped key that pastes it (#374). Resolves to the
+     * plan's token once it was handed to the members (null: it was not),
+     * and whether this tab is one: typed keys wait for its part (#376).
      */
-    ongrouppaste: (text: string) => void;
+    ongrouppaste: (
+      text: string,
+      key?: string,
+    ) => Promise<HandedOn | null> | void;
     /** Shown in the header, such as `user@host:port`. */
     title: string;
     /** The host's address, if the title does not show it; null: none. */
@@ -202,6 +298,17 @@
      * variables, a group paste), which a move would lose; null: none.
      */
     windowQuestion?: string | null;
+    /**
+     * The window's "send the next key as it is" is armed for this tab
+     * (#101): says so on the terminal. The key itself is marked raw by the
+     * window (`markRawKey`), which this terminal then leaves to xterm.js.
+     */
+    nextKeyArmed?: boolean;
+    /**
+     * Shows the steps a recording of this session made (#162), as a new
+     * unsaved snippet. Without it "Record…" is not offered.
+     */
+    onrecorded?: (recorded: Recorded) => void;
   }
 
   let {
@@ -234,6 +341,8 @@
     onfiles,
     moves = [],
     windowQuestion = null,
+    nextKeyArmed = false,
+    onrecorded,
   }: Props = $props();
 
   /** Written first in a terminal whose earlier output is lost (#84). */
@@ -266,6 +375,8 @@
       prompt ||
       hostKey ||
       agentQuestion ||
+      remoteQuestion ||
+      addressQuestion ||
       pasteQuestion ||
       stepsQuestion ||
       ticketQuestion
@@ -273,6 +384,7 @@
       return "Not while a question about the session is open";
     // Its events come to this window only.
     if (stepsRun) return "Not while a snippet's steps run on it";
+    if (recording) return "Not while it is being recorded";
     if (transferRunning) return "Not while a file transfer runs on it";
     if (windowQuestion) return windowQuestion;
     if (movePending) return "Already moving once its input is sent";
@@ -327,6 +439,12 @@
   let prompts = 0;
   /** The host key waiting for a decision, with a new key each. */
   let hostKey = $state<{ question: HostKeyQuestion; key: number } | null>(null);
+  /** A reconnect by hand whose stored password would go to a new address
+   * (#93): asked before anything is sent. */
+  let addressQuestion = $state<AddressChanges | null>(null);
+  /** A reconnect whose stored login waits for the vault to be unlocked
+   * (#96): why, while the master password is asked. */
+  let vaultQuestion = $state<string | null>(null);
   /** Whether to forward the SSH agent, waiting for an answer, with a new
    * key each. */
   /** The question for the log file name's ticket (#151), asked before the
@@ -339,6 +457,10 @@
     question: AgentForwardingQuestion;
     key: number;
   } | null>(null);
+  let remoteQuestion = $state<{
+    question: RemoteForwardQuestion;
+    key: number;
+  } | null>(null);
   /** What each connection agreed on, jump hosts first. */
   let algorithms = $state<NegotiatedAlgorithms[]>([]);
   /** Whether this connection showed output before it connected: an SSH
@@ -346,6 +468,9 @@
   let bannerShown = $state(false);
   /** Why the session's log could not be written; null: logging works. */
   let logFailure = $state<string | null>(null);
+  /** The device's login questions this connection answered from the
+   * credential profile (#131). */
+  let loginAnswered = $state<LoginAnswered | null>(null);
   /** How this connection's backup on login ended; null: none (yet). */
   let backup = $state<LoginBackupOutcome | null>(null);
   /** Why the backup on login could not be written to the git store (#163);
@@ -364,6 +489,7 @@
     lineDelayMs: number;
     controls: boolean;
     markerRemoved: boolean;
+    guarded: GuardedLine[];
     answer: (send: boolean) => void;
   } | null>(null);
 
@@ -379,6 +505,7 @@
     preview: string[];
     count: number;
     environment: Environment | null;
+    guarded: GuardedLine[];
     answer: (run: boolean) => void;
   } | null>(null);
   /** The snippet's steps running on the session: which, and where. */
@@ -389,6 +516,8 @@
     doing: string;
     /** The question last answered, if any. */
     answered: string | null;
+    /** The value last kept (#162), as `{{name}} = value`, if any. */
+    kept: string | null;
   } | null>(null);
   /** How the steps last run here ended, until dismissed. */
   let stepsEnded = $state<{
@@ -410,8 +539,15 @@
   );
   /** Why the last paste ended before its last line, until dismissed. */
   let pasteEnded = $state<{ kind: string; message: string } | null>(null);
-  /** Stops the paste being sent now (set while one is). */
+  /** Stops the paste being sent now (set while one is): every part of it,
+   * in the core too (#353). */
   let stopPasteNow: () => void = () => {};
+  /** Stops this session's part of the paste being sent now: the whole
+   * paste unless it is a part of one to several sessions. */
+  let stopOwnPaste: () => void = () => {};
+  /** Set from a close by the user until the session opens again: a paste
+   * sends no more lines (#353). */
+  let closing = false;
 
   /** The Stop button of a paste in flight. */
   function stopPaste() {
@@ -456,14 +592,28 @@
     if (preview.confirm) {
       const lines = preview.preview;
       const run = await new Promise<boolean>((answer) => {
-        stepsQuestion = { snippet, preview: lines, count, environment, answer };
+        stepsQuestion = {
+          snippet,
+          preview: lines,
+          count,
+          environment,
+          guarded: preview.guarded.map((hit) => ({ ...hit, sessions: [] })),
+          answer,
+        };
       });
       if (!run) return null;
       if (status.state !== "connected")
         return "the session is no longer connected";
     }
     stepsEnded = null;
-    stepsRun = { snippet, index: 0, count, doing: "Starting", answered: null };
+    stepsRun = {
+      snippet,
+      index: 0,
+      count,
+      doing: "Starting",
+      answered: null,
+      kept: null,
+    };
     try {
       await startSteps(
         id,
@@ -486,8 +636,20 @@
               count: event.count,
               doing: event.doing,
             };
+          } else if (event.kind === "skipped" && stepsRun) {
+            stepsRun = {
+              ...stepsRun,
+              index: event.index,
+              count: event.count,
+              doing: `skipped (${event.doing})`,
+            };
           } else if (event.kind === "answered" && stepsRun) {
             stepsRun = { ...stepsRun, answered: event.question };
+          } else if (event.kind === "kept" && stepsRun) {
+            stepsRun = {
+              ...stepsRun,
+              kept: `{{${event.name}}} = ${event.value}`,
+            };
           }
         },
       );
@@ -501,6 +663,40 @@
 
   /** The XMODEM or YMODEM form asked for from the menu (#47), if open. */
   let transferAsk = $state<"send" | "receive" | null>(null);
+  /** The protocol the form starts with: ZMODEM when the device offered it
+   * (#135) or the session speaks nothing else. */
+  let transferProtocol = $state<ModemProtocol>("xmodem1k");
+  /** A device's `sz` (receive) or `rz` (send) that announced itself and
+   * waits for the user's answer (#135). */
+  let zmodemOffer = $state<"send" | "receive" | null>(null);
+  const transferProtocols = $derived(protocolsFor(session?.transport ?? ""));
+
+  function askTransfer(
+    direction: "send" | "receive",
+    protocol?: ModemProtocol,
+  ) {
+    transferProtocol =
+      protocol ??
+      (transferProtocols.includes("xmodem1k")
+        ? "xmodem1k"
+        : (transferProtocols[0] ?? "zmodem"));
+    transferAsk = direction;
+  }
+
+  /** Takes up the device's offer: the form, set for ZMODEM. */
+  function acceptZmodem() {
+    if (zmodemOffer === null) return;
+    askTransfer(zmodemOffer, "zmodem");
+    zmodemOffer = null;
+  }
+
+  /** Turns the offer down: the device's program is told to stop. */
+  function refuseOffer() {
+    const id = session?.id;
+    zmodemOffer = null;
+    if (id !== undefined) void refuseZmodem(id).catch(() => {});
+    xterm?.focus();
+  }
   /** The serial transfer running on the session, or the last one, until
    * dismissed. */
   let transfer = $state<TransferStatus | null>(null);
@@ -508,31 +704,54 @@
     transfer !== null && !transferEnded(transfer),
   );
 
-  // Its progress comes to every window: this one keeps this session's.
+  // Its progress, and its login answered from the credential profile
+  // (#131), come to every window: this one keeps this session's.
   $effect(() => {
     const id = session?.id;
     if (id === undefined) return;
     let gone = false;
     let unlisten: (() => void) | null = null;
+    let answersUnlisten: (() => void) | null = null;
+    void followLoginAnswers(id, (answered) => (loginAnswered = answered)).then(
+      (stop) => {
+        if (gone) stop();
+        else answersUnlisten = stop;
+      },
+    );
     void followTransfers(id, (status) => (transfer = status)).then((stop) => {
       if (gone) stop();
       else unlisten = stop;
     });
+    let offersUnlisten: (() => void) | null = null;
+    void followZmodemOffers(id, (direction) => {
+      // Closed by itself (the program is over): the bar goes.
+      if (direction === null) zmodemOffer = null;
+      // Not while a transfer or its form is up: the device repeats itself.
+      else if (transferAsk === null && !transferRunning)
+        zmodemOffer = direction;
+    }).then((stop) => {
+      if (gone) stop();
+      else offersUnlisten = stop;
+    });
     return () => {
       gone = true;
       unlisten?.();
+      answersUnlisten?.();
+      offersUnlisten?.();
     };
   });
 
   async function beginTransfer(
     protocol: ModemProtocol,
     action: TransferAction,
+    resume: boolean,
   ): Promise<string | null> {
     const id = session?.id;
     if (id === undefined || status.state !== "connected")
       return "The session is no longer connected.";
     try {
-      await startTransfer(id, protocol, action);
+      await startTransfer(id, protocol, action, resume);
+      zmodemOffer = null;
     } catch (reason) {
       return String(reason);
     }
@@ -544,6 +763,15 @@
   function stopTransfer() {
     const id = session?.id;
     if (id !== undefined) void cancelTransfer(id).catch(() => {});
+    xterm?.focus();
+  }
+
+  /** The user's answer to the question `question` the ZMODEM receive
+   * asks (#351): the core drops one naming another question. */
+  function answerQuestion(question: number, yes: boolean) {
+    const id = session?.id;
+    if (id !== undefined)
+      void answerTransfer(id, question, yes).catch(() => {});
     xterm?.focus();
   }
 
@@ -560,9 +788,12 @@
       case "running": {
         const of =
           status.fileSize === null ? "" : ` of ${sizeText(status.fileSize)}`;
+        // Receiving: the count the device announced, if it did (#351).
+        const total = status.filesTotal ?? status.announced?.files ?? null;
+        const done = status.filesDone + (status.filesSkipped ?? 0);
         const count =
-          status.filesTotal !== null && status.filesTotal > 1
-            ? ` (file ${Math.min(status.filesDone + 1, status.filesTotal)} of ${status.filesTotal})`
+          total !== null && total > 1
+            ? ` (file ${Math.min(done + 1, total)} of ${total})`
             : "";
         return `${verb} ${file}${count} with ${how}: ${sizeText(status.fileBytes)}${of}`;
       }
@@ -575,15 +806,42 @@
         const where = first
           ? `: ${status.saved.map(baseName).join(", ")} in ${folder}`
           : "";
-        return `${how} ${status.direction === "send" ? "sent" : "received"} ${files} (${sizeText(status.bytes)})${where}`;
+        return `${how} ${status.direction === "send" ? "sent" : "received"} ${files} (${sizeText(status.bytes)})${where}${skippedText(status)}`;
       }
       case "cancelled":
         return status.state.byDevice
-          ? `${how}: the device cancelled the transfer`
-          : `${how}: transfer cancelled`;
+          ? `${how}: the device cancelled the transfer${receivedText(status)}${skippedText(status)}${keptText(status)}`
+          : `${how}: transfer cancelled${receivedText(status)}${skippedText(status)}${keptText(status)}`;
       case "failed":
-        return `${how}: ${status.state.reason}`;
+        return `${how}: ${status.state.reason}${skippedText(status)}${keptText(status)}`;
     }
+  }
+
+  /** The files received before a transfer stopped, if any. */
+  function receivedText(status: TransferStatus): string {
+    const saved = status.saved ?? [];
+    return saved.length === 0
+      ? ""
+      : `; received ${saved.map(baseName).join(", ")}`;
+  }
+
+  /** The files a ZMODEM transfer refused or the device skipped: how many
+   * (#351), and the first ones with why. */
+  function skippedText(status: TransferStatus): string {
+    const skipped = status.skipped ?? [];
+    const count = Math.max(status.filesSkipped ?? 0, skipped.length);
+    if (count === 0) return "";
+    const more =
+      count > skipped.length ? `; and ${count - skipped.length} more` : "";
+    return `; skipped ${count === 1 ? "1 file" : `${count} files`}: ${skipped.join("; ")}${more}`;
+  }
+
+  /** The part files a ZMODEM receive kept to go on with. */
+  function keptText(status: TransferStatus): string {
+    const kept = status.kept ?? [];
+    return kept.length === 0
+      ? ""
+      : `; kept ${kept.map(baseName).join(", ")} to resume`;
   }
 
   /** How far the current file is, from 0 to 1; null: not known. */
@@ -638,9 +896,25 @@
     }
   }
 
-  function decideAgentForwarding(decision: AgentForwardingDecision) {
-    session?.decideAgentForwarding(decision);
-    agentQuestion = null;
+  /** Answers the agent forwarding question `asked`, the one its card
+   * showed: the answer names it (#350). */
+  function decideAgentForwarding(
+    asked: AgentForwardingQuestion,
+    decision: AgentForwardingDecision,
+  ) {
+    session?.decideAgentForwarding(asked.id, decision);
+    if (agentQuestion?.question.id === asked.id) agentQuestion = null;
+    xterm?.focus();
+  }
+
+  /** Answers the remote forward question `asked`, the one its card showed:
+   * the answer names it and its forward (#350). */
+  function decideRemoteForward(
+    asked: RemoteForwardQuestion,
+    decision: RemoteForwardDecision,
+  ) {
+    session?.decideRemoteForward(asked, decision);
+    if (remoteQuestion?.question.id === asked.id) remoteQuestion = null;
     xterm?.focus();
   }
 
@@ -650,13 +924,12 @@
     xterm?.focus();
   }
 
-  /** Closes the session; says how many pasted lines it left unsent (#98). */
+  /** Closes the session. A paste being sent stops there (#98, #353) and
+   * says how far it got. */
   async function closeSession() {
-    const dropped = (await session?.close()) ?? 0;
-    if (dropped > 0)
-      xterm?.write(
-        `\r\n\x1b[2mPaste stopped: ${dropped} ${dropped === 1 ? "line was" : "lines were"} not sent.\x1b[0m\r\n`,
-      );
+    closing = true;
+    stopOwnPaste();
+    await session?.close();
   }
 
   function cancelLogin() {
@@ -668,7 +941,9 @@
 
   const statusText = $derived(
     status.state === "connecting"
-      ? "Connecting…"
+      ? status.waiting
+        ? `Connecting: ${status.waiting}…`
+        : "Connecting…"
       : status.state === "connected"
         ? movePending
           ? "Connected, moving once its input is sent…"
@@ -708,7 +983,8 @@
         retry = { ...retry, seconds: retry.seconds - 1 };
       } else {
         stopCountdown();
-        reconnect();
+        // The automatic one follows no change of the host's address (#93).
+        reconnect(true);
       }
     }, 1000);
   }
@@ -740,24 +1016,40 @@
   let noteReconnect: (note: string) => void = () => {};
 
   /** Opens the closed session again in this terminal: a host's session
-   * with the host's settings and profile as they are now (#130). */
-  function reconnect() {
+   * with the host's settings and profile as they are now (#130).
+   * `automatic`: the automatic reconnect (#24), refused when the host's
+   * address changed while it waited (#93). */
+  function reconnect(automatic = false, confirmed: AddressChange[] = []) {
     if (!session || status.state !== "closed") return;
     const reconnecting = session;
+    closing = false;
     status = { state: "connecting" };
     prompt = null;
     hostKey = null;
+    addressQuestion = null;
+    vaultQuestion = null;
     agentQuestion = null;
+    remoteQuestion = null;
     algorithms = [];
     bannerShown = false;
     logFailure = null;
+    loginAnswered = null;
     backup = null;
     gitStoreFailed = null;
     backupNoticeDismissed = false;
     backupNotKept = null;
     markReconnect();
+    if (recording) {
+      // A recording reads the connection it started on: it cannot follow
+      // this one, and stops here rather than record blind.
+      recording = false;
+      void recordDiscard(reconnecting.id);
+      noteReconnect(
+        "--- the recording was discarded: it stops at a reconnect ---",
+      );
+    }
     const requested = currentSize();
-    reconnecting.reconnect(requested).then(
+    reconnecting.reconnect(requested, automatic, confirmed).then(
       (note) => {
         if (note) noteReconnect(note);
         // The terminal may have changed size while the shell was
@@ -769,8 +1061,9 @@
         }
       },
       (error) => {
-        // Not tried: the host is gone, or no longer reached this way.
-        const { reason, advice } = reconnectFailure(error);
+        // Not tried: the host is gone, or no longer reached this way, or
+        // its stored password waits for the user's yes (#93).
+        const { reason, advice, confirm, locked } = reconnectFailure(error);
         status = {
           state: "closed",
           reason,
@@ -778,8 +1071,78 @@
           negotiation: null,
           advice,
         };
+        addressQuestion = confirm;
+        // The login is stored and the vault is locked (#96).
+        vaultQuestion = locked ? reason : null;
       },
     );
+  }
+
+  /** The user said yes to the address changes `asked` (#93): kept, then
+   * a reconnect that names them. */
+  function confirmAddress(asked: AddressChanges) {
+    void acceptLoginAddress(asked).then(
+      () => {
+        addressQuestion = null;
+        reconnect(false, asked.changes);
+      },
+      (error) => {
+        addressQuestion = null;
+        status = {
+          state: "closed",
+          reason: `The new address could not be kept: ${error}`,
+          offersPasswordLogin: false,
+          negotiation: null,
+        };
+      },
+    );
+  }
+
+  /** Whether "Record…" records this session now (#162). */
+  let recording = $state(false);
+  /** Set while Stop or Discard waits for the core. */
+  let recordBusy = $state(false);
+
+  /** Starts recording what is typed here and the prompts seen (#162). */
+  async function startRecording() {
+    if (!session || recording || recordBusy) return;
+    recordBusy = true;
+    try {
+      await recordStart(session.id);
+      recording = true;
+    } catch (error) {
+      noteReconnect(`--- not recording: ${error} ---`);
+    } finally {
+      recordBusy = false;
+    }
+  }
+
+  /** Stops the recording: its steps open as a new, unsaved snippet. */
+  async function stopRecording() {
+    if (!session || !recording || recordBusy) return;
+    recordBusy = true;
+    try {
+      const made = await recordStop(session.id);
+      recording = false;
+      if (made && made.steps.steps.length > 0) onrecorded?.(made);
+      else noteReconnect("--- the recording stopped: nothing was typed ---");
+    } catch (error) {
+      noteReconnect(`--- the recording could not be stopped: ${error} ---`);
+    } finally {
+      recordBusy = false;
+    }
+  }
+
+  /** Drops the recording and everything it held. */
+  async function discardRecording() {
+    if (!session || !recording || recordBusy) return;
+    recordBusy = true;
+    try {
+      await recordDiscard(session.id);
+    } finally {
+      recording = false;
+      recordBusy = false;
+    }
   }
 
   /**
@@ -892,6 +1255,8 @@
       !prompt &&
       !hostKey &&
       !agentQuestion &&
+      !remoteQuestion &&
+      !addressQuestion &&
       !closedCard &&
       !searching &&
       !pasteQuestion &&
@@ -911,13 +1276,20 @@
   /** Sends text as pasted (set up on mount); see `sendText`. `alone`: the
    * paste was begun for this tab alone (outside the group), whatever the
    * tab is now. */
-  let pasteText: (text: string, alone?: boolean) => void = () => {};
+  let pasteText: (
+    text: string,
+    alone?: boolean,
+    key?: string,
+  ) => void = () => {};
+  /** Types keys into the session (set up on mount); see `typeKeys`. */
+  let typeChunks: (chunks: string[]) => void = () => {};
   /** Pastes lines into this session alone (set up on mount). */
   let sendLines: (
     lines: string[],
     lineDelayMs: number,
     token: string,
     group: boolean,
+    mappedKey: boolean,
   ) => Promise<void> = async () => {};
 
   /**
@@ -933,14 +1305,18 @@
    * this session alone (the plan's own kind), do not stop when the tab is
    * not in the group, and Stop or a typed key stops every session's part
    * together, as for a group.
+   *
+   * `mappedKey` (#374): the plan is a mapped key's, as the core says: the
+   * lines go out without the bracketed-paste markers.
    */
   export function pasteLines(
     lines: string[],
     lineDelayMs: number,
     token: string,
     group = true,
+    mappedKey = false,
   ): Promise<void> {
-    return sendLines(lines, lineDelayMs, token, group);
+    return sendLines(lines, lineDelayMs, token, group, mappedKey);
   }
 
   /** The core's id for the session, once it has opened. */
@@ -958,6 +1334,53 @@
   export function sendText(text: string): boolean {
     if (!session || status.state !== "connected") return false;
     pasteText(text, true);
+    return true;
+  }
+
+  /**
+   * Types `chunks` into this session as keys (a keymap string with no line
+   * break, or one key's sequence alone, #101; the core gives one chunk),
+   * each as its own write of typed input: it reaches the multi-send group, stops
+   * a paste or a snippet's steps, and the core holds it to the rules for
+   * typing, exactly like the keys themselves. Only while connected;
+   * returns whether it was typed.
+   */
+  export function typeKeys(chunks: string[]): boolean {
+    if (!session || status.state !== "connected") return false;
+    typeChunks(chunks);
+    return true;
+  }
+
+  /**
+   * Pastes `text` for a mapped key (#101) whose text holds a line break and
+   * other text, one command and its Enter included (#341):
+   * the way a snippet's text goes, through `pasteText` and so the paste
+   * gates (the plan, the group's plan when the tab is a member, the question
+   * on a production host or a multi-line paste). `key` is the chord: the
+   * core plans the text as that key's when the user's keymap maps it to
+   * this very text (#375: the control characters the user wrote in it ask
+   * nothing by themselves), and its lines then go out without the
+   * bracketed-paste markers, so that a CLI with bracketed paste on runs
+   * the line (#374). Only while connected; returns whether it was taken.
+   */
+  export function pasteKeys(text: string, key?: string): boolean {
+    if (!session || status.state !== "connected") return false;
+    pasteText(text, false, key);
+    return true;
+  }
+
+  /**
+   * Sends Break for a mapped key (#101), by the same command as the menu's
+   * Send break. A session that has no break (SSH, a local shell) says so on
+   * the terminal. Returns whether the key was taken (connected).
+   */
+  export function sendBreakKey(): boolean {
+    if (!session || status.state !== "connected") return false;
+    if (session.transport !== "serial" && session.transport !== "telnet") {
+      noteReconnect("--- no break on this kind of session ---");
+      return true;
+    }
+    session.sendBreak();
     return true;
   }
 
@@ -1001,8 +1424,7 @@
       list.push({
         id: "files",
         label: "Files",
-        title:
-          "Browse this host's files over SFTP, in a tab of the main window",
+        title: "Browse this host's files over SFTP, in a tab of this window",
         run: onfiles,
       });
     }
@@ -1076,6 +1498,46 @@
         },
       },
     );
+    if (onrecorded && session && (recording || status.state === "connected")) {
+      if (recording) {
+        list.push(
+          {
+            id: "record-stop",
+            label: "Stop recording",
+            title:
+              "Stop, and open what was recorded as a new snippet with steps, unsaved",
+            disabled: recordBusy,
+            run: () => {
+              void stopRecording();
+              back();
+            },
+          },
+          {
+            id: "record-discard",
+            label: "Discard recording",
+            title: "Stop, and keep nothing of what was recorded",
+            disabled: recordBusy,
+            run: () => {
+              void discardRecording();
+              back();
+            },
+          },
+        );
+      } else {
+        list.push({
+          id: "record",
+          label: "Record…",
+          title:
+            "Record the lines you type here and the prompts the device shows, as the steps of a new snippet (passwords are never recorded)",
+          disabled: recordBusy,
+          attributes: { "data-record-start": "" },
+          run: () => {
+            void startRecording();
+            back();
+          },
+        });
+      }
+    }
     if (status.state === "closed") {
       list.push(
         {
@@ -1159,8 +1621,9 @@
         },
       });
     }
-    // XMODEM and YMODEM, on the console port only (#47).
-    if (session?.transport === "serial" && status.state === "connected") {
+    // XMODEM and YMODEM on the console port (#47), ZMODEM there and over
+    // SSH (#135).
+    if (transferProtocols.length > 0 && status.state === "connected") {
       if (transferRunning) {
         list.push({
           id: "cancel-transfer",
@@ -1176,10 +1639,13 @@
           list.push({
             id: `${direction}-file`,
             label: direction === "send" ? "Send file…" : "Receive file…",
-            title: "With XMODEM or YMODEM, over the console line",
+            title:
+              session?.transport === "serial"
+                ? "With XMODEM, YMODEM or ZMODEM, over the console line"
+                : "With ZMODEM: the device's rz or sz",
             attributes: { [`data-${direction}-file`]: "" },
             run: () => {
-              transferAsk = direction;
+              askTransfer(direction);
               back();
             },
           });
@@ -1386,11 +1852,12 @@
           lineDelayMs: plan.lineDelayMs,
           controls: plan.controls,
           markerRemoved: plan.markerRemoved,
+          guarded: plan.guarded.map((hit) => ({ ...hit, sessions: [] })),
           answer,
         };
       });
     // Read afresh after each wait (the session may end meanwhile).
-    const ended = () => disposed || status.state === "closed";
+    const ended = () => disposed || closing || status.state === "closed";
     /** Says on the terminal why a paste was not sent (#112): a paste that
      * goes nowhere without a word looks as if it worked. */
     const dropped = (why: string) => {
@@ -1398,20 +1865,31 @@
         terminal.write(`\r\n\x1b[2mPaste not sent: ${why}\x1b[0m\r\n`);
     };
     const closed = "the session is closed (Enter opens it again).";
-    const sendPaste = async (text: string) => {
+    /** Plans, asks about and sends `text`; resolves to whether every line
+     * of it was sent. `key`: the mapped key's chord (#374, #375). */
+    const sendPaste = async (
+      text: string,
+      key: string | undefined,
+      cancel: PasteCancel,
+    ) => {
       // A session that ended takes nothing (and asks nothing).
       if (ended()) return dropped(closed);
+      const cancelled = (token: string) => {
+        void forgetPaste(token);
+        dropped("Ctrl+C was typed while it was on its way.");
+      };
       const rules = untrack(() => safety);
       // Planned by the core for this session (its own record of the host),
       // with the token every line goes out with (#116). A paste the core
       // cannot plan is not sent (it may need asking).
       const id = session?.id;
       if (id === undefined) return dropped(closed);
-      const plan = await planPaste(text, rules, id);
+      const plan = await planPaste(text, rules, id, key);
       if (ended()) {
         void forgetPaste(plan.token);
         return dropped(closed);
       }
+      if (cancel.cancelled) return cancelled(plan.token);
       // The device's encoding would turn each of these into `?`, which is
       // the help key on most network command lines. The core refuses the
       // plan's lines too (its token can never be approved).
@@ -1431,17 +1909,23 @@
           void forgetPaste(plan.token);
           return dropped(closed);
         }
+        if (cancel.cancelled) return cancelled(plan.token);
         // A plan left open too long is gone from the core: say so.
         if (!(await approvePaste(plan.token)))
           return dropped("it waited too long; paste again.");
       }
-      await pasteEach(
+      return await pasteEach(
         plan.lines,
         plan.lineDelayMs,
         false,
         plan.token,
         plan.waitPromptSecs,
         pasteName(plan.shown),
+        false,
+        // A mapped key's line, as the core planned it, goes as the key
+        // would type it (#374): a CLI with bracketed paste on runs it.
+        !plan.mappedKey,
+        cancel,
       );
     };
     /** What the bar calls a paste: its first line, as the core shows it. */
@@ -1455,7 +1939,10 @@
     /**
      * Sends the lines to this session (never fanned out, #123); `group`:
      * this member's part of a group paste, which stops once its tab is no
-     * longer a member.
+     * longer a member. `bracketed` false: without the bracketed-paste
+     * markers (a mapped key's line, #374). `cancel`: Ctrl+C typed while
+     * keys were held behind it (#376), which stops it as Stop does.
+     * Resolves to true once every line was sent.
      */
     const pasteEach = async (
       lines: string[],
@@ -1465,7 +1952,10 @@
       waitPromptSecs = 0,
       name = "",
       together = group,
-    ) => {
+      bracketed = true,
+      cancel: PasteCancel = { cancelled: false },
+    ): Promise<boolean | void> => {
+      cancel.token = token;
       // One id for the paste: the core refuses all of it or none.
       const id = newPasteId();
       const sessionId = session?.id;
@@ -1497,17 +1987,21 @@
       if (shows) {
         pasteEnded = null;
         pasteRun = { name, lines: lines.length, sent: 0, waiting: false };
-        if (together) {
-          // Every member's part stops together.
-          const stops = groupStops.get(token) ?? new Set<() => void>();
-          stops.add(stopHere);
-          groupStops.set(token, stops);
-          if (groupStopped.has(token)) run.stopped = true;
-          stopPasteNow = () => stopGroupPaste(token);
-        } else {
-          stopPasteNow = stopHere;
-        }
+        // Every part stops together, in every window (#353): the core
+        // holds the stop, and says it to the windows.
+        const stops = pasteStops.get(token) ?? new Set<() => void>();
+        stops.add(stopHere);
+        pasteStops.set(token, stops);
+        // A part of a paste already stopped (another member's Stop) sends
+        // nothing; a paste of its own has a token of its own.
+        if (together && pastesStopped.has(token)) run.stopped = true;
+        stopPasteNow = () => stopPasteEverywhere(token);
+        // Closing this member ends its own part only.
+        stopOwnPaste = together ? stopHere : stopPasteNow;
       }
+      /** What a paste stopped before line `index` (from 0) says. */
+      const stoppedText = (index: number) =>
+        `Paste stopped: ${index} of ${lines.length} ${lines.length === 1 ? "line was" : "lines were"} sent.`;
       /** Says a paste ended early, on the bar and the terminal. */
       const stoppedAt = (kind: string, message: string) => {
         if (!disposed) {
@@ -1540,11 +2034,8 @@
               await nap(lineDelayMs);
             }
           }
-          if (run.stopped)
-            return stoppedAt(
-              "stopped",
-              `Paste stopped: ${index} of ${lines.length} lines were sent.`,
-            );
+          if (cancel.cancelled) run.stopped = true;
+          if (run.stopped) return stoppedAt("stopped", stoppedText(index));
           // A session that ended (or a terminal gone) takes no more lines.
           if (ended())
             return dropped(
@@ -1556,55 +2047,249 @@
           pastingGroup = group;
           pasteId = id;
           pasteToken = token;
+          pasteSending = undefined;
           try {
-            input?.paste(line);
+            input?.paste(line, bracketed);
           } finally {
             pastingGroup = false;
             pasteId = undefined;
             pasteToken = undefined;
           }
+          // The next line is handed over only once the shell has answered
+          // this one (#353): a device that takes lines slowly keeps the
+          // paste here, shown in the bar, where Stop and a key typed reach
+          // what is not sent yet, whatever the line delay.
+          const answered = pasteSending as Promise<LineAnswer> | undefined;
+          pasteSending = undefined;
+          const answer: LineAnswer = answered
+            ? await answered
+            : { kind: "sent" };
+          if (answer.kind !== "sent") {
+            // Not sent: stopped here or in another window, the session
+            // closed or closing, or refused by the core.
+            if (!run.stopped && ended() && !closing)
+              return dropped(
+                `${closed} Lines from ${index + 1} on were not sent.`,
+              );
+            if (run.stopped || answer.kind === "stopped")
+              return stoppedAt("stopped", stoppedText(index));
+            // Nobody stopped it: the core would not take the line.
+            return stoppedAt(
+              "refused",
+              `Paste ended: line ${index + 1} was refused (${answer.reason}); ${index} of ${lines.length} ${lines.length === 1 ? "line was" : "lines were"} sent.`,
+            );
+          }
           if (pasteRun) pasteRun = { ...pasteRun, sent: index + 1 };
         }
+        return true;
       } finally {
         if (shows) {
           pasteRun = null;
           stopPasteNow = () => {};
-          if (together) {
-            const stops = groupStops.get(token);
-            stops?.delete(stopHere);
-            if (stops?.size === 0) groupStops.delete(token);
-          }
+          stopOwnPaste = () => {};
+          const stops = pasteStops.get(token);
+          stops?.delete(stopHere);
+          if (stops?.size === 0) pasteStops.delete(token);
+          forgetPasteHere(token);
         }
         if (watching && sessionId !== undefined)
           void pasteWaitEnd(sessionId).catch(() => {});
       }
     };
     let pasting: Promise<void> = Promise.resolve();
-    /** Queues `send`, counted in `pastes` until it is done (#84: a paste
-     * in flight is never cut short by a move). */
-    const queuePaste = (send: () => Promise<void>) => {
-      pastes += 1;
-      pasting = pasting
-        .then(send)
-        .catch(() => {})
-        .finally(() => (pastes -= 1));
-      return pasting;
+    // Typed input that waits for a paste of this tab (#376): a paste is
+    // planned over IPC before its first line goes, so a key typed
+    // meanwhile (a mapped key typed right after a mapped line) would
+    // overtake it. From the moment a paste is taken until it is sent (for
+    // a group paste: until this tab's own part of it is sent), a typed key
+    // is held, with the pastes it waits for; it goes once they are over,
+    // in order, so F5, x, F5 sends line, x, line. If one of them was not
+    // sent whole (cancelled, refused, stopped, the session closed) the
+    // keys behind it are dropped and the terminal says so. A key typed
+    // while a paste's bar shows still stops it (#115). Keys held for more
+    // than `HELD_NOTE_MS` are said on the terminal, and Ctrl+C typed while
+    // keys are held cancels the pastes they wait for (their lines not sent
+    // yet), as a key does while the bar shows.
+    const holds = new Set<Hold>();
+    let held: { piece: Input; waits: Hold[] }[] = [];
+    let heldNoted = false;
+    let heldTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Sends a piece of input on (set up below with the input). */
+    let sendInput: (piece: Input) => void = () => {};
+    const releaseHeld = () => {
+      let dropped = 0;
+      while (held.length > 0 && held[0].waits.every((hold) => hold.done)) {
+        const { piece, waits } = held.shift()!;
+        if (disposed) continue;
+        if (ended() || waits.some((hold) => !hold.sent)) dropped += 1;
+        else sendInput(piece);
+      }
+      if (dropped > 0 && !disposed)
+        noteReconnect(
+          `--- not sent: ${dropped === 1 ? "a key" : `${dropped} keys`} typed while a paste was on its way, as the paste was not sent whole ---`,
+        );
+      if (held.length === 0) {
+        clearTimeout(heldTimer);
+        heldTimer = undefined;
+        heldNoted = false;
+      }
     };
-    pasteText = (text: string, alone = false) => {
+    /** Holds `piece` behind every paste on its way now. */
+    const hold = (piece: Input) => {
+      held.push({ piece, waits: [...holds] });
+      if (heldTimer === undefined && !heldNoted)
+        heldTimer = setTimeout(() => {
+          heldTimer = undefined;
+          if (held.length === 0 || disposed) return;
+          heldNoted = true;
+          // A group paste's hold has no cancel: say only that keys wait.
+          const cancellable = held.every(({ waits }) =>
+            waits.every((each) => each.cancellable),
+          );
+          noteReconnect(
+            cancellable
+              ? "--- keys waiting for the paste (Ctrl+C cancels it) ---"
+              : "--- keys waiting for the paste ---",
+          );
+        }, HELD_NOTE_MS);
+      // Ctrl+C cancels what the keys wait for; it goes after them if the
+      // paste went anyway.
+      if (piece.data === "\x03")
+        for (const each of held.at(-1)!.waits) each.cancel();
+    };
+    /** Holds typed input until `work` is over; `work` resolves to whether
+     * the paste was sent whole. */
+    const holdFor = (work: Promise<boolean>, cancel?: PasteCancel) => {
+      const each: Hold = {
+        done: false,
+        sent: false,
+        cancellable: cancel !== undefined,
+        cancel: () => {
+          if (!cancel || cancel.cancelled) return;
+          cancel.cancelled = true;
+          if (cancel.token !== undefined)
+            void stopPasteEverywhere(cancel.token);
+        },
+      };
+      holds.add(each);
+      void work
+        .then(
+          (sent) => {
+            // A paste the cancel came too late for was sent: the keys
+            // behind it (the Ctrl+C too) go after it. `sendPaste` and
+            // `pasteEach` say false when the cancel stopped something.
+            each.sent = sent;
+          },
+          () => {},
+        )
+        .finally(() => {
+          each.done = true;
+          holds.delete(each);
+          releaseHeld();
+        });
+    };
+    /** Queues `send`, counted in `pastes` until it is done (#84: a paste
+     * in flight is never cut short by a move); typed input waits for it
+     * (#376). */
+    const queuePaste = (
+      send: (cancel: PasteCancel) => Promise<boolean | void>,
+    ) => {
+      pastes += 1;
+      const cancel: PasteCancel = { cancelled: false };
+      const step = pasting
+        .then(() => send(cancel))
+        .then(
+          (sent) => sent === true,
+          () => false,
+        );
+      holdFor(step, cancel);
+      pasting = step.then(() => {}).finally(() => (pastes -= 1));
+      return { done: pasting, sent: step };
+    };
+    // This tab's own part of a group paste it began (#376), by the plan's
+    // token: the group paste is over for its keys once that part is sent.
+    const ownParts = new Map<
+      string,
+      {
+        arrived: boolean;
+        sent?: boolean;
+        done?: (sent: boolean) => void;
+        timer?: ReturnType<typeof setTimeout>;
+      }
+    >();
+    const ownPart = (token: string) => {
+      let part = ownParts.get(token);
+      if (!part) {
+        part = { arrived: false };
+        ownParts.set(token, part);
+        // Forgotten after a while whatever happens.
+        setTimeout(() => ownParts.delete(token), OWN_PART_KEPT_MS);
+      }
+      return part;
+    };
+    /** Resolves once this tab's part of the group paste `token` is sent
+     * (true) or ends short (false); false too if it never arrives. */
+    const ownPartSent = (token: string) =>
+      new Promise<boolean>((resolve) => {
+        const part = ownPart(token);
+        if (part.sent !== undefined) return resolve(part.sent);
+        part.done = resolve;
+        if (!part.arrived)
+          part.timer = setTimeout(() => {
+            part.done = undefined;
+            resolve(false);
+          }, OWN_PART_WAIT_MS);
+      });
+    typeChunks = (chunks) => {
+      for (const chunk of chunks) terminal.input(chunk, true);
+    };
+    pasteText = (text: string, alone = false, key?: string) => {
       if (text === "") return;
       // A member's paste is the group's: planned once for every member.
       // Decided here, once: a paste begun outside the group stays this
       // tab's if the tab joins meanwhile (its lines never fan out, #123).
       if (!alone && untrack(() => groupSize) !== null) {
-        if (!ended()) ongrouppaste(text);
+        if (!ended()) {
+          const handed = ongrouppaste(text, key);
+          if (handed instanceof Promise)
+            holdFor(
+              handed.then((sent) =>
+                sent === null
+                  ? false
+                  : sent.own
+                    ? ownPartSent(sent.token)
+                    : true,
+              ),
+            );
+        }
         return;
       }
-      void queuePaste(() => sendPaste(text));
+      void queuePaste((cancel) => sendPaste(text, key, cancel));
     };
-    sendLines = (lines, lineDelayMs, token, group) =>
-      queuePaste(() =>
-        pasteEach(lines, lineDelayMs, group, token, 0, "", true),
+    sendLines = (lines, lineDelayMs, token, group, mappedKey) => {
+      partQueued(token);
+      const part = ownPart(token);
+      part.arrived = true;
+      clearTimeout(part.timer);
+      const queued = queuePaste((cancel) =>
+        pasteEach(
+          lines,
+          lineDelayMs,
+          group,
+          token,
+          0,
+          "",
+          true,
+          !mappedKey,
+          cancel,
+        ).finally(() => partDone(token)),
       );
+      void queued.sent.then((sent) => {
+        part.sent = sent;
+        part.done?.(sent);
+      });
+      return queued.done;
+    };
     const paste = async () => {
       try {
         pasteText(await navigator.clipboard.readText());
@@ -1679,6 +2364,10 @@
         if (event.type === "keyup") taken = null;
         return false;
       }
+      // The key after "send the next key as it is" (#101): xterm.js sends
+      // it as it does any key, whatever the app does with it otherwise
+      // (Ctrl+V is then ^V, not a paste).
+      if (isRawKey(event)) return true;
       const action = terminalKey(event);
       if (!action) return true;
       // Also keeps the browser from pasting a second time by itself.
@@ -1754,6 +2443,8 @@
     let pasteId: number | undefined;
     /** The plan's token the pasted line going out now carries (#116). */
     let pasteToken: string | undefined;
+    /** The shell's answer for the pasted line just handed over (#353). */
+    let pasteSending: Promise<LineAnswer> | undefined;
     /** Stops listening for input the core did not send. */
     let disposeRefused = () => {};
     const encoder = new TextEncoder();
@@ -1768,14 +2459,21 @@
       if (refused.id === session?.id)
         noteReconnect(`--- not sent: ${refused.reason} ---`);
     });
-    disposeRefused = () => void stopRefused.then((unlisten) => unlisten());
+    // A paste stopped in another window (a group paste's members shown
+    // there) or by the core ends its parts here at once (#353).
+    const stopHeard = onPasteStopped(stopPasteHere);
+    disposeRefused = () => {
+      void stopRefused.then((unlisten) => unlisten());
+      void stopHeard.then((unlisten) => unlisten());
+    };
 
     // Every input goes to the shell with its origin (#34, #123), which
     // routes it: only typed keys fan out to the multi-send group. A paste
     // reaches the group only as a group paste (each member's lines through
     // its own terminal); the terminal's replies and mouse reports depend on
     // this terminal's screen and go to this session only.
-    input = terminalInput(terminal, ({ data, binary, origin }) => {
+    input = terminalInput(terminal, (piece) => {
+      const { data, binary, origin } = piece;
       // Text marked typed that is no typing (an input method's commit of
       // several lines, a long one) is a paste (#187): planned and asked
       // about, never sent as typed (the core would refuse it).
@@ -1789,6 +2487,15 @@
         stopPasteNow();
         return;
       }
+      // A key typed while a paste is planned or on its way goes after it
+      // (#376).
+      if (origin === "typed" && !binary && holds.size > 0) {
+        hold(piece);
+        return;
+      }
+      sendInput(piece);
+    });
+    sendInput = ({ data, binary, origin }: Input) => {
       // A closed session keeps its scrollback; Enter reconnects it.
       if (status.state === "closed") {
         // Any key stops the automatic tries; Enter reconnects at once.
@@ -1807,22 +2514,27 @@
       const group = origin === "pasted" && pastingGroup;
       const paste = pasteId;
       const token = origin === "pasted" ? pasteToken : undefined;
-      const send = () => {
+      const send = (): Promise<LineAnswer> | undefined => {
         // Only a connected session shares (input while connecting is
         // dropped by the core anyway, and must not reach the other members).
-        if (status.state !== "connected") session?.write(bytes);
-        else if (group) session?.input(bytes, "group-paste", paste, token);
-        else
-          session?.input(
-            bytes,
-            origin,
-            origin === "pasted" ? paste : undefined,
-            token,
-          );
+        if (status.state !== "connected") {
+          session?.write(bytes);
+          return undefined;
+        }
+        if (group) return session?.input(bytes, "group-paste", paste, token);
+        return session?.input(
+          bytes,
+          origin,
+          origin === "pasted" ? paste : undefined,
+          token,
+        );
       };
-      if (session) send();
-      else unsent.push(send);
-    });
+      if (session) {
+        const answered = send();
+        // The paste waits for the shell's answer before its next line.
+        if (origin === "pasted" && paste !== undefined) pasteSending = answered;
+      } else unsent.push(() => void send());
+    };
     // For the smoke test, which checks where input came from.
     Object.assign(container, { input });
     terminalSize = size();
@@ -1934,10 +2646,20 @@
                   stateSeen = true;
                   status = state;
                   if (state.state === "closed") onMoveClosed?.();
+                  // Open again however it reconnected: pastes go again.
+                  // Not for what it waits for (#413), or its end: that
+                  // comes after the connecting state, perhaps after a
+                  // close was asked.
+                  if (
+                    state.state === "connecting" &&
+                    state.waiting === undefined
+                  )
+                    closing = false;
                   if (state.state !== "connecting") {
                     prompt = null;
                     hostKey = null;
                     agentQuestion = null;
+                    remoteQuestion = null;
                   }
                   // Nothing is pasted into a session that ended.
                   if (state.state === "closed" && pasteQuestion) {
@@ -1957,6 +2679,8 @@
                   (hostKey = { question, key: ++prompts }),
                 onAgentForwarding: (question) =>
                   (agentQuestion = { question, key: ++prompts }),
+                onRemoteForward: (question) =>
+                  (remoteQuestion = { question, key: ++prompts }),
                 onAlgorithms: (agreed) => (algorithms = agreed),
                 onLogFailure: (reason) => (logFailure = reason),
                 onBackup: (outcome) => {
@@ -1998,6 +2722,7 @@
             if (taken.algorithms && algorithms.length === 0)
               algorithms = taken.algorithms;
             logFailure ??= taken.logFailure;
+            loginAnswered ??= taken.loginAnswered;
             if (taken.backup?.kind !== "gitStore") backup ??= taken.backup;
           }
           // The window may have been resized while the session was opening;
@@ -2025,6 +2750,9 @@
       );
 
     return () => {
+      // A paste still in flight here goes no further (#353): its own, in
+      // the core too; a part of a paste to several sessions, here.
+      stopOwnPaste();
       disposed = true;
       ticketQuestion?.answer(undefined);
       pasteQuestion?.answer(false);
@@ -2116,6 +2844,16 @@
         title="Reached through the jump host {jumpHost}">via {jumpHost}</span
       >
     {/if}
+    {#if session?.record.proxy}
+      {@const proxy = session.record.proxy}
+      <span
+        class="detail"
+        data-session-proxy={proxy}
+        title={jumpHost
+          ? `The first jump host is reached through the proxy ${proxy}`
+          : `Reached through the proxy ${proxy}`}>via proxy {proxy}</span
+      >
+    {/if}
     {#if session}
       <span class="protocol" data-session-protocol={session.transport}
         >{TRANSPORT_NAMES[session.transport]}</span
@@ -2150,13 +2888,39 @@
         Agent forwarded
       </span>
     {/if}
+    {#if loginAnswered && status.state === "connected"}
+      <span
+        class="marker answered"
+        data-login-answered={loginAnswered.enable
+          ? "enable"
+          : loginAnswered.password
+            ? "password"
+            : "username"}
+        title={loginAnswered.enable
+          ? `The device's username and password questions, and its enable password question, were answered from the credential profile ${loginAnswered.profile}`
+          : loginAnswered.password
+            ? `The device's username and password questions were answered from the credential profile ${loginAnswered.profile}`
+            : `The device's username question was answered from the credential profile ${loginAnswered.profile}`}
+      >
+        {loginAnswered.enable ? "Login and enable answered" : "Login answered"}
+      </span>
+    {/if}
+    {#if session?.record.localEcho}
+      <span
+        class="marker unencrypted"
+        data-local-echo
+        title="Local echo is on: this app shows what you type, as the host's settings say. What you type while the device's last line asks for a password is neither shown nor logged; any other secret you type is"
+      >
+        Local echo
+      </span>
+    {/if}
     {#if session && !session.encrypted}
       <span
         class="marker unencrypted"
         data-unencrypted
         title={jumpHost
-          ? `Telnet: everything this session sends, passwords included, crosses the network unencrypted from the jump host ${jumpHost} to the device`
-          : "Everything this session sends, passwords included, crosses the network unencrypted (telnet)"}
+          ? `${session.transport === "raw" ? "Raw TCP" : "Telnet"}: everything this session sends, passwords included, crosses the network unencrypted from the jump host ${jumpHost} to the device`
+          : `Everything this session sends, passwords included, crosses the network unencrypted (${session.transport === "raw" ? "raw TCP" : "telnet"})`}
       >
         Unencrypted
       </span>
@@ -2211,6 +2975,38 @@
               : "Not backed up"}
       </span>
     {/if}
+    {#if recording}
+      <span
+        class="marker recording"
+        data-recording
+        title="Recording what you type here and the prompts the device shows: Stop opens it as a new snippet with steps, unsaved. Passwords are never recorded."
+      >
+        <span class="recording-dot" aria-hidden="true"></span>
+        Recording
+        <button
+          type="button"
+          class="record-action"
+          data-recording-stop
+          disabled={recordBusy}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => {
+            void stopRecording();
+            xterm?.focus();
+          }}>Stop</button
+        >
+        <button
+          type="button"
+          class="record-action"
+          data-recording-discard
+          disabled={recordBusy}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => {
+            void discardRecording();
+            xterm?.focus();
+          }}>Discard</button
+        >
+      </span>
+    {/if}
     <ForwardsMarker sessionId={session?.id ?? null} />
     {#if logFailure}
       <span
@@ -2221,8 +3017,13 @@
         Not logging
       </span>
     {/if}
-    <span class="status {status.state}" role="status" title={statusText}
-      >{statusText}</span
+    <span
+      class="status {status.state}"
+      role="status"
+      title={statusText}
+      data-session-waiting={status.state === "connecting"
+        ? (status.waiting ?? undefined)
+        : undefined}>{statusText}</span
     >
     <button
       class="menu-button"
@@ -2341,6 +3142,14 @@
         >
       </form>
     {/if}
+    {#if nextKeyArmed}
+      <div class="steps-run" role="status" data-next-key-hint>
+        <span class="reason">The next key is sent as it is</span>
+        <span class="hint"
+          >Click, change tab or press the same key again to cancel</span
+        >
+      </div>
+    {/if}
     {#if pasteRun}
       <div
         class="steps-run paste-run"
@@ -2390,6 +3199,8 @@
           {stepsRun.count}: {stepsRun.doing}{#if stepsRun.answered}<span
               class="answered"
               data-steps-answered>; answered {stepsRun.answered}</span
+            >{/if}{#if stepsRun.kept}<span class="answered" data-steps-kept
+              >; kept {stepsRun.kept}</span
             >{/if}</span
         >
         <span class="hint">Typing stops it</span>
@@ -2415,6 +3226,27 @@
           Dismiss
         </button>
       </div>
+    {/if}
+    {#if zmodemOffer && !transferRunning && status.state === "connected"}
+      <div class="transfer offer" role="alert" data-zmodem-offer={zmodemOffer}>
+        <span class="reason"
+          >{zmodemOffer === "receive"
+            ? "The device started sz to send files with ZMODEM. Receive them?"
+            : "The device started rz to receive files with ZMODEM. Send it files?"}</span
+        >
+        <button data-zmodem-accept onclick={acceptZmodem}
+          >{zmodemOffer === "receive" ? "Receive…" : "Send…"}</button
+        >
+        <button data-zmodem-refuse onclick={refuseOffer}>Refuse</button>
+      </div>
+    {/if}
+    {#if transfer?.question && transferRunning}
+      {#key transfer.question.id}
+        <TransferQuestionCard
+          question={transfer.question}
+          onanswer={answerQuestion}
+        />
+      {/key}
     {/if}
     {#if transfer}
       <div
@@ -2575,12 +3407,47 @@
     {/if}
     {#if agentQuestion}
       {#key agentQuestion.key}
+        {@const asked = agentQuestion.question}
         <AgentForwardingCheck
-          question={agentQuestion.question}
+          question={asked}
           ready={session !== null}
-          ondecide={decideAgentForwarding}
+          ondecide={(decision) => decideAgentForwarding(asked, decision)}
         />
       {/key}
+    {/if}
+    {#if remoteQuestion}
+      {#key remoteQuestion.key}
+        {@const asked = remoteQuestion.question}
+        <RemoteForwardCheck
+          question={asked}
+          ready={session !== null}
+          ondecide={(decision) => decideRemoteForward(asked, decision)}
+        />
+      {/key}
+    {/if}
+    {#if vaultQuestion}
+      <VaultUnlockCard
+        reason={`${vaultQuestion}. Type the master password to reconnect.`}
+        onunlocked={() => {
+          vaultQuestion = null;
+          reconnect();
+        }}
+        oncancel={() => {
+          vaultQuestion = null;
+          xterm?.focus();
+        }}
+      />
+    {/if}
+    {#if addressQuestion}
+      {@const asked = addressQuestion}
+      <AddressCheck
+        changes={asked.changes}
+        ongo={() => confirmAddress(asked)}
+        onstop={() => {
+          addressQuestion = null;
+          xterm?.focus();
+        }}
+      />
     {/if}
     {#if hostKey}
       {#key hostKey.key}
@@ -2611,6 +3478,7 @@
         lineDelayMs={pasteQuestion.lineDelayMs}
         controls={pasteQuestion.controls}
         markerRemoved={pasteQuestion.markerRemoved}
+        guarded={pasteQuestion.guarded}
         onsend={() => answerPaste(true)}
         oncancel={() => answerPaste(false)}
       />
@@ -2619,6 +3487,8 @@
       <ModemTransfer
         direction={transferAsk}
         target={name}
+        protocols={transferProtocols}
+        initial={transferProtocol}
         onstart={beginTransfer}
         oncancel={() => {
           transferAsk = null;
@@ -2633,6 +3503,7 @@
         count={stepsQuestion.count}
         target={name}
         environment={stepsQuestion.environment}
+        guarded={stepsQuestion.guarded}
         onrun={() => answerSteps(true)}
         oncancel={() => answerSteps(false)}
       />
@@ -2833,6 +3704,34 @@
     cursor: help;
   }
 
+  .marker.recording {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    color: var(--danger);
+  }
+
+  .recording-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: var(--radius-full);
+    background: var(--danger-fill);
+  }
+
+  .record-action {
+    padding: 0 var(--space-1);
+    border: none;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .record-action:hover:not(:disabled) {
+    background: var(--selected);
+  }
+
   .environment {
     border-color: var(--env-color);
     color: var(--env-color);
@@ -2868,6 +3767,11 @@
   }
 
   .backup {
+    color: var(--muted);
+    border-color: var(--border-strong);
+  }
+
+  .answered {
     color: var(--muted);
     border-color: var(--border-strong);
   }

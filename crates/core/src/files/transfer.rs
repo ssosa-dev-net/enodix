@@ -60,10 +60,13 @@ use sha2::Digest;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
-use super::scp::checked;
+use super::scp::{checked, DeviceTime};
 use super::sftp::file_error;
 use super::verify::{verify_upload, Algorithm, UploadCheck, Verification};
-use super::{FileConnection, FileError, Files, Lost, NoSftp, Protocol, Scp, ScpError, Sftp};
+use super::{
+    FileConnection, FileError, Files, Lost, NoSftp, Protocol, RemoteEntry, Scp, ScpError, Sftp,
+    Space,
+};
 
 /// How much of a file is read (or written) at a time, locally.
 const BUFFER_SIZE: usize = 256 * 1024;
@@ -111,19 +114,68 @@ pub struct Transfer {
     /// The user chose to write over the file in place, whatever the device
     /// can do (the answer to a device with no room for a second copy).
     pub write_in_place: bool,
+    /// Send even when the device says it has less room than the file needs
+    /// (#167): the answer to [`TransferError::NotEnoughSpace`]. The device's
+    /// number can be wrong (a quota, a compressing file system).
+    pub ignore_space: bool,
     /// A failed or cancelled SFTP transfer keeps the partial file it was
     /// writing (the temporary name on the device, the `.part` file beside
     /// the target) and says so ([`Partial::Kept`]), so that
     /// [`Transfers::resume`] can go on from it. Without it the partial file
     /// is removed.
     pub keep_part: bool,
-    /// How an upload is checked on the device once it is sent (#166).
+    /// How an upload is checked on the device once it is sent (#166), and
+    /// a download that went on from a part once it is whole (#359).
     /// Nothing by default.
     pub check: UploadCheck,
+    /// The finished file gets its source's modification time (#167): set
+    /// over SFTP (`setstat` for an upload, the local file's time for a
+    /// download), asked with `scp -p` over SCP. Off by default here; the
+    /// Files tab's browsers turn it on.
+    pub keep_time: bool,
     /// The part to go on from (set by [`Transfers::resume`]): the
     /// temporary name on the device for an upload, the local `.part` path
     /// for a download.
     resume: Option<String>,
+    /// What the source (the local file of an upload, the device's file of
+    /// a download) was when the kept part was started (#359): a resume
+    /// goes on only while it still is.
+    source: Option<Seen>,
+    /// What the target must still be when the transfer starts (#359): a
+    /// synchronisation's copy, checked again just before it runs, since
+    /// its plan may be hours old by then.
+    expect: Option<Expected>,
+}
+
+/// A file's size and modification time, as seen at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Seen {
+    pub(crate) size: Option<u64>,
+    pub(crate) modified: Option<std::time::SystemTime>,
+}
+
+impl Seen {
+    /// Whether `now` is the same file state as this, on the fields both
+    /// give: a device may give fewer attributes in a listing than for a
+    /// single file (#359), and a field one side lacks says nothing.
+    fn agrees(self, now: Seen) -> bool {
+        fn same<T: PartialEq>(then: Option<T>, now: Option<T>) -> bool {
+            match (then, now) {
+                (Some(then), Some(now)) => then == now,
+                _ => true,
+            }
+        }
+        same(self.size, now.size) && same(self.modified, now.modified)
+    }
+}
+
+/// What a transfer's target must be when it starts ([`Transfer::expect`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expected {
+    /// Nothing at the name.
+    Absent,
+    /// A plain file (not a link) of this size and time.
+    File(Seen),
 }
 
 impl Transfer {
@@ -135,9 +187,13 @@ impl Transfer {
             remote: remote.into(),
             in_place: false,
             write_in_place: false,
+            ignore_space: false,
             keep_part: false,
             check: UploadCheck::Off,
+            keep_time: false,
             resume: None,
+            source: None,
+            expect: None,
         }
     }
 
@@ -149,11 +205,25 @@ impl Transfer {
         self
     }
 
+    /// Gives the finished file its source's modification time
+    /// ([`Transfer::keep_time`]).
+    pub fn keeping_time(mut self, keep: bool) -> Self {
+        self.keep_time = keep;
+        self
+    }
+
     /// Writes the upload over the file in place, even on a device that
     /// renames: a failure part-way leaves a partial file in the old one's
     /// place.
     pub fn write_in_place(mut self, chosen: bool) -> Self {
         self.write_in_place = chosen;
+        self
+    }
+
+    /// Sends an upload whatever the device says about its free space
+    /// ([`Transfer::ignore_space`]).
+    pub fn ignore_space(mut self, chosen: bool) -> Self {
+        self.ignore_space = chosen;
         self
     }
 
@@ -171,6 +241,14 @@ impl Transfer {
         self
     }
 
+    /// Starts only while the target is still `target` (#359); otherwise
+    /// fails with [`TransferError::TargetChanged`], moving nothing. SFTP
+    /// only (a synchronisation's copies).
+    pub(crate) fn expecting(mut self, target: Expected) -> Self {
+        self.expect = Some(target);
+        self
+    }
+
     /// Fetches `remote` into the local file `local`, replacing a file
     /// there.
     pub fn download(remote: impl Into<String>, local: impl Into<PathBuf>) -> Self {
@@ -180,9 +258,13 @@ impl Transfer {
             remote: remote.into(),
             in_place: false,
             write_in_place: false,
+            ignore_space: false,
             keep_part: false,
             check: UploadCheck::Off,
+            keep_time: false,
             resume: None,
+            source: None,
+            expect: None,
         }
     }
 }
@@ -228,6 +310,41 @@ pub struct Done {
     pub placed: Placed,
     /// What the check of the upload on the device said (#166).
     pub verification: Verification,
+    /// What became of the file's modification time (#167).
+    pub time: TimeKept,
+    /// A resume that could not go on from its part and sent the whole
+    /// file instead (#359): why.
+    pub restarted: Option<String>,
+}
+
+/// What a transfer did about the file's modification time (#167).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimeKept {
+    /// It was not asked to keep it.
+    NotAsked,
+    /// The finished file has its source's time (to the second over SFTP).
+    Kept,
+    /// Over SCP, an upload sent the time (`scp -p`): the device does not
+    /// say whether it kept it.
+    Sent,
+    /// The file is in place with a time of its own: the reason.
+    NotKept { reason: String },
+}
+
+impl TimeKept {
+    /// What the user should be told, if anything.
+    pub fn note(&self) -> Option<String> {
+        match self {
+            Self::NotAsked | Self::Kept => None,
+            Self::Sent => Some(
+                "the file's modification time was sent to the device; SCP cannot say whether it kept it"
+                    .into(),
+            ),
+            Self::NotKept { reason } => Some(format!(
+                "the file's modification time was not kept: {reason}"
+            )),
+        }
+    }
 }
 
 /// How a transfer put the file at its name (#168).
@@ -324,6 +441,10 @@ pub enum Partial {
     SentWhole,
     #[error("the partial local file was removed")]
     RemovedLocally,
+    /// The transfer stopped on a fault in the app before it could say
+    /// what it left (#347).
+    #[error("a partial file may remain: the transfer stopped before it could tell")]
+    Unknown,
     #[error("a partial local file remains; it could not be removed ({reason})")]
     RemainsLocally { reason: String },
 }
@@ -369,25 +490,73 @@ pub enum TransferError {
     /// file is untouched.
     #[error("{reason}. The old file {path} is untouched. If the device has no room for a second copy, delete the old file first, or overwrite it in place")]
     NoRoomForCopy { path: String, reason: String },
+    /// Before an SFTP upload sends a byte, the device said it has less free
+    /// room in the folder than the file needs (#167). Nothing was written;
+    /// [`Transfer::ignore_space`] sends it anyway.
+    #[error("the device has {free} bytes free in {folder}{} and the file is {needed} bytes: it may not fit. Nothing was sent", wanted(*in_flight))]
+    NotEnoughSpace {
+        folder: String,
+        free: u64,
+        needed: u64,
+        /// What the host's other uploads under way still need of `free`
+        /// (#167).
+        in_flight: u64,
+    },
     /// The part to go on from is not what the other side holds (#164): the
     /// transfer did not start; the part was removed.
     #[error("the partial file cannot be continued: {0}")]
     ResumeRefused(String),
+    /// The target is no longer what the plan saw (#359): a
+    /// synchronisation's copy, checked again just before it starts. Nothing
+    /// was moved.
+    #[error("{path} changed since the comparison: not copied")]
+    TargetChanged { path: String },
     /// Connecting for an SCP transfer failed.
     #[error("could not connect for the transfer: {0}")]
     Connect(String),
+    /// The device took no more sessions (#167): the transfer waits for
+    /// another to end when others run, and fails with this when none does.
+    #[error("the device took no more sessions: {0}")]
+    SessionRefused(String),
     /// The user said no to a question while the transfer connected (the
     /// login cancelled, the host key refused): why. Only this transfer
     /// fails; the host's next one connects and asks for itself.
     #[error("{0}")]
     Declined(String),
+    /// The transfer stopped on a fault in the app (a panic): what it said.
+    /// The host's next transfer goes on (#347).
+    #[error("the transfer stopped on a fault in the app ({0})")]
+    Fault(String),
+}
+
+/// The words for what other transfers under way want of the free room.
+fn wanted(in_flight: u64) -> String {
+    match in_flight {
+        0 => String::new(),
+        n => format!(" ({n} of them wanted by other transfers under way)"),
+    }
 }
 
 impl TransferError {
+    /// Whether the device refused an extra session or channel (#167): it
+    /// closed the connection before the login began, or would not open the
+    /// channel on a connection that was up. Never a failed login, a
+    /// rejected one-time code or an unreachable host: those fail the
+    /// transfer, and are not tried again by it.
+    fn channel_refused(&self) -> bool {
+        matches!(
+            self,
+            Self::SessionRefused(_) | Self::Scp(super::scp::ScpError::Connection(_))
+        )
+    }
+
     /// Whether the host's connection is gone: its waiting transfers then
     /// wait for a new link.
     fn connection_gone(&self) -> bool {
-        matches!(self, Self::Lost(_) | Self::Connect(_))
+        matches!(
+            self,
+            Self::Lost(_) | Self::Connect(_) | Self::SessionRefused(_)
+        )
     }
 }
 
@@ -441,6 +610,13 @@ pub enum ConnectFailure {
     /// transfer fails alone and the next one connects.
     #[error("{0}")]
     Declined(String),
+    /// The device took no more sessions (it closed the connection before
+    /// the login began, as IOS does when its lines are in use): nothing
+    /// was sent, so a transfer may wait for another to end and try again
+    /// (#167). A failed login, a rejected code or an unreachable host is
+    /// never this.
+    #[error("{0}")]
+    Refused(String),
 }
 
 impl From<String> for ConnectFailure {
@@ -461,6 +637,10 @@ pub trait Connect: Send + Sync + 'static {
     fn no_sftp(&self) -> Option<NoSftp> {
         None
     }
+
+    /// Wipes and drops the login it connects with (#96: the vault was
+    /// locked); its later connections are refused. Nothing by default.
+    fn forget_login(&self) {}
 }
 
 impl Connect for Scp {
@@ -468,11 +648,25 @@ impl Connect for Scp {
         Some(Scp::no_sftp(self))
     }
 
+    fn forget_login(&self) {
+        Scp::forget_login(self);
+    }
+
     fn connect(&self) -> Connecting<'_> {
         Box::pin(async move {
             self.connect_unattended()
                 .await
-                .map_err(|error| ConnectFailure::Failed(error.to_string()))
+                .map_err(|error| match error {
+                    // Every transfer waiting is refused at once (#96), rather
+                    // than left waiting for a new link.
+                    crate::session::connection::ConnectError::VaultLocked => {
+                        ConnectFailure::Declined(error.to_string())
+                    }
+                    crate::session::connection::ConnectError::Failed(
+                        crate::session::OpenError::ClosedBeforeLogin,
+                    ) => ConnectFailure::Refused(error.to_string()),
+                    error => ConnectFailure::Failed(error.to_string()),
+                })
         })
     }
 }
@@ -524,6 +718,20 @@ impl Link {
         }
     }
 
+    /// SFTP on `connection`, which the link holds open too (#348): a Files
+    /// tab's browser gives this to the engine, so that the connection ends
+    /// only once the browser, the host's engine entry and every transfer
+    /// running over it have all let go.
+    pub(crate) fn sftp_held(sftp: Sftp, connection: Arc<FileConnection>) -> Self {
+        Self {
+            inner: LinkInner::Sftp {
+                sftp,
+                commands: Some(Arc::downgrade(&connection)),
+                _connection: Some(connection),
+            },
+        }
+    }
+
     /// SCP, connecting for each transfer with `connect`.
     pub fn scp(connect: impl Connect) -> Self {
         Self {
@@ -547,11 +755,49 @@ impl Link {
         }
     }
 
-    /// Whether `other` is this SCP link (or a clone of it).
-    fn is_scp(&self, other: &Link) -> bool {
+    /// The details of `path` ([`Sftp::stat`]); over SCP, `None`: it cannot
+    /// say (#167).
+    pub async fn stat(&self, path: &str) -> Result<Option<RemoteEntry>, FileError> {
+        match &self.inner {
+            LinkInner::Sftp { sftp, .. } => sftp.stat(path).await.map(Some),
+            LinkInner::Scp(_) => Ok(None),
+        }
+    }
+
+    /// The free and total space of the file system holding `folder`
+    /// ([`Sftp::space`]); over SCP, and where the device does not say,
+    /// `None`: unknown, never a guess (#167).
+    pub async fn space(&self, folder: &str) -> Result<Option<Space>, FileError> {
+        match &self.inner {
+            LinkInner::Sftp { sftp, .. } => sftp.space(folder).await,
+            LinkInner::Scp(_) => Ok(None),
+        }
+    }
+
+    /// Whether `other` is this link (or a clone of it): the same SCP
+    /// connector, or SFTP on the same connection.
+    fn is(&self, other: &Link) -> bool {
         match (&self.inner, &other.inner) {
             (LinkInner::Scp(this), LinkInner::Scp(other)) => Arc::ptr_eq(this, other),
+            (
+                LinkInner::Sftp {
+                    commands: Some(this),
+                    ..
+                },
+                LinkInner::Sftp {
+                    commands: Some(other),
+                    ..
+                },
+            ) => Weak::ptr_eq(this, other),
             _ => false,
+        }
+    }
+
+    /// Wipes and drops the login an SCP link connects with (#96); an SFTP
+    /// link's connection is open and stays so.
+    pub(super) fn forget_login(&self) {
+        if let LinkInner::Scp(connect) = &self.inner {
+            connect.forget_login();
         }
     }
 
@@ -593,7 +839,7 @@ impl std::fmt::Debug for Link {
 /// Follows one transfer: its latest [`Status`], ending with
 /// [`Status::Finished`]. Only the latest status is kept, so a watch read
 /// slowly (or never) costs the transfer nothing.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TransferWatch {
     status: watch::Receiver<Status>,
 }
@@ -680,17 +926,41 @@ pub enum ResumeKind {
 }
 
 /// What a part to go on from holds, once compared with the other side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeOffer {
-    /// The bytes the part holds: the transfer goes on from here.
+    /// The bytes the part holds: the transfer goes on from here (0 when
+    /// it starts over).
     pub bytes: u64,
-    /// The file's size.
+    /// The file's size (0 when the device does not give it).
     pub total: u64,
     /// How many bytes at the end of the part were read back from the other
     /// side and found equal (the device cannot give a hash: russh-sftp
     /// offers no `check-file`, so the check is the size and this tail).
     pub compared: u64,
+    /// The part cannot be gone on from (#359): the source's size or time
+    /// is not what it was when the part was started, or its bytes are not
+    /// the source's. Resuming then sends the whole file again; this says
+    /// why.
+    pub starts_over: Option<String>,
+}
+
+impl ResumeOffer {
+    /// An offer to send the whole file of `total` bytes again, and why.
+    fn over(total: u64, why: String) -> Self {
+        Self {
+            bytes: 0,
+            total,
+            compared: 0,
+            starts_over: Some(why),
+        }
+    }
+}
+
+/// A part compared with its source: the offer, and what the source is now.
+struct PartCheck {
+    offer: ResumeOffer,
+    now: Seen,
 }
 
 /// Why a transfer cannot be resumed.
@@ -718,7 +988,16 @@ struct Host {
     /// does not drop a new one.
     generation: u64,
     waiting: VecDeque<Queued>,
-    running: Option<Running>,
+    running: Vec<Running>,
+    /// How many transfers run at once ([`PARALLEL_DEFAULT`] until set).
+    limit: Option<usize>,
+    /// Whether the user was told the device took fewer at once.
+    told: bool,
+    /// Told once when the device refuses an extra session; one per tab
+    /// (browser) on the host.
+    notices: Vec<(u64, Notice)>,
+    /// What the running uploads still need of the device's room.
+    claims: Arc<Claims>,
     /// Counts the closings, so that a transfer that ends after its host was
     /// closed removes the part it kept instead of recording it.
     closes: u64,
@@ -730,9 +1009,94 @@ struct Queued {
     status: watch::Sender<Status>,
 }
 
+/// How a host's tab is told something that ends nothing.
+type Notice = Arc<dyn Fn(String) + Send + Sync>;
+
+/// How many transfers an SFTP host runs at once unless told otherwise
+/// (#167).
+pub const PARALLEL_DEFAULT: usize = 3;
+/// The most a host may be told to run at once.
+pub const PARALLEL_MAX: usize = 8;
+
+/// How many transfers an SCP host runs at once unless told otherwise: each
+/// is a separate login (a one-time code each time), so more is opt-in.
+pub const PARALLEL_DEFAULT_SCP: usize = 1;
+
+impl Host {
+    /// The limit chosen, or the default of the link's protocol.
+    fn limit(&self) -> usize {
+        self.limit
+            .unwrap_or_else(|| match self.link.as_ref().map(Link::protocol) {
+                Some(Protocol::Scp) => PARALLEL_DEFAULT_SCP,
+                _ => PARALLEL_DEFAULT,
+            })
+    }
+}
+
+/// The room the running uploads of a host still need (#167), so that the
+/// free-space check of one counts the bytes of the others.
+#[derive(Default)]
+pub(super) struct Claims {
+    /// One check at a time, so that two uploads starting together do not
+    /// both see the same free room.
+    gate: tokio::sync::Mutex<()>,
+    list: Mutex<Vec<Claim>>,
+}
+
+struct Claim {
+    id: TransferId,
+    folder: String,
+    needed: u64,
+    /// Where the transfer's count of bytes started (a part gone on from).
+    had: u64,
+    done: u64,
+}
+
+impl Claims {
+    fn others(&self, id: TransferId, folder: &str) -> u64 {
+        let list = self.list.lock().unwrap();
+        list.iter()
+            .filter(|claim| claim.id != id && claim.folder == folder)
+            .map(|claim| {
+                claim
+                    .needed
+                    .saturating_sub(claim.done.saturating_sub(claim.had))
+            })
+            .fold(0, u64::saturating_add)
+    }
+
+    fn set(&self, id: TransferId, folder: &str, needed: u64, had: u64) {
+        let mut list = self.list.lock().unwrap();
+        list.retain(|claim| claim.id != id);
+        list.push(Claim {
+            id,
+            folder: folder.to_owned(),
+            needed,
+            had,
+            done: had,
+        });
+    }
+
+    fn advance(&self, id: TransferId, done: u64) {
+        let mut list = self.list.lock().unwrap();
+        if let Some(claim) = list.iter_mut().find(|claim| claim.id == id) {
+            claim.done = done;
+        }
+    }
+
+    fn release(&self, id: TransferId) {
+        self.list.lock().unwrap().retain(|claim| claim.id != id);
+    }
+}
+
 struct Running {
     id: TransferId,
-    cancel: watch::Sender<bool>,
+    remote: String,
+    local: PathBuf,
+    direction: Direction,
+    /// Watches the status, to tell which transfers are connecting.
+    status: watch::Receiver<Status>,
+    cancel: Arc<watch::Sender<bool>>,
     /// Whether a stop keeps the partial file ([`Transfer::keep_part`]);
     /// closing the host clears it, so that nothing is left behind.
     keep: Arc<AtomicBool>,
@@ -753,6 +1117,24 @@ impl Transfers {
             entry.generation += 1;
         }
         self.pump(host);
+    }
+
+    /// Drops the logins the hosts' links keep for later connections (#96:
+    /// the vault was locked): an SCP link's transfers are refused from now
+    /// on ([`super::VAULT_LOCKED_LOGIN`]) until the host gets a new link.
+    /// Connections open now (SFTP, a transfer running) go on.
+    pub fn forget_logins(&self) {
+        let links: Vec<Link> = {
+            let state = self.state.lock().unwrap();
+            state
+                .hosts
+                .values()
+                .filter_map(|host| host.link.clone())
+                .collect()
+        };
+        for link in links {
+            link.forget_login();
+        }
     }
 
     /// Whether `host` has a link that is not known to be lost. Without
@@ -814,10 +1196,78 @@ impl Transfers {
             .unwrap_or_default()
     }
 
-    /// `host`'s running transfer.
+    /// `host`'s running transfer (the oldest, when several run).
     pub fn running(&self, host: &str) -> Option<TransferId> {
+        self.running_all(host).first().copied()
+    }
+
+    /// Every transfer `host` runs now, the oldest first.
+    pub fn running_all(&self, host: &str) -> Vec<TransferId> {
         let state = self.state.lock().unwrap();
-        state.hosts.get(host)?.running.as_ref().map(|r| r.id)
+        state
+            .hosts
+            .get(host)
+            .map(|host| host.running.iter().map(|r| r.id).collect())
+            .unwrap_or_default()
+    }
+
+    /// The transfers of `host` that are connecting now (over SCP, where a
+    /// question may be open).
+    pub fn connecting(&self, host: &str) -> Vec<TransferId> {
+        let state = self.state.lock().unwrap();
+        state
+            .hosts
+            .get(host)
+            .map(|host| {
+                host.running
+                    .iter()
+                    .filter(|r| matches!(*r.status.borrow(), Status::Connecting))
+                    .map(|r| r.id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// How many transfers `host` runs at once (#167).
+    pub fn parallel(&self, host: &str) -> usize {
+        let state = self.state.lock().unwrap();
+        state
+            .hosts
+            .get(host)
+            .map_or(PARALLEL_DEFAULT, |host| host.limit())
+    }
+
+    /// Sets how many transfers `host` runs at once, between 1 and
+    /// [`PARALLEL_MAX`] (the number is clamped), and starts waiting ones if
+    /// there is room now. Running transfers go on. A device that refused an
+    /// extra channel may have lowered it ([`Transfers::on_notice`]): this
+    /// sets it again.
+    pub fn set_parallel(&self, host: &str, count: usize) {
+        {
+            let mut state = self.state.lock().unwrap();
+            let entry = state.hosts.entry(host.to_owned()).or_default();
+            entry.limit = Some(count.clamp(1, PARALLEL_MAX));
+            entry.told = false;
+        }
+        self.pump(host);
+    }
+
+    /// Gives `host` what tells the tab `key` (its browser), once, that the
+    /// device took fewer transfers at once than asked. A key given again
+    /// replaces its own; other tabs on the host keep theirs.
+    pub fn on_notice(&self, host: &str, key: u64, notice: impl Fn(String) + Send + Sync + 'static) {
+        let mut state = self.state.lock().unwrap();
+        let entry = state.hosts.entry(host.to_owned()).or_default();
+        entry.notices.retain(|(held, _)| *held != key);
+        entry.notices.push((key, Arc::new(notice)));
+    }
+
+    /// Takes away what [`Transfers::on_notice`] gave `key` (its tab closed).
+    pub fn remove_notice(&self, host: &str, key: u64) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(entry) = state.hosts.get_mut(host) {
+            entry.notices.retain(|(held, _)| *held != key);
+        }
     }
 
     /// Cancels a transfer: a waiting one leaves its list at once
@@ -836,12 +1286,26 @@ impl Transfers {
                     }));
                 return true;
             }
-            if let Some(running) = host.running.as_ref().filter(|r| r.id == id) {
+            if let Some(running) = host.running.iter().find(|r| r.id == id) {
                 running.cancel.send_replace(true);
                 return true;
             }
         }
         false
+    }
+
+    /// Cancels the transfer `id` as its tab closing does (#167): a running
+    /// one removes its partial file instead of keeping it to go on from.
+    pub fn cancel_closing(&self, id: TransferId) -> bool {
+        {
+            let state = self.state.lock().unwrap();
+            for host in state.hosts.values() {
+                if let Some(running) = host.running.iter().find(|r| r.id == id) {
+                    running.keep.store(false, Ordering::Release);
+                }
+            }
+        }
+        self.cancel(id)
     }
 
     /// Cancels every transfer of `host`, waiting and running, and forgets
@@ -855,7 +1319,9 @@ impl Transfers {
             let link = entry.link.take();
             entry.generation += 1;
             entry.closes += 1;
-            if let Some(running) = entry.running.as_ref() {
+            entry.told = false;
+            entry.notices.clear();
+            for running in &entry.running {
                 running.keep.store(false, Ordering::Release);
             }
             let ids: Vec<TransferId> = entry
@@ -880,6 +1346,22 @@ impl Transfers {
         }
     }
 
+    /// Whether the transfer `id` is still running or waiting (#167).
+    pub fn is_active(&self, id: TransferId) -> bool {
+        let state = self.state.lock().unwrap();
+        state.hosts.values().any(|entry| {
+            entry.running.iter().any(|r| r.id == id)
+                || entry.waiting.iter().any(|queued| queued.id == id)
+        })
+    }
+
+    /// Whether kept parts of `host`'s ended transfers are being removed
+    /// (#167).
+    pub fn discarding(&self, host: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state.discarding.get(host).is_some_and(|n| *n > 0)
+    }
+
     /// Whether `host` still has a transfer running or kept parts being
     /// removed (what closing its connection has to wait for).
     pub fn busy(&self, host: &str) -> bool {
@@ -887,7 +1369,7 @@ impl Transfers {
         state
             .hosts
             .get(host)
-            .is_some_and(|entry| entry.running.is_some())
+            .is_some_and(|entry| !entry.running.is_empty())
             || state.discarding.get(host).is_some_and(|n| *n > 0)
     }
 
@@ -939,16 +1421,31 @@ impl Transfers {
         });
     }
 
-    /// Forgets `host`'s link if it is the SCP link `link` (whoever asked
-    /// its questions is gone): the waiting transfers wait for a new one. A
-    /// running one keeps its own.
-    pub(crate) fn forget_scp(&self, host: &str, link: &Link) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(entry) = state.hosts.get_mut(host) {
-            if entry.link.as_ref().is_some_and(|held| held.is_scp(link)) {
-                entry.link = None;
-                entry.generation += 1;
+    /// The browser whose link is `gone` (if it had one) closed (#348): if
+    /// `host`'s link is that one (or one known to be lost), the host takes the first of
+    /// `others` (the links of the tabs still open on it) that is not lost,
+    /// and its waiting transfers start over it; with none, they wait for
+    /// the next browser. A running one keeps its own link, and with it the
+    /// connection, until it ends.
+    pub(crate) fn hand_over(&self, host: &str, gone: Option<&Link>, others: Vec<Link>) {
+        let handed = {
+            let mut state = self.state.lock().unwrap();
+            let Some(entry) = state.hosts.get_mut(host) else {
+                return;
+            };
+            if !entry
+                .link
+                .as_ref()
+                .is_some_and(|held| gone.is_some_and(|gone| held.is(gone)) || held.lost())
+            {
+                return;
             }
+            entry.link = others.into_iter().find(|link| !link.lost());
+            entry.generation += 1;
+            entry.link.is_some()
+        };
+        if handed {
+            self.pump(host);
         }
     }
 
@@ -999,12 +1496,15 @@ impl Transfers {
             (ended.transfer.clone(), part, sftp)
         };
         let checked = match transfer.direction {
-            Direction::Upload => check_upload_part(&sftp, &transfer.local, &part).await,
-            Direction::Download => check_download_part(&sftp, &transfer.remote, Path::new(&part))
-                .await
-                .map(|(offer, _)| offer),
+            Direction::Upload => {
+                check_upload_part(&sftp, &transfer.local, &part, transfer.source).await
+            }
+            Direction::Download => {
+                check_download_part(&sftp, &transfer.remote, Path::new(&part), transfer.source)
+                    .await
+            }
         };
-        checked.map_err(ResumeError::Check)
+        checked.map(|check| check.offer).map_err(ResumeError::Check)
     }
 
     /// Goes on with the failed or cancelled transfer `id` from the partial
@@ -1014,6 +1514,17 @@ impl Transfers {
     /// match fails the transfer with [`TransferError::ResumeRefused`] and
     /// is removed.
     pub fn resume(&self, id: TransferId) -> Result<(TransferId, TransferWatch), ResumeError> {
+        self.resume_with(id, false)
+    }
+
+    /// As [`Transfers::resume`], with the free-space check off when
+    /// `ignore_space`: the answer to a resumed upload that failed with
+    /// [`TransferError::NotEnoughSpace`] (#167).
+    pub fn resume_with(
+        &self,
+        id: TransferId,
+        ignore_space: bool,
+    ) -> Result<(TransferId, TransferWatch), ResumeError> {
         let (host, transfer) = {
             let mut state = self.state.lock().unwrap();
             let Some(at) = state.ended.iter().position(|(ended, _)| *ended == id) else {
@@ -1030,55 +1541,158 @@ impl Transfers {
             let mut transfer = ended.transfer.clone();
             transfer.resume = Some(part);
             transfer.keep_part = true;
+            transfer.ignore_space = transfer.ignore_space || ignore_space;
             let (_, ended) = state.ended.remove(at).expect("just found");
             (ended.host, transfer)
         };
         Ok(self.add(&host, transfer))
     }
 
-    /// Starts `host`'s next transfer if none runs and it has a link.
+    /// Starts the waiting transfers of `host` while it runs fewer than its
+    /// limit and has a link.
     fn pump(&self, host: &str) {
+        while self.start_next(host) {}
+    }
+
+    /// Starts the first waiting transfer that may run now. A transfer to a
+    /// path another running one writes waits for it (the ones after it go
+    /// by); with a limit of 1 the order is strict.
+    fn start_next(&self, host: &str) -> bool {
         let mut state = self.state.lock().unwrap();
         let Some(entry) = state.hosts.get_mut(host) else {
-            return;
+            return false;
         };
-        if entry.running.is_some() || entry.waiting.is_empty() {
-            return;
+        if entry.running.len() >= entry.limit() || entry.waiting.is_empty() {
+            return false;
         }
         let Some(link) = entry.link.clone() else {
-            return;
+            return false;
         };
         if link.lost() {
             // The waiting ones wait for a new link.
             entry.link = None;
-            return;
+            return false;
         }
-        let queued = entry.waiting.pop_front().expect("not empty");
+        let Some(at) = entry.waiting.iter().position(|queued| {
+            !entry.running.iter().any(|running| {
+                running.remote == queued.transfer.remote
+                    // A local file one writes (a download) is not read or
+                    // written by another.
+                    || (same_local(&running.local, &queued.transfer.local)
+                        && (running.direction == Direction::Download
+                            || queued.transfer.direction == Direction::Download))
+            })
+        }) else {
+            return false;
+        };
+        let queued = entry.waiting.remove(at).expect("just found");
         let (cancel, cancelled) = watch::channel(false);
+        let cancel = Arc::new(cancel);
         let keep = Arc::new(AtomicBool::new(queued.transfer.keep_part));
-        entry.running = Some(Running {
+        let seen = Arc::new(Mutex::new(None));
+        entry.running.push(Running {
             id: queued.id,
-            cancel,
+            remote: queued.transfer.remote.clone(),
+            local: queued.transfer.local.clone(),
+            direction: queued.transfer.direction,
+            status: queued.status.subscribe(),
+            cancel: cancel.clone(),
             keep: keep.clone(),
         });
+        let claims = entry.claims.clone();
         let generation = entry.generation;
         let closes = entry.closes;
         let engine = self.clone();
         let host = host.to_owned();
         tokio::spawn(async move {
-            let outcome = run(&link, &queued.transfer, &queued.status, cancelled, keep).await;
+            // Whatever ends this task, the transfer leaves the running list
+            // and the next one starts (#347).
+            let mut guard = RunGuard {
+                engine: engine.clone(),
+                host: host.clone(),
+                id: queued.id,
+                claims: claims.clone(),
+                armed: true,
+            };
+            // A panic in the transfer (a device's bytes the code did not
+            // expect) fails this transfer only, with a reason.
+            let outcome = CatchPanic(Box::pin(run(
+                &link,
+                &queued.transfer,
+                &queued.status,
+                cancelled,
+                keep,
+                (claims.clone(), queued.id),
+                seen.clone(),
+            )))
+            .await
+            .unwrap_or_else(|fault| Outcome::Failed {
+                error: TransferError::Fault(fault),
+                partial: Partial::Unknown,
+            });
+            claims.release(queued.id);
             let protocol = link.protocol();
             let gone = matches!(&outcome, Outcome::Failed { error, .. } if error.connection_gone());
+            let refused =
+                matches!(&outcome, Outcome::Failed { error, .. } if error.channel_refused());
             let mut leftovers: Vec<(Ended, Option<Link>)> = Vec::new();
             {
                 let mut state = engine.state.lock().unwrap();
                 let mut closed = false;
+                let mut others = 0;
                 if let Some(entry) = state.hosts.get_mut(&host) {
-                    entry.running = None;
+                    entry.running.retain(|running| running.id != queued.id);
+                    others = entry.running.len();
                     closed = entry.closes != closes;
-                    if gone && entry.generation == generation {
+                    // A refusal while others run keeps the link: it is the
+                    // device's limit, not a lost connection.
+                    if gone && !(refused && others > 0) && entry.generation == generation {
                         entry.link = None;
                     }
+                }
+                // The device took no extra channel or connection while
+                // others ran: it takes as many as run now, and this one
+                // waits its turn instead of failing.
+                // Only one that wrote nothing is put back.
+                if refused
+                    && !closed
+                    && others > 0
+                    && matches!(
+                        &outcome,
+                        Outcome::Failed {
+                            partial: Partial::Nothing,
+                            ..
+                        }
+                    )
+                {
+                    let mut say: Vec<(Notice, String)> = Vec::new();
+                    if let Some(entry) = state.hosts.get_mut(&host) {
+                        entry.limit = Some(others.min(entry.limit()));
+                        if !entry.told {
+                            entry.told = true;
+                            let text = format!(
+                                "The device does not take that many transfers at once: running {others} at a time"
+                            );
+                            say = entry
+                                .notices
+                                .iter()
+                                .map(|(_, notice)| (notice.clone(), text.clone()))
+                                .collect();
+                        }
+                        queued.status.send_replace(Status::Waiting);
+                        entry.waiting.push_front(Queued {
+                            id: queued.id,
+                            transfer: queued.transfer,
+                            status: queued.status,
+                        });
+                    }
+                    drop(state);
+                    for (notice, text) in say {
+                        notice(text);
+                    }
+                    guard.armed = false;
+                    engine.pump(&host);
+                    return;
                 }
                 let part = match &outcome {
                     Outcome::Failed { partial, .. } | Outcome::Cancelled { partial } => {
@@ -1089,10 +1703,18 @@ impl Transfers {
                     }
                     Outcome::Done(_) => None,
                 };
+                // Only a transfer that can be resumed is remembered: the files
+                // of a folder (and a file job's) keep no part, and would push
+                // the tab's own out of the last 64.
+                let part = part.filter(|_| queued.transfer.keep_part);
                 if let Some(part) = part {
+                    // The part remembers what its source was when it was
+                    // started (#359).
+                    let mut transfer = queued.transfer.clone();
+                    transfer.source = *seen.lock().unwrap();
                     let ended = Ended {
                         host: host.clone(),
-                        transfer: queued.transfer.clone(),
+                        transfer,
                         part,
                         protocol,
                     };
@@ -1115,9 +1737,92 @@ impl Transfers {
                 // waiting for a link).
                 queued.status.send_replace(Status::Finished(outcome));
             }
+            guard.armed = false;
             engine.discard(leftovers);
             engine.pump(&host);
         });
+        true
+    }
+}
+
+/// Takes a running transfer off its host's running list when its task ends
+/// some other way than through its clean-up (a panic there, the task
+/// dropped): the host's queue goes on instead of waiting for ever (#347).
+/// Its watch then ends with "the transfer ended without an outcome".
+struct RunGuard {
+    engine: Transfers,
+    host: String,
+    id: TransferId,
+    claims: Arc<Claims>,
+    armed: bool,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.claims
+            .list
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|claim| claim.id != self.id);
+        {
+            let mut state = self
+                .engine
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = state.hosts.get_mut(&self.host) {
+                entry.running.retain(|running| running.id != self.id);
+            }
+        }
+        // Starting the next one spawns: only within a runtime.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let engine = self.engine.clone();
+            let host = self.host.clone();
+            // Not under an unwinding panic's frames: a task of its own.
+            tokio::spawn(async move { engine.pump(&host) });
+        }
+    }
+}
+
+/// A future that ends with the panic's message instead of unwinding
+/// through its caller.
+struct CatchPanic<F>(Pin<Box<F>>);
+
+impl<F: Future> Future for CatchPanic<F> {
+    type Output = Result<F::Output, String>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let inner = self.0.as_mut();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+            Err(panic) => Poll::Ready(Err(panic_message(panic.as_ref()))),
+        }
+    }
+}
+
+/// What a panic said, when it said it in words.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = panic.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = panic.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "an unexpected error".to_owned()
+    }
+}
+
+/// Whether two local paths name the same file: on Windows without regard to
+/// case or the kind of slash.
+fn same_local(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        let fold = |path: &Path| path.to_string_lossy().replace('/', "\\").to_lowercase();
+        fold(a) == fold(b)
+    } else {
+        a == b
     }
 }
 
@@ -1135,28 +1840,60 @@ async fn run(
     status: &watch::Sender<Status>,
     cancel: watch::Receiver<bool>,
     keep: Arc<AtomicBool>,
+    claims: (Arc<Claims>, TransferId),
+    seen: Arc<Mutex<Option<Seen>>>,
 ) -> Outcome {
     let progress = Progress {
         status,
         total: Mutex::new(None),
         keep,
+        claims,
+        seen,
     };
     let local = transfer.local.as_path();
     let remote = transfer.remote.as_str();
+    // A synchronisation's copy starts only while its target is what the
+    // plan saw (#359): a file edited since then is not overwritten.
+    if let (Some(expected), LinkInner::Sftp { sftp, .. }) = (transfer.expect, &link.inner) {
+        if let Err(error) = target_as_expected(sftp, transfer, expected).await {
+            return Outcome::Failed {
+                error,
+                partial: Partial::Nothing,
+            };
+        }
+    }
     let checking = cancel.clone();
-    let outcome = match (&link.inner, transfer.direction) {
-        (LinkInner::Sftp { sftp, .. }, Direction::Upload) => {
-            sftp_upload(sftp, local, remote, transfer, &progress, cancel).await
+    let transferring = async {
+        match (&link.inner, transfer.direction) {
+            (LinkInner::Sftp { sftp, .. }, Direction::Upload) => {
+                sftp_upload(sftp, local, remote, transfer, &progress, cancel).await
+            }
+            (LinkInner::Sftp { sftp, .. }, Direction::Download) => {
+                sftp_download(link, sftp, remote, local, transfer, &progress, cancel).await
+            }
+            (LinkInner::Scp(connect), Direction::Upload) => {
+                let keep = transfer.keep_time;
+                scp_upload(connect.as_ref(), local, remote, keep, &progress, cancel).await
+            }
+            (LinkInner::Scp(connect), Direction::Download) => {
+                let keep = transfer.keep_time;
+                scp_download(connect.as_ref(), remote, local, keep, &progress, cancel).await
+            }
         }
-        (LinkInner::Sftp { sftp, .. }, Direction::Download) => {
-            sftp_download(sftp, remote, local, transfer, &progress, cancel).await
+    };
+    let outcome = transferring.await;
+    // Over SFTP the time is set once the file is in place; over SCP the
+    // protocol carried it (an upload) or it is set from what came (a
+    // download), inside the functions above.
+    let outcome = match (outcome, &link.inner) {
+        (Outcome::Done(mut done), LinkInner::Sftp { sftp, .. }) if transfer.keep_time => {
+            done.time = match transfer.direction {
+                Direction::Upload => keep_time_up(sftp, local, remote).await,
+                Direction::Download => keep_time_down(sftp, remote, local).await,
+            };
+            Outcome::Done(done)
         }
-        (LinkInner::Scp(connect), Direction::Upload) => {
-            scp_upload(connect.as_ref(), local, remote, &progress, cancel).await
-        }
-        (LinkInner::Scp(connect), Direction::Download) => {
-            scp_download(connect.as_ref(), remote, local, &progress, cancel).await
-        }
+        (outcome, _) => outcome,
     };
     match outcome {
         Outcome::Done(done) if transfer.direction == Direction::Upload => {
@@ -1169,14 +1906,144 @@ async fn run(
     }
 }
 
+/// Whether the target of `transfer` is still what its synchronisation
+/// expects ([`Transfer::expect`]; `Ok` when it expects nothing), looked at
+/// again just before the copy is put in place (#359): an edit made during
+/// a long copy is not overwritten.
+async fn still_as_expected(sftp: &Sftp, transfer: &Transfer) -> Result<(), TransferError> {
+    match transfer.expect {
+        Some(expected) => target_as_expected(sftp, transfer, expected).await,
+        None => Ok(()),
+    }
+}
+
+/// Whether the target of `transfer` is still `expected`, looked at just
+/// before it starts and again before the copy is put in place (#359),
+/// without following a link: the device's file for an upload, the local
+/// file for a download.
+async fn target_as_expected(
+    sftp: &Sftp,
+    transfer: &Transfer,
+    expected: Expected,
+) -> Result<(), TransferError> {
+    let now = match transfer.direction {
+        Direction::Upload => match device_step(sftp, sftp.lstat(&transfer.remote)).await {
+            Ok(entry) => Some((
+                entry.kind == super::EntryKind::File,
+                Seen {
+                    size: entry.size,
+                    modified: entry.modified,
+                },
+            )),
+            Err(TransferError::Device(FileError::NotFound { .. })) => None,
+            Err(error) => return Err(error),
+        },
+        Direction::Download => match tokio::fs::symlink_metadata(&transfer.local).await {
+            Ok(metadata) => Some((
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+                Seen {
+                    size: Some(metadata.len()),
+                    modified: metadata.modified().ok(),
+                },
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(local_error("read", &transfer.local, error)),
+        },
+    };
+    let same = match (expected, now) {
+        (Expected::Absent, None) => true,
+        (Expected::File(then), Some((true, seen))) => then.agrees(seen),
+        _ => false,
+    };
+    if same {
+        Ok(())
+    } else {
+        Err(TransferError::TargetChanged {
+            path: match transfer.direction {
+                Direction::Upload => transfer.remote.clone(),
+                Direction::Download => transfer.local.display().to_string(),
+            },
+        })
+    }
+}
+
+/// Gives the uploaded `remote` the modification time of `local` (setstat).
+async fn keep_time_up(sftp: &Sftp, local: &Path, remote: &str) -> TimeKept {
+    let time = match tokio::fs::metadata(local)
+        .await
+        .and_then(|metadata| metadata.modified())
+    {
+        Ok(time) => time,
+        Err(error) => {
+            return TimeKept::NotKept {
+                reason: format!("the local file's time could not be read ({error})"),
+            }
+        }
+    };
+    match device_step(sftp, sftp.set_modified(remote, time)).await {
+        Ok(()) => TimeKept::Kept,
+        Err(error) => TimeKept::NotKept {
+            reason: format!("the device refused it ({error})"),
+        },
+    }
+}
+
+/// Gives the downloaded `local` the modification time `remote` has.
+async fn keep_time_down(sftp: &Sftp, remote: &str, local: &Path) -> TimeKept {
+    let time = match device_step(sftp, sftp.stat(remote)).await {
+        Ok(entry) => entry.modified,
+        Err(error) => {
+            return TimeKept::NotKept {
+                reason: format!("the device's answer was an error ({error})"),
+            }
+        }
+    };
+    match time {
+        Some(time) => set_local_time(local, time).await,
+        None => TimeKept::NotKept {
+            reason: "the device did not say the file's time".into(),
+        },
+    }
+}
+
+/// Sets the modification time of the local file `local`.
+async fn set_local_time(local: &Path, time: std::time::SystemTime) -> TimeKept {
+    let path = local.to_path_buf();
+    let set = tokio::task::spawn_blocking(move || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(time))
+    })
+    .await;
+    match set {
+        Ok(Ok(())) => TimeKept::Kept,
+        Ok(Err(error)) => TimeKept::NotKept {
+            reason: format!("this computer refused it ({error})"),
+        },
+        Err(error) => TimeKept::NotKept {
+            reason: error.to_string(),
+        },
+    }
+}
+
 /// A running transfer's progress, sent to its watch.
 struct Progress<'a> {
     status: &'a watch::Sender<Status>,
     total: Mutex<Option<u64>>,
     keep: Arc<AtomicBool>,
+    claims: (Arc<Claims>, TransferId),
+    /// What the source was when the part being written was started
+    /// (#359), recorded with a kept part.
+    seen: Arc<Mutex<Option<Seen>>>,
 }
 
 impl Progress<'_> {
+    /// Records what the source was when the part was started.
+    fn saw(&self, seen: Seen) {
+        *self.seen.lock().unwrap() = Some(seen);
+    }
+
     /// Whether a stop now keeps the partial file.
     fn keeping(&self) -> bool {
         self.keep.load(Ordering::Acquire)
@@ -1188,8 +2055,32 @@ impl Progress<'_> {
     }
 
     fn moved(&self, done: u64) {
+        self.claims.0.advance(self.claims.1, done);
         let total = *self.total.lock().unwrap();
         self.status.send_replace(Status::Running { done, total });
+    }
+
+    /// Asks the device whether `needed` more bytes fit in `folder`, counting
+    /// what the host's other running uploads still need, and keeps the
+    /// claim while this one runs. `Ok` where the device does not say.
+    /// `Err` has the free bytes and what the others need.
+    async fn room(
+        &self,
+        sftp: &Sftp,
+        folder: &str,
+        needed: u64,
+        had: u64,
+    ) -> Result<(), (u64, u64)> {
+        let (claims, id) = &self.claims;
+        let _gate = claims.gate.lock().await;
+        if let Ok(Some(free)) = device_step(sftp, sftp.free_bytes(folder)).await {
+            let others = claims.others(*id, folder);
+            if free < needed.saturating_add(others) {
+                return Err((free, others));
+            }
+        }
+        claims.set(*id, folder, needed, had);
+        Ok(())
     }
 
     fn connecting(&self) {
@@ -1355,6 +2246,28 @@ fn remote_temp(remote: &str, token: u64) -> String {
     format!("{folder}.{}.part-{token:010x}", &name[..end])
 }
 
+/// Whether `name` is the partial file of an unfinished transfer (#359):
+/// an upload's temporary name on the device (`.<name>.part-<token>`,
+/// [`remote_temp`]) or a download's beside its target (`.<name>.part`,
+/// `.<name>.<n>.part`, [`free_part`]). A synchronisation leaves these out:
+/// a kept part is not a file of the folder. The download form cannot be
+/// told from a real hidden file of that shape (`.config.part`): such a
+/// file is left out too, and listed as left out, never copied or deleted.
+pub(crate) fn is_part_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    if rest.len() > ".part".len() && rest.ends_with(".part") {
+        return true;
+    }
+    match rest.rsplit_once(".part-") {
+        Some((stem, token)) => {
+            !stem.is_empty() && token.len() == 10 && token.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        None => false,
+    }
+}
+
 /// A temporary name for an upload to `remote` that nothing on the device
 /// has.
 async fn free_remote_temp(sftp: &Sftp, remote: &str) -> String {
@@ -1494,40 +2407,56 @@ fn left_partial(name: Option<String>) -> Partial {
 const TAIL_COMPARED: u64 = BUFFER_SIZE as u64;
 
 /// The upload's part `part` on the device, compared with the local file:
-/// its size must not pass the file's, and its last bytes must be the local
-/// file's bytes at the same place. (The device cannot give a hash:
-/// russh-sftp has no `check-file`.)
+/// the local file must still be what it was when the part was started
+/// (`source`, its size and time, #359), the part must not pass its size,
+/// and the part's last bytes must be the local file's bytes at the same
+/// place. (The device cannot give a hash: russh-sftp has no `check-file`.)
+/// A part that fails any of these is offered to start over, with why.
 async fn check_upload_part(
     sftp: &Sftp,
     local: &Path,
     part: &str,
-) -> Result<ResumeOffer, TransferError> {
+    source: Option<Seen>,
+) -> Result<PartCheck, TransferError> {
     use tokio::io::AsyncSeekExt;
-    let refused = |why: String| TransferError::ResumeRefused(why);
     let mut file = tokio::fs::File::open(local)
         .await
         .map_err(|error| local_error("open", local, error))?;
-    let total = file
+    let metadata = file
         .metadata()
         .await
-        .map_err(|error| local_error("read", local, error))?
-        .len();
+        .map_err(|error| local_error("read", local, error))?;
+    let total = metadata.len();
+    let now = Seen {
+        size: Some(total),
+        modified: metadata.modified().ok(),
+    };
+    let over = |why: String| {
+        Ok(PartCheck {
+            offer: ResumeOffer::over(total, why),
+            now,
+        })
+    };
+    if source.is_some_and(|then| then != now) {
+        return over(
+            "the local file's size or time is not what it was when the part was started: it changed"
+                .into(),
+        );
+    }
     let entry = match device_step(sftp, sftp.stat(part)).await {
         Ok(entry) => entry,
         Err(TransferError::Device(FileError::NotFound { .. })) => {
-            return Err(refused(format!("{part} is no longer on the device")))
+            return over(format!("{part} is no longer on the device"))
         }
         Err(error) => return Err(error),
     };
     let Some(have) = entry.size else {
-        return Err(refused(format!(
-            "the device does not say the size of {part}"
-        )));
+        return over(format!("the device does not say the size of {part}"));
     };
     if have > total {
-        return Err(refused(format!(
+        return over(format!(
             "the device holds {have} bytes of it and the local file has {total}: the local file changed"
-        )));
+        ));
     }
     let compared = have.min(TAIL_COMPARED);
     let at = have - compared;
@@ -1540,14 +2469,18 @@ async fn check_upload_part(
         .map_err(|error| local_error("read", local, error))?;
     let theirs = read_remote_at(sftp, part, at, compared as usize).await?;
     if mine != theirs {
-        return Err(refused(format!(
+        return over(format!(
             "the last {compared} bytes of {part} are not the local file's: it is another file, or the local file changed"
-        )));
+        ));
     }
-    Ok(ResumeOffer {
-        bytes: have,
-        total,
-        compared,
+    Ok(PartCheck {
+        offer: ResumeOffer {
+            bytes: have,
+            total,
+            compared,
+            starts_over: None,
+        },
+        now,
     })
 }
 
@@ -1575,20 +2508,42 @@ async fn read_remote_at(
 }
 
 /// The download's part `part` (a local file), compared with the device's
-/// file `remote`: the part must not be longer than the file, and its last
-/// bytes must be the device's bytes at the same place. Gives the offer and
-/// the size the device announced.
+/// file `remote`: the device's file must still have the size and time it
+/// had when the part was started (`source`, #359), the part must not be
+/// longer than the file, and its last bytes must be the device's bytes at
+/// the same place. A part that fails any of these is offered to start
+/// over, with why.
 async fn check_download_part(
     sftp: &Sftp,
     remote: &str,
     part: &Path,
-) -> Result<(ResumeOffer, Option<u64>), TransferError> {
+    source: Option<Seen>,
+) -> Result<PartCheck, TransferError> {
     use tokio::io::AsyncSeekExt;
-    let refused = |why: String| TransferError::ResumeRefused(why);
+    let entry = device_step(sftp, sftp.stat(remote)).await?;
+    let now = Seen {
+        size: entry.size,
+        modified: entry.modified,
+    };
+    let total = entry.size.unwrap_or(0);
+    let over = |why: String| {
+        Ok(PartCheck {
+            offer: ResumeOffer::over(total, why),
+            now,
+        })
+    };
+    if source.is_some_and(|then| then != now) {
+        return over(format!(
+            "{remote} on the device has another size or time than when the part was started: it changed"
+        ));
+    }
+    let Some(total) = entry.size else {
+        return over(format!("the device does not say the size of {remote}"));
+    };
     let mut file = match tokio::fs::File::open(part).await {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(refused(format!("{} is no longer there", part.display())))
+            return over(format!("{} is no longer there", part.display()))
         }
         Err(error) => return Err(local_error("open", part, error)),
     };
@@ -1597,17 +2552,11 @@ async fn check_download_part(
         .await
         .map_err(|error| local_error("read", part, error))?
         .len();
-    let announced = device_step(sftp, sftp.stat(remote)).await?.size;
-    let Some(total) = announced else {
-        return Err(refused(format!(
-            "the device does not say the size of {remote}"
-        )));
-    };
     if have > total {
-        return Err(refused(format!(
+        return over(format!(
             "{} holds {have} bytes and the file on the device has {total}: the file changed",
             part.display()
-        )));
+        ));
     }
     let compared = have.min(TAIL_COMPARED);
     let at = have - compared;
@@ -1620,19 +2569,20 @@ async fn check_download_part(
         .map_err(|error| local_error("read", part, error))?;
     let theirs = read_remote_at(sftp, remote, at, compared as usize).await?;
     if mine != theirs {
-        return Err(refused(format!(
+        return over(format!(
             "the last {compared} bytes of {} are not the device's: the file on the device changed",
             part.display()
-        )));
+        ));
     }
-    Ok((
-        ResumeOffer {
+    Ok(PartCheck {
+        offer: ResumeOffer {
             bytes: have,
             total,
             compared,
+            starts_over: None,
         },
-        announced,
-    ))
+        now,
+    })
 }
 
 /// What an upload that stopped leaves of its temporary file: kept to go on
@@ -1644,6 +2594,15 @@ async fn leave_upload(sftp: &Sftp, keep: bool, temp: &str, worth_keeping: bool) 
         }
     } else {
         remove_remote(sftp, temp).await
+    }
+}
+
+/// The folder part of a path on the device.
+fn remote_folder(remote: &str) -> &str {
+    match remote.rfind('/') {
+        Some(0) => "/",
+        Some(at) => &remote[..at],
+        None => ".",
     }
 }
 
@@ -1664,16 +2623,24 @@ async fn sftp_upload(
         Ok(file) => file,
         Err(error) => return failed(local_error("open", local, error)),
     };
-    let total = file.metadata().await.ok().map(|metadata| metadata.len());
+    let metadata = file.metadata().await.ok();
+    let total = metadata.as_ref().map(|metadata| metadata.len());
     progress.total(total);
+    // What the local file is as this part starts (#359).
+    progress.saw(Seen {
+        size: total,
+        modified: metadata.and_then(|metadata| metadata.modified().ok()),
+    });
     // Going on from a part: it is compared with the local file first, and
     // goes on being written under the same temporary name (never the
-    // target in place, #168).
+    // target in place, #168). A part that is no longer the file's is
+    // removed, and the whole file sent again (#359).
     let mut start = 0u64;
     let mut had = 0u64;
     let mut resumed: Option<String> = None;
+    let mut restarted: Option<String> = None;
     if let Some(part) = &options.resume {
-        let checking = async { check_upload_part(sftp, local, part).await };
+        let checking = async { check_upload_part(sftp, local, part, options.source).await };
         let checked = tokio::select! {
             biased;
             () = cancelled(cancel.clone()) => {
@@ -1682,18 +2649,32 @@ async fn sftp_upload(
             checked = while_connected(sftp, checking) => checked,
         };
         match checked {
-            Ok(offer) => {
+            Ok(PartCheck {
+                offer:
+                    ResumeOffer {
+                        starts_over: Some(why),
+                        ..
+                    },
+                ..
+            }) => {
+                if let partial @ Partial::RemainsOnDevice { .. } = remove_remote(sftp, part).await {
+                    return Outcome::Failed {
+                        error: TransferError::ResumeRefused(why),
+                        partial,
+                    };
+                }
+                restarted = Some(why);
+            }
+            Ok(PartCheck { offer, .. }) => {
                 had = offer.bytes;
                 // The requests in flight when it stopped may have landed
                 // out of order, leaving a hole before the end that the
                 // tail check does not see: that window is sent again.
                 start = offer.bytes.saturating_sub(super::sftp::WRITE_WINDOW);
                 resumed = Some(part.clone());
-            }
-            Err(error @ TransferError::ResumeRefused(_)) => {
-                return Outcome::Failed {
-                    error,
-                    partial: remove_remote(sftp, part).await,
+                // The part keeps the time it was started at.
+                if let Some(source) = options.source {
+                    progress.saw(source);
                 }
             }
             Err(error) => {
@@ -1724,6 +2705,31 @@ async fn sftp_upload(
             return Outcome::Failed { error, partial };
         }
     };
+    // Free room, asked where the device can tell (#167): before anything is
+    // written, so the user can cancel or send anyway. A device that does
+    // not say is never blocked. A file that is there has its own check
+    // below, for the second copy.
+    // A part gone on from needs only the rest.
+    if old_mode.is_none() && !options.ignore_space {
+        if let Some(needed) = total.map(|total| total.saturating_sub(had)) {
+            let folder = remote_folder(remote);
+            if let Err((free, in_flight)) = progress.room(sftp, folder, needed, had).await {
+                // A part that was kept stays, to go on from.
+                return Outcome::Failed {
+                    error: TransferError::NotEnoughSpace {
+                        folder: folder.to_owned(),
+                        free,
+                        needed,
+                        in_flight,
+                    },
+                    partial: match &resumed {
+                        Some(part) => Partial::Kept { part: part.clone() },
+                        None => Partial::Nothing,
+                    },
+                };
+            }
+        }
+    }
     let mut in_place = false;
     let mut probe_left: Option<String> = None;
     if resumed.is_some() {
@@ -1735,20 +2741,15 @@ async fn sftp_upload(
         // The copy needs room beside the old file: asked where the device
         // can tell.
         if let (Some(_), Some(size)) = (&old_mode, total) {
-            let folder = match remote.rfind('/') {
-                Some(0) => "/",
-                Some(at) => &remote[..at],
-                None => ".",
-            };
-            if let Ok(Some(free)) = device_step(sftp, sftp.free_bytes(folder)).await {
-                if free < size {
-                    return failed(TransferError::NoRoomForCopy {
-                        path: remote.to_owned(),
-                        reason: format!(
-                            "the device has {free} bytes free beside {remote} and the file is {size} bytes"
-                        ),
-                    });
-                }
+            let folder = remote_folder(remote);
+            if let Err((free, in_flight)) = progress.room(sftp, folder, size, 0).await {
+                let others = wanted(in_flight);
+                return failed(TransferError::NoRoomForCopy {
+                    path: remote.to_owned(),
+                    reason: format!(
+                        "the device has {free} bytes free beside {remote}{others} and the file is {size} bytes"
+                    ),
+                });
             }
         }
         let first = free_remote_temp(sftp, remote).await;
@@ -1912,6 +2913,12 @@ async fn sftp_upload(
                     None => Placed::InPlace,
                 })
             } else {
+                if let Err(error) = still_as_expected(sftp, options).await {
+                    return Outcome::Failed {
+                        error,
+                        partial: remove_remote(sftp, &temp).await,
+                    };
+                }
                 if let Some(Some(mode)) = old_mode {
                     let _ = device_step(sftp, sftp.set_mode(&temp, mode)).await;
                 }
@@ -1932,6 +2939,8 @@ async fn sftp_upload(
                     },
                     placed,
                     verification: Verification::Off,
+                    time: TimeKept::NotAsked,
+                    restarted,
                 }),
             }
         }
@@ -1939,6 +2948,7 @@ async fn sftp_upload(
 }
 
 async fn sftp_download(
+    link: &Link,
     sftp: &Sftp,
     remote: &str,
     local: &Path,
@@ -1951,12 +2961,14 @@ async fn sftp_download(
         partial: Partial::Nothing,
     };
     // Going on from a part: compared with the device's file first; it goes
-    // on being written to the same `.part` file.
+    // on being written to the same `.part` file. A part that is no longer
+    // the file's is removed, and the whole file fetched again (#359).
     let mut start = 0u64;
     let mut resumed: Option<PathBuf> = None;
+    let mut restarted: Option<String> = None;
     if let Some(part) = &options.resume {
         let part = PathBuf::from(part);
-        let checking = async { check_download_part(sftp, remote, &part).await };
+        let checking = async { check_download_part(sftp, remote, &part, options.source).await };
         let checked = tokio::select! {
             biased;
             () = cancelled(cancel.clone()) => {
@@ -1965,15 +2977,27 @@ async fn sftp_download(
             checked = while_connected(sftp, checking) => checked,
         };
         match checked {
-            Ok((offer, _)) => {
+            Ok(PartCheck {
+                offer:
+                    ResumeOffer {
+                        starts_over: Some(why),
+                        ..
+                    },
+                ..
+            }) => {
+                if let partial @ Partial::RemainsLocally { .. } = remove_local(&part).await {
+                    return Outcome::Failed {
+                        error: TransferError::ResumeRefused(why),
+                        partial,
+                    };
+                }
+                restarted = Some(why);
+            }
+            Ok(PartCheck { offer, now }) => {
                 start = offer.bytes;
                 resumed = Some(part);
-            }
-            Err(error @ TransferError::ResumeRefused(_)) => {
-                return Outcome::Failed {
-                    error,
-                    partial: remove_local(&part).await,
-                }
+                // The part keeps what the file was when it was started.
+                progress.saw(options.source.unwrap_or(now));
             }
             Err(error) => {
                 return Outcome::Failed {
@@ -2002,13 +3026,22 @@ async fn sftp_download(
             let opening = async {
                 let entry = sftp.stat(remote).await?;
                 let reader = sftp.open_read_at(remote, start).await?;
-                Ok((entry.size, reader))
+                Ok((entry, reader))
             };
             opening.await.map_err(|error| device_error(sftp, error))
         })) => opened,
     };
     let (announced, reader) = match opened {
-        Ok(opened) => opened,
+        Ok((entry, reader)) => {
+            // What the device's file is as this part starts (#359).
+            if resumed.is_none() {
+                progress.saw(Seen {
+                    size: entry.size,
+                    modified: entry.modified,
+                });
+            }
+            (entry.size, reader)
+        }
         Err(error) => {
             return Outcome::Failed {
                 error,
@@ -2058,12 +3091,21 @@ async fn sftp_download(
             received += n as u64;
             got.fetch_add(n as u64, Ordering::AcqRel);
             progress.moved(received);
+            // A device that sends more than it said it would is stopped
+            // at once, not read to its end.
+            if let Some(announced) = announced.filter(|announced| received > *announced) {
+                return Err(TransferError::SizeDiffers {
+                    announced,
+                    received,
+                });
+            }
         }
         file.flush()
             .await
             .map_err(|error| local_error("write", local, error))?;
         Ok(received)
     };
+    let checking = cancel.clone();
     let copied = tokio::select! {
         biased;
         () = cancelled(cancel) => None,
@@ -2081,13 +3123,47 @@ async fn sftp_download(
             remove_local(&part).await
         }
     };
-    match copied {
+    // A download gone on from a part is hashed whole and compared with
+    // the device's checksum where the device can give one (#359): the
+    // tail check sees only the end of the part.
+    let mut verification = Verification::Off;
+    if let (Some(Ok(_)), Some(_)) = (&copied, &resumed) {
+        if matches!(options.check, UploadCheck::Command(_)) {
+            progress.verifying();
+        }
+        match verify_resumed(link, &options.check, remote, &part, checking).await {
+            Ok(checked) => verification = checked,
+            // The part could not be read: it is kept, to go on from later.
+            Err(Unchecked::Unread(error)) => {
+                return Outcome::Failed {
+                    error,
+                    partial: kept(&part),
+                }
+            }
+            Err(Unchecked::Differs(error)) => {
+                return Outcome::Failed {
+                    error,
+                    partial: remove_local(&part).await,
+                }
+            }
+        }
+    }
+    // The local file is looked at again before the part replaces it.
+    let mut changed = None;
+    if let Some(Ok(_)) = &copied {
+        changed = still_as_expected(sftp, options).await.err();
+    }
+    let outcome = match copied {
         None => Outcome::Cancelled {
             partial: leave().await,
         },
         Some(Err(error)) => Outcome::Failed {
             error,
             partial: leave().await,
+        },
+        Some(Ok(_)) if changed.is_some() => Outcome::Failed {
+            error: changed.expect("checked"),
+            partial: remove_local(&part).await,
         },
         Some(Ok(received)) => match announced {
             Some(announced) => finish_download(&part, local, announced, received).await,
@@ -2098,11 +3174,60 @@ async fn sftp_download(
                     size: SizeCheck::NotChecked,
                     placed: Placed::Renamed,
                     verification: Verification::Off,
+                    time: TimeKept::NotAsked,
+                    restarted: None,
                 };
                 place_download(&part, local, done).await
             }
         },
+    };
+    match outcome {
+        Outcome::Done(mut done) => {
+            done.verification = verification;
+            done.restarted = restarted;
+            Outcome::Done(done)
+        }
+        outcome => outcome,
     }
+}
+
+/// Why a resumed download's part was not taken ([`verify_resumed`]).
+enum Unchecked {
+    /// It could not be read to hash: it is kept.
+    Unread(TransferError),
+    /// It is not the device's file: it is removed.
+    Differs(TransferError),
+}
+
+/// The whole of a resumed download's part, hashed here and compared with
+/// the device's checksum of `remote` where the device can give one (the
+/// platform's command, `how`; #359). Where the host asks for a check the
+/// device cannot give, it says so ([`Verification::NotVerified`]).
+async fn verify_resumed(
+    link: &Link,
+    how: &UploadCheck,
+    remote: &str,
+    part: &Path,
+    cancel: watch::Receiver<bool>,
+) -> Result<Verification, Unchecked> {
+    let command = match how {
+        UploadCheck::Off => return Ok(Verification::Off),
+        UploadCheck::Unavailable(why) => {
+            return Ok(Verification::NotVerified {
+                reason: format!("the resumed download was not checked whole: {why}"),
+            })
+        }
+        UploadCheck::Command(command) => command,
+    };
+    let path = part.to_path_buf();
+    let hashes = match tokio::task::spawn_blocking(move || hash_file(&path)).await {
+        Ok(Ok(hashes)) => hashes,
+        Ok(Err(error)) => return Err(Unchecked::Unread(local_error("read", part, error))),
+        Err(error) => return Err(Unchecked::Unread(TransferError::Local(error.to_string()))),
+    };
+    super::verify::check(link, command, remote, Some(&hashes), cancel)
+        .await
+        .map_err(Unchecked::Differs)
 }
 
 /// A new file at `path`, for writing: an error if something is there.
@@ -2192,6 +3317,8 @@ async fn checked_on_disk(local: &Path, announced: u64, received: u64) -> Outcome
         size: SizeCheck::Checked,
         placed: Placed::Renamed,
         verification: Verification::Off,
+        time: TimeKept::NotAsked,
+        restarted: None,
     })
 }
 
@@ -2208,6 +3335,7 @@ async fn scp_connection(
         connected = connect.connect() => Some(connected.map_err(|failure| match failure {
             ConnectFailure::Failed(reason) => TransferError::Connect(reason),
             ConnectFailure::Declined(reason) => TransferError::Declined(reason),
+            ConnectFailure::Refused(reason) => TransferError::SessionRefused(reason),
         })),
     }
 }
@@ -2231,6 +3359,7 @@ async fn scp_upload(
     connect: &dyn Connect,
     local: &Path,
     remote: &str,
+    keep_time: bool,
     progress: &Progress<'_>,
     cancel: watch::Receiver<bool>,
 ) -> Outcome {
@@ -2246,10 +3375,11 @@ async fn scp_upload(
         Ok(file) => file,
         Err(error) => return failed(local_error("open", local, error)),
     };
-    let size = match file.metadata().await {
-        Ok(metadata) => metadata.len(),
+    let (size, modified) = match file.metadata().await {
+        Ok(metadata) => (metadata.len(), metadata.modified().ok()),
         Err(error) => return failed(local_error("read", local, error)),
     };
+    let modified = modified.filter(|_| keep_time);
     let connection = match scp_connection(connect, progress, cancel.clone()).await {
         None => {
             return Outcome::Cancelled {
@@ -2267,7 +3397,7 @@ async fn scp_upload(
         progress,
     };
     let sent = connection
-        .scp_send(remote, size, &mut source, cancelled(cancel))
+        .scp_send_timed(remote, size, &mut source, cancelled(cancel), modified)
         .await;
     let outcome = match sent {
         Ok(()) => Outcome::Done(Done {
@@ -2276,6 +3406,14 @@ async fn scp_upload(
             size: SizeCheck::NotChecked,
             placed: Placed::InPlace,
             verification: Verification::Off,
+            time: match (keep_time, modified) {
+                (false, _) => TimeKept::NotAsked,
+                (true, Some(_)) => TimeKept::Sent,
+                (true, None) => TimeKept::NotKept {
+                    reason: "the local file's time could not be read".into(),
+                },
+            },
+            restarted: None,
         }),
         Err(ScpError::Cancelled) => Outcome::Cancelled {
             partial: Partial::MayRemainOnDevice,
@@ -2294,6 +3432,7 @@ async fn scp_download(
     connect: &dyn Connect,
     remote: &str,
     local: &Path,
+    keep_time: bool,
     progress: &Progress<'_>,
     cancel: watch::Receiver<bool>,
 ) -> Outcome {
@@ -2336,7 +3475,7 @@ async fn scp_download(
         done: 0,
         progress,
     };
-    let fetching = connection.scp_fetch_announcing(remote, &mut destination, |size| {
+    let fetching = connection.scp_fetch_announcing(remote, &mut destination, keep_time, |size| {
         progress.total(Some(size));
     });
     let fetched = tokio::select! {
@@ -2359,7 +3498,7 @@ async fn scp_download(
         None => Outcome::Cancelled {
             partial: partial().await,
         },
-        Some(Ok(bytes)) => {
+        Some(Ok((bytes, modified))) => {
             // An empty file has no first byte to create it.
             let made = if created {
                 Ok(())
@@ -2367,7 +3506,19 @@ async fn scp_download(
                 create_new(&part).await.map(drop)
             };
             match made {
-                Ok(()) => finish_download(&part, local, bytes, bytes).await,
+                Ok(()) => match finish_download(&part, local, bytes, bytes).await {
+                    Outcome::Done(mut done) if keep_time => {
+                        done.time = match modified {
+                            DeviceTime::Given(time) => set_local_time(local, time).await,
+                            DeviceTime::NotSent => TimeKept::NotKept {
+                                reason: "the device did not send the file's time".into(),
+                            },
+                            DeviceTime::Unusable(reason) => TimeKept::NotKept { reason },
+                        };
+                        Outcome::Done(done)
+                    }
+                    other => other,
+                },
                 Err(error) => Outcome::Failed {
                     error: local_error("create", &part, error),
                     partial: Partial::Nothing,
@@ -2475,5 +3626,61 @@ impl AsyncWrite for Writing<'_, '_> {
             Some(file) => Pin::new(file).poll_shutdown(cx),
             None => Poll::Ready(Ok(())),
         }
+    }
+}
+
+#[cfg(test)]
+mod claims_tests {
+    use super::*;
+
+    #[test]
+    fn the_others_in_flight_are_summed_for_one_folder_and_shrink_as_they_write() {
+        let claims = Claims::default();
+        let (a, b, c) = (TransferId(1), TransferId(2), TransferId(3));
+        claims.set(a, "/flash", 400, 0);
+        claims.set(b, "/flash", 300, 0);
+        claims.set(c, "/other", 900, 0);
+        // What a sees of the rest: b's bytes, not c's (another folder), not
+        // its own.
+        assert_eq!(claims.others(a, "/flash"), 300);
+        assert_eq!(claims.others(c, "/flash"), 700);
+        claims.advance(b, 100);
+        assert_eq!(claims.others(a, "/flash"), 200);
+        claims.release(b);
+        assert_eq!(claims.others(a, "/flash"), 0);
+    }
+
+    #[test]
+    fn the_names_of_partial_files_are_told_apart_from_others() {
+        use super::{free_part, is_part_name, remote_temp};
+        let up = remote_temp("/cfg/run.cfg", 0x12_3456_789a);
+        assert!(is_part_name(up.rsplit('/').next().unwrap()), "{up}");
+        let down = free_part(std::path::Path::new("no-such-folder/run.cfg")).unwrap();
+        assert!(is_part_name(down.file_name().unwrap().to_str().unwrap()));
+        for name in [".run.cfg.2.part", ".a.part-00000000ff"] {
+            assert!(is_part_name(name), "{name}");
+        }
+        for name in [
+            "run.cfg",
+            "run.part",
+            ".part",
+            ".x.part-zz",
+            ".x.part-123",
+            ".x.old-0123456789",
+            "x.part-0123456789",
+        ] {
+            assert!(!is_part_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_part_gone_on_from_counts_only_what_it_still_sends() {
+        let claims = Claims::default();
+        let (a, b) = (TransferId(1), TransferId(2));
+        // 500 bytes still to send, the count of bytes starting at 800.
+        claims.set(a, "/flash", 500, 800);
+        assert_eq!(claims.others(b, "/flash"), 500);
+        claims.advance(a, 1000);
+        assert_eq!(claims.others(b, "/flash"), 300);
     }
 }

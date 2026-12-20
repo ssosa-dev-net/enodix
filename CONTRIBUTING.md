@@ -13,7 +13,9 @@ keys, addresses and configurations you would not publish.
 
 You need Node.js, a Rust toolchain and the
 [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) for your
-system. Then, from a clone:
+system. The tests run with [cargo-nextest](https://nexte.st/): install it
+with `cargo install cargo-nextest --locked` or a prebuilt binary. Then, from
+a clone:
 
 ```sh
 npm install          # JavaScript dependencies

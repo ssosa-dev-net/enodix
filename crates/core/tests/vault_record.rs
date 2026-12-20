@@ -78,7 +78,7 @@ fn names(store: &dyn CredentialStore) -> Vec<String> {
         .list(SCOPE)
         .unwrap()
         .into_iter()
-        .map(|profile| profile.name)
+        .map(|profile| profile.name.clone())
         .collect();
     names.sort();
     names

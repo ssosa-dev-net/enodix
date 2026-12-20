@@ -38,12 +38,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
+use crate::guard::CommandGuard;
 use crate::highlight::{HighlightRule, HighlightSource, Highlighter, ListedRule};
 use crate::names;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformName, PlatformSource};
 use crate::session::{
-    AntiIdle, Keepalive, SerialParameters, SerialTarget, SshAuth, SshTarget, TelnetTarget,
-    DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT,
+    AntiIdle, AntiIdleText, Keepalive, ProxyAddress, ProxyCommandSpec, ProxyRoute, ProxySetting,
+    SerialParameters, SerialTarget, SshAuth, SshTarget, TelnetTarget, TelnetTls, DEFAULT_SSH_PORT,
+    DEFAULT_TELNET_PORT, DEFAULT_TELNET_TLS_PORT,
 };
 use crate::template::{MissingVariables, Variables};
 
@@ -58,6 +60,7 @@ mod jobs;
 mod jumps;
 mod kind;
 mod moves;
+mod no_replace;
 mod patterns;
 mod platforms;
 mod reach;
@@ -89,18 +92,21 @@ pub use scripts::{ScriptError, SCRIPT_EXTENSION};
 use search::SearchIndex;
 pub use search::{FieldMatch, FilterView, SearchHit, SearchResults};
 use settings::{
-    apply_settings, settings_from_document, Level, AGENT_FORWARDING, ANTI_IDLE, ANTI_IDLE_SEND,
-    AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, BUTTONS, CONNECT_TIMEOUT, CREDENTIAL_PROFILE,
-    DELETE_KEY, ENCODING, ENVIRONMENT, FORWARDS, JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX,
-    LEGACY_CRYPTO, LOGGING, LOG_HEADER, LOG_TIMESTAMPS, LOG_TIME_ZONE, PASTE_LINE_DELAY,
-    PASTE_WAIT_PROMPT, PLATFORM, PORT, PROTOCOL, SERIAL, TERMINAL_TYPE, VERIFY_UPLOADS, WEB_LINKS,
+    apply_settings, settings_from_document, Level, AGENT_FORWARDING, ANSWER_LOGIN, ANTI_IDLE,
+    ANTI_IDLE_SEND, AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, BUTTONS, CONNECT_TIMEOUT,
+    CREDENTIAL_PROFILE, DELETE_KEY, ENCODING, ENTER_ENABLE, ENTER_SENDS, ENVIRONMENT, FORWARDS,
+    JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX, LEGACY_CRYPTO, LOCAL_ECHO, LOGGING, LOG_ACTIONS,
+    LOG_HEADER, LOG_KEEP_DAYS, LOG_MAX_SIZE, LOG_RAW, LOG_ROTATE_DAILY, LOG_TIMESTAMPS,
+    LOG_TIME_ZONE, PASTE_LINE_DELAY, PASTE_WAIT_PROMPT, PLATFORM, PORT, PROTOCOL, PROXY,
+    PROXY_COMMAND, PROXY_LOGIN, SERIAL, TELNET_TLS, TERMINAL_TYPE, TLS_CA_FILE, VERIFY_UPLOADS,
+    WEB_LINKS,
 };
 pub use settings::{
-    BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings, Encoding, Environment,
-    FlowControl, ForwardSetting, Interval, LogTimeZone, Origin, Parity, Protocol, SerialSettings,
-    Settings, TerminalType, WebLink, DEFAULT_BAUD_RATE, DEFAULT_CONNECT_TIMEOUT_SECONDS,
-    DEFAULT_DATA_BITS, DEFAULT_STOP_BITS, FORWARD_OFF, MAX_ANTI_IDLE_SEND_BYTES,
-    MAX_CONNECT_TIMEOUT_SECONDS, MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
+    BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings, Encoding, EnterSends,
+    Environment, FlowControl, ForwardSetting, Interval, LocalEcho, LogTimeZone, Origin, Parity,
+    Protocol, SerialSettings, Settings, TerminalType, WebLink, DEFAULT_BAUD_RATE,
+    DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_DATA_BITS, DEFAULT_STOP_BITS, FORWARD_OFF,
+    MAX_ANTI_IDLE_SEND_BYTES, MAX_CONNECT_TIMEOUT_SECONDS, MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
 };
 pub use snippets::{ExpandError, Snippet, SNIPPETS_FILE};
 pub use watch::{Changes, WatchError, WatchOptions, WorkspaceWatcher};
@@ -129,15 +135,20 @@ const CUSTOM: &str = "custom";
 /// Where the app puts a built-in key that a host file does not have yet:
 /// right after the nearest key before it in this list that the file has.
 /// Keys the app does not know stay where they are.
-pub const HOST_KEY_ORDER: [&str; 44] = [
+pub const HOST_KEY_ORDER: [&str; 58] = [
     NAME,
     ADDRESS,
     PROTOCOL,
     PORT,
     CREDENTIAL_PROFILE,
     JUMP_HOST,
+    PROXY,
+    PROXY_LOGIN,
+    PROXY_COMMAND,
     LEGACY_CRYPTO,
     AGENT_FORWARDING,
+    ANSWER_LOGIN,
+    ENTER_ENABLE,
     CONNECT_TIMEOUT,
     KEEPALIVE,
     KEEPALIVE_MAX,
@@ -149,6 +160,11 @@ pub const HOST_KEY_ORDER: [&str; 44] = [
     LOG_TIMESTAMPS,
     LOG_TIME_ZONE,
     LOG_HEADER,
+    LOG_ROTATE_DAILY,
+    LOG_MAX_SIZE,
+    LOG_KEEP_DAYS,
+    LOG_RAW,
+    LOG_ACTIONS,
     BACKUP_ON_LOGIN,
     ENVIRONMENT,
     PASTE_LINE_DELAY,
@@ -157,6 +173,10 @@ pub const HOST_KEY_ORDER: [&str; 44] = [
     ENCODING,
     BACKSPACE,
     DELETE_KEY,
+    ENTER_SENDS,
+    LOCAL_ECHO,
+    TELNET_TLS,
+    TLS_CA_FILE,
     SERIAL,
     VENDOR,
     PLATFORM,
@@ -177,7 +197,7 @@ pub const HOST_KEY_ORDER: [&str; 44] = [
 ];
 
 /// The same for a folder's settings file.
-pub const FOLDER_KEY_ORDER: [&str; 32] = [
+pub const FOLDER_KEY_ORDER: [&str; 46] = [
     DESCRIPTION,
     TAGS,
     PLATFORM,
@@ -185,8 +205,13 @@ pub const FOLDER_KEY_ORDER: [&str; 32] = [
     PORT,
     CREDENTIAL_PROFILE,
     JUMP_HOST,
+    PROXY,
+    PROXY_LOGIN,
+    PROXY_COMMAND,
     LEGACY_CRYPTO,
     AGENT_FORWARDING,
+    ANSWER_LOGIN,
+    ENTER_ENABLE,
     CONNECT_TIMEOUT,
     KEEPALIVE,
     KEEPALIVE_MAX,
@@ -198,6 +223,11 @@ pub const FOLDER_KEY_ORDER: [&str; 32] = [
     LOG_TIMESTAMPS,
     LOG_TIME_ZONE,
     LOG_HEADER,
+    LOG_ROTATE_DAILY,
+    LOG_MAX_SIZE,
+    LOG_KEEP_DAYS,
+    LOG_RAW,
+    LOG_ACTIONS,
     BACKUP_ON_LOGIN,
     ENVIRONMENT,
     PASTE_LINE_DELAY,
@@ -206,6 +236,10 @@ pub const FOLDER_KEY_ORDER: [&str; 32] = [
     ENCODING,
     BACKSPACE,
     DELETE_KEY,
+    ENTER_SENDS,
+    LOCAL_ECHO,
+    TELNET_TLS,
+    TLS_CA_FILE,
     SERIAL,
     WEB_LINKS,
     FORWARDS,
@@ -426,6 +460,12 @@ impl Host {
 pub struct ResolvedHost {
     pub host: Host,
     pub settings: EffectiveSettings,
+    /// What is guarded on it (#120), for a host that would type an
+    /// anti-idle text (#340): a text that runs a guarded command is never
+    /// typed. Worked out with the workspace's platform definitions, which
+    /// the settings alone lack.
+    #[serde(skip)]
+    pub(crate) anti_idle_guard: Option<CommandGuard>,
 }
 
 impl ResolvedHost {
@@ -499,7 +539,37 @@ impl ResolvedHost {
             keepalive_max: self.settings.keepalive_max.value,
             anti_idle: self.anti_idle(),
             terminal_type: self.settings.terminal_type.value,
+            proxy: self.proxy_route().as_ref().map(ProxyRoute::proxy),
         }
+    }
+
+    /// The proxy its first hop goes through (#127), as its `proxy` setting
+    /// says, without a login (a named secret: connect through
+    /// [`crate::credentials::Profiles`], which adds it). `None`: unset or
+    /// `off`, connected directly, or through a proxy command
+    /// ([`Self::proxy_route`]). The setting was checked when the workspace
+    /// was read.
+    pub fn proxy_address(&self) -> Option<ProxyAddress> {
+        match ProxySetting::parse(&self.settings.proxy.as_ref()?.value) {
+            Ok(ProxySetting::Through(address)) => Some(address),
+            Ok(ProxySetting::Off) | Err(_) => None,
+        }
+    }
+
+    /// The proxy command its first hop goes through (#127, part 2), as its
+    /// `proxy_command` setting says; `None` when unset, or when a nearer
+    /// `proxy` (`off` included) overrides it.
+    pub fn proxy_command(&self) -> Option<ProxyCommandSpec> {
+        ProxyCommandSpec::parse(&self.settings.proxy_command.as_ref()?.value).ok()
+    }
+
+    /// What its first hop goes through, as its settings say: a SOCKS5 or
+    /// HTTP proxy, a proxy command, or nothing. Whichever of `proxy` and
+    /// `proxy_command` is set nearest counts (one file never sets both).
+    pub fn proxy_route(&self) -> Option<ProxyRoute> {
+        self.proxy_address()
+            .map(ProxyRoute::Server)
+            .or_else(|| self.proxy_command().map(ProxyRoute::Command))
     }
 
     /// The port forwards its SSH sessions open (#21), as its settings
@@ -513,18 +583,33 @@ impl ResolvedHost {
             .collect()
     }
 
-    /// The telnet target for this host: on the resolved port, or telnet's
-    /// default when nothing sets one, with its connect timeout. Its jump
-    /// hosts are not looked at (connect through
-    /// [`crate::credentials::Profiles::telnet_target`], which adds them).
+    /// The telnet target for this host (also the endpoint of a raw one,
+    /// #133): on the resolved port, or telnet's default when nothing sets
+    /// one (992 over TLS), with its connect timeout and, if `telnet_tls`
+    /// is on, TLS with the CA file as written. Its jump hosts are not
+    /// looked at, nor a relative CA file resolved (connect through
+    /// [`crate::credentials::Profiles::telnet_target`], which does both).
     pub fn telnet_target(&self) -> TelnetTarget {
+        let tls = self.settings.telnet_tls.value.then(|| TelnetTls {
+            ca_file: self
+                .settings
+                .tls_ca_file
+                .as_ref()
+                .map(|file| std::path::PathBuf::from(&file.value)),
+        });
         TelnetTarget {
             host: self.host.address.clone(),
-            port: self.port_or(DEFAULT_TELNET_PORT),
+            port: self.telnet_port(),
+            tls,
             connect_timeout: self.connect_timeout(),
             anti_idle: self.anti_idle(),
             jump_hosts: Vec::new(),
             terminal_type: self.settings.terminal_type.value,
+            line: crate::session::LineOptions {
+                enter_sends: self.settings.enter_sends.value,
+                local_echo: self.settings.local_echo.value,
+            },
+            proxy: self.proxy_route().as_ref().map(ProxyRoute::proxy),
         }
     }
 
@@ -545,6 +630,16 @@ impl ResolvedHost {
     }
 
     /// The resolved port, or `default` (the protocol's) if nothing sets one.
+    /// The port telnet reaches the host on: the one set, else telnet's
+    /// default, 992 over TLS (#133).
+    pub fn telnet_port(&self) -> u16 {
+        self.port_or(if self.settings.telnet_tls.value {
+            DEFAULT_TELNET_TLS_PORT
+        } else {
+            DEFAULT_TELNET_PORT
+        })
+    }
+
     pub(crate) fn port_or(&self, default: u16) -> u16 {
         self.settings
             .port
@@ -573,11 +668,18 @@ impl ResolvedHost {
         let every = self.settings.anti_idle.value.duration()?;
         Some(AntiIdle {
             every,
-            send: self
-                .settings
-                .anti_idle_send
-                .as_ref()
-                .map(|text| text.value.clone().into_bytes()),
+            send: self.settings.anti_idle_send.as_ref().map(|text| {
+                let production = self
+                    .settings
+                    .environment
+                    .as_ref()
+                    .is_some_and(|environment| environment.value == Environment::Production);
+                let text = AntiIdleText::new(text.value.clone()).on_production(production);
+                match &self.anti_idle_guard {
+                    Some(guard) => text.guarded_by(guard),
+                    None => text.guarded_by(&CommandGuard::everywhere()),
+                }
+            }),
         })
     }
 
@@ -655,6 +757,10 @@ pub enum EditError {
 fn invalid_name(name: &str, reason: &str) -> String {
     if name.is_empty() {
         "the name is empty".into()
+    } else if name.chars().count() > 60 {
+        // A name too long to be one is not shown whole.
+        let start: String = name.chars().take(40).collect();
+        format!("\"{start}…\" cannot be used as a name: {reason}")
     } else {
         format!("\"{name}\" cannot be used as a name: {reason}")
     }
@@ -751,6 +857,17 @@ impl Workspace {
     /// The folder this workspace was opened from.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The folders whoever writes this workspace may write to: its own,
+    /// and the log folder it suggests (relative to its own when written
+    /// so). A proxy command's program is refused there (#127).
+    pub(crate) fn folders_it_controls(&self) -> Vec<PathBuf> {
+        let mut folders = vec![self.root.clone()];
+        if let Some(log_folder) = self.suggested_log_folder() {
+            folders.push(self.root.join(log_folder));
+        }
+        folders
     }
 
     /// What a credential store keeps this workspace's profiles under: its
@@ -1035,6 +1152,18 @@ impl Workspace {
         let found =
             crate::platform::find_listed(&self.platforms, &resolved.settings.platform?.value)?;
         found.error.is_none().then_some(found)
+    }
+
+    /// What the command guard asks about on host `id` (#120): every host's
+    /// commands, its built-in platform's as shipped, and what its
+    /// definition adds (`crate::guard::CommandGuard::for_platform`). A
+    /// host not in the workspace gets every host's.
+    pub fn command_guard(&self, id: &HostId) -> crate::guard::CommandGuard {
+        let platform = self
+            .resolve_host(id)
+            .and_then(|resolved| resolved.settings.platform)
+            .map(|platform| platform.value);
+        crate::guard::CommandGuard::for_platform(platform.as_deref(), &self.platforms)
     }
 
     /// How an upload to host `id` is checked on the device (#166): its
@@ -1355,13 +1484,16 @@ impl Workspace {
         let prompt = host
             .and_then(|id| self.host_platform(id))
             .map(|platform| platform.prompt.as_str());
-        steps.fill(&values, prompt).map_err(|error| match error {
-            crate::steps::FillError::Missing(missing) => ExpandError::Missing(missing),
-            crate::steps::FillError::Invalid(problem) => ExpandError::BadSteps {
-                name: snippet.name.clone(),
-                problem,
-            },
-        })
+        steps
+            .fill(&values, prompt)
+            .map(|plan| plan.named(&snippet.name))
+            .map_err(|error| match error {
+                crate::steps::FillError::Missing(missing) => ExpandError::Missing(missing),
+                crate::steps::FillError::Invalid(problem) => ExpandError::BadSteps {
+                    name: snippet.name.clone(),
+                    problem,
+                },
+            })
     }
 
     /// The snippet `name` ready to send to each member of the multi-send
@@ -1435,9 +1567,18 @@ impl Workspace {
             settings: &host.settings,
             tags: &host.tags,
         });
+        let settings = settings::resolve(&levels);
+        // Only a host that would type an anti-idle text needs its guard.
+        let anti_idle_guard = (settings.anti_idle.value.duration().is_some()
+            && settings.anti_idle_send.is_some())
+        .then(|| {
+            let platform = settings.platform.as_ref().map(|p| p.value.as_str());
+            CommandGuard::for_platform(platform, &self.platforms)
+        });
         Some(ResolvedHost {
             host: host.clone(),
-            settings: settings::resolve(&levels),
+            settings,
+            anti_idle_guard,
         })
     }
 
@@ -1640,6 +1781,19 @@ impl Workspace {
         name: &str,
         address: &str,
     ) -> Result<HostId, EditError> {
+        self.create_host_with(folder, name, address, &Settings::default())
+    }
+
+    /// [`Self::create_host`] with `settings` of its own: the file is
+    /// written once, whole, so nothing ever reads the host without them
+    /// (#409).
+    pub(crate) fn create_host_with(
+        &mut self,
+        folder: &str,
+        name: &str,
+        address: &str,
+        settings: &Settings,
+    ) -> Result<HostId, EditError> {
         self.existing_folder(folder)?;
         let name = check_name(name)?;
         let address = required_address(address)?;
@@ -1648,6 +1802,7 @@ impl Workspace {
         let file = join(folder, &format!("{name}.{HOST_EXTENSION}"));
         let mut document = Mapping::new();
         document.insert(ADDRESS.into(), address.into());
+        apply_settings(&mut document, &Settings::default(), settings, set_key)?;
         write_mapping(&self.root, &file, &document)?;
         self.reload()?;
         Ok(HostId::new(file))
@@ -1671,13 +1826,26 @@ impl Workspace {
         }
         if new_id != *id {
             self.ensure_free(folder, Entry::Host(name), Some(file_name))?;
-            fs::rename(self.root.join(id.as_str()), self.root.join(new_id.as_str()))
-                .map_err(io_error(id.as_str()))?;
         }
+        // The new `name:` goes into the file where it is, whole, and only
+        // then is the file moved (#412): each step is one rename, so a
+        // reader sees the host once, never its old document under its new
+        // file name. Between the two it reads the host under its new name
+        // and old file name, a file it can load as it is.
         if rewrites_name {
             let mut document = host.document;
             document.insert(NAME.into(), name.into());
-            write_mapping(&self.root, new_id.as_str(), &document)?;
+            write_mapping(&self.root, id.as_str(), &document)?;
+        }
+        if new_id != *id {
+            if let Err(error) =
+                fs::rename(self.root.join(id.as_str()), self.root.join(new_id.as_str()))
+            {
+                // The file may hold its new name already: take it in as it
+                // is, so the next save does not find it changed outside.
+                self.reload()?;
+                return Err(io_error(id.as_str())(error));
+            }
         }
         self.reload()?;
         Ok(self.moved_host(id, new_id))
@@ -2098,12 +2266,24 @@ pub(crate) fn is_device_name(name: &str) -> bool {
     numbered("COM") || numbered("LPT")
 }
 
+/// The longest folder or host name, in bytes of UTF-8. A file name is at
+/// most 255 bytes on Linux and macOS (255 UTF-16 units on Windows, which
+/// this keeps to as well), and the longest one the workspace makes for a
+/// name is the hidden file a host is written to first, `.<name>.yaml.tmp`.
+const MAX_NAME_BYTES: usize = 255 - "..yaml.tmp".len();
+const _: () = assert!(MAX_NAME_BYTES == 245, "the reason below names 245");
+
 /// A folder or host name, trimmed, if it is a file name that works on every
 /// system and that the workspace format does not reserve.
 fn check_name(name: &str) -> Result<&str, EditError> {
     let name = name.trim();
     let reason = if name.is_empty() {
         Some("it is empty")
+    } else if name.len() > MAX_NAME_BYTES {
+        Some(
+            "it is too long for a file name: at most 245 bytes (245 plain letters, fewer \
+             with accents or in other scripts)",
+        )
     } else if name.starts_with('.') {
         Some("names starting with `.` are hidden")
     } else if name.starts_with('_') {
@@ -2349,21 +2529,48 @@ fn set_key_in(document: &mut Mapping, key: &str, value: Value, order: &[&str]) {
 /// Writes a YAML mapping to `file` (relative to `root`): beside the file
 /// first, then over it, so a failure never leaves a half-written file.
 fn write_mapping(root: &Path, file: &str, document: &Mapping) -> Result<(), EditError> {
+    put_mapping(root, file, document, Put::Replace)
+}
+
+/// [`write_mapping`] for a new file: put in place only if nothing is at
+/// `file` yet, else an [`io::ErrorKind::AlreadyExists`] error and nothing
+/// written (#412). Imports create hosts this way.
+fn create_mapping(root: &Path, file: &str, document: &Mapping) -> Result<(), EditError> {
+    put_mapping(root, file, document, Put::New)
+}
+
+/// How a file written beside its target is put in place.
+#[derive(Clone, Copy)]
+enum Put {
+    /// Over whatever is there.
+    Replace,
+    /// Only where nothing is.
+    New,
+}
+
+fn put_mapping(root: &Path, file: &str, document: &Mapping, put: Put) -> Result<(), EditError> {
     let text = serde_norway::to_string(document).map_err(|error| EditError::Io {
         file: file.to_string(),
         source: io::Error::other(error),
     })?;
-    write_text(root, file, &text)
+    put_text(root, file, &text, put)
 }
 
 /// Writes `text` to `file` (relative to `root`): whole to a hidden file
 /// beside it, then renamed over it.
 fn write_text(root: &Path, file: &str, text: &str) -> Result<(), EditError> {
+    put_text(root, file, text, Put::Replace)
+}
+
+fn put_text(root: &Path, file: &str, text: &str, put: Put) -> Result<(), EditError> {
     let path = root.join(file);
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     let temporary = path.with_file_name(format!(".{file_name}.tmp"));
     fs::write(&temporary, text)
-        .and_then(|()| fs::rename(&temporary, &path))
+        .and_then(|()| match put {
+            Put::Replace => fs::rename(&temporary, &path),
+            Put::New => no_replace::rename_new(&temporary, &path),
+        })
         .map_err(|error| {
             let _ = fs::remove_file(&temporary);
             io_error(file)(error)

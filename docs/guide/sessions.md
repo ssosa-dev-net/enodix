@@ -12,7 +12,7 @@ and jump hosts.
 
 Open the **Hosts** view (Ctrl+Shift+H) and double-click a host, or select it
 and press Enter. The host connects with its own protocol (its **Default
-protocol** setting: SSH, telnet or serial) and opens in a new tab.
+protocol** setting: SSH, telnet, raw TCP or serial) and opens in a new tab.
 
 - **Another protocol.** The tree's context menu and the host's details sheet
   also offer **Connect by SSH**, **Connect by Telnet** or **Connect by
@@ -79,6 +79,10 @@ the same way. Entries copied from `~/.ssh/known_hosts` count whether their
 names are plain or hashed (`|1|…`, as `ssh-keygen -H` and
 `HashKnownHosts yes` write them), so another key under a hashed name is
 shown as a change, not as a first connection.
+
+A tab running the system's ssh client (see [Legacy crypto](legacy-crypto.md))
+is checked against the same keys: a new key is asked about on the same card,
+and a key that differs from the one you trusted is refused, not asked about.
 
 When a device has keys of several types, the app asks it first for the type
 already stored for it, as OpenSSH does: a device that gains an Ed25519 key in
@@ -179,7 +183,81 @@ What happens at connect depends on the host:
   `AuthenticationMethods publickey,password`) accepts the profile's key or
   agent key first; the pane then asks for the password the same way.
 - **Telnet and serial** have no login of their own: the device asks in the
-  terminal.
+  terminal, and you answer. With the **Answer the login (telnet, serial)**
+  setting on (`answer_login: true` in a host or folder file; off unless
+  set), the session answers the device's username and password questions
+  itself, from the host's credential profile. It is careful about it:
+  - it answers only a question that is the whole last line the device shows,
+    with nothing after it for a quarter of a second: a banner sentence with
+    the word `Password:` in it is not a question. A banner with a line that
+    is only `Password:`, after which the device pauses longer than that,
+    looks like a question: if it comes before the username question, the
+    session stops answering and the login is yours;
+  - it answers the username question and the password question once each.
+    Asked again (a wrong password), it stops and leaves the login to you;
+  - it answers the password only right after the username it answered. A
+    console keeps its state between connections: the `Password:` it shows
+    when you press Enter may be someone's `enable`, or an `ssh` to another
+    device, so a password question first is never answered and stops the
+    session answering. A device that asks only a password is logged in by
+    you;
+  - on a console server with its own login, the username and password go
+    to the console server (its questions come first); the device's own
+    questions after it are then asked again and left to you;
+  - a console left at another device's username question (someone ran
+    `telnet` or `ssh` to a third device from it and walked away) cannot be
+    told from the device's own: the stored username and password go to
+    that device. Log out of a console before you leave it (a snippet job
+    or a config backup on a serial console logs out at the end itself, when
+    the platform has a logout command: see
+    [Jobs](jobs.md#serial-consoles));
+  - it stops at the device's first prompt, as soon as you type anything but
+    Enter (a paste, a snippet and the multi-send group count as typing),
+    when you press Enter at a question it was about to answer, when the
+    host's anti-idle text is sent, and 30 seconds or 32 KiB after the
+    device's first output;
+  - the password is never shown in the terminal nor written to the session
+    log, even when the session echoes what you type itself;
+  - the questions are the host's platform's (`username_prompt`,
+    `password_prompt`, and its prompt pattern), else `Username:`, `login:`
+    or `User:` and `Password:`; a platform definition from the workspace
+    counts only once you approved it;
+  - a stored password does not follow a changed address, port or serial
+    port: as for SSH, the pane asks first (see
+    [credentials.md](credentials.md)).
+
+  The header then says **Login answered**.
+
+  With **Enter enable mode (telnet, serial)** on as well (`enter_enable:
+  true`; off unless set), the session goes on to privileged mode after a
+  login it answered, with the profile's enable secret:
+  - it needs a platform with both a privilege command and its password
+    question (`privilege_command` and `privilege_prompt`; the built-in
+    `ios` and `eos` have `enable` and `Password:`; a definition from the
+    workspace counts once you approved it), the same ones jobs use, and
+    an enable secret in the profile. Without any of these, no `enable` is
+    sent at all;
+  - it sends the command once, at the device's first prompt after the
+    login it answered, and only if that prompt is a user-mode one (ending
+    in `>`). A console that was logged in already, or a login that lands
+    at a `#` prompt, gets nothing;
+  - it answers the password question only as the whole last line, right
+    after the command it sent: anything else the device says in between
+    (an error, another command's output) stops it, and the question is
+    yours. It answers once: a wrong secret is not sent again;
+  - anything you type once the password went, even Enter, stops it, and
+    the same 30 seconds and 32 KiB limits apply;
+  - the enable secret is never shown in the terminal nor written to the
+    session log, and with this setting on, a changed address, port or
+    serial port asks first even when the profile logs in with a key or
+    the agent;
+  - the first `>` prompt after the login is taken to be the device's. If
+    it belongs to another device (an autocommand that opens a session to
+    a second device right after the login, or a console port that hops
+    on to one), that device is sent `enable` and the enable secret. Leave
+    the setting off for such hosts.
+
+  The header then says **Login and enable answered**.
 - **The SSH agent.** If a host's profile logs in through the agent and the
   agent fails, the app says why and offers a password login instead.
 
@@ -358,6 +436,86 @@ connection, so it reconnects by itself; one the device closes does not.
   bound: Preferences says why. A key bound to a snippet sends it once per
   press: holding it sends nothing more. Tooltips and the palette still name
   the default keys, and a separate session window keeps its own.
+- **Keymap**: under **Key bindings**, the **Keymap** maps any key to what you
+  choose: **text** sent to the session (typed, or pasted when it holds a line
+  break: see below), a **snippet**, **Break** (serial and telnet sessions; on
+  others the terminal says there is none), or one of the app's actions (a
+  second key for it). Click the key field, press the keys, choose what it
+  does and press **Add**. It is yours alone, kept with your other
+  preferences on this computer; a workspace cannot remap keys. A held key
+  sends once.
+  - **Which keys.** A key with Ctrl or Alt, or a function key (F1 to F24) on
+    its own. Plain letters, digits and Shift alone are never mapped, so a
+    mapping cannot take over typing.
+  - **Text** is read with escapes: `\r` (Enter), `\n`, `\t`, `\e` (Escape),
+    `\a`, `\b`, `\f`, `\v`, `\0`, `\\` (a backslash), `\^` (a caret) and
+    `\xNN` (a byte; the bytes together must be UTF-8). `^C` style writes a
+    control character (`^V` is 0x16, `^[` Escape, `^?` DEL); a caret before
+    anything else is a caret. At most 256 bytes. `show version\r` sends the
+    command and its Enter, as a paste. A slip (`\q`) is shown on the entry,
+    which is not in force until it is fixed.
+  - **Text left on the line is typing.** A text with no line break
+    (`show version`, `^C`) goes to the session as keys you pressed, in one
+    go: it reaches every member of the multi-send group, stops a paste or a
+    snippet's steps in progress (and is then not sent), and is not asked
+    about. It stays on the line for you to send. A text that is exactly one
+    key's sequence (`\e[15~` is F5, `\r` is Enter) is that key, rewritten
+    for the host's terminal type like the key itself.
+  - **A line with its Enter is a paste.** A text with a line break and
+    anything else, one command and its Enter (`reload\r`) as much as several
+    lines (`conf t\rreload\r`), is pasted, like a snippet's text: it goes
+    through the same checks as any paste, so a production host asks first,
+    the command guard names a line such as `reload`, it reaches the
+    multi-send group only as the group's paste (one question, naming the
+    members), and a key you type while its lines are going stops it. When it
+    stops a snippet's steps, none of it is sent, its Enter included.
+    - Every line break of a mapped line is sent as Enter (CR), as a paste's
+      are: `\n` and `\r\n` reach the device as CR too.
+    - A control character you wrote in the mapping (`^U` before the
+      command to clear a half-typed line, `^C`, an Escape) does not ask by
+      itself outside production: you wrote it, as you wrote its Enter. On a
+      production host it asks as in any paste (some keys run the line, such
+      as `^Z` in IOS configuration mode or `^O` in bash). The question still
+      comes where it would for the line pasted: on a production host, for
+      several lines when you ask for that, and for a command the guard
+      knows, which it finds behind `^U`, `^C`, an Escape or a rubbed-out
+      character (`^Ureload\r` names `reload`), and on a line with a control
+      character even without an Enter (`reload^Z`). Characters you cannot
+      see or that reorder text (zero-width, right-to-left) always ask.
+      Keypad Enter (`\eOM`) ends a line like `\r`.
+    - The line is sent without the bracketed-paste markers, as the key
+      would type it, so a command line that turned bracketed paste on
+      (bash, vtysh, SR Linux) runs it instead of leaving it on the line.
+    - A key you type while a mapped line (or any paste) is still being
+      checked waits and goes right after it, so F5 then a quick typed key
+      never reaches the device as the key first (F5, x, F5 sends the line,
+      x, the line). In the multi-send group it waits for this tab's own
+      lines. If the paste is not sent (you cancel it, it is refused or
+      stopped), the keys typed behind it are not sent either, and the
+      terminal says so. Keys that wait more than a second are said on the
+      terminal; Ctrl+C then cancels the paste they wait for (what of it is
+      not sent yet), as a key does while a paste's bar shows. In the
+      multi-send group Ctrl+C only drops the waiting keys.
+  - **A snippet** goes the way the snippet key does (a snippet with steps runs
+    its steps, with their checks).
+  - **Where it works.** In a connected terminal. A key pressed in a text field
+    (the command bar, a dialog) stays that field's. With no connected session
+    the key does what it did before.
+  - **Clashes.** Your keymap wins over the app's default keys: mapping Ctrl+K
+    takes it from the palette, whose action is then left without a key (the
+    key fields show it). A key you set for a shortcut or a snippet key, and the
+    keys the app keeps, stay theirs: the mapping is kept, marked **Not in
+    force** with the reason, and works once the clash is gone. Nothing you
+    entered is dropped.
+- **Send the next key as it is**: Ctrl+Shift+Q (movable under **Key bindings**
+  like the other shortcuts, or give it a mapping) makes the next key go to the
+  session as the terminal sends it: Ctrl+V is then 0x16 (`^V`), not a paste,
+  and Ctrl+C is 0x03 even with text selected. The terminal says "The next key
+  is sent as it is" while it waits. Modifier keys alone (Ctrl, Shift, Alt) do
+  not count. It ends with that key, or without sending anything when you
+  press Ctrl+Shift+Q again, click, switch tab or window, open a dialog or the
+  session closes. Escape does not cancel it, because Escape may be the key
+  you want to send.
 - **Colour scheme**: Preferences offers Solarized Dark and Light, Dracula,
   Nord and Gruvbox Dark besides the app's own colours (which follow its
   light or dark theme). **Own colours** sets the background, text, cursor,
@@ -406,10 +564,19 @@ host's **Paste line delay (ms)**; the card shows it. Snippets are sent the
 same way, so they get the same question (see [Snippets](snippets.md)).
 
 A paste of more than one line shows a bar under its terminal while it goes
-out: it names the paste (its first line), counts the lines sent ("2 of 5
-lines sent") and has **Stop**. Typing a key in the terminal stops it too,
-and that key is not sent; the dim line "Paste stopped: 2 of 5 lines were
-sent." says how far it got. Lines already sent cannot be taken back.
+out, whatever the line delay: it names the paste (its first line), counts
+the lines sent ("2 of 5 lines sent") and has **Stop**. Each line is sent
+once the one before it was handed to the connection (the SSH channel,
+the network socket or the serial port driver), so the bar stays as long
+as lines wait for room there. Typing a key in the terminal (Ctrl+C too)
+stops it, and that key is not sent; so does disconnecting or closing the
+tab. The dim line "Paste stopped: 2 of 5 lines were sent." says how far
+it got. "Sent" means handed to the connection, not run by the device:
+what the connection or the device has already buffered still runs, and
+lines already sent cannot be taken back (see [Limits](#limits)). If the
+app refuses a line itself (the session holds too much input, say), the
+paste ends there with "Paste ended: line 3 was refused (...)", and the bar
+says so until you dismiss it.
 
 For a device that is still working on a line when the next arrives, set the
 host's (or folder's) **Paste waits for the prompt (s)**, or `paste_wait_prompt`
@@ -423,7 +590,8 @@ without a prompt (banner `motd` text, a `[confirm]` or `[yes/no]` question,
 `load merge terminal`, a heredoc) times out and stops the paste: a known
 limit, so leave the setting at 0 for such text. A paste to the
 [multi-send](multi-send.md) group keeps only the line delay; its Stop, or a
-key typed in a member's terminal, stops every member's paste.
+key typed in a member's terminal, stops every member's paste, also members
+shown in another window.
 
 Text of more than one line that the system enters for you (an input method,
 dictation, clipboard history, a tool that types) is a paste too, with the
@@ -436,6 +604,79 @@ fault in the window. It is not a guard against a program that has taken
 over the window: the window is what shows the question and passes on your
 yes, and a paste typed into it a line at a time looks like typing.
 
+### Commands that take a device down
+
+A paste, a snippet, a snippet's steps or a line from the command window
+that runs a command able to take a device down asks first, and the card
+names the line and the command it matched. **Cancel** has the focus. It is
+the same card as the paste's own question, never a second one.
+
+- On a production host it always asks.
+- Elsewhere **Ask before a line that can take a device down, such as
+  reload** in Preferences decides. It is on by default, because most hosts
+  are not marked with an environment (an import marks none), and the card
+  comes up only for these few commands.
+
+What is guarded on every host, with a platform or without: `reload`,
+`write erase`, `erase startup-config`, `erase nvram:`, `request system
+reboot`, `halt`, `power-off` and `zeroize`, `format`, and on a Linux shell
+`reboot`, `poweroff`, `halt`, `shutdown` with any argument, `systemctl
+reboot`, `poweroff` and `halt` (also as `systemctl isolate` or `start` of
+`reboot.target`, `poweroff.target` or `halt.target`), `init 0`/`6` and
+`telinit 0`/`6` (by any path, as `/sbin/reboot`, or as `\reboot`), and
+removing the BGP process, `no router bgp` with its AS number or without.
+Each built-in platform adds its own: on IOS `erase flash:`, `configure
+replace`, `factory-reset`, `install activate` and clearing every BGP
+session; on NX-OS `init system`, `install all`, `no feature bgp`; on EOS `zerotouch
+cancel`; on Junos `request vmhost reboot`, `load factory-default`, `restart
+routing`; on SR Linux `tools platform chassis reboot`. A host whose
+platform is not a built-in one (no platform, or one your workspace
+defines) also gets every built-in platform's `erase`, `format`, `reload`
+and `write` commands, such as `erase /all nvram:` and `erase flash:`,
+since those take a device down whatever it is. A workspace adds
+more for a platform with `guarded_commands` in its platform definitions
+(see [Inventory](inventory.md#platforms)); it cannot remove the app's.
+
+A host's anti-idle text (`anti_idle_send`) that runs one of these commands
+is never typed, and never asked about: the session sends only a keepalive
+the device does not show. Any other anti-idle text is typed only once you
+approve it on this computer (see [Inventory](inventory.md)).
+
+Short forms count down to the shortest the app knows: `rel`, `wr e`,
+`era start`, `req sys reb`. So does a command run from another mode or
+another command: `do reload` (IOS configuration mode), `run request system
+reboot` (Junos), `sudo reboot` (with its options, as `sudo -u root
+reboot`), `env`, `exec`, `nohup`, `command` and `bash` before it, options of
+`systemctl` (`systemctl --force poweroff`), and a command after `;`, `&&` or
+`|` on the same line. Left alone, though they begin the same: `reload
+cancel`, a soft BGP reset (`clear ip bgp * soft in`, the word `soft` in
+full, not a VRF named soft) and `format` as an output filter (`show run |
+format ...`); a command your workspace adds is matched as written, even
+then.
+
+The guard checks only lines that a paste, a snippet or the command window
+sends, each line whole. A line with control characters in it is read the
+ways the device may take them: as it is, each one as a blank, `^U` or
+`^C` clearing what came before, backspace or `^?` rubbing out a
+character, `^W` a word, each one dropped. Such a line is checked even
+without an Enter at its end, since some control keys run the line. It
+does not see:
+
+- what you type: keys are yours, and only a paste is checked;
+- a line pasted with no line break: it runs nothing until you press
+  Enter, and pressing Enter is typing;
+- a command split over two pastes, or over two lines;
+- a line edited with keys that move the cursor (`^A`, an Escape and a
+  letter) and then text typed in the middle;
+- a form shorter than the app's: the shortest forms were written from
+  memory of each platform's parser and were not checked on a device, so a
+  device may accept a shorter one;
+- aliases, macros and scripts on the device;
+- a command quoted or escaped inside the word (`'reboot'`, `"reboot"`,
+  `r\eboot`, `bash -c "reboot"`);
+- a configuration change that cuts the device off (an access list,
+  `shutdown` on the management interface).
+
 ## Session logs
 
 Every session is saved as a plain text file on your computer, outside the
@@ -446,9 +687,12 @@ connection, named after its start time (`2026-11-23_09-15-02.log`) unless you
 chose another name (below). Quick connections go to
 `quick connect/<address or port>/`. **Open log folder**, on a host's details
 sheet or its context menu, opens its folder. The system's own `ssh` tab
-(**Insecure**, see [Legacy crypto](legacy-crypto.md)) is logged the same way,
-as a connection to its host: what its terminal shows, never what you type
-while the device does not echo it.
+(**Insecure**, see [Legacy crypto](legacy-crypto.md)) is logged the same way
+when the host's logging is on, as a connection to its host: in the host's
+folder, named by the same template, with the same timestamps and notes of
+confirmed pastes and snippet steps. It holds what its terminal shows, never
+the password you type at the client's own prompt (the client does not echo
+it).
 
 ### Where the logs go and what the files are called
 
@@ -458,7 +702,10 @@ Both are in **Preferences → Session logs**, and are per computer.
   app's own folder (`logs` in its local data folder). Logs are kept below it,
   in a folder per workspace.
 - A workspace can **suggest** a log folder with a `log_folder` line in its
-  `_workspace.yaml` (a full path). Logs can hold secrets, so a folder a
+  `_workspace.yaml` (a full path on this computer: a network share such as
+  `\\server\logs` is refused, as merely looking at it would send your
+  Windows login to that server; set a share as your own folder in
+  Preferences instead). Logs can hold secrets, so a folder a
   workspace chose is not used until you say yes: Preferences shows the
   suggestion with **Use this folder**, and your yes is for that workspace and
   that exact path (a changed path asks again). Your own folder always wins.
@@ -499,12 +746,83 @@ secrets. [Trust](../trust.md) lists where every file is kept.
 Each log starts with a few `#` lines that say what it is: the host's name and
 id, its address and port, the protocol, the jump hosts, the user name on the
 device, your operating system user and the computer's name, the app and its
-version, and the start time with its zone. It ends with the end time and why
+version, and the start time with its zone. The user is the account the app
+runs as, asked of the system (`DOMAIN\user` on Windows) as the app starts;
+only if the system does not say, or has not answered yet, is it taken from
+the environment (`USERNAME`, `USER`), and the line then says `(from the
+environment: the system did not say)`. A system ssh tab's log says
+`Protocol: system ssh` and has a `Client:` line naming the system's ssh client
+and saying it is insecure. It ends with the end time and why
 the session ended: closed by you (or when the app quit), closed by the device, or lost. Never a
-password or a key. A reconnection starts a new file with its own header. If
-the disk is too slow and the end of a log is given up when the session closes,
-the footer may be missing. Turn the header and footer off for a host or a
+password or a key. A reconnection starts a new file with its own header.
+
+If the disk or share is too slow to keep up, or a write fails, the log gives
+up: the session goes on, says **Not logging**, and the rest of it is not
+logged. The log then has no footer; instead its last line says so, as soon
+as the disk answers again: `§ --- the log gave up at <time>: <why>; <n>
+bytes of output waiting to be written were dropped, and nothing after them
+is in this log ---`. A log the disk had not finished writing when the
+session closed (it waits 3 seconds) is also listed under **Today** in the
+Jobs view, with its file, as a session log not closed; if the disk never
+answers, that file just stops. Turn the header and footer off for a host or a
 folder with the **Log header and footer** setting (`log_header`).
+
+A session that runs for days does not make one huge file. A log starts a new
+file at midnight (**Log: new file at midnight**, `log_rotate_daily`, on by
+default; the day is the one of the log's time zone) and when a file reaches a
+size (**Log: new file at size**, `log_max_size`, 100 MiB unless set, 0 for no
+limit), never in the middle of a line. The first file is named as the log file
+name template says; the next ones get `_part002`, `_part003` and so on before
+`.log`, so they sort in order, and the date and time in the name are those of
+the moment the new file started. Each file ends with why it ended and the
+name of the next, and each next file starts with its own header (`# Part: 2`).
+
+**Keep logs (days)** (`log_keep_days`) is off unless set. When a log starts,
+and each time it starts a new file, files in the host's log folder that were
+last written more than that many days ago are deleted. Only files the log
+naming can have produced are touched (the template's name with a part or
+number after it, or the default `YYYY-MM-DD_HH-MM-SS`, ending in `.log` or
+`.raw`); anything else in the folder, a folder, or a file somewhere else is
+left alone. Mind that a template that is only `{host}` can make any
+`something.log`.
+
+A number of days set in the workspace (by you or by whoever changes its files)
+deletes nothing until you allow it on this computer: the host's settings ask
+under **Keep logs (days)**, with how many log files it would delete now, and
+**Allow for this host** approves that value (or a larger one) for that host
+only. Every other host asks for itself.
+
+**Raw log** (`log_raw`, off unless set) also writes everything the device
+sent, byte for byte, control sequences included, to a file with the same name
+and the extension `.raw` beside the text log. For a host whose encoding is not
+UTF-8 it keeps the device's own bytes, not the text converted for the screen.
+It has no header or footer, starts a new file together with the text log and
+is deleted with it. It holds everything the device shows or echoes back, so a
+password a device echoes is in it, unmasked and unfiltered: treat it like the
+text log, with more care. If a log file cannot be
+written, the session goes on and says "Not logging", as for any log.
+
+When snippet steps run in a session, or you confirm a paste (to one session
+or to several), the log gets a line of its own saying so, for example
+`§ --- snippet Upgrade, steps 1 to 7, started ---` and `§ --- paste of 12
+lines confirmed ---`, so you can tell what you sent from what the device
+showed. The text sent is not repeated there. Every line the app writes into
+the middle of a log starts with `§`; a line of the device's that starts with
+`§` gets a space in front in the text log (the raw log keeps it as sent), so
+a device cannot print a line that passes for one of these. The header and
+the footer are the first and the last lines of the file. Turn these lines off for a host or a folder
+with the **Log what the app did** setting (`log_actions`, on by default).
+Job runs say who ran them in their own `run.yaml`: the operating system
+user, the computer, the app version, each host's start and end, and a digest
+of the lines it was sent.
+
+What these records are: attribution, not evidence. They say which account
+on which computer the app ran as when it did something, so that operators
+sharing a workspace can tell their work apart. They are plain files in your
+own folders (`run.yaml`, the `.activity` day files, the logs), which you and
+any script job you run can change or delete, so they do not prove to anyone
+else what happened. Making logs tamper-evident and collecting them elsewhere
+is planned separately.
 
 **Log timestamps** puts the time before each line; **Log time zone**
 (`log_time_zone`) chooses how: **Local time** (as before),
@@ -561,10 +879,141 @@ host-key check and **Legacy crypto** setting, and then to the device.
 A failure on the way says which jump host it was. A banner a jump host sends
 comes first, under a grey line naming the host.
 
+## Proxies
+
+Some hosts can only be reached through a proxy: a corporate web proxy, or a
+SOCKS proxy in front of a lab. Set the host's (or a folder's) **Proxy**
+setting to `socks5://host:port` or `http://host:port` (an HTTP proxy's
+`CONNECT`; an IPv6 address goes in brackets, `socks5://[2001:db8::1]:1080`).
+`off` connects directly, whatever a folder above says. The host's details
+and the session's header show `via proxy` and the proxy.
+
+The proxy carries only the connection this computer makes: to the host
+itself, or, for a host behind jump hosts, to the first jump host (the jump
+hosts reach the rest). The setting that counts is the one of that first
+host: set it on the jump host (or its folder), and every host behind it
+goes through it. A host behind a jump host that sets a proxy of its own
+still goes through the jump host's (or none, if the jump host has none).
+The device's name is looked up by the proxy, not here: a name only the
+proxy's network knows works. SSH and telnet sessions, raw TCP, the Files
+tab, jobs and config backups, and the tunnels scripts use all go through
+it; a script never connects to a proxied host directly (a telnet or raw
+one is refused to scripts, as behind a jump host). The system ssh tab goes
+through it only behind a jump host (the app connects the jump hosts);
+without one it is refused.
+
+A proxy that wants a login gets it from a named secret: store
+`username:password` as a secret in the Credentials view's **Secrets**, tick
+**A proxy login** as you add it (or the **Proxy** box beside an existing
+one), and name it in the host's **Proxy login** setting. A secret not
+marked so is never sent to a proxy, so a workspace cannot have a token you
+keep for scripts sent to a proxy it names. The login goes only when the
+proxy asks for it: an HTTP proxy is first asked without it, and sent the
+Basic login only after it answers that it wants one. The login is never written
+in the workspace, and a proxy setting with one in it
+(`socks5://user:pass@proxy:1080`) is refused. **Both kinds of proxy are
+sent the login unencrypted** (SOCKS5's username and password, and HTTP's
+Basic login, are plain text on the wire): anyone who can watch the network
+between this computer and the proxy can read it. The SSH session itself
+stays encrypted end to end through the proxy. Use a login that is only for
+the proxy, and a proxy on a network you trust.
+
+As with a host whose address changed, the app asks before a stored login
+goes somewhere new: a proxy login's first use at a proxy, a proxy login
+sent to another proxy than it went to before (from whichever host), and a
+host's stored password, or a telnet
+login answered from its profile, about to go through a proxy (or another
+proxy) it did not go through before. Nothing is sent until you confirm.
+
+A proxy that fails says so, naming the proxy: it could not be reached or
+refused the connection, refused the login, asked for a login and none is
+set, could not reach the device (with the proxy's reason), or answered as
+no SOCKS5 or HTTP proxy does. A proxy that does not answer waits the
+host's **Connect timeout**, as a device would. HTTPS proxies (TLS to the
+proxy) are not supported yet.
+
+### Proxy commands
+
+Instead of a proxy, a host or folder can name a program on this computer
+that carries the first connection over its input and output, as OpenSSH's
+`ProxyCommand` does: set **Proxy command** (`proxy_command`), for example
+`ssh -W %h:%p bastion`, `nc %h %p` or a vendor's connector. `%h` is
+replaced by the host's address, `%p` by its port and `%r` by the username,
+`%%` by a `%`. It carries the same connection a proxy would (to the host, or
+to its first jump host), for the same sessions, Files tabs, jobs and script
+tunnels. A file sets `proxy` or `proxy_command`, never both; between levels
+the nearer one counts, so a host's `proxy: off` also turns off a folder's
+command.
+
+The command never runs in a shell: the app splits it into a program and its
+arguments itself, so `|`, `&`, `;`, `<`, `>`, `(`, `)`, `$`, a backquote,
+`^` and `!` are refused. It is written in plain ASCII: any other character
+(an invisible or bidirectional one, a no-break space, an accented or
+look-alike letter) is refused, so the approval card shows exactly what
+runs. Put an argument with spaces in double or single
+quotes (`"C:\Program Files\relay\relay.exe" %h %p`); there are no escapes,
+so a Windows path's backslashes stay as written. The program is a full path
+or a bare name found on the `PATH` (never the current folder); a program
+inside the workspace's folder (or its suggested log folder), an argument
+naming a path there (a script for an interpreter), and a batch file
+(`.bat`, `.cmd`, which run through `cmd.exe`) are refused. A path in an
+argument must be absolute (`-F C:\Users\me\.ssh\relay_config`, not
+`-F .ssh\relay_config` or `-F ~/.ssh/relay_config`: `~` is not expanded, so
+write `C:\Users\me\.ssh\id_ed25519`; on Windows write `NUL`, not
+`/dev/null`). A program or path on a network share (`\\server\share\...`)
+is refused without being opened: install it on this computer. So is a path
+naming a Windows device (`COM1`, `LPT1`, `CON`, `PRN`, `AUX`, `NUL`, with
+or without an extension), which would open the device; a bare `NUL`
+argument is fine. A file an argument names (a script, a CA file, a key) is
+hashed into the approval, so when that file changes the app asks again,
+and jobs, config backups and script tunnels fail on that host until you
+approve the command again. Such a file may be up to 16 MiB. A value put in
+for `%h`, `%p` or `%r` must be plain ASCII (a host: letters, digits and
+`. _ : [ ] -`; a port: digits; a user: letters, digits and `. _ @ -`) and
+must not start an argument with `-`; any other is refused rather than
+passed on.
+
+The app reads a path from an argument's text alone, so a few arguments that
+are not meant as paths are refused as relative ones:
+
+- `kubectl exec pod/%h` (a resource name with a `/`);
+- a network in CIDR form, such as `10.0.0.0/8`;
+- an scp-style `host:x/y` (and, on Windows, `host:/x`);
+- `~/.ssh/...` and any other path starting with `~`.
+
+For these, put the call in a script at an absolute path outside the
+workspace and name that script in the proxy command, such as
+`powershell -NoProfile -File C:\Users\me\bin\relay.ps1 %h %p` (or, on
+Linux and macOS, an executable script as the program itself). The script
+is hashed into the approval like any file an argument names, so editing it
+asks again.
+
+A workspace's writer chooses the command, and it runs as you, so it runs
+only once you approve it on this computer. The first time, the session's
+pane shows the program, as its full path with the SHA-256 of the file, and
+each argument as it will run, with **Cancel** focused: **Run once** runs it
+for this tab, **Always run** remembers it on this computer (outside the
+workspace) for every host that uses this command, and **Cancel** runs
+nothing for this tab. Approval covers the program file's path and contents
+and the arguments as written: a change to any of them (a program replaced
+at the same path included) asks again. The program inherits the app's
+environment, as with OpenSSH (your SSH agent's `SSH_AUTH_SOCK` included). A stored login waits for your yes
+before it first goes through a new command, as through a new proxy. A
+quick connection never runs one, and a job or a script's tunnel never asks:
+they run only a command already approved with **Always run**. The system
+ssh tab is refused for a host with a proxy command and no jump host
+(`ssh` would run it through your shell); behind a jump host, the app runs
+it to reach the first jump host.
+
+The command runs with no window, and ends with the session (or the Files
+tab, or the tunnel), when the connect timeout passes, and with everything it
+started. If it fails, the session says so with the start of what it wrote
+to its error output.
+
 ## Port forwards
 
-A host can forward ports through its SSH session, as `ssh -L` and `ssh -D`
-do. Set them per host or per folder in the workspace files (see
+A host can forward ports through its SSH session, as `ssh -L`, `ssh -D` and
+`ssh -R` do. Set them per host or per folder in the workspace files (see
 [Port forwards](inventory.md#port-forwards)); the app opens them each time
 the session connects, over the session's own connection (so through its jump
 hosts, with no second login), and closes them when it ends.
@@ -576,6 +1025,11 @@ hosts, with no second login), and closes them when it ends.
 - A **dynamic forward** (`D 1080`) is a SOCKS5 proxy through the device: point
   a browser or `curl --socks5-hostname 127.0.0.1:1080` at it, and names are
   looked up by the device.
+- A **remote forward** (`R 8080:80`) works the other way: the device listens
+  on its port 8080 (on its own loopback address, unless the forward names
+  another), and each connection made there reaches port 80 of this computer
+  (or the host the forward names, as this computer reaches it). Use it to
+  let a device fetch a file from a web server on your computer.
 
 While a forward is open the header shows **Forwarding n**. Clicking it lists
 every open forward of every session, where each one listens, and why the last
@@ -584,8 +1038,43 @@ connection through it failed if one did ("the device could not reach
 opens again when the session reconnects. A port another program holds fails
 that forward alone, and says so.
 
-Forwards listen on `127.0.0.1` (or `::1`) only, never on the network. While
-one is open, **any program on this computer can use its port**.
+Local and dynamic forwards listen on `127.0.0.1` (or `::1`) only, never on
+the network. While one is open, **any program on this computer can use its
+port**.
+
+A remote forward lets the device reach a service through this computer, and
+a workspace is shared, so writing one in the workspace only asks. The first
+time a session to the host would open it, the session's pane asks before
+anything reaches the device. It shows the device's address and port, the
+forward as written, where the device would listen, and the service it would
+reach: the service's host is looked up once, on connecting, and the question
+shows the addresses it resolved to. Every connection goes to those addresses
+only, and the approval covers them, so a name that later points elsewhere
+asks again. The question warns when the service is not this computer (a
+name that resolves to a loopback address or one of this computer's own
+counts as this computer) or when the device would listen on more than its
+loopback address. A host that cannot be looked up is not asked about: the
+forward is listed as not open, with why.
+
+- **Connect without it** (the default; Escape answers it too). The device is
+  never asked to listen.
+- **Open for this session**: this tab opens it, its reconnects too, until it
+  is closed.
+- **Always open this forward on** *host*: from now on it opens without asking. This
+  is kept in the app's data folder (`remote_forwards.json`), never in the  workspace, and covers only that forward exactly as written (both ends),
+  with the addresses its service resolved to, of that host of that workspace
+  at that address and port.
+
+Connecting without it also holds for the tab until it is closed. A host with
+several remote forwards asks about each in turn. Each new question takes no
+answer for half a second after it appears, so the second click of a
+double-click on the one before never answers it unseen. Once open, it is listed
+under **Forwarding n** with the device's address and port. The app accepts
+only the connections the device sends for a forward it asked for; any other
+the device tries to send is refused. A remote forward carries at most **16
+connections at once**: further ones the device opens are refused until one
+ends, and the list under **Forwarding n** shows how many are open and says
+when the device went past the limit. A quick connection never opens one.
 
 ## Local shell
 
@@ -620,21 +1109,25 @@ font and scrollback as any session, and follows the pane's size.
 ## Files over the console line
 
 A serial session can send a file to the device, or receive one from it, with
-XMODEM or YMODEM: the way to load an image into a router's ROMMON or a
-switch's boot loader when the network is not up yet. **Send file…** and
-**Receive file…** are in the session's menu while it is connected.
+XMODEM, YMODEM or ZMODEM: the way to load an image into a router's ROMMON or
+a switch's boot loader when the network is not up yet. **Send file…** and
+**Receive file…** are in the session's menu while it is connected. An SSH
+session speaks ZMODEM too (see [ZMODEM](#zmodem) below).
 
 1. Pick the protocol. **XMODEM-1K** (1 KiB blocks with a CRC) is what most
    boot loaders take; **XMODEM-CRC** and **XMODEM** (128-byte blocks, with a
    CRC or a plain checksum) are for older devices; **YMODEM** sends each
-   file's name and size, and several files at once.
-2. Choose the file to send (several for YMODEM), or where to receive: a
-   file name for XMODEM, which sends no name, or a folder for YMODEM.
+   file's name and size, and several files at once; **ZMODEM** is what `sz`
+   and `rz` speak on Linux-based devices.
+2. Choose the file to send (several for YMODEM and ZMODEM), or where to
+   receive: a file name for XMODEM, which sends no name, or a folder for
+   YMODEM and ZMODEM.
 3. Sending, start the device's receive first (for example `xmodem -c` or
    `copy xmodem: flash:`), then **Start**. Receiving, **Start** first, then
    the device's send. A device waiting to receive asks every few seconds,
    and until you press **Start** the terminal shows what it asks with: a
-   run of `C`s is normal.
+   run of `C`s is normal. With ZMODEM the device always goes first (its
+   `rz` or `sz`), and the session offers the transfer: see [ZMODEM](#zmodem).
 
 A bar under the terminal shows the file, the bytes moved, the blocks and the
 retries, and has **Cancel**, which tells the device to stop as the protocol
@@ -664,8 +1157,74 @@ and what you typed meanwhile goes out then.
   file that exists replaces it only once the transfer completes (it is
   written as `.<name>.part` beside it meanwhile). A YMODEM file that ends
   before the size its header gave is not kept.
-- ZMODEM and Kermit are not supported, nor transfers over telnet or SSH (use
-  the [Files tab](files.md) for SSH hosts).
+- Kermit is not supported, nor transfers over telnet. Over SSH only ZMODEM
+  runs (the [Files tab](files.md) moves files on SSH hosts without it).
+
+### ZMODEM
+
+ZMODEM is what `sz` (send) and `rz` (receive) speak, from lrzsz, on
+Linux-based network devices, servers and many terminal servers. It works on
+serial and SSH sessions, sends any number of files with their names and
+sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
+
+- **The device starts it.** Type `sz config.txt` on the device to get a
+  file, or `rz` to give it one. The session notices the program starting
+  and asks under the terminal: *The device started sz to send files with
+  ZMODEM. Receive them?* **Receive…** (or **Send…**) opens the form set
+  for ZMODEM, where you choose the folder or the files and press **Start**;
+  **Refuse** tells the device's program to stop. Nothing is written before
+  you press Start: a device cannot make the app save a file by itself.
+  Only the program's full announcement makes the offer, not stray bytes
+  that look like a part of it, and no other offer follows for half a
+  minute (nor after you refuse one). Once the program is over (the
+  device prints its prompt again, or stays quiet for 15 seconds), the
+  question goes away by itself, and nothing more is sent to the device.
+- **Or start from the menu.** **Send file…** or **Receive file…** with
+  ZMODEM works too, once `rz` or `sz` runs on the device: what you type is
+  held while a transfer runs, so start the device's program first.
+- **File names stay in the folder.** A name the device gives is used only
+  if it is a plain file name: one with a folder in it (`/`, `\`, `..`), a
+  drive (`C:`), a Windows device name (`NUL`, `COM1`), control characters
+  or `<>:"|?*`, invisible or blank-looking characters (such as one that
+  turns text right to left, so that `exe.pdf` shows), a leading blank, a
+  trailing dot or blank, or more than 236 bytes is skipped (the TFTP
+  server and the Files tab use the same rule), and the bar lists it; the
+  other files still
+  come. A file never replaces one already there: `config.txt` becomes
+  `config (2).txt`. A device that asks to run a command on your computer
+  (ZMODEM can) has the transfer cancelled.
+- **Resuming.** Sending, a device that already has the start of the file
+  (`rz` with resume) is sent the rest only. Receiving, tick **Keep a file
+  cut short, and go on with it the next time it is sent**: a file cut short
+  is then kept as `.<name>.<key>.part` in the folder (the key stands for
+  the size and date the device gave), and the next receive with the box
+  ticked of the same name, size and date asks the device for the rest. A
+  file of that name with another size or date starts afresh, and the part
+  file is left alone. Without the box, a file cut short is removed and a
+  part file left from before is not touched.
+- **Damage and timeouts.** A damaged piece makes the app ask for the file
+  again from where it stands, up to 10 times in a row; a device that
+  stops for 10 seconds at a time, or does not start within a minute, ends
+  it with the reason. **Cancel** sends the device the cancel bytes.
+- **How much a device may write.** A receive takes up to 100 files and
+  1 GiB, then asks under the terminal before it takes more: *Take more* or
+  *Stop here* after 100 files (skipped ones count), *Take it* or *Skip it*
+  for a file the device says is larger than what is left. Each yes allows
+  as much again. The device waits meanwhile; with no answer within a
+  minute the transfer stops. The buttons wait half a second after a
+  question appears, so a double click on the one before cannot answer it.
+  A file is skipped when the disk would not keep 16 MiB free with what is
+  still to come of it (a file of no stated size needs up to 64 MiB). A device that states no size and sends more
+  than the total ends the transfer, and what it sent of that file is
+  removed even with the resume box ticked. When the device names how
+  many files it sends, the bar counts them ("file 3 of 12").
+- **A file shorter than the device said** is never saved under its name
+  as if complete: with the resume box ticked it stays a part file to go
+  on with, otherwise it is removed, and the bar lists it among the
+  skipped files. The bar counts every skipped file, and names the first
+  hundred.
+- **Limits.** Files of up to 4 GiB (ZMODEM's own). Not over telnet or
+  raw TCP sessions.
 
 ## Agent forwarding
 
@@ -705,6 +1264,87 @@ Windows the OpenSSH agent or Pageant). It is forwarded to the device only,
 never to a jump host, and only for terminal sessions: jobs, file
 connections, the back up on login and script tunnels do not forward it,
 even to a host you always forward to. A quick connection never does.
+
+## Raw TCP and line options
+
+Set a host's **Default protocol** to **Raw TCP** (`protocol: raw`) for a
+terminal server's raw port, or any device that speaks plain bytes on a TCP
+port. A raw session carries the bytes as they are in both directions: it
+negotiates nothing (no telnet options, no window size or terminal type, no
+timing probes) and a `0xFF` byte is just a byte. There is no default port, so
+set the host's **Port**; a raw host without one cannot connect. Everything
+crosses the network in the clear, so the header says **Unencrypted**, as for
+telnet. A raw session goes through the host's SSH jump host like a telnet one
+does: only the leg from the jump host to the device is in the clear.
+
+A raw host takes no login answers: the device's prompts are yours to answer,
+whatever **Answer the login** says. It has no break (Send break is not
+offered), and jobs and the Files tab leave it alone (see
+[Jobs](jobs.md) and [Files](files.md)).
+
+Two settings, for telnet and raw hosts, are in the host editor and can be
+set on a folder like the others:
+
+- **Enter sends** (`enter_sends`): `crlf` or `cr`. Unset, a telnet host sends
+  CR LF (as it always did) and a raw host a bare CR, which is what most raw
+  console ports want. Over telnet, `cr` goes out as CR NUL (RFC 854: a bare
+  CR); over raw it is a single CR. A CR LF typed or pasted right after each
+  other still counts as one Enter over telnet; a raw session passes the LF
+  on.
+- **Local echo** (`local_echo`): `auto` (the default), `on` or `off`. Whether
+  the session shows what you type itself. `auto` is telnet's rule (it echoes
+  until the device offers to echo, which also masks a password) and, on a raw
+  host, never echoes: a raw port does not negotiate, and its device echoes.
+  Turn it `on` for a raw port that does not echo, and `off` for a telnet device
+  that echoes without saying so, if you see everything twice.
+  With `on`, the session header says **Local echo**, and what you type while
+  the device's last line asks for a password (`Password:`, a line ending in
+  `password ...:` or `passphrase:`, or the platform's password questions) is
+  neither shown nor logged; only the line end is. Any other secret you type
+  is shown and logged as typed, and so is a password the device asks for in
+  other words. In `auto`, a device (or someone in the middle) that never
+  offers to echo gets the same treatment.
+
+Both apply to the next connection.
+
+## Telnet over TLS
+
+Console servers often offer telnet inside TLS (`telnets`, port 992). Turn on
+**Telnet over TLS** (`telnet_tls: true`) on the host, or on its folder, and
+keep its protocol telnet. The default port is then 992; set the **Port** if
+the console server uses another. Telnet then runs as usual inside the
+encrypted connection, so the header no longer says **Unencrypted**, and it
+goes through the host's SSH jump host like plain telnet (the TLS connection
+runs inside the SSH channel to the device).
+
+The device's certificate is checked before anything is sent:
+
+- It must be signed by a certificate authority this computer trusts and be
+  for the host's address as the workspace writes it (a name, or an IP
+  address the certificate lists). Only TLS 1.2 and 1.3 are used.
+- **TLS CA file** (`tls_ca_file`) names a PEM file of your own certificate
+  authorities, for console servers whose certificates a private authority
+  signs: only those authorities are trusted for the host then. A relative
+  path is read from the workspace folder and must stay in it, so the file
+  can live in the workspace beside the hosts; a file on a network share is
+  refused. The first time it is used, and again whenever its contents
+  change, a card shows its path, its hash and the authorities in it:
+  **Approve and remember**, **Use once** or **Cancel**. A certificate you
+  remembered for the host still wins over the file.
+- A self-signed certificate, or one from an authority you did not name,
+  shows a card over the pane: **Untrusted certificate for** the host and
+  port, why it is not trusted, and its SHA-256 fingerprint. Compare the
+  fingerprint with the device's (on the console server, or with
+  `openssl x509 -noout -fingerprint -sha256`). **Trust and remember** keeps
+  it for that host and port; **Trust once** connects this time only;
+  **Cancel** does not connect.
+- A remembered certificate that changes is refused: the session ends with
+  both fingerprints. If the device was given a new certificate, check it,
+  remove the host's line from the `known_certificates` file in the app's
+  data folder, and connect again.
+- Anything else wrong with a certificate an authority signed (another name,
+  expired) refuses the connection with the reason. There is no switch to
+  ignore certificate errors. See [Trust](../trust.md#telnet-over-tls).
 
 ## Old equipment
 
@@ -758,19 +1398,30 @@ and a serial line send what the terminal does, the keypad included. The Backspac
   settings: they come from a host, so use **Save as host...** and edit it.
   A duplicate of a quick session cannot be saved as a host, nor can one
   while no workspace is open.
-- Telnet sends everything, passwords included, in the clear. Behind a jump
+- Telnet and raw TCP send everything, passwords included, in the clear. Behind a jump
   host it goes through the jump host's SSH connection, so only the leg from
   the jump host to the device is in the clear; the **Unencrypted** marker
-  stays on. Jobs and scripts still do not reach telnet hosts behind a jump
-  host.
+  stays on. Snippet jobs and config backups reach telnet hosts behind a
+  jump host the same way ([Jobs](jobs.md#telnet-hosts)); scripts still do
+  not.
 - Session logs are plain text and not encrypted. They can hold secrets a
   device prints.
 - A session cannot move to another window while it is connecting, while a
   question is open on it, while a paste is still being sent or while a file
   transfer runs on it.
+- **Stop** on a paste holds back only the lines not yet handed to the
+  connection. An SSH channel can take up to about 2 MiB before it waits for
+  the device, and a TCP socket or a serial driver buffers some more, so a
+  device that buffers a large window can receive nearly a whole paste within
+  seconds, and then Stop holds back little. Lines the connection took still
+  reach the device and run. For a paste you may need to stop, set a **Paste
+  line delay (ms)** or **Paste waits for the prompt (s)** on the host.
 - Port forwards share the terminal's connection: while the terminal is
   paused (its window cannot keep up with the output), they pause with it. A duplicate or a
-  second channel of a session opens none. Remote forwards (`ssh -R`) are not
-  supported.
+  second channel of a session opens none. A device's connection for a remote
+  forward is matched by the port and address it listens on, as the device
+  names them; a device that names its address differently than it was asked
+  has its connections refused. Remote forwards to a Unix socket and remote
+  SOCKS (`ssh -R port` alone) are not supported.
 - Session windows have been checked on Windows; on Linux they are built but
   not yet tried on a desktop.

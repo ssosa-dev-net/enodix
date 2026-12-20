@@ -1,27 +1,62 @@
 <script lang="ts">
   // Closing a session window with live sessions (#88): close them, dock
   // them back into the main window, or cancel. Over the whole window: it
-  // is about all of its sessions.
+  // is about all of its sessions. Its Files tabs count too (#167):
+  // transfers running or waiting, and text edited and not saved are lost
+  // with the window; with no live session the question is only about those
+  // (Cancel or Close, Cancel focused).
   import { onMount } from "svelte";
+  import { transfersText, unsavedEditsText } from "./fileTransfers.svelte";
 
   interface Props {
     /** The names of its sessions that are connecting or connected. */
     live: string[];
     /** Whether one of them is to a production host: Cancel has the focus. */
     production: boolean;
+    /** Transfers its Files tabs have running or waiting. */
+    transfers?: number;
+    /** Its Files tabs holding text edited and not saved. */
+    edits?: number;
     ondock: () => void;
     onclosesessions: () => void;
     oncancel: () => void;
   }
 
-  let { live, production, ondock, onclosesessions, oncancel }: Props = $props();
+  let {
+    live,
+    production,
+    transfers = 0,
+    edits = 0,
+    ondock,
+    onclosesessions,
+    oncancel,
+  }: Props = $props();
 
   let cancel: HTMLButtonElement;
-  let dock: HTMLButtonElement;
+  let dock = $state<HTMLButtonElement>();
+
+  /** Only Files tabs to ask about: nothing to dock. */
+  const onlyFiles = $derived(live.length === 0);
+  const loses = $derived(
+    [
+      transfers === 0
+        ? ""
+        : `${transfersText(transfers)} ${transfers === 1 ? "is" : "are"} running or waiting in Files tabs, and closing cancels ${transfers === 1 ? "it" : "them"}`,
+      edits === 0 ? "" : `${unsavedEditsText(edits)}, which closing drops`,
+    ]
+      .filter(Boolean)
+      .join(". "),
+  );
 
   // Taken from the terminal, which would otherwise keep the keys. Enter by
-  // reflex keeps the sessions: docked back, or (production) the window.
-  onMount(() => (production ? cancel : dock).focus());
+  // reflex keeps the sessions: docked back, or (production, or transfers or
+  // unsaved text to lose, which docking back would still cancel) the window.
+  onMount(() =>
+    (production || onlyFiles || transfers > 0 || edits > 0 || !dock
+      ? cancel
+      : dock
+    ).focus(),
+  );
 
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Escape") {
@@ -45,18 +80,28 @@
   aria-labelledby="confirm-close-window-title"
   data-confirm-close-window
   data-environment={production ? "production" : undefined}
+  data-close-window-transfers={transfers}
+  data-close-window-edits={edits}
 >
   <form
     onsubmit={(event) => {
       event.preventDefault();
-      ondock();
+      if (onlyFiles) onclosesessions();
+      else ondock();
     }}
   >
-    <h2 id="confirm-close-window-title">Dock this window's sessions back?</h2>
-    <p>
-      {count} still open here: {live.join(", ")}. Docked back, they stay
-      connected in the main window; closed, they end.
-    </p>
+    <h2 id="confirm-close-window-title">
+      {onlyFiles ? "Close this window?" : "Dock this window's sessions back?"}
+    </h2>
+    {#if !onlyFiles}
+      <p>
+        {count} still open here: {live.join(", ")}. Docked back, they stay
+        connected in the main window; closed, they end.
+      </p>
+    {/if}
+    {#if loses}
+      <p data-close-window-files>{loses}.</p>
+    {/if}
     <div class="actions">
       <button
         type="button"
@@ -64,12 +109,18 @@
         bind:this={cancel}
         onclick={oncancel}>Cancel</button
       >
-      <button type="button" data-close-window="close" onclick={onclosesessions}
-        >Close them</button
-      >
-      <button type="submit" data-close-window="dock" bind:this={dock}
-        >Dock back</button
-      >
+      {#if onlyFiles}
+        <button type="submit" data-close-window="close">Close</button>
+      {:else}
+        <button
+          type="button"
+          data-close-window="close"
+          onclick={onclosesessions}>Close them</button
+        >
+        <button type="submit" data-close-window="dock" bind:this={dock}
+          >Dock back</button
+        >
+      {/if}
     </div>
   </form>
 </div>

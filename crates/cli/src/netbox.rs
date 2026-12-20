@@ -7,8 +7,13 @@
 //! argument, a variable or a file, and never printed. `preview` writes
 //! nothing and prints what `apply` would do; `apply` creates the new hosts
 //! and, with `--update`, rewrites the hosts that carry a device's id with the
-//! system's values. Nothing is ever deleted: hosts whose device is gone are
-//! listed as `no_longer_in_netbox`.
+//! system's values (what the last sync wrote and the system no longer gives
+//! is cleared; `--rename` also follows a device's new name). Nothing is ever
+//! deleted: hosts whose device is gone are listed as `no_longer_in_netbox`.
+//!
+//! `preview` prints a `digest` of what it would write; `apply
+//! --expect-digest <digest>` writes nothing when the system now answers
+//! otherwise (#360), so a scheduled apply writes only what was reviewed.
 //!
 //! Stdout is one JSON document (`format` 1); a summary and every problem go
 //! to stderr.
@@ -16,9 +21,9 @@
 use std::path::{Path, PathBuf};
 
 use enodix_core::app_state::resolved_path;
-use enodix_core::credentials::Secrets;
+use enodix_core::credentials::{LoginPlaces, Secrets};
 use enodix_core::import::netbox::{
-    visible, Flavor, NetBoxFilters, NetBoxPreview, NetBoxQuery, NetBoxSync,
+    visible, Flavor, NetBoxApply, NetBoxFilters, NetBoxPreview, NetBoxQuery, NetBoxSync,
 };
 use enodix_core::import::{ImportReport, PreviewOutcome};
 use enodix_core::job::script::ScriptTargets;
@@ -46,7 +51,7 @@ struct Options<'a> {
     filters: NetBoxFilters,
     folder: &'a str,
     ca_file: Option<PathBuf>,
-    update: bool,
+    apply: NetBoxApply,
 }
 
 pub fn run(args: &[String]) -> Result<(), Failure> {
@@ -68,7 +73,9 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
     }
     let token = {
         let store = open_store()?;
+        let places = LoginPlaces::in_data_folder(&crate::credentials::data_folder()?);
         Secrets::new(store.store(), &workspace)
+            .with_places(&places, &workspace)
             .get(options.secret)
             .map_err(|error| Failure::Error(error.to_string()))?
             .ok_or_else(|| {
@@ -89,7 +96,8 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
         .block_on(query.fetch(&token))
         .map_err(|error| Failure::Error(error.to_string()))?;
     drop(token);
-    let sync = NetBoxSync::from_devices(options.flavor, &devices, options.folder);
+    let sync = NetBoxSync::from_devices(options.flavor, &devices, options.folder)
+        .with_source(query.source());
     let name = options.flavor.name();
     eprintln!("{NAME}: {name} gave {} device(s)", devices.len());
 
@@ -107,12 +115,12 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
             })
         }
         Command::Apply => {
-            let gone = sync
+            let preview = sync
                 .preview(&workspace)
-                .map_err(|error| Failure::Error(error.to_string()))?
-                .no_longer_in_netbox;
+                .map_err(|error| Failure::Error(error.to_string()))?;
+            let gone = preview.no_longer_in_netbox;
             let report = sync
-                .run(&mut workspace, options.update)
+                .apply(&mut workspace, &options.apply)
                 .map_err(|error| Failure::Error(error.to_string()))?;
             for entry in &report.failed {
                 eprintln!(
@@ -147,6 +155,7 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
                 devices: devices.len(),
                 report: &report,
                 no_longer_in_netbox: &gone,
+                digest: &preview.digest,
             })
         }
     }
@@ -167,6 +176,8 @@ struct Applied<'a> {
     devices: usize,
     report: &'a ImportReport,
     no_longer_in_netbox: &'a [enodix_core::import::netbox::MissingHost],
+    /// The digest of the plan that was written.
+    digest: &'a str,
 }
 
 fn show(value: &impl Serialize) -> Result<(), Failure> {
@@ -185,6 +196,42 @@ fn summarise(preview: &NetBoxPreview) {
             PreviewOutcome::Exists { .. } => {
                 exists += 1;
                 synced += usize::from(host.synced);
+                if let Some(clears) = &host.clears_on_update {
+                    let mut what: Vec<String> = Vec::new();
+                    what.extend(clears.fields.iter().map(|key| key.replace('_', " ")));
+                    what.extend(
+                        clears
+                            .tags
+                            .iter()
+                            .map(|tag| format!("tag {}", visible(tag))),
+                    );
+                    what.extend(
+                        clears
+                            .custom
+                            .iter()
+                            .map(|key| format!("custom field {}", visible(key))),
+                    );
+                    eprintln!(
+                        "{NAME}: {}: apply --update would clear {} (the system no longer gives them)",
+                        visible(&host.name),
+                        what.join(", ")
+                    );
+                }
+                if let Some(rename) = &host.rename {
+                    match &rename.refused {
+                        None => eprintln!(
+                            "{NAME}: {} is renamed {} in the system, kept here (apply --update --rename follows it)",
+                            visible(&rename.from),
+                            visible(&rename.to)
+                        ),
+                        Some(reason) => eprintln!(
+                            "{NAME}: {} is renamed {} in the system, kept here: {}",
+                            visible(&rename.from),
+                            visible(&rename.to),
+                            visible(reason)
+                        ),
+                    }
+                }
             }
             PreviewOutcome::Skip { reason } => {
                 skip += 1;
@@ -208,6 +255,10 @@ fn summarise(preview: &NetBoxPreview) {
         "{NAME}: {create} to create, {exists} existing ({synced} of them from the system: apply --update would rewrite those), {skip} skipped, {fail} failing, {} no longer in the system (never deleted)",
         preview.no_longer_in_netbox.len()
     );
+    eprintln!(
+        "{NAME}: digest {} (apply --expect-digest writes only this)",
+        preview.digest
+    );
 }
 
 fn parse(args: &[String]) -> Result<Options<'_>, Failure> {
@@ -229,6 +280,8 @@ fn parse(args: &[String]) -> Result<Options<'_>, Failure> {
     let mut ca_file: Option<&str> = None;
     let mut flavor = Flavor::NetBox;
     let mut update = false;
+    let mut rename = false;
+    let mut expect_digest: Option<&str> = None;
     let mut filters = NetBoxFilters::default();
     let mut options_ended = false;
     while let Some(arg) = args.next() {
@@ -270,8 +323,30 @@ fn parse(args: &[String]) -> Result<Options<'_>, Failure> {
                 }
                 update = true;
             }
+            "--rename" => {
+                flag(attached)?;
+                if command == Command::Preview {
+                    return Err(Failure::Usage(
+                        "--rename belongs to apply --update: a preview writes nothing".into(),
+                    ));
+                }
+                rename = true;
+            }
+            "--expect-digest" => {
+                if command == Command::Preview {
+                    return Err(Failure::Usage(
+                        "--expect-digest belongs to apply: a preview prints the digest".into(),
+                    ));
+                }
+                set_once(&mut expect_digest, option, value()?)?;
+            }
             _ => return Err(unknown_option(arg)),
         }
+    }
+    if rename && !update {
+        return Err(Failure::Usage(
+            "--rename needs --update: only an update rewrites existing hosts".into(),
+        ));
     }
     Ok(Options {
         command,
@@ -282,7 +357,11 @@ fn parse(args: &[String]) -> Result<Options<'_>, Failure> {
         filters,
         folder: folder.unwrap_or("").trim_matches(['/', '\\']),
         ca_file: ca_file.map(PathBuf::from),
-        update,
+        apply: NetBoxApply {
+            update,
+            rename,
+            expect_digest: expect_digest.map(str::to_string),
+        },
     })
 }
 

@@ -67,6 +67,7 @@ beforeEach(() => {
         markerRemoved: false,
         unencodable: "",
         unencodableShown: "",
+        guarded: [],
       })),
       confirm: true,
       environment: "production",
@@ -94,11 +95,21 @@ function pastingWindow() {
   }[] = [];
   const failures: unknown[] = [];
   let withdrawn = 0;
-  const lines: { session: number; lines: string[]; token: string }[] = [];
+  const lines: {
+    session: number;
+    lines: string[];
+    token: string;
+    mappedKey?: true;
+  }[] = [];
   const terminal = (session: number): MemberTerminal => ({
     sessionId: () => session,
-    pasteLines: async (sent, _delay, token) =>
-      void lines.push({ session, lines: sent, token }),
+    pasteLines: async (sent, _delay, token, _group, mappedKey) =>
+      void lines.push({
+        session,
+        lines: sent,
+        token,
+        ...(mappedKey ? { mappedKey: true as const } : {}),
+      }),
   });
   const hooks: GroupPasteHooks = {
     terminals: { 1: terminal(11), 2: terminal(12) },
@@ -245,6 +256,7 @@ describe("a group paste", () => {
         markerRemoved: false,
         unencodable: "",
         unencodableShown: "",
+        guarded: [],
       })),
       confirm: true,
       environment: "production",
@@ -283,6 +295,7 @@ describe("a group paste", () => {
           markerRemoved: false,
           unencodable: "",
           unencodableShown: "",
+          guarded: [],
         })),
         confirm: true,
         environment: "production",
@@ -315,6 +328,7 @@ describe("a group paste", () => {
           markerRemoved: false,
           unencodable: index === 1 ? "200b" : "",
           unencodableShown: index === 1 ? "U+200B" : "",
+          guarded: [],
         })),
         confirm: false,
         environment: null,
@@ -376,6 +390,59 @@ describe("a group paste", () => {
   });
 });
 
+describe("a mapped key's line in the group (#374, #375, #376)", () => {
+  test("is planned once for every member with its key, for the core to find it", async () => {
+    const { paste, questions } = pastingWindow();
+    paste.groupChanged(revision);
+    const handed = paste.paste(1, "show clock\n", "F5");
+    await settle();
+    expect(
+      shell.called("paste_plan_group").map((call) => call.args.key),
+    ).toEqual(["F5"]);
+    expect(questions).toHaveLength(1);
+    questions[0].answer(true);
+    // Handed on, with the token its parts go out with; the tab pasted in
+    // is a member, so its own part comes too.
+    expect(await handed).toEqual({ token: `token-${revision}`, own: true });
+    expect(shell.called("group_paste_send")).toHaveLength(1);
+  });
+
+  test("says when it was not handed on: cancelled (#376)", async () => {
+    const { paste, questions } = pastingWindow();
+    paste.groupChanged(revision);
+    const handed = paste.paste(1, "show clock\n", "F5");
+    await settle();
+    questions[0].answer(false);
+    expect(await handed).toBeNull();
+    expect(shell.called("group_paste_send")).toEqual([]);
+  });
+
+  test("each member's lines go unbracketed when the core says it is a mapped key's", async () => {
+    const { lines } = pastingWindow();
+    await settle();
+    await shell.emit("group-paste-lines", {
+      tab: 1,
+      session: 11,
+      lines: ["show clock\n"],
+      lineDelayMs: 0,
+      token: "t",
+      mappedKey: true,
+    });
+    await shell.emit("group-paste-lines", {
+      tab: 2,
+      session: 12,
+      lines: ["show run\n"],
+      lineDelayMs: 0,
+      token: "u",
+    });
+    await settle();
+    expect(lines).toEqual([
+      { session: 11, lines: ["show clock\n"], token: "t", mappedKey: true },
+      { session: 12, lines: ["show run\n"], token: "u" },
+    ]);
+  });
+});
+
 describe("a paste to the sessions shown (the command window, #119)", () => {
   const SHOWN = [
     { tab: 1, session: 11, name: "edge-1", safety: SAFE },
@@ -397,6 +464,7 @@ describe("a paste to the sessions shown (the command window, #119)", () => {
           markerRemoved: false,
           unencodable: "",
           unencodableShown: "",
+          guarded: [],
         })),
         confirm: ask,
         environment: ask ? "production" : null,
@@ -527,6 +595,7 @@ describe("a paste to the sessions shown (the command window, #119)", () => {
           markerRemoved: false,
           unencodable: "€",
           unencodableShown: "€ (U+20AC)",
+          guarded: [],
         },
         {
           lines: ["x\n"],
@@ -537,6 +606,7 @@ describe("a paste to the sessions shown (the command window, #119)", () => {
           markerRemoved: false,
           unencodable: "",
           unencodableShown: "",
+          guarded: [],
         },
       ],
       confirm: false,

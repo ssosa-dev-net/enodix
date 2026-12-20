@@ -26,6 +26,11 @@ pub struct KeptPlan {
     pub workspace: Option<String>,
     pub target: JobTarget,
     pub plan: JobPlan,
+    /// [`crate::session::SessionManager::logins_generation`] read before
+    /// the plan was worked out: its job's
+    /// [`JobOptions::logins_as_of`](super::JobOptions::logins_as_of)
+    /// (#96).
+    pub logins_as_of: Option<u64>,
 }
 
 /// Why a kept plan may not start.
@@ -39,6 +44,24 @@ pub enum PlanRefused {
     /// The plan has production hosts the start did not say were confirmed.
     #[error("{}", not_confirmed(.0))]
     ProductionNotConfirmed(Vec<String>),
+    /// The plan sends a line that runs a command the command guard asks
+    /// about (#120), and the start did not say it was confirmed.
+    #[error("this job sends a command that can take a device down, and it was not confirmed: confirm it in its pre-flight")]
+    GuardedNotConfirmed,
+    /// The plan was dropped, with the logins it held, when the vault was
+    /// locked (#96).
+    #[error("the vault was locked, and this pre-flight's logins with it: plan the job again")]
+    VaultLocked,
+}
+
+/// What the start says about the lines the command guard asks about
+/// (#120, [`super::JobPlan::guard_asks`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardAnswer {
+    /// The user confirmed them in the plan's pre-flight.
+    pub confirmed: bool,
+    /// The user's preference: they ask outside production too.
+    pub outside_production: bool,
 }
 
 /// "the production host r1 was not confirmed for this job: …".
@@ -59,6 +82,11 @@ fn not_confirmed(names: &[String]) -> String {
 pub struct KeptPlans {
     last: u64,
     plans: VecDeque<(PlanId, KeptPlan)>,
+    /// The plans dropped when the vault was locked, at most
+    /// [`MAX_KEPT_PLANS`]: their start says why.
+    locked: VecDeque<PlanId>,
+    /// How many times the vault was locked ([`Self::forget_for_lock`]).
+    locks: u64,
 }
 
 impl KeptPlans {
@@ -78,6 +106,24 @@ impl KeptPlans {
         id
     }
 
+    /// How many times the plans were dropped for a lock so far: read it
+    /// before working a plan out, and give it to [`Self::keep_as_of`].
+    pub fn locks(&self) -> u64 {
+        self.locks
+    }
+
+    /// [`Self::keep`], refused with [`PlanRefused::VaultLocked`] (and
+    /// `plan`'s logins wiped) if the vault was locked since `as_of`
+    /// ([`Self::locks`], read before `plan` was worked out): a plan worked
+    /// out just before a lock is not kept after it (#96).
+    pub fn keep_as_of(&mut self, mut plan: KeptPlan, as_of: u64) -> Result<PlanId, PlanRefused> {
+        if as_of != self.locks {
+            plan.plan.forget_logins();
+            return Err(PlanRefused::VaultLocked);
+        }
+        Ok(self.keep(plan))
+    }
+
     /// The plan kept under `id`, if it is.
     pub fn get(&self, id: PlanId) -> Option<&KeptPlan> {
         self.plans
@@ -88,11 +134,23 @@ impl KeptPlans {
 
     /// The plan kept under `id`, if it may start: every production host
     /// it runs must be among `confirmed` (the production hosts its
-    /// pre-flight's user confirmed). Refused if it is not kept, or names
-    /// the production hosts not confirmed. Keeps it: [`Self::forget`] it
-    /// once its job has started.
-    pub fn ready(&self, id: PlanId, confirmed: &[HostId]) -> Result<&KeptPlan, PlanRefused> {
-        let kept = self.get(id).ok_or(PlanRefused::Gone)?;
+    /// pre-flight's user confirmed), and its lines the command guard asks
+    /// about must be confirmed (`guard`, #120). Refused if it is not kept,
+    /// or names the production hosts not confirmed. Keeps it:
+    /// [`Self::forget`] it once its job has started.
+    pub fn ready(
+        &self,
+        id: PlanId,
+        confirmed: &[HostId],
+        guard: GuardAnswer,
+    ) -> Result<&KeptPlan, PlanRefused> {
+        let kept = self.get(id).ok_or_else(|| {
+            if self.locked.contains(&id) {
+                PlanRefused::VaultLocked
+            } else {
+                PlanRefused::Gone
+            }
+        })?;
         let unconfirmed: Vec<String> = kept
             .plan
             .production
@@ -106,11 +164,13 @@ impl KeptPlans {
                     .map_or_else(|| host.as_str().to_string(), |planned| planned.name.clone())
             })
             .collect();
-        if unconfirmed.is_empty() {
-            Ok(kept)
-        } else {
-            Err(PlanRefused::ProductionNotConfirmed(unconfirmed))
+        if !unconfirmed.is_empty() {
+            return Err(PlanRefused::ProductionNotConfirmed(unconfirmed));
         }
+        if !guard.confirmed && kept.plan.guard_asks(guard.outside_production) {
+            return Err(PlanRefused::GuardedNotConfirmed);
+        }
+        Ok(kept)
     }
 
     /// Forgets the plan kept under `id` (its job started, or its tab
@@ -124,6 +184,21 @@ impl KeptPlans {
     /// Forgets every plan (another workspace was opened).
     pub fn clear(&mut self) {
         self.plans.clear();
+    }
+
+    /// Forgets every plan and the logins they hold, wiped (#96: the vault
+    /// was locked): starting one is refused with
+    /// [`PlanRefused::VaultLocked`]. Returns how many there were.
+    pub fn forget_for_lock(&mut self) -> usize {
+        self.locks += 1;
+        let dropped = self.plans.len();
+        for (id, _) in self.plans.drain(..) {
+            self.locked.push_back(id);
+        }
+        while self.locked.len() > MAX_KEPT_PLANS {
+            self.locked.pop_front();
+        }
+        dropped
     }
 
     /// How many plans are kept.

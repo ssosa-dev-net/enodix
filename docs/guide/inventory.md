@@ -99,17 +99,26 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 
 | Key | Values | Default |
 | --- | --- | --- |
-| `protocol` | `ssh`, `telnet` or `serial`: what a plain **Connect** uses | `ssh` |
+| `protocol` | `ssh`, `telnet`, `raw` or `serial`: what a plain **Connect** uses. `raw` is a TCP connection that carries bytes as they are, with no negotiation and no login answers (see [Sessions](sessions.md#raw-tcp-and-line-options)); it has no default port | `ssh` |
 | `port` | 1 to 65535 | the protocol's own port |
 | `credential_profile` | The name of a profile in the **Credentials** view. Never a secret. | none: the login is asked at each connection |
 | `jump_host` | The id of another host (see [Jump hosts](#jump-hosts)) | none: direct |
+| `proxy` | `socks5://host:port`, `http://host:port`, or `off`: the proxy this computer reaches the host (or its first jump host) through; never with a login in it (see [Proxies](sessions.md#proxies)) | none: direct |
+| `proxy_login` | The name of a secret in the **Credentials** view holding the proxy's login as `username:password`. Never the login itself | none: no login |
+| `proxy_command` | A program and its arguments that carry the first connection over their input and output, with `%h`, `%p` and `%r` for the host, port and user (`ssh -W %h:%p bastion`); never run in a shell, and only once you approve it on this computer. Not with `proxy` in the same file (see [Proxy commands](sessions.md#proxy-commands)) | none |
 | `legacy_crypto` | `true` or `false`: allow the old algorithms an old device may need (see [legacy-crypto.md](legacy-crypto.md)) | `false` |
 | `agent_forwarding` | `true` or `false`: let the device use your SSH agent (see [Agent forwarding](sessions.md#agent-forwarding)) | `false` |
+| `answer_login` | `true` or `false`: telnet and serial sessions answer the device's own username and password questions from the credential profile, once each (see [Sessions](sessions.md)) | `false` |
+| `enter_enable` | `true` or `false`: after a login `answer_login` answered, telnet and serial sessions send the platform's privilege command at the first user-mode prompt and answer its password question with the profile's enable secret, once (see [Sessions](sessions.md)) | `false` |
 | `connect_timeout` | Seconds to wait for the device, 1 to 3600 | 15 |
 | `keepalive` | Seconds of silence from the device before an SSH session asks whether the link still answers, 1 to 86400, or `off` for none (a link that goes silent is then never noticed). Telnet checks its link by itself | one per `connect_timeout` |
+| `enter_sends` | `crlf` or `cr`: what Enter sends over telnet and raw TCP (see [Sessions](sessions.md#raw-tcp-and-line-options)) | `crlf` for telnet, `cr` for raw |
+| `local_echo` | `auto`, `on` or `off`: whether telnet and raw sessions show typed input themselves; `auto` echoes over telnet until the device offers to, and never over raw | `auto` |
+| `telnet_tls` | `true` or `false`: telnet runs inside TLS 1.2 or newer, as console servers offer it; the default port is then 992 (see [Sessions](sessions.md#telnet-over-tls)) | `false` |
+| `tls_ca_file` | A PEM file of the certificate authorities that sign the devices' certificates, for telnet over TLS: only they are trusted then, instead of this computer's, once you approve the file on this computer (asked again when it changes). Relative to the workspace folder, and staying in it, unless a full path; never on a network share | none: the system's authorities |
 | `keepalive_max` | How many keepalives in a row may go unanswered before the session is lost, 1 to 100 | 2 |
 | `anti_idle` | Seconds without you typing or pasting after which the session sends the device something, so that one that logs you out after a while without input does not: 1 to 86400, or `off` (`false` also reads as off). SSH and telnet only: a serial line ignores it. Jobs and config backups never send it. Without `anti_idle_send` it sends nothing the device shows (an SSH request that asks for no answer, a telnet NOP) | `off` |
-| `anti_idle_send` | Text typed into the device at each `anti_idle` interval, exactly as if you typed it (`"\r"` presses Enter, so it runs whatever is on the command line: choose something harmless, such as a space). It is never sent to a session in the multi-send group or while a snippet's steps run. At most 256 bytes | nothing |
+| `anti_idle_send` | Text typed into the device at each `anti_idle` interval, exactly as if you typed it (`"\r"` presses Enter, so it runs whatever is on the command line: choose something harmless, such as a space). A workspace is written by others too, so a session types it only once you approve that exact text on this computer: a card asks before the session connects (**Always send** keeps it, **Send in this tab** holds for the tab, **Do not send** sends only a keepalive the device does not show), and a changed text asks again. A text with a line break or any other control character (NUL included; a space is fine) is never kept: it asks in each tab. A text that runs a guarded command, also behind control characters such as Ctrl-U or backspace, (see [Commands that take a device down](sessions.md#commands-that-take-a-device-down)) is never sent. It is never sent to a session in the multi-send group or while a snippet's steps run. At most 256 bytes | nothing |
 | `logging` | `true` or `false`: save a text log of each session on this computer | `true` |
 | `verify_uploads` | `on` or `off`, or `true` or `false` (`yes` and `no` are not read here): after an upload, run the platform's checksum command on the device and compare its answer with the file's checksum (see [Files](files.md)) | `on` |
 | `encoding` | How the device's bytes stand for characters: `utf-8`, `iso-8859-1`, `windows-1252` or `cp437`. The terminal and the session log always show UTF-8. A paste with a character the encoding cannot hold is not sent (it would go out as `?`, the help key); the terminal says which characters | `utf-8` |
@@ -117,6 +126,11 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | `log_timestamps` | `true` or `false`: write the local time before each line of the session log | `false` |
 | `log_time_zone` | The zone of those times: `local` (as is), `offset` (local time with its offset from UTC, `+02:00`) or `utc` (`Z`). The start and end times of the log's header and footer always carry their zone | `local` |
 | `log_header` | `true` or `false`: start each session log with who, where and when, and end it with when and why (see Session logs in [Sessions](sessions.md)) | `true` |
+| `log_rotate_daily` | `true` or `false`: a session that runs past midnight (in the zone of `log_time_zone`) goes on in a new log file | `true` |
+| `log_max_size` | The size in MiB at which a log file is followed by a new one, never cut inside a line, 0 to 10240; 0 never starts one for its size | `100` |
+| `log_keep_days` | When a session log starts, files in the host's log folder last written more than this many days ago are deleted, but only files the log file name can have produced (text and raw logs), 0 to 36500; 0 keeps all | `0` |
+| `log_raw` | `true` or `false`: also write what the device sent, byte for byte, to a `.raw` file beside the text log | `false` |
+| `log_actions` | `true` or `false`: write a line into the session log when snippet steps run in the session and when a paste you confirmed goes out (see Session logs in [Sessions](sessions.md)) | `true` |
 | `backup_on_login` | `true` or `false`: save the configuration to the config history when an SSH session connects | `false` |
 | `environment` | `production`, `staging` or `lab` | none |
 | `backup_keep_versions` | How many versions of the configuration the config history keeps, 0 to 100000; 0 keeps all | `0` |
@@ -166,6 +180,7 @@ forwards:
   gui: L 8443:10.0.0.1:443 # this computer's port 8443 to 10.0.0.1:443, from the device
   proxy: D 1080 # a SOCKS5 proxy on port 1080, through the device
   netconf: L [::1]:8830:localhost:830 # on IPv6's loopback address
+  files: R 8080:80 # the device's port 8080 to this computer's port 80
 ```
 
 `L [address:]port:host:port` is a local forward and `D [address:]port` a
@@ -173,7 +188,12 @@ dynamic one (SOCKS5). A forward listens on this computer only: on `127.0.0.1`
 without an address, or on `localhost`, `127.0.0.1` or `[::1]` if one is
 written. Any other address, `*` included, is a problem of the file: a
 workspace is shared, and must not open your computer's ports to the network.
-Port `0`
+`R [address:]port:[host:]port` is a remote forward: the device listens on
+the first address and port (its loopback address without one; `*` for every
+address), and each connection it takes there reaches the host and port as
+this computer reaches them (this computer, `127.0.0.1`, without a host).
+Remote forwards ask you on this computer before they open (see
+[Port forwards](sessions.md#port-forwards)). Port `0`
 takes any free port. Forwards merge by name down the folders, as web links do;
 `name: "off"` drops one set further up. The settings panel lists the ones that
 apply and where each comes from; they are edited in the files.
@@ -184,7 +204,7 @@ Keys that enodix does not know are kept as they are when the app saves a host, s
 
 ## Folders and inheritance
 
-A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `legacy_crypto`, `agent_forwarding`, `connect_timeout`, `keepalive`, `keepalive_max`, `anti_idle`, `anti_idle_send`, `logging`, `verify_uploads`, `auto_reconnect`, `log_timestamps`, `log_time_zone`, `log_header`, `backup_on_login`, `backup_keep_versions`, `backup_keep_days`, `environment`, `paste_line_delay`, `paste_wait_prompt`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
+A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `proxy`, `proxy_login`, `proxy_command`, `legacy_crypto`, `agent_forwarding`, `answer_login`, `enter_enable`, `connect_timeout`, `keepalive`, `keepalive_max`, `anti_idle`, `anti_idle_send`, `logging`, `verify_uploads`, `auto_reconnect`, `log_timestamps`, `log_time_zone`, `log_header`, `log_actions`, `log_rotate_daily`, `log_max_size`, `log_keep_days`, `log_raw`, `backup_on_login`, `backup_keep_versions`, `backup_keep_days`, `environment`, `paste_line_delay`, `paste_wait_prompt`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
 
 ```yaml
 # Europe/_folder.yaml
@@ -317,7 +337,7 @@ eos:
   disable_paging: terminal pager 0
 ```
 
-The optional keys are `other_names`, `disable_paging`, `privilege_command`, `privilege_prompt`, `show_config`, `ignored_lines`, `error_patterns`, `pager_pattern`, `quiet_timeout`, `command_timeout`, `checksum_command`, `checksum_algorithm` and `file_folder`. `checksum_command` is run on the device after an upload to check it, with `{path}` where the file goes, and `checksum_algorithm` (`md5`, the default, or `sha256`) says which checksum it prints (see [Files](files.md)). `pager_pattern` matches the whole last line of a pager waiting for a key (`--More--`): jobs answer it with a space and keep nothing of it. `quiet_timeout` and `command_timeout` are whole seconds (1 to 86400): how long a host may stay quiet without its prompt (60 unless set) and how long one command may take (1800 unless set), unless the job sets its own. The **Platform definitions** button at the top of the Hosts view lists everything that applies, with the reason for any definition that cannot be used.
+The optional keys are `other_names`, `disable_paging`, `privilege_command`, `privilege_prompt`, `show_config`, `ignored_lines`, `error_patterns`, `pager_pattern`, `quiet_timeout`, `command_timeout`, `checksum_command`, `checksum_algorithm`, `file_folder`, `guarded_commands`, `username_prompt`, `password_prompt`, `logout_command` and `secret_patterns`. `secret_patterns` is a regular expression for secrets the built-in masking rules do not know (see [Mask secrets](config-backups.md#mask-secrets)): on every line of a configuration that leaves the app masked, the text of its first group in brackets, or the whole match if it has none, becomes `<masked>` (`auth-token (\S+)`); it only adds to the built-in rules. `guarded_commands` adds commands that ask before a paste, a snippet or the command window sends them on that platform's hosts (a list, or text with the commands separated by commas): each is words, and a word may give its shortest form with the rest in brackets, so `sys[tem] res[et]` also matches `sys res`, and a word in angle brackets stands for any one word (`no rou[ter] bgp <asn>`), but not as its first. It only adds: the commands the app always guards (see [commands that take a device down](sessions.md#commands-that-take-a-device-down)) are not part of the definition, and `guarded_commands: ''` on a built-in platform clears only what the workspace added. A definition from the workspace that adds commands is approved again like any other change. `username_prompt` and `password_prompt` match the whole last line of a telnet or serial login's questions, answered from the credential profile when the host's `answer_login` is on (`Username:`/`login:`/`User:` and `Password:` unless set). `logout_command` is the line a job sends at the end of a host it reached on a serial console, since closing the port does not log out (see [Jobs](jobs.md#serial-consoles)); unset, the built-in `ios`, `eos` and `nxos` use `exit` (a default in the app, not part of the definition), and `logout_command: ''` clears that; without one the console is left logged in, and the job says so. `checksum_command` is run on the device after an upload to check it, with `{path}` where the file goes, and `checksum_algorithm` (`md5`, the default, or `sha256`) says which checksum it prints (see [Files](files.md)). `pager_pattern` matches the whole last line of a pager waiting for a key (`--More--`): jobs answer it with a space and keep nothing of it. `quiet_timeout` and `command_timeout` are whole seconds (1 to 86400): how long a host may stay quiet without its prompt (60 unless set) and how long one command may take (1800 unless set), unless the job sets its own. The **Platform definitions** button at the top of the Hosts view lists everything that applies, with the reason for any definition that cannot be used.
 
 A `file_folder` must be a path SCP can take, even on a device that offers SFTP, because the same definition is used for devices with SCP only: letters and digits (A-Z, a-z, 0-9), spaces and `` . _ : / - # $ ( ) * + , ; = ? @ [ ] ` { } ~ ``, not starting with `-`. A folder with any other character, a letter outside ASCII included, makes the definition unusable, and the reason names the character. A definition that changes a built-in one is unusable as a whole: the hosts on that platform get neither the built-in definition nor your change (a config backup included), and a job says that the definition is refused, with the reason, when it skips them. The folder is checked without the spaces around it, as a job uses it (see [Files on a device](files.md#a-device-with-scp-only)).
 
@@ -375,7 +395,7 @@ See [sessions.md](sessions.md) and [multi-send.md](multi-send.md) for how this p
 
 ### Selecting several hosts
 
-Click a host, then **Ctrl+click** (or **Cmd+click**) to add or remove hosts, or **Shift+click** to select a range. Right-click the selection for jobs on exactly those hosts: **Run snippet…**, **Run script…**, **Send file…**, **Back up configs** and **Fill in from devices…**. **Escape** ends the selection. Dragging a host moves only that host and ends the selection.
+Click a host, then **Ctrl+click** (or **Cmd+click**) to add or remove hosts, or **Shift+click** to select a range. Right-click the selection for jobs on exactly those hosts: **Run snippet…**, **Run script…**, **Send file…**, **Fetch file…**, **Back up configs** and **Fill in from devices…**. **Escape** ends the selection. Dragging a host moves only that host and ends the selection.
 
 The same menu acts on the hosts themselves:
 
@@ -392,7 +412,7 @@ Everything in a host file can be changed in the app, and the app writes the YAML
 
 - **New host…** and **New folder…** are in the **+** menu at the top of the view and in the tree's context menu. They create in the selected folder.
 - Select a host to see its details sheet; **Edit host** (**Ctrl+Shift+E**) opens an editor in a tab with room for every field: Device, Location, Connection, Tags, Custom fields and Description.
-- Right-click a host or folder for **Rename…**, **Move to…** and **Delete…**, or drag it onto another folder. Names cannot start with `.` or `_`, or contain characters that file names cannot hold.
+- Right-click a host or folder for **Rename…**, **Move to…** and **Delete…**, or drag it onto another folder. Names cannot start with `.` or `_`, contain characters that file names cannot hold, or be longer than 245 bytes (245 plain letters, fewer with accents or in other scripts); every import checks its host and folder names the same way.
 
 ## Edit files by hand, and keep them in git
 
@@ -457,12 +477,12 @@ A **Username** column proposes credential profiles, one per distinct username. O
 - `hostname` becomes the address, `port` the port, `platform` the platform.
 - Values a host does not set come from its groups, then from the defaults.
 - Every group a host belongs to becomes a tag, and every `data` entry a custom field.
-- `connection_options` give the port (the `port` of a Netmiko, Paramiko or Scrapli entry, not NETCONF's or NAPALM's, whose port is that of the device's API; a level's own `port` first, and the host's own entries before its groups') and an SSH or Telnet transport (a Netmiko `device_type` ending in `_telnet`, or an `extras.transport`); the rest of them is not imported.
+- `connection_options` give the port (the `port` of a Netmiko, Paramiko or Scrapli entry, not NETCONF's or NAPALM's, whose port is that of the device's API; a level's own `port` first, and the host's own entries before its groups') and an SSH or Telnet transport (a Netmiko `device_type` ending in `_telnet`, or an `extras.transport`); the rest of them is not imported. When the plugins of a host disagree (a NAPALM `transport: telnet` beside a Netmiko `device_type: cisco_ios`, which is SSH), the first one that names a transport still gives it, and the preview and report say so for that host.
 - Passwords and other secrets and usernames (these belong in a credential profile) are not imported. The preview lists what was left out.
 
 **Keep groups as folders** puts each host in the folder of one of its groups, below the folders of that group's parents (the first parent of each), inside the folder you import into. You choose whether the **first** or the **last** group a host names makes its folder; a host with no group stays in the folder you import into. A folder the import creates gets its group's own `port` and `platform` in its `_folder.yaml`, once, and its hosts no longer repeat them (a host whose groups give it another value keeps that value). Folders are found ignoring letter case, as the file system does: a folder that exists already (or that another group of another spelling makes) is used under its own spelling and never changed, so its hosts keep their values. Groups are still tags.
 
-**Ansible inventories** are read on the same path: choose **Ansible inventory** and one file, YAML (`all`, `hosts`, `vars`, `children`) or INI (`[group]`, `[group:vars]`, `[group:children]`). A host's name is its address unless `ansible_host` says another; `ansible_port` is the port, `ansible_network_os` the platform, `ansible_connection` (also in its `ansible.netcommon.` form) an SSH or Telnet transport when it names one, and `ansible_user` a username (not imported). Every other variable becomes a custom field, and `all`'s variables apply to every host. A numeric or single-letter range in a host name (`web[01:03]`) is written out. Ansible's own order between group variables is not reproduced: a host's variables win, then its groups' in the order it lists them. Vault-encrypted values (`!vault`) are never decrypted and never kept: they are removed and listed like passwords. A file of more than 200,000 hosts is refused; a file that is not valid YAML gives its YAML error. A host listed in two groups with different values keeps the first. **Not verified against a real Ansible inventory:** the mapping was tested with made-up files.
+**Ansible inventories** are read on the same path: choose **Ansible inventory** and one file, YAML (`all`, `hosts`, `vars`, `children`) or INI (`[group]`, `[group:vars]`, `[group:children]`). A host's name is its address unless `ansible_host` says another; `ansible_port` is the port, `ansible_network_os` the platform, `ansible_connection` (also in its `ansible.netcommon.` form) an SSH or Telnet transport when it names one, and `ansible_user` a username (not imported). Every other variable becomes a custom field, and `all`'s variables apply to every host. A numeric or single-letter range in a host name (`web[01:03]`) is written out. Ansible's own order between group variables is not reproduced: a host's variables win, then its groups' in the order it lists them. Vault-encrypted values (`!vault`) are never decrypted and never kept: they are removed and listed like passwords. A file of more than 200,000 hosts is refused; a file that is not valid YAML gives its YAML error (a file is read as INI only when no line of it is YAML's: a `key:`, a `- item`, or a `[a, b]` list), and a file that is a list of hosts rather than a mapping of groups is refused. A host listed in two groups with different values keeps the first. **Not verified against a real Ansible inventory:** the mapping was tested with made-up files.
 
 As with CSV, you see a preview first, and existing hosts are replaced only if you tick them.
 
@@ -505,7 +525,7 @@ As with the other imports, you see a preview first, and existing hosts are repla
 **Import from MobaXterm…** reads a `.mxtsessions` export (**Sessions, Export**) or the `[Bookmarks]` sections of `MobaXterm.ini`.
 
 - Folders become folders, below the folder you import into. A session becomes a host named after it.
-- **SSH**, **Telnet** and **Serial** sessions are imported: host, port, username, the terminal type when there is an equivalent, and the comment as the description. A serial session gives its port (the description MobaXterm saves after it is left out) and speed; its data bits, parity, stop bits and flow control are listed as left out. Every other kind (RDP, VNC, SFTP, FTP, a shell, a browser, ...) is listed as not supported.
+- **SSH**, **Telnet** and **Serial** sessions are imported: host, port, username, the terminal type when there is an equivalent, and the comment as the description. A serial session gives its port (the description MobaXterm saves after it is left out) and speed; one saved with only a description, such as `(USB Serial Port)` for a device that was unplugged, names no port and is skipped, as is one whose port the app refuses; its data bits, parity, stop bits and flow control are listed as left out. Every other kind (RDP, VNC, SFTP, FTP, a shell, a browser, ...) is listed as not supported.
 - An **SSH gateway** becomes the **jump host** when exactly one SSH session of the same file has the gateway's host, port and username (any username, when the gateway names none). Otherwise (no such session, several, the session itself, or several gateways) it is listed so that you set the Jump host yourself.
 - The **username** of each session proposes a credential profile, as in the CSV and SecureCRT imports. A `<default>` username is none. A **private key file** is listed, not imported: choose it when you set up the credential profile.
 - **Passwords are never read.** Only the `[Bookmarks]` sections are read; MobaXterm's `[Passwords]` and other sections are skipped unseen, and the preview says so.
@@ -520,19 +540,17 @@ As with the other imports, you see a preview first, and existing hosts are repla
 
 **Import from PuTTY or KiTTY…** reads the saved sessions of:
 
-- a **`.reg` export** of PuTTY's `HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions` key (from `regedit`, **Export**);
-- PuTTY's own **registry**, with the **Registry** button (Windows only);
-- the **`~/.putty/sessions`** folder of PuTTY on Linux (newer versions use **`~/.config/putty/sessions`** when it exists), or KiTTY's **`Sessions`** folder (its subfolders become folders; PuTTY has none). A single session file works too.
+- a **`.reg` export** of PuTTY's `HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions` key, or of KiTTY's `HKEY_CURRENT_USER\Software\9bis.com\KiTTY\Sessions` (from `regedit`, **Export**);
+- the **registry** itself, with the **Registry** button (Windows only): PuTTY's sessions, then KiTTY's when it is not portable. Host names and usernames with letters outside English come out as written;
+- the **`~/.putty/sessions`** folder of PuTTY on Linux (newer versions use **`~/.config/putty/sessions`** when it exists), or KiTTY's **`Sessions`** folder (its subfolders become folders; PuTTY has none). A single session file works too. A folder is read up to 64 MiB of session files and 200,000 entries in all; past that it is refused, so choosing a wrong folder (your home, a drive) stops at once.
 
-Each **SSH**, **Telnet** or **Serial** session becomes a host named after it: host name (a `user@host` gives the username too), port, username, terminal type, the Backspace key (**Backspace sends**) and, for a serial session, its line, speed, data bits, parity, stop bits and flow control (XON/XOFF and RTS/CTS; DSR/DTR and one and a half stop bits are listed as left out). `Default Settings` is PuTTY's template, not a session, and is skipped. **Raw** and **Rlogin** sessions are listed as not supported.
+Each **SSH**, **Telnet**, **Raw** or **Serial** session becomes a host named after it: host name (a `user@host` gives the username too), port, username, terminal type, the Backspace key (**Backspace sends**) and, for a serial session, its line, speed, data bits, parity, stop bits and flow control (XON/XOFF and RTS/CTS; DSR/DTR and one and a half stop bits are listed as left out). `Default Settings` is PuTTY's template, not a session, and is skipped. **Rlogin** sessions are listed as not supported.
 
 - **Legacy crypto** is turned on only when the cipher list puts DES or Arcfour, or the key exchange list puts `dh-group1-sha1`, above PuTTY's `WARN` line. PuTTY's own default lists keep them below it, so an ordinary session leaves it alone, and the preview says why when it is turned on. The host key list is not read for it: PuTTY offers DSA above its `WARN` line by default. A device that PuTTY reaches with DSA, 3DES or SHA-1 needs Legacy crypto turned on by hand; the connection error says so.
-- The **username** of each session proposes a credential profile, as in the other imports. A **private key file** and a **proxy** are listed, not imported: choose the key (PuTTY's `.ppk` is read) when you set up the credential profile, and set up the proxy by hand.
+- The **username** of each session proposes a credential profile, as in the other imports. A **private key file** and a **proxy** are listed, not imported: choose the key (PuTTY's `.ppk` is read) when you set up the credential profile, and set up the proxy by hand. An **SSH proxy** that forwards the connection (PuTTY's "SSH to proxy and use port forwarding") is the host's **Jump host** when it names another SSH session of the import, by that session's name or by its host and port (and the proxy's username, when both give one); otherwise the preview says why it was not.
 - **Stored logins are never read.** A value named like a password, PuTTY's proxy password and KiTTY's stored password and `Autocommand` (it can type one) are dropped as the file is read.
 
 Numbers in a `.reg` export or in the registry are written as hexadecimal dwords (`0x16` is port 22); numbers in session files are decimal.
-
-KiTTY's own registry key (when it is not portable) is not read: export its `Sessions` folder instead. A proxy that goes through an SSH host is listed, not made the jump host.
 
 **Not verified against real PuTTY or KiTTY files.** The layout was taken from PuTTY's documentation and source and tested with made-up files of that shape. KiTTY's file format and the serial codes are the least certain. Check the preview with care, and report what a real file does differently.
 

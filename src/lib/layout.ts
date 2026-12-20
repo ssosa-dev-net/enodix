@@ -90,7 +90,7 @@ export type SavedTab =
       kind: "host";
       host: string;
       /** "own": the host's own protocol. */
-      protocol: "own" | "telnet" | "serial";
+      protocol: "own" | "telnet" | "raw" | "serial";
       name: string;
       /** The name the user gave the tab. */
       label?: string;

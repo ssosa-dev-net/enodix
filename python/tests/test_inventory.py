@@ -9,6 +9,7 @@ import subprocess
 import threading
 import unittest
 from pathlib import Path
+from typing import Any, List
 from unittest import mock
 
 from nornir import InitNornir
@@ -17,7 +18,7 @@ from nornir.core.inventory import Inventory
 
 import enodix
 from enodix import _cli
-from enodix.nornir import EnodixInventory
+from enodix.nornir import EnodixInventory, _logins
 
 from support import SCOPE, BridgeTest
 
@@ -194,11 +195,13 @@ class Logins(BridgeTest):
             f"[127.0.0.1]:{port} {self.server.device_key}\n", encoding="utf-8"
         )
         self.workspace.write("devices/new.yaml", "address: 192.0.2.44\n")
+        # Written before the first load: a host file added after it would be
+        # new to this computer, and its stored login withheld (#343).
+        self.workspace.write("devices/n.yaml", "address: 127.0.0.1\nplatform: ios\n")
         with self.assertLogs("enodix", "WARNING") as logged:
             inventory = self.load("devices/r-pass.yaml", "devices/new.yaml")
         trusted = inventory.hosts["devices/r-pass.yaml"]
         self.assertTrue(trusted["enodix"]["host_key_checked"])
-        self.workspace.write("devices/n.yaml", "address: 127.0.0.1\nplatform: ios\n")
         napalm_host = self.load("devices/n.yaml").hosts["devices/n.yaml"]
         for library, host in (("netmiko", trusted), ("napalm", napalm_host)):
             extras = host.get_connection_parameters(library).extras or {}
@@ -274,7 +277,7 @@ class Logins(BridgeTest):
         self.assertEqual(host["enodix"]["login"], "agent")
         self.assertEqual(
             login_extras(host, "netmiko"),
-            {"use_keys": True, "allow_agent": True},
+            {"allow_agent": True},
         )
 
     def test_a_host_without_a_profile_has_no_login(self) -> None:
@@ -291,19 +294,137 @@ class Logins(BridgeTest):
         self.assertIn("nowhere", message)
         self.assertIn("credentials=False", message)
 
-    def test_one_question_per_profile(self) -> None:
+    def test_one_run_checks_every_host_by_itself(self) -> None:
         self.workspace.write("devices/r-pass2.yaml", "address: 127.0.0.2\n")
-        with mock.patch("enodix.nornir.credentials", wraps=enodix.credentials) as asked:
+        with mock.patch("enodix._cli.subprocess.run", wraps=subprocess.run) as started:
             inventory = EnodixInventory(
                 str(self.workspace.root),
                 hosts=["devices/r-pass.yaml", "devices/r-pass2.yaml", "devices/r-key.yaml"],
                 allow_unchecked_host_keys=["devices/r-pass2.yaml"],
             ).load()
-        self.assertEqual(asked.call_count, 2)
+        asked = [call.args[0] for call in started.call_args_list if "credentials" in call.args[0]]
+        # One run of the binary, naming each host (#395): not one per profile.
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(
+            [part for part in asked[0] if part.startswith("devices/")],
+            ["devices/r-pass.yaml", "devices/r-pass2.yaml", "devices/r-key.yaml"],
+        )
         first, second, _ = inventory.hosts.values()
         password = self.server.profile("lab")["auth"]["password"]
         self.assertEqual(first.get_connection_parameters("netmiko").password, password)
         self.assertEqual(second.get_connection_parameters("netmiko").password, password)
+
+    def test_a_host_of_a_shared_profile_that_waits_stops_the_load(self) -> None:
+        # r-pass and r-pass2 share the profile lab, and both are seen here.
+        self.workspace.write("devices/r-pass2.yaml", "address: 127.0.0.2\n")
+        both = ["devices/r-pass.yaml", "devices/r-pass2.yaml"]
+        loaded = EnodixInventory(
+            str(self.workspace.root), hosts=both, allow_unchecked_host_keys=both
+        ).load()
+        self.assertEqual(len(loaded.hosts), 2)
+        # A pull moves r-pass2: it waits for a yes, and r-pass's answer is
+        # not handed to it (#395).
+        self.workspace.write("devices/r-pass2.yaml", "address: 203.0.113.9\n")
+        with self.assertRaises(enodix.LoginsRefused) as raised:
+            EnodixInventory(str(self.workspace.root), hosts=both).load()
+        self.assertEqual(list(raised.exception.refused), ["devices/r-pass2.yaml"])
+        reason = raised.exception.refused["devices/r-pass2.yaml"]
+        self.assertIn("203.0.113.9", reason)
+        self.assertIn("enodix-cli logins accept", reason)
+        message = str(raised.exception)
+        self.assertIn("devices/r-pass2.yaml", message)
+        self.assertNotIn("devices/r-pass.yaml:", message)
+        self.assertNotIn(self.server.profile("lab")["auth"]["password"], message)
+        # The same answers, host by host, without Nornir.
+        answers = enodix.host_credentials(self.workspace.root, both)
+        self.assertEqual(answers["devices/r-pass.yaml"]["login"]["username"], self.server.profile("lab")["username"])
+        self.assertIsNone(answers["devices/r-pass.yaml"]["refused"])
+        self.assertIsNone(answers["devices/r-pass2.yaml"]["login"])
+        self.assertEqual(answers["devices/r-pass2.yaml"]["refused"], reason)
+
+    def older_binary(self, store_fails_for: str = "") -> "mock._patch[Any]":
+        """The binary as one older than ``credentials --host`` answers (exit
+        2 for that form), the one-host form run for real; for the host
+        ``store_fails_for`` its store fails, as when the app says no."""
+        real = subprocess.run
+
+        def answer(command: List[str], *args: Any, **kwargs: Any) -> Any:
+            if "credentials" in command and any(part.startswith("--host") for part in command):
+                return subprocess.CompletedProcess(
+                    command, 2, b"", b'enodix-cli: unknown option "--host"\n'
+                )
+            if "credentials" in command and store_fails_for in command:
+                return subprocess.CompletedProcess(
+                    command,
+                    1,
+                    b"",
+                    b"enodix-cli: error: the credential store failed: the app refused to give it out\n",
+                )
+            return real(command, *args, **kwargs)
+
+        return mock.patch("enodix._cli.subprocess.run", side_effect=answer)
+
+    def asked_one_by_one(self, started: Any) -> List[str]:
+        return [
+            call.args[0][-1]
+            for call in started.call_args_list
+            if "credentials" in call.args[0] and not any(part.startswith("--host") for part in call.args[0])
+        ]
+
+    def test_an_older_binary_is_asked_host_by_host_each_checked(self) -> None:
+        self.workspace.write("devices/r-pass2.yaml", "address: 127.0.0.2\n")
+        both = ["devices/r-pass.yaml", "devices/r-pass2.yaml"]
+        enodix.host_credentials(self.workspace.root, both)
+        self.workspace.write("devices/r-pass2.yaml", "address: 203.0.113.9\n")
+        with self.older_binary() as started:
+            answers = enodix.host_credentials(
+                self.workspace.root, ["devices\\r-pass.yaml", "devices/r-pass2.yaml", "devices/r-missing.yaml"]
+            )
+        self.assertEqual(
+            self.asked_one_by_one(started), ["devices/r-pass.yaml", "devices/r-pass2.yaml", "devices/r-missing.yaml"]
+        )
+        # Keyed as the batched form keys them: "/" between folders.
+        self.assertEqual(list(answers), ["devices/r-pass.yaml", "devices/r-pass2.yaml", "devices/r-missing.yaml"])
+        self.assertEqual(answers["devices/r-pass.yaml"]["login"]["username"], self.server.profile("lab")["username"])
+        self.assertIsNone(answers["devices/r-pass2.yaml"]["login"])
+        self.assertIn("203.0.113.9", answers["devices/r-pass2.yaml"]["refused"])
+        self.assertIn("is not set up on this computer", answers["devices/r-missing.yaml"]["refused"])
+
+    def test_an_older_binary_s_store_failure_or_unknown_host_stops_at_once(self) -> None:
+        ids = ["devices/r-pass.yaml", "devices/r-key.yaml", "devices/r-agent.yaml"]
+        with self.older_binary(store_fails_for="devices/r-key.yaml") as started:
+            with self.assertRaises(enodix.CliFailed) as raised:
+                enodix.host_credentials(self.workspace.root, ids)
+        self.assertEqual(raised.exception.status, 1)
+        self.assertIn("the credential store failed", str(raised.exception))
+        # Nobody is asked for the hosts after it.
+        self.assertEqual(self.asked_one_by_one(started), ids[:2])
+        with self.older_binary() as started:
+            with self.assertRaises(enodix.CliFailed) as raised:
+                enodix.host_credentials(self.workspace.root, ["nope.yaml", "devices/r-pass.yaml"])
+        self.assertIn("there is no host nope.yaml", str(raised.exception))
+        self.assertEqual(self.asked_one_by_one(started), ["nope.yaml"])
+
+    def test_an_unknown_host_stops_the_load_with_the_hint(self) -> None:
+        exported = enodix.inventory(self.workspace.root, hosts=["devices/r-pass.yaml"])
+        exported["hosts"][0]["id"] = "devices/gone.yaml"
+        with self.assertRaises(enodix.CliFailed) as raised:
+            _logins(exported)
+        self.assertEqual(raised.exception.status, 1)
+        self.assertIn("there is no host devices/gone.yaml", str(raised.exception))
+        self.assertIn("credentials=False", str(raised.exception))
+
+    def test_many_hosts_are_asked_in_runs_short_enough_for_a_command_line(self) -> None:
+        ids = [f"devices/{'x' * 40}-{number}.yaml" for number in range(250)]
+        for host in ids:
+            self.workspace.write(host, "address: 127.0.0.1\n")
+        with mock.patch("enodix._cli.subprocess.run", wraps=subprocess.run) as started:
+            answers = enodix.host_credentials(self.workspace.root, ids)
+        runs = [call.args[0] for call in started.call_args_list if "credentials" in call.args[0]]
+        self.assertGreater(len(runs), 1)
+        self.assertTrue(all(len(" ".join(command)) < 16000 for command in runs))
+        self.assertEqual(list(answers), ids)
+        self.assertTrue(all(answer["login"] for answer in answers.values()))
 
     def test_the_agent_serves_this_workspace_s_scope(self) -> None:
         self.assertEqual(self.server.agent["scope"], SCOPE)
@@ -315,7 +436,9 @@ class DashedNames(BridgeTest):
 
     def test_a_folder_a_host_and_a_workspace_named_with_a_dash(self) -> None:
         self.workspace.write("-old/r9.yaml", "address: 192.0.2.9\n")
-        self.workspace.write("-spare.yaml", "address: 127.0.0.1\ncredential_profile: lab\n")
+        # The device's port from the start: a stored password does not follow a
+        # host to a new address or port unasked (#93).
+        self.workspace.write("-spare.yaml", f"address: 127.0.0.1\nport: {self.server.device_port}\ncredential_profile: lab\n")
         root = self.workspace.root
         self.assertEqual(
             [host["id"] for host in enodix.inventory(root, folder="-old")["hosts"]], ["-old/r9.yaml"]
@@ -326,7 +449,6 @@ class DashedNames(BridgeTest):
         login = enodix.credentials(root, "-spare.yaml")
         self.assertEqual(login["username"], self.server.profile("lab")["username"])
         self.trust_device()
-        self.workspace.write("-spare.yaml", f"address: 127.0.0.1\nport: {self.server.device_port}\ncredential_profile: lab\n")
         inventory = EnodixInventory(str(root), hosts=["-spare.yaml"]).load()
         self.assertEqual(
             inventory.hosts["-spare.yaml"].get_connection_parameters("netmiko").username, login["username"]

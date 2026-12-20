@@ -13,7 +13,8 @@ import {
 } from "./jobs";
 
 /** What a job tab runs. */
-export type JobKind = "snippet" | "script" | "backup" | "enrich" | "file";
+export type JobKind =
+  "snippet" | "script" | "backup" | "enrich" | "file" | "fetch";
 
 /** A job tab's job, from when it opens. */
 export interface JobDraft {
@@ -92,6 +93,8 @@ export function kindOf(plan: JobPlan): JobKind {
       return "script";
     case "sendFile":
       return "file";
+    case "fetchFile":
+      return "fetch";
     default:
       return "snippet";
   }
@@ -105,6 +108,8 @@ export function draftTitle(subject: string | null): string {
   if (draft.kind === "enrich") return `Fill in ${draft.label}`;
   if (draft.kind === "file" && !draft.planned)
     return `Send file to ${draft.label}`;
+  if (draft.kind === "fetch" && !draft.planned)
+    return `Fetch file from ${draft.label}`;
   const what = draft.planned
     ? stepTitle(draft.planned.step)
     : draft.kind === "script"

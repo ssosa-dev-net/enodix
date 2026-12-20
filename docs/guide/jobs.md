@@ -14,7 +14,9 @@ A job is one piece of work and one set of hosts.
 The work is one of:
 
 - a **snippet** from your workspace, sent line by line (see the snippet
-  editor for variables such as `{{interface}}`);
+  editor for variables such as `{{interface}}`), or, for a snippet with
+  steps, its steps run on each host (see
+  [Snippets with steps](#snippets-with-steps));
 - a **Python script** of your workspace, run once for all the hosts
   (see [Python scripts as jobs](#python-scripts-as-jobs));
 - **a file** from your computer, copied to each device (see
@@ -32,8 +34,9 @@ The hosts are one of:
 ## Start a job
 
 Right-click a folder or a host in the Hosts view, or open its details
-sheet, and choose **Run snippet…**, **Run script…**, **Send file…** or
-**Back up configs**. A saved filter has the same four buttons beside it.
+sheet, and choose **Run snippet…**, **Run script…**, **Send file…**,
+**Fetch file…** or **Back up configs**. A saved filter has the same
+buttons beside it.
 With several hosts selected, the context menu offers only the jobs, each on
 exactly those hosts.
 
@@ -49,7 +52,13 @@ reason. You can read it, go back, or start. Nothing has been sent yet.
 
 A host is skipped when:
 
-- it is reached over telnet or serial: jobs only run over SSH;
+- it is reached over telnet or on a serial console and does not answer its
+  login from its credential profile (see [Telnet hosts](#telnet-hosts) and
+  [Serial consoles](#serial-consoles)): a job cannot type a login;
+- it is reached over raw TCP: it has no login a job could answer, and a send
+  file or fill-in job needs SSH;
+- it is reached over telnet or serial, and the job sends a file or fills in
+  from devices: those run over SSH only;
 - it has no platform, or its platform has no usable definition, so enodix
   does not know its prompt;
 - it has no credential profile, or its profile is not set up on this
@@ -68,6 +77,13 @@ A host is skipped when:
 
 The list also tells you which hosts are **production**. You tick one box to
 confirm them all before the job can start, and the tab shows their names.
+
+If a host would be sent a command that can take a device down (`reload`,
+`write erase`, `request system reboot` and the others listed in
+[Sessions](sessions.md#commands-that-take-a-device-down)), the list names
+the line and its hosts, and the job starts only once you tick the box under
+it. On production hosts it always asks; elsewhere the same preference as
+for pastes decides.
 
 If a host's SSH key has not been trusted yet (the device's, or a jump
 host's), the host stays in the list with a warning: the job will refuse it.
@@ -137,7 +153,8 @@ On each device a job:
 2. enters privileged mode, if the platform needs it (see
    [Platform definitions](#platform-definitions));
 3. turns paging off, if the platform needs it;
-4. sends the snippet one line at a time, waiting for the prompt after each.
+4. sends the snippet one line at a time, waiting for the prompt after each
+   (or runs its steps, see [Snippets with steps](#snippets-with-steps)).
 
 ### Pagers
 
@@ -185,6 +202,52 @@ There are two ways out when a snippet is expected to print a matching line:
 
 If a secret was typed for you (such as an enable password), it is hidden in
 the output as `********`.
+
+### Snippets with steps
+
+A snippet with steps (see [Snippets](snippets.md)) is never sent as lines.
+Each host runs its steps the way a terminal runs them: a line is sent, the
+step waits for what it waits for (the prompt, or a pattern of its own), the
+device's questions get the snippet's answers, a value a step keeps comes
+from that host's own output, and a step with **if** or **unless** runs or is
+skipped by what that host showed. The job logs in, enters privileged mode
+and turns paging off first, as for any snippet.
+
+The job tab shows the steps when you pick the snippet. In the pre-flight
+list, **Show lines** shows for each host the paging command and then what
+the steps do, one line each, with the host's values filled in (and
+`{{name}}` where a step's kept value goes): the answers, the stops, then
+each step. A line a step sends that can take a device down is named there,
+and Start waits for your yes as for any job. Production hosts are confirmed
+as for any job. What pre-flight showed is what runs: if the snippet's steps
+change after you looked (a line, a wait, a timeout, an answer, a condition),
+Start refuses and nothing is sent.
+
+A host fails at the step it reached, with the reason, and is sent nothing
+more, when:
+
+- one of the snippet's **stop** patterns shows;
+- a line its platform's error patterns match shows (unless **Carry on after
+  errors** is ticked; the snippet's own stops still apply then);
+- a wait runs out: the device asked something no answer of the snippet
+  matches, or never came back to its prompt;
+- a value a step was to keep does not show, or is refused (it would act on
+  the device: a blank, a pipe, a line break);
+- its session ends before the last step.
+
+The other hosts carry on. The run keeps each host's output, and the
+failure says at which step and after which line ("Stopped at step 2 (after
+"copy running-config startup-config"): ..."). A step's own timeout (30
+seconds unless the snippet says) is what a job waits for; the job's quiet
+time and longest command apply to the login, privileged mode and the paging
+command. A pager is not answered while steps run: the job turns paging off
+first, so on a platform with no paging command a `--More--` makes the step
+wait until its timeout, and the host fails there.
+
+A step that logs out (`exit`) ends the host as done when no step after it
+would run: there is none, or each has an **if** or **unless** that does not
+hold on what the device showed. A failure on a platform error line quotes
+the line the device printed.
 
 ![Per-device job output](../images/job-results.png)
 
@@ -365,6 +428,81 @@ for any job, and the script's output is kept like the other runs, as one
 output. It needs a Python interpreter chosen in Preferences. How to write
 such a script is in the [Python guide](../../python/README.md).
 
+## Telnet hosts
+
+A snippet job and a config backup also run on hosts reached over telnet,
+directly or through their SSH jump hosts, the same way a terminal reaches
+them. A job cannot type, so the host must answer its login from its
+credential profile: turn on **Answer the login (telnet, serial)** in its
+settings (`answer_login: true`, see
+[Sessions](sessions.md#logins)). The job's session then answers the
+device's username and password questions from the profile, with the same
+care as a terminal does, and once the device's prompt shows the job goes on
+as over SSH: privileged mode with the profile's enable secret, paging off,
+then the lines or the show-config command, each waiting for the prompt.
+
+- Pre-flight of a snippet job or a backup marks each such host **telnet
+  (unencrypted)**: the login, the
+  enable secret and everything sent cross the network in the clear (behind a
+  jump host, only the leg from the jump host to the device).
+- A telnet host without the setting is skipped with that reason, rather than
+  left to wait at its username question; so is one whose profile logs in
+  with a key or the agent, which has no password to answer with.
+- A device that echoes the password shows `********` in its place in the
+  job's output.
+- A wrong password is sent once: the device asks again, nothing answers, and
+  the host fails after its quiet time saying where it stopped.
+- The host's **Enter enable mode** setting does not matter to a job: it
+  always enters privileged mode itself when its platform has a privilege
+  command, and never twice.
+
+## Serial consoles
+
+A snippet job and a config backup also run on hosts reached on a serial
+console, with the same rule as telnet: **Answer the login (telnet, serial)**
+on, and a credential profile with a password. A console says nothing until
+it gets Enter, so the job presses Enter once after opening the port; then
+the session answers the login and the job goes on as over SSH.
+
+- Pre-flight names the console's port in the host's row, and says whether
+  the job logs out at the end.
+- **One host at a time per port.** Hosts on the same port, in one job or in
+  jobs started at the same time, wait their turn: each gets the port once
+  the one before has logged out and closed it. A host waiting for its port
+  shows **Waiting for COM3** (its port) and takes none of the job's places
+  for hosts running at once. (Waiting rather than skipping, so that two
+  names for one device, or a backup that starts while a snippet job runs,
+  both finish.) On Windows `COM3` and `com3` are the same port.
+- **A port open in a terminal is never shared or taken over.** Just before
+  it opens the port, the job checks that no terminal has it; if one does,
+  the host fails before anything is sent, saying so: close that session and
+  run the job again. The other way round, a terminal that opens a port a
+  job holds or waits for is refused with "a job is running on COM3".
+- **Logging out.** Closing a serial port does not log out of the console:
+  the next person on that console would find it logged in. At the end of a
+  host the job sends its platform's **Logout command**, whether the host
+  ended done, failed or stopped, once it had logged in, and only when the
+  console's last line is its prompt. A pager, a question, a command still
+  printing or a silent console would take the line for something else: the
+  job then sends nothing and says at the end of the host's output that the
+  console may still be logged in. It says so too when the console answers
+  the logout with a prompt again (a configuration mode that `exit` only
+  left) or with a login question.
+- The built-in platforms IOS, EOS and NX-OS log out with `exit`. SR Linux,
+  FRR and Junos have no logout command: whether `quit` or `exit` logs out
+  or only drops to a Linux shell depends on the account (vtysh started from
+  bash, Junos as root). Pre-flight warns for those, and the job says it
+  left the console logged in. Set `logout_command` in the platform's
+  definition to give one, or `logout_command: ''` to clear a built-in one
+  (see [Inventory](inventory.md#_platformsyaml)).
+- A wrong password is sent once, as over telnet, and nothing is sent to log
+  out of a console that never logged in.
+- A console someone left logged in in a terminal is used as it is: the
+  job's Enter lands at its prompt, which may already be privileged (`#`) or
+  in a configuration mode, the job's lines run there, and the job then logs
+  it out (from a configuration mode, `exit` may only leave the mode: the
+  output then says it may still be logged in).
+
 ## Send a file
 
 **Send file…** copies one file from your computer to each device, over SSH,
@@ -372,14 +510,51 @@ with a pre-flight that shows the file's name and size and where it lands on
 each host. Three hosts receive at once unless you change it. It is covered,
 with the Files tab, in [Files on a device](files.md).
 
+## Fetch a file
+
+**Fetch file…** brings one named file from each device into
+`<folder>/<host>/` on your computer, over SSH, for tech-support bundles and
+crash files. The pre-flight shows where each file comes from and the folder
+it goes into. A file already there is never replaced: the new one gets a
+numbered name unless you tick **Replace**. A host without the file fails with
+the device's message and the others go on. It is covered in
+[Files on a device](files.md#fetch-a-file-from-many-hosts).
+
+Two things to know about the folders:
+
+- A second host whose folder name is the same as an earlier one's (ignoring
+  case, or after the name was made safe) gets `name (2)`, `name (3)`, given
+  out in the order of the pre-flight list. Add or reorder hosts and a later
+  run may use a different folder for a name that clashes, so do not rely on
+  the number.
+- The check that a host folder is not a link is made just before the file is
+  written, not atomically. Someone with write access to the folder you
+  chose, running on this computer, could swap the host folder for a link in
+  that moment. Nothing guards against such a local user; choose a folder
+  only you can write to. Two fetches into one folder at once never take the
+  same file name: a name is taken by creating it empty before the download.
+
 ## Limits
 
-- Jobs run over SSH only: telnet, serial and quick connections are skipped.
+- Snippet jobs and config backups run over SSH, over telnet and on serial
+  consoles (with **Answer the login** on); scripts, file jobs and filling in
+  from devices over SSH only. Quick connections are skipped.
+- The built-in platforms' logout commands were not tried on a real serial
+  console; serial jobs were tested only against a console simulated inside
+  the tests.
 - A job never asks you a question. A login that needs a typed password or a
   one-time code, and a host key not yet trusted, fail that host.
 - A device that stays silent for 60 seconds without showing its prompt fails;
   so does one that keeps printing for 30 minutes on a single command.
   Output beyond 32 MiB per device is read but not kept.
 - Kept runs are not encrypted and are never pruned.
-- A saved job takes a snippet or a script, never a config backup or a file.
+- A saved job takes a snippet or a script, never a config backup, a file
+  send or a file fetch.
+- A job runs a snippet's steps on each host but does not show which step
+  each host is at while it runs: the result says where a host stopped.
+- While a snippet's steps run, a pager (`--More--`) is not answered: on a
+  platform without a paging command, the step waits until its timeout and
+  the host fails.
+  Steps run in a job were tested only against devices simulated inside the
+  tests.
 - A script job needs a Python interpreter set in Preferences.

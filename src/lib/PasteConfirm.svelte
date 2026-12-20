@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { ENVIRONMENT_NAMES } from "./paste";
+  import GuardedLines from "./GuardedLines.svelte";
+  import { ENVIRONMENT_NAMES, type GuardedLine } from "./paste";
   import type { Environment } from "./workspace";
 
   /** A session of the multi-send group the paste goes to. */
@@ -34,6 +35,8 @@
     controls?: boolean;
     /** The bracketed-paste end marker was taken out of it. */
     markerRemoved?: boolean;
+    /** Its lines that run a command that can take a device down (#120). */
+    guarded?: GuardedLine[];
     onsend: () => void;
     oncancel: () => void;
   }
@@ -48,6 +51,7 @@
     scope = "group",
     controls = false,
     markerRemoved = false,
+    guarded = [],
     onsend,
     oncancel,
   }: Props = $props();
@@ -56,8 +60,14 @@
   let send: HTMLButtonElement;
 
   // Taken from the terminal, which would otherwise keep the keys. On a
-  // production host Enter by reflex cancels.
-  onMount(() => (environment === "production" ? cancel : send).focus());
+  // production host, or with a line that takes a device down, Enter by
+  // reflex cancels.
+  onMount(() =>
+    (environment === "production" || guarded.length > 0
+      ? cancel
+      : send
+    ).focus(),
+  );
 
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Escape") {
@@ -111,6 +121,9 @@
         and ^H (backspace). Check what they do before pasting.{#if markerRemoved}
           The end of a bracketed paste was in it and has been left out.{/if}
       </p>
+    {/if}
+    {#if guarded.length > 0}
+      <GuardedLines lines={guarded} />
     {/if}
     <pre data-paste-text>{text}</pre>
     {#if members}

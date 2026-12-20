@@ -7,7 +7,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use enodix_core::session::INPUT_ROOM;
 use tauri::ipc::InvokeResponse;
 
 use serde_json::{json, Value};
@@ -121,6 +120,34 @@ fn a_production_hosts_paste_asks_whatever_the_window_claims_and_waits_for_the_ye
     );
     session.send_with(b"\x1b[200~prod-line\r\x1b[201~", "pasted", token);
     session.output_showing("prod-line");
+    session.close();
+}
+
+#[test]
+fn the_yes_to_a_paste_is_noted_in_the_days_list_by_the_core() {
+    // #153: the window only says yes; the core writes who pasted what.
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "environment: production\n");
+    let app = TestApp::start();
+    let session = connect(&app, &root);
+    let planned = plan(&app, session.id, "one\ntwo\n", Value::Null);
+    assert_eq!(planned["confirm"], true, "{planned}");
+    assert_eq!(app.call("activity_day", json!({})), json!([]));
+
+    assert_eq!(
+        app.call("paste_approve", json!({ "token": planned["token"] })),
+        json!(true)
+    );
+    let day = app.call("activity_day", json!({}));
+    let entries = day.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{day}");
+    assert_eq!(entries[0]["kind"], "paste");
+    assert_eq!(entries[0]["what"], "paste of 2 lines");
+    assert_eq!(entries[0]["hosts"], json!(["r1"]));
+    assert!(entries[0]["operator"]["user"]
+        .as_str()
+        .is_some_and(|u| !u.is_empty()));
+    assert!(!day.to_string().contains("one"), "{day}");
     session.close();
 }
 
@@ -278,7 +305,23 @@ fn other_kinds_of_wrong_paste_send_nothing() {
     let other = plan(&app, session.id + 1000, "other-session\n", Value::Null);
     session.send_with(b"other-session\r", "pasted", other["token"].clone());
     let unanswered = plan(&app, session.id, "unanswered\n", Value::Null);
-    session.send_with(b"unanswered\r", "pasted", unanswered["token"].clone());
+    // Answered as refused, with why (#353): the window ends the paste
+    // there and says so.
+    let answer = app.call(
+        "session_input",
+        json!({
+            "id": session.id,
+            "data": b"unanswered\r",
+            "origin": "pasted",
+            "paste": null,
+            "token": unanswered["token"],
+        }),
+    );
+    assert_eq!(answer["kind"], "refused", "{answer}");
+    assert!(
+        answer["reason"].as_str().unwrap().contains("not said yes"),
+        "{answer}"
+    );
     let single = plan(&app, session.id, "wrong-kind\n", Value::Null);
     app.call("paste_approve", json!({ "token": single["token"] }));
     session.send_with(b"wrong-kind\r", "group-paste", single["token"].clone());
@@ -399,11 +442,12 @@ fn an_x10_mouse_report_that_reads_as_nel_is_sent() {
     session.close();
 }
 
-/// A pasted line waits in the shell while the session holds a megabyte of
-/// input the device has not taken (#98). A window closing the session
-/// tells the shell first (`session_paste_stop`): the line waiting, and the
-/// next one with no room, are answered as not sent at once, so the close
-/// queued behind them goes, and the session closes.
+/// A pasted line waits in the shell until it is handed on to the device
+/// (#98, #353), so a device that takes input slowly holds the paste back.
+/// A window closing the session tells the shell first
+/// (`session_paste_stop`): the line waiting is answered at once (it is on
+/// its way), and the next one is not sent, so the close queued behind them
+/// goes, and the session closes.
 #[test]
 fn a_pasted_line_waits_for_room_and_closing_the_session_stops_the_paste() {
     let server = block_on(TestSshServer::start());
@@ -441,11 +485,9 @@ fn a_pasted_line_waits_for_room_and_closing_the_session_stops_the_paste() {
             break;
         }
     }
-    let Some((index, answered, next)) = held else {
+    let Some((_, answered, next)) = held else {
         panic!("every pasted line was answered at once: none waited for room");
     };
-    // Not before the session held a megabyte.
-    assert!(index * 1000 >= INPUT_ROOM, "held at line {index}");
 
     let sent = |answer: InvokeResponse| match answer {
         InvokeResponse::Ok(body) => body.deserialize::<Value>().unwrap(),
@@ -456,7 +498,11 @@ fn a_pasted_line_waits_for_room_and_closing_the_session_stops_the_paste() {
     let answer = answered
         .recv_timeout(Duration::from_secs(5))
         .expect("the held line was still waiting after the stop");
-    assert_eq!(sent(answer), false, "the held line was sent");
+    assert_eq!(
+        sent(answer),
+        json!({ "kind": "sent" }),
+        "the held line was in the session already"
+    );
     // The next line, queued before the close: not sent, and not held.
     let line = planned["lines"][next].as_str().unwrap().replace('\n', "\r");
     let answer = app.call(
@@ -469,10 +515,130 @@ fn a_pasted_line_waits_for_room_and_closing_the_session_stops_the_paste() {
             "token": planned["token"],
         }),
     );
-    assert_eq!(answer, false);
+    assert_eq!(answer, json!({ "kind": "stopped" }));
     session.close();
     assert_eq!(session.closed()["state"], "closed");
     assert!(closing.elapsed() < Duration::from_secs(5));
+}
+
+/// A window closing a session sends `session_paste_stop` and then
+/// `session_close`, two requests the webview can hand over out of order.
+/// A stop that comes after the close is about the connection that ended:
+/// once the session reconnects, its pasted lines go (#353 follow-up; the
+/// smoke test's multi-send paste once found a reconnected member's part
+/// "stopped" before its first line).
+#[test]
+fn a_stop_for_a_closed_connection_does_not_stop_pastes_after_a_reconnect() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    session.close();
+    session.closed();
+    // The close's stop, handled after the close itself.
+    app.call("session_paste_stop", json!({ "id": session.id }));
+    session.reconnect().expect("reconnects");
+    let question = session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "question": question["id"], "decision": "trustOnce" }),
+    );
+    session.connected();
+    session.output_showing(&String::from_utf8_lossy(PROMPT));
+
+    let planned = plan(&app, session.id, "after-the-stop\n", Value::Null);
+    assert_eq!(planned["confirm"], false);
+    let answer = app.call(
+        "session_input",
+        json!({
+            "id": session.id,
+            "data": b"after-the-stop\r",
+            "origin": "pasted",
+            "paste": null,
+            "token": planned["token"],
+        }),
+    );
+    assert_eq!(answer, json!({ "kind": "sent" }));
+    session.output_showing("after-the-stop");
+    session.close();
+}
+
+/// A paste stopped in flight (#353, the bar's Stop or a key typed): the
+/// line waiting to be handed on is answered at once (it is on its way),
+/// and no later line of it goes out, while the session stays open.
+#[test]
+fn a_stopped_paste_gives_up_the_line_waiting_and_sends_nothing_more() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let session = connect(&app, &root);
+
+    let text = format!("{}\n", "x".repeat(999)).repeat(4000);
+    let planned = plan(&app, session.id, &text, Value::Null);
+    assert_eq!(
+        app.call("paste_approve", json!({ "token": planned["token"] })),
+        true
+    );
+    server.quirks().read_input_slowly(Duration::from_secs(60));
+
+    let line_of = |index: usize| {
+        planned["lines"][index]
+            .as_str()
+            .unwrap()
+            .replace('\n', "\r")
+    };
+    let input = |index: usize| {
+        json!({
+            "id": session.id,
+            "data": line_of(index).as_bytes(),
+            "origin": "pasted",
+            "paste": null,
+            "token": planned["token"],
+        })
+    };
+    let mut held = None;
+    for index in 0..planned["lines"].as_array().unwrap().len() {
+        let answered = app.invoke_later("session_input", input(index));
+        if answered.recv_timeout(Duration::from_secs(2)).is_err() {
+            held = Some((answered, index + 1));
+            break;
+        }
+    }
+    let Some((answered, next)) = held else {
+        panic!("every pasted line was answered at once: none waited for room");
+    };
+
+    let stopping = Instant::now();
+    app.call("paste_stop", json!({ "token": planned["token"] }));
+    let answer = answered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the held line was still waiting after the stop");
+    match answer {
+        InvokeResponse::Ok(body) => {
+            assert_eq!(
+                body.deserialize::<Value>().unwrap(),
+                json!({ "kind": "sent" }),
+                "not sent"
+            );
+        }
+        InvokeResponse::Err(error) => panic!("session_input failed: {}", error.0),
+    }
+    // Later lines of the paste: not sent, and not held.
+    assert_eq!(
+        app.call("session_input", input(next)),
+        json!({ "kind": "stopped" })
+    );
+    assert_eq!(
+        app.call("session_input", input(next + 1)),
+        json!({ "kind": "stopped" })
+    );
+    assert!(stopping.elapsed() < Duration::from_secs(5));
+    // The plan is forgotten: it cannot be approved again.
+    assert_eq!(
+        app.call("paste_approve", json!({ "token": planned["token"] })),
+        false
+    );
+    session.close();
 }
 
 // --- Waiting for the prompt between lines (#115) ---
@@ -534,5 +700,87 @@ fn a_host_that_does_not_wait_for_the_prompt_begins_nothing() {
         app.call("paste_wait_begin", json!({ "id": session.id })),
         false
     );
+    session.close();
+}
+
+// --- A mapped key (#374, #375) ---
+
+/// Saves the user's keymap: each chord to the text it sends, as written in
+/// Preferences.
+fn map_keys(app: &TestApp, keys: &[(&str, &str)]) {
+    let mut preferences = app.call("preferences_get", json!({}));
+    preferences["keymap"] = keys
+        .iter()
+        .map(|(chord, text)| (chord.to_string(), json!({ "kind": "send", "text": text })))
+        .collect::<serde_json::Map<String, Value>>()
+        .into();
+    app.call("preferences_save", json!({ "preferences": preferences }));
+}
+
+fn plan_key(app: &TestApp, id: u64, text: &str, key: &str) -> Value {
+    app.call(
+        "paste_plan",
+        json!({ "id": id, "text": text, "safety": Value::Null, "key": key }),
+    )
+}
+
+// The core plans a mapped key from the user's own keymap: the Ctrl-U the
+// user wrote asks nothing on a lab host, and the line goes out without
+// the bracketed-paste markers. The same text from the window with no key,
+// with a key mapped to something else, or with a key not mapped, is any
+// paste, and its control character asks.
+#[test]
+fn a_mapped_key_is_planned_from_the_users_keymap_never_from_the_windows_word() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    map_keys(&app, &[("F5", "^Umapped-line\\r"), ("F6", "other\\r")]);
+    let text = "\u{15}mapped-line\n";
+
+    let planned = plan_key(&app, session.id, text, "F5");
+    assert_eq!(planned["confirm"], false, "{planned}");
+    assert_eq!(planned["mappedKey"], true, "{planned}");
+    assert_eq!(planned["controls"], true, "{planned}");
+    session.send_with(b"\x15mapped-line\r", "pasted", planned["token"].clone());
+    session.output_showing("mapped-line");
+
+    for (key, why) in [
+        (None, "no key"),
+        (Some("F6"), "another text"),
+        (Some("F7"), "no mapping"),
+    ] {
+        let planned = app.call(
+            "paste_plan",
+            json!({ "id": session.id, "text": text, "safety": Value::Null, "key": key }),
+        );
+        assert_eq!(planned["confirm"], true, "{why}: {planned}");
+        assert_eq!(planned["mappedKey"], false, "{why}: {planned}");
+        app.call("paste_forget", json!({ "token": planned["token"] }));
+    }
+    session.close();
+}
+
+// A mapped key on a production host still asks, and its guarded line is
+// named as the device runs it (Ctrl-U then `reload`); nothing goes out
+// before the yes.
+#[test]
+fn a_mapped_key_on_production_still_asks_and_the_guard_reads_past_ctrl_u() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "environment: production\n");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    map_keys(&app, &[("F5", "^Ureload-ish\\r"), ("F6", "^Ureload\\r")]);
+
+    let planned = plan_key(&app, session.id, "\u{15}reload-ish\n", "F5");
+    assert_eq!(planned["confirm"], true, "{planned}");
+    assert_eq!(planned["mappedKey"], true, "{planned}");
+    session.send_with(b"\x15reload-ish\r", "pasted", planned["token"].clone());
+    let shown = after_marker(&mut session, "marker-one");
+    assert!(!shown.contains("reload-ish"), "{shown}");
+
+    let guarded = plan_key(&app, session.id, "\u{15}reload\n", "F6");
+    assert_eq!(guarded["guarded"][0]["line"], "reload", "{guarded}");
+    app.call("paste_forget", json!({ "token": guarded["token"] }));
     session.close();
 }

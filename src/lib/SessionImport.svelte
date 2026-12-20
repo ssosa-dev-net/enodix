@@ -34,7 +34,7 @@
       name: "PuTTY or KiTTY",
       folder: true,
       what: ".reg export or sessions folder",
-      help: "Choose a .reg export of PuTTY's Sessions registry key, PuTTY's ~/.putty/sessions folder or KiTTY's Sessions folder; on Windows, Registry reads PuTTY's own sessions. Each SSH, Telnet or Serial session gives its host, port, username, terminal type, Backspace key and serial line; Legacy crypto is turned on only when an algorithm list asks for an old one before PuTTY's warning line. Key files and proxies are listed, and stored passwords are never read: the username proposes a credential profile. Raw and Rlogin sessions are listed as not supported.",
+      help: "Choose a .reg export of PuTTY's or KiTTY's Sessions registry key, PuTTY's ~/.putty/sessions folder or KiTTY's Sessions folder; on Windows, Registry reads PuTTY's own sessions, then KiTTY's. Each SSH, Telnet or Serial session gives its host, port, username, terminal type, Backspace key and serial line; Legacy crypto is turned on only when an algorithm list asks for an old one before PuTTY's warning line. Key files and proxies are listed (an SSH proxy that is another session becomes its jump host), and stored passwords are never read: the username proposes a credential profile. Raw and Rlogin sessions are listed as not supported.",
     },
     mobaxterm: {
       name: "MobaXterm",
@@ -218,7 +218,7 @@
               type="button"
               data-session-import="registry"
               disabled={busy}
-              title="Read PuTTY's sessions from the registry (Windows)"
+              title="Read PuTTY's and KiTTY's sessions from the registry (Windows)"
               onclick={() => {
                 path = "";
                 void showPreview();

@@ -17,7 +17,9 @@ use enodix_core::job::script::{ScriptTargets, TARGETS_VARIABLE};
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::workspace::{folder_kind, FolderKind, Workspace};
 
+mod approvals;
 mod credentials;
+mod jobs;
 mod netbox;
 mod tunnel;
 
@@ -31,12 +33,27 @@ fn usage() -> String {
 Usage:
   {NAME} inventory <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
   {NAME} credentials <workspace folder> <host id>
+  {NAME} credentials <workspace folder> --host <id>...
   {NAME} secret <workspace folder> <name>
   {NAME} tunnel <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
                 [--port <number>...]
   {NAME} netbox preview|apply <workspace folder> --url <address> --token-secret <name>
                 [--nautobot] [--site <slug>...] [--role <slug>...] [--tag <slug>...]
-                [--status <name>...] [--folder <path>] [--ca-file <pem file>] [--update]
+                [--status <name>...] [--folder <path>] [--ca-file <pem file>]
+                [--update [--rename]] [--expect-digest <digest>]
+  {NAME} run <workspace folder> <saved job> [--folder <path> | --filter <name> | --host <id>...]
+                [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]]
+                [--allow-skipped] [--json]
+  {NAME} backup <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
+                [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]]
+                [--allow-skipped] [--json]
+  {NAME} logins list <workspace folder> [--profile <name>...] [--proxy-login <secret>...]
+                [--json]
+  {NAME} logins accept <workspace folder> [--profile <name>...] [--proxy-login <secret>...]
+                [--expect-digest <digest>]
+  {NAME} proxy-login list <workspace folder> [--json]
+  {NAME} proxy-login mark <workspace folder> <secret> [--yes]
+  {NAME} proxy-login unmark <workspace folder> <secret>
   {NAME} clear-keychain --yes
   {NAME} --approval-from-stdin <command> <arguments>
   {NAME} --help | --version
@@ -49,7 +66,15 @@ inventory   prints the workspace's hosts as JSON, each with the settings that
             and into the JSON's \"problems\"; they do not stop the export.
 credentials prints, as JSON, the login of the credential profile a host
             uses: username, then password, private key file and passphrase,
-            or nothing for the SSH agent; and any enable secret.
+            or nothing for the SSH agent; and any enable secret. With
+            --host (repeated) it answers for many hosts in one run, as JSON
+            {{\"format\": 1, \"hosts\": [...]}}: for each host (in the order
+            given, once each) \"host\", and either \"login\" (what the
+            one-host form prints) or \"refused\" (why, as the one-host form
+            says it), the other null. Each host is checked by itself: one
+            refused does not stop the others, and the exit status is 0. An
+            unknown host, or a store that cannot be read, is status 1 and
+            prints nothing.
 secret      prints, as JSON, the value of the workspace's named secret.
 tunnel      opens a loopback tunnel to each host behind jump hosts (in the
             same limits as inventory), through its jump chain as {PRODUCT}
@@ -74,14 +99,71 @@ netbox      reads the devices of a NetBox (or, with --nautobot, a Nautobot) at
             preview writes nothing and prints, as JSON, what apply would do;
             apply creates the new hosts and, with --update, takes the system's
             values into the hosts that carry a device's id (netbox_id, or
-            nautobot_id: a host of the same name that someone wrote is never
-            replaced). Nothing is ever deleted: hosts whose device is gone or
-            no longer matches the filters are listed as no_longer_in_netbox.
+            nautobot_id, found anywhere in the workspace: a host of the same
+            name that someone wrote is never replaced). What the last sync
+            wrote and the system no longer gives (a tag, a serial, a custom
+            field) is cleared; tags and fields added by hand are kept.
+            --rename also gives a host its device's new name. The preview
+            lists what an update would clear and prints a digest; apply
+            --expect-digest <digest> writes nothing when the system's answer
+            or a host it would rewrite changed since. The digest does not
+            cover --url or the switches (--update, --rename). Nothing is ever deleted:
+            hosts whose device is gone or no longer matches the filters are
+            listed as no_longer_in_netbox.
             --site, --role, --tag and --status (repeated: any of them) narrow
             the devices; --folder is the workspace folder the site folders go
             into. The address must be https (plain http only for this
             computer) and its certificate is always checked: --ca-file adds a
             PEM file of certificates to trust.
+run         runs a saved job of the workspace (a snippet, sending or fetching
+            a file; not a Python script) as {PRODUCT} would, with no window:
+            on its own target, or on those of its hosts the limit names.
+backup      backs up the configuration of the hosts in the limit (all of
+            them without one), as {PRODUCT}'s config backup does.
+            Both keep the run with {PRODUCT}'s runs and the configurations in
+            its config history, and print a summary (--json: as JSON). Nobody
+            is asked anything: production hosts are left out unless
+            --production is given, and hosts the command guard would ask about
+            unless --confirm-guarded is, which is only taken with
+            --expect-digest; a host whose key {PRODUCT} has not trusted, or
+            whose key changed, fails with the reason. --plan only shows what
+            would run (each host's lines) and the plan's digest, connecting to
+            nothing; --expect-digest <digest> refuses a run whose plan has
+            another (a snippet, the job, the hosts or how any of them is
+            reached changed): give it to every scheduled run. Exit status:
+              0  every host ran and finished
+              1  a host failed or was cancelled, nothing could run, the git
+                 store failed, the digest differs, or the run was refused
+              2  the command line is not understood
+              3  every host that ran finished, but hosts were left out
+                 (skipped, as the summary says why); --allow-skipped makes
+                 this 0
+              4  every host that ran finished, but the run could not be kept
+                 whole with {PRODUCT}'s runs (not changed by --allow-skipped)
+            The first that applies, in the order 1, 4, 3. --plan exits 0
+            (or 1 when the digest differs).
+logins      the stored logins that wait for a yes before they go anywhere
+            (as {PRODUCT}'s card of them shows them): a host file this
+            computer has not seen, a changed address, port, proxy, way
+            (SSH, telnet, serial), TLS turned off or another profile, and a
+            proxy login's first use at a proxy. Until confirmed, run,
+            backup, credentials and tunnel refuse them. list prints them
+            (control and invisible characters as \\u{{..}}; --json: as JSON)
+            and the digest of the listing; --profile and --proxy-login
+            (repeated) narrow it. accept confirms them: it shows them on the
+            terminal and asks; with nobody to ask it takes only
+            --expect-digest, the digest list printed for the same
+            narrowing, and refuses if anything changed since. A login that
+            changed after it was listed is never confirmed.
+proxy-login lists the workspace's named secrets and which are proxy logins
+            (only a marked one is ever sent to a proxy), and the hosts that
+            name each; mark marks one, after showing the hosts and proxies
+            that name it and asking on the terminal (with nobody to ask,
+            --yes); unmark takes the mark away. Its first use at each proxy
+            still waits for logins accept.
+            logins and proxy-login are only for a workspace folder approved
+            on this computer, never in a script job, and are refused while
+            {PRODUCT} runs here (give these approvals in it).
 clear-keychain
             removes every credential profile and named secret {PRODUCT}
             keeps in the system keychain, of every workspace, and says how
@@ -122,9 +204,15 @@ pub(crate) enum Failure {
     Usage(String),
     /// The command was understood but cannot be done: status 1.
     Error(String),
+    /// `run` or `backup` (#362): every host that ran finished, but hosts
+    /// were left out ([`jobs::SKIPPED_STATUS`]) or the run is not kept
+    /// whole ([`jobs::NOT_KEPT_STATUS`]); the summary was printed.
+    Incomplete { status: u8, message: String },
 }
 
 fn main() -> ExitCode {
+    // Who is running this, asked of the system off this thread (#363).
+    enodix_core::logging::start_operator_lookup();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -135,6 +223,10 @@ fn main() -> ExitCode {
         Err(Failure::Error(message)) => {
             eprintln!("{NAME}: error: {message}");
             ExitCode::from(1)
+        }
+        Err(Failure::Incomplete { status, message }) => {
+            eprintln!("{NAME}: error: {message}");
+            ExitCode::from(status)
         }
     }
 }
@@ -154,7 +246,11 @@ fn run(args: &[String]) -> Result<(), Failure> {
         Some("secret") => credentials::secret(&args[1..]),
         Some("tunnel") => tunnel::run(&args[1..]),
         Some("netbox") => netbox::run(&args[1..]),
+        Some("run") => jobs::run(&args[1..]),
+        Some("backup") => jobs::backup(&args[1..]),
         Some("clear-keychain") => credentials::clear_keychain(&args[1..]),
+        Some("logins") => approvals::logins(&args[1..]),
+        Some("proxy-login") => approvals::proxy_login(&args[1..]),
         Some(other) => Err(Failure::Usage(format!("unknown command {other:?}"))),
     }
 }
@@ -241,7 +337,17 @@ pub(crate) fn scoped_export(args: &[String]) -> Result<(Workspace, InventoryExpo
 /// `<workspace> [--folder <path> | --filter <name> | --host <id>...]`, as
 /// `inventory` and `tunnel` take them.
 pub(crate) fn workspace_and_limit(args: &[String]) -> Result<(&str, Limit), Failure> {
-    let mut root: Option<&str> = None;
+    let ([root], limit) = arguments_and_limit(args, ["workspace folder"])?;
+    Ok((root, limit))
+}
+
+/// `N` arguments (named `names`, in order) and a limit
+/// (`[--folder <path> | --filter <name> | --host <id>...]`), in any order.
+pub(crate) fn arguments_and_limit<'a, const N: usize>(
+    args: &'a [String],
+    names: [&str; N],
+) -> Result<([&'a str; N], Limit), Failure> {
+    let mut given: Vec<&str> = Vec::with_capacity(N);
     let mut folder: Option<&str> = None;
     let mut filter: Option<&str> = None;
     let mut hosts: Vec<String> = Vec::new();
@@ -249,9 +355,10 @@ pub(crate) fn workspace_and_limit(args: &[String]) -> Result<(&str, Limit), Fail
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if options_ended || !arg.starts_with('-') {
-            if root.replace(arg.as_str()).is_some() {
+            if given.len() == N {
                 return Err(Failure::Usage(format!("unexpected argument {arg:?}")));
             }
+            given.push(arg.as_str());
             continue;
         }
         if arg == END_OF_OPTIONS {
@@ -267,7 +374,10 @@ pub(crate) fn workspace_and_limit(args: &[String]) -> Result<(&str, Limit), Fail
             _ => return Err(unknown_option(arg)),
         }
     }
-    let root = root.ok_or_else(|| Failure::Usage("no workspace folder given".into()))?;
+    if let Some(missing) = names.get(given.len()) {
+        return Err(Failure::Usage(format!("no {missing} given")));
+    }
+    let given: [&str; N] = given.try_into().expect("exactly N arguments");
     let limit = match (folder, filter, hosts.is_empty()) {
         (None, None, true) => Limit::All,
         (Some(folder), None, true) => Limit::Folder(folder.to_owned()),
@@ -279,7 +389,7 @@ pub(crate) fn workspace_and_limit(args: &[String]) -> Result<(&str, Limit), Fail
             ))
         }
     };
-    Ok((root, limit))
+    Ok((given, limit))
 }
 
 /// The hosts of the script job this process runs for, if it runs for one

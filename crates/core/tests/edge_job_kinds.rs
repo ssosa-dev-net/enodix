@@ -611,3 +611,59 @@ async fn a_run_again_after_its_folder_was_removed_is_refused() {
         "{again:?}"
     );
 }
+
+/// A file job planned with nobody to ask pins the file's content (#159):
+/// other bytes put in its place at the same size and modification time
+/// are refused at the run, nothing is sent, and planning again gives
+/// another review digest.
+#[tokio::test]
+async fn a_pinned_file_rewritten_at_the_same_size_and_time_is_not_sent() {
+    let (server, served) = sftp_server().await;
+    let lab = Lab::new(&[
+        ("_platforms.yaml", PLATFORMS.into()),
+        ("a.yaml", host(&server, "imaging", "")),
+    ]);
+    let local = lab.folder("local").join("image.bin");
+    fs::write(&local, bytes(64 * 1024)).unwrap();
+    let all = job::Unattended {
+        production: true,
+        guarded: true,
+        guard_outside_production: true,
+    };
+    let plan_now = || {
+        job::plan_unattended(
+            &lab.workspace,
+            &Profiles::new(&lab.store, &lab.workspace),
+            &folder(""),
+            &send(&local, ""),
+            None,
+            &all,
+        )
+        .unwrap()
+    };
+    let plan = plan_now();
+    let digest = plan.review_digest();
+    assert_eq!(plan_now().review_digest(), digest);
+
+    // Same size, same modification time, other bytes.
+    let modified = fs::metadata(&local).unwrap().modified().unwrap();
+    fs::write(&local, other_bytes(64 * 1024)).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&local)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(fs::metadata(&local).unwrap().modified().unwrap(), modified);
+    assert_ne!(plan_now().review_digest(), digest);
+
+    let options = approved(&plan);
+    let job = job::start(&support::manager(), plan, options).unwrap();
+    let ran = follow(job, WAIT * 3, |_, _| {}).await;
+    let reason = ran.failure("a.yaml");
+    assert!(
+        reason.contains("its content is not the content it had when it was planned"),
+        "{reason}"
+    );
+    assert!(!served.path().join("images/image.bin").exists());
+}

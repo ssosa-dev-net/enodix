@@ -20,7 +20,7 @@ use std::net::{TcpListener, TcpStream};
 
 use enodix_core::credentials::{
     vault_file, AgentAccess, AgentEndpoint, AgentServer, CredentialProfile, CredentialStore,
-    KdfParams, MemoryStore, ProfileAuth, StoreContents, Vault,
+    KdfParams, MemoryStore, ProfileAuth, SecretValue, StoreContents, Vault,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -76,7 +76,17 @@ impl Setup {
 
     /// Serves the profile `lab` as the running app would.
     fn serve(&self) -> AgentServer {
+        self.serve_with(&[])
+    }
+
+    /// [`Self::serve`], with the named secrets `secrets` (name, value).
+    fn serve_with(&self, secrets: &[(&str, &str)]) -> AgentServer {
         let store = MemoryStore::new();
+        for (name, value) in secrets {
+            store
+                .put_secret(SCOPE, name, &SecretValue::new(*value))
+                .unwrap();
+        }
         store
             .put(
                 SCOPE,
@@ -571,6 +581,67 @@ fn hosts_that_cannot_be_tunnelled_are_listed_with_why() {
         .contains("only SSH is tunnelled"));
     let reason = tunnel.reason("behind/untrusted.yaml");
     assert!(reason.contains("connect to it once in the app"), "{reason}");
+    tunnel.end();
+}
+
+/// A proxy login the command line cannot send says what it waits for, as
+/// a command-line user reads it (#344): a secret not marked as a proxy
+/// login must be marked, and a proxy login's first use confirmed, on this
+/// computer: in the app or with enodix-cli (#387).
+#[test]
+fn a_proxy_login_it_cannot_send_says_what_must_be_done() {
+    let proxy_port = closed_port();
+    let host = |secret: &str| {
+        format!(
+            "address: 192.0.2.7\ncredential_profile: lab\nproxy: socks5://127.0.0.1:{proxy_port}\nproxy_login: {secret}\n"
+        )
+    };
+    let setup = Setup::new(&[
+        ("unmarked.yaml", host("netbox")),
+        ("first-use.yaml", host("corp-proxy")),
+    ]);
+    fs::write(
+        setup.data.join("known_hosts"),
+        format!("192.0.2.7 {DEVICE_KEY}\n"),
+    )
+    .unwrap();
+    // The user marked corp-proxy in the app, never netbox.
+    fs::write(
+        setup.data.join("login-places.json"),
+        format!(r#"{{"proxy_logins":[{{"workspace":"{SCOPE}","secret":"corp-proxy"}}]}}"#),
+    )
+    .unwrap();
+    let _app = setup.serve_with(&[("netbox", "api:t0ken"), ("corp-proxy", "alice:pw")]);
+    let tunnel = setup.start(&[]);
+
+    let reason = tunnel.reason("unmarked.yaml");
+    assert!(
+        reason.contains(
+            "the proxy login is the secret netbox, which is not marked as a proxy login on this computer"
+        ),
+        "{reason}"
+    );
+    assert!(
+        reason.contains(
+            "Mark it as a proxy login on this computer, in the app (its Credentials view) or with enodix-cli proxy-login mark, only if it was made to log in to that proxy"
+        ),
+        "{reason}"
+    );
+    assert!(!reason.contains("t0ken"), "{reason}");
+
+    let reason = tunnel.reason("first-use.yaml");
+    assert!(
+        reason.contains(
+            "the proxy login corp-proxy has not gone to a proxy from this computer before"
+        ),
+        "{reason}"
+    );
+    assert!(
+        reason.ends_with(
+            "until you confirm it in the app on this computer or with enodix-cli logins accept"
+        ),
+        "{reason}"
+    );
     tunnel.end();
 }
 

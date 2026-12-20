@@ -21,7 +21,7 @@ use serde::{Serialize, Serializer};
 
 use crate::import::is_secret_name;
 use crate::names;
-use crate::session::{DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT};
+use crate::session::DEFAULT_SSH_PORT;
 use crate::workspace::{
     CustomField, Encoding, Environment, FlowControl, Folder, HostId, Interval, LogTimeZone, Parity,
     Problem, Protocol, ResolvedHost, TerminalType, Workspace,
@@ -146,6 +146,12 @@ pub struct ExportedHost {
     /// Why the jump hosts of an SSH host cannot be worked out, if they
     /// cannot.
     pub jump_chain_error: Option<String>,
+    /// The proxy its first hop (its first jump host, else itself) is
+    /// reached through (#127), as the setting writes it, never with a
+    /// login; a proxy command as `command ` and the command. `None` when
+    /// there is none, and for a serial host. A script must not connect to
+    /// such a host directly: the tunnels carry it.
+    pub proxy: Option<String>,
 }
 
 /// The settings that apply to a host, values only.
@@ -180,6 +186,16 @@ pub struct ExportedSettings {
     /// `local`, `offset` or `utc` (#150).
     pub log_time_zone: LogTimeZone,
     pub log_header: bool,
+    /// A new file at midnight (#152).
+    pub log_rotate_daily: bool,
+    /// MiB at which a new file starts; 0 never (#152).
+    pub log_max_size: u32,
+    /// Days session log files are kept; 0 keeps all (#152).
+    pub log_keep_days: u32,
+    /// Whether the bytes as received are logged beside the text (#152).
+    pub log_raw: bool,
+    /// Whether the session log notes the steps and pastes run in it (#153).
+    pub log_actions: bool,
     pub backup_on_login: bool,
     /// How many config history versions are kept; 0 keeps all.
     pub backup_keep_versions: u32,
@@ -302,7 +318,7 @@ pub fn export_within(
 }
 
 /// The ids of the hosts `limit` names, in export order.
-fn selected(workspace: &Workspace, limit: &Limit) -> Result<Vec<HostId>, ExportError> {
+pub(crate) fn selected(workspace: &Workspace, limit: &Limit) -> Result<Vec<HostId>, ExportError> {
     match limit {
         Limit::All => Ok(sorted(hosts_below(workspace.tree()))),
         Limit::Folder(path) => {
@@ -362,7 +378,7 @@ fn hosts_below(folder: &Folder) -> Vec<HostId> {
 
 /// The folder at `path` below `root`: each name (trimmed) matched exactly,
 /// else ignoring case.
-fn find_folder<'a>(root: &'a Folder, path: &str) -> Option<&'a Folder> {
+pub(crate) fn find_folder<'a>(root: &'a Folder, path: &str) -> Option<&'a Folder> {
     path.split(['/', '\\'])
         .map(str::trim)
         .filter(|name| !name.is_empty())
@@ -445,6 +461,10 @@ fn exported_host(workspace: &Workspace, resolved: &ResolvedHost) -> ExportedHost
         settings: exported_settings(resolved),
         jump_hosts,
         jump_chain_error,
+        proxy: (resolved.settings.protocol.value != Protocol::Serial)
+            .then(|| workspace.first_hop(resolved).proxy_route())
+            .flatten()
+            .map(|proxy| proxy.to_string()),
     }
 }
 
@@ -456,8 +476,8 @@ fn exported_settings(resolved: &ResolvedHost) -> ExportedSettings {
         protocol,
         port: match protocol {
             Protocol::Ssh => Some(resolved.port_or(DEFAULT_SSH_PORT)),
-            Protocol::Telnet => Some(resolved.port_or(DEFAULT_TELNET_PORT)),
-            Protocol::Serial => settings.port.as_ref().map(|port| port.value),
+            Protocol::Telnet => Some(resolved.telnet_port()),
+            Protocol::Raw | Protocol::Serial => settings.port.as_ref().map(|port| port.value),
         },
         credential_profile: settings
             .credential_profile
@@ -479,6 +499,11 @@ fn exported_settings(resolved: &ResolvedHost) -> ExportedSettings {
         log_timestamps: settings.log_timestamps.value,
         log_time_zone: settings.log_time_zone.value,
         log_header: settings.log_header.value,
+        log_rotate_daily: settings.log_rotate_daily.value,
+        log_max_size: settings.log_max_size.value,
+        log_keep_days: settings.log_keep_days.value,
+        log_raw: settings.log_raw.value,
+        log_actions: settings.log_actions.value,
         backup_on_login: settings.backup_on_login.value,
         backup_keep_versions: settings.backup_keep_versions.value,
         backup_keep_days: settings.backup_keep_days.value,

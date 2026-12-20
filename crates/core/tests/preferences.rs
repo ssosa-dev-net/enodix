@@ -429,7 +429,12 @@ right_panel_hidden: true
             highlighting: false,
             confirm_multi_line_paste: false,
             confirm_line_break_paste: false,
+            guard_outside_production: true,
             check_for_updates: false,
+            vault_lock_minutes: 0,
+            // A file written before #96's second part locks with the
+            // computer: the default.
+            vault_lock_with_computer: true,
             reconnect_restored_tabs: false,
             bell: Bell::Mark,
             left_panel_width: 512,
@@ -446,6 +451,8 @@ right_panel_hidden: true
             custom_colors: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
             snippet_keys: BTreeMap::new(),
+            keymap: BTreeMap::new(),
+            keymap_resolved: BTreeMap::new(),
         }
     );
 }

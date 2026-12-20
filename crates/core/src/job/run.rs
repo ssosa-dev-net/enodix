@@ -10,16 +10,20 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
 
 use super::script::{self, ScriptOptions};
-use super::{file, BackupWork, EnableSecret, JobPlan, JobStep, PlannedHost, TimeoutSource};
+use super::HOST_VAULT_LOCKED;
+use super::{
+    fetch, file, held::JobLogins, BackupWork, Console, EnableSecret, JobPlan, JobStep, JobSteps,
+    PlannedHost, TimeoutSource,
+};
 use crate::approvals::Approvals;
-use crate::configs::{ConfigStore, GitOutcome, SaveOutcome};
+use crate::configs::{ConfigStore, GitOutcome, MaskRules, SaveOutcome};
 use crate::enrich::CollectedFacts;
 use crate::files::Hashes;
 use crate::logging::PlainText;
 use crate::session::{
-    AgentForwardingDecision, CloseReason, HostKeyDecision, HostKeyQuestion, LoginPrompt, OpenError,
-    SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshTarget,
-    TerminalSize,
+    AgentForwardingDecision, CloseReason, HostKeyDecision, HostKeyQuestion, HostSession,
+    LoginPrompt, OpenError, OpenOptions, RemoteForwardDecision, SessionEvent, SessionEvents,
+    SessionId, SessionManager, SessionState, SessionTarget, SshTarget, TerminalSize,
 };
 use crate::workspace::HostId;
 
@@ -96,6 +100,11 @@ pub struct JobOptions {
     /// ([`StartError::Changed`], #158). `None`: not checked (headless runs
     /// show nothing first).
     pub previewed: Option<String>,
+    /// [`SessionManager::logins_generation`] read before the plan was
+    /// worked out (#96): if the vault was locked since, no host connects
+    /// ([`super::HOST_VAULT_LOCKED`]). `None`: read when the job starts
+    /// (for a plan worked out just before, as the headless binary does).
+    pub logins_as_of: Option<u64>,
 }
 
 impl Default for JobOptions {
@@ -109,6 +118,7 @@ impl Default for JobOptions {
             script: None,
             approvals: Approvals::in_memory(),
             previewed: None,
+            logins_as_of: None,
         }
     }
 }
@@ -119,6 +129,9 @@ impl Default for JobOptions {
 pub enum HostState {
     /// Not started yet: other hosts take all the room.
     Waiting,
+    /// A host on a serial console, waiting for its port (#134): another
+    /// host of this job or of another job is on it.
+    WaitingForPort { port: String },
     /// Its session is being opened.
     Connecting,
     /// Logged in; the snippet is being sent.
@@ -156,7 +169,14 @@ pub enum JobEvent {
     Output { host: HostId, text: String },
     /// A config backup kept (or found unchanged) the host's configuration;
     /// the host's [`HostState::Done`] follows.
-    Backup { host: HostId, outcome: SaveOutcome },
+    /// `retention`: why it did not delete all that the host's retention
+    /// asks (#357), if it did not; live only, not kept with the run.
+    Backup {
+        host: HostId,
+        outcome: SaveOutcome,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retention: Option<String>,
+    },
     /// A config backup's run was written to the git store (#163): sent
     /// once, only when a repository is named, before [`JobEvent::Finished`].
     GitStore { outcome: GitOutcome },
@@ -218,6 +238,22 @@ pub struct HostResult {
     /// For a file job: the bytes sent to the host (`None` when nothing
     /// went through).
     pub bytes: Option<u64>,
+    /// For a fetch job: the file that was fetched (`None` when nothing
+    /// was).
+    pub fetched: Option<FetchedFile>,
+}
+
+/// The file a fetch job brought from a host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchedFile {
+    /// Where it was saved, the whole path.
+    pub path: String,
+    /// Its size in bytes.
+    pub size: u64,
+    /// Its MD5 and SHA-256, read from the saved file (`None` if it could
+    /// not be read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hashes: Option<Hashes>,
 }
 
 /// Why a plan cannot start.
@@ -345,6 +381,10 @@ pub fn start(
     options: JobOptions,
 ) -> Result<Job, StartError> {
     check(&plan, &options)?;
+    let mut plan = plan;
+    let as_of = options
+        .logins_as_of
+        .unwrap_or_else(|| manager.logins_generation());
     let (events_tx, events) = mpsc::unbounded_channel();
     let (cancel_tx, cancel) = watch::channel(false);
     if let Some(script) = options.script.as_ref().filter(|_| plan.step.runs_script()) {
@@ -365,13 +405,31 @@ pub fn start(
             cancel: JobCanceller(Arc::new(cancel_tx)),
         });
     }
+    // The hosts' logins wait where a lock wipes them, until each connects.
+    let logins = JobLogins::hold(manager, as_of, &mut plan.hosts);
     if let JobStep::SendFile { overwrite, .. } = plan.step {
         file::spawn(
             plan,
+            logins,
             overwrite,
             options.parallel,
             manager.known_hosts(),
             options.approvals.clone(),
+            events_tx,
+            cancel,
+        );
+        return Ok(Job {
+            events,
+            cancel: JobCanceller(Arc::new(cancel_tx)),
+        });
+    }
+    if let JobStep::FetchFile { overwrite, .. } = plan.step {
+        fetch::spawn(
+            plan,
+            logins,
+            overwrite,
+            options.parallel,
+            manager.known_hosts(),
             events_tx,
             cancel,
         );
@@ -393,21 +451,29 @@ pub fn start(
         });
     }
     let git_store = configs.clone();
+    let masking: std::collections::HashMap<HostId, MaskRules> = plan
+        .hosts
+        .iter()
+        .map(|host| (host.id.clone(), super::masking_of(&host.work)))
+        .collect();
     let tasks: Vec<_> = plan
         .hosts
         .into_iter()
-        .map(|host| {
+        .enumerate()
+        .map(|(index, host)| {
             let named = (host.id.clone(), host.name.clone());
-            let runner = HostRunner::new(
+            let mut runner = HostRunner::new(
                 manager,
                 events_tx.clone(),
                 &host.id,
                 options.clone(),
                 configs.clone(),
             );
+            runner.logins_as_of = Some(logins.as_of());
+            let login = (logins.clone(), index);
             (
                 named,
-                tokio::spawn(runner.run(host, room.clone(), cancel.clone())),
+                tokio::spawn(runner.run(host, login, room.clone(), cancel.clone())),
             )
         })
         .collect();
@@ -430,19 +496,23 @@ pub fn start(
                     exit_status: None,
                     facts: None,
                     bytes: None,
+                    fetched: None,
                 }
             });
             hosts.push(result);
         }
         if let Some((store, workspace)) = git_store {
-            let backed_up: Vec<HostId> = hosts
+            let backed_up: Vec<(HostId, MaskRules)> = hosts
                 .iter()
                 .filter(|host| host.backup.is_some())
-                .map(|host| host.id.clone())
+                .map(|host| {
+                    let rules = masking.get(&host.id).cloned().unwrap_or_default();
+                    (host.id.clone(), rules)
+                })
                 .collect();
             if !backed_up.is_empty() {
                 let outcome = tokio::task::spawn_blocking(move || {
-                    store.commit_run(&workspace, &backed_up, "Config backup")
+                    store.commit_run_masking(&workspace, &backed_up, "Config backup")
                 })
                 .await
                 .unwrap_or_else(|error| {
@@ -498,6 +568,22 @@ struct HostRunner {
     session: Option<SessionId>,
     /// The line last sent, trimmed: a pager line is never the echo of it.
     last_sent: String,
+    /// The host logs in by the session's answers to the device's own
+    /// questions (telnet, #134): before the first prompt, a password
+    /// question is the login's, the session's to answer, not the job's.
+    answered_login: bool,
+    /// The password the session answers the login with (telnet, #134),
+    /// until the first prompt: what a device that echoes it shows is kept
+    /// as [`HIDDEN_SECRET`].
+    login_secret: Option<EnableSecret>,
+    /// The generation its sessions are opened as of (#96,
+    /// [`SessionManager::open_with_as_of`]): a lock since then refuses
+    /// them (for a backup on login: since its session started
+    /// connecting). `None`: not checked.
+    logins_as_of: Option<u64>,
+    /// While a snippet's steps run (#162): the answers to secret-looking
+    /// variables, never kept in the output should the device echo them.
+    step_secrets: Vec<String>,
 }
 
 /// How long a pager line must stay the last thing shown before it is
@@ -648,6 +734,84 @@ fn changes_prompt(line: &str) -> bool {
 /// How long a closed session may take to say so before it is let go.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
+/// The longest a job waits for a serial console to answer its logout
+/// command before it closes the port (#134).
+const LOGOUT_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a serial console must stay quiet after answering the logout
+/// command for the logout to count as done (#134).
+const LOGOUT_QUIET: Duration = Duration::from_millis(500);
+
+/// Why a host on the serial port `port` fails when a terminal has the port
+/// open (#134): a job never shares a port, nor takes one over.
+fn port_open_elsewhere(port: &str) -> String {
+    format!(
+        "the serial port {port} is open in a terminal, and a job never shares a port or takes one over; nothing was sent (close that session, then run the job again)"
+    )
+}
+
+/// The line a job adds to the output of a host on the serial port `port`
+/// that it left logged in, its platform having no logout command (#134).
+pub fn console_left_logged_in(platform: &str, port: &str) -> String {
+    format!(
+        "[enodix: the platform {platform} has no logout command, so the console on {port} was left logged in: closing the port does not log out]\n"
+    )
+}
+
+/// The line a job adds to the output of a host on the serial port `port`
+/// whose logout it could not see through (#134): `why`.
+pub fn console_may_be_logged_in(port: &str, why: &str) -> String {
+    format!("[enodix: the console on {port} may still be logged in: {why}]\n")
+}
+
+/// A login question as a console shows it after a logout that did not
+/// end the login (#134), matched on the last line trimmed.
+fn login_question(line: &str) -> bool {
+    static QUESTION: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    QUESTION
+        .get_or_init(|| {
+            Regex::new(r"(?i)(user ?name|login|user|password)\s*:$").expect("a valid pattern")
+        })
+        .is_match(line.trim())
+}
+
+/// What a backup says of its host's retention (#357), when it did not
+/// delete all that the workspace asks: a value not approved on this
+/// computer, or deleting by age held.
+fn retention_note(
+    asked: crate::configs::Retention,
+    allowed: crate::configs::Retention,
+    held: Option<&crate::configs::PruneHeld>,
+) -> Option<String> {
+    let mut notes = Vec::new();
+    let plural = |n: u32, one: &str, many: &str| {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {many}")
+        }
+    };
+    if let (Some(versions), None) = (asked.keep_versions, allowed.keep_versions) {
+        notes.push(format!(
+            "The workspace asks to keep only {}: not approved on this computer, so none was deleted (approve it in the host's settings).",
+            plural(versions, "version", "versions")
+        ));
+    }
+    if let (Some(days), None) = (asked.keep_days, allowed.keep_days) {
+        notes.push(format!(
+            "The workspace asks to keep versions only {}: not approved on this computer, so none was deleted by age (approve it in the host's settings).",
+            plural(days, "day", "days")
+        ));
+    }
+    if let Some(held) = held {
+        notes.push(format!(
+            "{} The host's settings ask whether to delete them.",
+            held.explanation()
+        ));
+    }
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
+
 /// Backs `host` up over a second channel on the connected session `of`
 /// (or, if the device refuses one and the host has a target, a second
 /// connection); keeps the configuration in `configs`' store under its
@@ -658,14 +822,20 @@ pub(super) async fn back_up_on_login(
     of: SessionId,
     configs: (ConfigStore, String),
     command_timeout: Duration,
+    logins_as_of: u64,
+    approvals: Approvals,
 ) -> HostResult {
     let options = JobOptions {
         command_timeout,
+        approvals,
         ..JobOptions::default()
     };
     // Nobody follows its events: the outcome is the result.
     let (events, _) = mpsc::unbounded_channel();
     let mut runner = HostRunner::new(manager, events, &host.id, options, Some(configs));
+    // A second connection (a device that refuses a second channel) is
+    // refused after a lock since the session connected (#96).
+    runner.logins_as_of = Some(logins_as_of);
     let mut session = None;
     let state = runner
         .drive(&host, &mut session, Open::Channel { of })
@@ -697,12 +867,17 @@ impl HostRunner {
             watch: None,
             session: None,
             last_sent: String::new(),
+            answered_login: false,
+            login_secret: None,
+            logins_as_of: None,
+            step_secrets: Vec::new(),
         }
     }
 
     async fn run(
         mut self,
-        host: PlannedHost,
+        mut host: PlannedHost,
+        (logins, index): (Arc<JobLogins>, usize),
         room: Arc<Semaphore>,
         mut cancel: watch::Receiver<bool>,
     ) -> HostResult {
@@ -715,6 +890,10 @@ impl HostRunner {
         // Held until the session has closed, so that no more than
         // `parallel` connections are ever open.
         let mut permit = None;
+        // A serial console's port, held the same way (#134): one job's host
+        // at a time on it. Taken before a place among the `parallel`, so
+        // that a host waiting for its port holds no place.
+        let mut claim = None;
         let mut session: Opened = None;
         // Read as the host starts: an approval given since pre-flight
         // counts, one taken back does too.
@@ -724,11 +903,35 @@ impl HostRunner {
                 return self.finish(host, session, failed(reason)).await;
             }
         }
+        let port = host
+            .work
+            .console
+            .as_ref()
+            .and_then(Console::serial_port)
+            .map(str::to_string);
         let state = tokio::select! {
             state = async {
+                if let Some(port) = &port {
+                    self.state(HostState::WaitingForPort { port: port.clone() });
+                    claim = Some(self.manager.claim_serial_port(port).await);
+                }
                 match room.acquire_owned().await {
                     Ok(room) => permit = Some(room),
                     Err(_) => return HostState::Cancelled,
+                }
+                // Just before the port is opened: a terminal's session on
+                // it (one open since the claim is refused; the job's own
+                // are closed and discarded before their claim is let go).
+                if let Some(port) = &port {
+                    if self.manager.serial_port_session(port).is_some() {
+                        return failed(port_open_elsewhere(port));
+                    }
+                }
+                // Its login, just before it connects: none after a lock
+                // (#96).
+                match logins.take(index) {
+                    Some(work) => host.work = work,
+                    None => return failed(HOST_VAULT_LOCKED.into()),
                 }
                 self.drive(&host, &mut session, Open::Connect).await
             } => state,
@@ -736,6 +939,7 @@ impl HostRunner {
         };
         let result = self.finish(host, session, state).await;
         drop(permit);
+        drop(claim);
         result
     }
 
@@ -746,7 +950,8 @@ impl HostRunner {
         mut session: Opened,
         state: HostState,
     ) -> HostResult {
-        if let Some((id, events)) = session.take() {
+        if let Some((id, mut events)) = session.take() {
+            self.leave_console(&host, id, &mut events).await;
             self.close(id, events).await;
         }
         let rest = self.text.finish();
@@ -762,7 +967,105 @@ impl HostRunner {
             exit_status: None,
             facts: None,
             bytes: None,
+            fetched: None,
         }
+    }
+
+    /// For a host on a serial console that the job logged in to (it
+    /// showed a prompt): logs out with the platform's logout command, since
+    /// closing the port does not (#134), whatever the host's state (a host
+    /// that failed or was cancelled after the login too). Only at a prompt:
+    /// a pager, a question or a command still running would take the line
+    /// for something else, so then nothing is sent and the output says the
+    /// console may still be logged in; so it does when the console answers
+    /// the logout with a prompt or a login question. With no logout
+    /// command, the output says the console stays logged in.
+    async fn leave_console(
+        &mut self,
+        host: &PlannedHost,
+        id: SessionId,
+        events: &mut SessionEvents,
+    ) {
+        let Some(console) = &host.work.console else {
+            return;
+        };
+        let Some(port) = console.serial_port() else {
+            return;
+        };
+        if self.at.is_none() {
+            return;
+        }
+        let Some(command) = &console.logout else {
+            self.note(console_left_logged_in(&host.platform, port));
+            return;
+        };
+        let Ok(patterns) = self.patterns(host) else {
+            return;
+        };
+        let line = self.text.current_line();
+        let at_prompt = !line.trim().is_empty()
+            && !self.pager_shown(&patterns)
+            && !login_question(&line)
+            && (patterns.prompt_line.is_match(&line) || patterns.prompt_end.is_match(&line));
+        if !self.manager.is_connected(id) {
+            self.note(console_may_be_logged_in(
+                port,
+                "the port closed before the job could log out",
+            ));
+            return;
+        }
+        if !at_prompt {
+            let why = if line.trim().is_empty() {
+                format!("the console was not at its prompt (it showed nothing on its last line), so {command:?} was not sent")
+            } else {
+                format!(
+                    "the console was not at its prompt (its last line is {:?}), so {command:?} was not sent",
+                    line.trim()
+                )
+            };
+            self.note(console_may_be_logged_in(port, &why));
+            return;
+        }
+        self.last_sent = command.trim().to_string();
+        if self
+            .manager
+            .write(id, format!("{command}\r").into_bytes())
+            .is_err()
+        {
+            return;
+        }
+        let until = Instant::now() + LOGOUT_WAIT;
+        let mut quiet_until = until;
+        loop {
+            match tokio::time::timeout_at(quiet_until.min(until), events.next()).await {
+                Ok(Some(SessionEvent::Output(bytes))) => {
+                    self.take(events, &bytes);
+                    quiet_until = Instant::now() + LOGOUT_QUIET;
+                }
+                Ok(Some(SessionEvent::State(SessionState::Closed(_))) | None) | Err(_) => break,
+                Ok(Some(_)) => {}
+            }
+        }
+        let after = self.text.current_line();
+        let after = after.trim();
+        let still = !after.is_empty()
+            && (login_question(after)
+                || patterns.prompt_line.is_match(after)
+                || patterns.prompt_end.is_match(after));
+        if still {
+            self.note(console_may_be_logged_in(
+                port,
+                &format!("after {command:?} it showed {after:?}"),
+            ));
+        }
+    }
+
+    /// Adds `note` (a whole line) to the output, after what the device
+    /// showed so far.
+    fn note(&mut self, note: String) {
+        let line = self.text.finish();
+        self.add_output(line);
+        self.add_output(note);
     }
 
     /// Closes the session `id` and waits (a little) until it has, keeping
@@ -801,6 +1104,16 @@ impl HostRunner {
             Ok(patterns) => patterns,
             Err(reason) => return failed(reason),
         };
+        self.answered_login = matches!(open, Open::Connect) && work.console.is_some();
+        if self.answered_login {
+            self.login_secret = work
+                .console
+                .as_ref()
+                .and_then(|console| console.origin.login_answers())
+                .and_then(|answers| answers.password())
+                .filter(|password| !password.trim().is_empty())
+                .map(|password| EnableSecret(password.to_string()));
+        }
         self.state(HostState::Connecting);
         if let Err(reason) = self.open(host, session, open).await {
             return failed(reason);
@@ -812,7 +1125,10 @@ impl HostRunner {
         self.session = Some(id);
         self.state(HostState::Running);
 
-        match self.wait_for(events, &patterns, false, Expect::First).await {
+        let first = self.wait_for(events, &patterns, false, Expect::First).await;
+        // The login is over: what the device shows from now is its own.
+        self.login_secret = None;
+        match first {
             Ok(Shown::Prompt) => {}
             // A password question before the first prompt is the login's
             // (a second login in-band), never the privilege command's.
@@ -824,6 +1140,12 @@ impl HostRunner {
             }
             Err(error) => {
                 return failed(match error {
+                    NoPrompt::TimedOut if self.answered_login => format!(
+                        "no prompt after logging in: the device showed nothing more for {}, and its last line is {:?} (were its login questions answered from the credential profile, and does the platform {}'s prompt pattern match?)",
+                        span(self.options.command_timeout),
+                        self.text.current_line().trim(),
+                        host.platform
+                    ),
                     NoPrompt::TimedOut => format!(
                         "no prompt after logging in: the device showed nothing more for {} (does the platform {}'s prompt pattern match?)",
                         span(self.options.command_timeout),
@@ -858,6 +1180,10 @@ impl HostRunner {
                 Ok(Shown::PrivilegePrompt) => return failed(asked_for_password(command)),
                 Err(error) => return failed(self.no_prompt_after(&quoted(command), error)),
             }
+        }
+        // A snippet with steps: the core runs them (#162).
+        if let Some(steps) = &work.steps {
+            return self.run_steps(id, events, host, steps).await;
         }
         // The prompt the snippet starts at: a line typed at any other (in a
         // configuration mode, say) may change it.
@@ -906,6 +1232,120 @@ impl HostRunner {
             }
         }
         HostState::Done
+    }
+
+    /// Runs a snippet's steps on the host (#162), through the core's step
+    /// runner, taking the session's output as it goes; the host's final
+    /// state. The steps' stops, timeouts and kept values end the host as
+    /// they end a run on an open session (the reason says at which step,
+    /// after which line), and so does a line of output the platform's error
+    /// patterns match, unless the job carries on after errors. A run whose
+    /// device ended the session at its last step (a step that logs out) is
+    /// done.
+    async fn run_steps(
+        &mut self,
+        id: SessionId,
+        events: &mut SessionEvents,
+        host: &PlannedHost,
+        steps: &JobSteps,
+    ) -> HostState {
+        let mut plan = steps.plan.clone();
+        if let Some(pattern) = &host.work.error_patterns {
+            plan = match plan.stopping_at_error_lines(pattern) {
+                Ok(plan) => plan,
+                Err(reason) => return failed(format!("the platform {}: {reason}", host.platform)),
+            };
+        }
+        let errors = host.work.error_patterns.clone();
+        self.step_secrets = steps.secrets.clone();
+        let run = crate::steps::run_in_job(
+            self.manager.clone(),
+            id,
+            plan,
+            host.guard.clone(),
+            steps.line_delay,
+        );
+        tokio::pin!(run);
+        let mut closed = None;
+        let ended = loop {
+            tokio::select! {
+                ended = &mut run => break ended,
+                event = events.next() => match event {
+                    Some(SessionEvent::Output(bytes)) => self.take(events, &bytes),
+                    Some(SessionEvent::State(SessionState::Closed(reason))) => {
+                        closed = Some(reason);
+                    }
+                    Some(_) => {}
+                    // The session is gone: the run sees it end too.
+                    None => break (&mut run).await,
+                },
+            }
+        };
+        let (end, at_the_end) = match ended {
+            Ok(ended) => ended,
+            Err(reason) => return failed(self.hide_step_secrets(reason)),
+        };
+        if matches!(end, crate::steps::RunEnd::SessionEnded { .. }) && at_the_end {
+            // How it ended may come just after the run saw it.
+            if closed.is_none() {
+                closed = self.closed_within(events, CLOSE_WAIT).await;
+            }
+            if matches!(closed, Some(CloseReason::RemoteExited { .. })) {
+                return HostState::Done;
+            }
+        }
+        match end {
+            crate::steps::RunEnd::Finished => HostState::Done,
+            // A line the platform's error patterns match: say the line,
+            // not the patterns.
+            crate::steps::RunEnd::Stopped {
+                step,
+                line,
+                pattern,
+                shown,
+            } if errors.as_deref() == Some(pattern.as_str()) => {
+                let after = match line {
+                    Some(line) => format!(" (after \u{201c}{line}\u{201d})"),
+                    None => String::new(),
+                };
+                failed(self.hide_step_secrets(format!(
+                    "Stopped at step {}{after}: the device answered \u{201c}{}\u{201d}, which the platform {}'s error patterns match. Nothing more was sent.",
+                    step + 1,
+                    shown.trim(),
+                    host.platform
+                )))
+            }
+            end => failed(self.hide_step_secrets(end.message())),
+        }
+    }
+
+    /// Takes the session's output until it says it closed (why), at most
+    /// `within`.
+    async fn closed_within(
+        &mut self,
+        events: &mut SessionEvents,
+        within: Duration,
+    ) -> Option<CloseReason> {
+        let until = Instant::now() + within;
+        loop {
+            match tokio::time::timeout_at(until, events.next()).await {
+                Ok(Some(SessionEvent::Output(bytes))) => self.take(events, &bytes),
+                Ok(Some(SessionEvent::State(SessionState::Closed(reason)))) => return Some(reason),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return None,
+            }
+        }
+    }
+
+    /// `text` with the answers to secret-looking variables a snippet's
+    /// steps were given hidden (#94, #162).
+    fn hide_step_secrets(&self, mut text: String) -> String {
+        for secret in &self.step_secrets {
+            if !secret.is_empty() && text.contains(secret.as_str()) {
+                text = text.replace(secret.as_str(), HIDDEN_SECRET);
+            }
+        }
+        text
     }
 
     /// Sends the show-config command and keeps what it showed, without
@@ -976,12 +1416,23 @@ impl HostRunner {
                 backup.ignored_lines.as_deref(),
             )
             .map_err(|error| format!("the configuration could not be kept: {error}"))?;
-        // The version is kept whatever happens here; a history that cannot
-        // be pruned is only left longer.
-        let _ = store.prune(workspace, &host.id, backup.retention);
+        // Only what the user approved on this computer deletes (#357). The
+        // version is kept whatever happens here; a history that cannot be
+        // pruned is only left longer.
+        let allowed =
+            self.options
+                .approvals
+                .allowed_retention(workspace, host.id.as_str(), backup.retention);
+        let pruned = store.prune(workspace, &host.id, allowed).ok();
+        let retention = retention_note(
+            backup.retention,
+            allowed,
+            pruned.as_ref().and_then(|pruned| pruned.held.as_ref()),
+        );
         let _ = self.events.send(JobEvent::Backup {
             host: self.id.clone(),
             outcome: outcome.clone(),
+            retention,
         });
         self.backup = Some(outcome);
         Ok(())
@@ -1151,20 +1602,66 @@ impl HostRunner {
         let connect = |runner: &Self, target: &SshTarget| {
             // A job never forwards the agent (#26) and never types anti-idle
             // text (#111): only a terminal the user works in does.
-            let target = SshTarget {
+            let target = SessionTarget::Ssh(SshTarget {
                 agent_forwarding: false,
                 anti_idle: None,
                 ..target.clone()
-            };
-            runner
-                .manager
-                .open(SessionTarget::Ssh(target), JOB_TERMINAL_SIZE)
+            });
+            match runner.logins_as_of {
+                Some(as_of) => runner.manager.open_with_as_of(
+                    target,
+                    JOB_TERMINAL_SIZE,
+                    OpenOptions::default(),
+                    as_of,
+                ),
+                None => Ok(runner.manager.open(target, JOB_TERMINAL_SIZE)),
+            }
+            .map_err(|_| HOST_VAULT_LOCKED.to_string())
         };
         let Open::Channel { of } = open else {
+            if let Some(console) = &host.work.console {
+                // Logged in by the session's answers to the device's
+                // questions, never logged, never asking (#134).
+                let opened = HostSession {
+                    target: console.session_target(),
+                    origin: console.origin.clone(),
+                    login: super::SessionLogin::Typed,
+                    note: None,
+                };
+                // A serial console's port is the job's (claimed in `run`);
+                // a lock since the plan refuses the session (#96).
+                let as_of = self
+                    .logins_as_of
+                    .unwrap_or_else(|| self.manager.logins_generation());
+                let open = if console.serial_port().is_some() {
+                    SessionManager::open_host_claimed_as_of
+                } else {
+                    SessionManager::open_host_as_of
+                };
+                let opened = open(
+                    &self.manager,
+                    opened,
+                    JOB_TERMINAL_SIZE,
+                    OpenOptions::default(),
+                    as_of,
+                )
+                .map_err(|_| HOST_VAULT_LOCKED.to_string())?;
+                let (id, events) = session.insert(opened);
+                let id = *id;
+                self.connect(id, events).await?;
+                // A console says nothing until it is woken with Enter, which
+                // the login answers take for no typing of the user's.
+                if console.serial_port().is_some()
+                    && self.manager.write(id, b"\r".to_vec()).is_err()
+                {
+                    return Err("the console's port closed before it could be woken".into());
+                }
+                return Ok(());
+            }
             let Some(target) = &host.work.target else {
                 return Err("there is nothing to connect it with".into());
             };
-            let (id, events) = session.insert(connect(self, target));
+            let (id, events) = session.insert(connect(self, target)?);
             return self.connect(*id, events).await;
         };
         let (id, mut events) = self
@@ -1188,7 +1685,7 @@ impl HostRunner {
                 "the device refused a second channel ({refused}), and the login was typed or asked for, so a second connection would have to ask for it again"
             ));
         };
-        let (id, events) = session.insert(connect(self, target));
+        let (id, events) = session.insert(connect(self, target)?);
         self.connect(*id, events)
             .await
             .map_err(|reason| format!("the device refused a second channel ({refused}), and a second connection failed: {reason}"))
@@ -1236,12 +1733,22 @@ impl HostRunner {
                         .manager
                         .decide_agent_forwarding(id, AgentForwardingDecision::WithoutForwarding);
                 }
+                // Nor does it open remote forwards (it opens no forwards).
+                Some(SessionEvent::RemoteForward(_)) => {
+                    let _ = self
+                        .manager
+                        .decide_remote_forward(id, RemoteForwardDecision::DoNotOpen);
+                }
                 Some(
                     SessionEvent::Algorithms(_)
                     | SessionEvent::LogFailed(_)
                     | SessionEvent::Backup(_)
                     | SessionEvent::Forwards(_)
-                    | SessionEvent::Transfer(_),
+                    | SessionEvent::Transfer(_)
+                    | SessionEvent::ZmodemOffer(_)
+                    | SessionEvent::ZmodemOfferClosed
+                    | SessionEvent::LoginAnswered(_)
+                    | SessionEvent::Waiting(_),
                 ) => {}
                 None => return Err(refused.unwrap_or_else(|| "the session went away".into())),
             }
@@ -1377,6 +1884,10 @@ impl HostRunner {
         if let Some(settle) = settle {
             return Some((Shown::Prompt, settle));
         }
+        // The login's password question, which the session answers.
+        if expect == Expect::First && self.answered_login {
+            return None;
+        }
         patterns
             .privilege_prompt
             .as_ref()
@@ -1400,11 +1911,15 @@ impl HostRunner {
             return;
         }
         // Complete lines: an echoed secret is whole in one of them.
-        if let Some(secret) = &self.typed_secret {
+        for secret in [&self.typed_secret, &self.login_secret]
+            .into_iter()
+            .flatten()
+        {
             if text.contains(&secret.0) {
                 text = text.replace(&secret.0, HIDDEN_SECRET);
             }
         }
+        text = self.hide_step_secrets(text);
         if self.echo.is_some() {
             text = self.hide_echo(text);
         }
@@ -1771,6 +2286,24 @@ fn span(duration: Duration) -> String {
 /// Why a host whose key was not trusted failed.
 pub(crate) fn host_key_refused(question: &HostKeyQuestion) -> String {
     let at = format!("{} port {}", question.host, question.port);
+    if let Some(command) = &question.proxy_command {
+        return format!(
+            "the proxy command {} for {at} is not approved on this computer; a job never approves one: open the host once in a terminal and choose Always run",
+            command.command
+        );
+    }
+    if let Some(file) = &question.ca_file {
+        return format!(
+            "the workspace's TLS CA file {} for {at} is not approved on this computer; a job never approves one: connect once in a terminal to check and approve it",
+            file.path
+        );
+    }
+    if let Some(why) = &question.tls {
+        return format!(
+            "the TLS certificate of {at} is not trusted ({}: {why}); a job never trusts a certificate: connect once in a terminal to check and trust it",
+            question.key.fingerprint
+        );
+    }
     if question.changed() {
         format!(
             "the host key of {at} has changed since it was trusted ({}); a job never accepts a changed key: connect in a terminal to check it",
@@ -1796,10 +2329,15 @@ pub(crate) fn login_question_refused(prompt: &LoginPrompt) -> String {
     } else {
         questions.join(", ")
     };
-    let from = if prompt.name.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", prompt.name)
+    let jump_host = prompt
+        .device
+        .as_ref()
+        .and_then(|device| device.jump_host.as_deref());
+    let from = match (jump_host, prompt.name.is_empty()) {
+        (Some(jump_host), true) => format!(" (jump host {jump_host})"),
+        (Some(jump_host), false) => format!(" (jump host {jump_host}: {})", prompt.name),
+        (None, true) => String::new(),
+        (None, false) => format!(" ({})", prompt.name),
     };
     format!("the login asked {questions}{from}; a job never answers login questions")
 }

@@ -11,8 +11,8 @@ use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 pub(crate) use super::ssh::SubsystemRefusal;
 use super::ssh::{self, Connected};
 use super::{
-    HostKeyAsker, HostKeyDecision, HostKeyQuestion, LoginPrompt, NegotiatedAlgorithms, OpenError,
-    Prompter, QuestionId, QuestionIds, Reply, SessionEvent, SshTarget, UserWait,
+    HostKeyAsker, HostKeyDecision, HostKeyQuestion, LockGate, LoginPrompt, NegotiatedAlgorithms,
+    OpenError, Prompter, QuestionId, QuestionIds, Reply, SessionEvent, SshTarget, UserWait,
 };
 use crate::known_hosts::KnownHosts;
 
@@ -52,6 +52,9 @@ pub enum Lost {
 }
 
 fn parenthesised(message: &str) -> String {
+    // The device's words, in the app's sentence (#345).
+    let message =
+        crate::session::device_text(message, crate::session::MAX_DEVICE_INSTRUCTIONS, false);
     let message = message.trim();
     if message.is_empty() {
         String::new()
@@ -107,7 +110,16 @@ pub enum ConnectError {
     /// names it.
     #[error("{}", crate::job::login_question_refused(.0))]
     QuestionRefused(Box<LoginPrompt>),
+    /// The login kept for these connections was dropped when the vault was
+    /// locked (#96): the Files tab logs in again.
+    #[error("{VAULT_LOCKED_LOGIN}")]
+    VaultLocked,
 }
+
+/// Why a connection whose kept login was dropped by the vault's lock does
+/// not log in (#96).
+pub const VAULT_LOCKED_LOGIN: &str =
+    "the vault was locked, and the login kept for these transfers with it: unlock it and connect again";
 
 impl FileConnection {
     /// Starts opening a file connection to `target`, checking host keys
@@ -117,17 +129,46 @@ impl FileConnection {
     ///
     /// Must be called from within a Tokio runtime.
     pub fn open(target: SshTarget, known_hosts: KnownHosts) -> Opening {
+        Self::open_moved(target, known_hosts, Vec::new())
+    }
+
+    /// As [`Self::open`], for a host (or jump host) that `moves` says is at
+    /// a new address since its stored login last went there (#93,
+    /// [`crate::credentials::Profiles::address_changes`]): a host-key
+    /// question about it says so ([`HostKeyQuestion::moved`]).
+    pub fn open_moved(
+        target: SshTarget,
+        known_hosts: KnownHosts,
+        moves: Vec<crate::credentials::AddressChange>,
+    ) -> Opening {
+        Self::open_gated(target, known_hosts, moves, None)
+    }
+
+    /// [`Self::open_moved`], whose waits for the user end at a lock of the
+    /// vault when `gate` is given (#355): the opening then fails with
+    /// [`OpenError::VaultLocked`], and the stored login it holds is not
+    /// sent.
+    pub(crate) fn open_gated(
+        target: SshTarget,
+        known_hosts: KnownHosts,
+        moves: Vec<crate::credentials::AddressChange>,
+        gate: Option<LockGate>,
+    ) -> Opening {
         let (events_tx, events) = mpsc::unbounded_channel();
         let (asked_tx, mut asked) = mpsc::unbounded_channel();
         let (answers_tx, answers) = mpsc::unbounded_channel();
         let (decisions_tx, decisions) = mpsc::unbounded_channel();
         let (notices_tx, mut notices) = mpsc::unbounded_channel();
-        let user = UserWait::default();
+        let user = UserWait {
+            gate: gate.clone(),
+            ..UserWait::default()
+        };
         let ids = QuestionIds;
         let mut prompter = Prompter {
             events: asked_tx.clone(),
             answers,
             jump_host: None,
+            host: String::new(),
             user: user.clone(),
             // A file connection has no terminal to show a banner in.
             banners: None,
@@ -139,6 +180,7 @@ impl FileConnection {
             decisions,
             user,
             ids,
+            moves: moves.into(),
         };
         let task = tokio::spawn(async move {
             let opened = {
@@ -174,6 +216,9 @@ impl FileConnection {
                     known_hosts,
                     channel: Arc::new(Semaphore::new(1)),
                 }),
+                Err(_) if gate.as_ref().is_some_and(LockGate::was_hit) => {
+                    OpeningEvent::Failed(OpenError::VaultLocked)
+                }
                 Err(error) => OpeningEvent::Failed(error),
             });
         });

@@ -695,7 +695,7 @@ mod listener {
         pub fn bind(endpoint: &AgentEndpoint) -> Result<Self, AgentError> {
             let path = endpoint.path().to_path_buf();
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+                crate::private::make_folders(parent)?;
             }
             if path.exists() {
                 // A socket nobody answers on is left over from a crash.
@@ -1132,8 +1132,8 @@ impl CredentialStore for AgentStore {
 /// the profile its settings resolve to, secrets included. An agent profile
 /// carries no secret (`{"kind": "agent"}`, with `"key"` and `"only_this_key"`
 /// when the profile names a key): the script's library uses the SSH agent
-/// itself, and the Python bridge does not honour the named key (it tries every
-/// key the agent holds).
+/// itself, and the Python bridge gives it the named key alone or first
+/// (#262).
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct HostCredentials {
     pub format: u32,
@@ -1149,20 +1149,22 @@ pub struct HostCredentials {
 }
 
 impl HostCredentials {
-    pub fn new(host: HostId, profile: CredentialProfile) -> Self {
-        let CredentialProfile {
-            name,
-            username,
-            auth,
-            enable_secret,
-        } = profile;
+    pub fn new(host: HostId, mut profile: CredentialProfile) -> Self {
+        // Taken out, not copied: what is left wipes itself (#355).
+        let auth = std::mem::replace(
+            &mut profile.auth,
+            ProfileAuth::Agent {
+                key: None,
+                only_this_key: false,
+            },
+        );
         Self {
             format: OUTPUT_FORMAT,
             host,
-            profile: name,
-            username,
+            profile: std::mem::take(&mut profile.name),
+            username: std::mem::take(&mut profile.username),
             auth,
-            enable_secret,
+            enable_secret: profile.enable_secret.take(),
         }
     }
 }

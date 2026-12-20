@@ -77,6 +77,37 @@ pub struct PlatformDefinition {
     /// (`flash:`, `/mnt/flash`): where the Files tab starts, and the
     /// default path of copies to the device.
     pub file_folder: Option<String>,
+    /// Commands the command guard asks about on this platform's hosts, on
+    /// top of those the app always guards (#120, [`crate::guard`]): one
+    /// per line or separated by commas, written as `rel[oad]`. Only adds:
+    /// the built-in ones are not in the definition and cannot be cleared.
+    #[serde(default)]
+    pub guarded_commands: Option<String>,
+    /// A pattern matching the whole last line of the device's question for
+    /// the username, on a telnet or serial login (`Username:`): a session
+    /// whose host answers the login from its credential profile answers it
+    /// (#131). Not set: [`crate::session::DEFAULT_USERNAME_PROMPT`].
+    pub username_prompt: Option<String>,
+    /// The same for the password question (`Password:`). Not set:
+    /// [`crate::session::DEFAULT_PASSWORD_PROMPT`].
+    pub password_prompt: Option<String>,
+    /// The command that logs out of the device (`exit`): a job sends it at
+    /// the end of a host it reached on a serial console (#134), since
+    /// closing the port leaves the console logged in. Not set: the built-in
+    /// platform's default ([`BuiltInPlatform::logout_command`], supplied in
+    /// code, so that it is not part of the definition nor its digest); an
+    /// empty one clears that default. With none, the job says it left the
+    /// console logged in ([`logout_command`]).
+    #[serde(default)]
+    pub logout_command: Option<String>,
+    /// A pattern for secrets the built-in masking rules do not know, on
+    /// this platform's hosts (#346): on every line of a configuration that
+    /// leaves the app masked (the git store, a masked copy), the text of
+    /// its first capture group, or of the whole match if it has none, is
+    /// replaced by `<masked>` ([`crate::configs::MaskRules`]). Only adds:
+    /// the built-in rules always apply.
+    #[serde(default)]
+    pub secret_patterns: Option<String>,
 }
 
 impl PlatformDefinition {
@@ -124,6 +155,11 @@ impl PlatformDefinition {
             (COMMAND_TIMEOUT, &self.command_timeout),
             (CHECKSUM_COMMAND, &self.checksum_command),
             (CHECKSUM_ALGORITHM, &self.checksum_algorithm),
+            (GUARDED_COMMANDS, &self.guarded_commands),
+            (USERNAME_PROMPT, &self.username_prompt),
+            (PASSWORD_PROMPT_KEY, &self.password_prompt),
+            (LOGOUT_COMMAND, &self.logout_command),
+            (SECRET_PATTERNS, &self.secret_patterns),
         ] {
             if let Some(value) = value {
                 field(key, value);
@@ -151,6 +187,7 @@ impl PlatformDefinition {
             (PRIVILEGE_COMMAND, &self.privilege_command),
             (SHOW_CONFIG, &self.show_config),
             (CHECKSUM_COMMAND, &self.checksum_command),
+            (LOGOUT_COMMAND, &self.logout_command),
         ] {
             if command
                 .as_ref()
@@ -199,6 +236,13 @@ impl PlatformDefinition {
                 errors.push(format!("`{FILE_FOLDER}`: {refused}"));
             }
         }
+        if let Some(commands) = &self.guarded_commands {
+            if let Err(error) =
+                crate::guard::parse_commands(commands, crate::guard::GuardSource::Workspace)
+            {
+                errors.push(format!("`{GUARDED_COMMANDS}`: {error}"));
+            }
+        }
         if self.prompt.trim().is_empty() {
             errors.push(format!("`{PROMPT}`: the pattern is empty"));
         } else if let Err(error) = check_pattern(&self.prompt) {
@@ -209,6 +253,9 @@ impl PlatformDefinition {
             (IGNORED_LINES, &self.ignored_lines),
             (ERROR_PATTERNS, &self.error_patterns),
             (PAGER_PATTERN, &self.pager_pattern),
+            (USERNAME_PROMPT, &self.username_prompt),
+            (PASSWORD_PROMPT_KEY, &self.password_prompt),
+            (SECRET_PATTERNS, &self.secret_patterns),
         ] {
             if let Some(pattern) = pattern {
                 if let Err(error) = check_pattern(pattern) {
@@ -249,6 +296,11 @@ pub(crate) const QUIET_TIMEOUT: &str = "quiet_timeout";
 pub(crate) const COMMAND_TIMEOUT: &str = "command_timeout";
 pub(crate) const CHECKSUM_COMMAND: &str = "checksum_command";
 pub(crate) const CHECKSUM_ALGORITHM: &str = "checksum_algorithm";
+pub(crate) const GUARDED_COMMANDS: &str = "guarded_commands";
+pub(crate) const USERNAME_PROMPT: &str = "username_prompt";
+pub(crate) const PASSWORD_PROMPT_KEY: &str = "password_prompt";
+pub(crate) const LOGOUT_COMMAND: &str = "logout_command";
+pub(crate) const SECRET_PATTERNS: &str = "secret_patterns";
 
 /// The most seconds a timeout may be: a day.
 pub const MAX_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
@@ -351,6 +403,19 @@ pub struct BuiltInPlatform {
     pub command_timeout: Option<&'static str>,
     pub checksum_command: Option<&'static str>,
     pub checksum_algorithm: Option<&'static str>,
+    /// What the command guard asks about on this platform's hosts, on top
+    /// of [`crate::guard::EVERYWHERE`] (#120). Not part of the definition
+    /// (nor its digest): no workspace can take them away. Where they come
+    /// from: the commands from each vendor's documentation, their shortest
+    /// forms from memory of the parsers; none was tried on a device (#354).
+    pub guarded_commands: &'static [&'static str],
+    pub username_prompt: Option<&'static str>,
+    pub password_prompt: Option<&'static str>,
+    /// The line that logs out of a console of this platform (#134), when a
+    /// clean logout is known: the default of the definition's
+    /// `logout_command`. Not part of the definition (nor its digest), so
+    /// that a workspace's changed definition is not asked about again.
+    pub logout_command: Option<&'static str>,
 }
 
 impl BuiltInPlatform {
@@ -376,6 +441,12 @@ impl BuiltInPlatform {
             command_timeout: text(self.command_timeout),
             checksum_command: text(self.checksum_command),
             checksum_algorithm: text(self.checksum_algorithm),
+            guarded_commands: None,
+            username_prompt: text(self.username_prompt),
+            password_prompt: text(self.password_prompt),
+            // Supplied in code (`logout_command()`), never in the definition.
+            logout_command: None,
+            secret_patterns: None,
         }
     }
 }
@@ -424,8 +495,16 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         command_timeout: None,
         checksum_command: Some("bash sha256sum {path}"),
         checksum_algorithm: Some("sha256"),
+        username_prompt: None,
+        password_prompt: None,
+        logout_command: None,
         // `Parsing error: Unknown token 'x'`, `Error: ...` (a refused path or commit).
         error_patterns: Some(r"^(Parsing error:|Error:)"),
+        guarded_commands: &[
+            "too[ls] pla[tform] cha[ssis] reb[oot]",
+            "too[ls] pla[tform] cha[ssis] pow[er-off]",
+            "too[ls] sys[tem] reb[oot]",
+        ],
     },
     BuiltInPlatform {
         name: "eos",
@@ -443,8 +522,17 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         command_timeout: None,
         checksum_command: Some("bash sha256sum {path}"),
         checksum_algorithm: Some("sha256"),
+        username_prompt: None,
+        password_prompt: None,
+        logout_command: Some("exit"),
         // `% Invalid input`, `% Incomplete command`, `% Ambiguous command`.
         error_patterns: Some(PERCENT_ERRORS),
+        guarded_commands: &[
+            "zer[otouch] can[cel]",
+            "conf[igure] rep[lace]",
+            "cle[ar] ip bgp *",
+            "cle[ar] bgp *",
+        ],
     },
     BuiltInPlatform {
         name: "frr",
@@ -462,10 +550,14 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         command_timeout: None,
         checksum_command: Some("sha256sum {path}"),
         checksum_algorithm: Some("sha256"),
+        username_prompt: None,
+        password_prompt: None,
+        logout_command: None,
         // vtysh: `% Unknown command: x`, `% Command incomplete`.
         error_patterns: Some(
             r"^(% ?(Unknown|Command incomplete|Incomplete|Ambiguous|Invalid|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Unknown command)",
         ),
+        guarded_commands: &["cle[ar] ip bgp *", "cle[ar] bgp *"],
     },
     BuiltInPlatform {
         name: "ios",
@@ -491,8 +583,21 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         command_timeout: None,
         checksum_command: Some("verify /md5 {path}"),
         checksum_algorithm: Some("md5"),
+        username_prompt: None,
+        password_prompt: None,
+        logout_command: Some("exit"),
         // `% Invalid input detected at '^' marker.` (the marker line above it is not matched: the `%` line is always there), `Command rejected: ...`.
         error_patterns: Some(PERCENT_ERRORS),
+        guarded_commands: &[
+            "era[se] fla[sh:]",
+            "era[se] boo[tflash:]",
+            "era[se] /all",
+            "conf[igure] rep[lace]",
+            "fac[tory-reset]",
+            "ins[tall] act[ivate]",
+            "cle[ar] ip bgp *",
+            "cle[ar] bgp *",
+        ],
     },
     BuiltInPlatform {
         name: "nxos",
@@ -509,10 +614,21 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         command_timeout: None,
         checksum_command: Some("show file {path} sha256sum"),
         checksum_algorithm: Some("sha256"),
+        username_prompt: None,
+        password_prompt: None,
+        logout_command: Some("exit"),
         // `% Invalid command at '^' marker.`, `Syntax error while parsing`, `ERROR: ...`.
         error_patterns: Some(
             r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Syntax error|ERROR:|Invalid command|Unknown command)",
         ),
+        guarded_commands: &[
+            "ini[t] sys[tem]",
+            "ins[tall] all",
+            "no fea[ture] bgp",
+            "conf[igure] rep[lace]",
+            "cle[ar] ip bgp *",
+            "cle[ar] bgp *",
+        ],
     },
     BuiltInPlatform {
         name: "junos",
@@ -530,10 +646,21 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         command_timeout: None,
         checksum_command: Some("file checksum sha-256 {path}"),
         checksum_algorithm: Some("sha256"),
+        username_prompt: None,
+        password_prompt: None,
+        logout_command: None,
         // `syntax error, expecting <command>.`, `unknown command.`, `error: ...`.
         error_patterns: Some(
             r"^(error:|syntax error|unknown command|missing argument|statement not found|invalid (command|value))",
         ),
+        guarded_commands: &[
+            "req[uest] vmh[ost] reb[oot]",
+            "req[uest] vmh[ost] hal[t]",
+            "req[uest] vmh[ost] pow[er-off]",
+            "req[uest] sys[tem] sof[tware] add",
+            "loa[d] fac[tory-default]",
+            "res[tart] rou[ting]",
+        ],
     },
 ];
 
@@ -547,6 +674,23 @@ pub fn built_in_platforms() -> Vec<ListedPlatform> {
             error: None,
         })
         .collect()
+}
+
+/// The line a job sends to log out of a serial console of the platform
+/// `definition` from `source` (#134): its own `logout_command`, an empty
+/// one meaning none; else, for a built-in platform (changed or not), its
+/// default. Only IOS, EOS and NX-OS have one: `exit` there ends the
+/// console's exec session. SR Linux, FRR and Junos have none: whether
+/// `quit` or `exit` logs out or drops to a Linux shell depends on the
+/// account's login shell (vtysh started from bash, Junos's root).
+pub fn logout_command(definition: &PlatformDefinition, source: PlatformSource) -> Option<String> {
+    match &definition.logout_command {
+        Some(command) => Some(command.clone()).filter(|command| !command.trim().is_empty()),
+        None if source == PlatformSource::Workspace => None,
+        None => built_in_platform(&definition.name)
+            .and_then(|built| built.logout_command)
+            .map(str::to_string),
+    }
 }
 
 /// The built-in definition called `name` (ignoring case), if there is one.
@@ -595,15 +739,23 @@ fn check_pattern(pattern: &str) -> Result<(), String> {
 
 /// Whether `c` shows as nothing, or changes the direction of the text
 /// around it, where the user reads a definition: the Unicode format
-/// characters (bidi embeddings, overrides and isolates, zero-width
-/// characters, the soft hyphen, the byte order mark, tags) and the line
-/// and paragraph separators.
+/// characters (category Cf: bidi embeddings, overrides and isolates,
+/// zero-width characters, the soft hyphen, the byte order mark, tags), the
+/// line and paragraph separators, the variation selectors and the fillers
+/// that show as blank (Hangul fillers, the blank Braille pattern). One list
+/// for every name a device gives too (`crate::names::plain_file_name`,
+/// #351).
 pub fn invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
             | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
             | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
             | '\u{115F}'..='\u{1160}'
             | '\u{17B4}'..='\u{17B5}'
             | '\u{180B}'..='\u{180F}'
@@ -617,6 +769,10 @@ pub fn invisible(c: char) -> bool {
             | '\u{FEFF}'
             | '\u{FFA0}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
             | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0000}'..='\u{E007F}'
             | '\u{E0100}'..='\u{E01EF}'

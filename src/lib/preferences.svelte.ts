@@ -12,6 +12,8 @@ import {
   type ColorScheme,
 } from "./colorSchemes";
 
+import type { KeyAction, ResolvedKey } from "./keyBindings";
+
 export type { ColorScheme };
 
 export type Theme = "system" | "light" | "dark";
@@ -34,11 +36,21 @@ export interface Preferences {
   confirmMultiLinePaste: boolean;
   /** A single line that ends with its line break asks first too. */
   confirmLineBreakPaste: boolean;
+  /** A line that runs a command that can take a device down (`reload`,
+   * #120) asks first on hosts not marked production too; production hosts
+   * always ask. */
+  guardOutsideProduction: boolean;
   /** A restored layout connects its tabs at once, production hosts
    * excepted (#104). Off: each tab waits, closed. */
   reconnectRestoredTabs: boolean;
   /** Look for a newer version at start (off: no connection on its own). */
   checkForUpdates: boolean;
+  /** Minutes without input after which the vault locks itself (#96);
+   * 0: never. */
+  vaultLockMinutes: number;
+  /** The vault locks when the computer locks or goes to sleep (#96); on
+   * by default. */
+  vaultLockWithComputer: boolean;
   /** The side view the rail selected; `leftPanelWidth` is its width and
    * `leftPanelHidden` whether it is folded away. */
   sideView: SideView;
@@ -75,6 +87,11 @@ export interface Preferences {
   shortcuts: Record<string, string>;
   /** Keys that send a snippet to the active session: chord → snippet name. */
   snippetKeys: Record<string, string>;
+  /** The keymap: chord → what the key does (#101). */
+  keymap: Record<string, KeyAction>;
+  /** What the core made of each keymap entry: the writes a string types,
+   * and why an entry is not in force. Read-only: worked out by the core. */
+  keymapResolved: Record<string, ResolvedKey>;
 }
 
 /** The core's limits (`enodix_core::preferences`), for the form. */
@@ -113,8 +130,11 @@ export const preferences = $state({
     highlighting: true,
     confirmMultiLinePaste: true,
     confirmLineBreakPaste: false,
+    guardOutsideProduction: true,
     reconnectRestoredTabs: false,
     checkForUpdates: true,
+    vaultLockMinutes: 0,
+    vaultLockWithComputer: true,
     sideView: "hosts",
     leftPanelWidth: PANEL_WIDTHS.left,
     leftPanelHidden: false,
@@ -130,6 +150,8 @@ export const preferences = $state({
     customColors: {},
     shortcuts: {},
     snippetKeys: {},
+    keymap: {},
+    keymapResolved: {},
   } as Preferences,
   /** Whether the operating system is set to dark. */
   systemDark: systemDark.matches,

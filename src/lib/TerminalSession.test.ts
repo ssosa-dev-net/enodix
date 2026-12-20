@@ -9,12 +9,15 @@ import { SvelteMap } from "svelte/reactivity";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import TerminalSession from "./TerminalSession.svelte";
 import { groupView } from "./groupState.svelte";
+import { markRawKey } from "./keyBindings";
+import type { HandedOn } from "./groupPaste";
 import { preferences } from "./preferences.svelte";
 import type { PasteSafety } from "./workspace";
 import plans from "../test/paste-plans.json";
 import {
   fakeShell,
   opened,
+  pastCardHold,
   pending,
   sentText,
   sessionEvents,
@@ -25,6 +28,7 @@ import {
 
 const PLANS = plans as {
   text: string;
+  key: boolean;
   environment: PasteSafety["environment"];
   encoding: string;
   plan: { lines: string[]; confirm: boolean; shown: string; controls: boolean };
@@ -62,9 +66,13 @@ beforeEach(() => {
   shell.answer("paste_plan", (args) => {
     const text = args.text as string;
     const safety = args.safety as PasteSafety;
+    // A mapped key's plan (#374, #375) is its own case: the core plans the
+    // text as the key's (the tests' keymap maps every key asked to it).
+    const key = args.key !== undefined && args.key !== null;
     const found = PLANS.find(
       (each) =>
         each.text === text &&
+        each.key === key &&
         each.environment === safety.environment &&
         each.encoding === safety.encoding,
     );
@@ -108,6 +116,16 @@ interface Terminal {
     checked?: boolean;
     run(): void;
   }[];
+  typeKeys(chunks: string[]): boolean;
+  pasteKeys(text: string, key?: string): boolean;
+  pasteLines(
+    lines: string[],
+    lineDelayMs: number,
+    token: string,
+    group?: boolean,
+    mappedKey?: boolean,
+  ): Promise<void>;
+  sendBreakKey(): boolean;
   moveRefusal(): string | null;
   handOver(): Promise<{ id: number; snapshot: string } | null>;
 }
@@ -120,14 +138,30 @@ interface Terminal {
 async function openTab(
   props: {
     groupSize?: number | null;
-    ongrouppaste?: (text: string) => void;
+    ongrouppaste?: (
+      text: string,
+      key?: string,
+    ) => Promise<HandedOn | null> | void;
     safety?: PasteSafety;
     shown?: boolean;
     focused?: boolean;
     onbell?: () => void;
     onactivity?: () => void;
+    nextKeyArmed?: boolean;
+    transport?: string;
+    onrecorded?: (steps: unknown) => void;
+    /** The record says local echo is on (#357). */
+    localEcho?: boolean;
   } = {},
 ) {
+  const answer = () => {
+    const made = opened(ID);
+    return {
+      ...made,
+      transport: props.transport ?? "ssh",
+      record: { ...made.record, localEcho: props.localEcho },
+    };
+  };
   const open = pending<unknown>();
   let channels: SessionChannels | null = null;
   shell.answer("session_open", (args) => {
@@ -160,7 +194,11 @@ async function openTab(
       focused: props.focused ?? true,
       onbell: props.onbell,
       onactivity: props.onactivity,
+      get nextKeyArmed() {
+        return props.nextKeyArmed ?? false;
+      },
       ondismiss: () => {},
+      onrecorded: props.onrecorded,
     },
   });
   flushSync();
@@ -177,7 +215,7 @@ async function openTab(
     terminal: component as unknown as Terminal,
     textarea,
     async answerOpen() {
-      open.resolve(opened(ID));
+      open.resolve(answer());
       await settle();
     },
     async refuseOpen(reason: string) {
@@ -186,7 +224,7 @@ async function openTab(
     },
     /** The session opened and logged in. */
     async connect() {
-      open.resolve(opened(ID));
+      open.resolve(answer());
       await settle();
       events.connected();
       await settle();
@@ -224,6 +262,10 @@ function sent() {
 }
 
 const pasted = () => sent().filter((each) => each.origin === "pasted");
+/** How the shell answers a line (#353). */
+const SENT = { kind: "sent" };
+const STOPPED = { kind: "stopped" };
+const answerOf = (sent: boolean) => (sent ? SENT : STOPPED);
 const question = () => document.querySelector("[data-paste-confirm]");
 
 async function answerQuestion(button: "send" | "cancel") {
@@ -437,6 +479,36 @@ describe("every paste goes through the paste path", () => {
     expect(pasted().map((each) => each.text)).toEqual(["reload\r"]);
   });
 
+  test("a line that takes a device down is named in the one question, Cancel focused (#120)", async () => {
+    // Not production: the guard asks by the preference (on by default).
+    const tab = await openTab();
+    await tab.connect();
+    expect(tab.terminal.sendText("conf t\nreload\n")).toBe(true);
+    await settle();
+    expect(question()).not.toBeNull();
+    const guarded = document.querySelector("[data-guarded]");
+    expect(guarded?.getAttribute("data-guarded")).toBe("1");
+    const line = document.querySelector("[data-guarded-line='2']");
+    expect(line?.textContent).toContain("reload");
+    expect(line?.textContent).toContain("rel[oad]");
+    expect(document.activeElement?.getAttribute("data-paste")).toBe("cancel");
+    expect(pasted()).toEqual([]);
+    await answerQuestion("send");
+    // One yes for both reasons: one approval, every line sent.
+    expect(shell.called("paste_approve")).toHaveLength(1);
+    expect(pasted().map((each) => each.text)).toEqual(["conf t\r", "reload\r"]);
+  });
+
+  test("a paste with no such line names none", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    expect(tab.terminal.sendText("conf t\nend\n")).toBe(true);
+    await settle();
+    expect(question()).not.toBeNull();
+    expect(document.querySelector("[data-guarded]")).toBeNull();
+    expect(document.activeElement?.getAttribute("data-paste")).toBe("send");
+  });
+
   test("a snippet with control characters shows them as marks", async () => {
     const tab = await openTab();
     await tab.connect();
@@ -523,7 +595,7 @@ describe("every paste goes through the paste path", () => {
     const groupPastes: string[] = [];
     const tab = await openTab({
       groupSize: 2,
-      ongrouppaste: (text) => groupPastes.push(text),
+      ongrouppaste: (text) => void groupPastes.push(text),
     });
     await tab.connect();
     clipboard = TWO_LINES;
@@ -538,13 +610,45 @@ describe("every paste goes through the paste path", () => {
     const groupPastes: string[] = [];
     const tab = await openTab({
       groupSize: 2,
-      ongrouppaste: (text) => groupPastes.push(text),
+      ongrouppaste: (text) => void groupPastes.push(text),
     });
     await tab.connect();
     tab.terminal.sendText("show run\n");
     await settle();
     expect(groupPastes).toEqual([]);
     expect(pasted().map((each) => each.text)).toEqual(["show run\r"]);
+  });
+});
+
+describe("what a connecting session waits for (#413)", () => {
+  const status = () => document.querySelector<HTMLElement>("[role=status]")!;
+
+  test("the status line says it until the session goes on", async () => {
+    const tab = await openTab({ transport: "local" });
+    await tab.answerOpen();
+    expect(status().textContent).toBe("Connecting…");
+    expect(status().dataset.sessionWaiting).toBeUndefined();
+
+    tab.events.waiting("asking ssh which algorithms it supports");
+    await settle();
+    expect(status().textContent).toBe(
+      "Connecting: asking ssh which algorithms it supports…",
+    );
+    expect(status().dataset.sessionWaiting).toBe(
+      "asking ssh which algorithms it supports",
+    );
+
+    // The wait over, it says only that it connects (a host-key question
+    // or a login may follow before it is connected).
+    tab.events.waiting(null);
+    await settle();
+    expect(status().textContent).toBe("Connecting…");
+    expect(status().dataset.sessionWaiting).toBeUndefined();
+
+    tab.events.connected();
+    await settle();
+    expect(status().textContent).toBe("Connected");
+    expect(status().dataset.sessionWaiting).toBeUndefined();
   });
 });
 
@@ -570,6 +674,7 @@ describe("the backup on login's question (#89)", () => {
         checksumCommand: null,
         checksumAlgorithm: null,
         fileFolder: null,
+        guardedCommands: null,
       },
       source: "workspace",
       digest: "ab".repeat(32),
@@ -695,6 +800,7 @@ describe("the card shows what is sent", () => {
     markerRemoved: true,
     unencodable: "",
     unencodableShown: "",
+    guarded: [],
   });
 
   for (const { name, start } of CLIPBOARD_PASTES) {
@@ -789,7 +895,7 @@ describe("the card shows what is sent", () => {
     const tab = await openTab({
       safety: PRODUCTION,
       groupSize: 2,
-      ongrouppaste: (text) => groupPastes.push(text),
+      ongrouppaste: (text) => void groupPastes.push(text),
     });
     await tab.connect();
     clipboard = "reload\n";
@@ -1264,7 +1370,10 @@ describe("queued input and what would end its connection", () => {
     return handled;
   }
 
-  test("a move waits for the pasted lines still queued", async () => {
+  // A paste waits for each line's answer before the next (#353): while
+  // its lines are being sent the paste is in flight, and a move is
+  // refused; once it is over, nothing of it is queued.
+  test("a move is refused while a paste is being sent, and goes once it is over", async () => {
     const handled = slowShell();
     shell.answer("session_release", () => 0);
     const tab = await openTab();
@@ -1273,33 +1382,35 @@ describe("queued input and what would end its connection", () => {
     await settle();
     await answerQuestion("send");
     expect(handled.length).toBeLessThan(2);
-    const moving = tab.terminal.handOver();
-    await wait(60);
-    // Nothing was given up while a line waits to be sent.
+    expect(tab.terminal.moveRefusal()).toBe(
+      "Not while a paste is still being sent",
+    );
+    expect(await tab.terminal.handOver()).toBeNull();
     expect(shell.called("session_release")).toEqual([]);
-    await moving;
+    await wait(600);
     expect(handled).toHaveLength(2);
+    expect(await tab.terminal.handOver()).not.toBeNull();
     expect(shell.called("session_release")).toHaveLength(1);
   });
 
-  test("docking back waits for them too", async () => {
+  test("a move waits for the typed input still queued", async () => {
     const handled = slowShell();
     shell.answer("session_release", () => 0);
     const tab = await openTab();
     await tab.connect();
-    tab.terminal.sendText(LINES);
+    tab.press({ key: "a", code: "KeyA", keyCode: 65 });
+    tab.press({ key: "b", code: "KeyB", keyCode: 66 });
     await settle();
-    await answerQuestion("send");
     const docking = tab.terminal.handOver();
     await settle();
     expect(shell.called("session_release")).toEqual([]);
     await docking;
-    // The release was after the last line, so nothing queued is left here.
+    // The release was after the last key, so nothing queued is left here.
     const order = shell.calls.map((call) => call.command);
     expect(order.lastIndexOf("session_input")).toBeLessThan(
       order.indexOf("session_release"),
     );
-    expect(handled).toHaveLength(2);
+    expect(handled).toEqual(["a", "b"]);
   });
 
   test("a pasted line queued behind typed input keeps its token and its place", async () => {
@@ -1310,8 +1421,10 @@ describe("queued input and what would end its connection", () => {
     tab.terminal.sendText(LINES);
     await settle();
     await answerQuestion("send");
+    await wait(700);
+    // Typed once the paste is over (a key during it would stop it).
     tab.press({ key: "b", code: "KeyB", keyCode: 66 });
-    await wait(900);
+    await wait(300);
     const inputs = shell.called("session_input").map((call) => call.args);
     expect(inputs.map((args) => args.origin)).toEqual([
       "typed",
@@ -1332,9 +1445,8 @@ describe("queued input and what would end its connection", () => {
     shell.answer("session_release", () => 0);
     const tab = await openTab();
     await tab.connect();
-    tab.terminal.sendText(LINES);
+    tab.press({ key: "a", code: "KeyA", keyCode: 65 });
     await settle();
-    await answerQuestion("send");
     const first = tab.terminal.handOver();
     await settle();
     expect(tab.terminal.moveRefusal()).toBe(
@@ -1362,9 +1474,8 @@ describe("queued input and what would end its connection", () => {
     shell.answer("session_release", () => 0);
     const tab = await openTab();
     await tab.connect();
-    tab.terminal.sendText(LINES);
+    tab.press({ key: "a", code: "KeyA", keyCode: 65 });
     await settle();
-    await answerQuestion("send");
     return tab;
   }
   const unstick: (() => void)[] = [];
@@ -1406,7 +1517,7 @@ describe("queued input and what would end its connection", () => {
     expect(shell.called("session_release")).toEqual([]);
   });
 
-  test("closing a tab waits for the lines queued before it", async () => {
+  test("closing a tab waits for the line queued before it, and sends no more of the paste", async () => {
     const handled = slowShell();
     shell.answer("session_discard", () => {});
     const tab = await openTab();
@@ -1419,7 +1530,8 @@ describe("queued input and what would end its connection", () => {
     await wait(60);
     expect(shell.called("session_discard")).toEqual([]);
     await wait(600);
-    expect(handled).toHaveLength(2);
+    // The line on its way went; the paste ended with the tab (#353).
+    expect(handled).toEqual(["show version\r"]);
     expect(shell.called("session_discard")).toHaveLength(1);
     const order = shell.calls.map((call) => call.command);
     expect(order.lastIndexOf("session_input")).toBeLessThan(
@@ -1436,16 +1548,17 @@ describe("queued input and what would end its connection", () => {
     await settle();
     await answerQuestion("send");
     tab.events.closed();
-    await settle();
+    // The line on its way is answered, and the paste ends there.
+    await wait(200);
     tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
     await wait(600);
     const order = shell.calls.map((call) => call.command);
     const at = order.indexOf("session_reconnect");
     expect(at).toBeGreaterThan(-1);
     expect(order.slice(at)).not.toContain("session_input");
-    // The lines that were dropped are said, not lost silently.
-    expect(document.body.textContent).toMatch(
-      /pasted lines? (was|were) not sent/,
+    // The lines that were not sent are said, not lost silently.
+    expect(document.body.textContent).toContain(
+      "Lines from 2 on were not sent.",
     );
     // Some of the lines were sent before it: not all.
     expect(
@@ -1467,7 +1580,7 @@ describe("the login's questions are answered by their id (#98)", () => {
       stored: [],
       certificate: null,
     });
-    await settle();
+    await pastCardHold();
     document
       .querySelector<HTMLButtonElement>('[data-decision="trustOnce"]')!
       .click();
@@ -1518,6 +1631,7 @@ describe("the login's questions are answered by their id (#98)", () => {
         attempts: 3,
         wrong: true,
       },
+      device: null,
     });
     await settle();
     const form = document.querySelector<HTMLFormElement>(
@@ -1555,6 +1669,7 @@ describe("the login's questions are answered by their id (#98)", () => {
           { text: "Keep: ", echo: true },
         ],
         passphrase: { keyFile: "k", attempt: 1, attempts: 3, wrong: false },
+        device: null,
       });
     const send = async (remember: boolean) => {
       const form = document.querySelector<HTMLFormElement>(
@@ -1605,6 +1720,7 @@ describe("the login's questions are answered by their id (#98)", () => {
           attempts: 3,
           wrong: attempt > 1,
         },
+        device: null,
       });
     const form = () =>
       document.querySelector<HTMLFormElement>("[data-login-prompt]")!;
@@ -1662,7 +1778,7 @@ describe("the login's questions are answered by their id (#98)", () => {
     await settle();
     if (!channels) throw new Error("the tab did not reconnect");
     sessionEvents(channels).hostKey({ id: 12, ...key });
-    await settle();
+    await pastCardHold();
     document
       .querySelector<HTMLButtonElement>('[data-decision="trustOnce"]')!
       .click();
@@ -1670,6 +1786,81 @@ describe("the login's questions are answered by their id (#98)", () => {
     expect(
       shell.called("session_decide_host_key").map((call) => call.args),
     ).toEqual([{ id: ID, question: 12, decision: "trustOnce" }]);
+  });
+});
+
+describe("the forwarding questions are answered by their id (#350)", () => {
+  const remote = (id: number, forward: string, spec: string) => ({
+    id,
+    name: "r1",
+    host: "192.0.2.1",
+    port: 22,
+    forward,
+    spec,
+    listenAddress: "127.0.0.1",
+    listenPort: 8080,
+    listenLoopback: true,
+    toHost: "127.0.0.1",
+    toAddresses: ["127.0.0.1"],
+    toPort: 3000,
+    toLoopback: true,
+  });
+  const button = (decision: string) =>
+    document.querySelector<HTMLButtonElement>(`[data-decision="${decision}"]`);
+
+  test("a double-click on one card's button never answers the card that follows it", async () => {
+    const tab = await openTab();
+    await tab.answerOpen();
+
+    tab.events.agentForwarding({
+      id: 30,
+      name: "r1",
+      host: "192.0.2.1",
+      port: 22,
+    });
+    await pastCardHold();
+    button("alwaysForward")!.click();
+    await settle();
+    expect(
+      shell.called("session_decide_agent_forwarding").map((call) => call.args),
+    ).toEqual([{ id: ID, question: 30, decision: "alwaysForward" }]);
+
+    tab.events.remoteForward(remote(31, "web", "R 8080:127.0.0.1:3000"));
+    await settle();
+    // The double-click's second click, on the same place of the new card.
+    button("alwaysOpen")?.click();
+    await settle();
+    expect(shell.called("session_decide_remote_forward")).toEqual([]);
+    await pastCardHold();
+    button("alwaysOpen")!.click();
+    await settle();
+
+    // The next forward's card at once, as the core asks: again a click
+    // right away lands nowhere.
+    tab.events.remoteForward(remote(32, "share", "R *:9445:192.0.2.10:445"));
+    await settle();
+    button("alwaysOpen")?.click();
+    await settle();
+    await pastCardHold();
+    button("doNotOpen")!.click();
+    await settle();
+    expect(
+      shell.called("session_decide_remote_forward").map((call) => call.args),
+    ).toEqual([
+      {
+        id: ID,
+        question: 31,
+        spec: "R 8080:127.0.0.1:3000",
+        decision: "alwaysOpen",
+      },
+      {
+        id: ID,
+        question: 32,
+        spec: "R *:9445:192.0.2.10:445",
+        decision: "doNotOpen",
+      },
+    ]);
+    expect(document.querySelector("[data-remote-question]")).toBeNull();
   });
 });
 
@@ -1807,21 +1998,22 @@ describe("what a tab tells the page (#106)", () => {
 // close, a Disconnect or a tab closed must not wait behind that line: the
 // stand-in shell below holds every pasted line as the shell does for a
 // device that never reads, until it is told the session is being closed
-// (`session_paste_stop`): then it answers the line waiting, and every
-// pasted line after it, as not sent (`false`).
+// (`session_paste_stop`): then it answers the line waiting (it is in the
+// session, on its way), and every pasted line after it as not sent
+// (`stopped`).
 describe("a paste the device does not take does not hold a close back", () => {
   /** Holds each pasted line until `session_paste_stop`. */
   function deviceNotReading() {
     const held: Array<(sent: boolean) => void> = [];
     let stopping = false;
     shell.answer("session_input", (args) => {
-      if (args.origin !== "pasted") return true;
-      if (stopping) return false;
-      return new Promise<boolean>((done) => held.push(done));
+      if (args.origin !== "pasted") return SENT;
+      if (stopping) return STOPPED;
+      return new Promise<boolean>((done) => held.push(done)).then(answerOf);
     });
     shell.answer("session_paste_stop", () => {
       stopping = true;
-      held.splice(0).forEach((done) => done(false));
+      held.splice(0).forEach((done) => done(true));
     });
   }
 
@@ -1872,11 +2064,9 @@ describe("a paste the device does not take does not hold a close back", () => {
     expect(order.lastIndexOf("session_input")).toBeLessThan(
       order.indexOf("session_close"),
     );
-    expect(pasted().map((each) => each.text)).toEqual([
-      "show version\r",
-      "show clock\r",
-    ]);
-    expect(shown()).toContain("Paste stopped: 2 lines were not sent.");
+    // The line held was on its way; the paste handed over no more.
+    expect(pasted().map((each) => each.text)).toEqual(["show version\r"]);
+    expect(shown()).toContain("Paste stopped: 1 of 2 lines were sent.");
   });
 
   test("closing the tab discards the session at once", async () => {
@@ -1907,6 +2097,28 @@ describe("a paste the device does not take does not hold a close back", () => {
     // A typed key in flight: the close waits for it, as before (#220).
     expect(shell.called("session_close")).toHaveLength(0);
     finish();
+    await settle();
+    expect(shell.called("session_close")).toHaveLength(1);
+  });
+
+  // Two requests to the shell can be handled out of the order they were
+  // made in: a stop handled after the close outlived it, and refused every
+  // pasted line once the session reconnected (#353 follow-up). The close
+  // goes only once the stop is answered.
+  test("the close goes only once the shell has taken the stop", async () => {
+    const stopped = pending<void>();
+    shell.answer("session_paste_stop", () => stopped.promise);
+    const tab = await openTab();
+    await tab.connect();
+    document.querySelector<HTMLButtonElement>("[data-session-menu]")!.click();
+    await settle();
+    document
+      .querySelector<HTMLButtonElement>('[data-session-action="disconnect"]')!
+      .click();
+    await settle();
+    expect(shell.called("session_paste_stop")).toHaveLength(1);
+    expect(shell.called("session_close")).toHaveLength(0);
+    stopped.resolve();
     await settle();
     expect(shell.called("session_close")).toHaveLength(1);
   });
@@ -2263,6 +2475,7 @@ describe("a paste in flight", () => {
       markerRemoved: false,
       unencodable: "",
       unencodableShown: "",
+      guarded: [],
       token: "token-wait",
     }));
   }
@@ -2365,6 +2578,7 @@ describe("a paste in flight", () => {
       markerRemoved: false,
       unencodable: "",
       unencodableShown: "",
+      guarded: [],
       token: "token-delay",
     }));
     const tab = await openTab();
@@ -2423,6 +2637,26 @@ describe("a paste in flight", () => {
     expect(bar()).toBeNull();
   });
 
+  test("a stopped group paste is forgotten here once no part of it is left (#353)", async () => {
+    const tab = await openTab({ groupSize: 2 });
+    await tab.connect();
+    const members = tab.terminal as unknown as {
+      pasteLines(l: string[], d: number, t: string): Promise<void>;
+    };
+    const part = members.pasteLines(THREE, 5000, "group-gone");
+    await settle();
+    bar()!.querySelector<HTMLButtonElement>("[data-paste-stop]")!.click();
+    await part;
+    await settle();
+    expect(members_sent()).toHaveLength(1);
+    // Nothing of it is kept: a part named by the same token later (the
+    // stand-in shell reuses it) is not taken for a stopped one here.
+    const later = members.pasteLines(["one\n", "two\n"], 0, "group-gone");
+    await later;
+    await settle();
+    expect(members_sent()).toHaveLength(3);
+  });
+
   test("a part of a paste to the sessions shown goes out as this session's own paste, and Stop stops every part (#119)", async () => {
     // Not in the group: its lines are not group lines, and the tab need
     // not be a member.
@@ -2461,4 +2695,1449 @@ describe("a paste in flight", () => {
     expect(shell.called("paste_wait_begin")).toEqual([]);
     expect(bar()).toBeNull();
   });
+
+  // #353: at the default line delay (0) and no wait for the prompt, on a
+  // device that takes lines slowly, the paste stays in flight, shown in
+  // the bar, and can be stopped. The stand-in shell holds each pasted line
+  // until the test lets it through (the device took it), as the shell
+  // holds it until it is handed on; once the paste is stopped
+  // (`paste_stop`) it answers the line it holds at once (on its way) and
+  // every later one as not sent.
+  describe("at the default line delay, on a device that takes lines slowly (#353)", () => {
+    // Session ids are reused from test to test, and so is their queue:
+    // what a test left held is let go after it.
+    const held: Array<(sent: boolean) => void> = [];
+    afterEach(async () => {
+      held.splice(0).forEach((done) => done(false));
+      await settle();
+    });
+
+    function slowDevice() {
+      let stopped = false;
+      shell.answer("session_input", (args) => {
+        if (args.origin !== "pasted" && args.origin !== "group-paste")
+          return SENT;
+        if (stopped) return STOPPED;
+        return new Promise<boolean>((done) => held.push(done)).then(answerOf);
+      });
+      shell.answer("paste_stop", () => {
+        stopped = true;
+        held.splice(0).forEach((done) => done(true));
+      });
+      return {
+        /** The device takes the line it holds. */
+        take: async () => {
+          held.shift()!(true);
+          await settle();
+        },
+      };
+    }
+
+    test("the bar shows while lines wait, counts what went, and Stop stops the rest in the core", async () => {
+      const device = slowDevice();
+      await pasteThree(0);
+      // One line handed over, held by the device: the rest wait here.
+      expect(pasted()).toHaveLength(1);
+      expect(bar()).not.toBeNull();
+      expect(bar()!.dataset.pasteSent).toBe("0");
+      expect(bar()!.dataset.pasteTotal).toBe("3");
+      await device.take();
+      expect(pasted()).toHaveLength(2);
+      expect(bar()!.dataset.pasteSent).toBe("1");
+      bar()!.querySelector<HTMLButtonElement>("[data-paste-stop]")!.click();
+      await settle();
+      // The core was told, with the paste's token; the line on its way
+      // counts as sent, and nothing more was handed over.
+      expect(shell.called("paste_stop").map((call) => call.args)).toEqual([
+        { token: "token-wait" },
+      ]);
+      expect(pasted()).toHaveLength(2);
+      expect(bar()).toBeNull();
+      expect(screenText()).toContain("Paste stopped: 2 of 3 lines were sent.");
+    });
+
+    test("a key typed stops it in the core and is not sent", async () => {
+      slowDevice();
+      const tab = await pasteThree(0);
+      expect(bar()).not.toBeNull();
+      tab.press({ key: "c", code: "KeyC", keyCode: 67, ctrlKey: true });
+      await settle();
+      expect(shell.called("paste_stop")).toHaveLength(1);
+      expect(pasted()).toHaveLength(1);
+      expect(bar()).toBeNull();
+      expect(sent().filter((each) => each.origin === "typed")).toEqual([]);
+      expect(screenText()).toContain("Paste stopped: 1 of 3 lines were sent.");
+    });
+
+    test("a stop from another window ends it here at once, also between lines", async () => {
+      shell.answer("paste_plan", () => ({
+        lines: THREE,
+        confirm: false,
+        lineDelayMs: 5000,
+        waitPromptSecs: 0,
+        shown: THREE.join(""),
+        controls: false,
+        markerRemoved: false,
+        unencodable: "",
+        unencodableShown: "",
+        guarded: [],
+        token: "token-elsewhere",
+      }));
+      const tab = await openTab();
+      await tab.connect();
+      tab.terminal.sendText(THREE.join(""));
+      await settle();
+      // Line 1 went; the paste waits out the line delay.
+      expect(pasted()).toHaveLength(1);
+      expect(bar()!.dataset.pasteSent).toBe("1");
+      // Another window stopped the paste: the core says so to every window.
+      await shell.emit("paste-stopped", { token: "token-elsewhere" });
+      await settle();
+      expect(bar()).toBeNull();
+      expect(pasted()).toHaveLength(1);
+      // Only the window that stopped it tells the core.
+      expect(shell.called("paste_stop")).toEqual([]);
+      expect(screenText()).toContain("Paste stopped: 1 of 3 lines were sent.");
+    });
+
+    test("a line of a paste stopped elsewhere ends the paste there", async () => {
+      // Stopped in the core by another window before this one heard.
+      shell.answer("session_input", (args) =>
+        args.origin === "pasted" ? STOPPED : SENT,
+      );
+      await pasteThree(0);
+      expect(pasted()).toHaveLength(1);
+      expect(bar()).toBeNull();
+      expect(screenText()).toContain("Paste stopped: 0 of 3 lines were sent.");
+    });
+
+    test("a line the core refused ends the paste and says so, not as a stop", async () => {
+      let lines = 0;
+      shell.answer("session_input", (args) => {
+        if (args.origin !== "pasted") return SENT;
+        lines += 1;
+        return lines === 2
+          ? { kind: "refused", reason: "the session holds too much input" }
+          : SENT;
+      });
+      await pasteThree(0);
+      expect(pasted()).toHaveLength(2);
+      expect(bar()).toBeNull();
+      // The terminal wraps it: the whole of it is in the bar.
+      expect(screenText()).toContain("Paste ended: line 2 was refused");
+      expect(screenText()).not.toContain("Paste stopped");
+      // The bar says it until dismissed: nobody pressed Stop.
+      expect(ended()!.dataset.pasteEnded).toBe("refused");
+      expect(ended()!.textContent).toContain(
+        "Paste ended: line 2 was refused (the session holds too much input); 1 of 3 lines were sent.",
+      );
+    });
+
+    test("closing the tab stops its paste in the core", async () => {
+      slowDevice();
+      shell.answer("session_discard", () => {});
+      await pasteThree(0);
+      unmount(component!);
+      component = null;
+      await settle();
+      expect(shell.called("paste_stop").map((call) => call.args)).toEqual([
+        { token: "token-wait" },
+      ]);
+      expect(pasted()).toHaveLength(1);
+    });
+
+    test("Disconnect stops the paste in the core", async () => {
+      slowDevice();
+      shell.answer("session_paste_stop", () => {});
+      await pasteThree(0);
+      document.querySelector<HTMLButtonElement>("[data-session-menu]")!.click();
+      await settle();
+      document
+        .querySelector<HTMLButtonElement>('[data-session-action="disconnect"]')!
+        .click();
+      await settle();
+      expect(shell.called("paste_stop")).toHaveLength(1);
+      expect(shell.called("session_close")).toHaveLength(1);
+      expect(pasted()).toHaveLength(1);
+      expect(screenText()).toContain("Paste stopped: 1 of 3 lines were sent.");
+    });
+
+    test("Stop on a group paste stops it in the core once, for every member", async () => {
+      slowDevice();
+      const tab = await openTab({ groupSize: 2 });
+      await tab.connect();
+      const members = tab.terminal as unknown as {
+        pasteLines(l: string[], d: number, t: string): Promise<void>;
+      };
+      const part = members.pasteLines(THREE, 0, "group-9");
+      await settle();
+      expect(members_sent()).toHaveLength(1);
+      bar()!.querySelector<HTMLButtonElement>("[data-paste-stop]")!.click();
+      await part;
+      await settle();
+      expect(shell.called("paste_stop").map((call) => call.args)).toEqual([
+        { token: "group-9" },
+      ]);
+      expect(members_sent()).toHaveLength(1);
+      expect(bar()).toBeNull();
+    });
+  });
+});
+
+// #93: a reconnect by hand whose stored password would go to a new address
+// asks in the pane first; only the yes keeps the address and reconnects.
+describe("a host whose address changed (#93)", () => {
+  const change = {
+    host: "r1.yaml",
+    name: "r1",
+    profile: "lab",
+    was: { address: "10.0.0.1", port: 22 },
+    now: { address: "203.0.113.9", port: 22 },
+    sendsSecret: true,
+    jumpHost: false,
+  };
+
+  /** A tab whose session closed; its first reconnect is refused until
+   * the address is confirmed. */
+  async function closedTab() {
+    let refused = false;
+    shell.answer("session_reconnect", () => {
+      if (!refused) {
+        refused = true;
+        return Promise.reject({
+          reason: "r1 was 10.0.0.1 and is now 203.0.113.9",
+          advice: "Confirm the new address",
+          confirm: { host: "r1.yaml", changes: [change] },
+        });
+      }
+      return { consumer: 2, note: null };
+    });
+    shell.answer("login_address_accept", () => undefined);
+    const tab = await openTab();
+    await tab.connect();
+    tab.events.closed("the connection was lost");
+    await settle();
+    tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+    await settle();
+    return tab;
+  }
+
+  const card = () => document.querySelector("[data-address-check]");
+
+  test("Enter asks before the stored password goes there, and the yes reconnects", async () => {
+    await closedTab();
+    expect(
+      shell.called("session_reconnect").map((call) => call.args.automatic),
+    ).toEqual([false]);
+    expect(card()?.textContent).toContain(
+      "r1 was 10.0.0.1 and is now 203.0.113.9",
+    );
+    // Stop is the safe answer, and has the keys.
+    expect(
+      (document.activeElement as HTMLElement | null)?.dataset.addressCheck,
+    ).toBe("stop");
+
+    document
+      .querySelector<HTMLButtonElement>('[data-address-check="go"]')!
+      .click();
+    await settle();
+    // What was shown is what is confirmed, and the reconnect says so.
+    expect(
+      shell.called("login_address_accept").map((call) => call.args),
+    ).toEqual([{ id: "r1.yaml", changes: [change] }]);
+    expect(
+      shell.called("session_reconnect").map((call) => call.args.confirmed),
+    ).toEqual([[], [change]]);
+    expect(card()).toBeNull();
+  });
+
+  test("Stop sends nothing and keeps nothing", async () => {
+    await closedTab();
+    document
+      .querySelector<HTMLButtonElement>('[data-address-check="stop"]')!
+      .click();
+    await settle();
+    expect(card()).toBeNull();
+    expect(shell.called("login_address_accept")).toHaveLength(0);
+    expect(shell.called("session_reconnect")).toHaveLength(1);
+    expect(document.querySelector("[data-session-advice]")?.textContent).toBe(
+      "Confirm the new address",
+    );
+  });
+});
+
+// #96: a reconnect whose stored login waits for the locked vault asks for
+// the master password in the pane; once unlocked, it reconnects.
+describe("a reconnect while the vault is locked (#96)", () => {
+  async function lockedTab() {
+    let refused = false;
+    shell.answer("session_reconnect", () => {
+      if (!refused) {
+        refused = true;
+        return Promise.reject({
+          reason:
+            "r1 logs in with a stored credential profile, and the vault is locked",
+          advice: "Type the master password to unlock the vault",
+          confirm: null,
+          locked: true,
+        });
+      }
+      return { consumer: 2, note: null };
+    });
+    const tab = await openTab();
+    await tab.connect();
+    tab.events.closed("the connection was lost");
+    await settle();
+    tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+    await settle();
+    return tab;
+  }
+
+  const card = () => document.querySelector("[data-vault-unlock-card]");
+  const password = () =>
+    document.querySelector<HTMLInputElement>(
+      "[name=vault-unlock-card-password]",
+    )!;
+  const unlock = () =>
+    document.querySelector<HTMLButtonElement>(
+      '[data-vault-unlock-card="unlock"]',
+    )!;
+
+  test("the master password is asked, and the unlock reconnects", async () => {
+    shell.answer("vault_unlock", () => undefined);
+    await lockedTab();
+    expect(card()?.textContent).toContain("the vault is locked");
+    expect(document.activeElement).toBe(password());
+
+    password().value = "the master";
+    password().dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    unlock().click();
+    await settle();
+    expect(shell.called("vault_unlock").map((call) => call.args)).toEqual([
+      { password: "the master" },
+    ]);
+    expect(shell.called("session_reconnect")).toHaveLength(2);
+    expect(card()).toBeNull();
+  });
+
+  test("a wrong password says so and does not reconnect", async () => {
+    shell.answer("vault_unlock", () =>
+      Promise.reject({
+        kind: "wrongPassword",
+        message: "the master password is wrong",
+      }),
+    );
+    await lockedTab();
+    password().value = "not it";
+    password().dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    unlock().click();
+    await settle();
+    expect(
+      document.querySelector("[data-vault-unlock-card-error]")?.textContent,
+    ).toBe("the master password is wrong");
+    expect(password().value).toBe("");
+    expect(shell.called("session_reconnect")).toHaveLength(1);
+  });
+
+  test("Not now leaves it closed and locked", async () => {
+    await lockedTab();
+    document
+      .querySelector<HTMLButtonElement>('[data-vault-unlock-card="cancel"]')!
+      .click();
+    await settle();
+    expect(card()).toBeNull();
+    expect(shell.called("vault_unlock")).toHaveLength(0);
+    expect(shell.called("session_reconnect")).toHaveLength(1);
+  });
+});
+
+// A keymap string and "send the next key as it is" (#101): the window
+// decides which key it is; the terminal types the string as keys (typed
+// input, in the writes typing is made of) and leaves a marked key to xterm.js.
+describe("keymap strings and the next key as it is (#101)", () => {
+  /** A press of Ctrl and `letter`, the window's mark on it if `raw`. */
+  function ctrl(letter: string, code: string, keyCode: number, raw: boolean) {
+    const event = new KeyboardEvent("keydown", {
+      key: letter,
+      code,
+      keyCode,
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    if (raw) markRawKey(event);
+    return event;
+  }
+
+  test("a mapped string is typed input, each write on its own", async () => {
+    const tab = await openTab();
+    await tab.connect();
+
+    expect(tab.terminal.typeKeys(["show version"])).toBe(true);
+    await settle();
+
+    expect(sent()).toEqual([{ id: ID, text: "show version", origin: "typed" }]);
+  });
+
+  test("nothing is typed into a session that is not connected", async () => {
+    const tab = await openTab();
+    expect(tab.terminal.typeKeys(["x"])).toBe(false);
+    await tab.connect();
+    expect(sent()).toEqual([]);
+  });
+
+  test("a marked Ctrl+V is ^V to the session, not a paste", async () => {
+    clipboard = "show version";
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.textarea.dispatchEvent(ctrl("v", "KeyV", 86, true));
+    await settle();
+
+    expect(sent()).toEqual([{ id: ID, text: "\x16", origin: "typed" }]);
+    expect(shell.called("paste_plan")).toEqual([]);
+  });
+
+  test("an unmarked Ctrl+V still pastes", async () => {
+    clipboard = "show version";
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.textarea.dispatchEvent(ctrl("v", "KeyV", 86, false));
+    await settle();
+
+    expect(sent().map((each) => each.text)).not.toContain("\x16");
+    expect(pasted().map((each) => each.text)).toEqual(["show version"]);
+  });
+
+  test("a marked Ctrl+C is ^C", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    tab.textarea.dispatchEvent(ctrl("c", "KeyC", 67, true));
+    await settle();
+    expect(sent().map((each) => each.text)).toEqual(["\x03"]);
+  });
+
+  test("while armed the terminal says so", async () => {
+    await openTab({ nextKeyArmed: true });
+    const hint = document.querySelector("[data-next-key-hint]");
+    expect(hint?.textContent).toContain("The next key is sent as it is");
+  });
+
+  test("it says nothing when not armed", async () => {
+    await openTab();
+    expect(document.querySelector("[data-next-key-hint]")).toBeNull();
+  });
+});
+
+describe("a mapped text with a line break is pasted (#101, #341)", () => {
+  const TWO = "conf t\nreload\n";
+
+  test("it goes through the paste path and is asked first", async () => {
+    const tab = await openTab();
+    await tab.connect();
+
+    expect(tab.terminal.pasteKeys(TWO)).toBe(true);
+    await settle();
+
+    expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
+      { id: ID, text: TWO, safety: SAFE },
+    ]);
+    expect(question()).not.toBeNull();
+    expect(sent()).toEqual([]);
+    await answerQuestion("send");
+    expect(pasted().map((each) => each.text)).toEqual(["conf t\r", "reload\r"]);
+    // Pasted, not typed: nothing of it went out as typed input.
+    expect(sent().some((each) => each.origin === "typed")).toBe(false);
+  });
+
+  test("on a production host it asks", async () => {
+    const tab = await openTab({ safety: PRODUCTION });
+    await tab.connect();
+
+    tab.terminal.pasteKeys(TWO);
+    await settle();
+
+    expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
+      { id: ID, text: TWO, safety: PRODUCTION },
+    ]);
+    expect(question()).not.toBeNull();
+    expect(pasted()).toEqual([]);
+    await answerQuestion("cancel");
+    expect(pasted()).toEqual([]);
+  });
+
+  test("in the multi-send group it is the group's paste", async () => {
+    const grouped: string[] = [];
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: (text) => void grouped.push(text),
+    });
+    await tab.connect();
+
+    expect(tab.terminal.pasteKeys(TWO)).toBe(true);
+
+    expect(grouped).toEqual([TWO]);
+    expect(shell.called("paste_plan")).toEqual([]);
+  });
+
+  // #341: one command and its Enter is a stored line sent by one key, so it
+  // gets the same questions as the line pasted. (The core gives its line
+  // breaks as LF; the terminal pastes each as CR.)
+  test("one command and its Enter asks on production and names the line", async () => {
+    const tab = await openTab({ safety: PRODUCTION });
+    await tab.connect();
+
+    expect(tab.terminal.pasteKeys("reload\n")).toBe(true);
+    await settle();
+
+    expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
+      { id: ID, text: "reload\n", safety: PRODUCTION },
+    ]);
+    expect(question()).not.toBeNull();
+    expect(
+      document.querySelector("[data-guarded-line='1']")?.textContent,
+    ).toContain("reload");
+    expect(sent()).toEqual([]);
+    await answerQuestion("send");
+    expect(pasted().map((each) => each.text)).toEqual(["reload\r"]);
+    expect(sent().some((each) => each.origin === "typed")).toBe(false);
+  });
+
+  test("one command and its Enter on a lab host goes without a question", async () => {
+    const tab = await openTab();
+    await tab.connect();
+
+    expect(tab.terminal.pasteKeys("show run\n")).toBe(true);
+    await settle();
+
+    expect(question()).toBeNull();
+    expect(pasted().map((each) => each.text)).toEqual(["show run\r"]);
+  });
+
+  test("one command and its Enter in the group is the group's paste", async () => {
+    const grouped: string[] = [];
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: (text) => void grouped.push(text),
+    });
+    await tab.connect();
+
+    expect(tab.terminal.pasteKeys("reload\n")).toBe(true);
+
+    expect(grouped).toEqual(["reload\n"]);
+    expect(shell.called("paste_plan")).toEqual([]);
+    expect(sent()).toEqual([]);
+  });
+
+  test("nothing is pasted into a session that is not connected", async () => {
+    const tab = await openTab();
+    expect(tab.terminal.pasteKeys(TWO)).toBe(false);
+    await tab.connect();
+    expect(shell.called("paste_plan")).toEqual([]);
+  });
+});
+
+/** What the terminal shows now, line by line. */
+function screenNow() {
+  const xterm = (
+    document.querySelector(".terminal") as unknown as {
+      xterm: {
+        buffer: {
+          active: {
+            length: number;
+            getLine(i: number): { translateToString(t: boolean): string };
+          };
+        };
+      };
+    }
+  ).xterm;
+  const out: string[] = [];
+  for (let i = 0; i < xterm.buffer.active.length; i++)
+    out.push(xterm.buffer.active.getLine(i)!.translateToString(true));
+  return out.join("\n");
+}
+
+describe("a mapped line on a CLI with bracketed paste on (#374, #375)", () => {
+  // bash, vtysh, sr_cli turn bracketed paste on: a bracketed line lands on
+  // the command line and is not run. A mapped key's line the core planned
+  // as the key's goes as the key would type it.
+  test("it goes without the bracketed-paste markers, and runs", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output("\x1b[?2004h");
+
+    expect(tab.terminal.pasteKeys("show version\n", "F5")).toBe(true);
+    await settle();
+
+    expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
+      { id: ID, text: "show version\n", safety: SAFE, key: "F5" },
+    ]);
+    expect(question()).toBeNull();
+    expect(pasted().map((each) => each.text)).toEqual(["show version\r"]);
+  });
+
+  test("a paste from the clipboard right after it is still bracketed", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output("\x1b[?2004h");
+
+    tab.terminal.pasteKeys("show version\n", "F5");
+    await settle();
+    clipboard = "show version";
+    tab.press({ key: "v", code: "KeyV", ctrlKey: true });
+    await settle();
+
+    expect(pasted().map((each) => each.text)).toEqual([
+      "show version\r",
+      "\x1b[200~show version\x1b[201~",
+    ]);
+  });
+
+  test("the same text with no key, as any paste, stays bracketed", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output("\x1b[?2004h");
+
+    tab.terminal.pasteKeys("show run\n");
+    await settle();
+
+    expect(pasted().map((each) => each.text)).toEqual([
+      "\x1b[200~show run\r\x1b[201~",
+    ]);
+  });
+
+  // #375: the Ctrl-U the user wrote in the mapping asks nothing on a lab
+  // host; production still asks, and then the line goes unbracketed too.
+  test("a Ctrl-U the user wrote asks nothing on a lab host", async () => {
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("\x15show ip int br\n", "F5");
+    await settle();
+
+    expect(question()).toBeNull();
+    expect(pasted().map((each) => each.text)).toEqual(["\x15show ip int br\r"]);
+  });
+
+  test("on production it still asks, showing the control character", async () => {
+    const tab = await openTab({ safety: PRODUCTION });
+    await tab.connect();
+    await tab.output("\x1b[?2004h");
+
+    tab.terminal.pasteKeys("\x15show ip int br\n", "F5");
+    await settle();
+
+    expect(question()).not.toBeNull();
+    expect(document.querySelector("[data-paste-text]")!.textContent).toBe(
+      "^Ushow ip int br\n",
+    );
+    expect(pasted()).toEqual([]);
+    await answerQuestion("send");
+    expect(pasted().map((each) => each.text)).toEqual(["\x15show ip int br\r"]);
+  });
+
+  test("the guard names the line as the device runs it", async () => {
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("\x15reload\n", "F5");
+    await settle();
+
+    expect(question()).not.toBeNull();
+    expect(
+      document.querySelector("[data-guarded-line='1']")?.textContent,
+    ).toContain("reload");
+    await answerQuestion("cancel");
+    expect(pasted()).toEqual([]);
+  });
+
+  test("in the multi-send group the key goes with the text, for one plan", async () => {
+    const grouped: [string, string | undefined][] = [];
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: (text, key) => {
+        grouped.push([text, key]);
+      },
+    });
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show version\n", "F5");
+
+    expect(grouped).toEqual([["show version\n", "F5"]]);
+    expect(shell.called("paste_plan")).toEqual([]);
+  });
+
+  test("a member's lines of a mapped key's group paste go unbracketed", async () => {
+    const tab = await openTab({ groupSize: 2 });
+    await tab.connect();
+    await tab.output("\x1b[?2004h");
+
+    await tab.terminal.pasteLines(
+      ["show version\n"],
+      0,
+      "group-token",
+      true,
+      true,
+    );
+    await tab.terminal.pasteLines(["show run\n"], 0, "group-token-2", true);
+
+    expect(
+      sent()
+        .filter((each) => each.origin === "group-paste")
+        .map((each) => each.text),
+    ).toEqual(["show version\r", "\x1b[200~show run\r\x1b[201~"]);
+  });
+});
+
+describe("keys typed while a paste is planned (#376)", () => {
+  /** The core's plan of `text`, answered when the test says. */
+  function slowPlan() {
+    const plans: Array<() => void> = [];
+    shell.answer("paste_plan", (args) => {
+      planned += 1;
+      const token = `token-${planned}`;
+      const text = args.text as string;
+      const lines = text.split(/(?<=\n)/);
+      return new Promise((resolve) =>
+        plans.push(() =>
+          resolve({
+            lines,
+            confirm:
+              args.safety === null
+                ? false
+                : (args.safety as PasteSafety).environment === "production",
+            lineDelayMs: 0,
+            waitPromptSecs: 0,
+            shown: text,
+            controls: false,
+            markerRemoved: false,
+            unencodable: "",
+            unencodableShown: "",
+            guarded: [],
+            mappedKey: args.key !== undefined,
+            token,
+          }),
+        ),
+      );
+    });
+    return {
+      answer: async () => {
+        plans.shift()!();
+        await settle();
+      },
+    };
+  }
+
+  const inOrder = () =>
+    sent()
+      .filter((each) => each.origin === "typed" || each.origin === "pasted")
+      .map((each) => each.text);
+
+  test("a key typed before the paste's plan comes goes after the paste", async () => {
+    const core = slowPlan();
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("term len 0\n", "F5");
+    await settle();
+    tab.terminal.typeKeys(["show "]);
+    await settle();
+    expect(inOrder()).toEqual([]);
+
+    await core.answer();
+    expect(inOrder()).toEqual(["term len 0\r", "show "]);
+  });
+
+  test("keys typed behind two pastes each go after the paste before them", async () => {
+    const core = slowPlan();
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("term len 0\n", "F5");
+    tab.terminal.typeKeys(["a"]);
+    tab.terminal.pasteKeys("show clock\n", "F6");
+    tab.terminal.typeKeys(["b"]);
+    await settle();
+    await core.answer();
+    expect(inOrder()).toEqual(["term len 0\r", "a"]);
+    await core.answer();
+    expect(inOrder()).toEqual(["term len 0\r", "a", "show clock\r", "b"]);
+  });
+
+  test("a paste cancelled drops the keys held behind it and says so", async () => {
+    const core = slowPlan();
+    const tab = await openTab({ safety: PRODUCTION });
+    await tab.connect();
+
+    tab.terminal.pasteKeys("reload\n", "F5");
+    await settle();
+    tab.terminal.typeKeys(["y"]);
+    await settle();
+    await core.answer();
+    expect(question()).not.toBeNull();
+    await answerQuestion("cancel");
+
+    expect(inOrder()).toEqual([]);
+    expect(screenNow()).toContain(
+      "--- not sent: a key typed while a paste was on its way",
+    );
+  });
+
+  test("typing goes straight on once no paste is on its way", async () => {
+    const core = slowPlan();
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show clock\n", "F5");
+    await settle();
+    await core.answer();
+    tab.terminal.typeKeys(["x"]);
+    await settle();
+
+    expect(inOrder()).toEqual(["show clock\r", "x"]);
+  });
+
+  test("in the group, a key waits until the paste is handed on when the tab gets none of it", async () => {
+    let handOn = (_handed: HandedOn | null) => {};
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: () =>
+        new Promise<HandedOn | null>((resolve) => {
+          handOn = resolve;
+        }),
+    });
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show clock\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    await settle();
+    expect(inOrder()).toEqual([]);
+
+    handOn({ token: "group", own: false });
+    await settle();
+    expect(inOrder()).toEqual(["x"]);
+  });
+
+  // Review of #376: the tab's own part comes by event, possibly after the
+  // shell answered: its keys wait for that part's lines.
+  test("in the group, a key waits for the tab's own part of the paste", async () => {
+    let handOn = (_handed: HandedOn | null) => {};
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: () =>
+        new Promise<HandedOn | null>((resolve) => {
+          handOn = resolve;
+        }),
+    });
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show clock\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    handOn({ token: "group", own: true });
+    await settle();
+    expect(sent().map((each) => each.text)).toEqual([]);
+
+    await tab.terminal.pasteLines(["show clock\n"], 0, "group", true, true);
+    await settle();
+    expect(sent().map((each) => each.text)).toEqual(["show clock\r", "x"]);
+  });
+
+  test("a group paste called off drops the keys behind it", async () => {
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: () => Promise.resolve(null),
+    });
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show clock\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    await settle();
+
+    expect(sent()).toEqual([]);
+    expect(screenNow()).toContain("--- not sent: a key typed");
+  });
+
+  // Review of #376: a key waits for the pastes before it, not after.
+  test("F5, a key, F5 sends line, key, line", async () => {
+    const core = slowPlan();
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("term len 0\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    tab.terminal.pasteKeys("show clock\n", "F6");
+    await settle();
+    await core.answer();
+    expect(inOrder()).toEqual(["term len 0\r", "x"]);
+    await core.answer();
+    expect(inOrder()).toEqual(["term len 0\r", "x", "show clock\r"]);
+  });
+
+  test("keys held for a while are said on the terminal", async () => {
+    const core = slowPlan();
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show clock\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    await settle();
+    expect(screenNow()).not.toContain("keys waiting for the paste");
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    expect(screenNow()).toContain("keys waiting for the paste");
+
+    await core.answer();
+    expect(inOrder()).toEqual(["show clock\r", "x"]);
+  });
+
+  test("Ctrl+C typed while keys wait cancels the paste still being planned", async () => {
+    const core = slowPlan();
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("reload in 5\n", "F5");
+    tab.terminal.typeKeys(["x"]);
+    tab.terminal.typeKeys(["\x03"]);
+    await settle();
+    await core.answer();
+
+    expect(inOrder()).toEqual([]);
+    expect(shell.called("paste_forget")).toHaveLength(1);
+    expect(screenNow()).toContain("Paste not sent: Ctrl+C was typed");
+    expect(screenNow()).toContain("--- not sent: 2 keys typed");
+  });
+
+  // Re-review of #376: a line already written when Ctrl+C is held runs on
+  // the device, so the Ctrl+C must reach it after the line.
+  test("Ctrl+C held behind a line that was written anyway goes after it", async () => {
+    const answers: Array<(answer: unknown) => void> = [];
+    shell.answer("session_input", (args) =>
+      args.origin === "pasted"
+        ? new Promise((resolve) => answers.push(resolve))
+        : SENT,
+    );
+    // The core had already handed the line on: the stop comes too late.
+    shell.answer("paste_stop", () => {
+      answers.splice(0).forEach((answer) => answer(SENT));
+    });
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show version\n", "F5");
+    await settle();
+    tab.terminal.typeKeys(["\x03"]);
+    await settle();
+
+    expect(inOrder()).toEqual(["show version\r", "\x03"]);
+    expect(screenNow()).not.toContain("--- not sent:");
+  });
+
+  test("in the group, keys behind a paste whose own part never comes are dropped after a while", async () => {
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: () => Promise.resolve({ token: "lost", own: true }),
+    });
+    await tab.connect();
+    // Only the tab's own timers: `settle` would wait on fake ones.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      tab.terminal.pasteKeys("show clock\n", "F5");
+      tab.terminal.typeKeys(["x"]);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(screenNow()).toContain("--- keys waiting for the paste ---");
+      expect(screenNow()).not.toContain("Ctrl+C cancels it");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(screenNow()).toContain("--- not sent: a key typed");
+    } finally {
+      vi.useRealTimers();
+    }
+    await settle();
+    expect(sent()).toEqual([]);
+  });
+
+  test("Ctrl+C typed while a pasted line is stuck stops it in the core", async () => {
+    const answers: Array<(answer: unknown) => void> = [];
+    shell.answer("session_input", (args) =>
+      args.origin === "pasted"
+        ? new Promise((resolve) => answers.push(resolve))
+        : SENT,
+    );
+    shell.answer("paste_stop", () => {
+      answers.splice(0).forEach((answer) => answer(STOPPED));
+    });
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.terminal.pasteKeys("show version\n", "F5");
+    await settle();
+    expect(pasted()).toHaveLength(1);
+    tab.terminal.typeKeys(["\x03"]);
+    await settle();
+
+    expect(shell.called("paste_stop")).toHaveLength(1);
+    expect(sent().filter((each) => each.origin === "typed")).toEqual([]);
+    expect(screenNow()).toContain("Paste stopped: 0 of 1 line was sent.");
+  });
+});
+
+describe("a mapped Break (#101)", () => {
+  /** What the terminal shows now, line by line. */
+  const lines = () => {
+    const xterm = (
+      document.querySelector(".terminal") as unknown as {
+        xterm: {
+          buffer: {
+            active: {
+              length: number;
+              getLine(i: number): { translateToString(t: boolean): string };
+            };
+          };
+        };
+      }
+    ).xterm;
+    const out: string[] = [];
+    for (let i = 0; i < xterm.buffer.active.length; i++)
+      out.push(xterm.buffer.active.getLine(i)!.translateToString(true));
+    return out.join("\n");
+  };
+
+  for (const transport of ["telnet", "serial"]) {
+    test(`on a ${transport} session sends Break`, async () => {
+      const tab = await openTab({ transport });
+      await tab.connect();
+
+      expect(tab.terminal.sendBreakKey()).toBe(true);
+      await settle();
+
+      expect(shell.called("session_break").map((call) => call.args.id)).toEqual(
+        [ID],
+      );
+      expect(lines()).not.toContain("no break");
+    });
+  }
+
+  test("on an ssh session says there is none and sends nothing", async () => {
+    const tab = await openTab();
+    await tab.connect();
+
+    expect(tab.terminal.sendBreakKey()).toBe(true);
+    await settle();
+
+    expect(shell.called("session_break")).toEqual([]);
+    expect(lines()).toContain("--- no break on this kind of session ---");
+  });
+
+  test("with no connected session the key is not taken", async () => {
+    const tab = await openTab();
+    expect(tab.terminal.sendBreakKey()).toBe(false);
+    await tab.connect();
+    expect(shell.called("session_break")).toEqual([]);
+  });
+});
+
+describe("a login answered from the credential profile (#131)", () => {
+  const marker = () =>
+    document.querySelector<HTMLElement>("[data-login-answered]");
+
+  test("the header says so, for this session only, and never the secret", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await shell.emit("session-login-answered", {
+      id: ID + 1,
+      answered: {
+        profile: "lab",
+        username: true,
+        password: true,
+        enable: false,
+      },
+    });
+    await settle();
+    expect(marker()).toBeNull();
+
+    await shell.emit("session-login-answered", {
+      id: ID,
+      answered: {
+        profile: "lab",
+        username: true,
+        password: false,
+        enable: false,
+      },
+    });
+    await settle();
+    expect(marker()?.dataset.loginAnswered).toBe("username");
+    await shell.emit("session-login-answered", {
+      id: ID,
+      answered: {
+        profile: "lab",
+        username: true,
+        password: true,
+        enable: false,
+      },
+    });
+    await settle();
+    expect(marker()?.dataset.loginAnswered).toBe("password");
+    expect(marker()?.textContent?.trim()).toBe("Login answered");
+    expect(marker()?.title).toContain("credential profile lab");
+    // Enable mode entered with the profile's enable secret.
+    await shell.emit("session-login-answered", {
+      id: ID,
+      answered: {
+        profile: "lab",
+        username: true,
+        password: true,
+        enable: true,
+      },
+    });
+    await settle();
+    expect(marker()?.dataset.loginAnswered).toBe("enable");
+    expect(marker()?.textContent?.trim()).toBe("Login and enable answered");
+    expect(marker()?.title).toContain("enable password question");
+
+    // Gone once the connection is.
+    tab.events.closed();
+    await settle();
+    expect(marker()).toBeNull();
+  });
+});
+
+describe("a ZMODEM offer (#135)", () => {
+  const offer = () =>
+    document.querySelector<HTMLElement>("[data-zmodem-offer]");
+  const form = () => document.querySelector<HTMLElement>("[data-modem-form]");
+
+  test("is asked, for this session only, and starts nothing by itself", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await shell.emit("session-zmodem-offer", {
+      id: ID + 1,
+      direction: "receive",
+    });
+    await settle();
+    expect(offer()).toBeNull();
+
+    await shell.emit("session-zmodem-offer", { id: ID, direction: "receive" });
+    await settle();
+    expect(offer()?.dataset.zmodemOffer).toBe("receive");
+    expect(offer()?.textContent).toContain("sz");
+    const started = () =>
+      shell.calls.filter((call) => call.command === "session_transfer_start");
+    expect(started()).toEqual([]);
+
+    // Yes opens the form, set for ZMODEM and the only protocol over SSH;
+    // nothing is received until the user starts it there.
+    offer()!.querySelector<HTMLButtonElement>("[data-zmodem-accept]")!.click();
+    await settle();
+    expect(offer()).toBeNull();
+    expect(form()?.dataset.modemForm).toBe("receive");
+    const protocols = [
+      ...form()!.querySelectorAll<HTMLOptionElement>(
+        "[data-modem-protocol] option",
+      ),
+    ].map((option) => option.value);
+    expect(protocols).toEqual(["zmodem"]);
+    expect(form()!.querySelector("[data-modem-resume]")).not.toBeNull();
+    expect(started()).toEqual([]);
+  });
+
+  test("refused, the device is told to stop", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await shell.emit("session-zmodem-offer", { id: ID, direction: "send" });
+    await settle();
+    expect(offer()?.textContent).toContain("rz");
+    offer()!.querySelector<HTMLButtonElement>("[data-zmodem-refuse]")!.click();
+    await settle();
+    expect(offer()).toBeNull();
+    expect(
+      shell.calls.filter((call) => call.command === "session_zmodem_refuse"),
+    ).toEqual([expect.objectContaining({ args: { id: ID } })]);
+  });
+
+  test("its receive says what it takes, and sends those limits (#351)", async () => {
+    shell.answer("plugin:dialog|open", () => "C:\\inbox");
+    const tab = await openTab();
+    await tab.connect();
+    await shell.emit("session-zmodem-offer", { id: ID, direction: "receive" });
+    await settle();
+    offer()!.querySelector<HTMLButtonElement>("[data-zmodem-accept]")!.click();
+    await settle();
+    expect(form()!.querySelector("[data-modem-limits]")?.textContent).toContain(
+      "100 files and 1.0 GiB",
+    );
+    form()!.querySelector<HTMLButtonElement>("[data-modem-choose]")!.click();
+    await settle();
+    form()!.querySelector<HTMLButtonElement>("[data-modem=start]")!.click();
+    await settle();
+    expect(shell.called("session_transfer_start")).toEqual([
+      {
+        command: "session_transfer_start",
+        args: {
+          id: ID,
+          request: {
+            protocol: "zmodem",
+            action: { kind: "receive", path: "C:\\inbox" },
+            resume: false,
+            limits: { bytes: 1024 * 1024 * 1024, files: 100 },
+          },
+        },
+      },
+    ]);
+  });
+
+  test("closed by itself (the program is over), the bar goes", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await shell.emit("session-zmodem-offer", { id: ID, direction: "receive" });
+    await settle();
+    expect(offer()).not.toBeNull();
+    // Another session's offer closing leaves this one.
+    await shell.emit("session-zmodem-offer", { id: ID + 1, direction: null });
+    await settle();
+    expect(offer()).not.toBeNull();
+    await shell.emit("session-zmodem-offer", { id: ID, direction: null });
+    await settle();
+    expect(offer()).toBeNull();
+    // Nothing was refused: the device is not told anything.
+    expect(
+      shell.calls.filter((call) => call.command === "session_zmodem_refuse"),
+    ).toEqual([]);
+  });
+});
+
+// A ZMODEM receive that reached its limits asks before more (#351): the
+// question holds the device's next file; the answer goes to the core.
+describe("a ZMODEM receive's question", () => {
+  const status = (extra: Record<string, unknown>) => ({
+    direction: "receive",
+    protocol: "zmodem",
+    state: { kind: "running" },
+    file: null,
+    fileBytes: 0,
+    fileSize: null,
+    filesDone: 1,
+    filesTotal: null,
+    bytes: 10,
+    blocks: 1,
+    retries: 0,
+    saved: ["C:\\inbox\\a.txt"],
+    skipped: ["../b: a path, not a plain file name"],
+    filesSkipped: 1,
+    kept: [],
+    limits: { bytes: 1024, files: 2, keepFree: 16 },
+    announced: { files: 4, bytes: 40 },
+    question: null,
+    ...extra,
+  });
+  const question = () =>
+    document.querySelector<HTMLElement>("[data-transfer-question]");
+
+  test("is asked with yes and no, each answer naming its question", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await shell.emit("session-transfer", {
+      id: ID,
+      status: status({ question: { kind: "moreFiles", id: 7, files: 2 } }),
+    });
+    await settle();
+    expect(question()?.dataset.transferQuestion).toBe("moreFiles");
+    expect(question()?.textContent).toContain("2 files");
+    // Held for a moment: a click meanwhile answers nothing.
+    expect(question()?.dataset.cardHeld).toBeDefined();
+    question()!
+      .querySelector<HTMLButtonElement>("[data-transfer-answer=yes]")!
+      .click();
+    await settle();
+    expect(shell.called("session_transfer_answer")).toEqual([]);
+    await pastCardHold();
+    const yes = question()!.querySelector<HTMLButtonElement>(
+      "[data-transfer-answer=yes]",
+    )!;
+    yes.dispatchEvent(
+      new MouseEvent("mousedown", { bubbles: true, detail: 1 }),
+    );
+    yes.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    await settle();
+    expect(shell.called("session_transfer_answer")).toEqual([
+      {
+        command: "session_transfer_answer",
+        args: { id: ID, question: 7, yes: true },
+      },
+    ]);
+
+    // The next question is a new card, held again.
+    await shell.emit("session-transfer", {
+      id: ID,
+      status: status({
+        question: {
+          kind: "larger",
+          id: 8,
+          file: "big.bin",
+          size: 4096,
+          left: 1024,
+        },
+      }),
+    });
+    await settle();
+    expect(question()?.dataset.transferQuestion).toBe("larger");
+    expect(question()?.dataset.cardHeld).toBeDefined();
+    expect(question()?.textContent).toContain("big.bin is 4.0 KiB");
+    await pastCardHold();
+    const no = question()!.querySelector<HTMLButtonElement>(
+      "[data-transfer-answer=no]",
+    )!;
+    no.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, detail: 1 }));
+    no.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    await settle();
+    expect(shell.called("session_transfer_answer").at(-1)).toEqual({
+      command: "session_transfer_answer",
+      args: { id: ID, question: 8, yes: false },
+    });
+
+    // Answered (or ended): the question goes.
+    await shell.emit("session-transfer", { id: ID, status: status({}) });
+    await settle();
+    expect(question()).toBeNull();
+    expect(
+      document.querySelector("[data-transfer-text]")?.textContent,
+    ).toContain("(file 3 of 4)");
+  });
+
+  test("the end counts every skipped file, past those listed", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await shell.emit("session-transfer", {
+      id: ID,
+      status: status({ state: { kind: "done" }, filesSkipped: 130 }),
+    });
+    await settle();
+    const text = document.querySelector("[data-transfer-text]")?.textContent;
+    expect(text).toContain("skipped 130 files: ../b");
+    expect(text).toContain("and 129 more");
+    expect(question()).toBeNull();
+  });
+});
+
+// "Record…" on a session (#162): the header says it records, with Stop and
+// Discard; Stop hands the core's steps to the window. Recording changes
+// nothing that is sent: the core only watches.
+describe("recording a session", () => {
+  const STEPS = {
+    steps: [
+      {
+        send: "show version",
+        wait: { kind: "prompt" },
+        timeoutSecs: null,
+        condition: null,
+        capture: [],
+      },
+    ],
+    answers: [],
+    stops: [],
+    timeoutSecs: 30,
+  };
+  const MADE = { steps: STEPS, notes: [] };
+  const action = (tab: Awaited<ReturnType<typeof openTab>>, id: string) =>
+    tab.terminal.actions().find((each) => each.id === id);
+  const marker = () => document.querySelector("[data-recording]");
+
+  test("is not offered without a place for its steps", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    expect(action(tab, "record")).toBeUndefined();
+  });
+
+  test("shows in the header while it records, and Stop hands over its steps", async () => {
+    const recorded = vi.fn();
+    shell.answer("session_record_stop", () => MADE);
+    const tab = await openTab({ onrecorded: recorded });
+    // Not before the session is connected.
+    expect(action(tab, "record")).toBeUndefined();
+    await tab.connect();
+    expect(marker()).toBeNull();
+
+    action(tab, "record")!.run();
+    await settle();
+    expect(shell.called("session_record_start")).toEqual([
+      { command: "session_record_start", args: { id: ID } },
+    ]);
+    expect(marker()?.textContent).toContain("Recording");
+    expect(action(tab, "record")).toBeUndefined();
+    expect(action(tab, "record-stop")).toBeDefined();
+    // It cannot move to another window while it records.
+    expect(tab.terminal.moveRefusal()).toContain("recorded");
+
+    // Typing goes to the session as ever: recording sends nothing itself.
+    const before = sent().length;
+    document.querySelector<HTMLButtonElement>("[data-recording-stop]")!.click();
+    await settle();
+    expect(sent()).toHaveLength(before);
+    expect(shell.called("session_record_stop")).toHaveLength(1);
+    expect(recorded).toHaveBeenCalledWith(MADE);
+    expect(marker()).toBeNull();
+    expect(action(tab, "record")).toBeDefined();
+  });
+
+  test("Discard keeps nothing and opens nothing", async () => {
+    const recorded = vi.fn();
+    shell.answer("session_record_discard", () => true);
+    const tab = await openTab({ onrecorded: recorded });
+    await tab.connect();
+    action(tab, "record")!.run();
+    await settle();
+    document
+      .querySelector<HTMLButtonElement>("[data-recording-discard]")!
+      .click();
+    await settle();
+    expect(shell.called("session_record_discard")).toEqual([
+      { command: "session_record_discard", args: { id: ID } },
+    ]);
+    expect(shell.called("session_record_stop")).toHaveLength(0);
+    expect(recorded).not.toHaveBeenCalled();
+    expect(marker()).toBeNull();
+  });
+
+  test("a recording with no line opens nothing", async () => {
+    const recorded = vi.fn();
+    shell.answer("session_record_stop", () => ({
+      steps: { ...STEPS, steps: [] },
+      notes: [],
+    }));
+    const tab = await openTab({ onrecorded: recorded });
+    await tab.connect();
+    action(tab, "record")!.run();
+    await settle();
+    action(tab, "record-stop")!.run();
+    await settle();
+    expect(recorded).not.toHaveBeenCalled();
+    expect(marker()).toBeNull();
+  });
+
+  test("a recording the core refuses does not show as one", async () => {
+    shell.answer("session_record_start", () => {
+      throw new Error("the session is not connected");
+    });
+    const tab = await openTab({ onrecorded: () => {} });
+    await tab.connect();
+    action(tab, "record")!.run();
+    await settle();
+    expect(marker()).toBeNull();
+  });
+});
+
+// Local echo on (#357): the header says the app itself shows what is typed.
+test("the header says when local echo is on", async () => {
+  const echoing = await openTab({ transport: "telnet", localEcho: true });
+  await echoing.connect();
+  const marker = document.querySelector<HTMLElement>("[data-local-echo]");
+  expect(marker?.textContent?.trim()).toBe("Local echo");
+  expect(marker?.title).toContain("password");
+  unmount(component!);
+  component = null;
+  document.body.innerHTML = "";
+
+  const plain = await openTab({ transport: "telnet" });
+  await plain.connect();
+  expect(document.querySelector("[data-local-echo]")).toBeNull();
 });

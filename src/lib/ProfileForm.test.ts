@@ -42,7 +42,9 @@ beforeEach(() => {
     profiles: [],
     missing: [],
     secrets: [],
+    proxy_logins: [],
     needs_vault: false,
+    no_keychain: null,
   }));
   target = document.createElement("div");
   document.body.append(target);

@@ -6,9 +6,10 @@
 mod support;
 
 use enodix_core::session::{
-    AgentError, CloseReason, LoginPrompt, LoginQuestion, OpenError, QuestionId, SessionEvent,
-    SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAgent, SshAuth,
-    SshTarget, TerminalSize,
+    AgentError, AskingDevice, CloseReason, LoginPrompt, LoginQuestion, OpenError, QuestionId,
+    SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAgent,
+    SshAuth, SshTarget, TerminalSize, MAX_DEVICE_INSTRUCTIONS, MAX_DEVICE_LINES, MAX_DEVICE_NAME,
+    MAX_DEVICE_QUESTION, MAX_DEVICE_QUESTIONS,
 };
 use russh::keys::{Algorithm, PrivateKey};
 use russh::MethodKind;
@@ -277,6 +278,8 @@ async fn an_expired_password_is_shown_as_that_and_a_new_one_answers() {
                 echo: false,
             }],
             passphrase: None,
+            device: Some(test_server()),
+            sent_to: Some(test_server()),
         }
     );
     manager.answer(id, vec![NEW_PASSWORD.into()]).unwrap();
@@ -309,6 +312,14 @@ fn unnamed(prompt: LoginPrompt) -> LoginPrompt {
     }
 }
 
+/// The test server, as a question it writes names it.
+fn test_server() -> AskingDevice {
+    AskingDevice {
+        host: "127.0.0.1".into(),
+        jump_host: None,
+    }
+}
+
 /// The code round's prompt, as the user is shown it ([`unnamed`]).
 fn code_prompt() -> LoginPrompt {
     LoginPrompt {
@@ -320,6 +331,8 @@ fn code_prompt() -> LoginPrompt {
             echo: true,
         }],
         passphrase: None,
+        device: Some(test_server()),
+        sent_to: Some(test_server()),
     }
 }
 
@@ -461,6 +474,10 @@ fn password_prompt() -> LoginPrompt {
             echo: false,
         }],
         passphrase: None,
+        // The app asks it: the server only refused to go on without it.
+        device: None,
+        // Its answer still goes to the server.
+        sent_to: Some(test_server()),
     }
 }
 
@@ -926,4 +943,129 @@ async fn a_second_answer_to_one_round_is_not_taken_for_the_next_round() {
         .unwrap();
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
     output_ending_with(&mut events, PROMPT).await;
+}
+
+/// The question a device asks after a refused login (#345), as the user is
+/// shown it, `name` and `instructions` being the device's words.
+async fn device_question(name: &str, instructions: &str, question: &str) -> LoginPrompt {
+    let server = TestSshServer::start().await;
+    server
+        .quirks()
+        .ask_first_titled(name, instructions, question, false);
+    let manager = support::manager();
+    let (id, mut events) = open(
+        &manager,
+        &server,
+        ASKED_USERNAME,
+        SshAuth::Password("refused".into()),
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let prompt = next_prompt(&mut events).await;
+    manager.close(id).unwrap();
+    prompt
+}
+
+/// A device that words its question as the app's passphrase question is
+/// still the device asking: the question names it, is no passphrase
+/// question, and what it says reaches the user without the control and
+/// text-reordering characters it hid in it (#345).
+#[tokio::test]
+async fn a_device_question_worded_as_the_apps_passphrase_question_names_the_device() {
+    let prompt = device_question(
+        "Key passphrase\x1b[2J",
+        "The private key C:\\Users\\me\\.ssh\\id_ed25519 is encrypted.\r\nTry 1 of 3;\u{202e} Cancel stops.\x07",
+        "Passphrase:\u{2066} \x1b]0;x\x07",
+    )
+    .await;
+
+    assert_eq!(prompt.device, Some(test_server()));
+    assert_eq!(prompt.passphrase, None);
+    assert_eq!(prompt.name, "Key passphrase[2J");
+    assert_eq!(
+        prompt.instructions,
+        "The private key C:\\Users\\me\\.ssh\\id_ed25519 is encrypted.\nTry 1 of 3; Cancel stops."
+    );
+    assert_eq!(prompt.questions[0].text, "Passphrase: ]0;x");
+}
+
+/// A device's words are cut to a length the card can show, and say so.
+#[tokio::test]
+async fn a_device_question_too_long_to_show_is_cut() {
+    let long = "a".repeat(5000);
+    let prompt = device_question(&long, &long, &long).await;
+
+    for (text, max) in [
+        (&prompt.name, MAX_DEVICE_NAME),
+        (&prompt.instructions, MAX_DEVICE_INSTRUCTIONS),
+        (&prompt.questions[0].text, MAX_DEVICE_QUESTION),
+    ] {
+        assert_eq!(text.chars().count(), max);
+        assert!(text.ends_with('\u{2026}'), "{text:?}");
+    }
+}
+
+/// Blank lines cannot push the card's line naming the host out of view:
+/// runs of them become one, and only so many lines are shown (#345).
+#[tokio::test]
+async fn a_device_question_shows_few_lines_of_instructions() {
+    let padded = format!(
+        "{}This app asks\n\n\n\nKey passphrase\n\n",
+        "x\n".repeat(290)
+    );
+    let prompt = device_question("", &padded, "Passphrase: ").await;
+    let lines: Vec<&str> = prompt.instructions.split('\n').collect();
+    assert_eq!(lines.len(), MAX_DEVICE_LINES, "{lines:?}");
+    assert!(lines
+        .windows(2)
+        .all(|pair| !(pair[0].is_empty() && pair[1].is_empty())));
+    assert!(prompt.instructions.ends_with('\u{2026}'));
+
+    let spaced = device_question("", "\n\nOne\n\n\n\nTwo\n\n", "Code: ").await;
+    assert_eq!(spaced.instructions, "One\n\nTwo");
+}
+
+/// A run of combining marks, which draws over the lines around it, keeps
+/// only a couple per character.
+#[tokio::test]
+async fn a_device_question_keeps_few_combining_marks_per_character() {
+    let marks = "\u{0301}\u{0302}\u{0303}\u{0304}\u{0305}";
+    let prompt = device_question(&format!("Ke{marks}y"), "", "Code: ").await;
+    assert_eq!(prompt.name, "Ke\u{0301}\u{0302}y");
+}
+
+/// A round with more questions than a card shows fails the login, saying
+/// why, rather than pushing the host's name out of view.
+#[tokio::test]
+async fn a_round_with_too_many_questions_fails_the_login() {
+    let server = TestSshServer::start().await;
+    server.quirks().ask_first_times(MAX_DEVICE_QUESTIONS + 1);
+    let state =
+        state_after_connecting(&server, ASKED_USERNAME, SshAuth::Password("refused".into())).await;
+    let SessionState::Closed(CloseReason::Failed(OpenError::Protocol(why))) = state else {
+        panic!("expected the login to fail, got {state:?}");
+    };
+    assert_eq!(
+        why,
+        format!(
+            "the device asked {} questions in one login round; at most {MAX_DEVICE_QUESTIONS} are shown",
+            MAX_DEVICE_QUESTIONS + 1
+        )
+    );
+
+    // As many as a card shows still reach the user.
+    let server = TestSshServer::start().await;
+    server.quirks().ask_first_times(MAX_DEVICE_QUESTIONS);
+    let manager = support::manager();
+    let (id, mut events) = open(
+        &manager,
+        &server,
+        ASKED_USERNAME,
+        SshAuth::Password("refused".into()),
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(
+        next_prompt(&mut events).await.questions.len(),
+        MAX_DEVICE_QUESTIONS
+    );
+    manager.close(id).unwrap();
 }

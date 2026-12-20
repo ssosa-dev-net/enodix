@@ -2,7 +2,10 @@
 //! back to it.
 //!
 //! No library speaks SCP; this is the least of it: one file per transfer,
-//! no folders, no timestamps. `scp -t <path>` sends, `scp -f <path>`
+//! no folders, a file's time only when asked (`scp -p`). Every byte the
+//! device sends is read as untrusted: one time line before a header, lines
+//! of at most [`SCP_LINE_MAX`] bytes, stderr kept to a few KiB, a time
+//! added up checked (#347). `scp -t <path>` sends, `scp -f <path>`
 //! fetches, over an exec channel: a `C0644 <size> <name>` header, the data,
 //! then a zero byte and its acknowledgement. Answers are read the way
 //! devices give them (#96, point 5):
@@ -30,7 +33,7 @@
 
 use std::borrow::Cow;
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -42,7 +45,7 @@ use super::{
 };
 use crate::known_hosts::KnownHosts;
 use crate::platform::PlatformDefinition;
-use crate::session::SshTarget;
+use crate::session::{SessionTarget, SshTarget};
 
 /// The hint for IOS answering `Administratively disabled.`.
 const IOS_SCP_OFF: &str = "SCP is turned off on the device: turn it on with ip scp server enable";
@@ -56,6 +59,15 @@ const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 /// The size of each piece of an upload.
 const SEND_SIZE: usize = 32 * 1024;
+
+/// The longest line the device may send (a header, a time, an error), in
+/// bytes: a longer one, or one with no line break, fails the transfer
+/// instead of being held in memory without end (#347).
+pub const SCP_LINE_MAX: usize = 8 * 1024;
+
+/// How much of what the device writes on stderr is kept, for the reason a
+/// channel closed; the rest is read and dropped (#347).
+const STDERR_KEPT: usize = 4 * 1024;
 
 /// How a device's files are reached ([`Files::protocol`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -106,6 +118,11 @@ pub enum ScpError {
     /// was sent and no connection made for it.
     #[error("{0}")]
     Path(RefusedPath),
+    /// The device's answer broke the protocol (a line over
+    /// [`SCP_LINE_MAX`], a second time line): what it sent. The channel is
+    /// closed (#347).
+    #[error("the device's SCP answer could not be read: {0}")]
+    Unreadable(String),
 }
 
 /// The longest path SCP takes, in bytes (a POSIX `PATH_MAX`).
@@ -239,8 +256,13 @@ pub(crate) fn checked(path: &str, no_sftp: Option<NoSftp>) -> Result<Cow<'_, str
 }
 
 /// The command line that sends (`scp -t`) or fetches (`scp -f`) `path`.
-fn scp_command(sending: bool, path: &str) -> Result<String, ScpError> {
-    let flag = if sending { "-t" } else { "-f" };
+fn scp_command(sending: bool, preserve: bool, path: &str) -> Result<String, ScpError> {
+    let flag = match (sending, preserve) {
+        (true, false) => "-t",
+        (false, false) => "-f",
+        (true, true) => "-p -t",
+        (false, true) => "-p -f",
+    };
     let path = checked(path, None)?;
     Ok(format!("scp {flag} {path}"))
 }
@@ -294,7 +316,10 @@ impl Answers {
                     self.pending.extend_from_slice(&data);
                     return Ok(());
                 }
-                Some(ChannelMsg::ExtendedData { data, .. }) => self.stderr.extend_from_slice(&data),
+                Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    let room = STDERR_KEPT.saturating_sub(self.stderr.len());
+                    self.stderr.extend_from_slice(&data[..room.min(data.len())]);
+                }
                 Some(ChannelMsg::ExitStatus { exit_status }) => self.exit = Some(exit_status),
                 Some(ChannelMsg::Failure) => {
                     return Err(self.end(refused("it would not run scp".into())));
@@ -347,10 +372,18 @@ impl Answers {
     }
 
     /// The next line (without its end), or what was left when the channel
-    /// closed.
+    /// closed. A line over [`SCP_LINE_MAX`] bytes, ended or not, is
+    /// [`ScpError::Unreadable`]: nothing more is read.
     async fn line(&mut self) -> Result<String, ScpError> {
         loop {
-            if let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
+            let end = self.pending.iter().position(|&b| b == b'\n');
+            if end.unwrap_or(self.pending.len()) > SCP_LINE_MAX {
+                self.pending.clear();
+                return Err(self.end(ScpError::Unreadable(format!(
+                    "a line longer than {SCP_LINE_MAX} bytes"
+                ))));
+            }
+            if let Some(end) = end {
                 let line: Vec<u8> = self.pending.drain(..=end).collect();
                 return Ok(String::from_utf8_lossy(&line[..end]).trim().to_owned());
             }
@@ -439,10 +472,28 @@ impl FileConnection {
         &self,
         path: &str,
         size: u64,
-        mut source: impl AsyncRead + Unpin,
+        source: impl AsyncRead + Unpin,
         cancelled: impl Future<Output = ()>,
     ) -> Result<(), ScpError> {
-        let command = scp_command(true, path)?;
+        self.scp_send_timed(path, size, source, cancelled, None)
+            .await
+    }
+
+    /// [`Self::scp_send`], and the file on the device gets the modification
+    /// time `modified` (`scp -p`: a time line before the file's header).
+    /// Whole seconds; a time before 1970 is not sent.
+    pub async fn scp_send_timed(
+        &self,
+        path: &str,
+        size: u64,
+        mut source: impl AsyncRead + Unpin,
+        cancelled: impl Future<Output = ()>,
+        modified: Option<SystemTime>,
+    ) -> Result<(), ScpError> {
+        let seconds = modified
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|since| since.as_secs());
+        let command = scp_command(true, seconds.is_some(), path)?;
         let _channel = self.channel_permit().ok_or(ScpError::Busy)?;
         let (mut answers, write) = self.scp_channel(&command).await?;
         let timeout = answers.timeout;
@@ -450,6 +501,13 @@ impl FileConnection {
         let send = |bytes: Vec<u8>| put(write, timeout, bytes);
         let sending = async {
             answers.ack().await?;
+            if let Some(seconds) = seconds {
+                let times = format!("T{seconds} 0 {seconds} 0\n").into_bytes();
+                if send(times).await.is_err() {
+                    return Err(why_not_written(&mut answers).await);
+                }
+                answers.ack().await?;
+            }
             let header = format!("C0644 {size} {}\n", name_of(path)).into_bytes();
             if send(header).await.is_err() {
                 return Err(why_not_written(&mut answers).await);
@@ -458,7 +516,9 @@ impl FileConnection {
             let mut buffer = vec![0; SEND_SIZE];
             let mut sent = 0u64;
             while sent < size {
-                let want = buffer.len().min((size - sent) as usize);
+                let want = buffer
+                    .len()
+                    .min(usize::try_from(size - sent).unwrap_or(usize::MAX));
                 let n = source
                     .read(&mut buffer[..want])
                     .await
@@ -499,18 +559,25 @@ impl FileConnection {
         path: &str,
         destination: impl AsyncWrite + Unpin,
     ) -> Result<u64, ScpError> {
-        self.scp_fetch_announcing(path, destination, |_| {}).await
+        let (size, _) = self
+            .scp_fetch_announcing(path, destination, false, |_| {})
+            .await?;
+        Ok(size)
     }
 
     /// [`Self::scp_fetch`], telling `announced` the size the header gives
-    /// before the data comes.
+    /// before the data comes. With `preserve` it asks for the file's time
+    /// (`scp -p`) and gives it, as the device says it (whole seconds). One
+    /// time line is taken before the header; a second one fails the fetch
+    /// (#347).
     pub(crate) async fn scp_fetch_announcing(
         &self,
         path: &str,
         mut destination: impl AsyncWrite + Unpin,
+        preserve: bool,
         announced: impl FnOnce(u64),
-    ) -> Result<u64, ScpError> {
-        let command = scp_command(false, path)?;
+    ) -> Result<(u64, DeviceTime), ScpError> {
+        let command = scp_command(false, preserve, path)?;
         let _channel = self.channel_permit().ok_or(ScpError::Busy)?;
         let (mut answers, write) = self.scp_channel(&command).await?;
         let timeout = answers.timeout;
@@ -518,6 +585,8 @@ impl FileConnection {
         if send(vec![0]).await.is_err() {
             return Err(why_not_written(&mut answers).await);
         }
+        let mut modified = DeviceTime::NotSent;
+        let mut times = 0;
         let size = loop {
             match answers.byte().await? {
                 b'C' => {
@@ -528,9 +597,18 @@ impl FileConnection {
                         _ => return Err(refused(format!("C{header}"))),
                     }
                 }
-                // Times, which were not asked for: taken and passed.
+                // Times: kept when asked for, otherwise taken and passed.
                 b'T' => {
-                    answers.line().await?;
+                    let line = answers.line().await?;
+                    times += 1;
+                    if times > 1 {
+                        return Err(answers.end(ScpError::Unreadable(
+                            "it sent a second time line (T) before the file's header".into(),
+                        )));
+                    }
+                    if preserve {
+                        modified = device_time(&line);
+                    }
                     if send(vec![0]).await.is_err() {
                         return Err(why_not_written(&mut answers).await);
                     }
@@ -565,7 +643,10 @@ impl FileConnection {
                     Err(error) => return Err(error),
                 }
             }
-            let take = answers.pending.len().min((size - received) as usize);
+            let take = answers
+                .pending
+                .len()
+                .min(usize::try_from(size - received).unwrap_or(usize::MAX));
             destination
                 .write_all(&answers.pending[..take])
                 .await
@@ -582,7 +663,7 @@ impl FileConnection {
             let _ = write.eof().await;
         }
         answers.finish().await;
-        Ok(size)
+        Ok((size, modified))
     }
 
     /// SFTP on the connection, or, when the device has no SFTP
@@ -607,7 +688,9 @@ impl FileConnection {
                 let junos = platform.is_some_and(|p| p.is_named("junos") || p.answers_to("junos"));
                 let (target, known_hosts) = self.opened_with();
                 let scp = Scp {
-                    target: target.clone(),
+                    target: std::sync::Mutex::new(target.clone()),
+                    forgotten: std::sync::atomic::AtomicBool::new(false),
+                    forgets: tokio::sync::watch::channel(0).0,
                     known_hosts: known_hosts.clone(),
                     no_sftp,
                     hint: junos.then_some(JUNOS_NO_SFTP),
@@ -617,6 +700,40 @@ impl FileConnection {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+/// The file's time a fetch with `scp -p` got from the device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeviceTime {
+    /// No time line came.
+    NotSent,
+    /// The time the device gave.
+    Given(SystemTime),
+    /// A time line came that this computer cannot hold or read: why. The
+    /// file is fetched all the same (#347).
+    Unusable(String),
+}
+
+/// The modification time of an SCP time line (`T<mtime> <usec> <atime>
+/// <usec>`, the `T` taken off): whole seconds since 1970. The device
+/// writes it, so anything may come: a time this computer cannot hold, a
+/// negative one, words. None of it is added up unchecked.
+fn device_time(line: &str) -> DeviceTime {
+    let Some(seconds) = line.split_whitespace().next() else {
+        return DeviceTime::Unusable("the device's time line was empty".into());
+    };
+    let shown: String = seconds.chars().take(32).collect();
+    match seconds.parse::<u64>() {
+        Ok(since) => match UNIX_EPOCH.checked_add(Duration::from_secs(since)) {
+            Some(time) => DeviceTime::Given(time),
+            None => DeviceTime::Unusable(format!(
+                "the device gave a time this computer cannot hold ({shown} s after 1970)"
+            )),
+        },
+        Err(_) => DeviceTime::Unusable(format!(
+            "the device's time line could not be read ({shown:?} is not a number of seconds after 1970)"
+        )),
     }
 }
 
@@ -646,10 +763,28 @@ async fn why_not_written(answers: &mut Answers) -> ScpError {
 /// transfer, nothing held between them. It can send and fetch one file at
 /// a time and nothing else.
 pub struct Scp {
-    target: SshTarget,
+    /// The login each transfer's connection logs in with; wiped and
+    /// dropped by [`Scp::forget_login`] (#96).
+    target: std::sync::Mutex<SshTarget>,
+    /// The login was dropped when the vault was locked: no transfer
+    /// connects with this any more.
+    forgotten: std::sync::atomic::AtomicBool,
+    /// 1 once [`Scp::forget_login`] ran: a transfer's connection waiting at
+    /// a card with the login ends then (#355).
+    forgets: tokio::sync::watch::Sender<u64>,
     known_hosts: KnownHosts,
     no_sftp: NoSftp,
     hint: Option<&'static str>,
+}
+
+impl Drop for Scp {
+    /// The login is overwritten in memory, not only let go (#96).
+    fn drop(&mut self) {
+        self.target
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .wipe();
+    }
 }
 
 impl Scp {
@@ -664,15 +799,54 @@ impl Scp {
         self.hint
     }
 
+    fn target(&self) -> SshTarget {
+        self.target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Wipes and drops the login its transfers connect with (#96: the
+    /// vault was locked): from now on they are refused with
+    /// [`ConnectError::VaultLocked`], and the tab logs in again.
+    pub fn forget_login(&self) {
+        self.forgotten
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.forgets.send_replace(1);
+        let mut target = self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        target.wipe();
+        let mut forgotten = SessionTarget::Ssh(target.clone());
+        forgotten.forget_secrets();
+        if let SessionTarget::Ssh(forgotten) = forgotten {
+            *target = forgotten;
+        }
+    }
+
+    /// Whether its login was dropped ([`Self::forget_login`]).
+    pub fn login_forgotten(&self) -> bool {
+        self.forgotten.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Opens a connection for one transfer, attended: a typed login is
     /// asked again each time.
     pub fn connect(&self) -> Opening {
-        FileConnection::open(self.target.clone(), self.known_hosts.clone())
+        let target = self.target();
+        // A card with this login behind it ends when it is dropped (#355).
+        let gate = (!self.login_forgotten() && target.holds_stored_login())
+            .then(|| crate::session::LockGate::new(self.forgets.subscribe(), 0));
+        FileConnection::open_gated(target, self.known_hosts.clone(), Vec::new(), gate)
     }
 
-    /// Opens a connection for one transfer with nobody to ask.
+    /// Opens a connection for one transfer with nobody to ask; refused once
+    /// its login was dropped ([`Self::forget_login`]).
     pub async fn connect_unattended(&self) -> Result<FileConnection, ConnectError> {
-        FileConnection::open_unattended(self.target.clone(), self.known_hosts.clone()).await
+        if self.login_forgotten() {
+            return Err(ConnectError::VaultLocked);
+        }
+        FileConnection::open_unattended(self.target(), self.known_hosts.clone()).await
     }
 
     /// [`FileConnection::scp_send`] on a connection of its own, opened
@@ -711,7 +885,7 @@ impl Scp {
 impl std::fmt::Debug for Scp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Scp")
-            .field("host", &self.target.host)
+            .field("host", &self.target().host)
             .field("no_sftp", &self.no_sftp)
             .finish_non_exhaustive()
     }

@@ -118,6 +118,7 @@ fn a_quick_connection_has_only_its_name_and_title() {
             "address": null,
             "jumpHost": null,
             "host": null,
+            "proxy": null,
             "workspace": null,
             "safety": { "environment": null, "lineDelayMs": 0, "waitPromptSecs": 0, "encoding": "utf-8" },
             "role": null,

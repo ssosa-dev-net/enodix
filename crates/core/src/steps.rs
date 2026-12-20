@@ -25,9 +25,39 @@
 //! looked for in what the device showed since the line was sent (the echo of
 //! the line itself aside), as plain text ([`crate::logging::PlainText`]).
 //!
+//! Steps that send a line the command guard knows (`reload`, #120,
+//! [`crate::guard`]) are confirmed before they run, the question naming the
+//! line ([`StepsPlan::guarded`], [`Permission::asks`]): on production
+//! always, elsewhere as the user's preference says. It is the steps' own
+//! question, never a second one.
+//!
 //! The steps of a snippet are a template like its text: `{{variables}}` in
 //! the lines sent and the answers given are filled from the session's host
 //! and the user's answers ([`Steps::fill`]).
+//!
+//! A step can also **keep** a value from what the device showed during its
+//! wait ([`Step::capture`], #162), for `{{name}}` in the lines of the steps
+//! after it; and run only **if**, or **unless**, a pattern showed in the
+//! last output ([`Step::condition`]): what the device showed during the
+//! last step that ran and waited for something. A kept value comes from the
+//! device, so it is never trusted: it must be at most [`MAX_KEPT_CHARS`]
+//! characters, all of them [`kept_character`]s (ASCII letters, digits and
+//! `. _ : / @ + , = -`: no blank, pipe, separator, quote, `?`, control
+//! character or anything outside ASCII), else the run stops there and sends
+//! nothing more ([`RunEnd::Refused`]); and a line it fills in which the
+//! command guard finds another command than in the line as previewed is
+//! refused the same way. A value is never cut or
+//! cleaned to fit: what goes to the device is what was kept, or nothing.
+//! The preview shows each line with its `{{name}}`, each condition and each
+//! value kept, and the digest covers them all.
+//!
+//! "Record…" on a session turns what the user types there, and the
+//! prompts the device shows, into steps for a new snippet
+//! ([`Recordings`], #162).
+
+mod record;
+
+pub use record::{RecordError, Recorded, Recordings};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -38,11 +68,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::activity::ActivityLog;
+use crate::guard::{CommandGuard, GuardHit};
 use crate::layout::InputOrigin;
 use crate::logging::PlainText;
-use crate::paste::{confirms_steps, shown_characters, PasteSafety};
+use crate::paste::{
+    confirms_steps, control_characters, named_controls, shown_characters, PasteSafety,
+};
 use crate::session::{OutputWatch, SessionId, SessionManager};
-use crate::template::{MissingVariables, Template, Variables};
+use crate::template::{same_variable, Filled, MissingVariables, Template, Variables};
 use crate::workspace::Encoding;
 
 /// How long a wait goes on, when neither the step nor the snippet says.
@@ -58,6 +92,14 @@ pub const DEFAULT_PROMPT: &str = r"\S*[>#$%]";
 pub const PROMPT_SETTLE: Duration = crate::job::PROMPT_SETTLE;
 /// How much of what the device showed a run keeps to look for patterns in.
 const KEPT_TEXT: usize = 64 * 1024;
+/// The longest value a step may keep from the device's output, in
+/// characters (#162): a longer one stops the run.
+pub const MAX_KEPT_CHARS: usize = 256;
+/// The longest pattern, in characters.
+pub const MAX_PATTERN_CHARS: usize = 1024;
+/// How large a pattern's compiled expression may grow, in bytes (the
+/// `regex` crate's own limit is 10 MiB).
+const PATTERN_SIZE_LIMIT: usize = 1024 * 1024;
 
 /// What a step waits for after its line (or, with no line, by itself).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +126,40 @@ pub struct Step {
     /// Seconds this wait may take; `None`: the snippet's.
     #[serde(default)]
     pub timeout_secs: Option<u32>,
+    /// Whether it runs, by the last output (#162); `None`: always.
+    #[serde(default)]
+    pub condition: Option<Condition>,
+    /// The values it keeps from its own output once its wait is over, for
+    /// the lines of the steps after it (#162).
+    #[serde(default)]
+    pub capture: Vec<Capture>,
+}
+
+/// When a step runs (#162): only if, or unless, its pattern showed in the
+/// last output (what the device showed during the last step that ran and
+/// waited for something). A step skipped sends nothing and keeps nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "pattern", rename_all = "camelCase")]
+pub enum Condition {
+    If(String),
+    Unless(String),
+}
+
+impl Condition {
+    pub fn pattern(&self) -> &str {
+        match self {
+            Self::If(pattern) | Self::Unless(pattern) => pattern,
+        }
+    }
+}
+
+/// A value a step keeps from its output (#162): what `pattern` matched (its
+/// first group, if it has one), blanks around it trimmed, as `{{name}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Capture {
+    pub name: String,
+    pub pattern: String,
 }
 
 impl Step {
@@ -93,6 +169,8 @@ impl Step {
             send: Some(line.into()),
             wait: Wait::Prompt,
             timeout_secs: None,
+            condition: None,
+            capture: Vec::new(),
         }
     }
 
@@ -102,7 +180,44 @@ impl Step {
             send: None,
             wait: Wait::For(pattern.into()),
             timeout_secs: None,
+            condition: None,
+            capture: Vec::new(),
         }
+    }
+
+    /// This step, run only if `pattern` showed in the last output.
+    #[must_use]
+    pub fn only_if(self, pattern: impl Into<String>) -> Self {
+        Self {
+            condition: Some(Condition::If(pattern.into())),
+            ..self
+        }
+    }
+
+    /// This step, run only if `pattern` did not show in the last output.
+    #[must_use]
+    pub fn unless(self, pattern: impl Into<String>) -> Self {
+        Self {
+            condition: Some(Condition::Unless(pattern.into())),
+            ..self
+        }
+    }
+
+    /// Whether it keeps a value called `name` (case is ignored).
+    pub fn keeps(&self, name: &str) -> bool {
+        self.capture
+            .iter()
+            .any(|capture| same_variable(&capture.name, name))
+    }
+
+    /// This step, keeping what `pattern` matches in its output as `name`.
+    #[must_use]
+    pub fn capturing(mut self, name: impl Into<String>, pattern: impl Into<String>) -> Self {
+        self.capture.push(Capture {
+            name: name.into(),
+            pattern: pattern.into(),
+        });
+        self
     }
 
     /// This step, waiting for `wait` instead.
@@ -147,6 +262,78 @@ pub struct Steps {
     pub timeout_secs: u32,
 }
 
+/// Where in a snippet's steps a problem is (#162), for the editor to show
+/// it beside the field. Steps and captures count from 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum StepField {
+    /// The steps as a whole.
+    Steps,
+    /// The snippet's own timeout.
+    SnippetTimeout,
+    /// The line a step sends (or, with none, that it has nothing to do).
+    Send {
+        step: usize,
+    },
+    Wait {
+        step: usize,
+    },
+    Timeout {
+        step: usize,
+    },
+    Condition {
+        step: usize,
+    },
+    /// The pattern of a value a step keeps.
+    Capture {
+        step: usize,
+        index: usize,
+    },
+    /// The name of a value a step keeps.
+    CaptureName {
+        step: usize,
+        index: usize,
+    },
+    AnswerWhen {
+        index: usize,
+    },
+    AnswerSend {
+        index: usize,
+    },
+    Stop {
+        index: usize,
+    },
+}
+
+/// One reason steps cannot run as written, and the field it is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepProblem {
+    pub field: StepField,
+    pub message: String,
+}
+
+impl StepProblem {
+    /// The problem as a sentence that names where it is (steps count from
+    /// 1 here).
+    pub fn describe(&self) -> String {
+        match &self.field {
+            StepField::Steps | StepField::SnippetTimeout => self.message.clone(),
+            StepField::Send { step }
+            | StepField::Wait { step }
+            | StepField::Timeout { step }
+            | StepField::Condition { step }
+            | StepField::Capture { step, .. }
+            | StepField::CaptureName { step, .. } => {
+                format!("step {}: {}", step + 1, self.message)
+            }
+            StepField::AnswerWhen { .. } | StepField::AnswerSend { .. } => {
+                format!("an answer: {}", self.message)
+            }
+            StepField::Stop { .. } => format!("a stop: {}", self.message),
+        }
+    }
+}
+
 fn default_timeout() -> u32 {
     DEFAULT_WAIT_TIMEOUT_SECS
 }
@@ -184,13 +371,23 @@ impl Steps {
         }
     }
 
-    /// Why these steps cannot run as written, if they cannot: no step, a
-    /// step that neither sends nor waits, a pattern that is empty or not a
-    /// valid regular expression, a timeout out of bounds.
+    /// Why these steps cannot run as written, if they cannot: the first
+    /// of [`Self::check`], in words: no step, a step that neither sends nor
+    /// waits, a pattern that is empty or not a valid regular expression, a
+    /// timeout out of bounds, a kept value used too early.
     pub fn problem(&self) -> Option<String> {
-        if self.steps.is_empty() {
-            return Some("it has no steps".into());
-        }
+        self.check().first().map(StepProblem::describe)
+    }
+
+    /// Every reason these steps cannot run as written, each with the field
+    /// it is about (#162, the steps editor): the same rules as
+    /// [`Self::problem`], which tells only the first. Empty exactly when
+    /// the steps can be saved.
+    pub fn check(&self) -> Vec<StepProblem> {
+        let mut found: Vec<StepProblem> = Vec::new();
+        let mut add = |field: StepField, message: String| {
+            found.push(StepProblem { field, message });
+        };
         let timeout = |seconds: u32| {
             (!(1..=MAX_WAIT_TIMEOUT_SECS).contains(&seconds)).then(|| {
                 format!(
@@ -198,34 +395,134 @@ impl Steps {
                 )
             })
         };
-        if let Some(problem) = timeout(self.timeout_secs) {
-            return Some(problem);
+        if self.steps.is_empty() {
+            add(StepField::Steps, "it has no steps".into());
         }
-        for (index, step) in self.steps.iter().enumerate() {
-            let number = index + 1;
+        if let Some(message) = timeout(self.timeout_secs) {
+            add(StepField::SnippetTimeout, message);
+        }
+        for (step_at, step) in self.steps.iter().enumerate() {
             if step.send.is_none() && step.wait == Wait::Nothing {
-                return Some(format!("step {number} neither sends a line nor waits"));
+                add(
+                    StepField::Send { step: step_at },
+                    "it neither sends a line nor waits".into(),
+                );
             }
             if let Wait::For(pattern) = &step.wait {
-                if let Err(problem) = Pattern::new(pattern) {
-                    return Some(format!("step {number}: {problem}"));
+                if let Err(message) = Pattern::new(pattern) {
+                    add(StepField::Wait { step: step_at }, message);
                 }
             }
-            if let Some(problem) = step.timeout_secs.and_then(timeout) {
-                return Some(format!("step {number}: {problem}"));
+            if let Some(message) = step.timeout_secs.and_then(timeout) {
+                add(StepField::Timeout { step: step_at }, message);
+            }
+            if let Some(condition) = &step.condition {
+                let field = StepField::Condition { step: step_at };
+                if step_at == 0 {
+                    add(
+                        field.clone(),
+                        "no step ran before it, so there is no output to test".into(),
+                    );
+                } else if self.steps[..step_at]
+                    .iter()
+                    .all(|other| other.wait == Wait::Nothing)
+                {
+                    add(
+                        field.clone(),
+                        "no step before it waits for output, so there is none to test".into(),
+                    );
+                }
+                if let Err(message) = Pattern::new(condition.pattern()) {
+                    add(field, message);
+                }
+            }
+            if !step.capture.is_empty() && step.wait == Wait::Nothing {
+                add(
+                    StepField::Capture {
+                        step: step_at,
+                        index: 0,
+                    },
+                    "it waits for nothing, so it has no output to keep a value from".into(),
+                );
+            }
+            for (index, capture) in step.capture.iter().enumerate() {
+                let name = capture.name.trim();
+                if name.is_empty() || name.contains(['{', '}', '\n', '\r']) {
+                    add(
+                        StepField::CaptureName {
+                            step: step_at,
+                            index,
+                        },
+                        format!("{:?} cannot be a variable", capture.name),
+                    );
+                }
+                if let Err(message) = Pattern::new(&capture.pattern) {
+                    add(
+                        StepField::Capture {
+                            step: step_at,
+                            index,
+                        },
+                        message,
+                    );
+                }
+            }
+            if let Some(line) = &step.send {
+                if let Some(problem) = holds_controls(line) {
+                    add(
+                        StepField::Send { step: step_at },
+                        format!("its line {problem}"),
+                    );
+                }
+                for name in Template::parse(line).variables() {
+                    let keeper = self
+                        .steps
+                        .iter()
+                        .position(|other| other.keeps(&name))
+                        .filter(|&keeper| keeper >= step_at);
+                    if let Some(keeper) = keeper {
+                        add(
+                            StepField::Send { step: step_at },
+                            format!(
+                                "{{{{{name}}}}} is kept by step {} only after this one",
+                                keeper + 1
+                            ),
+                        );
+                    }
+                }
             }
         }
-        for answer in &self.answers {
-            if let Err(problem) = Pattern::new(&answer.when) {
-                return Some(format!("an answer: {problem}"));
+        for (index, answer) in self.answers.iter().enumerate() {
+            if let Err(message) = Pattern::new(&answer.when) {
+                add(StepField::AnswerWhen { index }, message);
+            }
+            if let Some(problem) = holds_controls(&answer.send) {
+                add(
+                    StepField::AnswerSend { index },
+                    format!("its line {problem}"),
+                );
+            }
+            for name in Template::parse(&answer.send).variables() {
+                if self.keeps(&name) {
+                    add(
+                        StepField::AnswerSend { index },
+                        format!(
+                            "{{{{{name}}}}} is a value a step keeps; only the lines of later steps can use it"
+                        ),
+                    );
+                }
             }
         }
-        for stop in &self.stops {
-            if let Err(problem) = Pattern::new(stop) {
-                return Some(format!("a stop: {problem}"));
+        for (index, stop) in self.stops.iter().enumerate() {
+            if let Err(message) = Pattern::new(stop) {
+                add(StepField::Stop { index }, message);
             }
         }
-        None
+        found
+    }
+
+    /// Whether a step keeps a value called `name` (#162).
+    pub fn keeps(&self, name: &str) -> bool {
+        self.steps.iter().any(|step| step.keeps(name))
     }
 
     /// Every template of these steps: the lines sent, then the answers.
@@ -237,14 +534,16 @@ impl Steps {
     }
 
     /// The names of the variables of the lines sent and the answers given,
-    /// once each (ignoring case), in order.
+    /// once each (ignoring case), in order: those the user or the host
+    /// fills, so not the values the steps keep themselves (#162).
     pub fn variables(&self) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         for template in self.templates() {
             for name in Template::parse(template).variables() {
-                if !names
-                    .iter()
-                    .any(|seen| seen.to_lowercase() == name.to_lowercase())
+                if !self.keeps(&name)
+                    && !names
+                        .iter()
+                        .any(|seen| seen.to_lowercase() == name.to_lowercase())
                 {
                     names.push(name);
                 }
@@ -265,6 +564,16 @@ impl Steps {
                 text.push_str(pattern);
                 text.push('\n');
             }
+            if let Some(condition) = &step.condition {
+                text.push_str(condition.pattern());
+                text.push('\n');
+            }
+            for capture in &step.capture {
+                text.push_str(&capture.name);
+                text.push(' ');
+                text.push_str(&capture.pattern);
+                text.push('\n');
+            }
         }
         for answer in &self.answers {
             text.push_str(&answer.when);
@@ -282,6 +591,11 @@ impl Steps {
     /// `None`: [`DEFAULT_PROMPT`]). Without a value for every variable,
     /// which ones are missing.
     pub fn fill(&self, values: &Variables, prompt: Option<&str>) -> Result<StepsPlan, FillError> {
+        // Steps read from the snippets file were checked as they were read;
+        // these may come from elsewhere.
+        if let Some(problem) = self.problem() {
+            return Err(FillError::Invalid(problem));
+        }
         let missing: Vec<String> = self
             .variables()
             .into_iter()
@@ -289,6 +603,15 @@ impl Steps {
             .collect();
         if !missing.is_empty() {
             return Err(FillError::Missing(MissingVariables { names: missing }));
+        }
+        // A value filled into a line is held to the rule of the line itself
+        // (#342): it is named, never shown (it may be a secret's).
+        for name in self.variables() {
+            if let Some(problem) = values.get(&name).and_then(holds_controls) {
+                return Err(FillError::Invalid(format!(
+                    "the value of {{{{{name}}}}} {problem}"
+                )));
+            }
         }
         let fill = |template: &str| {
             Template::parse(template)
@@ -299,8 +622,17 @@ impl Steps {
         let (prompt, prompt_end) = prompt_end(prompt).map_err(FillError::Invalid)?;
         let mut steps = Vec::new();
         for step in &self.steps {
+            let parts = match &step.send {
+                Some(line) => Some(one_line_parts(
+                    Template::parse(line)
+                        .fill_except(values, |name| self.keeps(name))
+                        .map_err(FillError::Missing)?,
+                )),
+                None => None,
+            };
             steps.push(PlannedStep {
-                send: step.send.as_deref().map(fill).transpose()?.map(one_line),
+                send: parts.as_deref().map(shown_line),
+                parts: parts.unwrap_or_default(),
                 wait: match &step.wait {
                     Wait::Prompt => PlannedWait::Prompt,
                     Wait::For(source) => PlannedWait::For(pattern(source)?),
@@ -309,6 +641,18 @@ impl Steps {
                 timeout: Duration::from_secs(u64::from(
                     step.timeout_secs.unwrap_or(self.timeout_secs),
                 )),
+                condition: match &step.condition {
+                    Some(Condition::If(source)) => Some((true, pattern(source)?)),
+                    Some(Condition::Unless(source)) => Some((false, pattern(source)?)),
+                    None => None,
+                },
+                captures: step
+                    .capture
+                    .iter()
+                    .map(|capture| {
+                        Ok((capture.name.trim().to_string(), pattern(&capture.pattern)?))
+                    })
+                    .collect::<Result<_, FillError>>()?,
             });
         }
         let mut answers = Vec::new();
@@ -329,6 +673,8 @@ impl Steps {
             stops,
             prompt,
             prompt_end,
+            name: String::new(),
+            errors: None,
         })
     }
 }
@@ -346,6 +692,30 @@ pub(crate) fn prompt_end(prompt: Option<&str>) -> Result<(String, Regex), String
     Ok((prompt.to_string(), end))
 }
 
+/// Why `text`, a line sent or a value filled into one, is never sent, if it
+/// holds a control character (#342): the characters a paste asks about
+/// (escape, backspace, Ctrl-U, DEL, zero-width and bidirectional ones) and
+/// a tab. The device acts on them, so it would run another line than the
+/// one previewed, confirmed and checked by the command guard (`show clock`,
+/// Ctrl-U, `reload` runs `reload`). Refused, never shown with marks: a
+/// stepped snippet is a script, and needs none. Line breaks are not counted
+/// here (a line is cut at its first one).
+fn holds_controls(text: &str) -> Option<String> {
+    let found = control_characters(text, true);
+    if found.is_empty() {
+        return None;
+    }
+    let (what, it) = if found.chars().count() == 1 {
+        ("the control character", "it")
+    } else {
+        ("the control characters", "them")
+    };
+    Some(format!(
+        "holds {what} {}: the device would act on {it}, erasing or changing the line, and run another line than the one shown, so it is never sent",
+        named_controls(&found)
+    ))
+}
+
 /// A line to send never holds a line break of its own: a value with one
 /// is cut there.
 fn one_line(text: String) -> String {
@@ -353,6 +723,33 @@ fn one_line(text: String) -> String {
         Some(end) => text[..end].to_string(),
         None => text,
     }
+}
+
+/// [`one_line`] for a line filled but for the values kept: cut at its
+/// first line break, and nothing after it kept.
+fn one_line_parts(parts: Vec<Filled>) -> Vec<Filled> {
+    let mut line = Vec::new();
+    for part in parts {
+        match part {
+            Filled::Text(text) if text.contains(['\r', '\n']) => {
+                line.push(Filled::Text(one_line(text)));
+                break;
+            }
+            part => line.push(part),
+        }
+    }
+    line
+}
+
+/// A line as the preview shows it: the values kept as their `{{name}}`.
+fn shown_line(parts: &[Filled]) -> String {
+    parts
+        .iter()
+        .map(|part| match part {
+            Filled::Text(text) => text.clone(),
+            Filled::Later(name) => format!("{{{{{name}}}}}"),
+        })
+        .collect()
 }
 
 /// Why steps could not be made ready.
@@ -379,6 +776,11 @@ impl Pattern {
         if source.is_empty() {
             return Err("a pattern cannot be empty".into());
         }
+        if source.chars().count() > MAX_PATTERN_CHARS {
+            return Err(format!(
+                "a pattern can be at most {MAX_PATTERN_CHARS} characters long"
+            ));
+        }
         let expression = match source
             .strip_prefix('/')
             .and_then(|rest| rest.strip_suffix('/'))
@@ -387,7 +789,13 @@ impl Pattern {
             Some(expression) => expression.to_string(),
             None => regex::escape(source),
         };
-        let regex = Regex::new(&expression)
+        // The regex crate's matching takes time in proportion to the text
+        // (no backtracking); the size of the compiled expression is bounded
+        // here too.
+        let regex = regex::RegexBuilder::new(&expression)
+            .size_limit(PATTERN_SIZE_LIMIT)
+            .dfa_size_limit(PATTERN_SIZE_LIMIT)
+            .build()
             .map_err(|error| format!("the pattern {source:?} cannot be used: {error}"))?;
         Ok(Self {
             source: source.to_string(),
@@ -405,6 +813,15 @@ impl Pattern {
         self.regex
             .find(text)
             .map(|found| (found.start(), found.end()))
+    }
+
+    /// What it keeps from `text` (#162): its first group if it has one and
+    /// that took part in the match, else the whole match; white space
+    /// around it (line breaks too) trimmed. `None` when it does not show.
+    fn keep<'t>(&self, text: &'t str) -> Option<&'t str> {
+        let found = self.regex.captures(text)?;
+        let kept = found.get(1).or_else(|| found.get(0))?;
+        Some(kept.as_str().trim())
     }
 }
 
@@ -424,13 +841,38 @@ pub struct StepsPlan {
     prompt: String,
     /// The prompt at the end of the line being shown.
     prompt_end: Regex,
+    /// The snippet they come from, for the record of who ran what (#153);
+    /// not part of the digest. Empty when not known.
+    name: String,
+    /// In a job (#162): the pattern of the platform's error lines as
+    /// written, and the expression that finds one in a trimmed line of
+    /// output. The run stops at such a line as at a stop pattern. Not part
+    /// of the digest (the job's own covers it).
+    errors: Option<(String, Regex)>,
 }
 
 #[derive(Debug, Clone)]
 struct PlannedStep {
+    /// The line as the preview shows it (a value kept as its `{{name}}`).
     send: Option<String>,
+    /// The line, filled but for the values kept (empty: no line).
+    parts: Vec<Filled>,
     wait: PlannedWait,
     timeout: Duration,
+    /// Run only if (true) or unless (false) the pattern showed in the last
+    /// output.
+    condition: Option<(bool, Pattern)>,
+    /// The values kept from its output, by name.
+    captures: Vec<(String, Pattern)>,
+}
+
+impl PlannedStep {
+    /// Whether its line holds a value kept by an earlier step.
+    fn uses_kept(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|part| matches!(part, Filled::Later(_)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -446,7 +888,84 @@ struct PlannedAnswer {
     send: String,
 }
 
+impl Drop for StepsPlan {
+    /// The lines and answers it sends are overwritten in memory, not only
+    /// let go: they may hold the answers to secret-looking variables (a
+    /// job's plan of a host is dropped when the vault locks, #96, #162).
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for step in &mut self.steps {
+            if let Some(line) = &mut step.send {
+                line.zeroize();
+            }
+            for part in &mut step.parts {
+                match part {
+                    Filled::Text(text) | Filled::Later(text) => text.zeroize(),
+                }
+            }
+        }
+        for answer in &mut self.answers {
+            answer.send.zeroize();
+        }
+    }
+}
+
 impl StepsPlan {
+    /// The same plan, said to come from the snippet `name` (what the
+    /// session log and the activity list call it, #153).
+    #[must_use]
+    pub fn named(mut self, name: &str) -> Self {
+        self.name = name.to_string();
+        self
+    }
+
+    /// The same plan, also stopping at a line of output (trimmed) that
+    /// `pattern` matches, a regular expression: in a job, the platform's
+    /// error patterns, unless the job carries on after errors (#162). Why
+    /// not, if the expression cannot be used.
+    pub(crate) fn stopping_at_error_lines(mut self, pattern: &str) -> Result<Self, String> {
+        let regex = regex::RegexBuilder::new(pattern)
+            .size_limit(PATTERN_SIZE_LIMIT)
+            .dfa_size_limit(PATTERN_SIZE_LIMIT)
+            .build()
+            .map_err(|error| format!("the error pattern {pattern:?} cannot be used: {error}"))?;
+        self.errors = Some((pattern.to_string(), regex));
+        Ok(self)
+    }
+
+    /// [`Self::guarded`] as a job's pre-flight shows it (#162): each hit
+    /// numbered as the line of [`Self::preview`] that says it (from 1), and
+    /// named as `shown` (the same steps filled with the answers to
+    /// secret-looking variables hidden) says it. In the preview's order:
+    /// the answers, then the steps.
+    pub(crate) fn guarded_in_preview(
+        &self,
+        shown: &StepsPlan,
+        guard: &CommandGuard,
+    ) -> Vec<GuardHit> {
+        let hit = |line: &str, number: usize, named: Option<&str>| {
+            guard.check([line]).into_iter().next().map(|hit| GuardHit {
+                number,
+                line: named.map_or(hit.line.clone(), |named| named.trim().to_string()),
+                ..hit
+            })
+        };
+        let mut hits = Vec::new();
+        for (index, answer) in self.answers.iter().enumerate() {
+            let named = shown.answers.get(index).map(|answer| answer.send.as_str());
+            hits.extend(hit(&answer.send, index + 1, named));
+        }
+        let before = self.answers.len() + self.stops.len();
+        for (index, step) in self.steps.iter().enumerate() {
+            let Some(line) = &step.send else {
+                continue;
+            };
+            let named = shown.steps.get(index).and_then(|step| step.send.as_deref());
+            hits.extend(hit(line, before + index + 1, named));
+        }
+        hits
+    }
+
     /// How many steps there are.
     pub fn len(&self) -> usize {
         self.steps.len()
@@ -461,10 +980,11 @@ impl StepsPlan {
         &self.prompt
     }
 
-    /// What identifies these steps exactly as filled: every line sent,
-    /// every answer, pattern, wait and timeout, and the prompt. The user
-    /// confirms a plan by its digest ([`Permission::previewed`]); a plan
-    /// filled again from a snippet that changed meanwhile has another.
+    /// What identifies these steps exactly as filled: every line sent
+    /// (where a kept value goes in it), every answer, pattern, wait and
+    /// timeout, each condition and value kept (#162), and the prompt. The
+    /// user confirms a plan by its digest ([`Permission::previewed`]); a
+    /// plan filled again from a snippet that changed meanwhile has another.
     pub fn digest(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
@@ -474,13 +994,47 @@ impl StepsPlan {
         };
         field(&self.prompt);
         for step in &self.steps {
-            field(step.send.as_deref().unwrap_or("\0none"));
+            if step.uses_kept() {
+                // Part by part: a value typed as `{{name}}` is not a kept one.
+                field("\0parts");
+                field(&step.parts.len().to_string());
+                for part in &step.parts {
+                    match part {
+                        Filled::Text(text) => {
+                            field("\0text");
+                            field(text);
+                        }
+                        Filled::Later(name) => {
+                            field("\0kept");
+                            field(&name.to_lowercase());
+                        }
+                    }
+                }
+            } else {
+                field(step.send.as_deref().unwrap_or("\0none"));
+            }
             match &step.wait {
                 PlannedWait::Prompt => field("\0prompt"),
                 PlannedWait::For(pattern) => field(pattern.source()),
                 PlannedWait::Nothing => field("\0nothing"),
             }
             field(&step.timeout.as_millis().to_string());
+            match &step.condition {
+                None => field("\0always"),
+                Some((true, pattern)) => {
+                    field("\0if");
+                    field(pattern.source());
+                }
+                Some((false, pattern)) => {
+                    field("\0unless");
+                    field(pattern.source());
+                }
+            }
+            field(&step.captures.len().to_string());
+            for (name, pattern) in &step.captures {
+                field(&name.to_lowercase());
+                field(pattern.source());
+            }
         }
         field("\0answers");
         for answer in &self.answers {
@@ -521,6 +1075,16 @@ impl StepsPlan {
         shown_characters(&self.unencodable(encoding))
     }
 
+    /// The lines sent (the steps' lines, then the answers) that run a
+    /// command `guard` knows (#120), numbered from 1 in that order.
+    pub fn guarded(&self, guard: &CommandGuard) -> Vec<GuardHit> {
+        guard.check(
+            self.lines()
+                .into_iter()
+                .chain(self.answers.iter().map(|answer| answer.send.as_str())),
+        )
+    }
+
     /// The lines sent by the steps, in order (answers aside).
     pub fn lines(&self) -> Vec<&str> {
         self.steps
@@ -549,14 +1113,60 @@ impl StepsPlan {
         lines
     }
 
-    /// What `step` does, in a few words.
+    /// What `step` does, in a few words: when it runs, what it sends and
+    /// waits for, and the values it keeps.
     fn describe(&self, step: &PlannedStep) -> String {
         let wait = self.waiting_for(step);
-        match (&step.send, &step.wait) {
+        let does = match (&step.send, &step.wait) {
             (Some(line), PlannedWait::Nothing) => format!("Send {}", quoted(line)),
             (Some(line), _) => format!("Send {}, wait for {wait}", quoted(line)),
             (None, _) => format!("Wait for {wait}"),
+        };
+        let mut text = match &step.condition {
+            Some((true, pattern)) => {
+                format!(
+                    "Only if the last output showed {}: {}",
+                    quoted(pattern.source()),
+                    lower(&does)
+                )
+            }
+            Some((false, pattern)) => {
+                format!(
+                    "Unless the last output showed {}: {}",
+                    quoted(pattern.source()),
+                    lower(&does)
+                )
+            }
+            None => does,
+        };
+        let used: Vec<String> = step
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                Filled::Later(name) => Some(format!("{{{{{name}}}}}")),
+                Filled::Text(_) => None,
+            })
+            .fold(Vec::new(), |mut names, name| {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+                names
+            });
+        if !used.is_empty() {
+            text.push_str(&format!(
+                " ({} kept from the device, filled as it runs)",
+                used.join(", ")
+            ));
         }
+        if !step.captures.is_empty() {
+            let kept: Vec<String> = step
+                .captures
+                .iter()
+                .map(|(name, pattern)| format!("{{{{{name}}}}} from {}", quoted(pattern.source())))
+                .collect();
+            text.push_str(&format!("; then keep {}", kept.join(", ")));
+        }
+        text
     }
 
     /// What `step` waits for, with its timeout.
@@ -584,10 +1194,93 @@ fn answered(line: &str) -> String {
     }
 }
 
+/// `text` with its first letter in lower case ("Send" → "send").
+fn lower(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Why `value`, kept from a device's output (#162), cannot go into a line
+/// sent in `encoding`; `None` when it can. It is refused whole, never cut
+/// or cleaned: a line break would send a line of its own, a control
+/// character (a tab completes, ESC starts a sequence) acts on the device,
+/// and a character the encoding cannot hold goes out as `?`, the help key.
+pub fn unsafe_value(value: &str, encoding: Encoding) -> Option<String> {
+    let length = value.chars().count();
+    if length > MAX_KEPT_CHARS {
+        return Some(format!(
+            "is {length} characters long, more than {MAX_KEPT_CHARS}"
+        ));
+    }
+    if value.contains(['\r', '\n']) {
+        return Some("holds a line break".into());
+    }
+    if value.chars().any(char::is_control) {
+        return Some("holds a control character".into());
+    }
+    let unencodable = encoding.unencodable(value);
+    if !unencodable.is_empty() {
+        return Some(format!(
+            "holds {}, which the session's encoding cannot hold",
+            shown_characters(&unencodable)
+        ));
+    }
+    // Only characters that cannot change what the line does: no blank (a
+    // new word), no `|` `;` `&` `$` `(` `)` backtick, quote, backslash,
+    // `<` `>` `!` `#` `*` `~` (a pipe, another command, a redirection, a
+    // substitution), no `?` (the help key on most devices), and nothing
+    // outside ASCII (no format or separator character, no look-alike).
+    let mut refused: Vec<char> = Vec::new();
+    for c in value.chars() {
+        if !kept_character(c) && !refused.contains(&c) {
+            refused.push(c);
+        }
+    }
+    if !refused.is_empty() {
+        let shown: String = refused.into_iter().collect();
+        return Some(format!(
+            "holds {}, which a kept value may not (only letters, digits and . _ : / @ + , = - are kept)",
+            shown_characters(&shown)
+        ));
+    }
+    // A leading `-` would be taken as an option (`ssh {{host}}` with
+    // `-oProxyCommand=...`).
+    if value.starts_with('-') {
+        return Some("starts with -, which a command would take as an option".into());
+    }
+    None
+}
+
+/// The characters a kept value may hold (#162): ASCII letters and digits
+/// and `. _ : / @ + , = -`, which name things (versions, interfaces,
+/// addresses, file names) without changing what a line does.
+pub fn kept_character(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '+' | ',' | '=' | '-')
+}
+
 /// What a run tells while it goes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum RunEvent {
+    /// The step `index` (from 0) of `count` was skipped: its condition
+    /// (#162) did not hold. `doing` says what it would have done.
+    #[serde(rename_all = "camelCase")]
+    Skipped {
+        index: usize,
+        count: usize,
+        doing: String,
+    },
+    /// The step `index` kept `value` as `{{name}}` (#162). The value came
+    /// from the device's output, which the terminal shows already.
+    #[serde(rename_all = "camelCase")]
+    Kept {
+        index: usize,
+        name: String,
+        value: String,
+    },
     /// The step `index` (from 0) of `count` begins: `doing` says what it
     /// does.
     #[serde(rename_all = "camelCase")]
@@ -650,9 +1343,50 @@ pub enum RunEnd {
     /// The session's connection ended during step `step`.
     #[serde(rename_all = "camelCase")]
     SessionEnded { step: usize, line: Option<String> },
+    /// Step `step` was to keep `{{name}}` from what `pattern` matched in
+    /// its output, and it did not show (#162).
+    #[serde(rename_all = "camelCase")]
+    NotKept {
+        step: usize,
+        line: Option<String>,
+        name: String,
+        pattern: String,
+    },
+    /// A value kept from the device's output could not be used safely at
+    /// step `step` (#162): `reason` says why. Nothing more was sent.
+    #[serde(rename_all = "camelCase")]
+    Refused {
+        step: usize,
+        line: Option<String>,
+        reason: String,
+    },
 }
 
 impl RunEnd {
+    /// How it ended in a few words, no line of it quoted (for the session
+    /// log, #153).
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Finished => "every step ran".into(),
+            Self::Stopped { step, .. } => format!("stopped by the device at step {}", step + 1),
+            Self::TimedOut { step, .. } => format!("timed out at step {}", step + 1),
+            Self::CalledOff { step, by, .. } => format!(
+                "called off at step {} ({})",
+                step + 1,
+                match by {
+                    CalledOff::User => "by the user",
+                    CalledOff::Input => "by typed input",
+                    CalledOff::Paste => "by a paste",
+                }
+            ),
+            Self::SessionEnded { step, .. } => format!("the session ended at step {}", step + 1),
+            Self::NotKept { step, .. } => format!("nothing to keep at step {}", step + 1),
+            Self::Refused { step, .. } => {
+                format!("a kept value was refused at step {}", step + 1)
+            }
+        }
+    }
+
     /// What the user is told.
     pub fn message(&self) -> String {
         let at = |step: usize, line: &Option<String>| match line {
@@ -704,6 +1438,20 @@ impl RunEnd {
             Self::SessionEnded { step, line } => {
                 format!("Stopped {}: the session ended.", at(*step, line))
             }
+            Self::NotKept {
+                step,
+                line,
+                name,
+                pattern,
+            } => format!(
+                "Stopped {}: {{{{{name}}}}} was to be kept from {}, which did not show. Nothing more was sent.",
+                at(*step, line),
+                quoted(pattern)
+            ),
+            Self::Refused { step, line, reason } => format!(
+                "Stopped {}: {reason}. Nothing more was sent.",
+                at(*step, line)
+            ),
         }
     }
 }
@@ -722,6 +1470,25 @@ pub struct Permission {
     pub confirmed: bool,
     /// Whether the session is shown by a tab of the multi-send group.
     pub in_group: bool,
+    /// What the command guard asks about on the session's host (#120).
+    pub guard: CommandGuard,
+    /// The user's preference: a guarded line asks outside production too.
+    pub guard_outside_production: bool,
+}
+
+impl Permission {
+    /// Whether `plan` is confirmed before it runs: as a paste of several
+    /// lines ([`crate::paste::confirms_steps`]: always on production), or
+    /// because it sends a line the command guard asks about
+    /// ([`crate::guard::asks`]). One question either way.
+    pub fn asks(&self, plan: &StepsPlan) -> bool {
+        confirms_steps(&self.safety, self.confirm_multi_line)
+            || crate::guard::asks(
+                &plan.guarded(&self.guard),
+                self.safety.environment,
+                self.guard_outside_production,
+            )
+    }
 }
 
 /// Why a run could not start.
@@ -759,6 +1526,8 @@ pub enum StartError {
 #[derive(Clone, Default)]
 pub struct StepRuns {
     inner: Arc<Mutex<Runs>>,
+    /// Where each run is noted for the day's list, if kept (#153).
+    activity: Option<ActivityLog>,
 }
 
 #[derive(Default)]
@@ -778,6 +1547,13 @@ struct Running {
 impl StepRuns {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The same runs, each noted in `activity` when it starts (#153).
+    #[must_use]
+    pub fn with_activity(mut self, activity: ActivityLog) -> Self {
+        self.activity = Some(activity);
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, Runs> {
@@ -817,9 +1593,7 @@ impl StepRuns {
         if permission.previewed != plan.digest() {
             return Err(StartError::Changed);
         }
-        if !permission.confirmed
-            && confirms_steps(&permission.safety, permission.confirm_multi_line)
-        {
+        if !permission.confirmed && permission.asks(&plan) {
             return Err(StartError::NotConfirmed);
         }
         let line_delay = Duration::from_millis(u64::from(
@@ -843,9 +1617,22 @@ impl StepRuns {
         drop(runs);
         // No anti-idle string is typed between the lines of the run.
         manager.step_run_sessions().insert(session);
+        // Who ran what (#153): in the day's list and in the session's log,
+        // before the first line goes out.
+        let what = crate::activity::steps_text(&plan.name, plan.len());
+        manager.log_note(session, &format!("--- {what}, started ---"));
+        if let Some(activity) = &self.activity {
+            let name = manager.origin(session).ok().flatten().map_or_else(
+                || format!("session {}", session.0),
+                |origin| origin.name().to_string(),
+            );
+            // Never holds up the run: a record that cannot be kept is lost.
+            let _ = activity.steps_started(&plan.name, plan.len(), &name);
+        }
 
         let manager = manager.clone();
         let runs = self.clone();
+        let guard = permission.guard.clone();
         tokio::spawn(async move {
             let mut runner = Runner {
                 manager,
@@ -856,6 +1643,12 @@ impl StepRuns {
                 screen: Screen::default(),
                 line: None,
                 line_delay,
+                encoding,
+                guard,
+                kept: Variables::new(),
+                last_output: String::new(),
+                step_mark: 0,
+                ended_waiting: None,
                 report: &mut report,
             };
             let end = runner.run().await;
@@ -870,6 +1663,10 @@ impl StepRuns {
                 all.running.remove(&session);
             }
             drop(all);
+            runner.manager.log_note(
+                session,
+                &format!("--- {what}, ended: {} ---", end.summary()),
+            );
             let message = end.message();
             report(RunEvent::Ended { end, message });
         });
@@ -953,6 +1750,78 @@ impl StepRuns {
     }
 }
 
+/// Runs `plan` on a job's own session `session` (#162), to its end: the
+/// steps of a snippet a job runs on a host, after the job has logged in,
+/// entered privileged mode and turned paging off. The job's gates were
+/// passed before it started (its digest covers these steps, production and
+/// guarded lines confirmed in its pre-flight); here the steps' own rules
+/// hold as on an open session: a line or answer the session's encoding
+/// cannot hold refuses the run before anything is sent (`Err`, saying so),
+/// a value kept from the device never makes a line the command guard
+/// `guard` finds another command in, `line_delay` is kept after a line no
+/// wait follows. Nobody can call it off but the job, by dropping it. Its
+/// session is never in the multi-send group, never logged, and no
+/// anti-idle text is typed into it.
+///
+/// The caller goes on taking (and acknowledging) the session's output
+/// while it runs: this only watches it.
+///
+/// With the end, whether the session ended during a step's wait with no
+/// step after it that would run (each has a condition that does not hold
+/// on what the device showed): a step that logs out at the end.
+pub(crate) async fn run_in_job(
+    manager: SessionManager,
+    session: SessionId,
+    plan: StepsPlan,
+    guard: CommandGuard,
+    line_delay: Duration,
+) -> Result<(RunEnd, bool), String> {
+    let encoding = manager.encoding(session).unwrap_or_default();
+    let unencodable = plan.unencodable_shown(encoding);
+    if !unencodable.is_empty() {
+        return Err(format!(
+            "the host's encoding cannot hold {unencodable}; each would be sent as ? (the help key), so nothing of the steps was sent"
+        ));
+    }
+    let Ok(watch) = manager.watch_output(session) else {
+        return Ok((
+            RunEnd::SessionEnded {
+                step: 0,
+                line: None,
+            },
+            false,
+        ));
+    };
+    // Held to the end, so the run is never called off.
+    let (_call_off, called_off) = watch::channel(None);
+    let mut ignore = |_: RunEvent| {};
+    let mut runner = Runner {
+        manager,
+        session,
+        plan: &plan,
+        watch,
+        called_off,
+        screen: Screen::default(),
+        line: None,
+        line_delay: line_delay.min(Duration::from_millis(u64::from(
+            crate::paste::MAX_PASTE_LINE_DELAY_MS,
+        ))),
+        encoding,
+        guard,
+        kept: Variables::new(),
+        last_output: String::new(),
+        step_mark: 0,
+        ended_waiting: None,
+        report: &mut ignore,
+    };
+    let end = runner.run().await;
+    let at_the_end = match &end {
+        RunEnd::SessionEnded { step, .. } => runner.none_after(*step),
+        _ => false,
+    };
+    Ok((end, at_the_end))
+}
+
 /// What the device showed since a run began, as plain text, and where the
 /// part still to look in starts.
 #[derive(Default)]
@@ -968,6 +1837,11 @@ pub(crate) struct Screen {
     pub(crate) fresh: bool,
     /// The line last sent: its echo is not looked in.
     echo: Option<String>,
+    /// How much was dropped from the start of `done`: a place counted from
+    /// the run's start ([`Self::mark`]) is that much more than in `done`.
+    dropped: usize,
+    /// Where the last wait ended ([`Self::consume`]), from the run's start.
+    ended: usize,
 }
 
 impl Screen {
@@ -982,7 +1856,38 @@ impl Screen {
             }
             self.done.drain(..cut);
             self.from = self.from.saturating_sub(cut);
+            self.dropped += cut;
         }
+    }
+
+    /// Where the text still to look in starts, counted from the run's start
+    /// (so it holds as old text is dropped).
+    fn mark(&self) -> usize {
+        self.dropped + self.from
+    }
+
+    /// What showed from `mark` ([`Self::mark`]) to where the last wait
+    /// ended, the echo of `echo` (the line sent then) left out: a step's
+    /// output (#162). At most [`KEPT_TEXT`] and the current line.
+    fn since(&self, mark: usize, echo: Option<&str>) -> String {
+        let all = self.all();
+        let place = |at: usize| {
+            let mut at = at.saturating_sub(self.dropped).min(all.len());
+            while !all.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        let start = place(mark);
+        let end = place(self.ended).max(start);
+        let mut text = &all[start..end];
+        if let Some(echo) = echo.filter(|echo| !echo.trim().is_empty()) {
+            let blanks = text.len() - text.trim_start().len();
+            if text[blanks..].starts_with(echo) {
+                text = &text[blanks + echo.len()..];
+            }
+        }
+        text.to_string()
     }
 
     pub(crate) fn all(&self) -> String {
@@ -1011,6 +1916,7 @@ impl Screen {
     /// Nothing up to `end` (in [`Self::all`]) is looked in again.
     pub(crate) fn consume(&mut self, end: usize) {
         self.from = end;
+        self.ended = self.dropped + end;
         self.echo = None;
     }
 
@@ -1043,10 +1949,6 @@ impl Screen {
         prompt_end.is_match(&line)
     }
 
-    pub(crate) fn current_line(&self) -> String {
-        self.text.current_line()
-    }
-
     /// The whole line of `all` holding the byte at `at`.
     fn line_at(all: &str, at: usize) -> String {
         let start = all[..at].rfind('\n').map_or(0, |found| found + 1);
@@ -1066,6 +1968,19 @@ struct Runner<'a, R: FnMut(RunEvent)> {
     /// The line last sent by a step.
     line: Option<String>,
     line_delay: Duration,
+    /// The encoding the session writes in: a kept value must fit it.
+    encoding: Encoding,
+    /// The command guard of the session's host: a kept value never makes a
+    /// line it asks about.
+    guard: CommandGuard,
+    /// The values kept so far (#162).
+    kept: Variables,
+    /// What the device showed during the last step that ran and waited.
+    last_output: String,
+    /// Where the output of the step being run starts ([`Screen::mark`]).
+    step_mark: usize,
+    /// The step whose wait the session's end ended, if it did.
+    ended_waiting: Option<usize>,
     report: &'a mut R,
 }
 
@@ -1082,12 +1997,26 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
             if let Some(by) = *self.called_off.borrow() {
                 return self.called_off_at(index, by);
             }
+            if let Some((when, pattern)) = &step.condition {
+                if pattern.find(&self.last_output).is_some() != *when {
+                    (self.report)(RunEvent::Skipped {
+                        index,
+                        count,
+                        doing: self.plan.describe(step),
+                    });
+                    continue;
+                }
+            }
             (self.report)(RunEvent::Step {
                 index,
                 count,
                 doing: self.plan.describe(step),
             });
-            if let Some(line) = &step.send {
+            let line = match self.line_of(index, step) {
+                Ok(line) => line,
+                Err(end) => return end,
+            };
+            if let Some(line) = &line {
                 self.screen.sent(Some(line));
                 if !self.write(line) {
                     return RunEnd::SessionEnded {
@@ -1097,12 +2026,150 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                 }
                 self.line = Some(line.clone());
             }
+            let mark = self.screen.mark();
+            self.step_mark = mark;
             match self.wait(index, step).await {
                 Waited::Done => {}
-                Waited::Ended(end) => return end,
+                Waited::Ended(end) => {
+                    if matches!(end, RunEnd::SessionEnded { .. }) {
+                        self.ended_waiting = Some(index);
+                    }
+                    return end;
+                }
+            }
+            if !matches!(step.wait, PlannedWait::Nothing) {
+                self.last_output = self.screen.since(mark, line.as_deref());
+            }
+            if let Err(end) = self.keep(index, step) {
+                return end;
             }
         }
         RunEnd::Finished
+    }
+
+    /// Whether, the session having ended during the wait of step `index`,
+    /// no step after it would run (#162): each has a condition that does
+    /// not hold on what the device showed during that step (or, for a step
+    /// that waits for nothing, the last output before it).
+    fn none_after(&mut self, index: usize) -> bool {
+        if self.ended_waiting != Some(index) {
+            return false;
+        }
+        let Some(step) = self.plan.steps.get(index) else {
+            return false;
+        };
+        let output = if matches!(step.wait, PlannedWait::Nothing) {
+            self.last_output.clone()
+        } else {
+            self.screen.consume(self.screen.all().len());
+            self.screen.since(self.step_mark, self.line.as_deref())
+        };
+        self.plan.steps[index + 1..]
+            .iter()
+            .all(|later| match &later.condition {
+                Some((when, pattern)) => pattern.find(&output).is_some() != *when,
+                None => false,
+            })
+    }
+
+    /// The line `step` sends, its kept values filled in; or why the run
+    /// stops there (#162).
+    fn line_of(&self, index: usize, step: &PlannedStep) -> Result<Option<String>, RunEnd> {
+        let Some(shown) = &step.send else {
+            return Ok(None);
+        };
+        if !step.uses_kept() {
+            return Ok(Some(shown.clone()));
+        }
+        let refused = |reason: String| RunEnd::Refused {
+            step: index,
+            line: self.line.clone(),
+            reason,
+        };
+        let mut line = String::new();
+        for part in &step.parts {
+            let value = match part {
+                Filled::Text(text) => text.as_str(),
+                Filled::Later(name) => self.kept.get(name).ok_or_else(|| {
+                    refused(format!(
+                        "no value was kept for {{{{{name}}}}} (its step did not run)"
+                    ))
+                })?,
+            };
+            line.push_str(value);
+        }
+        // Checked as each value was kept; once more, as it goes out.
+        if line.chars().any(char::is_control) {
+            return Err(refused(format!(
+                "the line {} holds a control character",
+                quoted(shown)
+            )));
+        }
+        // The guard asked about the line as previewed, if at all: a kept
+        // value never changes what it finds there (no new command it knows,
+        // nor another one in place of the one previewed).
+        let commands = |text: &str| -> Vec<String> {
+            self.guard
+                .check([text])
+                .into_iter()
+                .map(|hit| hit.command)
+                .collect()
+        };
+        let filled = commands(&line);
+        let previewed = commands(shown);
+        if filled != previewed {
+            let line = quoted(&line);
+            let reason = match (filled.first(), previewed.first()) {
+                (Some(now), Some(before)) => format!(
+                    "with the values kept, {line} would run {}, which can take a device down, in place of {}, the command previewed",
+                    quoted(now),
+                    quoted(before)
+                ),
+                (Some(now), None) => format!(
+                    "with the values kept, {line} would run {}, which can take a device down, where the line previewed ran no such command",
+                    quoted(now)
+                ),
+                (None, Some(before)) => format!(
+                    "with the values kept, {line} would no longer run {}, the command previewed and confirmed",
+                    quoted(before)
+                ),
+                (None, None) => format!("with the values kept, {line} differs from the line previewed"),
+            };
+            return Err(refused(reason));
+        }
+        Ok(Some(line))
+    }
+
+    /// Keeps the values `step` keeps from its output, telling each; or why
+    /// the run stops there (#162).
+    fn keep(&mut self, index: usize, step: &PlannedStep) -> Result<(), RunEnd> {
+        for (name, pattern) in &step.captures {
+            let value = pattern
+                .keep(&self.last_output)
+                .filter(|value| !value.is_empty());
+            let Some(value) = value else {
+                return Err(RunEnd::NotKept {
+                    step: index,
+                    line: self.line.clone(),
+                    name: name.clone(),
+                    pattern: pattern.source().to_string(),
+                });
+            };
+            if let Some(reason) = unsafe_value(value, self.encoding) {
+                return Err(RunEnd::Refused {
+                    step: index,
+                    line: self.line.clone(),
+                    reason: format!("the value kept for {{{{{name}}}}} {reason}"),
+                });
+            }
+            self.kept.set(name.clone(), value);
+            (self.report)(RunEvent::Kept {
+                index,
+                name: name.clone(),
+                value: value.to_string(),
+            });
+        }
+        Ok(())
     }
 
     fn write(&self, line: &str) -> bool {
@@ -1159,6 +2226,23 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                     });
                 }
             }
+            // A job's rule for errors (#162): a whole line of output, as
+            // the job looks at the answer to a line it sends.
+            if let Some((source, errors)) = &self.plan.errors {
+                let mut at = 0;
+                for line in window.split_inclusive('\n') {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() && errors.is_match(trimmed) {
+                        return Waited::Ended(RunEnd::Stopped {
+                            step: index,
+                            line: self.line.clone(),
+                            pattern: source.clone(),
+                            shown: Screen::line_at(&all, start + at),
+                        });
+                    }
+                    at += line.len();
+                }
+            }
             if let PlannedWait::For(pattern) = &step.wait {
                 if let Some((_, end)) = pattern.find(&window) {
                     self.screen.consume(start + end);
@@ -1186,9 +2270,11 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
             }
             // At the prompt, once output came since the line: done if it
             // stays quiet a moment.
+            // The echo of the line sent can end like a prompt (`... 100%`):
+            // it is not one (#342, the paste wait's rule).
             let at_prompt = matches!(step.wait, PlannedWait::Prompt)
                 && self.screen.fresh
-                && self.plan.prompt_end.is_match(&self.screen.current_line());
+                && self.screen.at_prompt(&self.plan.prompt_end);
             let until = if at_prompt {
                 (Instant::now() + PROMPT_SETTLE).min(deadline)
             } else {

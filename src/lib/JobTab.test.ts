@@ -7,8 +7,9 @@ import { mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import JobTab from "./JobTab.svelte";
 import { addDraft, type JobKind } from "./jobTabs.svelte";
-import type { JobStep, ShownPlan } from "./jobs";
-import type { PlatformInUse } from "./workspace";
+import { stateText, type JobStep, type ShownPlan } from "./jobs";
+import type { PlatformInUse, WorkspaceView } from "./workspace";
+import { inventory } from "./inventory.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
 
 const MINE: PlatformInUse = {
@@ -28,6 +29,7 @@ const MINE: PlatformInUse = {
     checksumCommand: null,
     checksumAlgorithm: null,
     fileFolder: "/stage",
+    guardedCommands: null,
   },
   source: "workspace",
   digest: "ab".repeat(32),
@@ -510,4 +512,292 @@ test("a file job's pre-flight says which hosts are checked on the device and why
   expect(cell("r3.yaml")?.textContent).toContain(
     "not checked: the platform frr has no checksum command",
   );
+});
+
+/** A plan whose two hosts are sent `reload` (#120). */
+function withReload(): ShownPlan {
+  const plan = withLines();
+  const line = (kind: string, text: string) => ({ kind, text }) as never;
+  const hit = {
+    number: 2,
+    line: "reload",
+    command: "rel[oad]",
+    source: "everywhere" as const,
+  };
+  plan.hosts = plan.hosts.map((host) => ({
+    ...host,
+    lines: [line("paging", "terminal length 0"), line("line", "reload")],
+    guarded: [hit],
+  }));
+  return plan;
+}
+
+test("pre-flight names a line that can take a device down, and Start waits for its yes (#120)", async () => {
+  shell.answer("jobs_live", () => []);
+  shell.answer("job_start", () => ({ id: 1, run: "run-1" }));
+  mountPlan(withReload());
+  await settle();
+
+  const guarded = document.querySelector("[data-job-guarded]")!;
+  const line = guarded.querySelector("[data-guarded-line='2']")!;
+  expect(line.textContent).toContain("reload");
+  expect(line.textContent).toContain("to r1, r2");
+  expect(start().disabled).toBe(true);
+
+  guarded
+    .querySelector<HTMLInputElement>("[name=job-confirm-guarded]")!
+    .click();
+  await settle();
+  expect(start().disabled).toBe(false);
+  start().click();
+  await settle();
+  expect(shell.called("job_start")[0]?.args).toMatchObject({
+    confirmedGuarded: true,
+  });
+});
+
+test("a job with no such line asks nothing more (#120)", async () => {
+  mountPlan(withLines());
+  await settle();
+  expect(document.querySelector("[data-job-guarded]")).toBe(null);
+  expect(start().disabled).toBe(false);
+});
+
+test("pre-flight marks a host reached over telnet as unencrypted (#134)", async () => {
+  const plan = planned(1, SNIPPET, true);
+  plan.hosts = [
+    { ...plan.hosts[0], protocol: "ssh" },
+    { ...plan.hosts[0], id: "old.yaml", name: "old", protocol: "telnet" },
+  ];
+  const subject = addDraft({
+    kind: "snippet",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: plan,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+
+  const marked = (id: string) =>
+    document.querySelector(`[data-job-host="${id}"] [data-job-unencrypted]`);
+  expect(marked("r1.yaml")).toBeNull();
+  expect(marked("old.yaml")?.textContent).toContain("telnet (unencrypted)");
+});
+
+test("pre-flight names a serial console's port and whether it logs out (#134)", async () => {
+  const plan = planned(1, SNIPPET, true);
+  plan.hosts = [
+    { ...plan.hosts[0], protocol: "ssh" },
+    {
+      ...plan.hosts[0],
+      id: "sw1.yaml",
+      name: "sw1",
+      protocol: "serial",
+      serialPort: "COM3",
+      logout: "exit",
+    },
+    {
+      ...plan.hosts[0],
+      id: "sw2.yaml",
+      name: "sw2",
+      protocol: "serial",
+      serialPort: "COM4",
+    },
+  ];
+  const subject = addDraft({
+    kind: "snippet",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: plan,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+
+  const row = (id: string) =>
+    document.querySelector(`[data-job-host="${id}"]`)!;
+  expect(row("r1.yaml").querySelector("[data-job-serial]")).toBeNull();
+  expect(
+    row("sw1.yaml").querySelector("[data-job-serial]")?.textContent,
+  ).toContain("serial console on COM3");
+  expect(
+    row("sw1.yaml").querySelector("[data-job-logout]")?.textContent,
+  ).toContain('"exit"');
+  expect(row("sw1.yaml").querySelector("[data-job-no-logout]")).toBeNull();
+  expect(
+    row("sw2.yaml").querySelector("[data-job-no-logout]")?.textContent,
+  ).toContain("no logout command");
+  expect(row("sw2.yaml").querySelector("[data-job-unencrypted]")).toBeNull();
+});
+
+test("a host waiting for its serial port says which (#134)", () => {
+  expect(
+    stateText(
+      { kind: "waitingForPort", port: "COM3" },
+      {
+        waiting: "Waiting",
+        waitingForPort: "Waiting for its port",
+        connecting: "Connecting",
+        running: "Running",
+        done: "Done",
+        alreadyThere: "Already there",
+        failed: "Failed",
+        cancelled: "Cancelled",
+      },
+    ),
+  ).toBe("Waiting for COM3");
+});
+
+test("a fetch job asks for the path and folder, plans them, and shows where each host's file goes", async () => {
+  const step: JobStep = {
+    kind: "fetchFile",
+    path: "/flash/{{name}}-tech.tgz",
+    folder: "C:/bundles",
+    overwrite: false,
+  };
+  const plan = {
+    ...planned(1, step, true),
+    defaultParallel: 3,
+  } as ShownPlan;
+  plan.hosts = [
+    {
+      ...plan.hosts[0],
+      platformInUse: undefined,
+      destination: undefined,
+      fetchFrom: "/flash/r1-tech.tgz",
+      fetchInto: "C:/bundles/r1",
+    } as never,
+  ];
+  shell.answer("job_plan", () => plan);
+  const subject = addDraft({
+    kind: "fetch",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: null,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+
+  const next = document.querySelector<HTMLButtonElement>(
+    "[data-job-fetch-form] [data-job=plan]",
+  )!;
+  expect(next.disabled).toBe(true);
+  const type = (name: string, value: string) => {
+    const input = document.querySelector<HTMLInputElement>(`[name=${name}]`)!;
+    input.value = value;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  type("job-fetch-path", step.kind === "fetchFile" ? step.path : "");
+  type("job-fetch-folder", "C:/bundles");
+  await settle();
+  expect(next.disabled).toBe(false);
+  next.click();
+  await settle();
+
+  expect(shell.called("job_plan")[0]?.args).toMatchObject({ step });
+  expect(
+    document.querySelector("[data-job-fetch-path]")?.textContent,
+  ).toContain("/flash/{{name}}-tech.tgz");
+  const details = document.querySelector("[data-job-host='r1.yaml'] .details")!;
+  expect(details.textContent).toContain("From /flash/r1-tech.tgz");
+  expect(details.textContent).toContain("Into C:/bundles/r1");
+  expect(
+    document
+      .querySelector<HTMLButtonElement>("[data-job=start]")!
+      .textContent!.replace(/\s+/g, " "),
+  ).toContain("Fetch from 1 host");
+});
+
+test("a snippet with steps shows its steps and how each host runs them, and pre-flight lists each step (#162)", async () => {
+  inventory.workspace = {
+    snippets: [
+      { name: "Show", group: null, text: "show version" },
+      {
+        name: "Save",
+        group: null,
+        text: "",
+        steps: {
+          steps: [
+            {
+              send: "copy running-config startup-config",
+              wait: { kind: "prompt" },
+              timeoutSecs: null,
+            },
+          ],
+          answers: [{ when: "[confirm]", send: "" }],
+          stops: ["% Invalid input"],
+          timeoutSecs: 30,
+        },
+      },
+    ],
+  } as unknown as WorkspaceView;
+  try {
+    const plan = planned(1, { ...SNIPPET, name: "Save" }, true);
+    plan.hosts[0].lines = [
+      { kind: "paging", text: "terminal length 0" },
+      { kind: "step", text: "Whenever “[confirm]” shows: answer with Enter" },
+      { kind: "step", text: "Whenever “% Invalid input” shows: stop" },
+      {
+        kind: "step",
+        text: "1. Send “copy running-config startup-config”, wait for the prompt (up to 30 s)",
+      },
+    ];
+    shell.answer("job_plan", () => plan);
+    const subject = addDraft({
+      kind: "snippet",
+      target: { kind: "folder", path: "" },
+      label: "lab",
+      planned: null,
+    });
+    component = mount(JobTab, {
+      target: document.body.appendChild(document.createElement("div")),
+      props: { subject, onclose: () => {} },
+    });
+    await settle();
+
+    // A snippet of lines: its text and the line-by-line note.
+    expect(document.querySelector("[data-job-carry-on-note]")).not.toBe(null);
+    expect(document.querySelector("[data-job-steps-note]")).toBe(null);
+    const select =
+      document.querySelector<HTMLSelectElement>("[name=job-snippet]")!;
+    select.value = "Save";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+    const text = document.querySelector(
+      "[data-job-snippet-text]",
+    )!.textContent!;
+    expect(text).toContain("copy running-config startup-config");
+    expect(text).toContain("stop at % Invalid input");
+    expect(
+      document.querySelector("[data-job-steps-note]")?.textContent,
+    ).toContain("fails that host at that step");
+    expect(document.querySelector("[data-job-carry-on-note]")).toBe(null);
+
+    document.querySelector<HTMLButtonElement>("[data-job=plan]")!.click();
+    await settle();
+    expect(shell.called("job_plan")[0]?.args).toMatchObject({
+      step: { kind: "snippet", name: "Save" },
+    });
+    document
+      .querySelector<HTMLButtonElement>("[data-job-lines-toggle='r1.yaml']")!
+      .click();
+    await settle();
+    const open = document.querySelector("[data-job-lines='r1.yaml']")!;
+    expect(
+      [...open.querySelectorAll("li")].map((li) => li.dataset.jobLineKind),
+    ).toEqual(["paging", "step", "step", "step"]);
+    expect(open.textContent).toContain(
+      "1. Send “copy running-config startup-config”",
+    );
+  } finally {
+    inventory.workspace = null;
+  }
 });

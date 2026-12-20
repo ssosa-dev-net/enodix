@@ -40,8 +40,10 @@ export interface Input {
 }
 
 export interface TerminalInput extends IDisposable {
-  /** Pastes through xterm.js (bracketed paste applies); counts as "pasted". */
-  paste(text: string): void;
+  /** Pastes through xterm.js; counts as "pasted". Bracketed paste applies
+   * unless `bracketed` is false (a mapped key's line the core planned as
+   * one, #374: sent as the key would type it). */
+  paste(text: string, bracketed?: boolean): void;
   /**
    * For the smoke test: from `record()` on, the last inputs are kept
    * (oldest first, from `recent()`). Off by default, as typed input
@@ -118,12 +120,15 @@ export function terminalInput(
   );
 
   return {
-    paste(text) {
+    paste(text, bracketed = true) {
       pasting = true;
+      const ignoring = terminal.options.ignoreBracketedPasteMode;
+      if (!bracketed) terminal.options.ignoreBracketedPasteMode = true;
       try {
         terminal.paste(text);
       } finally {
         pasting = false;
+        if (!bracketed) terminal.options.ignoreBracketedPasteMode = ignoring;
       }
     },
     record() {

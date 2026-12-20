@@ -27,7 +27,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use super::{HostState, JobEvent, JobPlan, JobStep, JobTarget, SentFile, SCRIPT_OUTPUT};
+use super::{
+    FetchedFile, HostState, JobEvent, JobPlan, JobStep, JobTarget, SentFile, SCRIPT_OUTPUT,
+};
 use crate::configs::SaveOutcome;
 use crate::diff::{diff_lines, DiffLine};
 use crate::enrich::{CollectedFacts, ENRICH_TITLE};
@@ -35,6 +37,12 @@ use crate::workspace::HostId;
 
 /// The description file of a run.
 pub const RUN_FILE: &str = "run.yaml";
+/// In a run's folder while it is being recorded: a file its recorder holds
+/// locked (#159), so that a run another process records (the headless
+/// binary's, the app's for the binary) counts as running too. Removed when
+/// the run ends; one left by a process that was killed is not locked, and
+/// the run counts as interrupted.
+pub const RUNNING_FILE: &str = ".running.lock";
 /// The folder of a run holding the hosts' output.
 pub const OUTPUT_FOLDER: &str = "output";
 /// How many matching lines a search shows per host (it counts them all).
@@ -76,6 +84,47 @@ pub struct StoredRun {
     /// closed while it ran ([`super::APP_CLOSED`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<String>,
+    /// Who ran it, on which computer and with which version of the app
+    /// (#153). `None` for a run kept before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<Operator>,
+}
+
+/// Who ran something, as the operating system and the app say (#153): what
+/// a record of a run, a snippet's steps or a group paste holds so that it
+/// can be told apart from another operator's on a shared workspace. It is
+/// attribution, not evidence: the files it is kept in can be changed by the
+/// user and by any script job (#363).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Operator {
+    /// The operating system account the app runs as, asked of the system
+    /// (`DOMAIN\user` on Windows, #363).
+    pub user: String,
+    /// The computer's name.
+    pub computer: String,
+    /// The app's version.
+    pub app_version: String,
+    /// The system did not say who the user is, so `user` is what the
+    /// environment said, which whoever starts the app can set (#363).
+    /// Written only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_from_environment: bool,
+}
+
+impl Operator {
+    /// This operating system user on this computer, running the app
+    /// `app_version`. Never waits for the system: until it has answered
+    /// ([`crate::logging::start_operator_lookup`]), the environment's
+    /// answer, marked `user_from_environment`.
+    pub fn here(app_version: &str) -> Self {
+        let machine = crate::logging::this_machine();
+        Self {
+            user: machine.user,
+            computer: machine.computer,
+            app_version: app_version.to_string(),
+            user_from_environment: machine.user_from_environment,
+        }
+    }
 }
 
 /// A host a script run ran for.
@@ -121,6 +170,21 @@ pub struct RunHost {
     /// For sending a file: the bytes sent, once it went through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// For fetching a file: what was fetched, where it was saved, with its
+    /// size and checksums.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched: Option<FetchedFile>,
+    /// When the host started (left waiting), RFC 3339 in local time (#153).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<String>,
+    /// When the host ended, the same way (#153).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
+    /// A digest of the lines the host was sent, as pre-flight showed them
+    /// (secrets hidden): SHA-256 in hex. For a snippet or config backup
+    /// run (#153).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_digest: Option<String>,
 }
 
 /// A host pre-flight skipped, and why.
@@ -226,6 +290,8 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> ResultsError + '_ {
 #[derive(Debug, Clone)]
 pub struct RunStore {
     root: PathBuf,
+    /// The app's version a run is recorded with (#153).
+    app_version: String,
     active: Active,
     listed: Listed,
 }
@@ -289,18 +355,38 @@ impl RunStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             active: Active::default(),
             listed: Listed::default(),
         }
     }
 
-    /// The runs of `workspace` still being recorded (their jobs run).
+    /// The same store, recording runs as made by the app version
+    /// `version` (the core's own version by default).
+    #[must_use]
+    pub fn with_app_version(mut self, version: &str) -> Self {
+        self.app_version = version.to_string();
+        self
+    }
+
+    /// The runs of `workspace` still being recorded (their jobs run), in
+    /// this process or another one (#159).
     pub fn running(&self, workspace: &str) -> Vec<String> {
-        held(&self.active)
+        let mut running: Vec<String> = held(&self.active)
             .iter()
             .filter(|(ws, _)| ws == workspace)
             .map(|(_, run)| run.clone())
-            .collect()
+            .collect();
+        let Ok(parent) = self.workspace_folder(workspace) else {
+            return running;
+        };
+        for entry in fs::read_dir(&parent).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !running.contains(&name) && recorded_elsewhere(&entry.path()) {
+                running.push(name);
+            }
+        }
+        running
     }
 
     pub fn root(&self) -> &Path {
@@ -317,7 +403,7 @@ impl RunStore {
         plan: &JobPlan,
     ) -> Result<RunRecorder, ResultsError> {
         let parent = self.workspace_folder(workspace)?;
-        fs::create_dir_all(&parent).map_err(io_error(&parent))?;
+        crate::private::make_folders(&parent).map_err(io_error(&parent))?;
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
         // Held until the run is marked active, so that no delete comes
         // between.
@@ -326,6 +412,16 @@ impl RunStore {
         let (id, folder) = create_unused(&parent, &stamp).map_err(io_error(&parent))?;
         active.insert((workspace.to_string(), id.clone()));
         drop(active);
+        // What tells other processes it runs (#159): without it, the run
+        // could be deleted under them, so it does not start.
+        let running = match hold_running(&folder) {
+            Ok(running) => Some(running),
+            Err(error) => {
+                held(&self.active).remove(&(workspace.to_string(), id.clone()));
+                let _ = fs::remove_dir_all(&folder);
+                return Err(io_error(&folder.join(RUNNING_FILE))(error));
+            }
+        };
 
         let run_host = |id: &HostId, name: &str, address: &str| RunHost {
             id: id.clone(),
@@ -337,7 +433,12 @@ impl RunStore {
             exit_status: None,
             destination: None,
             bytes: None,
+            fetched: None,
+            started: None,
+            ended: None,
+            sent_digest: None,
         };
+        let missing = !plan.missing_variables.is_empty();
         let (hosts, targets) = match &plan.step {
             step @ (JobStep::Script { .. } | JobStep::Enrich) => (
                 vec![run_host(
@@ -361,7 +462,8 @@ impl RunStore {
                 plan.hosts
                     .iter()
                     .map(|host| RunHost {
-                        destination: host.destination.clone(),
+                        destination: host.destination.clone().or_else(|| host.fetch_from.clone()),
+                        sent_digest: host.sent_digest(missing),
                         ..run_host(&host.id, &host.name, &host.address)
                     })
                     .collect(),
@@ -394,11 +496,13 @@ impl RunStore {
                 hashes: None,
             }),
             cancel_reason: None,
+            operator: Some(Operator::here(&self.app_version)),
         };
         let mut recorder = RunRecorder {
             folder,
             run,
             active: Some(self.active.clone()),
+            running,
             reason: None,
             saved: Instant::now(),
             unsaved: false,
@@ -409,9 +513,9 @@ impl RunStore {
         for host in &recorder.run.hosts {
             let path = recorder.folder.join(&host.file);
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(io_error(parent))?;
+                crate::private::make_folders(parent).map_err(io_error(parent))?;
             }
-            fs::write(&path, "").map_err(io_error(&path))?;
+            crate::private::write(&path, "").map_err(io_error(&path))?;
         }
         recorder.save()?;
         Ok(recorder)
@@ -477,6 +581,39 @@ impl RunStore {
         });
         list.damaged.sort_by(|a, b| b.id.cmp(&a.id));
         Ok(list)
+    }
+
+    /// The runs of every workspace that started on `day` (`YYYY-MM-DD`,
+    /// local time), newest first (#153). Only the folders whose id starts
+    /// with the day are read (a run id is its local start time); a
+    /// workspace or run that cannot be read is left out, so one damaged
+    /// folder never hides the day.
+    pub fn started_on(&self, day: &str) -> Vec<StoredRun> {
+        let Ok(workspaces) = fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut runs = Vec::new();
+        for workspace in workspaces.flatten() {
+            let id = workspace.file_name().to_string_lossy().into_owned();
+            if !is_plain_name(&id) {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(workspace.path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(day) && entry.path().is_dir() {
+                    if let Ok(run) = read_run(&entry.path(), &name) {
+                        if run.started.starts_with(day) {
+                            runs.push(run);
+                        }
+                    }
+                }
+            }
+        }
+        runs.sort_by(|a, b| b.started.cmp(&a.started));
+        runs
     }
 
     /// The run `run` of `workspace`.
@@ -588,7 +725,11 @@ impl RunStore {
         workspace: &str,
         run: &str,
     ) -> Result<(), ResultsError> {
-        if active.contains(&(workspace.to_string(), run.to_string())) {
+        if active.contains(&(workspace.to_string(), run.to_string()))
+            || self
+                .workspace_folder(workspace)
+                .is_ok_and(|parent| recorded_elsewhere(&parent.join(run)))
+        {
             return Err(ResultsError::Running(run.to_string()));
         }
         Ok(())
@@ -622,6 +763,7 @@ impl RunStore {
                 if name.starts_with('.')
                     || !file.is_file()
                     || held(&self.active).contains(&(id.clone(), name.clone()))
+                    || recorded_elsewhere(&run.path())
                 {
                     continue;
                 }
@@ -651,8 +793,8 @@ impl RunStore {
             return None;
         }
         let cleaned = self.clean_secret_answers();
-        if cleaned.failed.is_empty() && fs::create_dir_all(&self.root).is_ok() {
-            let _ = fs::write(
+        if cleaned.failed.is_empty() && crate::private::make_folders(&self.root).is_ok() {
+            let _ = crate::private::write(
                 &marker,
                 "answers to secret-looking variables removed (#94)
 ",
@@ -687,6 +829,8 @@ pub struct RunRecorder {
     run: StoredRun,
     /// The store's running runs, until this one has ended.
     active: Option<Active>,
+    /// [`RUNNING_FILE`], held locked until this one has ended.
+    running: Option<(fs::File, PathBuf)>,
     /// Why it is being cancelled, if not by the user.
     reason: Option<String>,
     /// When the description was last written, and whether it has changed
@@ -760,7 +904,11 @@ impl RunRecorder {
                 if let Some(entry) = self.run.hosts.iter_mut().find(|h| &h.id == host) {
                     entry.state = state.clone();
                     self.unsaved = true;
+                    if *state != HostState::Waiting && entry.started.is_none() {
+                        entry.started = Some(now());
+                    }
                     if state.is_final() {
+                        entry.ended.get_or_insert_with(now);
                         ended = Some(entry.file.clone());
                     }
                 }
@@ -778,7 +926,7 @@ impl RunRecorder {
                 };
                 written.and(self.save_now_and_then())
             }
-            JobEvent::Backup { host, outcome } => {
+            JobEvent::Backup { host, outcome, .. } => {
                 if let Some(entry) = self.run.hosts.iter_mut().find(|h| &h.id == host) {
                     entry.backup = Some(outcome.clone());
                     self.unsaved = true;
@@ -814,9 +962,16 @@ impl RunRecorder {
                         continue;
                     };
                     entry.state = result.state.clone();
+                    if entry.state != HostState::Waiting && entry.started.is_none() {
+                        entry.started = Some(now());
+                    }
+                    if entry.state.is_final() {
+                        entry.ended.get_or_insert_with(now);
+                    }
                     entry.backup.clone_from(&result.backup);
                     entry.exit_status = result.exit_status;
                     entry.bytes = result.bytes;
+                    entry.fetched.clone_from(&result.fetched);
                     if result.facts.is_some() {
                         self.run.facts.clone_from(&result.facts);
                     }
@@ -829,7 +984,7 @@ impl RunRecorder {
                     }
                     // The whole output again: a piece was not kept.
                     let path = self.folder.join(&entry.file);
-                    if let Err(error) = fs::write(&path, &result.output) {
+                    if let Err(error) = crate::private::write(&path, &result.output) {
                         first_error.get_or_insert(io_error(&path)(error));
                     }
                 }
@@ -893,9 +1048,7 @@ impl RunRecorder {
         let output = self.files.entry(file.to_string()).or_default();
         let written = match &mut output.open {
             Some(open) => open.write_all(text.as_bytes()),
-            None => OpenOptions::new()
-                .append(true)
-                .create(true)
+            None => crate::private::new_file(OpenOptions::new().append(true).create(true))
                 .open(&path)
                 .and_then(|mut open| {
                     open.write_all(text.as_bytes())?;
@@ -921,6 +1074,10 @@ impl RunRecorder {
         if let Some(active) = self.active.take() {
             held(&active).remove(&(self.run.workspace.clone(), self.run.id.clone()));
         }
+        if let Some((file, path)) = self.running.take() {
+            drop(file);
+            let _ = fs::remove_file(path);
+        }
     }
 
     /// Writes the description (whole, so that it is never read half
@@ -934,7 +1091,7 @@ impl RunRecorder {
         })?;
         let path = self.folder.join(RUN_FILE);
         let temporary = self.folder.join(format!(".{RUN_FILE}.tmp"));
-        fs::write(&temporary, text)
+        crate::private::write(&temporary, text)
             .and_then(|()| fs::rename(&temporary, &path))
             .map_err(io_error(&path))
     }
@@ -1176,7 +1333,13 @@ fn clean_run_file(file: &Path) -> io::Result<(usize, Vec<String>)> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let beside = file.with_extension("yaml.cleaning");
     {
-        let mut out = fs::File::create(&beside)?;
+        let mut out = crate::private::new_file(
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true),
+        )
+        .open(&beside)?;
         out.write_all(cleaned.as_bytes())?;
         out.sync_all()?;
     }
@@ -1286,7 +1449,7 @@ fn create_unused(parent: &Path, base: &str) -> io::Result<(String, PathBuf)> {
             n => format!("{base}_{n}"),
         };
         let folder = parent.join(&name);
-        match fs::create_dir(&folder) {
+        match crate::private::make_folder(&folder) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             result => return result.map(|()| (name, folder)),
         }
@@ -1332,4 +1495,30 @@ fn copy_folder(from: &Path, to: &Path) -> Result<(), ResultsError> {
         }
     }
     Ok(())
+}
+
+/// Creates [`RUNNING_FILE`] in the run `folder` and holds it locked.
+fn hold_running(folder: &Path) -> io::Result<(fs::File, PathBuf)> {
+    let path = folder.join(RUNNING_FILE);
+    let file = crate::private::new_file(OpenOptions::new().write(true).create(true)).open(&path)?;
+    file.try_lock().map_err(io::Error::from)?;
+    Ok((file, path))
+}
+
+/// Whether the run `folder` is being recorded by another recorder than
+/// this process's (whose runs [`RunStore`] knows): its [`RUNNING_FILE`] is
+/// there and locked.
+fn recorded_elsewhere(folder: &Path) -> bool {
+    let path = folder.join(RUNNING_FILE);
+    let Ok(file) = OpenOptions::new().read(true).open(&path) else {
+        return false;
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(fs::TryLockError::Error(_)) => false,
+    }
 }

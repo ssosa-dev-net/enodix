@@ -11,16 +11,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use enodix_core::credentials::Profiles;
-use enodix_core::job::{self, JobStep, JobTarget, PlanError};
+use enodix_core::guard::CommandGuard;
+use enodix_core::job::{self, JobStep, JobTarget, LineKind};
+use enodix_core::keymap::{KeyAction, ResolvedKey};
 use enodix_core::layout::InputOrigin;
-use enodix_core::paste::{confirms_steps, PasteSafety};
+use enodix_core::paste::{confirms_steps, plan_paste, PasteRules, PasteSafety};
+use enodix_core::preferences::Preferences;
 use enodix_core::session::{
     OutputOptions, SerialParameters, SerialTarget, SessionEvent, SessionEvents, SessionId,
     SessionManager, SessionState, SessionTarget, TerminalSize,
 };
 use enodix_core::steps::{
-    CalledOff, Permission, RunEnd, RunEvent, StartError, Step, StepRuns, Steps, StepsPlan, Wait,
-    DEFAULT_PROMPT,
+    unsafe_value, CalledOff, Capture, Condition, Permission, RunEnd, RunEvent, StartError, Step,
+    StepField, StepRuns, Steps, StepsPlan, Wait, DEFAULT_PROMPT, MAX_KEPT_CHARS,
 };
 use enodix_core::template::Variables;
 use enodix_core::workspace::{Environment, ExpandError, HostId, Snippet, Workspace, SNIPPETS_FILE};
@@ -28,7 +31,7 @@ use support::serial::VirtualSerialPorts;
 use support::telnet::{TestTelnetServer, PASSWORD_PROMPT, TELNET_PROMPT, USERNAME_PROMPT};
 use support::{
     device_prompt, known_hosts, next_state, output_ending_with, unprivileged_prompt, TestSshServer,
-    ENABLE_SECRET, INVALID_INPUT, PASSWORD, USERNAME, WAIT,
+    CONFIRM, CONFIRMED, ENABLE_SECRET, INVALID_INPUT, PASSWORD, USERNAME, WAIT,
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -69,6 +72,8 @@ fn save_config() -> Steps {
             send: None,
             wait: Wait::Prompt,
             timeout_secs: None,
+            condition: None,
+            capture: Vec::new(),
         },
         Step::wait_for("Press RETURN"),
     ])
@@ -321,7 +326,7 @@ fn steps_are_confirmed_as_a_paste_and_always_on_production() {
 }
 
 #[test]
-fn a_job_never_runs_a_snippet_with_steps() {
+fn a_job_plans_a_snippet_with_steps_as_steps_never_as_lines() {
     let lab = support::jobs::Lab::new(&[
         (SNIPPETS_FILE, SAVE_CONFIG.to_string()),
         ("r1.yaml", support::jobs::host_at(22, "cisco_ios", "")),
@@ -329,19 +334,25 @@ fn a_job_never_runs_a_snippet_with_steps() {
     let profiles = Profiles::new(&lab.store, &lab.workspace);
     let step = JobStep::Snippet {
         name: "Save the configuration".into(),
-        answers: Default::default(),
+        answers: [("minutes", "5"), ("confirm", "y")]
+            .into_iter()
+            .map(|(name, answer)| (name.to_string(), answer.to_string()))
+            .collect(),
         carry_on: false,
     };
-    let refused = job::plan(
+    // Its steps run on each host (#162): pre-flight shows them, and no
+    // line of them as a line of a snippet.
+    let planned = job::plan(
         &lab.workspace,
         &profiles,
         &JobTarget::Folder { path: "".into() },
         &step,
-    );
-    assert!(
-        matches!(&refused, Err(PlanError::SnippetHasSteps(name)) if name == "Save the configuration"),
-        "{refused:?}"
-    );
+    )
+    .unwrap();
+    assert!(planned.ready());
+    let kinds: Vec<LineKind> = planned.hosts[0].lines.iter().map(|l| l.kind).collect();
+    assert!(kinds.contains(&LineKind::Step), "{kinds:?}");
+    assert!(!kinds.contains(&LineKind::Line), "{kinds:?}");
     // A snippet of lines still plans.
     let lines = JobStep::Snippet {
         name: "Show version".into(),
@@ -492,6 +503,8 @@ fn allowed(plan: &StepsPlan) -> Permission {
         previewed: plan.digest(),
         confirmed: true,
         in_group: false,
+        guard: CommandGuard::everywhere(),
+        guard_outside_production: false,
     }
 }
 
@@ -913,6 +926,8 @@ async fn a_run_starts_only_as_its_safety_allows() {
             previewed: plan.digest(),
             confirmed,
             in_group,
+            guard: CommandGuard::everywhere(),
+            guard_outside_production: false,
         };
         runs.start(&manager, id, plan, &permission, |_| {})
     };
@@ -949,6 +964,8 @@ async fn a_run_starts_only_as_its_safety_allows() {
             previewed: plan.digest(),
             confirmed,
             in_group: false,
+            guard: CommandGuard::everywhere(),
+            guard_outside_production: false,
         };
         let (report, mut events) = mpsc::unbounded_channel();
         runs.start(&manager, id, plan, &permission, move |event| {
@@ -1025,6 +1042,103 @@ async fn a_paste_that_stops_the_run_is_refused_whole() {
     }
 }
 
+/// What the window does with a mapped key's text (#101, #341): a text to
+/// paste goes as the lines the core plans, all with one paste id; a text to
+/// type, as its writes of typed input. The core decides who gets each.
+fn mapped_key_sent(
+    runs: &StepRuns,
+    manager: &SessionManager,
+    id: SessionId,
+    key: &ResolvedKey,
+    paste: u64,
+) {
+    match &key.paste {
+        Some(text) => {
+            let plan = plan_paste(text, &PasteSafety::default(), PasteRules::OFF);
+            for line in plan.lines {
+                let targets = runs.user_input_of(vec![id], InputOrigin::Pasted, Some(paste));
+                // As the terminal pastes it: CR for each line break.
+                manager.write_to_each(&targets, line.replace('\n', "\r").as_bytes());
+            }
+        }
+        None => {
+            for chunk in &key.chunks {
+                let targets = runs.user_input(vec![id], InputOrigin::Typed);
+                manager.write_to_each(&targets, chunk.as_bytes());
+            }
+        }
+    }
+}
+
+// #341: a mapped text that stops a run is one input: none of it reaches the
+// device. Its Enter used to go on after the text stopped the run, and
+// answered the question the steps were waiting at.
+#[tokio::test]
+async fn a_mapped_line_that_stops_the_run_sends_nothing_not_even_its_enter() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    let mut events = start(
+        &runs,
+        &manager,
+        id,
+        plan(Steps::new(vec![
+            Step::send("ask Proceed with reload?"),
+            Step::send("echo never sent"),
+        ])),
+    );
+    events.recv().await;
+    shows(&shown, CONFIRM).await;
+    let preferences = Preferences {
+        keymap: [(
+            "F5".to_string(),
+            KeyAction::Send {
+                text: "n\\r".into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Preferences::default()
+    }
+    .normalized();
+
+    mapped_key_sent(&runs, &manager, id, &preferences.keymap_resolved["F5"], 9);
+
+    let (_, end) = ended(&mut events).await;
+    assert!(matches!(end, RunEnd::CalledOff { step: 0, .. }), "{end:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let text = shown.text();
+    assert!(
+        !text.contains(CONFIRMED),
+        "the question was answered: {text:?}"
+    );
+    assert!(!text.contains("never sent"), "{text:?}");
+    // The device is still asking: the user's own Enter answers it.
+    mapped_key_sent(
+        &runs,
+        &manager,
+        id,
+        &ResolvedKey {
+            chunks: vec!["\r".into()],
+            paste: None,
+            bytes: 1,
+            problem: None,
+        },
+        10,
+    );
+    shows(&shown, CONFIRMED).await;
+}
+
+/// Waits until the session has shown `text`.
+async fn shows(shown: &Shown, text: &str) {
+    tokio::time::timeout(WAIT, async {
+        while !shown.text().contains(text) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{text:?} never showed: {:?}", shown.text()));
+}
+
 #[tokio::test]
 async fn a_group_paste_line_is_refused_on_the_member_with_a_run_only() {
     let (_server, manager, id, shown) = device(false).await;
@@ -1084,21 +1198,21 @@ async fn steps_with_a_character_the_encoding_cannot_hold_are_refused_and_nothing
     // The safety says UTF-8 (a host edited meanwhile): the session decides.
     let in_line = plan(Steps::new(vec![
         Step::send("echo fine"),
-        Step::send("echo \u{65e5}\u{200b}\u{65e5}"),
+        Step::send("echo \u{65e5}\u{3b1}\u{65e5}"),
     ]));
     assert_eq!(
         in_line.unencodable(Encoding::Windows1252),
-        "\u{65e5}\u{200b}"
+        "\u{65e5}\u{3b1}"
     );
     assert_eq!(
         in_line.unencodable_shown(Encoding::Windows1252),
-        "\u{65e5} (U+65E5) U+200B"
+        "\u{65e5} (U+65E5) \u{3b1} (U+03B1)"
     );
     assert_eq!(in_line.unencodable(Encoding::Utf8), "");
     let error = start_refused(&runs, &manager, id, in_line).unwrap_err();
     assert_eq!(
         error,
-        StartError::Unencodable("\u{65e5} (U+65E5) U+200B".into())
+        StartError::Unencodable("\u{65e5} (U+65E5) \u{3b1} (U+03B1)".into())
     );
     assert!(error.to_string().contains("nothing was sent"));
 
@@ -1135,4 +1249,658 @@ async fn steps_with_a_character_the_encoding_cannot_hold_are_refused_and_nothing
     let mut events = start(&runs, &manager, id, held);
     let (_, end) = ended(&mut events).await;
     assert_eq!(end, RunEnd::Finished);
+}
+
+// --- Values kept and steps run if or unless (#162) ---
+
+const KEEP: &str = r#"Check:
+  steps:
+    - send: show version
+      capture:
+        version: /Version (\S+)/
+    - send: dir {{version}}
+      if: /Version 15\./
+    - send: echo old
+      unless: "15."
+Show version: show version
+"#;
+
+fn keep_steps() -> Steps {
+    Steps::new(vec![
+        Step::send("show version").capturing("version", r"/Version (\S+)/"),
+        Step::send("dir {{version}}").only_if(r"/Version 15\./"),
+        Step::send("echo old").unless("15."),
+    ])
+}
+
+#[test]
+fn kept_values_and_conditions_are_read_from_and_written_to_the_snippets_file() {
+    let (temp, mut workspace) = workspace_with(KEEP, None);
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+    let snippet = workspace.snippet("Check").unwrap().clone();
+    assert_eq!(snippet.steps.as_ref(), Some(&keep_steps()));
+    let steps = snippet.steps.as_ref().unwrap();
+    assert_eq!(
+        steps.steps[0].capture,
+        [Capture {
+            name: "version".into(),
+            pattern: r"/Version (\S+)/".into()
+        }]
+    );
+    assert_eq!(
+        steps.steps[2].condition,
+        Some(Condition::Unless("15.".into()))
+    );
+    // A value the steps keep is never asked for.
+    assert!(snippet.variables().is_empty(), "{:?}", snippet.variables());
+
+    // Written back and read again the same; over IPC too.
+    let copy = Snippet {
+        name: "Check again".into(),
+        ..snippet.clone()
+    };
+    workspace.save_snippet(None, &copy).unwrap();
+    let reopened = Workspace::open(temp.path()).unwrap();
+    assert!(reopened.problems().is_empty(), "{:?}", reopened.problems());
+    assert_eq!(reopened.snippet("Check again").unwrap(), &copy);
+    let json = serde_json::to_value(&snippet).unwrap();
+    assert_eq!(
+        json["steps"]["steps"][1]["condition"],
+        serde_json::json!({"kind": "if", "pattern": r"/Version 15\./"})
+    );
+    assert_eq!(
+        json["steps"]["steps"][0]["capture"][0]["name"],
+        serde_json::json!("version")
+    );
+    let back: Snippet = serde_json::from_value(json).unwrap();
+    assert_eq!(back, snippet);
+}
+
+#[test]
+fn kept_values_and_conditions_written_badly_are_problems() {
+    let cases = [
+        (
+            "early: {steps: ['echo {{v}}', {send: x, capture: {v: /(y)/}}]}\n",
+            "step 1: {{v}} is kept by step 2 only after this one",
+        ),
+        (
+            "own line: {steps: [{send: 'echo {{v}}', capture: {v: /(y)/}}]}\n",
+            "step 1: {{v}} is kept by step 1 only after this one",
+        ),
+        (
+            "first if: {steps: [{send: a, if: x}]}\n",
+            "no step ran before it",
+        ),
+        (
+            "only none before: {steps: [{send: a, wait: none}, {send: b, if: x}]}\n",
+            "no step before it waits for output",
+        ),
+        (
+            "both: {steps: [a, {send: b, if: x, unless: y}]}\n",
+            "not both",
+        ),
+        (
+            "nothing to keep: {steps: [{send: a, wait: none, capture: {v: x}}, b]}\n",
+            "waits for nothing",
+        ),
+        (
+            "answer kept: {answer: {q: '{{v}}'}, steps: [{send: a, capture: {v: x}}]}\n",
+            "an answer: {{v}} is a value a step keeps",
+        ),
+        (
+            "bad name: {steps: [{send: a, capture: {'{x': y}}]}\n",
+            "cannot be a variable",
+        ),
+        (
+            "bad capture: {steps: [{send: a, capture: [x]}]}\n",
+            "`capture` must map",
+        ),
+        (
+            "bad if: {steps: [a, {send: b, if: /(/}]}\n",
+            "cannot be used",
+        ),
+    ];
+    for (file, expected) in cases {
+        let (_temp, workspace) = workspace_with(file, None);
+        assert!(workspace.snippets().is_empty(), "{file}");
+        let problems = format!("{:?}", workspace.problems());
+        assert!(problems.contains(expected), "{file}: {problems}");
+    }
+    // A pattern is bounded in length.
+    let long = format!("/{}/", "a".repeat(2000));
+    let steps = Steps::new(vec![Step::send("a").capturing("v", long)]);
+    assert!(
+        steps
+            .problem()
+            .unwrap_or_default()
+            .contains("at most 1024 characters"),
+        "{:?}",
+        steps.problem()
+    );
+    // Steps that cannot run are not filled either.
+    assert!(steps.fill(&Variables::new(), None).is_err());
+}
+
+#[test]
+fn the_preview_shows_conditions_and_kept_values_and_the_digest_covers_them() {
+    let shown = |snippets: &str| {
+        let (_temp, workspace) = workspace_with(snippets, None);
+        workspace
+            .plan_snippet_steps("Check", Some(&r1()), &Variables::new())
+            .unwrap()
+    };
+    let checked = shown(KEEP);
+    assert_eq!(
+        checked.preview(),
+        [
+            "1. Send \u{201c}show version\u{201d}, wait for the prompt (up to 30 s); then keep {{version}} from \u{201c}/Version (\\S+)/\u{201d}",
+            "2. Only if the last output showed \u{201c}/Version 15\\./\u{201d}: send \u{201c}dir {{version}}\u{201d}, wait for the prompt (up to 30 s) ({{version}} kept from the device, filled as it runs)",
+            "3. Unless the last output showed \u{201c}15.\u{201d}: send \u{201c}echo old\u{201d}, wait for the prompt (up to 30 s)",
+        ]
+    );
+    // The line as previewed holds the name of the value it will get.
+    assert_eq!(
+        checked.lines(),
+        ["show version", "dir {{version}}", "echo old"]
+    );
+    assert_eq!(shown(KEEP).digest(), checked.digest());
+    // Each condition and each value kept is part of what was shown.
+    for edited in [
+        KEEP.replace(r"if: /Version 15\./", r"if: /Version 16\./"),
+        KEEP.replace("unless: \"15.\"", "if: \"15.\""),
+        KEEP.replace(r"version: /Version (\S+)/", r"version: /Version (\d+)/"),
+        KEEP.replace("      if: /Version 15\\./\n", ""),
+    ] {
+        assert_ne!(shown(&edited).digest(), checked.digest(), "{edited}");
+    }
+    // A host's value written `{{version}}` is not the value kept, though
+    // the line reads the same.
+    let kept = Steps::new(vec![
+        Step::send("show version").capturing("version", "/(x)/"),
+        Step::send("dir {{version}}"),
+    ])
+    .fill(&Variables::new(), None)
+    .unwrap();
+    let typed = Steps::new(vec![
+        Step::send("show version").capturing("version", "/(x)/"),
+        Step::send("dir {{other}}"),
+    ])
+    .fill(&[("other", "{{version}}")].into_iter().collect(), None)
+    .unwrap();
+    assert_eq!(kept.lines(), typed.lines());
+    assert_ne!(kept.digest(), typed.digest());
+}
+
+/// What a run told: the steps that ran and those skipped, by index, and
+/// the values kept.
+fn told_steps(told: &[RunEvent]) -> (Vec<usize>, Vec<usize>, Vec<(String, String)>) {
+    let mut ran = Vec::new();
+    let mut skipped = Vec::new();
+    let mut kept = Vec::new();
+    for event in told {
+        match event {
+            RunEvent::Step { index, .. } => ran.push(*index),
+            RunEvent::Skipped { index, .. } => skipped.push(*index),
+            RunEvent::Kept { name, value, .. } => kept.push((name.clone(), value.clone())),
+            _ => {}
+        }
+    }
+    (ran, skipped, kept)
+}
+
+#[tokio::test]
+async fn a_value_kept_from_the_output_fills_a_later_line() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    let mut events = start(
+        &runs,
+        &manager,
+        id,
+        plan(Steps::new(vec![
+            Step::send("echo Version 15.2.4-M3, RELEASE").capturing("version", r"/Version (\S+),/"),
+            Step::send("echo running {{version}}"),
+        ])),
+    );
+    let (told, end) = ended(&mut events).await;
+    assert_eq!(end, RunEnd::Finished, "{}", shown.text());
+    let (_, _, kept) = told_steps(&told);
+    assert_eq!(kept, [("version".to_string(), "15.2.4-M3".to_string())]);
+    let text = shown.text();
+    assert!(
+        text.contains("r1# echo running 15.2.4-M3\r\nrunning 15.2.4-M3\r\n"),
+        "{text:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_step_runs_if_or_unless_a_pattern_showed_in_the_last_output() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    let mut events = start(
+        &runs,
+        &manager,
+        id,
+        plan(Steps::new(vec![
+            Step::send("echo alpha"),
+            Step::send("echo skipped-if").only_if("beta"),
+            // The last output is still step 1's: a skipped step has none.
+            Step::send("echo ran-unless").unless("beta"),
+            Step::send("echo skipped-unless").unless("ran-unless"),
+            Step::send("echo ran-if").only_if("/(?m)^ran-unless$/"),
+        ])),
+    );
+    let (told, end) = ended(&mut events).await;
+    assert_eq!(end, RunEnd::Finished, "{}", shown.text());
+    let (ran, skipped, _) = told_steps(&told);
+    assert_eq!(ran, [0, 2, 4]);
+    assert_eq!(skipped, [1, 3]);
+    let text = shown.text();
+    assert!(text.contains("\r\nran-unless\r\n"), "{text:?}");
+    assert!(text.contains("\r\nran-if\r\n"), "{text:?}");
+    assert!(!text.contains("skipped"), "{text:?}");
+}
+
+/// The run's end, which says nothing more was sent; and the device never
+/// got `never`.
+async fn ends_with_nothing_more_sent(
+    shown: &Shown,
+    events: &mut mpsc::UnboundedReceiver<RunEvent>,
+    never: &str,
+) -> RunEnd {
+    let (_, end) = ended(events).await;
+    assert!(
+        end.message().ends_with("Nothing more was sent."),
+        "{}",
+        end.message()
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let text = shown.text();
+    assert!(!text.contains(never), "{text:?}");
+    end
+}
+
+#[tokio::test]
+async fn a_kept_value_with_a_line_break_is_refused_and_nothing_more_is_sent() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    // The pattern spans two lines of output: the value would send a line
+    // of its own.
+    let mut events = start(
+        &runs,
+        &manager,
+        id,
+        plan(Steps::new(vec![
+            Step::send("drip 2 0").capturing("lines", "/(?s)(line 1.*line 2)/"),
+            Step::send("echo got {{lines}}"),
+        ])),
+    );
+    let end = ends_with_nothing_more_sent(&shown, &mut events, "echo got").await;
+    assert_eq!(
+        end,
+        RunEnd::Refused {
+            step: 0,
+            line: Some("drip 2 0".into()),
+            reason: "the value kept for {{lines}} holds a line break".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_kept_value_never_turns_a_line_into_a_command_that_takes_a_device_down() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    let checked = plan(Steps::new(vec![
+        Step::send("echo reload").capturing("command", r"/(?m)^(rel\w+)$/"),
+        Step::send("{{command}} in 5"),
+    ]));
+    // As previewed, no line runs a guarded command: nothing to ask.
+    assert!(checked.guarded(&CommandGuard::everywhere()).is_empty());
+    let mut events = start(&runs, &manager, id, checked);
+    let end = ends_with_nothing_more_sent(&shown, &mut events, "# reload in 5").await;
+    let RunEnd::Refused {
+        step: 1, reason, ..
+    } = &end
+    else {
+        panic!("expected a refusal at step 2, got {end:?}");
+    };
+    assert!(reason.contains("can take a device down"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_kept_value_never_drops_the_command_that_was_previewed_and_confirmed() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    // The line previewed runs `reload` (and was confirmed as such); with
+    // the value kept it would be `reload cancel`, which the guard leaves
+    // alone: not the line the user said yes to.
+    let checked = plan(Steps::new(vec![
+        Step::send("echo cancel").capturing("when", r"/(?m)^(can\w+)$/"),
+        Step::send("reload {{when}}"),
+    ]));
+    assert_eq!(checked.guarded(&CommandGuard::everywhere()).len(), 1);
+    let mut events = start(&runs, &manager, id, checked);
+    let end = ends_with_nothing_more_sent(&shown, &mut events, "# reload cancel").await;
+    let RunEnd::Refused {
+        step: 1, reason, ..
+    } = &end
+    else {
+        panic!("expected a refusal at step 2, got {end:?}");
+    };
+    assert_eq!(
+        reason,
+        "with the values kept, \u{201c}reload cancel\u{201d} would no longer run \u{201c}rel[oad]\u{201d}, the command previewed and confirmed"
+    );
+}
+
+#[tokio::test]
+async fn a_value_that_does_not_show_stops_the_run() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    let mut events = start(
+        &runs,
+        &manager,
+        id,
+        plan(Steps::new(vec![
+            Step::send("echo nothing here").capturing("version", r"/Version (\S+)/"),
+            Step::send("echo never {{version}}"),
+        ])),
+    );
+    let end = ends_with_nothing_more_sent(&shown, &mut events, "echo never").await;
+    assert_eq!(
+        end,
+        RunEnd::NotKept {
+            step: 0,
+            line: Some("echo nothing here".into()),
+            name: "version".into(),
+            pattern: r"/Version (\S+)/".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_value_its_skipped_step_did_not_keep_stops_the_run() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    let mut events = start(
+        &runs,
+        &manager,
+        id,
+        plan(Steps::new(vec![
+            Step::send("echo alpha"),
+            Step::send("echo v1")
+                .only_if("beta")
+                .capturing("v", r"/(v\d)/"),
+            Step::send("echo got {{v}}"),
+        ])),
+    );
+    let end = ends_with_nothing_more_sent(&shown, &mut events, "echo got").await;
+    let RunEnd::Refused {
+        step: 2, reason, ..
+    } = &end
+    else {
+        panic!("expected a refusal at step 3, got {end:?}");
+    };
+    assert!(reason.contains("no value was kept for {{v}}"), "{reason}");
+}
+
+#[test]
+fn a_kept_value_is_refused_whole_when_it_could_act_on_the_device() {
+    use enodix_core::session::Encoding;
+    let utf8 = Encoding::Utf8;
+    for fine in [
+        "15.2.4-M3",
+        "Gi0/1",
+        "10.0.0.1",
+        "user@host",
+        "a+b,c=d-e_f:g",
+    ] {
+        assert_eq!(unsafe_value(fine, utf8), None, "{fine:?}");
+    }
+    assert_eq!(unsafe_value(&"x".repeat(MAX_KEPT_CHARS), utf8), None);
+    let refused = |value: &str, encoding| unsafe_value(value, encoding).unwrap_or_default();
+    assert!(refused("a\nb", utf8).contains("line break"));
+    assert!(refused("a\rb", utf8).contains("line break"));
+    // A tab completes a command; ESC and CSI start sequences.
+    for control in ["a\tb", "a\u{1b}[2Jb", "a\u{9b}b", "a\u{7f}"] {
+        assert!(
+            refused(control, utf8).contains("control character"),
+            "{control:?}"
+        );
+    }
+    assert!(refused(&"x".repeat(MAX_KEPT_CHARS + 1), utf8).contains("more than 256"));
+    // Anything that changes what the line does: a new word, a pipe, a
+    // second command, a redirection, a substitution, quoting, the help
+    // key; and anything outside ASCII (separators, format characters,
+    // look-alikes).
+    for c in [
+        ' ', '|', ';', '&', '$', '(', ')', '`', '\'', '"', '\\', '<', '>', '!', '?', '#', '*', '~',
+        '{', '}', '[', ']', '%', '^', '\u{a0}', '\u{2028}', '\u{2029}', '\u{200b}', '\u{202e}',
+        '\u{e9}', '\u{430}',
+    ] {
+        let value = format!("x{c}y");
+        assert!(
+            refused(&value, utf8).contains("which a kept value may not"),
+            "{value:?}: {:?}",
+            unsafe_value(&value, utf8)
+        );
+    }
+    assert!(refused("x | redirect tftp://1.2.3.4/c", utf8).contains("may not"));
+    assert!(refused("$(reboot)", utf8).contains("may not"));
+    // A leading `-` is an option to many commands; inside, it is not.
+    assert!(refused("-oProxyCommand=/tmp/x", utf8).contains("as an option"));
+    assert!(refused("-", utf8).contains("as an option"));
+    assert_eq!(unsafe_value("gi0-1", utf8), None);
+    // A character the session cannot send would go out as `?`.
+    assert!(refused("\u{65e5}", Encoding::Windows1252).contains("U+65E5"));
+    // Outside ASCII it is refused whatever the encoding.
+    assert!(refused("\u{65e5}", utf8).contains("may not"));
+}
+
+// --- Control characters in the lines sent (#342) ---
+
+/// The message of the problem `steps.check()` finds at `field`.
+fn problem_at(steps: &Steps, field: &StepField) -> String {
+    steps
+        .check()
+        .into_iter()
+        .find(|problem| &problem.field == field)
+        .unwrap_or_else(|| panic!("no problem at {field:?}: {:?}", steps.check()))
+        .message
+}
+
+#[test]
+fn a_control_character_in_a_step_s_line_or_an_answer_is_refused_and_named() {
+    let send = StepField::Send { step: 0 };
+    // `show clock`, Ctrl-U, `reload`: the device wipes the line at Ctrl-U
+    // and runs `reload`, which the guard would not see in the text.
+    let wiped = Steps::new(vec![Step::send("show clock\u{15}reload")]);
+    let message = problem_at(&wiped, &send);
+    assert!(
+        message.contains("control character ^U (U+0015)"),
+        "{message}"
+    );
+    assert!(message.contains("never sent"), "{message}");
+    assert_eq!(
+        wiped.problem().unwrap(),
+        format!("step 1: {message}"),
+        "the first problem names the step"
+    );
+    // Backspace and DEL rub out what the guard read; a tab completes a word.
+    for (line, named) in [
+        ("show clock\u{8}\u{8}\u{8}\u{8}\u{8}reload", "^H (U+0008)"),
+        ("show clock\u{7f}", "^? (U+007F)"),
+        ("rel\t in 5", "^I (U+0009)"),
+        ("\u{1b}[2Ashow", "^[ (U+001B)"),
+        ("show\u{200b}clock", "U+200B"),
+    ] {
+        let message = problem_at(&Steps::new(vec![Step::send(line)]), &send);
+        assert!(message.contains(named), "{line:?}: {message}");
+    }
+    // Several, each once.
+    let message = problem_at(&Steps::new(vec![Step::send("a\u{15}b\u{8}c\u{15}")]), &send);
+    assert!(
+        message.contains("control characters ^U (U+0015) ^H (U+0008):"),
+        "{message}"
+    );
+    // An answer is a line sent too.
+    let answer =
+        Steps::new(vec![Step::send("copy run start")]).answering("[confirm]", "y\u{15}reload");
+    let message = problem_at(&answer, &StepField::AnswerSend { index: 0 });
+    assert!(message.contains("^U (U+0015)"), "{message}");
+    assert!(answer.problem().unwrap().starts_with("an answer: "));
+    // A line without one is fine, and so is a tab in a pattern (never sent).
+    assert!(Steps::new(vec![
+        Step::send("show clock").waiting(Wait::For("a\tb".into()))
+    ])
+    .check()
+    .is_empty());
+    // Never filled, never saved, never read from the snippets file.
+    let filled = wiped.fill(&Variables::new(), None).unwrap_err();
+    assert!(filled.to_string().contains("^U (U+0015)"), "{filled}");
+    let (_temp, mut workspace) = workspace_with(
+        "Wiped:\n  steps:\n    - \"show clock\\u0015reload\"\nShow version: show version\n",
+        None,
+    );
+    assert!(workspace.snippet("Wiped").is_none());
+    let problems: Vec<String> = workspace
+        .problems()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("^U (U+0015)")),
+        "{problems:?}"
+    );
+    let error = workspace
+        .save_snippet(None, &Snippet::with_steps("Wiped", wiped))
+        .unwrap_err();
+    assert!(error.to_string().contains("^U (U+0015)"), "{error}");
+}
+
+/// A workspace with the host `r1` whose custom field `x` is `value` (as
+/// YAML), and the snippets `snippets`.
+fn workspace_with_custom(snippets: &str, value: &str) -> (TempDir, Workspace) {
+    let (temp, _) = workspace_with(snippets, None);
+    fs::write(
+        temp.path().join("r1.yaml"),
+        format!("address: 10.0.0.1\ncustom:\n  x: {value}\n"),
+    )
+    .unwrap();
+    let workspace = Workspace::open(temp.path()).unwrap();
+    (temp, workspace)
+}
+
+/// The problem that keeps the steps of `name` from being planned on `r1`.
+fn bad_steps(workspace: &Workspace, name: &str, answers: &Variables) -> String {
+    match workspace.plan_snippet_steps(name, Some(&r1()), answers) {
+        Err(ExpandError::BadSteps { problem, .. }) => problem,
+        other => panic!("expected the steps refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_control_character_in_a_value_filled_in_is_refused_naming_the_variable() {
+    // A host variable that wipes the line: `show clock`, then `reload`.
+    let snippets = "Show: {steps: ['show {{custom.x}}']}\n";
+    let (_temp, workspace) = workspace_with_custom(snippets, "\"clock\\u0015reload\"");
+    let problem = bad_steps(&workspace, "show", &Variables::new());
+    assert!(problem.contains("{{custom.x}}"), "{problem}");
+    assert!(problem.contains("^U (U+0015)"), "{problem}");
+    // Named, never shown (a value may be a secret's).
+    assert!(!problem.contains("reload"), "{problem}");
+    // The same host without it plans.
+    let (_temp, workspace) = workspace_with_custom(snippets, "clock");
+    let plan = workspace
+        .plan_snippet_steps("show", Some(&r1()), &Variables::new())
+        .unwrap();
+    assert_eq!(plan.lines(), ["show clock"]);
+
+    // A value the user typed, for a line and for an answer.
+    let (_temp, workspace) = workspace_with(
+        "Ask: {steps: ['show {{what}}'], answer: {'[confirm]': '{{confirm}}'}}\n",
+        None,
+    );
+    let answers: Variables = [
+        ("what", "clock\u{8}\u{8}\u{8}\u{8}\u{8}reload"),
+        ("confirm", "y"),
+    ]
+    .into_iter()
+    .collect();
+    let problem = bad_steps(&workspace, "ask", &answers);
+    assert!(problem.contains("{{what}}"), "{problem}");
+    assert!(problem.contains("^H (U+0008)"), "{problem}");
+    let answers: Variables = [("what", "clock"), ("confirm", "y\u{15}reload")]
+        .into_iter()
+        .collect();
+    let problem = bad_steps(&workspace, "ask", &answers);
+    assert!(problem.contains("{{confirm}}"), "{problem}");
+    assert!(problem.contains("^U (U+0015)"), "{problem}");
+}
+
+#[test]
+fn a_control_character_from_a_csv_file_is_refused_in_a_step_s_line() {
+    use enodix_core::import::csv::{ColumnTarget, CsvImport, CsvTable, HostField};
+    let (temp, mut workspace) = workspace_with("Show: {steps: ['show {{custom.x}}']}\n", None);
+    let csv = "name,address,x\nr2,10.0.0.2,clock\u{15}reload\n";
+    CsvImport::new(
+        CsvTable::parse(csv.as_bytes()).unwrap(),
+        vec![
+            ColumnTarget::Field {
+                field: HostField::Name,
+            },
+            ColumnTarget::Field {
+                field: HostField::Address,
+            },
+            ColumnTarget::Custom { key: "x".into() },
+        ],
+        "",
+    )
+    .run(&mut workspace, &[])
+    .unwrap();
+    assert!(
+        fs::read_to_string(temp.path().join("r2.yaml"))
+            .unwrap()
+            .contains("x:"),
+        "the value was imported"
+    );
+    let r2 = HostId::new("r2.yaml");
+    let Err(ExpandError::BadSteps { problem, .. }) =
+        workspace.plan_snippet_steps("show", Some(&r2), &Variables::new())
+    else {
+        panic!("expected the steps refused");
+    };
+    assert!(problem.contains("{{custom.x}}"), "{problem}");
+    assert!(problem.contains("^U (U+0015)"), "{problem}");
+}
+
+#[tokio::test]
+async fn the_echo_of_a_line_ending_like_a_prompt_does_not_end_its_wait() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    // `retype` redraws the prompt and its own line, `r1# retype 800 100%`,
+    // ending in `%` as a prompt does, and stays quiet for 800 ms before
+    // the prompt comes back. Taken for the prompt, the next line went
+    // while the device was still busy with this one.
+    let mut events = start(
+        &runs,
+        &manager,
+        id,
+        plan(Steps::new(vec![
+            Step::send("retype 800 100%"),
+            Step::send("echo next"),
+        ])),
+    );
+    let (_, end) = ended(&mut events).await;
+    assert_eq!(end, RunEnd::Finished, "{}", shown.text());
+    let text = shown.text();
+    assert!(
+        text.contains("r1# retype 800 100%\r\nr1# echo next"),
+        "the echo was taken for the prompt: {text:?}"
+    );
 }

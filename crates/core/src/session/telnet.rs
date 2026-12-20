@@ -20,7 +20,10 @@
 //! and Enter (CR) goes out as the telnet end of line, CR LF.
 //!
 //! Telnet has no login of its own: the device asks for a username and
-//! password in its output, and the user answers in the terminal.
+//! password in its output, and the user answers in the terminal, unless the
+//! host's settings have the session answer them from its credential profile
+//! (#131, [`super::login_answer`]). The password it answers is never echoed
+//! by the session, even while it echoes typed input itself.
 //!
 //! Telnet has no keepalives either, so a link that goes silent (a cable
 //! pulled further along, a firewall that dropped the state) is noticed two
@@ -42,6 +45,7 @@
 //!   notices only a link that drops packets (no acknowledgement comes),
 //!   and only while the session is reading.
 
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,12 +54,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, Notify};
 
 use super::anti_idle::AntiIdleTimer;
+use super::login_answer;
 use super::ssh::{self, JumpConnections};
 use super::{
-    tcp, CloseReason, Command, Link, OpenError, SessionState, TelnetTarget, TerminalSize,
-    TerminalType,
+    tcp, tls, CloseReason, Command, EnterSends, HostKeyDecision, LineOptions, Link, LocalEcho,
+    OpenError, SessionEvent, SessionState, TelnetTarget, TerminalSize, TerminalType,
 };
-use crate::known_hosts::KnownHosts;
+use crate::known_hosts::{CertificateFingerprint, KnownHosts};
 
 /// The device's side of the connection: a TCP socket, or a channel the
 /// last jump host forwards.
@@ -119,21 +124,26 @@ const PROBES_UNANSWERED: u32 = 2;
 /// before the session stops asking it.
 const PROBES_BEFORE_ANSWER: u32 = 3;
 
-/// Runs one telnet session over `link` until it ends.
+/// Runs one telnet session over `link` until it ends; `raw`: a raw TCP
+/// session (#133), which carries the bytes as they are, with no
+/// negotiation, no telnet probes and no BREAK.
 pub(super) async fn run(
     target: TelnetTarget,
+    raw: bool,
     known_hosts: KnownHosts,
+    approvals: crate::approvals::Approvals,
     link: &mut Link,
 ) -> CloseReason {
     let (prompter, asker, replies) = link.askers();
     let connected = tokio::select! {
-        connected = connect(&target, &known_hosts, prompter, asker) => connected,
+        connected = connect(&target, &known_hosts, &approvals, prompter, asker) => connected,
         () = link.close_requested(&replies) => return CloseReason::ClosedLocally,
     };
-    let (mut reader, writer, jumps) = match connected {
+    let (mut reader, writer, jumps, address) = match connected {
         Ok(connected) => connected,
         Err(error) => return CloseReason::Failed(error),
     };
+    link.reached(address);
 
     // Input is written by its own task, so reading goes on while the
     // device is slow to take input, and the other way round.
@@ -148,7 +158,7 @@ pub(super) async fn run(
         });
     };
 
-    let mut telnet = Telnet::new(link.size, target.terminal_type);
+    let mut telnet = Telnet::new(link.size, target.terminal_type, target.line, raw);
     send(telnet.opening());
     link.state(SessionState::Connected);
 
@@ -160,7 +170,19 @@ pub(super) async fn run(
     tokio::pin!(silence);
     let mut probes = Probes::default();
     let mut idle = AntiIdleTimer::new(target.anti_idle.as_ref());
+    let mut login = link.login_watch();
+    // What is typed at a password question is never echoed here (#357).
+    let mut secret = (target.line.local_echo != LocalEcho::Off).then(|| {
+        login_answer::SecretQuestion::new(
+            link.login_answers.as_ref().map(|answers| &answers.patterns),
+        )
+    });
     let reason = loop {
+        // Ended once done, and at a lock of the vault (#355).
+        if login.as_ref().is_some_and(|watch| !watch.watching()) || link.login_locked() {
+            login = None;
+        }
+        let login_due = login.as_ref().and_then(login_answer::LoginWatch::deadline);
         tokio::select! {
             // The writer stops early only when writing failed.
             _ = &mut writing => break CloseReason::ConnectionLost,
@@ -177,13 +199,19 @@ pub(super) async fn run(
             () = AntiIdleTimer::tick(&mut idle) => {
                 let plan = &idle.as_ref().expect("a tick came from the timer").plan;
                 match &plan.send {
+                    None if raw => {}
                     None => send(vec![IAC, NOP]),
                     // Typed into the device (never echoed on the terminal):
                     // never into a group member.
-                    Some(bytes) => {
-                        if let Some(input) = link.anti_idle_input(bytes) {
+                    Some(text) => {
+                        if let Some(input) = link.anti_idle_input(text.bytes()) {
+                            // The device may take it as the answer to a
+                            // question the login watch waits on (#131).
+                            if let Some(watch) = &mut login {
+                                watch.interrupted();
+                            }
                             let (bytes, held) = input.into_parts();
-                            let (encoded, _echo) = telnet.input(&bytes);
+                            let (encoded, _echo) = telnet.input(&bytes, false);
                             let _ = to_device.send(Out {
                                 bytes: encoded,
                                 reply: 0,
@@ -193,18 +221,56 @@ pub(super) async fn run(
                     }
                 }
             }
+            () = login_answer::until(login_due), if login_due.is_some() => {
+                // Never an answer after a lock of the vault (#355).
+                if link.login_locked() {
+                    login = None;
+                }
+                let due = login
+                    .as_mut()
+                    .and_then(|watch| watch.due(std::time::Instant::now()));
+                if let Some((answer, answered)) = due {
+                    let bytes = link.login_input(&answer);
+                    let (encoded, echo) = telnet.input(&bytes, false);
+                    let _ = to_device.send(Out {
+                        bytes: encoded,
+                        reply: 0,
+                        held: super::input::Held::default(),
+                    });
+                    // The username shows as if typed; of the password only
+                    // its line end, which keeps what follows off the
+                    // question's line.
+                    let echo: Vec<u8> = if answer.secret {
+                        let echo = zeroize::Zeroizing::new(echo);
+                        echo.iter()
+                            .copied()
+                            .filter(|byte| matches!(byte, b'\r' | b'\n'))
+                            .collect()
+                    } else {
+                        echo
+                    };
+                    if !echo.is_empty() && !link.local_echo(echo) {
+                        break CloseReason::ClosedLocally;
+                    }
+                    link.report(SessionEvent::LoginAnswered(answered));
+                }
+            }
             command = link.command() => match command {
                 Command::Write(input) => {
                     // The user is at work: the wait for anti-idle starts again.
                     AntiIdleTimer::reset(&mut idle);
                     let (bytes, held) = input.into_parts();
-                    let (encoded, echo) = telnet.input(&bytes);
+                    if let Some(watch) = &mut login {
+                        watch.typed(&bytes);
+                    }
+                    let hidden = secret.as_ref().is_some_and(login_answer::SecretQuestion::asked);
+                    let (encoded, echo) = telnet.input(&bytes, hidden);
                     let _ = to_device.send(Out {
                         bytes: encoded,
                         reply: 0,
                         held,
                     });
-                    if !echo.is_empty() && !link.output(echo) {
+                    if !echo.is_empty() && !link.local_echo(echo) {
                         break CloseReason::ClosedLocally;
                     }
                 }
@@ -214,14 +280,18 @@ pub(super) async fn run(
                     }
                 }
                 // After the input written before it, as on a serial line.
-                Command::Break => send(vec![IAC, BRK]),
+                Command::Break if !raw => send(vec![IAC, BRK]),
+                Command::Break => {}
                 // Nothing asks for these over telnet.
                 Command::Answer(_)
                 | Command::HostKey(_)
                 | Command::AgentForwarding(_)
+                | Command::RemoteForward(_)
                 | Command::OpenChannel { .. }
                 | Command::Transfer { .. }
-                | Command::CancelTransfer => {}
+                | Command::CancelTransfer
+                | Command::AnswerTransfer { .. }
+                | Command::RefuseZmodem => {}
                 Command::Close => break CloseReason::ClosedLocally,
             },
             // Output is read only while the consumer is less than a window
@@ -244,6 +314,14 @@ pub(super) async fn run(
                             bytes: answers,
                             held: super::input::Held::default(),
                         });
+                    }
+                    if let Some(watch) = &mut login {
+                        if !data.is_empty() {
+                            watch.output(&data, std::time::Instant::now());
+                        }
+                    }
+                    if let Some(secret) = &mut secret {
+                        secret.output(&data);
                     }
                     if !data.is_empty() && !link.output(data) {
                         break CloseReason::ClosedLocally;
@@ -268,27 +346,137 @@ pub(super) async fn run(
 
 /// Opens the connection to the device: directly, or through the jump hosts
 /// (whose host keys and logins are checked and asked as for SSH), the last
-/// of which opens it. The jump connections are kept while it is in use.
+/// of which opens it; over TLS if the target says so ([`tls`]). The jump
+/// connections are kept while it is in use. Also the address the device's
+/// socket is connected to, when this computer connects straight to it
+/// (#352).
 async fn connect(
     target: &TelnetTarget,
     known_hosts: &KnownHosts,
+    approvals: &crate::approvals::Approvals,
     prompter: super::Prompter,
     asker: super::HostKeyAsker,
-) -> Result<(Reader, Writer, Option<JumpConnections>), OpenError> {
-    if target.jump_hosts.is_empty() {
-        let socket = tcp::connect(&target.host, target.port, target.connect_timeout).await?;
-        // Keystrokes go out at once: `tcp::connect` turned Nagle off.
-        // For a link that drops packets, if the probe cannot be used.
-        let _ = tcp::keep_alive(&socket, target.connect_timeout);
-        let (reader, writer) = socket.into_split();
-        return Ok((Box::new(reader), Box::new(writer), None));
+) -> Result<(Reader, Writer, Option<JumpConnections>, Option<IpAddr>), OpenError> {
+    let asker = Arc::new(tokio::sync::Mutex::new(asker));
+    let jumps = if target.jump_hosts.is_empty() {
+        None
+    } else {
+        Some(
+            ssh::open_jump_chain(
+                &target.jump_hosts,
+                target.proxy.as_ref(),
+                known_hosts,
+                &asker,
+                prompter,
+            )
+            .await?,
+        )
+    };
+    let Some(options) = &target.tls else {
+        let (stream, address) = open(target, jumps.as_ref(), &asker).await?;
+        let (reader, writer) = tokio::io::split(stream);
+        return Ok((Box::new(reader), Box::new(writer), jumps, address));
+    };
+    let trust = tls::Trust::of(
+        options,
+        known_hosts,
+        approvals,
+        &target.host,
+        target.port,
+        &asker,
+    )
+    .await?;
+    let (stream, address) = open(target, jumps.as_ref(), &asker).await?;
+    let question = match tls::handshake(
+        stream,
+        &target.host,
+        target.port,
+        &trust,
+        None,
+        target.connect_timeout,
+    )
+    .await
+    {
+        Ok(stream) => return Ok(split(stream, jumps, address)),
+        Err(tls::Failure::Failed(error)) => return Err(error),
+        Err(tls::Failure::Untrusted(question)) => question,
+    };
+    // A certificate no trusted authority vouches for: the user's to trust.
+    let presented = CertificateFingerprint::parse(&question.key.fingerprint)
+        .ok_or_else(|| OpenError::Tls("the certificate's fingerprint cannot be read".into()))?;
+    let decision = asker.lock().await.ask(*question).await;
+    match decision {
+        Some(HostKeyDecision::TrustAndRemember) => known_hosts
+            .remember_certificate(&target.host, target.port, &presented)
+            .map_err(|error| OpenError::KnownHosts(error.to_string()))?,
+        Some(HostKeyDecision::TrustOnce) => {}
+        Some(HostKeyDecision::Cancel) | None => return Err(OpenError::CertificateNotTrusted),
     }
-    let jumps = ssh::open_jump_chain(&target.jump_hosts, known_hosts, asker, prompter).await?;
+    // The refused handshake ended that connection: a new one, accepting
+    // exactly the certificate the user saw.
+    let (stream, address) = open(target, jumps.as_ref(), &asker).await?;
+    match tls::handshake(
+        stream,
+        &target.host,
+        target.port,
+        &trust,
+        Some(&presented),
+        target.connect_timeout,
+    )
+    .await
+    {
+        Ok(stream) => Ok(split(stream, jumps, address)),
+        Err(tls::Failure::Failed(error)) => Err(error),
+        Err(tls::Failure::Untrusted(again)) => Err(OpenError::Tls(format!(
+            "the device presented another certificate ({}) when connected again than the one \
+             trusted ({presented}); the connection was refused",
+            again.key.fingerprint
+        ))),
+    }
+}
+
+/// The TLS connection's two halves, with the jump connections it uses and
+/// the device's address.
+fn split(
+    stream: tls::TlsStream,
+    jumps: Option<JumpConnections>,
+    address: Option<IpAddr>,
+) -> (Reader, Writer, Option<JumpConnections>, Option<IpAddr>) {
+    let (reader, writer) = tokio::io::split(stream);
+    (Box::new(reader), Box::new(writer), jumps, address)
+}
+
+/// A byte stream to the device: a TCP connection (through the proxy, if
+/// any), a proxy command's (asked about through `asker`), or the channel
+/// the last of `jumps` opens to it; with the address its socket is
+/// connected to when that goes straight to the device (#352).
+async fn open(
+    target: &TelnetTarget,
+    jumps: Option<&JumpConnections>,
+    asker: &tls::SharedAsker,
+) -> Result<(tls::BoxedStream, Option<IpAddr>), OpenError> {
+    let Some(jumps) = jumps else {
+        let carried = super::proxy::open(
+            target.proxy.as_ref(),
+            &target.host,
+            target.port,
+            None,
+            target.connect_timeout,
+            Some(asker),
+        )
+        .await?;
+        if let super::proxy::Carried::Tcp(socket) = &carried {
+            // Keystrokes go out at once: `tcp::connect` turned Nagle off.
+            // For a link that drops packets, if the probe cannot be used.
+            let _ = tcp::keep_alive(socket, target.connect_timeout);
+        }
+        let address = carried.device_address(target.proxy.as_ref());
+        return Ok((carried.boxed(), address));
+    };
     let channel = jumps
         .forward(&target.host, target.port, target.connect_timeout)
         .await?;
-    let (reader, writer) = tokio::io::split(channel.into_stream());
-    Ok((Box::new(reader), Box::new(writer), Some(jumps)))
+    Ok((Box::new(channel.into_stream()), None))
 }
 
 /// How long the end of a forwarded channel waits for a jump connection to
@@ -426,6 +614,8 @@ async fn write_out(
     replies: Arc<PendingReplies>,
 ) -> std::io::Result<()> {
     while let Some(Out { bytes, reply, held }) = queued.recv().await {
+        // Wiped once written (or dropped): it may be a login answer (#131).
+        let bytes = zeroize::Zeroizing::new(bytes);
         if !bytes.is_empty() {
             writer.write_all(&bytes).await?;
         }
@@ -496,10 +686,14 @@ struct Telnet {
     /// telnet, so a probe is a telnet command to it, not bytes for a
     /// console.
     speaks_telnet: bool,
+    /// What Enter sends and whether input is echoed (#133).
+    line: LineOptions,
+    /// A raw TCP connection (#133): no telnet at all.
+    raw: bool,
 }
 
 impl Telnet {
-    fn new(size: TerminalSize, term: TerminalType) -> Self {
+    fn new(size: TerminalSize, term: TerminalType, line: LineOptions, raw: bool) -> Self {
         Self {
             parse: Parse::Data,
             sub: Vec::new(),
@@ -514,6 +708,8 @@ impl Telnet {
             after_carriage_return: false,
             refused: [[0; 256]; 2],
             speaks_telnet: false,
+            line,
+            raw,
         }
     }
 
@@ -521,6 +717,9 @@ impl Telnet {
     /// window size and the terminal type, and to suppress go-ahead (as
     /// telnet clients do, for devices that wait to be offered these).
     fn opening(&mut self) -> Vec<u8> {
+        if self.raw {
+            return Vec::new();
+        }
         self.window_size = Agreement::Asked;
         self.terminal_type = Agreement::Asked;
         self.device_suppress_go_ahead = Agreement::Asked;
@@ -541,6 +740,10 @@ impl Telnet {
     /// answers the commands.
     fn receive(&mut self, bytes: &[u8]) -> Received {
         let mut received = Received::default();
+        if self.raw {
+            received.data.extend_from_slice(bytes);
+            return received;
+        }
         for &byte in bytes {
             self.receive_byte(byte, &mut received);
         }
@@ -705,39 +908,53 @@ impl Telnet {
     }
 
     /// Typed input: the bytes to send the device, and what to echo to the
-    /// terminal while the device does not echo itself.
-    fn input(&mut self, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    /// terminal while the device does not echo itself. `hidden`: typed at a
+    /// password question (#357), so only line ends are echoed.
+    fn input(&mut self, bytes: &[u8], hidden: bool) -> (Vec<u8>, Vec<u8>) {
         let mut encoded = Vec::with_capacity(bytes.len() + 2);
         let mut echo = Vec::new();
-        let local_echo = self.device_echo != Agreement::On;
+        let local_echo = match self.line.local_echo {
+            LocalEcho::On => true,
+            LocalEcho::Off => false,
+            // A raw port does not negotiate: its device echoes (a console
+            // does), so only `on` makes the session do it.
+            LocalEcho::Auto => !self.raw && self.device_echo != Agreement::On,
+        };
         for &byte in bytes {
             let after_carriage_return = std::mem::take(&mut self.after_carriage_return);
             match byte {
-                b'\n' if after_carriage_return => {}
+                // A raw session passes every byte but what Enter sends.
+                b'\n' if after_carriage_return && !self.raw => {}
                 b'\r' => {
-                    encoded.extend_from_slice(b"\r\n");
+                    match self.line.enter_sends {
+                        EnterSends::Crlf => encoded.extend_from_slice(b"\r\n"),
+                        // RFC 854: a bare CR is CR NUL; telnet here never
+                        // negotiates binary mode.
+                        EnterSends::Cr if self.raw => encoded.push(b'\r'),
+                        EnterSends::Cr => encoded.extend_from_slice(b"\r\0"),
+                    }
                     self.after_carriage_return = true;
                     self.in_escape = Escape::None;
                     if local_echo {
                         echo.extend_from_slice(b"\r\n");
                     }
                 }
-                IAC => {
+                IAC if !self.raw => {
                     encoded.extend_from_slice(&[IAC, IAC]);
-                    if local_echo {
+                    if local_echo && !hidden {
                         echo.push(byte);
                     }
                 }
                 // Backspace and delete rub the last character out.
                 0x08 | 0x7f => {
                     encoded.push(byte);
-                    if local_echo {
+                    if local_echo && !hidden {
                         echo.extend_from_slice(b"\x08 \x08");
                     }
                 }
                 _ => {
                     encoded.push(byte);
-                    if local_echo && self.echoes(byte) {
+                    if local_echo && self.echoes(byte) && !hidden {
                         echo.push(byte);
                     }
                 }

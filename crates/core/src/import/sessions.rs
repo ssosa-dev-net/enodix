@@ -68,6 +68,12 @@ pub struct Session {
     /// What owns `existing`, for the reason another session that lands on
     /// that host is refused (`NetBox device 1`); its row when not set.
     pub owner: Option<String>,
+    /// For a sync from another system (#360): the key of the host file that
+    /// records what the sync wrote, so that what the system no longer gives
+    /// is cleared next time.
+    pub sync: Option<super::SyncMark>,
+    /// `existing` takes the session's name (a rename the sync follows).
+    pub rename: bool,
 }
 
 /// An import that cannot run.
@@ -372,6 +378,8 @@ impl SessionImport {
             settings: session.settings.clone(),
             tags: session.tags.clone(),
             custom: session.custom.clone(),
+            sync: session.sync.clone(),
+            rename: false,
         };
         if let Some(id) = session
             .existing
@@ -387,6 +395,7 @@ impl SessionImport {
                 .rsplit_once('/')
                 .map_or("", |(folder, _)| folder);
             imported.folder = folder.to_string();
+            imported.rename = session.rename;
             let key = format!("{}/{}", names::folded(folder), names::folded(&name));
             if let Some(first) = planned.get(&key) {
                 return fail(format!(

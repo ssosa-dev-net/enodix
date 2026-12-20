@@ -27,7 +27,12 @@
     | "commandTimeout"
     | "checksumCommand"
     | "checksumAlgorithm"
-    | "fileFolder";
+    | "fileFolder"
+    | "guardedCommands"
+    | "usernamePrompt"
+    | "passwordPrompt"
+    | "logoutCommand"
+    | "secretPatterns";
   const FIELDS: readonly {
     key: Field;
     id: string;
@@ -124,6 +129,46 @@
       placeholder: "optional, e.g. flash: or /mnt/flash",
       note: "Where files belong on the device, with the path written as the device writes it (flash:, /mnt/flash).",
     },
+    {
+      key: "guardedCommands",
+      id: "guarded-commands",
+      label: "Guarded commands",
+      mono: true,
+      placeholder: "optional, e.g. sys[tem] res[et], clear all",
+      note: "Commands that ask before a paste, a snippet or the command window sends them, on top of those the app always guards (reload, write erase and the like), which cannot be removed. Separate them with commas; the part in brackets may be left out.",
+    },
+    {
+      key: "usernamePrompt",
+      id: "username-prompt",
+      label: "Username question",
+      mono: true,
+      placeholder: "optional, default (user ?name|login|user)\\s*:",
+      note: "The whole last line of a telnet or serial login asking for the username, answered from the credential profile when the host's settings say so.",
+    },
+    {
+      key: "passwordPrompt",
+      id: "password-prompt",
+      label: "Password question",
+      mono: true,
+      placeholder: "optional, default password\\s*:",
+      note: "The same for the password question. A line with more after it is never taken for it.",
+    },
+    {
+      key: "logoutCommand",
+      id: "logout-command",
+      label: "Logout command",
+      mono: true,
+      placeholder: "optional, built in: exit on ios, eos and nxos",
+      note: "Sent at the end of a job on a host reached on a serial console: closing the port does not log out of the console. Left blank, the built-in platforms ios, eos and nxos use exit (to clear it, write logout_command: '' in the platforms file); with none, the job says it left the console logged in.",
+    },
+    {
+      key: "secretPatterns",
+      id: "secret-patterns",
+      label: "Secret patterns",
+      mono: true,
+      placeholder: "optional, e.g. auth-token (\\S+)",
+      note: "More secrets to mask when a configuration leaves the app masked (the git store, a masked copy): on every line, the text of the first group in brackets, or the whole match, becomes <masked>. Only adds to the built-in rules.",
+    },
   ];
 
   /** A definition as the form edits it: every value as text. */
@@ -166,6 +211,14 @@
         checksumCommand: definition.checksumCommand ?? "",
         checksumAlgorithm: definition.checksumAlgorithm ?? "",
         fileFolder: definition.fileFolder ?? "",
+        guardedCommands: (definition.guardedCommands ?? "")
+          .split(/\r?\n/)
+          .filter((line) => line.trim() !== "")
+          .join(", "),
+        usernamePrompt: definition.usernamePrompt ?? "",
+        passwordPrompt: definition.passwordPrompt ?? "",
+        logoutCommand: definition.logoutCommand ?? "",
+        secretPatterns: definition.secretPatterns ?? "",
       },
     };
   }
@@ -191,6 +244,11 @@
       checksumCommand: value(form.values.checksumCommand),
       checksumAlgorithm: value(form.values.checksumAlgorithm),
       fileFolder: value(form.values.fileFolder),
+      guardedCommands: value(form.values.guardedCommands),
+      usernamePrompt: value(form.values.usernamePrompt),
+      passwordPrompt: value(form.values.passwordPrompt),
+      logoutCommand: value(form.values.logoutCommand),
+      secretPatterns: value(form.values.secretPatterns),
     };
   }
 
@@ -241,6 +299,7 @@
         checksumCommand: null,
         checksumAlgorithm: null,
         fileFolder: null,
+        guardedCommands: null,
       }),
     };
   }

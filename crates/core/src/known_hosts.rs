@@ -34,6 +34,16 @@
 //! than [`LOCK_WAIT`]: a copy that hangs while it holds the lock makes the
 //! save or read fail with an error, rather than stalling every session of
 //! this copy.
+//!
+//! The TLS certificates trusted for telnet over TLS (#133) are kept beside
+//! it, in a file of their own ([`certificates`]).
+
+mod certificates;
+
+pub use certificates::{
+    entry_name as certificate_entry_name, CertificateFingerprint,
+    FILE_NAME as CERTIFICATES_FILE_NAME,
+};
 
 use std::fs;
 use std::io;
@@ -102,11 +112,31 @@ pub enum KnownHostsError {
 #[derive(Clone)]
 pub struct KnownHosts {
     store: Arc<Mutex<Store>>,
+    /// The trusted TLS certificates (#133), in their own file.
+    certificates: Arc<Mutex<certificates::Store>>,
 }
 
 enum Store {
     File { file: PathBuf, lock_wait: Duration },
     Memory(Vec<Line>),
+}
+
+/// Why a key cannot be remembered for `host`, if it cannot: a name the
+/// file would read as more than one plain host (a comma separates hosts,
+/// whitespace ends the field, a wildcard or `!` matches others, a leading
+/// `#`, `@` or `|` is a comment, a marker or a hashed name). Trusting a key
+/// for `core1,x` would trust it for `core1` too, and a shared workspace can
+/// name a host so. Brackets too: `[a]:2222` at port 22 would be written as
+/// the entry of `a` at port 2222. (A colon alone is harmless, and IPv6
+/// addresses need it.) A host key question for such a host offers only
+/// "Trust once" ([`crate::session::HostKeyQuestion::cannot_remember`]).
+pub fn not_rememberable(host: &str) -> Option<String> {
+    (host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || ",*?![]".contains(c))
+        || host.starts_with(['#', '@', '|']))
+    .then(|| format!("{host:?} is not a host name or address that can be remembered"))
 }
 
 impl KnownHosts {
@@ -119,20 +149,27 @@ impl KnownHosts {
     /// As [`KnownHosts::in_data_folder`], waiting at most `lock_wait`
     /// rather than [`LOCK_WAIT`] for the lock of another copy's save.
     pub fn in_data_folder_with_lock_wait(data_folder: &Path, lock_wait: Duration) -> Self {
-        Self::with(Store::File {
-            file: data_folder.join(FILE_NAME),
-            lock_wait,
-        })
+        Self::with(
+            Store::File {
+                file: data_folder.join(FILE_NAME),
+                lock_wait,
+            },
+            certificates::Store::in_folder(data_folder, lock_wait),
+        )
     }
 
     /// Keys kept only as long as this value (and its clones) lives.
     pub fn in_memory() -> Self {
-        Self::with(Store::Memory(Vec::new()))
+        Self::with(
+            Store::Memory(Vec::new()),
+            certificates::Store::Memory(Vec::new()),
+        )
     }
 
-    fn with(store: Store) -> Self {
+    fn with(store: Store, certificates: certificates::Store) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
+            certificates: Arc::new(Mutex::new(certificates)),
         }
     }
 
@@ -282,25 +319,11 @@ impl KnownHosts {
     }
 
     /// Trusts `key` for `host` at `port` from now on, replacing any key
-    /// stored for them.
+    /// stored for them. Refused for a host [`not_rememberable`] names.
     pub fn remember(&self, host: &str, port: u16, key: &PublicKey) -> Result<(), KnownHostsError> {
         let mut store = self.lock();
-        // A name the file would read as more than one plain host (a comma
-        // separates hosts, whitespace ends the field, a wildcard or `!`
-        // matches others, a leading `#`, `@` or `|` is a comment, a marker
-        // or a hashed name): trusting a key for `core1,x` would trust it
-        // for `core1` too. A shared workspace can name a host so. Brackets
-        // too: `[a]:2222` at port 22 would be written as the entry of `a` at
-        // port 2222. (A colon alone is harmless, and IPv6 addresses need it.)
-        if host.is_empty()
-            || host
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || ",*?![]".contains(c))
-            || host.starts_with(['#', '@', '|'])
-        {
-            return Err(store.write_error(format!(
-                "{host:?} is not a host name or address that can be remembered"
-            )));
+        if let Some(reason) = not_rememberable(host) {
+            return Err(store.write_error(reason));
         }
         // Held from reading the file to putting the new one in place.
         let _saving = store.lock_for_saving()?;
@@ -494,9 +517,9 @@ impl SaveLock {
     /// none.
     fn take(file: &Path, lock_wait: Duration) -> io::Result<Self> {
         if let Some(folder) = file.parent() {
-            fs::create_dir_all(folder)?;
+            crate::private::make_folders(folder)?;
         }
-        let lock = fs::OpenOptions::new()
+        let lock = crate::private::new_file(&mut fs::OpenOptions::new())
             .read(true)
             .write(true)
             .create(true)
@@ -582,15 +605,16 @@ fn lock_file(file: &Path) -> PathBuf {
 
 /// Writes `text` to a temporary file beside `file`, then puts it in place,
 /// so that a crash never leaves half a file. Creates the folder if needed.
+/// The file is only the user's (0600 on Unix, #97).
 pub(crate) fn write_atomically(file: &Path, text: &str) -> io::Result<()> {
     if let Some(folder) = file.parent() {
-        fs::create_dir_all(folder)?;
+        crate::private::make_folders(folder)?;
     }
     // Named per process; the save lock keeps two saves from sharing it.
     let mut temporary = file.as_os_str().to_owned();
     temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
-    fs::write(&temporary, text)?;
+    crate::private::write(&temporary, text)?;
     fs::rename(&temporary, file)
 }
 

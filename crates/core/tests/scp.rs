@@ -462,3 +462,71 @@ async fn listing_stat_rename_and_delete_are_refused_on_scp_as_transfer_only() {
         assert!(refused.to_string().contains("transfer only"), "{refused}");
     }
 }
+
+/// A fetch the device answers with `preamble` before the header fails as
+/// unreadable, saying `why`; the next fetch from the same device, answered
+/// as SCP is, goes through (#347).
+async fn a_hostile_answer_fails_one_fetch(preamble: Vec<u8>, why: &str) {
+    let (server, folder) = scp_server().await;
+    fs::write(folder.path().join("a.cfg"), b"hostname a\n").unwrap();
+    server.scp_fetch_preamble(Some(preamble));
+
+    let connection = connected(server.target()).await;
+    match fetch(&connection, "/a.cfg").await {
+        Err(ScpError::Unreadable(said)) => assert!(said.contains(why), "{said}"),
+        other => panic!("expected an unreadable answer, got {other:?}"),
+    }
+
+    server.scp_fetch_preamble(None);
+    assert_eq!(fetch(&connection, "/a.cfg").await.unwrap(), b"hostname a\n");
+}
+
+#[tokio::test]
+async fn a_header_with_no_line_break_fails_the_fetch_instead_of_growing() {
+    let mut header = b"C0644 ".to_vec();
+    header.extend(std::iter::repeat_n(b'9', 200_000));
+    a_hostile_answer_fails_one_fetch(header, "longer than 8192 bytes").await;
+}
+
+#[tokio::test]
+async fn a_time_line_with_no_line_break_fails_the_fetch() {
+    let mut times = b"T".to_vec();
+    times.extend(std::iter::repeat_n(b'1', 200_000));
+    a_hostile_answer_fails_one_fetch(times, "longer than 8192 bytes").await;
+}
+
+#[tokio::test]
+async fn a_long_line_with_its_line_break_is_refused_too() {
+    let mut header = b"C0644 11 ".to_vec();
+    header.extend(std::iter::repeat_n(b'n', 9000));
+    header.push(b'\n');
+    a_hostile_answer_fails_one_fetch(header, "longer than 8192 bytes").await;
+}
+
+#[tokio::test]
+async fn a_thousand_time_lines_fail_the_fetch_at_the_second() {
+    let times = b"T1 0 1 0\n".repeat(1000);
+    a_hostile_answer_fails_one_fetch(times, "second time line").await;
+}
+
+#[tokio::test]
+async fn an_error_text_with_no_line_break_fails_unread() {
+    let mut error = vec![1u8];
+    error.extend(std::iter::repeat_n(b'x', 200_000));
+    a_hostile_answer_fails_one_fetch(error, "longer than 8192 bytes").await;
+}
+
+#[tokio::test]
+async fn a_flood_on_stderr_is_cut_in_the_reason() {
+    let (server, folder) = scp_server().await;
+    fs::write(folder.path().join("a.cfg"), b"hostname a\n").unwrap();
+    server.scp_stderr_flood(Some(1024 * 1024));
+    let connection = connected(server.target()).await;
+
+    let (message, _) = refusal(fetch(&connection, "/a.cfg").await.unwrap_err());
+    assert!(message.starts_with("eeee"), "{}", &message[..40]);
+    assert!(message.len() < 8 * 1024, "{} bytes kept", message.len());
+
+    server.scp_stderr_flood(None);
+    assert_eq!(fetch(&connection, "/a.cfg").await.unwrap(), b"hostname a\n");
+}
