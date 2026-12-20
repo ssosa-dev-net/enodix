@@ -106,6 +106,7 @@ fn what_it_refuses_before_asking_anything() {
         &["session", "list"][..],
         &["session", "ask", "r1"][..],
         &["session", "send", "1", "show version"][..],
+        &["session", "send", "1"][..],
         &["session", "read", "1"][..],
         &["session", "expect", "1", "#"][..],
     ] {

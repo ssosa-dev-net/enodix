@@ -107,6 +107,8 @@ fn send(args: &[String]) -> Result<(), Failure> {
         [_, _, extra, ..] => return Err(Failure::Usage(format!("unexpected argument {extra:?}"))),
     };
     let session = session_id(session)?;
+    // Refused outside a job before anything is read.
+    let sessions = connect()?;
     let text = match text {
         Some(text) => text,
         None => {
@@ -125,7 +127,7 @@ fn send(args: &[String]) -> Result<(), Failure> {
             text
         }
     };
-    let sent = connect()?.send(session, &text, enter).map_err(refused)?;
+    let sent = sessions.send(session, &text, enter).map_err(refused)?;
     print_json(&json!({"format": 1, "lines": sent.lines}))
 }
 
