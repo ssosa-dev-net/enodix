@@ -57,9 +57,11 @@
 //! cannot tell a command from its arguments as it is typed. A line pasted
 //! with no line break (it runs nothing until Enter is typed), and a command
 //! split over two pastes. Abbreviations shorter than the shortest form
-//! given. The platforms' own shortest forms come from vendor documentation
-//! (each one's source is noted beside it in `platform.rs`); none has been
-//! tried on a device yet (#354), and [`EVERYWHERE`] keeps longer forms, as
+//! given. The platforms' own shortest forms come from the lab's devices
+//! for EOS, FRR, Junos and SR Linux, and from vendor documentation for IOS
+//! and NX-OS (each list's source is noted beside it in `platform.rs`,
+//! #354); another release or model may take shorter ones. [`EVERYWHERE`]
+//! keeps longer forms, as
 //! it guards Linux shells too, so a device may accept a shorter form on a
 //! host with no platform. A line edited with keys that move
 //! the cursor and then text typed in the middle (a line with control
@@ -584,7 +586,7 @@ fn left_alone(words: &[&str], piped: bool) -> bool {
             .any(|pair| pair[1] == "soft" && pair[0] != "vrf")
     };
     (piped && takes("form[at]", first))
-        || (takes("cle[ar]", first) && soft_reset())
+        || (takes("c[lear]", first) && soft_reset())
         || NOT_GUARDED.iter().any(|command| {
             GuardedCommand::parse(command, GuardSource::Everywhere)
                 .is_ok_and(|command| command.matches(words))
