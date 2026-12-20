@@ -19,6 +19,9 @@ export type ForwardStatus = {
    * absent for the others.
    */
   connections?: number;
+  /** The user's own forward, kept on this computer rather than in the
+   * workspace (#126). */
+  own?: boolean;
 } & (
   | { state: "listening"; address: string; port: number }
   | { state: "failed"; reason: string }

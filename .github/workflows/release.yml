@@ -14,11 +14,18 @@
 #   installer in winget).
 # - Beside the packages it publishes CycloneDX bills of materials (the Rust
 #   tree of the app and of enodix-cli for each platform, and the npm tree),
-#   and, from a tag, GitHub attests where each published file was built
+#   and, from a tag push, GitHub attests where each published file was built
 #   (build provenance, `gh attestation verify`; docs/guide/install.md) (#175).
-# - Run by hand (Actions, Release, Run workflow), it builds the same files
-#   and keeps them as the run's artifacts. It never publishes and attests
-#   nothing: only a tag does, so what is published is always a tagged commit.
+# - Run by hand (Actions, Release, Run workflow), on main or on a tag alike,
+#   it builds the same files and keeps them as the run's artifacts. It never
+#   publishes and attests nothing: only a tag push does (`push` event and a
+#   tag ref, checked by the attest and publish jobs and the gate's mode), so
+#   what is published is always the build the tag push made.
+# - No job here restores or saves a cache (Rust's target/, npm's): the
+#   builds that hold the updater key or make the published files start
+#   from a clean runner, so nothing a run on main left can reach a release.
+#   A release takes longer for it (docs/dev/releasing.md). CI keeps its
+#   caches (ci.yml).
 #
 # The updater key never leaves GitHub's secrets: TAURI_SIGNING_PRIVATE_KEY
 # (the key file's contents) and TAURI_SIGNING_PRIVATE_KEY_PASSWORD, kept in
@@ -90,7 +97,7 @@ jobs:
       - name: CI green and no changelog fragment left
         env:
           GH_TOKEN: ${{ github.token }}
-          MODE: ${{ github.ref_type == 'tag' && 'tag' || 'dry-run' }}
+          MODE: ${{ github.event_name == 'push' && github.ref_type == 'tag' && 'tag' || 'dry-run' }}
         run: scripts/release-gate.sh "$GITHUB_SHA" "$MODE"
 
   windows:
@@ -126,10 +133,6 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-          cache: npm
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: release-${{ matrix.arch }}
       - run: npm ci
       - name: Build, then sign the installer for the updater
         run: npm run release
@@ -178,10 +181,6 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-          cache: npm
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: release-${{ matrix.arch }}
       - run: npm ci
       - name: Build the Linux packages
         run: npm run release
@@ -203,12 +202,6 @@ jobs:
     needs: [version, gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      # cargo-cyclonedx, pinned: `cargo install --locked` builds this version
-      # with its own Cargo.lock, and cargo checks each crate it downloads
-      # against the checksum in the crates.io index. Not cached, so a
-      # release never runs a binary an earlier run left.
-      CARGO_CYCLONEDX_VERSION: 0.5.10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -221,8 +214,16 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-      - name: Install cargo-cyclonedx
-        run: cargo install cargo-cyclonedx --locked --version "$CARGO_CYCLONEDX_VERSION"
+      # cargo-cyclonedx, pinned: install-action downloads the project's own
+      # release binary of this version and checks its SHA-256 against the
+      # digest in the action's manifest (pinned with the action's commit);
+      # `fallback: none` refuses rather than build or fetch it unchecked.
+      # Not cached, so a release never runs a binary an earlier run left.
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-cyclonedx@0.5.10
+          checksum: true
+          fallback: none
       - name: Write the bills of materials
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -315,13 +316,14 @@ jobs:
   # and the bills of materials included): a signed statement, kept by
   # GitHub, that this workflow built the file from the tagged commit.
   # `gh attestation verify <file> --repo <owner>/<repo>` checks it
-  # (docs/guide/install.md). Only from a tag: a run by hand publishes
-  # nothing, so it attests nothing. The only job with id-token and
-  # attestations: it checks out nothing and holds no other permission.
+  # (docs/guide/install.md). Only from a tag push: a run by hand, even on
+  # a tag ref, rebuilds files that differ from the published ones and
+  # publishes nothing, so it attests nothing. The only job with id-token
+  # and attestations: it checks out nothing and holds no other permission.
   attest:
     name: Attest the files
     needs: [collect]
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       id-token: write
@@ -338,8 +340,8 @@ jobs:
   publish:
     name: Publish
     needs: [version, collect, attest]
-    # Only a tag publishes.
-    if: github.ref_type == 'tag'
+    # Only a tag push publishes; a run by hand on a tag ref does not.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     # The only job that may write: it creates the release, as a pre-release.
     permissions:
@@ -353,6 +355,16 @@ jobs:
         with:
           name: release
           path: dist
+      # Every file SHA256SUMS.txt names is there with that digest, and
+      # nothing else is: a file changed or lost between the attest job and
+      # this one, or added, publishes nothing.
+      - name: Check the files against SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum --check --strict SHA256SUMS.txt
+          listed=$(sed 's/^[0-9a-f]\{64\} [ *]//' SHA256SUMS.txt | sort)
+          present=$(ls -A | grep -vxF SHA256SUMS.txt | sort)
+          test "$listed" = "$present" || { echo "dist and SHA256SUMS.txt list different files"; diff <(echo "$listed") <(echo "$present"); exit 1; }
       - name: Release notes
         env:
           VERSION: ${{ needs.version.outputs.version }}

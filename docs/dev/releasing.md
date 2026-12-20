@@ -210,6 +210,20 @@ A plan that fits, which needs a change to the app (a ticket of its own):
    release then carries a new standby key, and the old release key is
    dropped from the app.
 
+What the standby key does and does not cover:
+
+- **Lost release key.** This is where it helps: copies built after step 2
+  move to the standby key with an ordinary update, and no one has to
+  install a release by hand.
+- **Leaked release key.** It gives a way to ship the release that drops
+  the leaked key, but it does not stop that key working until then: an
+  installed copy keeps trusting the leaked key, so anyone holding it who
+  can serve a manifest can still push a signed update, until the copy
+  installs a release that no longer carries it. Copies that are not
+  updated, or that an attacker reaches first, stay exposed; the advice of
+  "If the updater key is lost or leaks" (tell users, publish the new
+  checksums) still applies.
+
 Copies older than step 2 still need the hand-installed release of "If the
 updater key is lost or leaks".
 
@@ -274,18 +288,34 @@ building anything, one that fails the gate's automatic checks.
 Beside the builds (#175):
 
 - The `sbom` job writes the bills of materials with `cargo-cyclonedx`
-  (pinned in the job, installed fresh each run) and npm's own `npm sbom`:
+  (pinned in the job; `taiki-e/install-action` installs the project's
+  release binary fresh each run, checked against a SHA-256 digest) and
+  npm's own `npm sbom`:
   the Rust tree of the app and of `enodix-cli` for each target the release
   builds, Cargo.lock resolved for that target, and the npm tree from
   `package-lock.json`. They are dated by the commit, so the same commit
   gives the same files.
 - The `collect` job takes each build's files (below) and writes
   `SHA256SUMS.txt`; a run by hand stops there.
-- From a tag, the `attest` job (the only one with `id-token: write` and
-  `attestations: write`, and nothing else) has GitHub attest every file
-  `collect` gathered, with `actions/attest-build-provenance`, before
-  `publish` uploads those same files. Users check a file with
-  `gh attestation verify` (`docs/guide/install.md`, "Verify a download").
+- From a tag push, the `attest` job (the only one with `id-token: write`
+  and `attestations: write`, and nothing else) has GitHub attest every
+  file `collect` gathered, with `actions/attest-build-provenance`, before
+  `publish` checks those same files against `SHA256SUMS.txt` (every file
+  listed there with its digest, nothing more) and uploads them. Users
+  check a file with `gh attestation verify` (`docs/guide/install.md`,
+  "Verify a download"). Attest and publish run only on a tag push: a run
+  by hand, on `main` or on a tag ref, rebuilds files whose bytes differ
+  from the published ones, so it neither attests nor publishes them.
+- **No caches.** None of the release jobs restores or saves a cache
+  (Rust's `target/`, Swatinem's `rust-cache`, setup-node's npm cache):
+  those jobs hold the updater key or make the published files, and a
+  cache written by a run on `main` (or any branch) would otherwise reach
+  a tag's build unchecked. The cost is build time: each build now
+  compiles every crate and installs every npm package from scratch. With
+  the caches, the Windows and Linux builds of 0.7.0 to 0.9.0 took 5 to 13
+  minutes each; how much longer a cold build takes on the release runners
+  is not measured yet (the first tag after #175 will show it; each job
+  has a 90 minute limit). CI keeps its caches (`ci.yml`).
 
 1. On a branch, set the version and the changelog (step 1 of "Each release"
    below), open a pull request and merge it once CI passes.
@@ -295,7 +325,8 @@ Beside the builds (#175):
    release (step 4 below, built with `npm run release -- --unsigned`).
 3. If the workflow changed since the last release, try it first: Actions,
    Release, Run workflow, on `main`. It builds and signs every file and
-   keeps them as the run's artifacts; it never publishes (only a tag does).
+   keeps them as the run's artifacts; it never publishes or attests (only
+   a tag push does, even if the run by hand is started on a tag).
    The publish job takes from each platform only the files its build is
    meant to give, under their names, and publishes nothing if one is
    missing or anything else is there.
