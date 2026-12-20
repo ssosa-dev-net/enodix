@@ -194,10 +194,15 @@ servers.
 
 ## Logins that ask a question
 
-Added by #85. **Written, not built, not deployed, not run**: the machine that
-wrote them had no Docker, and deploying new containers is a change to the
-lab server, so the owner builds and verifies them (the checklist is on the
-pull request). Jobs, file jobs and tunnels never answer a login question
+Added by #85. Built, deployed beside the main lab (as a lab of their own on
+its management network) and run on 2026-12-20: `lab_login_questions`
+passed on all four entries of the example lab file (pam1, pam1-expired,
+ceos-tacacs on cEOS 4.36.0.1F, frr1-behind-pam1), each wrong code one
+attempt and the right one accepted straight after. The first run found
+that `expired` was refused before its change request: with `nullok`, the
+code module answers PAM_IGNORE for an account with no secret file, which
+the stack sent to `authfail`; `lab/logins/pam/pam-sshd` now passes it on
+(`ignore=ignore`). Jobs, file jobs and tunnels never answer a login question
 (they leave the host out and say which question), so these nodes check the
 terminal and the reason a job gives.
 
@@ -248,9 +253,11 @@ answers nothing of it. OpenSSH's sshd with PAM runs the password change on
 the session's terminal, so the request normally shows in the terminal
 ("You are required to change your password immediately"); a server that
 asks it as a login question is accepted too. A job must not finish the host
-(it has no terminal, and sshd refuses the change there). That sshd shows
-the request in the terminal and not as a login question is expected, not
-verified.
+(it has no terminal, and sshd refuses the change there). On the lab
+(2026-12-20) sshd asked it as a login question, through keyboard-interactive:
+"You are required to change your password immediately (administrator
+enforced). Changing password for expired. Current password:"; the app
+showed it and answered none of it, and the job named it as its reason.
 
 The in-process tests of the check (`tests/containerlab.rs`,
 `the_login_check_*`) run it against the test SSH server's two-question,
