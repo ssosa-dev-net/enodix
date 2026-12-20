@@ -15,6 +15,10 @@
 ;   ENODIX_REMOVE_FORMER_FOLDERS  a macro: removes what is left in the
 ;                        user's two data folders under each former name
 ;
+; One environment variable passes between them: ENODIX_INSTALLING_OVER, set
+; by the installer (to the folder of the copy installed) for the
+; uninstaller it may run (below).
+;
 ; Tauri includes this file before its own defines and variables, so what is
 ; here runs only inside its sections (the four hook macros) or uses none of
 ; them (the version details and the function called at the window's start).
@@ -26,15 +30,26 @@
 VIAddVersionKey "CompanyName" "${ENODIX_PUBLISHER}"
 VIAddVersionKey "Comments" "${ENODIX_DESCRIPTION}"
 
-; Copies installed before the publisher was set remember their folder under
-; the old vendor key, which this installer does not read: an upgrade would
-; go to the default folder, and "Uninstall before installing" would not find
-; the old copy. Before the first page, take the folder over from there (not
-; over a folder given with /D=). Not run in silent mode, which shows no
-; window: a silent upgrade of a copy in another folder needs /D=.
-!if "${ENODIX_OLD_VENDOR}" != "${ENODIX_PUBLISHER}"
-  !define MUI_CUSTOMFUNCTION_GUIINIT EnodixOldInstallLocation
-  Function EnodixOldInstallLocation
+; Before the first page (not run in silent mode, which shows no window):
+;
+; - Copies installed before the publisher was set remember their folder
+;   under the old vendor key, which this installer does not read: an
+;   upgrade would go to the default folder, and "Uninstall before
+;   installing" would not find the old copy. Take the folder over from
+;   there (not over a folder given with /D=). A silent upgrade of a copy in
+;   another folder needs /D=.
+; - "Uninstall before installing", the reinstall page's default for an
+;   upgrade run by hand, runs the installed copy's uninstaller without
+;   /UPDATE (Tauri 2.12's PageLeaveReinstall; the app's own updater passes
+;   /UPDATE and runs no uninstaller). An install follows it, so the
+;   schedules' tasks must stay (#329): ENODIX_INSTALLING_OVER, set here to
+;   the installed copy's folder, is inherited by that uninstaller, which
+;   then leaves them. It dies with the installer: an uninstall started any
+;   other way does not see it (unless the user's own environment sets it to
+;   that very folder).
+!define MUI_CUSTOMFUNCTION_GUIINIT EnodixBeforeTheFirstPage
+Function EnodixBeforeTheFirstPage
+  !if "${ENODIX_OLD_VENDOR}" != "${ENODIX_PUBLISHER}"
     ReadRegStr $0 HKCU "Software\${ENODIX_PUBLISHER}\${ENODIX_PRODUCT}" ""
     ReadRegStr $1 HKCU "Software\${ENODIX_OLD_VENDOR}\${ENODIX_PRODUCT}" ""
     ${If} $0 == ""
@@ -44,8 +59,14 @@ VIAddVersionKey "Comments" "${ENODIX_DESCRIPTION}"
         StrCpy $INSTDIR $1
       ${EndIf}
     ${EndIf}
-  FunctionEnd
-!endif
+  !endif
+  ; The folder Tauri gives the uninstaller it runs (`_?=`, read from the
+  ; same key).
+  ReadRegStr $0 HKCU "Software\${ENODIX_PUBLISHER}\${ENODIX_PRODUCT}" ""
+  ${If} $0 != ""
+    System::Call 'kernel32::SetEnvironmentVariable(t "ENODIX_INSTALLING_OVER", t r0)'
+  ${EndIf}
+FunctionEnd
 
 ; Before anything is copied: a running headless binary of this folder (a
 ; script using it) is handled as Tauri handles the app: asked about, closed
@@ -86,9 +107,34 @@ VIAddVersionKey "Comments" "${ENODIX_DESCRIPTION}"
 ; from Windows Credential Manager while the headless binary is still here
 ; (`--yes`: without it, the binary only says what it would remove), under
 ; the identifier and under the former ones (#185).
+;
+; On any uninstall but an update, data box ticked or not, the tasks the app
+; registered with Task Scheduler for its schedules go too (#329): they
+; would start a program that is no longer there. The schedules stay with
+; the data (if it is kept): a later install registers them again at its
+; first start. Not when the installer runs this uninstaller before
+; installing over it (ENODIX_INSTALLING_OVER names this folder, see
+; EnodixBeforeTheFirstPage): the copy installed next runs the same tasks,
+; and its first start brings them up to date.
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${ENODIX_CLI}" "${ENODIX_CLI}"
+  ReadEnvStr $R7 ENODIX_INSTALLING_OVER
+  ${If} $UpdateMode <> 1
+  ${AndIf} $R7 != ""
+  ${AndIf} $R7 == $INSTDIR
+    DetailPrint "$(enodixSchedulesKept)"
+  ${ElseIf} $UpdateMode <> 1
+    DetailPrint "$(enodixRemoveSchedules)"
+    nsExec::ExecToLog '"$INSTDIR\${ENODIX_CLI}" unregister-schedules --yes'
+    Pop $0
+    ${If} $0 != "0"
+      DetailPrint "$(enodixSchedulesNotRemoved)"
+      ${IfNot} ${Silent}
+        MessageBox MB_ICONEXCLAMATION|MB_OK "$(enodixSchedulesNotRemoved)"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
     DetailPrint "$(enodixClearKeychain)"

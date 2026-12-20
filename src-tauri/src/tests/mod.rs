@@ -17,6 +17,7 @@ mod app;
 mod layouts;
 mod paste;
 mod retention;
+mod schedules;
 mod sessions;
 mod sftp;
 mod test_run;

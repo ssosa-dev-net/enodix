@@ -2677,8 +2677,10 @@ impl SessionManager {
                         .for_session(origin, &ssh.host, ssh.port)
                 };
                 forward_options.retain(|f| !own.iter().any(|o| o.forward.name == f.name));
+                let folder = crate::app_state::resolved_path(origin.workspace());
                 let gate = |forward: &PortForward, own: bool| remote_approval::Gate {
                     workspace: origin.workspace_identity(),
+                    folder: folder.clone(),
                     host: origin.host().to_string(),
                     name: origin.name().to_owned(),
                     address: ssh.host.clone(),
@@ -2712,6 +2714,7 @@ impl SessionManager {
                 Some(agent_approval::Gate {
                     key: AgentForwardingKey {
                         workspace: origin.workspace_identity(),
+                        folder: crate::app_state::resolved_path(origin.workspace()),
                         host: origin.host().to_string(),
                         address: ssh.host.clone(),
                         port: ssh.port,

@@ -25,10 +25,36 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{
+    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone,
+};
 use serde::{Deserialize, Serialize};
 
+use crate::credentials::Profiles;
 use crate::inventory::Limit;
+use crate::job::{self, JobPlan, JobStep, JobTarget, Unattended};
+use crate::workspace::Workspace;
+
+mod relay;
+mod scheduling;
+mod stored;
+mod system;
+mod task;
+
+pub use relay::relay;
+pub use scheduling::{
+    schedule_folder, scheduling_for, NewSchedule, ReconcileFailure, Reconciled, ScheduleFolder,
+    ScheduleNote, Scheduling, SchedulingError, SchedulingPlace, MAC_REFUSED, PORTABLE_REFUSED,
+    SCHEDULES_FOLDER,
+};
+pub use stored::{is_schedule_id, Schedule, ScheduleStore, StoreError, REGISTERED_FILE};
+pub use system::{FolderScheduler, SystemScheduler, SystemdUser, TaskScheduler, TaskUser};
+pub use task::{
+    fingerprint_in, read_relay_token, relay_token, systemd_environment, systemd_word, task_folder,
+    unit_name, unit_prefix, windows_argument, xml_text, RelayRefused, RelayedRun, Runner,
+    RunnerSettings, SystemTask, TaskDefinition, TaskProblem, FINGERPRINT_MARK, MOST_TOKEN_BYTES,
+    RELAY_ARGUMENT,
+};
 
 /// The most hours "every N hours" takes: a day less one.
 pub const MOST_HOURS: u8 = 23;
@@ -204,6 +230,12 @@ pub enum ScheduleError {
     BadName,
     #[error("a schedule's name has no blanks at its ends (the runs it starts would name it without them)")]
     NameBlanks,
+    #[error("a schedule's id is 16 lower-case hex digits")]
+    BadId,
+    #[error("a schedule needs the digest of the plan that was reviewed")]
+    BadDigest,
+    #[error("a schedule's saved job needs a name")]
+    BadJob,
 }
 
 impl ScheduleWhen {
@@ -456,4 +488,82 @@ impl ScheduledRun {
         }
         Ok(arguments)
     }
+}
+
+/// When a schedule is next due, as the user is shown it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NextDue {
+    /// The moment, RFC 3339; `None` when the clock skips that time.
+    pub at: Option<String>,
+    /// The time on the clock, `YYYY-MM-DD HH:MM`, as it was set.
+    pub clock: String,
+    /// The clock moves forward over that time (summer time): there is no
+    /// such moment that day, and when it runs is the system scheduler's
+    /// choice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
+}
+
+/// When `when` is next due after `now`, in `now`'s time zone. A time the
+/// clock shows twice (summer time ends) is the earlier; one it skips
+/// (summer time starts) is given as set, marked `skipped`.
+pub fn next_due<Tz: TimeZone>(when: &ScheduleWhen, now: &DateTime<Tz>) -> Option<NextDue>
+where
+    Tz::Offset: fmt::Display,
+{
+    let due = when.next_after(now.naive_local())?;
+    let clock = due.format("%Y-%m-%d %H:%M").to_string();
+    let at = match now.timezone().from_local_datetime(&due) {
+        LocalResult::Single(moment) => Some(moment),
+        LocalResult::Ambiguous(earlier, _) => Some(earlier),
+        LocalResult::None => None,
+    };
+    Some(NextDue {
+        skipped: at.is_none(),
+        at: at.map(|moment| moment.to_rfc3339()),
+        clock,
+    })
+}
+
+/// [`next_due`] on this computer's clock, from now.
+pub fn next_due_here(when: &ScheduleWhen) -> Option<NextDue> {
+    next_due(when, &chrono::Local::now())
+}
+
+/// Plans what a schedule runs as its scheduled run will (the headless
+/// binary's `run` or `backup` with the same switches), for the user to
+/// review: the target, and the plan whose
+/// [`JobPlan::review_digest`] the schedule is set with. A saved job that
+/// runs a Python script is refused, as the binary refuses it.
+pub fn plan(
+    workspace: &Workspace,
+    profiles: &Profiles<'_>,
+    work: &ScheduledWork,
+    limit: &Limit,
+    allowed: &Unattended,
+) -> Result<(JobTarget, JobPlan), String> {
+    let (target, plan) = match work {
+        ScheduledWork::SavedJob { name } => {
+            job::plan_saved_within(workspace, profiles, name, limit, allowed)
+                .map_err(|error| error.to_string())?
+        }
+        ScheduledWork::Backup => {
+            let target = job::target_of(workspace, limit).map_err(|error| error.to_string())?;
+            let plan = job::plan_unattended(
+                workspace,
+                profiles,
+                &target,
+                &JobStep::ConfigBackup,
+                None,
+                allowed,
+            )
+            .map_err(|error| error.to_string())?;
+            (target, plan)
+        }
+    };
+    if plan.step.runs_script() {
+        return Err("the saved job runs a Python script, which a schedule cannot run".into());
+    }
+    Ok((target, plan))
 }

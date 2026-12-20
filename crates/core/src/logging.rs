@@ -42,6 +42,8 @@ pub use migrate::Migrated;
 pub use root::{approve_suggestion, choose_root, LogFolderSuggestion, LogRoot, LogRootSource};
 pub use template::{LogNameTemplate, NameValues, DEFAULT_TEMPLATE, FIELDS};
 
+#[cfg(windows)]
+pub(crate) use machine::system_user;
 pub(crate) use machine::this_machine;
 pub use machine::{start_operator_lookup, wait_for_operator_lookup};
 use template::numbered;

@@ -6,9 +6,11 @@
 //!
 //! "Always" is kept in the per-user application data folder, in
 //! [`FILE_NAME`], never in a workspace, and covers only what the user saw
-//! when answering: the workspace's identity, the host's id, and the address
-//! and port connected to ([`AgentForwardingKey`]). A changed address,
-//! another host, or the same files opened as another workspace ask again.
+//! when answering: the workspace's identity, the folder it is open from,
+//! the host's id, and the address and port connected to
+//! ([`AgentForwardingKey`]). A changed address, another host, the same files
+//! opened as another workspace, or a copy of the workspace (the same id)
+//! open from another folder ask again.
 //! The file is read on every check, so an approval given in another window
 //! (or removed by hand) counts at once. A file that cannot be read counts as
 //! no approval: the session asks rather than forwarding.
@@ -24,12 +26,19 @@ use serde::{Deserialize, Serialize};
 pub const FILE_NAME: &str = "agent_forwarding.json";
 
 /// What one approval covers: forwarding the agent to this address and port,
-/// for this host of this workspace.
+/// for this host of this workspace, open from this folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentForwardingKey {
     /// The workspace's identity: its id (`_workspace.yaml`), or, for one
     /// without an id, `path:` and its root folder.
     pub workspace: String,
+    /// The folder the workspace is open from, resolved: a copy of its files
+    /// (the same id, the same host ids) in another folder is another place,
+    /// and asks again (#126). An approval kept before the folder was part
+    /// of the key has none, and so covers no folder: it asks once again,
+    /// and stays in the file as it was.
+    #[serde(default)]
+    pub folder: PathBuf,
     /// The host's id in that workspace.
     pub host: String,
     /// The address and port the session connects to.

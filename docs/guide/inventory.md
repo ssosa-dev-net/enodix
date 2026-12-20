@@ -189,7 +189,9 @@ without an address, or on `localhost`, `127.0.0.1` or `[::1]` if one is
 written. Any other address, `*` included, is a problem of the file: a
 workspace is shared, and must not open your computer's ports to the network.
 A forward that cannot be used (any such problem) is left out alone, never
-opened; the file's other settings still count.
+opened; the file's other settings still count. It still turns off a forward
+of its name set in a folder above, for every host below, until it is fixed,
+and saving the other forwards in the editor keeps it in the file as written.
 `R [address:]port:[host:]port` is a remote forward: the device listens on
 the first address and port (its loopback address without one; `*` for every
 address), and each connection it takes there reaches the host and port as

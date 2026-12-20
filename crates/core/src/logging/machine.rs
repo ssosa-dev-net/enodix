@@ -177,7 +177,7 @@ fn system_computer() -> Option<String> {
 
 /// The account of the process's token, `DOMAIN\user`.
 #[cfg(windows)]
-fn system_user() -> Option<String> {
+pub(crate) fn system_user() -> Option<String> {
     use std::ptr;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::Security::{
