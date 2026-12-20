@@ -96,7 +96,8 @@ Save the configuration:
 - **A step** is a line to send. By default it then waits for the device's
   prompt: the **Prompt pattern** of the host's platform, or for a host
   without one (and quick connections) any word ending in `>`, `#`, `$` or
-  `%` at the end of the line. The prompt counts once the device has
+  `%` at the end of the line, except a copy's progress: a figure such as
+  `50%` and a bar of `#` are not taken for it. The prompt counts once the device has
   answered and stays quiet at it for a moment. `wait:` can name a pattern
   of its own instead, or `none`; a step with only `wait:` sends nothing
   and waits for output that comes after the last line sent.
@@ -408,9 +409,12 @@ A snippet written badly is left out and reported as a problem on the file.
   (`--More--`) waits there: start with `terminal length 0` (or your
   platform's command) as a step.
 - With no platform on the host, the prompt is any word ending in `>`, `#`,
-  `$` or `%`, so a progress line such as `Copying... 50%` that pauses is
-  taken for the prompt. Set the host's platform for a precise prompt, or
-  give the step a pattern of its own to wait for.
+  `$` or `%` (a progress figure such as `50%` and a bar of `#` aside), so
+  another line that ends like one and pauses, such as `Progress: 50 %` or
+  a table row ending in `#`, is taken for the prompt. Set the host's
+  platform for a precise prompt, or give the step a pattern of its own to
+  wait for. A prompt ending in `%` with no letter in it (`~%`) is not
+  taken for one either; set the platform for it.
 - If the snippet, its answers or the host change between the confirmation
   and the run, nothing is sent: look at the steps again.
 - A run's events go to the window showing the session, so the session

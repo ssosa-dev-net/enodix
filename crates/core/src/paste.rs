@@ -155,6 +155,12 @@ pub struct PastePlan {
     pub shown: String,
     /// The paste holds control characters other than tab and line breaks.
     pub controls: bool,
+    /// The lines that hold them, each with them named (the first
+    /// [`MAX_CONTROL_LINES`]): the question says which and where, so a
+    /// long paste cannot hide them below what fits (#255).
+    pub control_lines: Vec<ControlLine>,
+    /// How many lines hold them, however many.
+    pub control_line_count: usize,
     /// The bracketed-paste end marker was in the text and is not sent.
     pub marker_removed: bool,
     // (See the note at `PasteSafety::encoding`: the decision is the core's, the
@@ -179,6 +185,58 @@ pub struct PastePlan {
     /// without the bracketed-paste markers, as typed keys, so that a CLI
     /// with bracketed paste on runs the line.
     pub mapped_key: bool,
+}
+
+/// How many of the lines holding control characters a plan names.
+pub const MAX_CONTROL_LINES: usize = 20;
+
+/// A line of a paste that holds characters the question asks about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlLine {
+    /// Which line, from 1 (as [`PastePlan::lines`] and [`PastePlan::shown`]
+    /// count them).
+    pub number: usize,
+    /// Each character once, in the order they appear, named and never
+    /// drawn: `^[ (U+001B)`, `U+202E`; a carriage return that is not part
+    /// of a CRLF as `^M (U+000D)`.
+    pub characters: Vec<String>,
+}
+
+/// The lines of `lines` that hold control characters, the first
+/// [`MAX_CONTROL_LINES`] of them, and how many do.
+fn control_lines(lines: &[String]) -> (Vec<ControlLine>, usize) {
+    let mut listed = Vec::new();
+    let mut count = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let body = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(line);
+        // A lone CR ends its line (`paste_lines`).
+        let (body, lone_return) = match body.strip_suffix('\r') {
+            Some(body) => (body, true),
+            None => (body, false),
+        };
+        let mut characters: Vec<String> = control_characters(body, false)
+            .chars()
+            .map(|c| named_controls(&c.to_string()))
+            .collect();
+        if lone_return {
+            characters.push("^M (U+000D)".to_string());
+        }
+        if characters.is_empty() {
+            continue;
+        }
+        count += 1;
+        if listed.len() < MAX_CONTROL_LINES {
+            listed.push(ControlLine {
+                number: index + 1,
+                characters,
+            });
+        }
+    }
+    (listed, count)
 }
 
 impl PastePlan {
@@ -259,6 +317,8 @@ fn plan_text(
         wait_prompt_secs: safety.wait_prompt_secs.min(MAX_PASTE_WAIT_PROMPT_SECS),
         shown: shown(&clean),
         controls,
+        control_lines: Vec::new(),
+        control_line_count: 0,
         marker_removed,
         unencodable: safety.encoding.unencodable(&clean),
         unencodable_shown: String::new(),
@@ -266,6 +326,7 @@ fn plan_text(
         mapped_key,
     };
     plan.unencodable_shown = shown_characters(&plan.unencodable);
+    (plan.control_lines, plan.control_line_count) = control_lines(&plan.lines);
     // Each line as the guard reads it: without its Enter (keypad Enter
     // would otherwise be read as text). A line sent with its Enter counts;
     // so does one with a control character in it, which may run it

@@ -525,6 +525,38 @@ pub(crate) fn open_store() -> Result<Opened, Failure> {
     stored_here(&data, app_locked).map(Opened::Here)
 }
 
+/// Where a scheduled run (#329) reads its logins: the keychain, read here.
+/// It never asks anyone: not the running app (which would put the question
+/// to whoever sits there, or wait for nobody), not a terminal. `Err` says
+/// why there are none to read: they are in the vault, which nobody is there
+/// to unlock, or nowhere this computer keeps them.
+pub(crate) fn open_store_unasked(data: &Path) -> Result<Opened, String> {
+    let vault = vault_file(data);
+    if Vault::exists(&vault) {
+        return Err(format!(
+            "the logins are in {PRODUCT}'s vault, and a scheduled run never asks for its master \
+             password: nobody is there to unlock it"
+        ));
+    }
+    let record = local_folder()
+        .map(|folder| vault_record_file(&folder))
+        .map_err(|failure| match failure {
+            Failure::Usage(message)
+            | Failure::Error(message)
+            | Failure::Incomplete { message, .. } => message,
+        })?;
+    if vault_missing(&vault, &record) {
+        return Err(VaultError::Missing(vault.display().to_string()).to_string());
+    }
+    if let Some(reason) = KeychainStore::unavailable() {
+        return Err(format!(
+            "no logins can be read: {PRODUCT} has no keychain here ({reason}), and a scheduled \
+             run never opens the vault"
+        ));
+    }
+    Ok(Opened::Here(Box::new(keychain())))
+}
+
 /// The store read here, the app not running (#387): an approval given from
 /// the command line is written to the same file the app writes, so it is
 /// given only while the app is closed (else the two could lose each

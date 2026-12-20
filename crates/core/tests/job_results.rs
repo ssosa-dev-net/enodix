@@ -1630,3 +1630,43 @@ async fn an_unattended_run_stopped_is_kept_as_interrupted() {
         .join(job::results::RUNNING_FILE)
         .exists());
 }
+
+/// A scheduled run that did not run (#329) is kept like any other: listed,
+/// ended when it started, with no hosts, naming its schedule and why, and
+/// with no secret-looking answer in its step.
+#[test]
+fn a_scheduled_run_that_did_not_run_is_kept_saying_why() {
+    let temp = TempDir::new().unwrap();
+    let runs = RunStore::new(temp.path().join("jobs")).with_schedule("Nightly");
+    let target = JobTarget::Folder {
+        path: "Site".into(),
+    };
+    let step = answering("show", &[("vlan", "42"), ("enable_password", "hunter2xyz")]);
+    let id = runs
+        .keep_not_run("ws-1", &target, &step, "the vault is locked")
+        .unwrap();
+
+    let listed = runs.list("ws-1").unwrap();
+    assert!(listed.damaged.is_empty(), "{:?}", listed.damaged);
+    assert_eq!(listed.runs.len(), 1);
+    let run = &listed.runs[0];
+    assert_eq!(run.id, id);
+    assert_eq!(run.schedule.as_deref(), Some("Nightly"));
+    assert_eq!(run.not_run.as_deref(), Some("the vault is locked"));
+    assert_eq!(run.ended.as_deref(), Some(run.started.as_str()));
+    assert!(run.hosts.is_empty() && run.skipped.is_empty());
+    assert_eq!(run.target, target);
+    assert!(runs.running("ws-1").is_empty());
+    let text = fs::read_to_string(temp.path().join("jobs/ws-1").join(&id).join(RUN_FILE)).unwrap();
+    assert!(!text.contains("hunter2xyz"), "{text}");
+    assert!(text.contains("42"), "{text}");
+
+    // A run begun through the same store names the schedule too; one
+    // begun elsewhere names none, and has no reason not to have run.
+    let other = RunStore::new(temp.path().join("jobs"));
+    let id = other
+        .keep_not_run("ws-1", &target, &step, "plan changed")
+        .unwrap();
+    let run = other.run("ws-1", &id).unwrap();
+    assert_eq!(run.schedule, None);
+}

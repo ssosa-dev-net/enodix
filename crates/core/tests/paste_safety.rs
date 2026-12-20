@@ -6,7 +6,8 @@
 use std::fs;
 
 use enodix_core::paste::{
-    plan_paste, PasteRules, PasteSafety, MAX_PASTE_LINE_DELAY_MS, MAX_PASTE_WAIT_PROMPT_SECS,
+    plan_paste, ControlLine, PasteRules, PasteSafety, MAX_CONTROL_LINES, MAX_PASTE_LINE_DELAY_MS,
+    MAX_PASTE_WAIT_PROMPT_SECS,
 };
 use enodix_core::preferences::Preferences;
 use enodix_core::workspace::{
@@ -116,6 +117,48 @@ fn control_characters_always_ask_on_any_host_and_are_shown_as_marks() {
     assert_eq!(plain.shown, "a\tb");
     // The 8-bit CSI is one.
     assert!(plan_paste("a\u{9b}b", &safety(None), PasteRules::OFF).controls);
+}
+
+#[test]
+fn a_long_paste_names_each_line_that_holds_control_characters_and_what_they_are() {
+    // 500 lines; the ones that ask are far down, where the text shown in
+    // the question would have to be scrolled to (#255).
+    let mut text = String::new();
+    for number in 1..=500 {
+        match number {
+            3 => text.push_str("admin\u{202e}nimda\n"),
+            480 => text.push_str("\x1b[2Jclear\x08\x1b\n"),
+            490 => text.push_str("hidden\r"),
+            _ => text.push_str(&format!("line {number}\n")),
+        }
+    }
+    let plan = plan_paste(&text, &safety(None), PasteRules::OFF);
+    assert!(plan.confirm && plan.controls);
+    assert_eq!(plan.control_line_count, 3);
+    let line = |number: usize, characters: &[&str]| ControlLine {
+        number,
+        characters: characters.iter().map(|c| c.to_string()).collect(),
+    };
+    assert_eq!(
+        plan.control_lines,
+        [
+            line(3, &["U+202E"]),
+            line(480, &["^[ (U+001B)", "^H (U+0008)"]),
+            line(490, &["^M (U+000D)"]),
+        ]
+    );
+    // The numbers are those of the lines shown.
+    let shown: Vec<&str> = plan.shown.lines().collect();
+    assert!(shown[479].starts_with("^[[2Jclear"), "{:?}", shown[479]);
+    // A plain paste names none.
+    let plain = plan_paste("a\tb\r\nc\n", &safety(None), PasteRules::OFF);
+    assert!(plain.control_lines.is_empty() && plain.control_line_count == 0);
+    // Every line counted, the first few named.
+    let many = "\x07\n".repeat(MAX_CONTROL_LINES + 5);
+    let plan = plan_paste(&many, &safety(None), PasteRules::OFF);
+    assert_eq!(plan.control_line_count, MAX_CONTROL_LINES + 5);
+    assert_eq!(plan.control_lines.len(), MAX_CONTROL_LINES);
+    assert_eq!(plan.control_lines[0], line(1, &["^G (U+0007)"]));
 }
 
 #[test]

@@ -35,7 +35,7 @@ use crate::credentials::Profiles;
 use crate::guard;
 use crate::inventory::{self, ExportError, Limit};
 use crate::session::{JumpHost, Keepalive, Proxy, SessionManager, SshAgent, SshAuth, SshTarget};
-use crate::workspace::{Environment, HostId, Workspace};
+use crate::workspace::{Environment, HostId, SavedJob, Workspace};
 
 use super::results::{ResultsError, RunStore};
 use super::{
@@ -171,6 +171,27 @@ pub fn plan_saved_within(
     limit: &Limit,
     allowed: &Unattended,
 ) -> Result<(JobTarget, JobPlan), UnattendedError> {
+    let (target, job) = saved_job_within(workspace, name, limit)?;
+    let planned = plan_unattended(
+        workspace,
+        profiles,
+        &target,
+        &job.step,
+        Some(&job.settings),
+        allowed,
+    )?;
+    Ok((target, planned))
+}
+
+/// The saved job called `name` and the target [`plan_saved_within`] runs
+/// it on within `limit`, without planning it (no login is read): what a
+/// scheduled run that cannot run keeps as the run it would have been
+/// (#329). Refused as `plan_saved_within` refuses.
+pub fn saved_job_within<'a>(
+    workspace: &'a Workspace,
+    name: &str,
+    limit: &Limit,
+) -> Result<(JobTarget, &'a SavedJob), UnattendedError> {
     let job = workspace
         .saved_job(name)
         .ok_or_else(|| PlanError::NoSuchJob(name.trim().to_string()))?;
@@ -194,15 +215,7 @@ pub fn plan_saved_within(
             JobTarget::Hosts { ids }
         }
     };
-    let planned = plan_unattended(
-        workspace,
-        profiles,
-        &target,
-        &job.step,
-        Some(&job.settings),
-        allowed,
-    )?;
-    Ok((target, planned))
+    Ok((target, job))
 }
 
 impl JobPlan {

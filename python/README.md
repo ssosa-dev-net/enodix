@@ -97,6 +97,9 @@ What you get:
 - **Groups** are the folders, named by their path (`Europe/Madrid`); a
   folder's parent group is the folder above it, and a host is in its own
   folder's group. Group data: `description` and the folder's own `tags`.
+  The app's Nornir import with **Keep groups as folders** reads such
+  groups back as the same folders (`Europe/Madrid` below `Europe` is the
+  folder `Madrid` in `Europe`).
 - **Host data**: the custom fields, the built-in fields that are set
   (`vendor`, `model`, `serial_number`, `site`, `building`, `room`, `rack`,
   `rack_unit`, `role`, `description`), `tags` (every tag that applies,
@@ -531,10 +534,11 @@ Errors are `enodix.EnodixError` (`CliNotFound`, `CliFailed` with the
 binary's `status` and `reason`, or `Unreachable`). `CliFailed.kind` names
 the status: `"failed"` (1), `"usage"` (2), and for `enodix-cli run` and
 `backup` `"skipped"` (3: every host that ran finished, but hosts were left
-out; `--allow-skipped` makes it 0) and `"not_kept"` (4: the run finished but
-could not be kept whole with the app's runs). The statuses are also
-`enodix.EXIT_OK`, `EXIT_FAILED`, `EXIT_USAGE`, `EXIT_SKIPPED` and
-`EXIT_NOT_KEPT`. A binary of another
+out; `--allow-skipped` makes it 0), `"not_kept"` (4: the run finished but
+could not be kept whole with the app's runs) and `"not_run"` (5: with
+`--scheduled`, nothing ran). The statuses are also `enodix.EXIT_OK`,
+`EXIT_FAILED`, `EXIT_USAGE`, `EXIT_SKIPPED`, `EXIT_NOT_KEPT` and
+`EXIT_NOT_RUN`. A binary of another
 version than the package is a `enodix.VersionWarning` (a `UserWarning`),
 given once; silence it with `warnings.filterwarnings("ignore",
 category=enodix.VersionWarning)`.

@@ -53,7 +53,12 @@
   } from "./lib/layout";
   import { askForKeys, givingKeys, keyMark, keysAsked } from "./lib/keys";
   import { PaneRects, sessionWindowSize } from "./lib/paneRects.svelte";
-  import { joinConfirmations, NO_SAFETY, type GuardedLine } from "./lib/paste";
+  import {
+    joinConfirmations,
+    NO_SAFETY,
+    type ShownControlLine,
+    type GuardedLine,
+  } from "./lib/paste";
   import {
     expandForMembers,
     GroupPaste,
@@ -190,6 +195,8 @@
     environment: Environment | null;
     members: PasteMember[];
     controls: boolean;
+    controlLines: ShownControlLine[];
+    controlLineCount: number;
     markerRemoved: boolean;
     guarded: GuardedLine[];
     answer: (send: boolean) => void;
@@ -1258,6 +1265,8 @@
               lineDelayMs={0}
               members={question.members}
               controls={question.controls}
+              controlLines={question.controlLines}
+              controlLineCount={question.controlLineCount}
               markerRemoved={question.markerRemoved}
               guarded={question.guarded}
               onsend={() => question.answer(true)}

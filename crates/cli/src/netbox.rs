@@ -118,6 +118,7 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
             let preview = sync
                 .preview(&workspace)
                 .map_err(|error| Failure::Error(error.to_string()))?;
+            let would_rename = preview.renames_not_followed(&options.apply);
             let gone = preview.no_longer_in_netbox;
             let report = sync
                 .apply(&mut workspace, &options.apply)
@@ -141,20 +142,37 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
                     visible(host.id.as_str())
                 );
             }
+            for rename in &would_rename {
+                eprintln!(
+                    "{NAME}: {} would be renamed {}{}",
+                    visible(&rename.from),
+                    visible(&rename.to),
+                    rename_hint(Some(&options.apply), 1)
+                );
+            }
             eprintln!(
-                "{NAME}: {} created, {} updated, {} skipped, {} failed, {} no longer in {name}",
+                "{NAME}: {} created, {} updated, {} skipped, {} failed, {} no longer in {name}{}",
                 report.created.len(),
                 report.updated.len(),
                 report.skipped.len(),
                 report.failed.len(),
-                gone.len()
+                gone.len(),
+                renames_in_summary(Some(&options.apply), would_rename.len())
             );
+            let would_rename: Vec<NotFollowed<'_>> = would_rename
+                .iter()
+                .map(|rename| NotFollowed {
+                    from: &rename.from,
+                    to: &rename.to,
+                })
+                .collect();
             show(&Applied {
                 format: FORMAT,
                 flavor: options.flavor,
                 devices: devices.len(),
                 report: &report,
                 no_longer_in_netbox: &gone,
+                would_rename: &would_rename,
                 digest: &preview.digest,
             })
         }
@@ -176,8 +194,21 @@ struct Applied<'a> {
     devices: usize,
     report: &'a ImportReport,
     no_longer_in_netbox: &'a [enodix_core::import::netbox::MissingHost],
+    /// The hosts whose device has another name in the system, which kept
+    /// their own because the apply did not follow renames (`--update
+    /// --rename` does). A rename a host cannot take is not here: the
+    /// preview says why.
+    would_rename: &'a [NotFollowed<'a>],
     /// The digest of the plan that was written.
     digest: &'a str,
+}
+
+/// A rename an apply did not follow: the host's name and the device's.
+/// (Never refused, so without the preview's `refused`.)
+#[derive(Serialize)]
+struct NotFollowed<'a> {
+    from: &'a str,
+    to: &'a str,
 }
 
 fn show(value: &impl Serialize) -> Result<(), Failure> {
@@ -187,9 +218,32 @@ fn show(value: &impl Serialize) -> Result<(), Failure> {
     print(&json)
 }
 
+/// What makes an apply follow the `count` renames that `apply` (`None`: a
+/// preview) leaves for later, with a space before it; nothing when `apply`
+/// follows them already, so no switch already given is suggested.
+fn rename_hint(apply: Option<&NetBoxApply>, count: usize) -> &'static str {
+    match apply {
+        None if count == 1 => " (apply --update --rename follows it)",
+        None => " (apply --update --rename follows them)",
+        Some(apply) if apply.update && apply.rename => "",
+        Some(apply) if apply.update => " (run with --rename)",
+        Some(_) => " (run with --update --rename)",
+    }
+}
+
+/// The end of a summary line for `count` renames not followed: nothing
+/// when there are none.
+fn renames_in_summary(apply: Option<&NetBoxApply>, count: usize) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    format!(", {count} would be renamed{}", rename_hint(apply, count))
+}
+
 /// One line of what a preview shows, and every host it cannot write.
 fn summarise(preview: &NetBoxPreview) {
     let (mut create, mut exists, mut synced, mut skip, mut fail) = (0, 0, 0, 0, 0);
+    let mut renamed = 0;
     for host in &preview.hosts {
         match &host.outcome {
             PreviewOutcome::Create { .. } => create += 1,
@@ -219,11 +273,15 @@ fn summarise(preview: &NetBoxPreview) {
                 }
                 if let Some(rename) = &host.rename {
                     match &rename.refused {
-                        None => eprintln!(
-                            "{NAME}: {} is renamed {} in the system, kept here (apply --update --rename follows it)",
-                            visible(&rename.from),
-                            visible(&rename.to)
-                        ),
+                        None => {
+                            renamed += 1;
+                            eprintln!(
+                                "{NAME}: {} would be renamed {}{}",
+                                visible(&rename.from),
+                                visible(&rename.to),
+                                rename_hint(None, 1)
+                            );
+                        }
                         Some(reason) => eprintln!(
                             "{NAME}: {} is renamed {} in the system, kept here: {}",
                             visible(&rename.from),
@@ -252,8 +310,9 @@ fn summarise(preview: &NetBoxPreview) {
         }
     }
     eprintln!(
-        "{NAME}: {create} to create, {exists} existing ({synced} of them from the system: apply --update would rewrite those), {skip} skipped, {fail} failing, {} no longer in the system (never deleted)",
-        preview.no_longer_in_netbox.len()
+        "{NAME}: {create} to create, {exists} existing ({synced} of them from the system: apply --update would rewrite those), {skip} skipped, {fail} failing, {} no longer in the system (never deleted){}",
+        preview.no_longer_in_netbox.len(),
+        renames_in_summary(None, renamed)
     );
     eprintln!(
         "{NAME}: digest {} (apply --expect-digest writes only this)",

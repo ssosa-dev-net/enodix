@@ -353,7 +353,9 @@ async function calibratePage(client) {
 async function startApp(data) {
   await sampleConditions();
   const started = performance.now();
-  const app = spawn(join(side.folder, "enodix.exe"), [], {
+  // --smoke: only a test run honours the credential store and web links
+  // variables below (#98).
+  const app = spawn(join(side.folder, "enodix.exe"), ["--smoke"], {
     stdio: ["ignore", "ignore", "inherit"],
     env: {
       ...process.env,

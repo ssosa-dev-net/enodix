@@ -546,7 +546,14 @@ is put in at once: it runs nothing until you press Enter.
   or that reorder text on screen (zero-width ones, the byte order mark, the
   right-to-left controls). The card shows them as marks, `^[` for escape,
   `^H` for backspace, `^M` and a line break for a carriage return,
-  `\u{202e}` for the others, and says the paste holds them. Text copied
+  `\u{202e}` for the others, and says the paste holds them. Above the
+  text it names the first three lines that hold them, each with its
+  characters (`Line 390: ^[ (U+001B)`), and how many more lines do, so a
+  long paste cannot hide them below what the card shows: only the text
+  scrolls, never the line count, these warnings or the buttons. In a paste
+  to several sessions where a snippet is filled differently for some, a
+  line of such a session's own text says whose it is (`Line 2 of the text
+  for r3`), counted in that text. Text copied
   from a web page can hide a command this way. The
   bracketed-paste end marker (`ESC [ 201 ~`) is never sent: it would end the
   terminal's paste early, so the paste is cleaned of it and the card says so.
@@ -582,7 +589,8 @@ For a device that is still working on a line when the next arrives, set the
 host's (or folder's) **Paste waits for the prompt (s)**, or `paste_wait_prompt`
 in its file. After each line the paste waits until the device shows its
 prompt again (the platform's prompt, else a word ending in `>`, `#`, `$` or
-`%`, quiet for a moment), and the bar says "waiting for the prompt". The
+`%` that is no progress figure such as `50%` or bar of `#`, quiet for a
+moment), and the bar says "waiting for the prompt". The
 line delay is the least wait. If the prompt does not come within the number
 of seconds, the paste stops and the bar says after which line. 0 (the
 default) does not wait for the prompt. A line that leaves the device
@@ -608,7 +616,8 @@ yes, and a paste typed into it a line at a time looks like typing.
 
 A paste, a snippet, a snippet's steps or a line from the command window
 that runs a command able to take a device down asks first, and the card
-names the line and the command it matched. **Cancel** has the focus. It is
+names the line and the command it matched. Above the list of lines, which
+scrolls when it is long, it names every command matched. **Cancel** has the focus. It is
 the same card as the paste's own question, never a second one.
 
 - On a production host it always asks.
@@ -625,9 +634,9 @@ reboot`, `poweroff` and `halt` (also as `systemctl isolate` or `start` of
 `reboot.target`, `poweroff.target` or `halt.target`), `init 0`/`6` and
 `telinit 0`/`6` (by any path, as `/sbin/reboot`, or as `\reboot`), and
 removing the BGP process, `no router bgp` with its AS number or without.
-Each built-in platform adds its own: on IOS `erase flash:`, `configure
-replace`, `factory-reset`, `install activate` and clearing every BGP
-session; on NX-OS `init system`, `install all`, `no feature bgp`; on EOS `zerotouch
+Each built-in platform adds its own: on IOS `erase` with anything after
+it (`erase flash:`, `erase /all nvram:`), `format`, `configure replace`,
+`factory-reset`, `install activate` and clearing every BGP session; on NX-OS `init system`, `install all`, `format`, `no feature bgp`; on EOS `zerotouch
 cancel`; on Junos `request vmhost reboot`, `load factory-default`, `restart
 routing`; on SR Linux `tools platform chassis reboot`. A host whose
 platform is not a built-in one (no platform, or one your workspace
@@ -642,8 +651,13 @@ is never typed, and never asked about: the session sends only a keepalive
 the device does not show. Any other anti-idle text is typed only once you
 approve it on this computer (see [Inventory](inventory.md)).
 
-Short forms count down to the shortest the app knows: `rel`, `wr e`,
-`era start`, `req sys reb`. So does a command run from another mode or
+Short forms count down to the shortest the app knows. On every host:
+`rel`, `wr e`, `era start`, `req sys reb`, `form`. Each platform's own
+are shorter where its parser takes them, as its vendor's documentation
+describes abbreviations: on IOS `er st`, `er nv`, `fo flash:`, `fa`; on
+Junos `req sy reb`, `req sy h`, `req sy z`, `lo fa`; on EOS `z c`. On a
+host with no platform (or one your workspace defines), `format` counts
+from `form`, so that a shell's `for` loop is not asked about. So does a command run from another mode or
 another command: `do reload` (IOS configuration mode), `run request system
 reboot` (Junos), `sudo reboot` (with its options, as `sudo -u root
 reboot`), `env`, `exec`, `nohup`, `command` and `bash` before it, options of
@@ -668,9 +682,11 @@ does not see:
 - a command split over two pastes, or over two lines;
 - a line edited with keys that move the cursor (`^A`, an Escape and a
   letter) and then text typed in the middle;
-- a form shorter than the app's: the shortest forms were written from
-  memory of each platform's parser and were not checked on a device, so a
-  device may accept a shorter one;
+- a form shorter than the app's: each platform's shortest forms come
+  from its vendor's documentation and have not yet been tried on a
+  device, and a host with no platform gets the longer forms of every
+  host for all but `erase`, `reload` and `write` (`req sys reb`, not
+  `req sy reb`; `form`, not `fo`), so a device may accept a shorter one;
 - aliases, macros and scripts on the device;
 - a command quoted or escaped inside the word (`'reboot'`, `"reboot"`,
   `r\eboot`, `bash -c "reboot"`);
@@ -1040,7 +1056,19 @@ that forward alone, and says so.
 
 Local and dynamic forwards listen on `127.0.0.1` (or `::1`) only, never on
 the network. While one is open, **any program on this computer can use its
-port**.
+port**, and on a shared computer (a jump server, say) so can every user
+logged in to it; a dynamic forward is a SOCKS proxy that asks for no login.
+So a forward written in the workspace asks first, as a remote one does (#98).
+The first time a session to the host would open it, the session's pane asks
+before anything listens, showing the forward as written, the device's
+address, where this computer would listen and what a connection reaches (the
+host and port as the device reaches them; for a dynamic forward, wherever the
+program connecting asks). The answers are those of a remote forward, below:
+**Connect without it**, **Open for this session**, or **Always open this
+forward on** *host*, kept in the same file and covering only that forward
+exactly as written: a forward changed in any way, or one added, asks again.
+A host with several forwards asks about each in turn. Forwards that opened
+without a question in earlier versions ask once.
 
 A remote forward lets the device reach a service through this computer, and
 a workspace is shared, so writing one in the workspace only asks. The first
@@ -1149,9 +1177,12 @@ and what you typed meanwhile goes out then.
 - XMODEM pads a file's last block. Receiving, the padding (`0x1A` bytes) at
   the end is removed; a file that really ends in such bytes keeps them only
   with YMODEM, which sends the size.
-- YMODEM names never reach outside the folder (a name with folders in it
-  keeps only its last part), and never replace a file already there:
-  `config.txt` becomes `config (2).txt`.
+- YMODEM names follow ZMODEM's rule (see "File names stay in the folder"
+  below): a name that is not a plain file name (a folder in it, a drive,
+  a Windows device name, invisible characters or one that turns the text
+  around) is skipped and listed on the bar, its blocks taken and dropped,
+  and the rest of the batch still comes. A file never replaces one already
+  there: `config.txt` becomes `config (2).txt`.
 - A file cut short by a cancel or a failure is removed; the files of a
   YMODEM batch received in full before it stay. Receiving with XMODEM into a
   file that exists replaces it only once the transfer completes (it is
@@ -1187,8 +1218,8 @@ sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
   drive (`C:`), a Windows device name (`NUL`, `COM1`), control characters
   or `<>:"|?*`, invisible or blank-looking characters (such as one that
   turns text right to left, so that `exe.pdf` shows), a leading blank, a
-  trailing dot or blank, or more than 236 bytes is skipped (the TFTP
-  server and the Files tab use the same rule), and the bar lists it; the
+  trailing dot or blank, or more than 236 bytes is skipped (YMODEM, the
+  TFTP server and the Files tab use the same rule), and the bar lists it; the
   other files still
   come. A file never replaces one already there: `config.txt` becomes
   `config (2).txt`. A device that asks to run a command on your computer

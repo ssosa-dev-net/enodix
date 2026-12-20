@@ -21,6 +21,12 @@ export interface PastePlan {
   shown: string;
   /** The paste holds control characters other than tab and line breaks. */
   controls: boolean;
+  /** The lines that hold them, each with them named (the first 20), so
+   * the question says which and where however long the paste (#255).
+   * Absent from a plan made before. */
+  controlLines?: ControlLine[];
+  /** How many lines hold them, however many. */
+  controlLineCount?: number;
   /** The bracketed-paste end marker was in it and is not sent. */
   markerRemoved: boolean;
   /** The characters the device's encoding cannot hold (each would be sent
@@ -41,6 +47,67 @@ export interface PastePlan {
   /** What every line goes out with: the core sends no pasted line without
    * its plan's token, nor before the yes when the plan asks (#116). */
   token: string;
+}
+
+/** A line of a paste that holds control characters (the core's
+ * `paste::ControlLine`). */
+export interface ControlLine {
+  /** Which line, from 1, as the text shown counts them. */
+  number: number;
+  /** Each character once, named, never drawn: `^[ (U+001B)`, `U+202E`. */
+  characters: string[];
+}
+
+/** A line with control characters as a question names it. */
+export interface ShownControlLine extends ControlLine {
+  /** In a paste to several sessions, the members whose own text it is
+   * in, when the question shows that text apart (a snippet filled for
+   * each member); its number then counts that text's lines. Empty for a
+   * line of the text the question shows first. */
+  sessions: string[];
+}
+
+/** The lines that hold control characters in a paste, from each member's
+ * own plan (one for a paste into one session), and how many lines hold
+ * them. `text` is what the question shows apart for that member, null or
+ * absent for the text it shows first (the first member's). Members with
+ * the same text count once; the lines of a text shown apart name its
+ * members. In line order, a line of the first text before the others of
+ * its number. */
+export function controlLinesOf(
+  plans: {
+    name?: string;
+    text?: string | null;
+    controlLines?: ControlLine[];
+    controlLineCount?: number;
+  }[],
+): { controlLines: ShownControlLine[]; controlLineCount: number } {
+  // Each text once: the members it goes to (those with a text of their
+  // own) and the first of their plans, which are alike.
+  const texts = new Map<
+    string | null,
+    { plan: (typeof plans)[number]; sessions: string[] }
+  >();
+  for (const plan of plans) {
+    const text = plan.text ?? null;
+    const own = text !== null && plan.name !== undefined ? [plan.name] : [];
+    const same = texts.get(text);
+    if (same) same.sessions.push(...own);
+    else texts.set(text, { plan, sessions: own });
+  }
+  const lines: ShownControlLine[] = [];
+  let count = 0;
+  for (const { plan, sessions } of texts.values()) {
+    count += plan.controlLineCount ?? plan.controlLines?.length ?? 0;
+    for (const line of plan.controlLines ?? [])
+      lines.push({ ...line, characters: [...line.characters], sessions });
+  }
+  return {
+    controlLines: lines.sort(
+      (a, b) => a.number - b.number || a.sessions.length - b.sessions.length,
+    ),
+    controlLineCount: count,
+  };
 }
 
 /** A line that runs a command the command guard knows (#120; the core's

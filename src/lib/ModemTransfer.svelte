@@ -172,7 +172,8 @@
         <code>copy xmodem: flash:</code> in ROMMON), then Start here.
       {:else}
         Start here, then the device's send. The file names a YMODEM device gives
-        never replace a file already in the folder.
+        never leave the folder nor replace a file in it; a name that is not a
+        plain file name is skipped.
       {/if}
       Until it ends, the terminal shows nothing and holds what you type.
     </p>

@@ -113,22 +113,9 @@ mod steps;
 mod tests;
 mod tftp;
 
-/// Overrides the per-user application data folder (the smoke test uses it to
-/// start from a known state).
-const DATA_DIR_VARIABLE: &str = "ENODIX_DATA_DIR";
-
-/// Set to `memory` to keep credential profiles in memory instead of the OS
-/// keychain (the smoke test uses it, so that it never touches the keychain).
-const CREDENTIAL_STORE_VARIABLE: &str = "ENODIX_CREDENTIAL_STORE";
-
-/// Set to a file path to have web links written there, one URL per line,
-/// instead of opened in the browser (the smoke test uses it, so that it
-/// never starts a browser).
-const WEB_LINKS_TO_VARIABLE: &str = "ENODIX_WEB_LINKS_TO";
-
-/// Overrides the release manifest's address (the smoke test points it at a
-/// local server). A release build has its own, from the release script.
-const UPDATE_ENDPOINT_VARIABLE: &str = "ENODIX_UPDATE_ENDPOINT";
+/// What the app takes from its environment and command line (#98): the
+/// core decides which variables a run honours (`enodix_core::launch`).
+use enodix_core::launch::{Launch, CREDENTIAL_STORE_VARIABLE, DATA_DIR_VARIABLE};
 
 /// What every window's WebView2 is started with (#115). wry's own defaults
 /// (no mini menu, no PDF menu, no SmartScreen, sound without a click),
@@ -968,6 +955,21 @@ fn session_auto_reconnect_restart(auto: State<'_, AutoReconnects>, id: u64) {
 #[tauri::command]
 fn app_name(app: AppHandle) -> String {
     product_name(&app)
+}
+
+/// A run started with `--smoke` (#98), and what only such a run honours
+/// beyond the credential store (which `setup` takes).
+struct TestRun {
+    smoke: bool,
+    /// `ENODIX_WEB_LINKS_TO`: web links are written there, not opened.
+    web_links_to: Option<PathBuf>,
+}
+
+/// Whether this run was started with `--smoke`: every window then shows a
+/// banner for the whole run (#98).
+#[tauri::command]
+fn smoke_run(test_run: State<'_, TestRun>) -> bool {
+    test_run.smoke
 }
 
 /// What kind of folder `path` is (#131): the interface asks before opening
@@ -4303,10 +4305,11 @@ fn web_link_open(
     Ok(url)
 }
 
-/// Opens `url` (already checked by the core) in the default browser, or
-/// records it in the `ENODIX_WEB_LINKS_TO` file.
+/// Opens `url` (already checked by the core) in the default browser, or,
+/// in a run started with `--smoke`, records it in the `ENODIX_WEB_LINKS_TO`
+/// file.
 fn open_in_browser(app: &AppHandle, url: &str) -> Result<(), String> {
-    match std::env::var_os(WEB_LINKS_TO_VARIABLE) {
+    match app.state::<TestRun>().web_links_to.clone() {
         Some(file) => {
             use std::io::Write;
             std::fs::OpenOptions::new()
@@ -6371,9 +6374,15 @@ pub fn run() {
     if let Some(updater) = updater {
         builder = builder.plugin(updater);
     }
+    // A variable set and ignored is told on standard error (#98), like the
+    // shell's other warnings: the app keeps no log of its own, and a
+    // Windows release build has no console to show it.
+    let launch = Launch::of_this_process();
+    for warning in &launch.warnings {
+        eprintln!("{warning}");
+    }
     let start = Start {
-        data_folder: std::env::var_os(DATA_DIR_VARIABLE).map(PathBuf::from),
-        credential_store: std::env::var(CREDENTIAL_STORE_VARIABLE).ok(),
+        launch,
         serial_ports: None,
         updater_config,
         updater_plugin,
@@ -6413,10 +6422,10 @@ fn updater_plugin<R: tauri::Runtime>(
 /// before the app starts. The shell's tests (#70) give their own: a data
 /// folder of their own, credentials in memory, virtual serial ports.
 struct Start {
-    /// `ENODIX_DATA_DIR`: the data folder, else the system's per-user one.
-    data_folder: Option<PathBuf>,
-    /// `ENODIX_CREDENTIAL_STORE`: `memory`, `none`, else the keychain.
-    credential_store: Option<String>,
+    /// The arguments and variables this run honours (#98): the data
+    /// folder (else the system's per-user one), the credential store
+    /// (`memory`, `none`, else the keychain), whether it is a test run.
+    launch: Launch,
     /// The serial ports sessions open, else the system's.
     serial_ports: Option<Arc<dyn SerialPorts>>,
     /// The updater's configuration (a release build's only).
@@ -6432,14 +6441,25 @@ struct Start {
 /// every command the interface calls.
 fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Runtime> {
     let Start {
-        data_folder,
-        credential_store,
+        launch,
         serial_ports: ports,
         updater_config,
         updater_plugin,
         watch_computer,
     } = start;
+    let Launch {
+        smoke,
+        data_folder,
+        credential_store,
+        web_links_to,
+        update_endpoint,
+        warnings: _,
+    } = launch;
     builder
+        .manage(TestRun {
+            smoke,
+            web_links_to,
+        })
         .setup(move |app| {
             // Who the user is, asked of the system off the main thread: a
             // record made before it answers uses the environment's answer,
@@ -6813,7 +6833,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 .parent()
                 .map(PathBuf::from)
                 .unwrap_or_default();
-            let override_address = std::env::var(UPDATE_ENDPOINT_VARIABLE).ok();
+            let override_address = update_endpoint.clone();
             let built_in = updater_config
                 .as_ref()
                 .and_then(|config| config.get("endpoints")?.get(0)?.as_str());
@@ -6982,6 +7002,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             jobs_forget_finished,
             enrich_apply,
             app_name,
+            smoke_run,
             session_auto_reconnect_enable,
             session_auto_reconnect_stop,
             session_auto_reconnect_restart,
