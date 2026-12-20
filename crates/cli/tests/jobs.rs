@@ -1356,7 +1356,12 @@ fn the_plan_reviewed_for_a_schedule_is_the_one_its_run_expects() {
             .env("ENODIX_KEYCHAIN_PREFIX", &prefix)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(0), "{work:?}: {}", stderr(&output));
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{work:?}: {}",
+            stderr(&output)
+        );
     }
     let runs = setup.runs();
     assert_eq!(runs.len(), 2);
@@ -1385,8 +1390,14 @@ fn unregister_schedules_says_what_it_would_remove() {
         assert!(output.status.success(), "{}", stderr(&output));
         assert!(stdout(&output).contains("removed 0 scheduled tasks"));
     }
-    for wrong in [&["unregister-schedules", "--yes", "x"][..], &["unregister-schedules", "--no"]] {
-        assert_eq!(setup.command(wrong).output().unwrap().status.code(), Some(2));
+    for wrong in [
+        &["unregister-schedules", "--yes", "x"][..],
+        &["unregister-schedules", "--no"],
+    ] {
+        assert_eq!(
+            setup.command(wrong).output().unwrap().status.code(),
+            Some(2)
+        );
     }
 }
 

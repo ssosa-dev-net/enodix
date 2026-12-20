@@ -9,6 +9,6 @@ New
   when it is next due and how its last run went, removes it with its
   saved job, and checks the registered tasks when it starts. Schedules
   are kept on this computer, never in the workspace. Uninstalling on
-  Windows removes the tasks; on Linux, `enodix-cli unregister-schedules
-  --yes` does. The portable copy, the AppImage and macOS cannot set
-  schedules [329].
+  Windows removes the tasks; on Linux, run
+  `enodix-cli unregister-schedules --yes` before removing the package.
+  The portable copy, the AppImage and macOS cannot set schedules [329].

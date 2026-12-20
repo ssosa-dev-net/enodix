@@ -181,9 +181,8 @@ impl ScheduleStore {
 
     /// The schedules of `workspace` (an id), in the order they were set.
     pub fn list(&self, workspace: &str) -> Result<Vec<Schedule>, StoreError> {
-        read_yaml::<SchedulesFile>(&self.file(workspace)?).map(|file| {
-            file.map(|file| file.schedules).unwrap_or_default()
-        })
+        read_yaml::<SchedulesFile>(&self.file(workspace)?)
+            .map(|file| file.map(|file| file.schedules).unwrap_or_default())
     }
 
     /// Every workspace's schedules, by workspace id; a file that cannot be

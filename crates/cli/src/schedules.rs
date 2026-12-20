@@ -52,7 +52,9 @@ pub fn unregister(args: &[String]) -> Result<(), Failure> {
     ids.dedup();
     if !confirmed {
         if ids.is_empty() {
-            return print(&format!("{PRODUCT} has registered no scheduled task here\n"));
+            return print(&format!(
+                "{PRODUCT} has registered no scheduled task here\n"
+            ));
         }
         return Err(Failure::Error(format!(
             "this would remove {} {PRODUCT} registered for its schedules; nothing was removed: \

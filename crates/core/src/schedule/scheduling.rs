@@ -487,7 +487,9 @@ impl Scheduling {
             };
             let registration = match system.scheduler.fingerprint(&schedule.id) {
                 Ok(None) => Some(&mut found.registered_again),
-                Ok(Some(fingerprint)) if fingerprint != task.fingerprint => Some(&mut found.updated),
+                Ok(Some(fingerprint)) if fingerprint != task.fingerprint => {
+                    Some(&mut found.updated)
+                }
                 Ok(Some(_)) => None,
                 Err(reason) => {
                     fail(&mut found, reason);

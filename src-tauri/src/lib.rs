@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use enodix_core::activity::{ActivityEntry, ActivityLog};
 use enodix_core::app_state::{resolved_path, same_folder, AppState, KnownWorkspace};
-use enodix_core::schedule;
 use enodix_core::approvals::Approvals;
 use enodix_core::configs::{
     BackedUpHost, ConfigSearch, ConfigSearchResults, ConfigStore, ConfigVersion, HostComparison,
@@ -64,6 +63,7 @@ use enodix_core::private;
 use enodix_core::quick::{
     quick_ssh_target, quick_telnet_target, QuickHost, QuickLogin, QuickSsh, QuickTelnet,
 };
+use enodix_core::schedule;
 use enodix_core::session::{
     list_agent_keys, local_environment, local_shell_for, local_shells, local_start_folder,
     system_ssh_target_asking, AgentApprovals, AgentForwardingDecision, AgentForwardingQuestion,
@@ -6889,8 +6889,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 schedule::SchedulingPlace {
                     local_folder: local_folder.clone(),
                     program: std::env::current_exe()?,
-                    cli: program_folder
-                        .join(format!("enodix-cli{}", std::env::consts::EXE_SUFFIX)),
+                    cli: program_folder.join(format!("enodix-cli{}", std::env::consts::EXE_SUFFIX)),
                     install,
                     data_folder: given_data_folder,
                     product: product_name(app.handle()),

@@ -233,7 +233,10 @@ pub(crate) async fn schedule_set(
             schedule.production,
             schedule.guarded,
         )?;
-        if !plan.review_digest().eq_ignore_ascii_case(schedule.digest.trim()) {
+        if !plan
+            .review_digest()
+            .eq_ignore_ascii_case(schedule.digest.trim())
+        {
             return Err(
                 "the plan changed since it was shown (the workspace or its logins changed): \
                  review it again"
@@ -268,13 +271,21 @@ pub(crate) async fn schedule_remove(app: AppHandle, id: String) -> Result<(), St
 
 /// After the saved job `job` of the workspace `workspace` was deleted: its
 /// schedules go too. What to tell the user, if anything.
-pub(crate) fn job_deleted(schedules: &Schedules, workspace: Option<&str>, job: &str) -> Option<String> {
+pub(crate) fn job_deleted(
+    schedules: &Schedules,
+    workspace: Option<&str>,
+    job: &str,
+) -> Option<String> {
     let workspace = workspace?;
     match schedules.scheduling.remove_job(workspace, job) {
         Ok(gone) if gone.is_empty() => None,
         Ok(gone) => Some(format!(
             "its {} removed too: {}",
-            if gone.len() == 1 { "schedule is" } else { "schedules are" },
+            if gone.len() == 1 {
+                "schedule is"
+            } else {
+                "schedules are"
+            },
             names(&gone)
         )),
         Err(error) => Some(error.to_string()),
@@ -292,7 +303,10 @@ pub(crate) fn job_renamed(
     let workspace = workspace?;
     match schedules.scheduling.rename_job(workspace, from, to) {
         Ok(changed) if changed.is_empty() => None,
-        Ok(changed) => Some(format!("its schedules follow the new name: {}", names(&changed))),
+        Ok(changed) => Some(format!(
+            "its schedules follow the new name: {}",
+            names(&changed)
+        )),
         Err(error) => Some(error.to_string()),
     }
 }

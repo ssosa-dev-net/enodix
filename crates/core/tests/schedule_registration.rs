@@ -11,9 +11,7 @@ mod support;
 
 use std::path::PathBuf;
 
-use chrono::{
-    DateTime, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, TimeZone,
-};
+use chrono::{DateTime, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
 use enodix_core::inventory::Limit;
 use enodix_core::schedule::{
     next_due, read_relay_token, relay_token, scheduling_for, systemd_word, windows_argument,
@@ -102,8 +100,18 @@ fn place() -> Place {
 
 const WS: &str = "0b8e7c2a-1111-4c4c-9d9d-123456789abc";
 
-fn set(scheduling: &Scheduling, place: &Place, new: NewSchedule) -> Result<Schedule, SchedulingError> {
-    scheduling.set(WS, &place.workspace, new, today(), "2026-12-20T10:00:00+01:00")
+fn set(
+    scheduling: &Scheduling,
+    place: &Place,
+    new: NewSchedule,
+) -> Result<Schedule, SchedulingError> {
+    scheduling.set(
+        WS,
+        &place.workspace,
+        new,
+        today(),
+        "2026-12-20T10:00:00+01:00",
+    )
 }
 
 /// How a program built with Microsoft's C runtime splits its command line
@@ -166,7 +174,11 @@ fn split_systemd(line: &str) -> Vec<String> {
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '%' {
-            assert_eq!(chars.next(), Some('%'), "a lone % would be a specifier: {line}");
+            assert_eq!(
+                chars.next(),
+                Some('%'),
+                "a lone % would be a specifier: {line}"
+            );
         }
         text.push(c);
     }
@@ -190,7 +202,11 @@ fn split_systemd(line: &str) -> Vec<String> {
         let mut rest = word.chars();
         while let Some(c) = rest.next() {
             if c == '$' {
-                assert_eq!(rest.next(), Some('$'), "a lone $ would be a variable: {line}");
+                assert_eq!(
+                    rest.next(),
+                    Some('$'),
+                    "a lone $ would be a variable: {line}"
+                );
             }
             unescaped.push(c);
         }
@@ -252,7 +268,11 @@ fn a_task_holds_no_name_folder_or_filter_task_scheduler_could_read() {
         ..set(
             &scheduling,
             &place,
-            new(AWKWARD_NAME.trim(), job(AWKWARD_JOB), Limit::Filter(AWKWARD_FILTER.into())),
+            new(
+                AWKWARD_NAME.trim(),
+                job(AWKWARD_JOB),
+                Limit::Filter(AWKWARD_FILTER.into()),
+            ),
         )
         .unwrap()
     };
@@ -273,7 +293,9 @@ fn a_task_holds_no_name_folder_or_filter_task_scheduler_could_read() {
     assert_eq!(split[0], RELAY_ARGUMENT);
     let relayed = read_relay_token(&split[1]).unwrap();
     assert_eq!(relayed.arguments, schedule.run().arguments().unwrap());
-    assert!(relayed.arguments.contains(&format!("--filter={AWKWARD_FILTER}")));
+    assert!(relayed
+        .arguments
+        .contains(&format!("--filter={AWKWARD_FILTER}")));
     assert_eq!(relayed.arguments.last().unwrap(), AWKWARD_JOB);
     assert_eq!(relayed.data_folder, None);
     // The name is shown, escaped, where Task Scheduler expands nothing.
@@ -292,7 +314,11 @@ fn an_app_folder_holding_a_percent_is_refused_on_windows() {
         windows(r"C:\Users\100%off\enodix\enodix.exe"),
         MemoryScheduler::new().boxed(),
     );
-    let refused = set(&scheduling, &place, new("Nightly", ScheduledWork::Backup, Limit::All));
+    let refused = set(
+        &scheduling,
+        &place,
+        new("Nightly", ScheduledWork::Backup, Limit::All),
+    );
     assert!(matches!(
         refused,
         Err(SchedulingError::Task(TaskProblem::Percent(_)))
@@ -314,7 +340,11 @@ fn a_systemd_service_runs_the_arguments_as_they_were_given() {
         ..set(
             &scheduling,
             &place,
-            new(AWKWARD_NAME.trim(), job(AWKWARD_JOB), Limit::Folder(AWKWARD_FILTER.into())),
+            new(
+                AWKWARD_NAME.trim(),
+                job(AWKWARD_JOB),
+                Limit::Folder(AWKWARD_FILTER.into()),
+            ),
         )
         .unwrap()
     };
@@ -346,7 +376,10 @@ fn a_systemd_service_runs_the_arguments_as_they_were_given() {
             .lines()
             .filter(|line| !line.starts_with("ExecStart="))
             .collect();
-        assert!(!outside.contains("Nightly") && !outside.contains("PATH"), "{unit}");
+        assert!(
+            !outside.contains("Nightly") && !outside.contains("PATH"),
+            "{unit}"
+        );
         assert!(unit.contains(&format!("Description=enodix schedule {}", schedule.id)));
     }
     assert!(timer.contains("OnCalendar=*-*-* 02:00:00"));
@@ -389,7 +422,13 @@ fn the_relay_starts_only_a_scheduled_run() {
         &["clear-keychain", "--yes"][..],
         &["run", "--", "ws", "job"],
         &["run", "--scheduled=x", "--", "ws", "job"],
-        &["credentials", "--scheduled=x", "--expect-digest=ab", "ws", "host"],
+        &[
+            "credentials",
+            "--scheduled=x",
+            "--expect-digest=ab",
+            "ws",
+            "host",
+        ],
         // The switch after the end of the options is a value, not a switch.
         &["backup", "--", "--scheduled=x", "--expect-digest=ab"],
         &[],
@@ -411,8 +450,16 @@ fn a_schedule_is_kept_by_workspace_id_and_registered() {
     let place = place();
     let memory = MemoryScheduler::new();
     let scheduling = Scheduling::new(&place.folder, systemd(None), memory.boxed());
-    let schedule = set(&scheduling, &place, new("Nightly", job("Save configs"), Limit::All)).unwrap();
-    assert_eq!(scheduling.list(WS).unwrap(), std::slice::from_ref(&schedule));
+    let schedule = set(
+        &scheduling,
+        &place,
+        new("Nightly", job("Save configs"), Limit::All),
+    )
+    .unwrap();
+    assert_eq!(
+        scheduling.list(WS).unwrap(),
+        std::slice::from_ref(&schedule)
+    );
     assert!(place.folder.join(format!("{WS}.yaml")).is_file());
     assert_eq!(memory.tasks().keys().collect::<Vec<_>>(), [&schedule.id]);
     assert_eq!(schedule.since, "2026-12-20");
@@ -420,7 +467,11 @@ fn a_schedule_is_kept_by_workspace_id_and_registered() {
 
     // Names are the workspace's own, ignoring case.
     assert_eq!(
-        set(&scheduling, &place, new("NIGHTLY", ScheduledWork::Backup, Limit::All)),
+        set(
+            &scheduling,
+            &place,
+            new("NIGHTLY", ScheduledWork::Backup, Limit::All)
+        ),
         Err(SchedulingError::NameTaken("NIGHTLY".into()))
     );
     // A change keeps its id and registers over the task.
@@ -433,28 +484,46 @@ fn a_schedule_is_kept_by_workspace_id_and_registered() {
     let changed = set(&scheduling, &place, change).unwrap();
     assert_eq!(changed.id, schedule.id);
     assert_eq!(scheduling.list(WS).unwrap().len(), 1);
-    assert_eq!(memory.calls(), [format!("+{}", schedule.id), format!("+{}", schedule.id)]);
+    assert_eq!(
+        memory.calls(),
+        [format!("+{}", schedule.id), format!("+{}", schedule.id)]
+    );
 
     // What the binary would not take is refused before anything is kept.
     let mut blank = new("  ", ScheduledWork::Backup, Limit::All);
-    assert!(matches!(set(&scheduling, &place, blank.clone()), Err(SchedulingError::Invalid(_))));
+    assert!(matches!(
+        set(&scheduling, &place, blank.clone()),
+        Err(SchedulingError::Invalid(_))
+    ));
     blank.name = "Weekly".into();
     blank.when = ScheduleWhen::Weekly {
         days: Vec::new(),
         at: at("02:00"),
     };
-    assert!(matches!(set(&scheduling, &place, blank.clone()), Err(SchedulingError::Invalid(_))));
+    assert!(matches!(
+        set(&scheduling, &place, blank.clone()),
+        Err(SchedulingError::Invalid(_))
+    ));
     blank.when = ScheduleWhen::Weekly {
         days: vec![Day::Mon],
         at: at("02:00"),
     };
     blank.digest = String::new();
-    assert!(matches!(set(&scheduling, &place, blank), Err(SchedulingError::Invalid(_))));
+    assert!(matches!(
+        set(&scheduling, &place, blank),
+        Err(SchedulingError::Invalid(_))
+    ));
     assert_eq!(
-        scheduling.set("../elsewhere", &place.workspace, new("x", ScheduledWork::Backup, Limit::All), today(), ""),
-        Err(SchedulingError::Store(enodix_core::schedule::StoreError::WorkspaceId(
-            "../elsewhere".into()
-        )))
+        scheduling.set(
+            "../elsewhere",
+            &place.workspace,
+            new("x", ScheduledWork::Backup, Limit::All),
+            today(),
+            ""
+        ),
+        Err(SchedulingError::Store(
+            enodix_core::schedule::StoreError::WorkspaceId("../elsewhere".into())
+        ))
     );
 }
 
@@ -463,9 +532,18 @@ fn a_schedule_the_system_refuses_is_not_kept_and_says_why() {
     let place = place();
     let memory = MemoryScheduler::new();
     let scheduling = Scheduling::new(&place.folder, systemd(None), memory.boxed());
-    let kept = set(&scheduling, &place, new("Kept", ScheduledWork::Backup, Limit::All)).unwrap();
+    let kept = set(
+        &scheduling,
+        &place,
+        new("Kept", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
     memory.refuse_registering(Some("Access is denied."));
-    let refused = set(&scheduling, &place, new("Refused", ScheduledWork::Backup, Limit::All));
+    let refused = set(
+        &scheduling,
+        &place,
+        new("Refused", ScheduledWork::Backup, Limit::All),
+    );
     assert_eq!(
         refused,
         Err(SchedulingError::Register {
@@ -474,7 +552,10 @@ fn a_schedule_the_system_refuses_is_not_kept_and_says_why() {
         })
     );
     assert_eq!(scheduling.list(WS).unwrap(), [kept]);
-    assert!(refused.unwrap_err().to_string().contains("Access is denied."));
+    assert!(refused
+        .unwrap_err()
+        .to_string()
+        .contains("Access is denied."));
 }
 
 #[test]
@@ -482,18 +563,37 @@ fn removing_a_schedule_removes_its_task_and_a_refusal_is_said_then_put_right() {
     let place = place();
     let memory = MemoryScheduler::new();
     let scheduling = Scheduling::new(&place.folder, systemd(None), memory.boxed());
-    let one = set(&scheduling, &place, new("One", ScheduledWork::Backup, Limit::All)).unwrap();
-    let two = set(&scheduling, &place, new("Two", ScheduledWork::Backup, Limit::All)).unwrap();
+    let one = set(
+        &scheduling,
+        &place,
+        new("One", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
+    let two = set(
+        &scheduling,
+        &place,
+        new("Two", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
     scheduling.remove(WS, &one.id).unwrap();
     assert_eq!(memory.tasks().keys().collect::<Vec<_>>(), [&two.id]);
-    assert_eq!(scheduling.remove(WS, &one.id), Err(SchedulingError::NoSuchSchedule));
+    assert_eq!(
+        scheduling.remove(WS, &one.id),
+        Err(SchedulingError::NoSuchSchedule)
+    );
 
     memory.refuse_removing(Some("busy"));
     let refused = scheduling.remove(WS, &two.id).unwrap_err();
     assert!(matches!(refused, SchedulingError::Unregister { .. }));
     assert!(refused.to_string().contains("busy"));
-    assert!(scheduling.list(WS).unwrap().is_empty(), "the schedule itself is gone");
-    assert!(memory.tasks().contains_key(&two.id), "its task is still there");
+    assert!(
+        scheduling.list(WS).unwrap().is_empty(),
+        "the schedule itself is gone"
+    );
+    assert!(
+        memory.tasks().contains_key(&two.id),
+        "its task is still there"
+    );
 
     // The next start's check removes it.
     memory.refuse_removing(None);
@@ -508,25 +608,57 @@ fn a_deleted_or_renamed_job_and_a_forgotten_workspace_take_their_schedules_along
     let place = place();
     let memory = MemoryScheduler::new();
     let scheduling = Scheduling::new(&place.folder, systemd(None), memory.boxed());
-    let backup = set(&scheduling, &place, new("Backup", ScheduledWork::Backup, Limit::All)).unwrap();
-    let first = set(&scheduling, &place, new("First", job("Save configs"), Limit::All)).unwrap();
-    let second = set(&scheduling, &place, new("Second", job("save CONFIGS"), Limit::All)).unwrap();
-    let other = set(&scheduling, &place, new("Other", job("Other job"), Limit::All)).unwrap();
+    let backup = set(
+        &scheduling,
+        &place,
+        new("Backup", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
+    let first = set(
+        &scheduling,
+        &place,
+        new("First", job("Save configs"), Limit::All),
+    )
+    .unwrap();
+    let second = set(
+        &scheduling,
+        &place,
+        new("Second", job("save CONFIGS"), Limit::All),
+    )
+    .unwrap();
+    let other = set(
+        &scheduling,
+        &place,
+        new("Other", job("Other job"), Limit::All),
+    )
+    .unwrap();
 
-    let renamed = scheduling.rename_job(WS, "Save Configs", "Configs").unwrap();
+    let renamed = scheduling
+        .rename_job(WS, "Save Configs", "Configs")
+        .unwrap();
     assert_eq!(renamed.len(), 2);
     for schedule in scheduling.list(WS).unwrap() {
         if schedule.id == first.id || schedule.id == second.id {
             assert_eq!(schedule.job(), Some("Configs"));
             let task = &memory.tasks()[&schedule.id];
-            let TaskDefinition::Systemd { service, .. } = &task.definition else { panic!() };
-            assert!(service.contains("\"Configs\"\n"), "registered again: {service}");
+            let TaskDefinition::Systemd { service, .. } = &task.definition else {
+                panic!()
+            };
+            assert!(
+                service.contains("\"Configs\"\n"),
+                "registered again: {service}"
+            );
         }
     }
 
     let gone = scheduling.remove_job(WS, "configs").unwrap();
     assert_eq!(gone.len(), 2);
-    let left: Vec<String> = scheduling.list(WS).unwrap().into_iter().map(|s| s.id).collect();
+    let left: Vec<String> = scheduling
+        .list(WS)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
     assert_eq!(left, [backup.id.clone(), other.id.clone()]);
     assert!(!memory.tasks().contains_key(&first.id));
 
@@ -539,7 +671,10 @@ fn a_deleted_or_renamed_job_and_a_forgotten_workspace_take_their_schedules_along
         panic!()
     };
     assert!(service.contains(&systemd_word(&moved.display().to_string()).unwrap()));
-    assert!(scheduling.remove_workspace(&place.workspace).unwrap().is_empty());
+    assert!(scheduling
+        .remove_workspace(&place.workspace)
+        .unwrap()
+        .is_empty());
 
     let gone = scheduling.remove_workspace(&moved).unwrap();
     assert_eq!(gone.len(), 2);
@@ -552,8 +687,18 @@ fn the_start_puts_back_a_task_that_is_gone_and_one_that_is_out_of_date() {
     let place = place();
     let memory = MemoryScheduler::new();
     let scheduling = Scheduling::new(&place.folder, systemd(None), memory.boxed());
-    let gone = set(&scheduling, &place, new("Gone", ScheduledWork::Backup, Limit::All)).unwrap();
-    let kept = set(&scheduling, &place, new("Kept", ScheduledWork::Backup, Limit::All)).unwrap();
+    let gone = set(
+        &scheduling,
+        &place,
+        new("Gone", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
+    let kept = set(
+        &scheduling,
+        &place,
+        new("Kept", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
     memory.drop_task(&gone.id);
     let found = scheduling.reconcile();
     assert_eq!(found.registered_again.len(), 1);
@@ -604,8 +749,18 @@ fn uninstalling_removes_every_task_and_keeps_the_schedules() {
     let place = place();
     let memory = MemoryScheduler::new();
     let scheduling = Scheduling::new(&place.folder, systemd(None), memory.boxed());
-    set(&scheduling, &place, new("One", ScheduledWork::Backup, Limit::All)).unwrap();
-    set(&scheduling, &place, new("Two", ScheduledWork::Backup, Limit::All)).unwrap();
+    set(
+        &scheduling,
+        &place,
+        new("One", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
+    set(
+        &scheduling,
+        &place,
+        new("Two", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
     assert_eq!(scheduling.unregister_all().unwrap().len(), 2);
     assert!(memory.tasks().is_empty());
     assert_eq!(scheduling.list(WS).unwrap().len(), 2);
@@ -648,7 +803,13 @@ fn a_portable_copy_and_macos_cannot_set_a_schedule_and_a_test_run_writes_to_a_fo
     let smoke = scheduling_for(place(InstallKind::Portable, Some(tasks.clone())));
     assert_eq!(smoke.refused(), None);
     let schedule = smoke
-        .set(WS, &workspace, new("Nightly", ScheduledWork::Backup, Limit::All), today(), "")
+        .set(
+            WS,
+            &workspace,
+            new("Nightly", ScheduledWork::Backup, Limit::All),
+            today(),
+            "",
+        )
         .unwrap();
     let written: Vec<PathBuf> = std::fs::read_dir(&tasks)
         .unwrap()
@@ -658,7 +819,10 @@ fn a_portable_copy_and_macos_cannot_set_a_schedule_and_a_test_run_writes_to_a_fo
     assert!(written
         .iter()
         .all(|file| file.file_stem().unwrap() == schedule.id.as_str()));
-    assert!(smoke.reconcile().is_empty(), "what is written is found again");
+    assert!(
+        smoke.reconcile().is_empty(),
+        "what is written is found again"
+    );
     smoke.remove(WS, &schedule.id).unwrap();
     assert_eq!(std::fs::read_dir(&tasks).unwrap().count(), 0);
 }
@@ -766,7 +930,10 @@ fn task_scheduler_takes_the_task_and_removes_it() {
     getrandom::fill(&mut random).unwrap();
     let product = format!(
         "enodix-test-{}",
-        random.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        random
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
     );
     let relay = std::env::current_exe().unwrap();
     let settings = RunnerSettings {
@@ -780,7 +947,11 @@ fn task_scheduler_takes_the_task_and_removes_it() {
         let schedule = set(
             &scheduling,
             &place,
-            new(AWKWARD_NAME.trim(), job(AWKWARD_JOB), Limit::Filter(AWKWARD_FILTER.into())),
+            new(
+                AWKWARD_NAME.trim(),
+                job(AWKWARD_JOB),
+                Limit::Filter(AWKWARD_FILTER.into()),
+            ),
         )
         .unwrap();
         let task = scheduling.task(&schedule).unwrap();

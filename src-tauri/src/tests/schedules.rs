@@ -97,13 +97,20 @@ fn a_schedule_is_set_with_the_plan_shown_listed_and_removed_with_its_job() {
 
     let shown = plan(&app);
     let digest = shown["digest"].as_str().unwrap().to_string();
-    assert_eq!(shown["plan"]["hosts"].as_array().unwrap().len(), 1, "{shown}");
+    assert_eq!(
+        shown["plan"]["hosts"].as_array().unwrap().len(),
+        1,
+        "{shown}"
+    );
 
     // A digest that is not the plan's is refused.
     let refused = app
         .invoke("schedule_set", new_schedule(&"ab".repeat(32)))
         .unwrap_err();
-    assert!(refused.as_str().unwrap().contains("review it again"), "{refused}");
+    assert!(
+        refused.as_str().unwrap().contains("review it again"),
+        "{refused}"
+    );
 
     let set = app.call("schedule_set", new_schedule(&digest));
     let id = set["id"].as_str().unwrap().to_string();
@@ -113,9 +120,11 @@ fn a_schedule_is_set_with_the_plan_shown_listed_and_removed_with_its_job() {
     assert_eq!(set["workspace"], json!(root));
     // Written where a test run keeps its tasks, never registered.
     let tasks = app.data_folder().join("smoke-scheduled-tasks");
-    assert!(fs::read_dir(&tasks)
+    assert!(fs::read_dir(&tasks).unwrap().any(|entry| entry
         .unwrap()
-        .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(&id)));
+        .file_name()
+        .to_string_lossy()
+        .starts_with(&id)));
 
     let view = app.call("schedules_list", json!({}));
     assert_eq!(view["schedules"].as_array().unwrap().len(), 1);
@@ -133,11 +142,17 @@ fn a_schedule_is_set_with_the_plan_shown_listed_and_removed_with_its_job() {
             },
         }),
     );
-    assert!(renamed["result"].as_str().unwrap().contains("Nightly"), "{renamed}");
+    assert!(
+        renamed["result"].as_str().unwrap().contains("Nightly"),
+        "{renamed}"
+    );
     let view = app.call("schedules_list", json!({}));
     assert_eq!(view["schedules"][0]["work"]["name"], "Hello all");
     let deleted = app.call("saved_job_delete", json!({ "name": "Hello all" }));
-    assert!(deleted["result"].as_str().unwrap().contains("removed"), "{deleted}");
+    assert!(
+        deleted["result"].as_str().unwrap().contains("removed"),
+        "{deleted}"
+    );
     let view = app.call("schedules_list", json!({}));
     assert_eq!(view["schedules"], json!([]));
     assert_eq!(fs::read_dir(&tasks).unwrap().count(), 0);
@@ -155,7 +170,10 @@ fn removing_a_schedule_removes_its_task() {
         .unwrap()
         .to_string();
     app.call("schedule_remove", json!({ "id": id }));
-    assert_eq!(app.call("schedules_list", json!({}))["schedules"], json!([]));
+    assert_eq!(
+        app.call("schedules_list", json!({}))["schedules"],
+        json!([])
+    );
     let tasks = app.data_folder().join("smoke-scheduled-tasks");
     assert_eq!(fs::read_dir(&tasks).unwrap().count(), 0);
     assert!(app.invoke("schedule_remove", json!({ "id": id })).is_err());

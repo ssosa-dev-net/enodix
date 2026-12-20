@@ -257,7 +257,11 @@ impl SystemScheduler for SystemdUser {
         if !timer_file.is_file() {
             return Ok(None);
         }
-        let read = |file: &Path| fs::read_to_string(file).ok().and_then(|text| fingerprint_in(&text));
+        let read = |file: &Path| {
+            fs::read_to_string(file)
+                .ok()
+                .and_then(|text| fingerprint_in(&text))
+        };
         Ok(Some(match (read(&service_file), read(&timer_file)) {
             (Some(one), Some(other)) if one == other => one,
             _ => String::new(),
