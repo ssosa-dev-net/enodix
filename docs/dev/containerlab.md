@@ -240,7 +240,8 @@ node, which asks its code as a jump host; the example reaches FRR through
    --reset` (`enodixtac` on `tacacs1`);
 3. a job on the host is left out and the reason names the question ("the
    login asked "Verification code:" ...; a job never answers login
-   questions"); the jump host's question is titled with its name.
+   questions"); the jump host's question names the jump host as the one
+   that asks.
 
 For `pam-expired`: a terminal login shows the change request and the app
 answers nothing of it. OpenSSH's sshd with PAM runs the password change on

@@ -353,7 +353,16 @@ impl Tried {
         self.prompts
             .iter()
             .flat_map(|prompt| {
-                let name = prompt.name.clone();
+                // Who asks, as the app names it (#345): a jump host on
+                // the way is named before the server's own title.
+                let name = match prompt
+                    .device
+                    .as_ref()
+                    .and_then(|device| device.jump_host.as_deref())
+                {
+                    Some(jump_host) => format!("Jump host {jump_host}: {}", prompt.name),
+                    None => prompt.name.clone(),
+                };
                 prompt
                     .questions
                     .iter()
@@ -477,7 +486,7 @@ pub async fn check(run: &LabRun, node: &LoginNode) -> Outcome {
 async fn one_time_code(run: &LabRun, node: &LoginNode) -> Result<String, String> {
     let manager = run.manager();
     let target = target(run, node)?;
-    // The jump host's question is titled with its name (#98).
+    // The jump host's question names it as the asker (#98, #345).
     let via = node.via.as_ref().map(|via| format!("{via}.yaml"));
 
     // 1. The question is shown, the right code logs in.
@@ -514,7 +523,16 @@ async fn one_time_code(run: &LabRun, node: &LoginNode) -> Result<String, String>
         ));
     }
     if let Some(via) = &via {
-        if !tried.prompts.iter().any(|prompt| prompt.name.contains(via)) {
+        // Since #345 a server's own questions name who asks in `device`,
+        // never in the server's words.
+        let named = |prompt: &LoginPrompt| {
+            prompt
+                .device
+                .as_ref()
+                .and_then(|device| device.jump_host.as_deref())
+                .is_some_and(|jump_host| jump_host.contains(via.as_str()))
+        };
+        if !tried.prompts.iter().any(named) {
             return Err(format!(
                 "the question does not say the jump host {via} asks it: {shown:?}"
             ));
