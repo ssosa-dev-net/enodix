@@ -158,5 +158,22 @@ class FindCli(unittest.TestCase):
         self.assertEqual(_cli.option("--folder", "-old"), ["--folder=-old"])
 
 
+class LeadingOptions(unittest.TestCase):
+    """What goes before the command (#98): the test run's option only in
+    this package's own tests, never read from the environment, so the
+    binary ignores the keychain prefix a wrapper may set for a script."""
+
+    def test_only_the_package_s_tests_mark_a_test_run(self) -> None:
+        with mock.patch.object(_cli, "_TEST_RUN", False):
+            with mock.patch.dict(os.environ, {"ENODIX_KEYCHAIN_PREFIX": "planted"}):
+                self.assertEqual(_cli.leading_options(job=False), [_cli.APPROVAL_OPTION])
+                self.assertEqual(_cli.leading_options(job=True), [])
+        with mock.patch.object(_cli, "_TEST_RUN", True):
+            self.assertEqual(
+                _cli.leading_options(job=False), [_cli.TEST_RUN_OPTION, _cli.APPROVAL_OPTION]
+            )
+            self.assertEqual(_cli.leading_options(job=True), [_cli.TEST_RUN_OPTION])
+
+
 if __name__ == "__main__":
     unittest.main()

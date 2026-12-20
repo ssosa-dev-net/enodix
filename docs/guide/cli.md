@@ -570,6 +570,26 @@ rid of them). Without `--yes` it only says how many it would remove. The
 uninstaller runs it on Windows; on Linux, run it before you remove the
 package ([enodix on Linux](linux.md#remove-it)).
 
+## The environment it reads
+
+- `ENODIX_DATA_DIR`: the data folder, in place of the per-user one, as for
+  the app (a portable install, a separate profile). The app sets it for the
+  local shells and scripts it starts, so that `enodix-cli` finds it.
+- `ENODIX_JOB_TARGETS` and `ENODIX_AGENT_TOKEN`: set by the app for a
+  script job. The first limits every command to the job's hosts; the
+  second is the job's token, which the app checks.
+- `ENODIX_KEYCHAIN_PREFIX` and `ENODIX_FORMER_KEYCHAIN_PREFIXES`: keychain
+  entries under another name than enodix's, for enodix's own tests. They
+  are honoured only when the command line starts with `--test-run`
+  (`enodix-cli --test-run credentials ...`), which then says on standard
+  error that a test prefix is in use. Set without it, they are ignored,
+  with a warning on standard error, and the app's own entries are used;
+  `clear-keychain` refuses to run (status 2) rather than remove the app's
+  entries in their place. This makes it harder for a program that sets
+  your scripts' environment to point them at logins planted under another
+  name, but does not stop it: it can still set `ENODIX_DATA_DIR` or, for
+  the Python package, `ENODIX_CLI` (see [trust](../trust.md)).
+
 ## Using it from Python
 
 The Python package in `python/` uses `enodix-cli` for you: see

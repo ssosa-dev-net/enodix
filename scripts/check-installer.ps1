@@ -148,6 +148,9 @@ function StartCli([string]$folder) {
   $start.RedirectStandardInput = $true
   $start.RedirectStandardOutput = $true
   $start.CreateNoWindow = $true
+  # An empty workspace opens no store. The prefix is still this check's own:
+  # an older release honours it without --test-run (which it would not
+  # understand); the new one ignores it, with a warning.
   $start.EnvironmentVariables["ENODIX_DATA_DIR"] = Join-Path $scratch "data"
   $start.EnvironmentVariables["ENODIX_KEYCHAIN_PREFIX"] = "enodix-test-installer-check-$PID"
   $process = [System.Diagnostics.Process]::Start($start)
@@ -168,11 +171,11 @@ function StoppedCli([string]$folder) {
 }
 
 # The installed headless binary's clear-keychain, as the uninstaller runs it,
-# on a keychain prefix of this check's own (never the app's entries): without
-# --yes it removes nothing and fails, with it (what the uninstaller passes) it
-# succeeds.
+# on a keychain prefix of this check's own (never the app's entries; the
+# binary honours it only with --test-run): without --yes it removes nothing
+# and fails, with it (what the uninstaller passes) it succeeds.
 function CheckClearKeychain([string]$folder) {
-  foreach ($arguments in "clear-keychain", "clear-keychain --yes") {
+  foreach ($arguments in "--test-run clear-keychain", "--test-run clear-keychain --yes") {
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = Join-Path $folder $cli
     $start.Arguments = $arguments

@@ -14,6 +14,7 @@
 //! Python package keeps it in memory and gives it to the next run. Without
 //! it (by hand), every run is asked again.
 
+use std::ffi::OsString;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -93,12 +94,22 @@ const IDENTIFIER: &str = env!("ENODIX_IDENTIFIER");
 /// Overrides the per-user data folder, as for the app.
 const DATA_DIR_VARIABLE: &str = "ENODIX_DATA_DIR";
 /// Overrides the keychain entries' prefix (the tests' own, never the app's
-/// real entries).
+/// real entries). Honoured with [`TEST_RUN_OPTION`] only.
 const KEYCHAIN_PREFIX_VARIABLE: &str = "ENODIX_KEYCHAIN_PREFIX";
 /// With [`KEYCHAIN_PREFIX_VARIABLE`], the prefixes that stand for the
 /// app's former identifiers (#185), oldest first and separated by commas;
-/// alone it is not read.
+/// alone it is not read. Honoured with [`TEST_RUN_OPTION`] only.
 const FORMER_KEYCHAIN_PREFIXES_VARIABLE: &str = "ENODIX_FORMER_KEYCHAIN_PREFIXES";
+/// The option, before the command, that marks a test run (#98): only then
+/// are [`KEYCHAIN_PREFIX_VARIABLE`] and [`FORMER_KEYCHAIN_PREFIXES_VARIABLE`]
+/// honoured. A wrapper that sets them could otherwise point scripts at
+/// keychain entries planted under another prefix. Without it they are
+/// ignored, with a warning (`clear-keychain` refuses instead). The app's
+/// `--smoke` is the same rule.
+pub const TEST_RUN_OPTION: &str = "--test-run";
+/// The keychain prefixes of a test run ([`read_test_variables`]); `None`
+/// (or unset): the app's own.
+static TEST_PREFIXES: OnceLock<Option<(String, Vec<String>)>> = OnceLock::new();
 /// How many times a wrong master password may be typed.
 const PASSWORD_ATTEMPTS: usize = 3;
 
@@ -319,25 +330,114 @@ fn counted(count: usize, noun: &str) -> String {
     }
 }
 
-/// The prefixes of the app's entries in the keychain, under its identifier
-/// and its former ones (oldest first), or the tests' own
-/// ([`KEYCHAIN_PREFIX_VARIABLE`], with [`FORMER_KEYCHAIN_PREFIXES_VARIABLE`]
-/// if set).
-fn prefixes() -> (String, Vec<String>) {
-    match std::env::var(KEYCHAIN_PREFIX_VARIABLE) {
-        Ok(prefix) => (
-            prefix,
-            std::env::var(FORMER_KEYCHAIN_PREFIXES_VARIABLE)
-                .map(|formers| {
-                    formers
-                        .split(',')
-                        .filter(|former| !former.is_empty())
-                        .map(String::from)
-                        .collect()
+/// What the tests' keychain variables mean for this run (#98).
+#[derive(Debug, PartialEq)]
+pub(crate) enum TestVariables {
+    /// None set, or a test run without [`KEYCHAIN_PREFIX_VARIABLE`]: the
+    /// app's own entries.
+    Unset,
+    /// A test run: the prefix and the former ones it names, honoured.
+    Honoured(String, Vec<String>),
+    /// Set without [`TEST_RUN_OPTION`]: the names of those set, ignored.
+    Ignored(Vec<&'static str>),
+}
+
+impl TestVariables {
+    /// What to say on standard error before the command runs (after the
+    /// binary's name): one warning per variable ignored, or one line
+    /// saying a test prefix is in use.
+    pub(crate) fn said(&self) -> Vec<String> {
+        match self {
+            Self::Unset => Vec::new(),
+            Self::Honoured(prefix, _) => vec![format!(
+                "test run ({TEST_RUN_OPTION}): keychain entries under the test prefix \
+                 {prefix:?}, not {PRODUCT}'s own"
+            )],
+            Self::Ignored(names) => names
+                .iter()
+                .map(|name| {
+                    format!(
+                        "warning: {name} is set but ignored: it is honoured only in a test run, \
+                         started with {TEST_RUN_OPTION}"
+                    )
                 })
-                .unwrap_or_default(),
-        ),
-        Err(_) => (
+                .collect(),
+        }
+    }
+
+    /// `clear-keychain` with a variable set but ignored: refused before
+    /// any store opens, rather than removing the app's own entries in
+    /// place of those the variable names.
+    pub(crate) fn refuse_clearing(&self) -> Result<(), Failure> {
+        let Self::Ignored(names) = self else {
+            return Ok(());
+        };
+        let (them, are) = match names.len() {
+            1 => ("it", "is"),
+            _ => ("them", "are"),
+        };
+        Err(Failure::Usage(format!(
+            "{} {are} set, and honoured only in a test run (started with {TEST_RUN_OPTION}): \
+             clear-keychain would remove {PRODUCT}'s own entries instead, so it removed nothing. \
+             Unset {them} to remove {PRODUCT}'s entries",
+            names.join(" and ")
+        )))
+    }
+}
+
+/// Reads the tests' keychain variables once, before the command runs:
+/// honoured in a test run ([`TEST_RUN_OPTION`]), else ignored.
+pub(crate) fn read_test_variables(test_run: bool) -> TestVariables {
+    let read = test_variables(test_run, |name| std::env::var_os(name));
+    let prefixes = match &read {
+        TestVariables::Honoured(prefix, formers) => Some((prefix.clone(), formers.clone())),
+        _ => None,
+    };
+    let _ = TEST_PREFIXES.set(prefixes);
+    read
+}
+
+/// What `variable` says of [`KEYCHAIN_PREFIX_VARIABLE`] (with
+/// [`FORMER_KEYCHAIN_PREFIXES_VARIABLE`] if set) for a run that is a test
+/// run or not.
+fn test_variables(test_run: bool, variable: impl Fn(&str) -> Option<OsString>) -> TestVariables {
+    if !test_run {
+        let names: Vec<&'static str> =
+            [KEYCHAIN_PREFIX_VARIABLE, FORMER_KEYCHAIN_PREFIXES_VARIABLE]
+                .into_iter()
+                .filter(|name| variable(name).is_some())
+                .collect();
+        return if names.is_empty() {
+            TestVariables::Unset
+        } else {
+            TestVariables::Ignored(names)
+        };
+    }
+    let Some(prefix) =
+        variable(KEYCHAIN_PREFIX_VARIABLE).and_then(|value| value.into_string().ok())
+    else {
+        return TestVariables::Unset;
+    };
+    let formers = variable(FORMER_KEYCHAIN_PREFIXES_VARIABLE)
+        .and_then(|value| value.into_string().ok())
+        .map(|formers| {
+            formers
+                .split(',')
+                .filter(|former| !former.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    TestVariables::Honoured(prefix, formers)
+}
+
+/// The prefixes of the app's entries in the keychain, under its identifier
+/// and its former ones (oldest first), or, in a test run, the tests' own
+/// ([`read_test_variables`]).
+fn prefixes() -> (String, Vec<String>) {
+    match TEST_PREFIXES.get().cloned().flatten() {
+        Some(prefixes) => prefixes,
+        None => (
             IDENTIFIER.into(),
             FORMER_IDENTIFIERS.iter().map(|&name| name.into()).collect(),
         ),
@@ -730,4 +830,93 @@ fn no_terminal(app_locked: bool, why: &str) -> Failure {
     Failure::Error(format!(
         "the credentials are in {PRODUCT}'s vault, and {why}: {how}, or run this from a terminal"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn environment(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let pairs: Vec<(String, OsString)> = pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), OsString::from(value)))
+            .collect();
+        move |name| {
+            pairs
+                .iter()
+                .find(|(set, _)| set == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    /// Without the test run's option, the tests' keychain prefixes are
+    /// ignored (the app's own are used) and each set one is warned about;
+    /// `clear-keychain` refuses.
+    #[test]
+    fn the_keychain_variables_are_ignored_outside_a_test_run() {
+        let read = test_variables(
+            false,
+            environment(&[
+                (KEYCHAIN_PREFIX_VARIABLE, "planted"),
+                (FORMER_KEYCHAIN_PREFIXES_VARIABLE, "planted-former"),
+            ]),
+        );
+        assert_eq!(
+            read,
+            TestVariables::Ignored(vec![
+                KEYCHAIN_PREFIX_VARIABLE,
+                FORMER_KEYCHAIN_PREFIXES_VARIABLE
+            ])
+        );
+        assert_eq!(
+            read.said(),
+            [
+                "warning: ENODIX_KEYCHAIN_PREFIX is set but ignored: it is honoured only in a test run, started with --test-run",
+                "warning: ENODIX_FORMER_KEYCHAIN_PREFIXES is set but ignored: it is honoured only in a test run, started with --test-run",
+            ]
+        );
+        assert!(matches!(read.refuse_clearing(), Err(Failure::Usage(_))));
+
+        let read = test_variables(false, environment(&[]));
+        assert_eq!(read, TestVariables::Unset);
+        assert!(read.said().is_empty());
+        assert!(read.refuse_clearing().is_ok());
+    }
+
+    /// In a test run they are honoured, said in one line; the former
+    /// prefixes only with the current one.
+    #[test]
+    fn a_test_run_honours_the_keychain_variables() {
+        let read = test_variables(
+            true,
+            environment(&[
+                (KEYCHAIN_PREFIX_VARIABLE, "enodix-test-1"),
+                (
+                    FORMER_KEYCHAIN_PREFIXES_VARIABLE,
+                    "enodix-test-a,,enodix-test-b",
+                ),
+            ]),
+        );
+        assert_eq!(
+            read,
+            TestVariables::Honoured(
+                "enodix-test-1".to_string(),
+                vec!["enodix-test-a".to_string(), "enodix-test-b".to_string()]
+            )
+        );
+        assert_eq!(
+            read.said(),
+            [format!(
+                "test run (--test-run): keychain entries under the test prefix \"enodix-test-1\", not {PRODUCT}'s own"
+            )]
+        );
+        assert!(read.refuse_clearing().is_ok());
+
+        let read = test_variables(
+            true,
+            environment(&[(FORMER_KEYCHAIN_PREFIXES_VARIABLE, "enodix-test-a")]),
+        );
+        assert_eq!(read, TestVariables::Unset);
+        assert!(read.said().is_empty());
+    }
 }

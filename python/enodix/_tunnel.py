@@ -27,7 +27,6 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from ._cli import (
-    APPROVAL_OPTION,
     CLI_NAME,
     END_OF_OPTIONS,
     FORMAT,
@@ -38,6 +37,7 @@ from ._cli import (
     find_cli,
     in_a_job,
     keep_approval,
+    leading_options,
 )
 
 LOG = logging.getLogger("enodix")
@@ -90,9 +90,7 @@ class Tunnels:
         cli = find_cli()
         compare_version(cli)
         job = in_a_job()
-        command = [str(cli), "tunnel", *args[:end], *named, *args[end:]]
-        if not job:
-            command.insert(1, APPROVAL_OPTION)
+        command = [str(cli), *leading_options(job), "tunnel", *args[:end], *named, *args[end:]]
         try:
             self._process = subprocess.Popen(
                 command,

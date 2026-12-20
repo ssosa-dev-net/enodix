@@ -229,8 +229,18 @@ fn with_a_vault_and_nobody_to_type_it_is_refused_instead_of_waiting() {
 
     let station = Station::new();
     for args in [
-        ["credentials", workspace.to_str().unwrap(), "r1.yaml"],
-        ["secret", workspace.to_str().unwrap(), "netbox-token"],
+        [
+            "--test-run",
+            "credentials",
+            workspace.to_str().unwrap(),
+            "r1.yaml",
+        ],
+        [
+            "--test-run",
+            "secret",
+            workspace.to_str().unwrap(),
+            "netbox-token",
+        ],
     ] {
         let (code, said) = station.run(
             &args,
