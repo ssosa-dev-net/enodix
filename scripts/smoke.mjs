@@ -21376,14 +21376,14 @@ async function serial({
   );
 }
 
-/** The inventory is edited from the tree and the side panel, and each
- * change is checked in the workspace files on disk. */
 /**
  * Port forwards in the host editor (#126), on a host of its own at the
  * workspace's root: one of the workspace's added (saved to the host's
  * file), one the core refuses (its reason shown, nothing saved), then
- * removed; one of the user's own added and removed at once, kept in the
- * data folder and never in the host's file.
+ * removed; one of the user's own added at once, kept in the data folder
+ * and never in the host's file, shown as asking once the host's file
+ * moves it to another address (a pull), kept for the new address only by
+ * its "Keep for" button, then removed.
  */
 async function hostEditorForwards({ evaluate, step }) {
   const json = (value) => JSON.stringify(value);
@@ -21468,6 +21468,40 @@ async function hostEditorForwards({ evaluate, step }) {
   if ((await unsavedCount(evaluate)) !== 0) {
     fail("your own forward counted as an unsaved edit of the host");
   }
+  step(
+    "the host editor kept a forward of the user's own in the data folder, never in the host's file",
+  );
+
+  // The host's file moved to another address outside the app: yours asks
+  // there until kept for it, by the button that names the new address.
+  writeFileSync(hostFile, "name: fwd-edit\naddress: 10.9.9.8\n");
+  const elsewhere = editor(
+    "[data-own-forward=smoke-mine] [data-own-forward-elsewhere]",
+  );
+  await until("your forward shown as asking at the new address", async () =>
+    (
+      await evaluate(
+        `document.querySelector(${json(elsewhere)})?.textContent ?? ""`,
+      )
+    ).includes("10.9.9.8:22 now"),
+  );
+  const keepButton = editor("[data-own-forward-keep=smoke-mine]");
+  const keepText = await evaluate(
+    `document.querySelector(${json(keepButton)})?.textContent ?? ""`,
+  );
+  if (!keepText.includes("10.9.9.8:22")) {
+    fail(`the keep button does not name the new address: ${keepText}`);
+  }
+  await mouseClick(evaluate, keepButton);
+  await until(
+    "your forward kept for the new address",
+    async () =>
+      !(await exists(elsewhere)) && read(ownFile).includes("10.9.9.8"),
+  );
+  step(
+    "a host moved by its file made your forward ask, until kept for the new address it named",
+  );
+
   await mouseClick(evaluate, editor("[data-own-forward-remove=smoke-mine]"));
   await until(
     "your forward removed",
@@ -21475,15 +21509,15 @@ async function hostEditorForwards({ evaluate, step }) {
       !(await exists(editor("[data-own-forward=smoke-mine]"))) &&
       !read(ownFile).includes("smoke-mine"),
   );
-  step(
-    "the host editor kept a forward of the user's own in the data folder, never in the host's file, and removed it",
-  );
+  step("the host editor removed the forward of the user's own");
 
   await closeHostEditor(evaluate);
   rmSync(hostFile);
   await until("fwd-edit gone from the tree", async () => !(await exists(row)));
 }
 
+/** The inventory is edited from the tree and the side panel, and each
+ * change is checked in the workspace files on disk. */
 async function editInventory({
   evaluate,
   text,

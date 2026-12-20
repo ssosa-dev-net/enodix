@@ -3,7 +3,8 @@
 //! them without asking, while the workspace's forwards still ask (#98,
 //! #126), and nothing a workspace's files say can make a forward count as
 //! the user's own: not its name, not another copy of the files with the
-//! same ids, not a host moved to another address.
+//! same ids, not a host moved to another address or port or reached
+//! another way, not an edit of another forward made after such a move.
 //!
 //! The device is the in-process test server, which carries `direct-tcpip`
 //! channels; the forwards reach TCP echo services on the loopback address.
@@ -15,12 +16,12 @@ use std::time::Duration;
 
 use enodix_core::credentials::Profiles;
 use enodix_core::session::{
-    ForwardQuestionKind, HostSession, HostWay, OpenOptions, OwnForwardError, OwnForwards,
-    RemoteForwardDecision, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
-    TerminalSize, OWN_FORWARDS_FILE,
+    ForwardQuestionKind, HostOwnForwards, HostSession, HostWay, OpenOptions, OwnForwardError,
+    OwnForwards, Reconnection, RemoteForwardDecision, SessionEvent, SessionEvents, SessionId,
+    SessionManager, SessionState, TerminalSize, OWN_FORWARDS_FILE,
 };
 use enodix_core::workspace::{ForwardSetting, HostId};
-use support::forwards::{banner, first_question, listening_port, logged_in};
+use support::forwards::{banner, first_question, listening_port, logged_in, next_question};
 use support::jobs::{host, Lab};
 use support::tcp::TcpService;
 use support::{next_state, TestSshServer};
@@ -63,16 +64,72 @@ fn open_host(manager: &SessionManager, lab: &Lab, own: bool) -> (SessionId, Sess
     manager.open_host(session, SIZE, options)
 }
 
-/// Saves `forwards` as the user's own forwards of `r1.yaml`.
+/// Adds `forwards` to the user's own forwards of `r1.yaml`, as the editor
+/// does: each for the host as it is shown now.
 fn keep(manager: &SessionManager, lab: &Lab, forwards: &[(&str, String)]) {
-    let forwards: Vec<ForwardSetting> = forwards
-        .iter()
-        .map(|(name, forward)| ForwardSetting::new(*name, forward.as_str()))
-        .collect();
-    manager
-        .own_forwards()
-        .save(&lab.workspace, &r1(), &forwards)
+    add(&manager.own_forwards(), lab, forwards);
+}
+
+fn add(own: &OwnForwards, lab: &Lab, forwards: &[(&str, String)]) {
+    for (name, forward) in forwards {
+        let now = shown(own, lab).now;
+        own.add(
+            &lab.workspace,
+            &r1(),
+            &ForwardSetting::new(*name, forward.as_str()),
+            &now,
+        )
         .unwrap();
+    }
+}
+
+/// The user's own forwards of `r1.yaml` as the editor shows them now.
+fn shown(own: &OwnForwards, lab: &Lab) -> HostOwnForwards {
+    own.of_host(&lab.workspace, &r1()).unwrap()
+}
+
+/// Whether each of the user's own forwards of `r1.yaml` opens unasked now,
+/// by name.
+fn here(own: &OwnForwards, lab: &Lab) -> Vec<(String, bool)> {
+    shown(own, lab)
+        .forwards
+        .into_iter()
+        .map(|forward| (forward.name, forward.here))
+        .collect()
+}
+
+/// Rewrites `r1.yaml` outside the app (a pull, say) and reloads.
+fn pull(lab: &mut Lab, text: String) {
+    std::fs::write(lab.workspace.root().join("r1.yaml"), text).unwrap();
+    lab.reload();
+}
+
+/// The names of the forwards asked about on connecting, in order, each
+/// answered "do not open"; `count` of them.
+async fn asked(
+    manager: &SessionManager,
+    id: SessionId,
+    events: &mut SessionEvents,
+    count: usize,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for n in 0..count {
+        let question = if n == 0 {
+            first_question(events).await
+        } else {
+            next_question(events).await
+        };
+        names.push(question.forward.clone());
+        manager
+            .decide_remote_forward_question(
+                id,
+                question.id,
+                &question.spec,
+                RemoteForwardDecision::DoNotOpen,
+            )
+            .unwrap();
+    }
+    names
 }
 
 /// Connects without any question, the forwards' names it reported.
@@ -239,6 +296,7 @@ async fn another_copy_of_the_workspace_opens_none_of_them() {
         .own_forwards()
         .of_host(&copy.workspace, &r1())
         .unwrap()
+        .forwards
         .is_empty());
     let (id, mut events) = open_host(&manager, &copy, true);
     assert!(connected_unasked(&mut events).await.is_empty());
@@ -254,7 +312,8 @@ async fn another_copy_of_the_workspace_opens_none_of_them() {
 }
 
 #[tokio::test]
-async fn a_host_moved_to_another_address_asks_until_they_are_saved_again() {
+async fn a_host_moved_to_another_port_asks_until_kept_for_it() {
+    // Both servers are on the loopback address: only the port changes.
     let first = TestSshServer::start().await;
     let second = TestSshServer::start().await;
     let service = TcpService::echo("yours").await;
@@ -263,20 +322,12 @@ async fn a_host_moved_to_another_address_asks_until_they_are_saved_again() {
     let spec = format!("L 0:127.0.0.1:{}", service.port());
     keep(&manager, &lab, &[("mine", spec.clone())]);
 
-    // The host's file now points elsewhere (a pull, say).
-    std::fs::write(
-        lab.workspace.root().join("r1.yaml"),
-        host(&second, "frr", ""),
-    )
-    .unwrap();
-    lab.reload();
-    let shown = manager
-        .own_forwards()
-        .of_host(&lab.workspace, &r1())
-        .unwrap();
-    assert_eq!(shown.len(), 1);
-    assert!(!shown[0].here);
-    assert_eq!(shown[0].port, first.port());
+    pull(&mut lab, host(&second, "frr", ""));
+    let now = shown(&manager.own_forwards(), &lab);
+    assert_eq!(now.now.port, second.port());
+    assert_eq!(now.forwards.len(), 1);
+    assert!(!now.forwards[0].here);
+    assert_eq!(now.forwards[0].target.port, first.port());
 
     let (id, mut events) = open_host(&manager, &lab, true);
     let question = first_question(&mut events).await;
@@ -289,20 +340,285 @@ async fn a_host_moved_to_another_address_asks_until_they_are_saved_again() {
     logged_in(&mut events).await;
     assert!(manager.forwards(id).unwrap().is_empty());
 
-    // Saved again, for where the host is now: unasked.
-    keep(&manager, &lab, &[("mine", spec)]);
-    assert!(
-        manager
-            .own_forwards()
-            .of_host(&lab.workspace, &r1())
-            .unwrap()[0]
-            .here
-    );
+    // Kept for where the host is now, as shown: unasked.
+    manager
+        .own_forwards()
+        .keep_here(&lab.workspace, &r1(), "mine", &now.now)
+        .unwrap();
+    assert_eq!(here(&manager.own_forwards(), &lab), [("mine".into(), true)]);
     let (_id, mut events) = open_host(&manager, &lab, true);
     assert_eq!(
         connected_unasked(&mut events).await,
         [("mine".into(), true)]
     );
+}
+
+#[tokio::test]
+async fn a_host_moved_to_another_address_asks() {
+    let server = TestSshServer::start().await;
+    let mut lab = lab_with(&server, "");
+    let manager = manager_in(TempDir::new().unwrap().path());
+    keep(&manager, &lab, &[("mine", "D 0".into())]);
+
+    // The same port at another address.
+    pull(
+        &mut lab,
+        host(&server, "frr", "").replace("127.0.0.1", "127.0.0.2"),
+    );
+    assert_eq!(
+        here(&manager.own_forwards(), &lab),
+        [("mine".into(), false)]
+    );
+    let (_id, mut events) = open_host(&manager, &lab, true);
+    let question = first_question(&mut events).await;
+    assert_eq!(question.forward, "mine");
+    assert_eq!(question.host, "127.0.0.2");
+}
+
+#[tokio::test]
+async fn an_edit_after_a_move_never_moves_the_other_forwards_with_it() {
+    // A pull moves the host to an address of someone else's choosing; the
+    // user then adds, changes and removes forwards. Those kept before still
+    // ask there: only the forward added is kept for the new address, and
+    // only "keep" moves one.
+    let first = TestSshServer::start().await;
+    let second = TestSshServer::start().await;
+    let mut lab = lab_with(&first, "");
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let own = manager.own_forwards();
+    keep(
+        &manager,
+        &lab,
+        &[
+            ("back", "R 8080:127.0.0.1:80".into()),
+            ("mine", "D 0".into()),
+            ("gone", "D 0".into()),
+        ],
+    );
+
+    pull(&mut lab, host(&second, "frr", ""));
+    let before = shown(&own, &lab);
+    let at_first = before.forwards[0].target.clone();
+    add(&own, &lab, &[("new", "D 0".into())]);
+    own.change(&lab.workspace, &r1(), "mine", "D 1", &at_first)
+        .unwrap();
+    own.remove(&lab.workspace, &r1(), "gone").unwrap();
+    let after = shown(&own, &lab);
+    let kept: Vec<(&str, &str, u16, bool)> = after
+        .forwards
+        .iter()
+        .map(|f| (f.name.as_str(), f.forward.as_str(), f.target.port, f.here))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("back", "R 8080:127.0.0.1:80", first.port(), false),
+            ("mine", "D 1", first.port(), false),
+            ("new", "D 0", second.port(), true),
+        ]
+    );
+
+    // On connecting, the two kept before ask; the new one does not.
+    let (id, mut events) = open_host(&manager, &lab, true);
+    assert_eq!(asked(&manager, id, &mut events, 2).await, ["back", "mine"]);
+    let reported = logged_in(&mut events).await.unwrap();
+    let opened: Vec<(String, bool)> = reported.into_iter().map(|s| (s.name, s.own)).collect();
+    assert_eq!(opened, [("new".into(), true)]);
+    assert!(second.remote_forwards().is_empty());
+
+    // The app started again reads the same.
+    let again = OwnForwards::in_data_folder(data.path());
+    assert_eq!(
+        here(&again, &lab),
+        [
+            ("back".into(), false),
+            ("mine".into(), false),
+            ("new".into(), true)
+        ]
+    );
+}
+
+#[test]
+fn a_change_made_on_what_is_no_longer_so_is_refused() {
+    // The editor showed the host at one address; the workspace reloaded
+    // (a pull) before the user's click landed.
+    let mut lab = Lab::new(&[("r1.yaml", "address: 10.0.0.1\n".into())]);
+    let own = OwnForwards::in_memory();
+    add(&own, &lab, &[("mine", "D 1080".into())]);
+    let seen = shown(&own, &lab);
+
+    pull(&mut lab, "address: 10.6.6.6\n".into());
+    for refused in [
+        own.add(
+            &lab.workspace,
+            &r1(),
+            &ForwardSetting::new("other", "D 1081"),
+            &seen.now,
+        ),
+        own.keep_here(&lab.workspace, &r1(), "mine", &seen.now),
+    ] {
+        let error = refused.unwrap_err();
+        assert!(matches!(error, OwnForwardError::Changed(_)), "{error:?}");
+        assert!(error.to_string().contains("10.6.6.6"), "{error}");
+    }
+    // Nothing changed.
+    let now = shown(&own, &lab);
+    assert_eq!(now.forwards.len(), 1);
+    assert_eq!(now.forwards[0].target, seen.now);
+    assert!(!now.forwards[0].here);
+
+    // A forward changed elsewhere since it was shown (kept again for the
+    // new address in another window): a change made on the old is refused.
+    own.keep_here(&lab.workspace, &r1(), "mine", &now.now)
+        .unwrap();
+    let error = own
+        .change(&lab.workspace, &r1(), "mine", "D 1090", &seen.now)
+        .unwrap_err();
+    assert!(matches!(error, OwnForwardError::Changed(_)), "{error:?}");
+    assert_eq!(shown(&own, &lab).forwards[0].forward, "D 1080");
+}
+
+#[tokio::test]
+async fn a_host_reached_another_way_asks_until_kept_again() {
+    // The address and port stay; how the session gets there changes.
+    let server = TestSshServer::start().await;
+    let mut lab = Lab::new(&[
+        ("r1.yaml", host(&server, "frr", "")),
+        ("jump.yaml", host(&server, "frr", "")),
+    ]);
+    lab.put(support::jobs::profile("other", support::USERNAME));
+    let manager = manager_in(TempDir::new().unwrap().path());
+    let own = manager.own_forwards();
+    keep(&manager, &lab, &[("mine", "D 0".into())]);
+    assert_eq!(here(&own, &lab), [("mine".into(), true)]);
+
+    for (change, extra) in [
+        ("a jump host", "jump_host: jump.yaml\n"),
+        ("a proxy", "proxy: socks5://127.0.0.1:1080\n"),
+        ("a proxy command", "proxy_command: ssh -W %h:%p bastion\n"),
+        ("legacy crypto", "legacy_crypto: true\n"),
+        ("another profile", "credential_profile: other\n"),
+    ] {
+        pull(&mut lab, host(&server, "frr", extra));
+        let now = shown(&own, &lab);
+        assert_eq!(
+            (now.now.address.as_str(), now.now.port),
+            ("127.0.0.1", server.port()),
+            "{change}"
+        );
+        assert!(!now.forwards[0].here, "{change}: still unasked");
+    }
+
+    // A jump host's own address counts too.
+    pull(&mut lab, host(&server, "frr", "jump_host: jump.yaml\n"));
+    let via_jump = shown(&own, &lab).now;
+    own.keep_here(&lab.workspace, &r1(), "mine", &via_jump)
+        .unwrap();
+    assert_eq!(here(&own, &lab), [("mine".into(), true)]);
+    std::fs::write(
+        lab.workspace.root().join("jump.yaml"),
+        host(&server, "frr", "").replace("127.0.0.1", "127.0.0.3"),
+    )
+    .unwrap();
+    lab.reload();
+    assert_eq!(here(&own, &lab), [("mine".into(), false)]);
+
+    // On connecting with legacy crypto now: asked.
+    pull(&mut lab, host(&server, "frr", "legacy_crypto: true\n"));
+    let (_id, mut events) = open_host(&manager, &lab, true);
+    assert_eq!(first_question(&mut events).await.forward, "mine");
+}
+
+#[tokio::test]
+async fn a_reconnect_after_a_move_asks() {
+    let first = TestSshServer::start().await;
+    let second = TestSshServer::start().await;
+    let mut lab = lab_with(&first, "");
+    let manager = manager_in(TempDir::new().unwrap().path());
+    keep(&manager, &lab, &[("mine", "D 0".into())]);
+    let (id, mut events) = open_host(&manager, &lab, true);
+    assert_eq!(
+        connected_unasked(&mut events).await,
+        [("mine".into(), true)]
+    );
+    manager.close(id).unwrap();
+    loop {
+        match tokio::time::timeout(support::WAIT, events.next()).await {
+            Ok(Some(SessionEvent::State(SessionState::Closed(_)))) => break,
+            Ok(Some(SessionEvent::Output(bytes))) => events.acknowledge(bytes.len()),
+            Ok(Some(_)) => {}
+            other => panic!("expected the session to close, got {other:?}"),
+        }
+    }
+
+    pull(&mut lab, host(&second, "frr", ""));
+    let origin = manager.origin(id).unwrap().unwrap();
+    let Reconnection::Again(session) =
+        Reconnection::work_out(&origin, Some(&Profiles::new(&lab.store, &lab.workspace))).unwrap()
+    else {
+        panic!("the host is in the open workspace");
+    };
+    let options = OpenOptions {
+        own_forwards: true,
+        ..OpenOptions::default()
+    };
+    let mut events = manager.reconnect_host(id, session, SIZE, options).unwrap();
+    let question = first_question(&mut events).await;
+    assert_eq!(question.forward, "mine");
+    assert_eq!(question.port, second.port());
+}
+
+#[tokio::test]
+async fn a_workspace_whose_id_a_pull_changed_opens_none_of_them() {
+    // The same folder, the same host, but `_workspace.yaml` now names
+    // another workspace: none of the forwards kept for the old one opens,
+    // asked or not.
+    let server = TestSshServer::start().await;
+    let mut lab = lab_with(&server, "");
+    let manager = manager_in(TempDir::new().unwrap().path());
+    keep(&manager, &lab, &[("mine", "D 0".into())]);
+    let identity = lab.workspace.root().join("_workspace.yaml");
+    let text = std::fs::read_to_string(&identity).unwrap();
+    let old = lab.workspace.id().unwrap().to_owned();
+    std::fs::write(&identity, text.replace(&old, "another-workspace")).unwrap();
+    lab.reload();
+    assert_eq!(lab.workspace.id(), Some("another-workspace"));
+    // Its logins are kept under its id too: set up again.
+    lab.put(support::jobs::profile("lab", support::USERNAME));
+
+    assert!(shown(&manager.own_forwards(), &lab).forwards.is_empty());
+    let (id, mut events) = open_host(&manager, &lab, true);
+    assert!(connected_unasked(&mut events).await.is_empty());
+    assert!(manager.forwards(id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_second_channel_opens_none_of_them() {
+    let server = TestSshServer::start().await;
+    let lab = lab_with(&server, "");
+    let manager = manager_in(TempDir::new().unwrap().path());
+    keep(&manager, &lab, &[("mine", "D 0".into())]);
+    let (terminal, mut events) = open_host(&manager, &lab, true);
+    connected_unasked(&mut events).await;
+    listening_port(&manager, terminal, "mine").await;
+
+    let (channel, mut events) = manager.open_channel(terminal, SIZE).unwrap();
+    loop {
+        match tokio::time::timeout(support::WAIT, events.next()).await {
+            Ok(Some(SessionEvent::State(SessionState::Connected))) => break,
+            Ok(Some(SessionEvent::Output(bytes))) => events.acknowledge(bytes.len()),
+            Ok(Some(SessionEvent::RemoteForward(question))) => {
+                panic!("a second channel asked about {question:?}")
+            }
+            Ok(Some(_)) => {}
+            other => panic!("expected the channel to connect, got {other:?}"),
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(manager.forwards(channel).unwrap().is_empty());
+    // The terminal's still listens, once.
+    assert_eq!(manager.forwards(terminal).unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -372,11 +688,13 @@ async fn they_are_kept_in_the_data_folder_and_never_in_the_workspace() {
 
     // The app started again lists them, in order, for where the host is.
     let again = OwnForwards::in_data_folder(data.path());
-    let shown = again.of_host(&lab.workspace, &r1()).unwrap();
-    let names: Vec<&str> = shown.iter().map(|f| f.name.as_str()).collect();
+    let listed = shown(&again, &lab).forwards;
+    let names: Vec<&str> = listed.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["mine-proxy", "mine-back"]);
-    assert_eq!(shown[1].forward, "R 2222:127.0.0.1:22");
-    assert!(shown.iter().all(|f| f.here && f.port == server.port()));
+    assert_eq!(listed[1].forward, "R 2222:127.0.0.1:22");
+    assert!(listed
+        .iter()
+        .all(|f| f.here && f.target.port == server.port()));
     assert!(lab
         .workspace
         .resolve_host(&r1())
@@ -385,8 +703,10 @@ async fn they_are_kept_in_the_data_folder_and_never_in_the_workspace() {
         .is_empty());
 
     // Removing the last one removes the host's entry.
-    again.save(&lab.workspace, &r1(), &[]).unwrap();
-    assert!(again.of_host(&lab.workspace, &r1()).unwrap().is_empty());
+    again.remove(&lab.workspace, &r1(), "mine-proxy").unwrap();
+    assert_eq!(here(&again, &lab), [("mine-back".into(), true)]);
+    again.remove(&lab.workspace, &r1(), "mine-back").unwrap();
+    assert!(shown(&again, &lab).forwards.is_empty());
     let kept = std::fs::read_to_string(data.path().join(OWN_FORWARDS_FILE)).unwrap();
     assert!(!kept.contains("r1.yaml"), "{kept}");
 }
@@ -395,12 +715,8 @@ async fn they_are_kept_in_the_data_folder_and_never_in_the_workspace() {
 fn they_are_checked_as_the_workspace_files_are() {
     let lab = Lab::new(&[("r1.yaml", "address: 10.0.0.1\n".into())]);
     let own = OwnForwards::in_memory();
-    own.save(
-        &lab.workspace,
-        &r1(),
-        &[ForwardSetting::new(" gui ", " L 8443:10.0.0.1:443 ")],
-    )
-    .unwrap();
+    add(&own, &lab, &[(" gui ", " L 8443:10.0.0.1:443 ".into())]);
+    let now = shown(&own, &lab).now;
     for (forward, says) in [
         (ForwardSetting::new("gui", "L 1"), "forward `gui`"),
         (
@@ -434,37 +750,46 @@ fn they_are_checked_as_the_workspace_files_are() {
         (ForwardSetting::new("a\nb", "D 1080"), "line break"),
         (ForwardSetting::new("gui", "X 1"), "is not a forward"),
     ] {
-        let error = own
-            .save(&lab.workspace, &r1(), std::slice::from_ref(&forward))
-            .unwrap_err();
-        assert!(
-            matches!(error, OwnForwardError::Invalid(_)),
-            "{forward:?}: {error:?}"
-        );
-        let error = error.to_string();
-        assert!(error.contains(says), "{forward:?}: {error}");
+        let mut errors = vec![own.add(&lab.workspace, &r1(), &forward, &now).unwrap_err()];
+        // Changing `gui` to it is refused as well (its name is kept).
+        if !forward.name.is_empty() && !forward.name.contains('\n') {
+            errors.push(
+                own.change(&lab.workspace, &r1(), "gui", &forward.forward, &now)
+                    .unwrap_err(),
+            );
+        }
+        for error in errors {
+            assert!(
+                matches!(error, OwnForwardError::Invalid(_)),
+                "{forward:?}: {error:?}"
+            );
+            let error = error.to_string();
+            assert!(error.contains(says), "{forward:?}: {error}");
+        }
     }
     let error = own
-        .save(
+        .add(
             &lab.workspace,
             &r1(),
-            &[
-                ForwardSetting::new("a", "D 1080"),
-                ForwardSetting::new("a", "D 1081"),
-            ],
+            &ForwardSetting::new("gui", "D 1081"),
+            &now,
         )
         .unwrap_err()
         .to_string();
-    assert!(error.contains("appears twice"), "{error}");
+    assert!(error.contains("already keep"), "{error}");
     assert!(matches!(
-        own.save(&lab.workspace, &HostId::new("gone.yaml"), &[]),
+        own.of_host(&lab.workspace, &HostId::new("gone.yaml")),
         Err(OwnForwardError::NoHost(_))
     ));
-    // A refused save keeps what was kept.
-    let shown = own.of_host(&lab.workspace, &r1()).unwrap();
-    assert_eq!(shown.len(), 1);
+    assert!(matches!(
+        own.remove(&lab.workspace, &HostId::new("gone.yaml"), "gui"),
+        Err(OwnForwardError::NoHost(_))
+    ));
+    // A refused change keeps what was kept.
+    let listed = shown(&own, &lab).forwards;
+    assert_eq!(listed.len(), 1);
     assert_eq!(
-        (shown[0].name.as_str(), shown[0].forward.as_str()),
+        (listed[0].name.as_str(), listed[0].forward.as_str()),
         ("gui", "L 8443:10.0.0.1:443")
     );
 }
@@ -477,8 +802,14 @@ fn a_file_that_cannot_be_read_is_never_overwritten() {
     std::fs::write(&file, "{ not json").unwrap();
     let own = OwnForwards::in_data_folder(data.path());
     assert!(own.of_host(&lab.workspace, &r1()).is_err());
+    let now = shown(&OwnForwards::in_memory(), &lab).now;
     let error = own
-        .save(&lab.workspace, &r1(), &[ForwardSetting::new("p", "D 1080")])
+        .add(
+            &lab.workspace,
+            &r1(),
+            &ForwardSetting::new("p", "D 1080"),
+            &now,
+        )
         .unwrap_err();
     assert!(matches!(error, OwnForwardError::Io(_)), "{error:?}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not json");

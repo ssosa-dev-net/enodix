@@ -93,7 +93,10 @@ use output::Flow;
 pub use output::{OutputOptions, SessionEvents};
 use output_watch::Watchers;
 pub use output_watch::{OutputSignal, OutputWatch, WATCH_LIMIT};
-pub use own_forward::{OwnForward, OwnForwardError, OwnForwards, FILE_NAME as OWN_FORWARDS_FILE};
+pub use own_forward::{
+    HostOwnForwards, OwnForward, OwnForwardError, OwnForwards, OwnTarget,
+    FILE_NAME as OWN_FORWARDS_FILE,
+};
 pub use passphrase::{
     forget_key_passphrases, hold_remembering, key_needing_passphrase, on_save_key_passphrase,
     remembers_key_passphrases, resume_remembering, PASSPHRASE_ATTEMPTS,

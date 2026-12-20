@@ -276,19 +276,44 @@ fn your_own_forward_is_kept_in_the_data_folder_and_opens_without_asking() {
         ),
         json!(null)
     );
+    let listed = app.call("own_forwards_list", json!({ "id": host("r1.yaml") }));
+    assert_eq!(listed["forwards"], json!([]), "{listed}");
+    let now = listed["now"].clone();
+    assert_eq!(now["address"], "127.0.0.1", "{listed}");
     let refused = app
         .invoke(
-            "own_forwards_save",
-            json!({ "id": host("r1.yaml"), "forwards": [{ "name": "mine", "forward": "D *:1080" }] }),
+            "own_forward_add",
+            json!({
+                "id": host("r1.yaml"),
+                "forward": { "name": "mine", "forward": "D *:1080" },
+                "shown": &now,
+            }),
         )
         .unwrap_err();
     assert!(refused.to_string().contains("every address"), "{refused}");
+    // Made on another target than the host's now: refused.
+    let stale = app
+        .invoke(
+            "own_forward_add",
+            json!({
+                "id": host("r1.yaml"),
+                "forward": { "name": "mine", "forward": "D 0" },
+                "shown": { "address": "10.9.9.9", "port": 22, "route": now["route"] },
+            }),
+        )
+        .unwrap_err();
+    assert!(stale.to_string().contains("look again"), "{stale}");
     let kept = app.call(
-        "own_forwards_save",
-        json!({ "id": host("r1.yaml"), "forwards": [{ "name": "mine", "forward": "D 0" }] }),
+        "own_forward_add",
+        json!({
+            "id": host("r1.yaml"),
+            "forward": { "name": "mine", "forward": "D 0" },
+            "shown": &now,
+        }),
     );
-    assert_eq!(kept[0]["name"], "mine", "{kept}");
-    assert_eq!(kept[0]["here"], true, "{kept}");
+    assert_eq!(kept["forwards"][0]["name"], "mine", "{kept}");
+    assert_eq!(kept["forwards"][0]["here"], true, "{kept}");
+    assert_eq!(kept["forwards"][0]["target"], now, "{kept}");
     assert_eq!(
         app.call("own_forwards_list", json!({ "id": host("r1.yaml") })),
         kept

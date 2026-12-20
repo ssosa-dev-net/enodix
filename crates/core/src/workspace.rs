@@ -92,7 +92,7 @@ pub use scripts::{ScriptError, SCRIPT_EXTENSION};
 use search::SearchIndex;
 pub use search::{FieldMatch, FilterView, SearchHit, SearchResults};
 use settings::{
-    apply_settings, settings_from_document, Level, AGENT_FORWARDING, ANSWER_LOGIN, ANTI_IDLE,
+    apply_settings, settings_read, Level, AGENT_FORWARDING, ANSWER_LOGIN, ANTI_IDLE,
     ANTI_IDLE_SEND, AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, BUTTONS, CONNECT_TIMEOUT,
     CREDENTIAL_PROFILE, DELETE_KEY, ENCODING, ENTER_ENABLE, ENTER_SENDS, ENVIRONMENT, FORWARDS,
     JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX, LEGACY_CRYPTO, LOCAL_ECHO, LOGGING, LOG_ACTIONS,
@@ -1973,9 +1973,13 @@ impl Workspace {
         let Ok(document) = read_mapping(&self.root.join(id.as_str())) else {
             return false;
         };
-        let Ok(fresh) = host_from_document(id.clone(), stem, document) else {
+        // A forward left out is a problem to show: a reload says it.
+        let Ok((fresh, dropped)) = host_from_document(id.clone(), stem, document) else {
             return false;
         };
+        if !dropped.is_empty() {
+            return false;
+        }
         let Some(&index) = self.places.hosts.get(id) else {
             return false;
         };
@@ -2812,13 +2816,16 @@ fn load_folder(dir: &Path, name: String, path: String, problems: &mut Vec<Proble
                 Ok((
                     optional_text(&document, DESCRIPTION)?,
                     read_tags(&document)?,
-                    settings_from_document(&document)?,
+                    settings_read(&document)?,
                 ))
             }) {
-                Ok((description, tags, settings)) => {
+                Ok((description, tags, (settings, dropped))) => {
                     folder.description = description;
                     folder.tags = tags;
                     folder.settings = settings;
+                    for message in dropped {
+                        problems.push(problem(&entry_path, message));
+                    }
                 }
                 Err(message) => problems.push(problem(&entry_path, message)),
             }
@@ -2828,7 +2835,12 @@ fn load_folder(dir: &Path, name: String, path: String, problems: &mut Vec<Proble
             match read_mapping(&entry.path()).and_then(|document| {
                 host_from_document(HostId::new(entry_path.clone()), stem, document)
             }) {
-                Ok(host) => folder.hosts.push(host),
+                Ok((host, dropped)) => {
+                    folder.hosts.push(host);
+                    for message in dropped {
+                        problems.push(problem(&entry_path, message));
+                    }
+                }
                 Err(message) => problems.push(problem(&entry_path, message)),
             }
         }
@@ -2920,11 +2932,17 @@ fn read_mapping(path: &Path) -> Result<Mapping, String> {
     }
 }
 
-fn host_from_document(id: HostId, stem: &str, document: Mapping) -> Result<Host, String> {
+/// The host a host file holds, and what was left out of its settings
+/// ([`settings_read`]).
+fn host_from_document(
+    id: HostId,
+    stem: &str,
+    document: Mapping,
+) -> Result<(Host, Vec<String>), String> {
     let name = optional_text(&document, NAME)?.unwrap_or_else(|| stem.to_string());
     let address =
         optional_text(&document, ADDRESS)?.ok_or_else(|| format!("missing `{ADDRESS}`"))?;
-    let settings = settings_from_document(&document)?;
+    let (settings, dropped) = settings_read(&document)?;
     let field = |key| detail_text(&document, key);
     let tags = read_tags(&document)?;
     let custom_error = || format!("`{CUSTOM}` must map names to text");
@@ -2962,6 +2980,7 @@ fn host_from_document(id: HostId, stem: &str, document: Mapping) -> Result<Host,
         settings,
         document,
     })
+    .map(|host| (host, dropped))
 }
 
 fn read_tags(document: &Mapping) -> Result<Vec<String>, String> {

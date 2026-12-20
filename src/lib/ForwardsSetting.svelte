@@ -2,19 +2,31 @@
   // A host's or folder's port forwards in the editor (#126): the
   // workspace's (written in its files like any setting, inherited ones
   // shown as such, `off` turning one off here) and, for a host, the user's
-  // own, kept on this computer only and saved at once. The core checks
-  // every forward and says what is wrong; this shows it.
+  // own, kept on this computer only, each for how the host is reached
+  // when it was added, and changed one at a time at once. Each change
+  // names what was shown (the core refuses it if that is no longer so).
+  // The core checks every forward and says what is wrong; this shows it.
   import X from "@lucide/svelte/icons/x";
   import Button from "./Button.svelte";
   import IconButton from "./IconButton.svelte";
-  import { describeOrigin, isOwn, type Item } from "./inventory.svelte";
   import {
+    describeOrigin,
+    inventory,
+    isOwn,
+    type Item,
+  } from "./inventory.svelte";
+  import {
+    addOwnForward,
+    changeOwnForward,
     forwardProblem,
+    keepOwnForwardHere,
     ownForwards,
-    saveOwnForwards,
+    removeOwnForward,
     type EffectiveSettings,
     type ForwardSetting,
+    type HostOwnForwards,
     type OwnForward,
+    type OwnTarget,
     type Settings,
   } from "./workspace";
 
@@ -51,21 +63,37 @@
   let newForward = $state("");
   let error = $state<string | null>(null);
 
-  /** The user's own forwards of the host, as kept. */
+  /** The user's own forwards of the host, as kept, and how the host is
+   * reached now (what one added, or kept again, is kept for). */
   let mine = $state<OwnForward[]>([]);
+  let now = $state<OwnTarget | null>(null);
   let newMineName = $state("");
   let newMine = $state("");
   let mineError = $state<string | null>(null);
 
+  function show(kept: HostOwnForwards | null | undefined) {
+    mine = kept?.forwards ?? [];
+    now = kept?.now ?? null;
+  }
+
+  /** The host they are shown for (not state: only the effect reads it). */
+  let shownFor: string | null = null;
+
   $effect(() => {
     const id = hostId;
-    mine = [];
-    mineError = null;
+    // The workspace changed (an edit, a reload after a pull): shown again
+    // for how the host is reached now.
+    void inventory.workspace;
+    if (id !== shownFor) {
+      show(null);
+      mineError = null;
+    }
+    shownFor = id;
     if (id === null) return;
     let current = true;
     ownForwards(id)
       .then((kept) => {
-        if (current) mine = kept ?? [];
+        if (current) show(kept);
       })
       .catch((reason) => {
         if (current) mineError = String(reason);
@@ -74,6 +102,8 @@
       current = false;
     };
   });
+
+  const at = (target: OwnTarget) => `${target.address}:${target.port}`;
 
   const mineNames = $derived(new Set(mine.map((forward) => forward.name)));
 
@@ -133,43 +163,54 @@
     ]);
   }
 
-  /** Keeps `forwards` as the user's own forwards of the host. */
-  async function keepMine(forwards: ForwardSetting[]): Promise<boolean> {
-    if (hostId === null) return false;
+  /** Makes one change to the user's own forwards of the host, showing
+   * them as kept after it. A refused change (the host or the forward is
+   * not as shown any more, or the forward cannot be used) changes nothing:
+   * the forwards are shown again as kept, with why. */
+  async function keepMine(
+    change: (id: string) => Promise<HostOwnForwards>,
+  ): Promise<boolean> {
+    const id = hostId;
+    if (id === null) return false;
     try {
-      mine = (await saveOwnForwards(hostId, forwards)) ?? [];
+      show(await change(id));
       mineError = null;
       return true;
     } catch (reason) {
       mineError = String(reason);
+      try {
+        if (hostId === id) show(await ownForwards(id));
+      } catch {
+        // The refusal says enough.
+      }
       return false;
     }
   }
 
-  const mineSettings = () =>
-    mine.map(({ name, forward }) => ({ name, forward }));
-
   async function addMine(event: SubmitEvent) {
     event.preventDefault();
+    const shown = now;
+    if (shown === null) return;
     const forward = { name: newMineName.trim(), forward: newMine.trim() };
-    const kept = await keepMine([
-      ...mineSettings().filter((f) => f.name !== forward.name),
-      forward,
-    ]);
+    const kept = await keepMine((id) => addOwnForward(id, forward, shown));
     if (kept) {
       newMineName = "";
       newMine = "";
     }
   }
 
-  async function changeMine(name: string, input: HTMLInputElement) {
-    const kept = await keepMine(
-      mineSettings().map((f) =>
-        f.name === name ? { name, forward: input.value } : f,
-      ),
+  async function changeMine(forward: OwnForward, input: HTMLInputElement) {
+    const kept = await keepMine((id) =>
+      changeOwnForward(id, forward.name, input.value, forward.target),
     );
     if (!kept) input.setAttribute("aria-invalid", "true");
     else input.removeAttribute("aria-invalid");
+  }
+
+  function keepHere(name: string) {
+    const shown = now;
+    if (shown === null) return;
+    return keepMine((id) => keepOwnForwardHere(id, name, shown));
   }
 </script>
 
@@ -289,29 +330,34 @@
             data-own-forward-input={forward.name}
             value={forward.forward}
             spellcheck="false"
-            onchange={(event) => changeMine(forward.name, event.currentTarget)}
+            onchange={(event) => changeMine(forward, event.currentTarget)}
           />
           <IconButton
             icon={X}
             size="compact"
             label="Remove your forward {forward.name}"
             data-own-forward-remove={forward.name}
-            onclick={() =>
-              keepMine(mineSettings().filter((f) => f.name !== forward.name))}
+            onclick={() => keepMine((id) => removeOwnForward(id, forward.name))}
           />
         </span>
         {#if forward.here}
           <span class="origin">yours, opened without asking</span>
-        {:else}
+        {:else if now !== null}
           <span class="origin elsewhere" data-own-forward-elsewhere>
-            Kept for {forward.address}:{forward.port}; the host is elsewhere
-            now, so it asks first.
+            {#if at(forward.target) === at(now)}
+              Kept for {at(forward.target)} reached another way; the host's jump hosts,
+              proxy, credential profile or legacy crypto changed since, so it asks
+              first.
+            {:else}
+              Kept for {at(forward.target)}; the host is at {at(now)} now, so it asks
+              first.
+            {/if}
             <Button
               variant="ghost"
               size="compact"
               data-own-forward-keep={forward.name}
-              onclick={() => keepMine(mineSettings())}
-              >Keep for this address</Button
+              title="Open it without asking with the host as it is reached now"
+              onclick={() => keepHere(forward.name)}>Keep for {at(now)}</Button
             >
           </span>
         {/if}
@@ -346,8 +392,13 @@
     {/if}
     <p class="note">
       Kept on this computer only, never in the workspace: colleagues do not see
-      them. They open with each SSH session to this host without asking, and
-      replace a workspace forward of the same name.
+      them. Each opens with SSH sessions to this host without asking while the
+      host is reached as when it was added{#if now !== null}<span
+          data-own-forwards-now
+        >
+          (now {at(now)})</span
+        >{/if}; otherwise it asks first. They replace a workspace forward of the
+      same name.
     </p>
   </section>
 {/if}

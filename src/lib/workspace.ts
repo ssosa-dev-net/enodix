@@ -193,30 +193,86 @@ export interface ForwardSetting {
 }
 
 /**
+ * How an SSH session to a host is reached (#126): its address and port,
+ * and a digest of the rest (its jump hosts, proxy, credential profile and
+ * legacy crypto). One of the user's own forwards is kept for one, and
+ * opens without asking only while the host is reached so.
+ */
+export interface OwnTarget {
+  address: string;
+  port: number;
+  route: string;
+}
+
+/**
  * One of the user's own forwards of a host (#126): kept on this computer,
- * never in the workspace, and opened without asking while the host is at
- * the address and port it was saved for (`here`).
+ * never in the workspace, and opened without asking while the host is
+ * reached as it was kept for (`target`; `here` says whether it is now).
  */
 export interface OwnForward {
   name: string;
   forward: string;
-  address: string;
-  port: number;
+  target: OwnTarget;
   here: boolean;
 }
 
-/** The user's own forwards of the open workspace's host `id`. */
-export function ownForwards(id: string): Promise<OwnForward[]> {
-  return invoke<OwnForward[]>("own_forwards_list", { id });
+/** The user's own forwards of a host, and how it is reached now (what
+ * one added, or kept again, is kept for). */
+export interface HostOwnForwards {
+  now: OwnTarget;
+  forwards: OwnForward[];
 }
 
-/** Replaces the user's own forwards of the host `id` with `forwards`, as
- * the core checks them (rejected with why not); the forwards as kept. */
-export function saveOwnForwards(
+/** The user's own forwards of the open workspace's host `id`. */
+export function ownForwards(id: string): Promise<HostOwnForwards> {
+  return invoke<HostOwnForwards>("own_forwards_list", { id });
+}
+
+/** Adds `forward` to the user's own forwards of the host `id`, kept for
+ * `shown`, how the host was shown reached (refused, with why, if it is not
+ * so now or the core refuses the forward); the forwards as kept. */
+export function addOwnForward(
   id: string,
-  forwards: ForwardSetting[],
-): Promise<OwnForward[]> {
-  return invoke<OwnForward[]>("own_forwards_save", { id, forwards });
+  forward: ForwardSetting,
+  shown: OwnTarget,
+): Promise<HostOwnForwards> {
+  return invoke<HostOwnForwards>("own_forward_add", { id, forward, shown });
+}
+
+/** Changes the user's own forward `name` of the host `id` to `forward`,
+ * kept for what it was kept for, `shown`; the forwards as kept. */
+export function changeOwnForward(
+  id: string,
+  name: string,
+  forward: string,
+  shown: OwnTarget,
+): Promise<HostOwnForwards> {
+  return invoke<HostOwnForwards>("own_forward_change", {
+    id,
+    name,
+    forward,
+    shown,
+  });
+}
+
+/** Removes the user's own forward `name` of the host `id`; the forwards
+ * as kept. */
+export function removeOwnForward(
+  id: string,
+  name: string,
+): Promise<HostOwnForwards> {
+  return invoke<HostOwnForwards>("own_forward_remove", { id, name });
+}
+
+/** Keeps the user's own forward `name` of the host `id` for how the host
+ * is reached now, `shown` as the user saw it (refused if it is not so
+ * now); the forwards as kept. */
+export function keepOwnForwardHere(
+  id: string,
+  name: string,
+  shown: OwnTarget,
+): Promise<HostOwnForwards> {
+  return invoke<HostOwnForwards>("own_forward_keep_here", { id, name, shown });
 }
 
 /** Why the core would refuse the forward `forward` named `name`, in the

@@ -1113,8 +1113,9 @@ when the device went past the limit. A quick connection never opens one.
 Your own forwards of a host (kept on this computer, never in the workspace:
 see [Your own forwards](inventory.md#your-own-forwards)) open without these
 questions, local, dynamic and remote alike, since you wrote them, while the
-host is at the address and port you kept them for; at another address they
-ask as a workspace's do. A job, a backup on login, a duplicate or a second
+host is reached as when you added each (its address and port, jump hosts,
+proxy, credential profile and legacy crypto); otherwise each asks as a
+workspace's does, until you keep it for where the host is now. A job, a backup on login, a duplicate or a second
 channel opens none of them.
 
 ## Local shell

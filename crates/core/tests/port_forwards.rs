@@ -553,6 +553,70 @@ fn a_forward_that_cannot_be_read_is_a_problem_of_its_file() {
     let problems = format!("{:?}", workspace.problems());
     assert!(problems.contains("forward `gui`"), "{problems}");
     assert!(problems.contains("is not a local forward"), "{problems}");
+    // The host still loads, without that forward.
+    let r1 = workspace.resolve_host(&HostId::new("r1.yaml")).unwrap();
+    assert!(r1.port_forwards().is_empty());
+}
+
+#[test]
+fn a_forward_that_cannot_be_used_leaves_the_rest_of_its_folder_settings() {
+    // #126: one odd forward in a folder's settings (an IPv6 zone, a name
+    // with characters no host name has, a port out of range) is left out
+    // alone, named among the problems; the folder's jump host, credential
+    // profile and proxy still count for every host below it, as do its
+    // other forwards.
+    for odd in [
+        "L 8443:fe80::1%eth0:443",
+        "L 8443:bücher.example:443",
+        "L 8443:user@host:443",
+        "L 8443:a/b:443",
+        "L 8443:*:443",
+        "R 8080:fe80::1%eth0:80",
+        "R 8080:host:0",
+        "L 70000:10.0.0.1:443",
+    ] {
+        let (_temp, workspace) = workspace(&[
+            (
+                "lab/_folder.yaml",
+                format!(
+                    "jump_host: bastion.yaml\ncredential_profile: lab\n\
+                     proxy: socks5://127.0.0.1:1080\nforwards:\n  odd: {odd}\n  \
+                     proxy: D 1080\n"
+                ),
+            ),
+            ("lab/r1.yaml", "address: 10.0.0.1\n".into()),
+            ("lab/sub/r2.yaml", "address: 10.0.0.2\n".into()),
+            ("bastion.yaml", "address: 10.0.0.9\n".into()),
+        ]);
+        let problems: Vec<String> = workspace
+            .problems()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(problems.len(), 1, "{odd}: {problems:?}");
+        assert!(problems[0].contains("lab/_folder.yaml"), "{problems:?}");
+        assert!(problems[0].contains("forward `odd`"), "{problems:?}");
+        for id in ["lab/r1.yaml", "lab/sub/r2.yaml"] {
+            let host = workspace.resolve_host(&HostId::new(id)).unwrap();
+            let settings = &host.settings;
+            assert_eq!(
+                settings.jump_host.as_ref().map(|s| s.value.as_str()),
+                Some("bastion.yaml"),
+                "{odd}: {id}"
+            );
+            assert_eq!(
+                settings
+                    .credential_profile
+                    .as_ref()
+                    .map(|s| s.value.as_str()),
+                Some("lab"),
+                "{odd}: {id}"
+            );
+            assert!(settings.proxy.is_some(), "{odd}: {id}");
+            let specs: Vec<String> = host.port_forwards().iter().map(|f| f.spec()).collect();
+            assert_eq!(specs, ["D 1080"], "{odd}: {id}");
+        }
+    }
 }
 
 #[test]

@@ -1,8 +1,9 @@
 // Port forwards in the host editor (#126): the workspace's are added,
 // changed and removed as settings (inherited ones shown as such, turned
 // off here with `off`), each checked by the core first; a host also lists
-// the user's own, kept on this computer, saved at once and marked as
-// theirs. What the core refuses is shown as it says it.
+// the user's own, kept on this computer, each for how the host was reached
+// when it was added, changed one at a time at once, each change naming
+// what was shown. What the core refuses is shown as it says it.
 
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, expect, test } from "vitest";
@@ -12,6 +13,7 @@ import type {
   EffectiveSettings,
   ForwardSetting,
   OwnForward,
+  OwnTarget,
   Settings,
 } from "./workspace";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
@@ -25,6 +27,10 @@ afterEach(() => {
 
 const host: Item = { kind: "host", id: "Site/r1.yaml" };
 
+/** How the host is reached now, and elsewhere. */
+const here: OwnTarget = { address: "10.0.0.1", port: 22, route: "r1" };
+const there: OwnTarget = { address: "10.0.0.2", port: 22, route: "r1" };
+
 /** What `onchange` was asked to save, latest last. */
 let saved: Settings[] = [];
 
@@ -34,13 +40,17 @@ async function start(
   options: {
     item?: Item;
     mine?: OwnForward[];
+    now?: OwnTarget;
     answer?: (shell: FakeShell) => void;
   } = {},
 ): Promise<FakeShell> {
   document.body.innerHTML = "";
   saved = [];
   const shell = fakeShell();
-  shell.answer("own_forwards_list", () => options.mine ?? []);
+  shell.answer("own_forwards_list", () => ({
+    now: options.now ?? here,
+    forwards: options.mine ?? [],
+  }));
   options.answer?.(shell);
   const settings = { forwards: own } as Settings;
   const target = document.body.appendChild(document.createElement("div"));
@@ -162,28 +172,52 @@ test("a forward turned off here can be turned back on", async () => {
   expect(saved.at(-1)!.forwards).toEqual([]);
 });
 
-test("your own forwards are listed as yours, kept at once, and the core's refusal shown", async () => {
+test("your own forwards are listed as yours, changed one at a time, and the core's refusal shown", async () => {
   const mine: OwnForward = {
     name: "mine",
     forward: "D 1081",
-    address: "10.0.0.1",
-    port: 22,
+    // Kept for elsewhere: no change but "keep" moves it.
+    target: there,
+    here: false,
+  };
+  const ownGui: OwnForward = {
+    name: "gui",
+    forward: "L 9443:10.0.0.1:443",
+    target: here,
     here: true,
   };
+  let kept = [mine, ownGui];
+  const answer = () => ({ now: here, forwards: kept });
   const shell = await start([gui], [{ value: gui, origin: { kind: "host" } }], {
-    mine: [mine, { ...mine, name: "gui", forward: "L 9443:10.0.0.1:443" }],
-    answer: (shell) =>
-      shell.answer("own_forwards_save", (args) => {
-        const forwards = args.forwards as ForwardSetting[];
-        if (forwards.some((f) => f.forward === "off"))
+    mine: kept,
+    answer: (shell) => {
+      shell.answer("own_forward_add", (args) => {
+        const forward = args.forward as ForwardSetting;
+        if (forward.forward === "off")
           throw "forward `x`: `off` drops a forward set in a folder above";
-        return forwards.map((f) => ({ ...mine, ...f }));
-      }),
+        kept = [
+          ...kept,
+          { ...forward, target: args.shown as OwnTarget, here: true },
+        ];
+        return answer();
+      });
+      shell.answer("own_forward_change", (args) => {
+        kept = kept.map((f) =>
+          f.name === args.name ? { ...f, forward: args.forward as string } : f,
+        );
+        return answer();
+      });
+      shell.answer("own_forward_remove", (args) => {
+        kept = kept.filter((f) => f.name !== args.name);
+        return answer();
+      });
+    },
   });
   expect(shell.called("own_forwards_list")[0].args).toEqual({
     id: "Site/r1.yaml",
   });
-  expect(text("[data-own-forward=mine]")).toContain("yours");
+  expect(text("[data-own-forward=gui]")).toContain("yours");
+  expect(text("[data-own-forwards-now]")).toContain("10.0.0.1:22");
   // A workspace forward of the same name is replaced by yours.
   expect(
     document.querySelector("[data-forward=gui] [data-forward-replaced]"),
@@ -195,55 +229,111 @@ test("your own forwards are listed as yours, kept at once, and the core's refusa
   expect(text("[data-own-forward-error]")).toContain("`off` drops");
   expect(document.querySelector("[data-own-forward=x]")).toBeNull();
 
+  // Added alone, for where the host was shown.
   await fill("new-own-forward", "D 1082");
   await submit("[data-own-forward-form]");
-  expect(shell.called("own_forwards_save").at(-1)!.args).toEqual({
+  expect(shell.called("own_forward_add").at(-1)!.args).toEqual({
     id: "Site/r1.yaml",
-    forwards: [
-      { name: "mine", forward: "D 1081" },
-      { name: "gui", forward: "L 9443:10.0.0.1:443" },
-      { name: "x", forward: "D 1082" },
-    ],
+    forward: { name: "x", forward: "D 1082" },
+    shown: here,
   });
   expect(document.querySelector("[data-own-forward=x]")).not.toBeNull();
   expect(document.querySelector("[data-own-forward-error]")).toBeNull();
+  // The one kept for elsewhere stays so.
+  expect(
+    document.querySelector(
+      "[data-own-forward=mine] [data-own-forward-elsewhere]",
+    ),
+  ).not.toBeNull();
   // Never through the workspace's settings.
   expect(saved).toEqual([]);
 
+  // Changed alone, naming what it was kept for.
+  const input = document.querySelector<HTMLInputElement>(
+    "[data-own-forward-input=mine]",
+  )!;
+  input.value = "D 1090";
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+  flushSync();
+  await settle();
+  expect(shell.called("own_forward_change").at(-1)!.args).toEqual({
+    id: "Site/r1.yaml",
+    name: "mine",
+    forward: "D 1090",
+    shown: there,
+  });
+
   await click("[data-own-forward-remove=mine]");
-  expect(
-    (shell.called("own_forwards_save").at(-1)!.args.forwards as unknown[])
-      .length,
-  ).toBe(2);
+  expect(shell.called("own_forward_remove").at(-1)!.args).toEqual({
+    id: "Site/r1.yaml",
+    name: "mine",
+  });
   expect(document.querySelector("[data-own-forward=mine]")).toBeNull();
 });
 
-test("your forward kept for another address says it asks, until kept again", async () => {
+test("your forward kept for another address says where the host is now, until kept for it", async () => {
+  const mine: OwnForward = {
+    name: "mine",
+    forward: "D 1081",
+    target: here,
+    here: false,
+  };
   const shell = await start([], [], {
+    mine: [mine],
+    now: there,
+    answer: (shell) =>
+      shell.answer("own_forward_keep_here", (args) => ({
+        now: there,
+        forwards: [{ ...mine, target: args.shown as OwnTarget, here: true }],
+      })),
+  });
+  expect(text("[data-own-forward-elsewhere]")).toContain("10.0.0.1:22");
+  expect(text("[data-own-forward-elsewhere]")).toContain("at 10.0.0.2:22 now");
+  expect(text("[data-own-forward-elsewhere]")).toContain("asks first");
+  expect(text("[data-own-forward-keep=mine]")).toBe("Keep for 10.0.0.2:22");
+  await click("[data-own-forward-keep=mine]");
+  expect(shell.called("own_forward_keep_here").at(-1)!.args).toEqual({
+    id: "Site/r1.yaml",
+    name: "mine",
+    shown: there,
+  });
+  expect(document.querySelector("[data-own-forward-elsewhere]")).toBeNull();
+});
+
+test("your forward kept for the same address reached another way says so", async () => {
+  await start([], [], {
     mine: [
       {
         name: "mine",
         forward: "D 1081",
-        address: "10.0.0.1",
-        port: 22,
+        target: { ...here, route: "before" },
         here: false,
       },
     ],
-    answer: (shell) =>
-      shell.answer("own_forwards_save", (args) =>
-        (args.forwards as ForwardSetting[]).map((f) => ({
-          ...f,
-          address: "10.0.0.2",
-          port: 22,
-          here: true,
-        })),
-      ),
   });
-  expect(text("[data-own-forward-elsewhere]")).toContain("10.0.0.1:22");
-  expect(text("[data-own-forward-elsewhere]")).toContain("asks first");
-  await click("[data-own-forward-keep=mine]");
-  expect(shell.called("own_forwards_save")).toHaveLength(1);
-  expect(document.querySelector("[data-own-forward-elsewhere]")).toBeNull();
+  expect(text("[data-own-forward-elsewhere]")).toContain("another way");
+  expect(text("[data-own-forward-elsewhere]")).toContain("jump hosts");
+});
+
+test("a change refused as made on what is no longer so shows why and the forwards as kept", async () => {
+  let now = here;
+  const shell = await start([], [], {
+    answer: (shell) => {
+      shell.answer("own_forwards_list", () => ({ now, forwards: [] }));
+      shell.answer("own_forward_add", () => {
+        now = there;
+        throw "the host changed since it was shown: it is at 10.0.0.2:22 now. Nothing was changed; look again";
+      });
+    },
+  });
+  await fill("new-own-forward-name", "x");
+  await fill("new-own-forward", "D 1082");
+  await submit("[data-own-forward-form]");
+  expect(text("[data-own-forward-error]")).toContain("look again");
+  expect(document.querySelector("[data-own-forward=x]")).toBeNull();
+  // Shown again as the core keeps them: where the host is now.
+  expect(text("[data-own-forwards-now]")).toContain("10.0.0.2:22");
+  expect(shell.called("own_forwards_list")).toHaveLength(2);
 });
 
 test("a folder has no forwards of the user's own", async () => {

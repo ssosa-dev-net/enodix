@@ -188,6 +188,8 @@ dynamic one (SOCKS5). A forward listens on this computer only: on `127.0.0.1`
 without an address, or on `localhost`, `127.0.0.1` or `[::1]` if one is
 written. Any other address, `*` included, is a problem of the file: a
 workspace is shared, and must not open your computer's ports to the network.
+A forward that cannot be used (any such problem) is left out alone, never
+opened; the file's other settings still count.
 `R [address:]port:[host:]port` is a remote forward: the device listens on
 the first address and port (its loopback address without one; `*` for every
 address), and each connection it takes there reaches the host and port as
@@ -214,20 +216,26 @@ written to the host's file on **Save**.
 A host's editor also has **Your forwards, on this computer**: forwards you
 keep for yourself, written the same way, that are never written to the
 workspace. They are kept in the app's data folder (`own_forwards.json`), so
-colleagues sharing the workspace never see them, and they are saved as soon
-as you add, change or remove one (not on **Save**). Since you wrote them, a
+colleagues sharing the workspace never see them, and each is saved as soon
+as you add, change or remove it (not on **Save**). Since you wrote them, a
 session to the host opens them without asking, and one of yours replaces a
 workspace forward of the same name (the workspace's is marked "replaced by
 yours on this computer"). They follow the same rules as the workspace's;
 `off` is not one of them.
 
-They belong to that host of that workspace, open from that folder, at the
-address and port the host had when you saved them. Another copy of the
-workspace's files, in another folder, opens none of them, even with the same
-ids. If the host's address or port changes (in the editor, or in its file), a
-session asks about them as about a workspace forward, and the editor says
-where they were kept for, with **Keep for this address** to keep them for the
-new one. The forwards list of a session marks them **(yours)**.
+They belong to that host of that workspace, open from that folder, and each
+to how the host was reached when you added it: its address and port, its
+jump hosts, its proxy (or proxy command and proxy login), its credential
+profile and `legacy_crypto`. Another copy of the workspace's files, in
+another folder, opens none of them, even with the same ids. If any of that
+changes (in the editor, or in the files: a pull, say), a session asks about
+each one kept before as about a workspace forward, and the editor says where
+it was kept for and where the host is now, with **Keep for** and the new
+address to keep that one for it. Adding, changing or removing one never
+moves the others: only **Keep for** does, one at a time. A change made while
+the host or the forward changed underneath (the workspace reloaded, another
+window) is refused and the list shown again. The forwards list of a session
+marks them **(yours)**.
 
 ### Keys the app does not know
 

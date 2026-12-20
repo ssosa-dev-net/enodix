@@ -902,8 +902,24 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
 
 // Reading.
 
-/// The settings a host file or folder settings file sets.
+/// The settings a document sets, every one as written: a forward that
+/// cannot be used is an error (what an import checks).
 pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, String> {
+    let (settings, dropped) = settings_read(document)?;
+    match dropped.into_iter().next() {
+        Some(problem) => Err(problem),
+        None => Ok(settings),
+    }
+}
+
+/// The settings a host file or folder settings file sets, and what was
+/// left out of them, each saying why. A forward that cannot be used is
+/// left out alone (#126): the file's other settings (a folder's jump host,
+/// credential profile, proxy) still count for every host below it, and the
+/// workspace's problems name the forward.
+pub(super) fn settings_read(document: &Mapping) -> Result<(Settings, Vec<String>), String> {
+    let mut dropped = Vec::new();
+    let forwards = read_forwards(document, &mut dropped)?;
     let serial = match document.get(SERIAL) {
         None | Some(Value::Null) => SerialSettings::default(),
         Some(Value::Mapping(serial)) => serial_from_mapping(serial)?,
@@ -989,10 +1005,11 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
         proxy_command,
         platform: detail_text(document, PLATFORM)?,
         web_links: read_web_links(document)?,
-        forwards: read_forwards(document)?,
+        forwards,
         buttons: read_buttons(document)?,
         serial,
     })
+    .map(|settings| (settings, dropped))
 }
 
 /// A `proxy` setting (#127), checked; `off` (or `false`, as some YAML
@@ -1316,7 +1333,14 @@ fn read_buttons(document: &Mapping) -> Result<Vec<String>, String> {
     }
 }
 
-fn read_forwards(document: &Mapping) -> Result<Vec<ForwardSetting>, String> {
+/// The forwards a document sets. One that cannot be used (an odd target
+/// host, a port out of range) is left out, never opened, and said in
+/// `dropped`; a `forwards` that is not a mapping of names to text is an
+/// error.
+fn read_forwards(
+    document: &Mapping,
+    dropped: &mut Vec<String>,
+) -> Result<Vec<ForwardSetting>, String> {
     let error = || {
         format!(
             "`{FORWARDS}` must map forward names to forwards, such as `gui: L 8443:10.0.0.1:443` \
@@ -1325,19 +1349,25 @@ fn read_forwards(document: &Mapping) -> Result<Vec<ForwardSetting>, String> {
     };
     match document.get(FORWARDS) {
         None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Mapping(forwards)) => forwards
-            .iter()
-            .map(|(name, forward)| match (name, forward) {
-                (Value::String(name), Value::String(forward)) if !name.trim().is_empty() => {
-                    let setting = ForwardSetting::new(name.trim(), forward.trim());
-                    match setting.port_forward() {
-                        Some(Err(problem)) => Err(format!("forward `{}`: {problem}", setting.name)),
-                        _ => Ok(setting),
+        Some(Value::Mapping(forwards)) => {
+            let mut read = Vec::new();
+            for (name, forward) in forwards {
+                match (name, forward) {
+                    (Value::String(name), Value::String(forward)) if !name.trim().is_empty() => {
+                        let setting = ForwardSetting::new(name.trim(), forward.trim());
+                        match setting.port_forward() {
+                            Some(Err(problem)) => dropped.push(format!(
+                                "forward `{}` is left out, never opened: {problem}",
+                                setting.name.escape_default()
+                            )),
+                            _ => read.push(setting),
+                        }
                     }
+                    _ => return Err(error()),
                 }
-                _ => Err(error()),
-            })
-            .collect(),
+            }
+            Ok(read)
+        }
         Some(_) => Err(error()),
     }
 }
