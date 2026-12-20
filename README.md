@@ -124,11 +124,13 @@ NAPALM, for you to review. Python is optional.
 
 ## Install
 
-| You have                   | Download                                                                   |
-| -------------------------- | -------------------------------------------------------------------------- |
-| Windows 10 or 11 (64-bit)  | `enodix_<version>_x64-setup.exe`: installs for your user, no admin rights  |
-| Windows, nothing installed | `enodix_<version>_x64-portable.zip`: unpack and run `enodix.exe`           |
-| Linux                      | `.deb`, `.rpm` or `.AppImage`: supported, see [Linux](docs/guide/linux.md) |
+| You have                   | Download                                                                     |
+| -------------------------- | ---------------------------------------------------------------------------- |
+| Windows 10 or 11 (64-bit)  | `enodix_<version>_x64-setup.exe`: installs for your user, no admin rights    |
+| Windows, nothing installed | `enodix_<version>_x64-portable.zip`: unpack and run `enodix.exe`             |
+| Windows 11 on ARM          | `enodix_<version>_arm64-setup.exe`, or `enodix_<version>_arm64-portable.zip` |
+| Linux (x86_64)             | `.deb`, `.rpm` or `.AppImage`: supported, see [Linux](docs/guide/linux.md)   |
+| Linux on ARM64             | `_arm64.deb`, `.aarch64.rpm` or `_aarch64.AppImage`                          |
 
 Get them from the [latest release](https://github.com/ssosa-dev-net/enodix/releases/latest).
 Releases are not code-signed yet, so Windows SmartScreen may warn the first

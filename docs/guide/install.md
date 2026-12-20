@@ -8,16 +8,21 @@ silent install. Download the files from the repository's **Releases** page.
 
 Each release has these files:
 
-| File                                | What it is                                                                  |
-| ----------------------------------- | --------------------------------------------------------------------------- |
-| `enodix_<version>_x64-setup.exe`    | The installer. Installs for your user only; no administrator rights needed. |
-| `enodix_<version>_x64-portable.zip` | The portable copy: unpack it anywhere (a USB stick) and run `enodix.exe`.   |
-| `enodix_<version>_amd64.deb`        | Debian and Ubuntu package.                                                  |
-| `enodix-<version>-1.x86_64.rpm`     | Fedora, RHEL and openSUSE package.                                          |
-| `enodix_<version>_amd64.AppImage`   | One Linux file that runs without installing.                                |
-| `SHA256SUMS.txt`                    | The SHA-256 checksum of every file, to check a download.                    |
-| `latest.json`, `*.sig`              | Used by the app's update check; you do not need them.                       |
-| `enodix_<version>_sbom-*.cdx.json`  | The bills of materials: every component a build is made of (below).         |
+| File                                  | What it is                                                                  |
+| ------------------------------------- | --------------------------------------------------------------------------- |
+| `enodix_<version>_x64-setup.exe`      | The installer. Installs for your user only; no administrator rights needed. |
+| `enodix_<version>_x64-portable.zip`   | The portable copy: unpack it anywhere (a USB stick) and run `enodix.exe`.   |
+| `enodix_<version>_arm64-setup.exe`    | The installer for Windows on ARM (ARM64).                                   |
+| `enodix_<version>_arm64-portable.zip` | The portable copy for Windows on ARM.                                       |
+| `enodix_<version>_amd64.deb`          | Debian and Ubuntu package.                                                  |
+| `enodix-<version>-1.x86_64.rpm`       | Fedora, RHEL and openSUSE package.                                          |
+| `enodix_<version>_amd64.AppImage`     | One Linux file that runs without installing.                                |
+| `enodix_<version>_arm64.deb`          | The Debian and Ubuntu package for ARM64.                                    |
+| `enodix-<version>-1.aarch64.rpm`      | The Fedora, RHEL and openSUSE package for ARM64.                            |
+| `enodix_<version>_aarch64.AppImage`   | The AppImage for ARM64.                                                     |
+| `SHA256SUMS.txt`                      | The SHA-256 checksum of every file, to check a download.                    |
+| `latest.json`, `*.sig`                | Used by the app's update check; you do not need them.                       |
+| `enodix_<version>_sbom-*.cdx.json`    | The bills of materials: every component a build is made of (below).         |
 
 On Linux, see [enodix on Linux](linux.md) for what is different there.
 
@@ -67,8 +72,8 @@ that commit.
 (JSON): `enodix_<version>_sbom-rust-app_<target>.cdx.json` and
 `enodix_<version>_sbom-rust-cli_<target>.cdx.json` list the Rust crates of
 the app and of `enodix-cli` for each platform (`x86_64-pc-windows-msvc` is
-Windows, `x86_64-unknown-linux-gnu` the Linux packages), with the version
-and checksum of each; `enodix_<version>_sbom-npm.cdx.json` lists the npm
+Windows, `x86_64-unknown-linux-gnu` the Linux packages, and the
+`aarch64-` ones the ARM64 builds), with the version and checksum of each; `enodix_<version>_sbom-npm.cdx.json` lists the npm
 packages the interface is built from. Check a bill of materials like any
 other file (both checks above), then give it to a tool that reads
 CycloneDX, for example a vulnerability scanner such as Grype
@@ -80,7 +85,9 @@ what it contains, with the licences.
 
 ## Windows
 
-enodix runs on Windows 10 and 11 (64-bit). It needs Microsoft Edge
+enodix runs on Windows 10 and 11 (64-bit). On a Windows on ARM computer,
+take the `arm64` files: they run natively, where the `x64` ones run under
+emulation. It needs Microsoft Edge
 WebView2, which Windows 11 includes; the installer downloads it when it is
 missing.
 

@@ -9,7 +9,12 @@
 
 [graph]
 # The platforms enodix is built for: crates only other systems use are left out.
-targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+targets = [
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+]
 all-features = false
 
 [advisories]
