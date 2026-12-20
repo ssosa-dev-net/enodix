@@ -178,6 +178,12 @@ async fn output_until(
     wanted: &[u8],
 ) -> Vec<u8> {
     const QUERY: &[u8] = b"\x1b[6n";
+    // DIAG: ConPTY may draw a trailing space as a cursor move.
+    let wanted = if std::env::var_os("ENODIX_DIAG_SSH_VERBOSE").is_some() {
+        wanted.strip_suffix(b" ").unwrap_or(wanted)
+    } else {
+        wanted
+    };
     let mut received = Vec::new();
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -203,13 +209,22 @@ async fn output_until(
     })
     .await
     .unwrap_or_else(|_| {
+        if let Some(script) = std::env::var_os("ENODIX_DIAG_DUMP") {
+            let status = std::process::Command::new("pwsh")
+                .args(["-NoProfile", "-File"])
+                .arg(script)
+                .arg(std::process::id().to_string())
+                .status();
+            eprintln!("DIAG dump: {status:?}");
+        }
         panic!(
-            "still waiting: {:?} (DIAG: connections {} logins {} keys_tried {:?} shell_requests {})",
+            "still waiting: {:?} (DIAG: connections {} logins {} keys_tried {:?} shell_requests {} channel_opened {})",
             String::from_utf8_lossy(&received),
             server.connections(),
             server.logins(),
             server.quirks().keys_tried(),
-            server.shell_requests()
+            server.shell_requests(),
+            server.most_connections_open()
         )
     });
     received
