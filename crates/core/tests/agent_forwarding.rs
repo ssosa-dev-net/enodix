@@ -7,7 +7,8 @@
 //! A workspace's `agent_forwarding` setting only asks: a terminal session
 //! to such a host forwards the agent once the user approves it on this
 //! computer, for the tab or always for that host (kept in the data folder,
-//! keyed by the workspace, the host and its address and port).
+//! keyed by the workspace, the folder it is open from, the host and its
+//! address and port).
 
 mod support;
 
@@ -542,6 +543,100 @@ async fn always_forwarding_is_remembered_for_that_host_at_that_address() {
     let (_r1, mut r1) = open_host(&again, &lab, "r1.yaml", &agent);
     let question = agent_question(&mut r1).await;
     assert_eq!(question.port, moved.port());
+}
+
+#[tokio::test]
+async fn always_forwarding_covers_the_folder_it_was_said_in_not_a_copy_of_the_workspace() {
+    // A copy of the files (the same `_workspace.yaml` id, the same host id
+    // and address) in another folder, a colleague's handed over, say: the
+    // agent forwarded "always" in the first asks again there (#126).
+    let server = TestSshServer::start().await;
+    let agent = TestAgent::start(&[server.client_key().clone()]).await;
+    let lab = asking_lab(&server);
+    let identity = fs::read_to_string(lab.root().join("_workspace.yaml")).unwrap();
+    let copy = Lab::new(&[
+        ("_workspace.yaml", identity),
+        ("r1.yaml", host(&server, "frr", "agent_forwarding: true\n")),
+    ]);
+    assert_eq!(copy.workspace.id(), lab.workspace.id());
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab, "r1.yaml", &agent);
+    agent_question(&mut events).await;
+    manager
+        .decide_agent_forwarding(id, AgentForwardingDecision::AlwaysForward)
+        .unwrap();
+    logged_in(&mut events).await;
+
+    // There again: no question.
+    let (_id, mut events) = open_host(&manager, &lab, "r1.yaml", &agent);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    logged_in(&mut events).await;
+
+    // The copy asks, and nothing reaches its device until it is answered.
+    let before = server.agent_requests();
+    let (id, mut events) = open_host(&manager, &copy, "r1.yaml", &agent);
+    agent_question(&mut events).await;
+    manager
+        .decide_agent_forwarding(id, AgentForwardingDecision::WithoutForwarding)
+        .unwrap();
+    logged_in(&mut events).await;
+    assert!(!manager.agent_forwarded(id).unwrap());
+    assert_eq!(server.agent_requests(), before);
+}
+
+#[tokio::test]
+async fn an_approval_kept_before_folders_asks_once_again_and_stays_in_the_file() {
+    // The file as an earlier version wrote it: the key had no folder.
+    let server = TestSshServer::start().await;
+    let agent = TestAgent::start(&[server.client_key().clone()]).await;
+    let lab = asking_lab(&server);
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab, "r1.yaml", &agent);
+    agent_question(&mut events).await;
+    manager
+        .decide_agent_forwarding(id, AgentForwardingDecision::AlwaysForward)
+        .unwrap();
+    logged_in(&mut events).await;
+    let file = data.path().join("agent_forwarding.json");
+    let kept = fs::read_to_string(&file).unwrap();
+    assert!(kept.contains("\"folder\""), "{kept}");
+    let old: String = kept
+        .lines()
+        .filter(|line| !line.contains("\"folder\""))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(&file, &old).unwrap();
+    let old: serde_json::Value = serde_json::from_str(&old).unwrap();
+    let old_key = old["always"][0].clone();
+    assert!(old_key.get("folder").is_none(), "{old_key}");
+
+    // It still reads, and covers no folder: the host asks once again.
+    let again = manager_in(data.path());
+    let (id, mut events) = open_host(&again, &lab, "r1.yaml", &agent);
+    agent_question(&mut events).await;
+    again
+        .decide_agent_forwarding(id, AgentForwardingDecision::AlwaysForward)
+        .unwrap();
+    logged_in(&mut events).await;
+    assert!(again.agent_forwarded(id).unwrap());
+
+    // The old approval is kept beside the new one, as it was.
+    let kept: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let always = kept["always"].as_array().unwrap();
+    assert_eq!(always.len(), 2, "{kept}");
+    for field in ["workspace", "host", "address", "port"] {
+        assert_eq!(always[0][field], old_key[field], "{kept}");
+    }
+    assert_eq!(always[0]["folder"], "", "{kept}");
+    assert_ne!(always[1]["folder"], "", "{kept}");
+
+    // And from now on it does not ask.
+    let (_id, mut events) = open_host(&again, &lab, "r1.yaml", &agent);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    logged_in(&mut events).await;
 }
 
 #[tokio::test]

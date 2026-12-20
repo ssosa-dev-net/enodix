@@ -15280,6 +15280,8 @@ async function savedJobs({ evaluate, fillForm, text, screenshot, step }) {
     await until("the job tab closed", async () => !(await exists(dialog)));
     step("a job was saved from its pre-flight list into the workspace");
 
+    await schedules({ evaluate, screenshot, step });
+
     // A variable whose name looks like a secret (#126): the save form says
     // it is asked at each run, the file keeps only the other answer, and
     // the saved job asks it again.
@@ -15599,6 +15601,129 @@ async function savedJobs({ evaluate, fillForm, text, screenshot, step }) {
     "the saved jobs gone",
     async () => !(await exists("[data-saved-job]")),
   );
+  await showSideView(evaluate, "hosts");
+}
+
+/**
+ * A schedule of the saved job "Jobs check" (#329, inside `savedJobs`): set
+ * from the Jobs view after its plan is shown, listed with when it is next
+ * due, then removed. A smoke run writes the task to
+ * `smoke-scheduled-tasks` in the data folder, never to Task Scheduler.
+ */
+async function schedules({ evaluate, screenshot, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const panel = "[data-jobs-view] [data-schedules]";
+  const tasks = join(appData, "smoke-scheduled-tasks");
+  const taskFiles = () => (existsSync(tasks) ? readdirSync(tasks) : []);
+
+  await showSideView(evaluate, "jobs");
+  await until("the schedules panel", () =>
+    exists(`${panel} [data-schedule-new]`),
+  );
+  if (await exists(`${panel} [data-schedules-refused]`)) {
+    fail("a smoke run cannot set schedules");
+  }
+  await clickOn(`${panel} [data-schedule-new]`);
+  await until("the schedule form", () =>
+    exists(`${panel} [data-schedule-form]`),
+  );
+  // Typed in, not submitted: submitting would review the plan first.
+  await evaluate(`(() => {
+    const input = document.querySelector(${json(`${panel} [data-schedule-name]`)});
+    input.value = "Smoke nightly";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    const select = document.querySelector(${json(`${panel} [data-schedule-what]`)});
+    select.value = "job:Jobs check";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await clickOn(`${panel} [data-schedule-review]`);
+  await until(
+    "the schedule's plan",
+    async () =>
+      (await exists(`${panel} [data-schedule-plan]`)) ||
+      (await exists(`${panel} [data-schedule-error]`)),
+  );
+  if (await exists(`${panel} [data-schedule-error]`)) {
+    fail(
+      `the schedule's plan: ${await evaluate(`document.querySelector(${json(`${panel} [data-schedule-error]`)}).textContent`)}`,
+    );
+  }
+  // The Jobs folder's jobs-r1 is a production host: left out until the
+  // schedule says yes to production hosts, which needs the plan shown again.
+  if (await exists(`${panel} [data-schedule-plan-production]`)) {
+    await clickOn(`${panel} [data-schedule-production]`);
+    await until(
+      "the plan to show again",
+      async () => !(await exists(`${panel} [data-schedule-plan]`)),
+    );
+    await clickOn(`${panel} [data-schedule-review]`);
+    await until(
+      "the schedule's plan with production hosts",
+      async () =>
+        (await exists(`${panel} [data-schedule-plan-production-runs]`)) ||
+        (await exists(`${panel} [data-schedule-error]`)),
+    );
+    step(
+      "a schedule runs production hosts only once told to, after a new plan",
+    );
+  }
+  const hosts = Number(
+    await evaluate(
+      `document.querySelector(${json(`${panel} [data-schedule-plan]`)}).getAttribute("data-schedule-plan")`,
+    ),
+  );
+  if (!(hosts > 0)) fail(`the schedule's plan runs on ${hosts} hosts`);
+  await screenshot("schedule-plan");
+  await clickOn(`${panel} [data-schedule-save]`);
+  await until("the schedule listed", () => exists(`${panel} [data-schedule]`));
+  const id = await evaluate(
+    `document.querySelector(${json(`${panel} [data-schedule]`)}).getAttribute("data-schedule")`,
+  );
+  const next = await evaluate(
+    `document.querySelector(${json(`${panel} [data-schedule-next]`)}).getAttribute("data-schedule-next")`,
+  );
+  if (!/ 02:00$/.test(next)) fail(`the schedule is next due ${json(next)}`);
+  // Set here, it runs this folder (a copy's would say so, #329).
+  if (
+    !(await exists(
+      `${panel} [data-schedule="${id}"][data-schedule-folder="here"]`,
+    ))
+  ) {
+    fail("the schedule set here is not listed as running this folder");
+  }
+  if (!taskFiles().some((name) => name.startsWith(id))) {
+    fail(`no task was written for the schedule ${id}: ${json(taskFiles())}`);
+  }
+  const task = readFileSync(
+    join(
+      tasks,
+      taskFiles().find((name) => name.startsWith(id)),
+    ),
+    "utf8",
+  );
+  if (!task.includes("--run-schedule") && !task.includes("--scheduled=")) {
+    fail("the task written does not start a scheduled run");
+  }
+  step("a schedule was set from the Jobs view after its plan was shown");
+
+  await evaluate(
+    `document.querySelector(${json(`${panel} [data-schedule-remove="${id}"]`)}).click()`,
+  );
+  await until("the schedule's removal asked", () =>
+    exists(`${panel} [data-schedule-confirm-remove="${id}"]`),
+  );
+  await clickOn(`${panel} [data-schedule-confirm-remove="${id}"]`);
+  await until(
+    "the schedule gone",
+    async () => !(await exists(`${panel} [data-schedule]`)),
+  );
+  if (taskFiles().some((name) => name.startsWith(id))) {
+    fail("the schedule's task stayed after it was removed");
+  }
+  step("removing the schedule removed its task");
   await showSideView(evaluate, "hosts");
 }
 

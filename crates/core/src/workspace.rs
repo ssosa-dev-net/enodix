@@ -80,7 +80,7 @@ pub use bulk::{
 pub use buttons::{ButtonSnippet, ButtonSource, HostButton, BUTTONS_FILE};
 pub use filters::{Condition, MatchKind, SavedFilter, FILTERS_FILE};
 pub use highlights::HIGHLIGHTS_FILE;
-pub use identity::WORKSPACE_FILE;
+pub use identity::{workspace_id_at, WORKSPACE_FILE};
 pub use jobs::{secret_answer_values, secret_answers, without_secret_answers, SavedJob, JOBS_FILE};
 pub use jumps::JumpChainError;
 pub use kind::{folder_kind, FolderKind};

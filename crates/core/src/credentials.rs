@@ -48,6 +48,8 @@ pub use access::{
     AgentToken, JobGrant, AGENT_TOKEN_VARIABLE, APPROVAL_LIFETIME, CLI_NAME, MAX_QUESTIONS,
     MAX_WAITING, QUESTION_TIMEOUT, RECENT_REQUESTS, REFUSALS_BEFORE_DELAY, REFUSAL_DELAY, REFUSED,
 };
+#[cfg(windows)]
+pub(crate) use agent::current_user_sid;
 pub use agent::{
     AgentEndpoint, AgentError, AgentServer, AgentStore, HostCredentials, NamedSecret, AGENT_SOCKET,
 };

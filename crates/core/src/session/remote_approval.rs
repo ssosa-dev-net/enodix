@@ -19,8 +19,9 @@
 //! As for agent forwarding ([`super::AgentApprovals`]), "always" is kept in
 //! the per-user application data folder, in [`FILE_NAME`], never in a
 //! workspace, and covers only what the user saw ([`RemoteForwardKey`]): a
-//! changed address on either side, another host, or the same files opened
-//! as another workspace ask again. A denial is kept for the tab only, as
+//! changed address on either side, another host, the same files opened as
+//! another workspace, or a copy of the workspace (the same id) open from
+//! another folder ask again. A denial is kept for the tab only, as
 //! agent forwarding's is. A session opened by its target alone (no
 //! workspace host) never requests an `R` forward.
 //!
@@ -31,7 +32,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -43,7 +44,7 @@ use super::forward::{is_this_computer, ForwardKind, PortForward};
 pub const FILE_NAME: &str = "remote_forwards.json";
 
 /// What one approval covers: this forward, exactly as shown, for this host
-/// of this workspace at this address. The forward as written starts with
+/// of this workspace, open from this folder, at this address. The forward as written starts with
 /// its kind (`L`, `D` or `R`), so an approval of one kind never covers
 /// another, and a forward changed in any way (where it listens, what it
 /// reaches) asks again.
@@ -52,6 +53,13 @@ pub struct RemoteForwardKey {
     /// The workspace's identity: its id (`_workspace.yaml`), or, for one
     /// without an id, `path:` and its root folder.
     pub workspace: String,
+    /// The folder the workspace is open from, resolved: a copy of its files
+    /// (the same id, the same host ids) in another folder is another place,
+    /// and its forwards ask again (#126). An approval kept before the
+    /// folder was part of the key has none, and so covers no folder: it
+    /// asks once again.
+    #[serde(default)]
+    pub folder: PathBuf,
     /// The host's id in that workspace.
     pub host: String,
     /// The address and port the session connects to.
@@ -220,8 +228,10 @@ pub(super) type TabAnswers = Arc<Mutex<Vec<(RemoteForwardKey, bool)>>>;
 /// What a session to a workspace host needs to settle one of its forwards
 /// before connecting.
 pub(super) struct Gate {
-    /// The workspace's identity and the host's id, name, address and port.
+    /// The workspace's identity, the folder it is open from (resolved), and
+    /// the host's id, name, address and port.
     pub(super) workspace: String,
+    pub(super) folder: PathBuf,
     pub(super) host: String,
     pub(super) name: String,
     pub(super) address: String,
@@ -268,6 +278,7 @@ impl Gate {
         };
         let key = RemoteForwardKey {
             workspace: self.workspace,
+            folder: self.folder,
             host: self.host,
             address: self.address.clone(),
             port: self.port,

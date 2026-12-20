@@ -126,6 +126,16 @@ Saved logins in the Secret Service stay too: run `enodix-cli clear-keychain
 --yes` in your desktop session before you remove the package to delete them
 (or delete the `dev.enodix.enodix` items in Seahorse).
 
+A package cannot reach the systemd timers each user's enodix registered for
+their [schedules](jobs.md#schedules): they live in that user's
+`~/.config/systemd/user`, and removing the package leaves them, starting an
+`enodix-cli` that is no longer there (each run fails in the journal). Run
+`enodix-cli unregister-schedules --yes` as each user who set schedules,
+before you remove the package, to remove them. Afterwards, by hand:
+`systemctl --user disable --now 'enodix-schedule-*.timer'`, then delete
+`~/.config/systemd/user/enodix-schedule-*` and run `systemctl --user
+daemon-reload`.
+
 ## Limits
 
 What has not been tried, on a supported platform:

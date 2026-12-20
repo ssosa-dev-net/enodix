@@ -59,6 +59,13 @@ pub(super) fn load_id(root: &Path, problems: &mut Vec<Problem>) -> Option<String
     }
 }
 
+/// The identifier of the workspace in the folder `root`, without opening
+/// it: none when the folder is not there, holds no [`WORKSPACE_FILE`], or
+/// one that cannot be read or holds no valid identifier.
+pub fn workspace_id_at(root: &Path) -> Option<String> {
+    load_id(root, &mut Vec::new())
+}
+
 /// The identifier a [`WORKSPACE_FILE`] mapping holds, if any.
 fn id_in(document: &Mapping) -> Result<Option<String>, String> {
     match document.get(ID) {
