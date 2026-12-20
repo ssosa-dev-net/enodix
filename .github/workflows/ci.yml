@@ -50,10 +50,10 @@ jobs:
             libudev-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
             librsvg2-dev libxdo-dev libssl-dev lrzsz gnome-keyring dbus
 
-      - name: Rust (stable, with clippy and rustfmt)
+      # The toolchain rust-toolchain.toml names, with clippy and rustfmt.
+      - name: Rust (rust-toolchain.toml)
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
-          rustup default stable
+          rustup toolchain install --no-self-update
           rustc --version
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -169,10 +169,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Rust (stable)
+      - name: Rust (rust-toolchain.toml)
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install --no-self-update
+          rustc --version
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:

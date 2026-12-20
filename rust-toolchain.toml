@@ -1,0 +1,10 @@
+# The Rust toolchain every build of this tree uses: CI, the release workflow
+# and a build on your own computer (rustup installs it the first time cargo
+# runs here). Moving to a newer Rust is a change of its own: raise `channel`
+# in a pull request, so CI checks the tree with it before a release is built
+# with it (#175). `rust-version` in Cargo.toml stays the oldest Rust the code
+# builds with.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

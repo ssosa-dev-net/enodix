@@ -17,8 +17,66 @@ Each release has these files:
 | `enodix_<version>_amd64.AppImage`   | One Linux file that runs without installing.                                |
 | `SHA256SUMS.txt`                    | The SHA-256 checksum of every file, to check a download.                    |
 | `latest.json`, `*.sig`              | Used by the app's update check; you do not need them.                       |
+| `enodix_<version>_sbom-*.cdx.json`  | The bills of materials: every component a build is made of (below).         |
 
 On Linux, see [enodix on Linux](linux.md) for what is different there.
+
+## Verify a download
+
+Get what you check against (`SHA256SUMS.txt`, the repository's name) from
+the release page itself, not from a copy sent with the download.
+
+**The checksum.** Compare the file's SHA-256 with its line in
+`SHA256SUMS.txt`. In PowerShell:
+
+```powershell
+Get-FileHash .\enodix_<version>_x64-setup.exe -Algorithm SHA256
+```
+
+On Linux, in the folder holding the downloads and `SHA256SUMS.txt`:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS.txt
+```
+
+**Where it was built.** For releases after 0.9.0, GitHub keeps a signed
+statement (an attestation) for every file of a release, the bills of
+materials and `SHA256SUMS.txt` included: that the repository's release
+workflow built it on GitHub's own runners, and from which commit. Check one
+with the [GitHub CLI](https://cli.github.com/):
+
+```sh
+gh attestation verify enodix_<version>_x64-setup.exe --repo ssosa-dev-net/enodix
+```
+
+To also require the release workflow and the release's tag:
+
+```sh
+gh attestation verify enodix_<version>_x64-setup.exe --repo ssosa-dev-net/enodix \
+  --signer-workflow ssosa-dev-net/enodix/.github/workflows/release.yml \
+  --source-ref refs/tags/v<version> --deny-self-hosted-runners
+```
+
+It prints `Verification succeeded!` and the workflow and commit; anything
+else, or a file it has no attestation for, means the file is not the one
+the release workflow built. It says nothing about the code itself: it
+tells you the file came, unchanged, from that repository's workflow and
+that commit.
+
+**What is inside.** Each release carries CycloneDX bills of materials
+(JSON): `enodix_<version>_sbom-rust-app_<target>.cdx.json` and
+`enodix_<version>_sbom-rust-cli_<target>.cdx.json` list the Rust crates of
+the app and of `enodix-cli` for each platform (`x86_64-pc-windows-msvc` is
+Windows, `x86_64-unknown-linux-gnu` the Linux packages), with the version
+and checksum of each; `enodix_<version>_sbom-npm.cdx.json` lists the npm
+packages the interface is built from. Check a bill of materials like any
+other file (both checks above), then give it to a tool that reads
+CycloneDX, for example a vulnerability scanner such as Grype
+(`grype sbom:enodix_<version>_sbom-rust-app_x86_64-pc-windows-msvc.cdx.json`)
+or your organisation's dependency tracker. The bills of materials also
+list what is used only to build (build scripts, the interface's build
+tools); `THIRD-PARTY-NOTICES.txt`, installed with the program, lists only
+what it contains, with the licences.
 
 ## Windows
 
@@ -35,17 +93,6 @@ Run the installer, or unpack the portable zip and run `enodix.exe`. The
 installer puts the program in `%LOCALAPPDATA%\enodix` and adds Start menu
 and desktop shortcuts.
 
-### Check a download
-
-In PowerShell, compare the file's checksum with its line in `SHA256SUMS.txt`:
-
-```powershell
-Get-FileHash .\enodix_0.1.0_x64-setup.exe -Algorithm SHA256
-```
-
-Get the checksums from the release page itself, not from a copy sent with the
-download.
-
 ### "Windows protected your PC" (SmartScreen)
 
 The releases are not code-signed yet. The first time you run the installer
@@ -53,7 +100,8 @@ or `enodix.exe`, Windows SmartScreen may show a blue "Windows protected
 your PC" window saying the app is from an "Unknown publisher". Windows shows
 this for any unsigned program; it does not mean a virus was found. To go on:
 
-1. Check the file's SHA-256 checksum against `SHA256SUMS.txt` (above).
+1. Check the file's SHA-256 checksum against `SHA256SUMS.txt` ([Verify a
+   download](#verify-a-download)).
 2. Click **More info**, then **Run anyway**.
 
 If the downloaded file is blocked instead (no **Run anyway** button), open
