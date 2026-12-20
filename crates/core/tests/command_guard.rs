@@ -1009,23 +1009,23 @@ fn each_platform_guards_its_own_shortest_forms_from_its_documentation() {
         (
             "junos.yaml",
             &[
-                ("req sy reb", "req[uest] sy[stem] reb[oot]"),
+                ("req sy reb", "req[uest] sy[stem] r[eboot]"),
                 ("req sy h", "req[uest] sy[stem] h[alt]"),
-                ("req sy pow", "req[uest] sy[stem] pow[er-off]"),
+                ("req sy pow", "req[uest] sy[stem] po[wer-off]"),
                 ("req sy z", "req[uest] sy[stem] z[eroize]"),
                 ("req vm reb", "req[uest] vm[host] reb[oot]"),
                 (
                     "req sy sof add /var/tmp/x.tgz",
-                    "req[uest] sy[stem] sof[tware] add",
+                    "req[uest] sy[stem] so[ftware] ad[d]",
                 ),
-                ("lo fa", "lo[ad] fa[ctory-default]"),
+                ("lo fa", "l[oad] f[actory-default]"),
             ],
         ),
         (
             "eos.yaml",
             &[
                 ("z c", "z[erotouch] c[ancel]"),
-                ("conf re flash:base.cfg", "conf[igure] re[place]"),
+                ("conf re flash:base.cfg", "conf[igure] r[eplace]"),
             ],
         ),
     ];
@@ -1063,4 +1063,97 @@ fn each_platform_guards_its_own_shortest_forms_from_its_documentation() {
     // passes.
     let ios = guard_of(&workspace, "ios.yaml");
     assert_eq!(matched(&ios, "show run | format"), None);
+}
+
+// #354: the shortest forms the lab's devices took, with `?` help, on
+// 2026-12-20 (cEOS 4.36.0.1F, FRR 10.2.1 vtysh, cJunos Evolved
+// 25.4R1.13-EVO). Each is caught from that form, and the soft resets FRR
+// takes from `c` and `cl` still pass.
+#[test]
+fn each_platform_guards_the_shortest_forms_its_lab_device_takes() {
+    let (_temp, workspace) = workspace(
+        "",
+        &[
+            ("bare.yaml", None),
+            ("eos.yaml", Some("eos")),
+            ("frr.yaml", Some("frr")),
+            ("junos.yaml", Some("junos")),
+        ],
+    );
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "junos.yaml",
+            &[
+                ("req sy r", "req[uest] sy[stem] r[eboot]"),
+                ("req sy r in 5", "req[uest] sy[stem] r[eboot]"),
+                ("req sy h", "req[uest] sy[stem] h[alt]"),
+                ("req sy po", "req[uest] sy[stem] po[wer-off]"),
+                ("req sy z", "req[uest] sy[stem] z[eroize]"),
+                (
+                    "req sy so ad /var/tmp/x.tgz",
+                    "req[uest] sy[stem] so[ftware] ad[d]",
+                ),
+                ("l f", "l[oad] f[actory-default]"),
+                ("res ro", "res[tart] ro[uting]"),
+            ],
+        ),
+        (
+            "eos.yaml",
+            &[
+                ("z c", "z[erotouch] c[ancel]"),
+                ("z d", "z[erotouch] d[isable]"),
+                ("conf r flash:base.cfg", "conf[igure] r[eplace]"),
+                ("cle ip bg *", "cle[ar] ip bg[p] *"),
+                ("cle bg *", "cle[ar] bg[p] *"),
+                ("no rou bg", "no rou[ter] bg[p]"),
+                ("no router bg 65000", "no rou[ter] bg[p]"),
+            ],
+        ),
+        (
+            "frr.yaml",
+            &[
+                ("c ip b *", "c[lear] ip b[gp] *"),
+                ("cl i b *", "cl[ear] i[p] b[gp] *"),
+                ("cl b *", "cl[ear] b[gp] *"),
+                ("no router bg", "no rou[ter] bg[p]"),
+            ],
+        ),
+    ];
+    for (host, lines) in cases {
+        let guard = guard_of(&workspace, host);
+        for (line, command) in lines.iter() {
+            assert_eq!(
+                matched(&guard, line).as_deref(),
+                Some(*command),
+                "{host}: {line:?}"
+            );
+        }
+    }
+    // Shorter than the devices take: not asked.
+    let junos = guard_of(&workspace, "junos.yaml");
+    for line in [
+        "re sy r",
+        "req s r",
+        "req sy p",
+        "req sy s ad x",
+        "req sy so a x",
+        "res r",
+    ] {
+        assert_eq!(matched(&junos, line), None, "{line:?}");
+    }
+    let eos = guard_of(&workspace, "eos.yaml");
+    assert_eq!(matched(&eos, "cle b *"), None);
+    assert_eq!(matched(&eos, "cle i bg *"), None);
+    let frr = guard_of(&workspace, "frr.yaml");
+    assert_eq!(matched(&frr, "c b *"), None);
+    // A soft reset from FRR's short forms is left alone, as `clear` is.
+    for line in ["cl b * soft", "c ip b * soft in"] {
+        assert_eq!(matched(&frr, line), None, "{line:?}");
+    }
+    assert!(matched(&frr, "cl b * vrf soft").is_some());
+    // Those short forms are the platforms' own: a bare host keeps every
+    // host's `no rou[ter] bgp` and has no `clear`.
+    let bare = guard_of(&workspace, "bare.yaml");
+    assert_eq!(matched(&bare, "no router bg"), None);
+    assert_eq!(matched(&bare, "cl b *"), None);
 }

@@ -141,6 +141,12 @@ it, and the terminals in tabs and split panes.
   computer is shown above the list, every command and pattern of it, with
   **Approve on this computer**, and its hosts warn that the job will
   refuse them until then.
+- **Scheduled runs**: a run that `enodix-cli run` or `backup` made with
+  `--scheduled <name>` (see [the headless binary](cli.md#on-a-schedule))
+  names its schedule in the Jobs view's list and in its tab. One that ran
+  nothing (its logins are in the vault, which nobody was there to unlock,
+  or its plan is no longer the one reviewed) is listed as **not run**, and
+  its tab says why.
 - **Save as job** (job tab pre-flight, run tab) keeps the snippet's
   variable answers in `_jobs.yaml`, which the team shares, except for
   variables whose names look like secrets (password, secret, key, token,

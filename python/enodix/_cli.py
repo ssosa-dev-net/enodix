@@ -93,8 +93,8 @@ EXIT_SKIPPED = 3
 #: not be kept whole with the app's runs.
 EXIT_NOT_KEPT = 4
 #: ``run`` or ``backup`` with ``--scheduled``: nothing ran (the logins are in
-#: the vault, none can be read, or the digest differs); the app's runs list
-#: it as a run that did not run.
+#: the vault, none can be read, the digest differs, or it could not be
+#: planned or started); the app's runs list it as a run that did not run.
 EXIT_NOT_RUN = 5
 
 #: What each exit status means, as :attr:`CliFailed.kind` names it.

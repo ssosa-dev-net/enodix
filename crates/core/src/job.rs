@@ -1373,9 +1373,20 @@ pub enum SkipReason {
     /// has no value for.
     #[error("the destination uses {}, which it has no value for", braced(.names))]
     DestinationVariables { names: Vec<String> },
-    /// The credential store could not be read (a locked vault, say).
+    /// Its login cannot be had: the credential store could not read it (a
+    /// locked vault or keychain, say), or another reason (a serial host
+    /// with no port, a folder not approved).
     #[error("{error}")]
-    Credentials { error: String },
+    Credentials {
+        error: String,
+        /// The store's own error when the credential store failed to read
+        /// the login (`ProfileError::Store`, #329), as data: `error` may
+        /// begin with workspace text (a host id, a folder name), so its
+        /// wording cannot tell. `None` for any other reason. Not
+        /// serialised: the plan's JSON is as before.
+        #[serde(skip)]
+        store: Option<String>,
+    },
     /// Its stored password would go to another address than it last went
     /// to on this computer (#93): a job never sends it there unasked.
     #[error("{changes}: a job does not send its stored password to a new address; connect to it once from the Hosts view and confirm the address")]
@@ -1940,7 +1951,10 @@ fn runnable(
             secret_patterns: given(&definition.secret_patterns),
         }),
     };
-    let profile = match profiles.login_with(id, protocol).map_err(skip)? {
+    let profile = match profiles
+        .login_with(id, protocol)
+        .map_err(SkipReason::from)?
+    {
         HostLogin::Profile { profile, .. } => profile,
         HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
         HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
@@ -1950,7 +1964,7 @@ fn runnable(
                 .credential_profile
                 .as_ref()
                 .ok_or(SkipReason::NoProfile)?;
-            match profiles.profile(&named.value).map_err(skip)? {
+            match profiles.profile(&named.value).map_err(SkipReason::from)? {
                 Some(stored) => stored.name.clone(),
                 None => {
                     return Err(SkipReason::ProfileNotSetUp {
@@ -1965,7 +1979,7 @@ fn runnable(
     };
     let enable_secret = profiles
         .profile(&profile)
-        .map_err(skip)?
+        .map_err(SkipReason::from)?
         .and_then(|stored| stored.enable_secret.clone())
         .filter(|secret| !secret.is_empty())
         .map(EnableSecret);
@@ -1973,7 +1987,7 @@ fn runnable(
     let jump_hosts = match protocol {
         Protocol::Serial => Vec::new(),
         Protocol::Ssh | Protocol::Telnet | Protocol::Raw => {
-            profiles.jump_hosts(id).map_err(skip)?
+            profiles.jump_hosts(id).map_err(SkipReason::from)?
         }
     };
     if let Some(jump) = jump_hosts.iter().find(|j| j.auth == SshAuth::Prompt) {
@@ -1997,7 +2011,7 @@ fn runnable(
         };
         (None, Some(console), keys)
     } else {
-        let target = profiles.profile_target(id).map_err(skip)?;
+        let target = profiles.profile_target(id).map_err(SkipReason::from)?;
         if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
             return Err(SkipReason::KeyNeedsPassphrase {
                 key_file: key_file.display().to_string(),
@@ -2050,7 +2064,9 @@ fn console_session(
     way: HostWay,
     listed: &ListedPlatform,
 ) -> Result<Console, SkipReason> {
-    let session = profiles.job_console_session(id, way).map_err(skip)?;
+    let session = profiles
+        .job_console_session(id, way)
+        .map_err(SkipReason::from)?;
     let Some(answers) = session.origin.login_answers() else {
         return Err(SkipReason::NoProfile);
     };
@@ -2100,7 +2116,7 @@ fn script_runnable(
 ) -> Result<(HostWork, String), SkipReason> {
     if let Some(profile) = &host.settings.credential_profile {
         let name = &profile.value;
-        if profiles.profile(name).map_err(skip)?.is_none() {
+        if profiles.profile(name).map_err(SkipReason::from)?.is_none() {
             return Err(SkipReason::ProfileNotSetUp {
                 profile: name.clone(),
             });
@@ -2165,7 +2181,10 @@ fn enrich_runnable(
         crate::enrich::napalm_driver(definition).ok_or_else(|| SkipReason::NoNapalmDriver {
             platform: definition.name.clone(),
         })?;
-    let profile = match profiles.login_with(id, Protocol::Ssh).map_err(skip)? {
+    let profile = match profiles
+        .login_with(id, Protocol::Ssh)
+        .map_err(SkipReason::from)?
+    {
         HostLogin::Profile { profile, .. } => profile,
         HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
         HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
@@ -2241,7 +2260,10 @@ fn file_login(profiles: &Profiles<'_>, host: &ResolvedHost) -> Result<String, Sk
     if protocol != Protocol::Ssh {
         return Err(SkipReason::NotSsh { protocol });
     }
-    let profile = match profiles.login_with(id, Protocol::Ssh).map_err(skip)? {
+    let profile = match profiles
+        .login_with(id, Protocol::Ssh)
+        .map_err(SkipReason::from)?
+    {
         HostLogin::Profile { profile, .. } => profile,
         HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
         HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
@@ -2249,7 +2271,7 @@ fn file_login(profiles: &Profiles<'_>, host: &ResolvedHost) -> Result<String, Sk
             return Err(SkipReason::NoProfile)
         }
     };
-    let jump_hosts = profiles.jump_hosts(id).map_err(skip)?;
+    let jump_hosts = profiles.jump_hosts(id).map_err(SkipReason::from)?;
     if let Some(jump) = jump_hosts.iter().find(|j| j.auth == SshAuth::Prompt) {
         return Err(SkipReason::JumpHostNeedsLogin {
             jump_host: jump.name.clone(),
@@ -2283,7 +2305,7 @@ fn fetch_runnable(
     let listed = workspace.host_platform_listed(id);
     let definition = listed.map(|listed| listed.definition.clone());
     let platform = host.settings.platform.as_ref().map(|p| p.value.clone());
-    let target = profiles.profile_target(id).map_err(skip)?;
+    let target = profiles.profile_target(id).map_err(SkipReason::from)?;
     if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
         return Err(SkipReason::KeyNeedsPassphrase {
             key_file: key_file.display().to_string(),
@@ -2369,7 +2391,7 @@ fn file_runnable(
                 names: missing.names,
             })?
     };
-    let target = profiles.profile_target(id).map_err(skip)?;
+    let target = profiles.profile_target(id).map_err(SkipReason::from)?;
     if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
         return Err(SkipReason::KeyNeedsPassphrase {
             key_file: key_file.display().to_string(),
@@ -2432,7 +2454,9 @@ fn tunnelled(
         }
         _ => {}
     }
-    let jump_hosts = profiles.jump_hosts(&host.host.id).map_err(skip)?;
+    let jump_hosts = profiles
+        .jump_hosts(&host.host.id)
+        .map_err(SkipReason::from)?;
     match jump_hosts.iter().find(|jump| jump.auth == SshAuth::Prompt) {
         Some(jump) => Err(SkipReason::BehindJumpHost {
             jump_host: jump.name.clone(),
@@ -2472,16 +2496,24 @@ fn script_profiles(workspace: &Workspace, hosts: &[PlannedHost]) -> Vec<String> 
     profiles
 }
 
-fn skip(error: ProfileError) -> SkipReason {
-    match error {
-        ProfileError::JumpChain(error) => SkipReason::JumpChain {
-            error: error.to_string(),
-        },
-        ProfileError::NotSetUp(profile) => SkipReason::ProfileNotSetUp { profile },
-        ProfileError::AddressChanged(changes) => SkipReason::address_changed(&changes),
-        other => SkipReason::Credentials {
-            error: other.to_string(),
-        },
+/// Why a host is left out when its login cannot be had.
+impl From<ProfileError> for SkipReason {
+    fn from(error: ProfileError) -> Self {
+        match error {
+            ProfileError::JumpChain(error) => Self::JumpChain {
+                error: error.to_string(),
+            },
+            ProfileError::NotSetUp(profile) => Self::ProfileNotSetUp { profile },
+            ProfileError::AddressChanged(changes) => Self::address_changed(&changes),
+            ProfileError::Store(failed) => Self::Credentials {
+                store: Some(failed.0.clone()),
+                error: ProfileError::Store(failed).to_string(),
+            },
+            other => Self::Credentials {
+                error: other.to_string(),
+                store: None,
+            },
+        }
     }
 }
 
