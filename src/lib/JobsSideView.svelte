@@ -87,6 +87,8 @@
       return `running, ${ended} of ${states.length} finished${failed ? `, ${failed} failed` : ""}`;
     }
     if (state === "interrupted") return "interrupted";
+    // A scheduled run that could not run (#329).
+    if (entry.not_run) return "not run";
     return `${done} done${failed ? `, ${failed} failed` : ""}${cancelled ? `, ${cancelled} cancelled` : ""}`;
   }
 
@@ -109,11 +111,17 @@
       class="run"
       data-run={entry.id}
       data-run-state={state}
+      data-run-not-run={entry.not_run ? "" : undefined}
+      data-run-scheduled={entry.schedule}
       title="Open this run in a tab: output, search, compare, save"
       onclick={() => openRunTab(entry.id)}
     >
       <span class="title">{stepTitle(entry.step)}</span>
-      <span class="meta">{jobTargetLabel(entry.target)}</span>
+      <span class="meta"
+        >{jobTargetLabel(entry.target)}{entry.schedule
+          ? ` · schedule ${entry.schedule}`
+          : ""}</span
+      >
       <span class="meta">{when(entry.started)} · {progress(entry)}</span>
     </button>
     {#if state === "running" && liveJob(entry.id)}

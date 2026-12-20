@@ -44,6 +44,7 @@ use enodix_core::job::{
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::preferences::Preferences;
+use enodix_core::schedule::{self, MOST_NAME_CHARACTERS};
 use enodix_core::session::SessionManager;
 use enodix_core::workspace::{HostId, Workspace};
 use serde::Serialize;
@@ -69,9 +70,6 @@ pub(crate) const NOT_KEPT_STATUS: u8 = 4;
 /// cannot read them, its plan is not the one reviewed, or it could not be
 /// planned or started. It is kept with the app's runs, saying why.
 pub(crate) const NOT_RUN_STATUS: u8 = 5;
-
-/// The longest name `--scheduled` takes, in characters.
-const MOST_SCHEDULE_NAME: usize = 100;
 
 /// The options of `run` and `backup` besides the limit, as given.
 #[derive(Default)]
@@ -246,7 +244,7 @@ fn switches(args: &[String]) -> Result<(Vec<String>, Switches), Failure> {
              it never says yes to lines nobody has seen"
         )));
     }
-    if let Some(name) = &switches.scheduled {
+    if let Some(name) = &mut switches.scheduled {
         if switches.plan {
             return Err(Failure::Usage(format!(
                 "{SCHEDULED} is for a run a schedule starts, not for {PLAN}"
@@ -258,15 +256,15 @@ fn switches(args: &[String]) -> Result<(Vec<String>, Switches), Failure> {
                  was reviewed: a schedule never runs a plan nobody has seen"
             )));
         }
-        if name.is_empty()
-            || name.chars().count() > MOST_SCHEDULE_NAME
-            || name.chars().any(char::is_control)
-        {
-            return Err(Failure::Usage(format!(
-                "{SCHEDULED} takes the schedule's name: 1 to {MOST_SCHEDULE_NAME} characters, \
-                 none of them a control character"
-            )));
-        }
+        // The core's rule, which the app's schedules follow too.
+        *name = schedule::schedule_name(name)
+            .map_err(|_| {
+                Failure::Usage(format!(
+                    "{SCHEDULED} takes the schedule's name: 1 to {MOST_NAME_CHARACTERS} \
+                     characters, none of them a control character"
+                ))
+            })?
+            .to_string();
     }
     Ok((rest, switches))
 }
