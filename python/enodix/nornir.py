@@ -71,7 +71,9 @@ The mapping:
 - Each folder is a group named by its path (``Madrid/Lab``), whose parent
   group is the folder above; a host is in its own folder's group (hosts at
   the root are in none). Group data: ``description`` and the folder's own
-  ``tags``.
+  ``tags``. The app's Nornir import, keeping groups as folders, reads a
+  group named ``<parent>/<name>`` below its parent ``<parent>`` back as the
+  folder ``<name>``.
 - Host data: the custom fields, the built-in fields that are set
   (``vendor``, ``model``, ``serial_number``, ``site``, ``building``,
   ``room``, ``rack``, ``rack_unit``, ``role``, ``description``; a custom

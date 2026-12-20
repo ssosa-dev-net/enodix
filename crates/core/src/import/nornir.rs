@@ -371,6 +371,8 @@ struct Resolver<'a> {
     /// The folders of groups that would be created, and their settings.
     new_folders: Vec<String>,
     folder_settings: Vec<(String, Settings)>,
+    /// Groups already reported as making the folder of another group.
+    merged: HashSet<String>,
 }
 
 impl<'a> Resolver<'a> {
@@ -411,6 +413,7 @@ impl<'a> Resolver<'a> {
             known: HashMap::new(),
             new_folders: Vec::new(),
             folder_settings: Vec::new(),
+            merged: HashSet::new(),
         }
     }
 
@@ -668,13 +671,15 @@ impl<'a> Resolver<'a> {
             chain.push(parent);
         }
         chain.reverse();
-        for group in &chain {
-            check_import_name(group)
+        for (index, group) in chain.iter().enumerate() {
+            let parent = index.checked_sub(1).map(|above| chain[above].as_str());
+            let name = folder_name(group, parent);
+            check_import_name(name)
                 .map_err(|error| format!("group {group} cannot be a folder: {error}"))?;
             // Folders are found ignoring case, as the file system does: one
             // that exists, or that another group of another spelling makes,
             // is used under its own spelling and keeps its settings.
-            let wanted = join(&plan.folder, group);
+            let wanted = join(&plan.folder, name);
             let key = names::folded(&wanted);
             let ours = match self.known.get(&key) {
                 Some((actual, None)) => {
@@ -683,6 +688,29 @@ impl<'a> Resolver<'a> {
                 }
                 Some((actual, Some(owner))) => {
                     plan.folder = actual.clone();
+                    // Another group makes this folder already (another
+                    // spelling, or `Lab` and `Madrid/Lab` both in `Madrid`):
+                    // its hosts share it, and the folder keeps the first
+                    // group's values. Said once per group.
+                    if owner != group && self.merged.insert(group.clone()) {
+                        let line = self
+                            .inventory
+                            .groups
+                            .iter()
+                            .flatten()
+                            .find(|entry| entry.name == *group)
+                            .and_then(|entry| entry.line);
+                        let reason = format!(
+                            "makes the folder {actual}, as group {owner} does: its hosts go \
+                             there too, and its own port and platform stay on them"
+                        );
+                        self.skipped.push(ReportEntry {
+                            line,
+                            name: format!("group {group}"),
+                            host: None,
+                            reason: Some(super::cap_reason(&reason)),
+                        });
+                    }
                     owner == group
                 }
                 None => {
@@ -791,6 +819,20 @@ fn plugin_port(level: &Level) -> Option<u16> {
             .get("port")
             .and_then(|value| port(value).ok())
     })
+}
+
+/// The folder a group makes below the folder of `parent` (its first parent
+/// group, the folder above): its name, or the part after `<parent>/` when
+/// it is named by its path below that parent, as the Python bridge names
+/// the groups of a workspace's folders (`Madrid/Lab` in `Madrid`), so that
+/// its inventory comes back as the folders it came from (#255). Any other
+/// name with a `/` stays whole, and is refused as a folder name.
+fn folder_name<'g>(group: &'g str, parent: Option<&str>) -> &'g str {
+    parent
+        .and_then(|parent| group.strip_prefix(parent))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|name| !name.is_empty())
+        .unwrap_or(group)
 }
 
 /// The protocol the connection options of a host name (the first along its
