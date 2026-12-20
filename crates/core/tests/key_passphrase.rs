@@ -85,6 +85,10 @@ async fn a_key_with_no_passphrase_stored_asks_for_it_hidden_and_logs_in() {
 
     let prompt = next_prompt(&mut events).await;
     let ask = prompt.passphrase.clone().expect("a passphrase question");
+    assert_eq!(
+        prompt.device, None,
+        "the app asks it, not the device (#345)"
+    );
     assert_eq!(ask.key_file, key.display().to_string());
     assert_eq!((ask.attempt, ask.attempts, ask.wrong), (1, 3, false));
     assert!(!prompt.questions[0].echo, "the passphrase is hidden");
@@ -477,8 +481,8 @@ fn a_saved_passphrase_goes_to_the_profile_the_session_used_and_no_other() {
         .save_key_passphrase(&used, &key, PASSPHRASE)
         .unwrap();
 
-    let passphrase_of = |name: &str| match profiles.profile(name).unwrap().unwrap().auth {
-        ProfileAuth::PrivateKey { passphrase, .. } => passphrase,
+    let passphrase_of = |name: &str| match &profiles.profile(name).unwrap().unwrap().auth {
+        ProfileAuth::PrivateKey { passphrase, .. } => passphrase.clone(),
         other => panic!("{other:?}"),
     };
     assert_eq!(passphrase_of("bare").as_deref(), Some(PASSPHRASE));

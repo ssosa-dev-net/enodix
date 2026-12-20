@@ -73,6 +73,7 @@ async fn connected(
         Some("/".into()),
         None,
         check,
+        Vec::new(),
     );
     match next(&mut events).await {
         BrowserEvent::Connected { .. } => {}
@@ -395,6 +396,7 @@ async fn a_device_with_no_sftp_is_checked_over_a_connection_of_its_own() {
         None,
         Some(&built_in("ios")),
         check,
+        Vec::new(),
     );
     match next(&mut events).await {
         BrowserEvent::TransferOnly { .. } => {}
@@ -956,4 +958,81 @@ fn a_path_is_left_out_of_the_answer_as_a_whole_word_and_a_device_error_is_not_re
         parse_checksum(&format!("{sha}  /e3b0\n"), Algorithm::Sha256, "e3b0").unwrap(),
         sha
     );
+}
+
+/// #359: a download gone on from a part is hashed whole and compared with
+/// the device's checksum where the platform has a command: a part whose
+/// middle is not the device's (the tail check cannot see it) fails the
+/// download, removes the part and leaves no file; an untouched one is
+/// verified. A host that asks for checks but has no checksum command says
+/// the resumed download was not checked whole.
+#[tokio::test]
+async fn a_resumed_download_is_compared_whole_with_the_devices_checksum() {
+    for (tamper, platform) in [(false, true), (true, true), (false, false)] {
+        let remote = TempDir::new().unwrap();
+        let bytes: Vec<u8> = (0..8 * 1024 * 1024u32)
+            .map(|n| (n * 7 % 251) as u8)
+            .collect();
+        fs::write(remote.path().join("big.bin"), &bytes).unwrap();
+        let eos = built_in("eos");
+        let check = UploadCheck::of(platform.then_some(&eos), true);
+        let (server, browsers, id, _events) =
+            connected(remote.path(), Answer::Correct(Format::Coreutils), check).await;
+        let local = TempDir::new().unwrap();
+        server.sftp_quirks().hold_from(2 * 1024 * 1024);
+        let (added, _watch) = browsers
+            .download(id, "/", vec!["big.bin".into()], local.path())
+            .unwrap()
+            .pop()
+            .unwrap();
+        let part = local.path().join(".big.bin.part");
+        tokio::time::timeout(WAIT, async {
+            while fs::metadata(&part).map(|m| m.len()).unwrap_or(0) < 1024 * 1024 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("part of the file arrives");
+        browsers.cancel_transfer(added.id);
+        server.sftp_quirks().release();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if tamper {
+            let mut held = fs::read(&part).unwrap();
+            held[1000] ^= 0xff;
+            fs::write(&part, &held).unwrap();
+        }
+
+        let (_, watch) = browsers.resume(added.id).unwrap();
+        let target = local.path().join("big.bin");
+        match (tamper, last(watch).await) {
+            (false, TransferState::Done { verification, .. }) if platform => {
+                assert!(
+                    matches!(verification, Verification::Verified { .. }),
+                    "{verification:?}"
+                );
+                assert_eq!(fs::read(&target).unwrap(), bytes);
+            }
+            (false, TransferState::Done { verification, .. }) => {
+                match &verification {
+                    Verification::NotVerified { reason } => {
+                        assert!(reason.contains("not checked whole"), "{reason}")
+                    }
+                    other => panic!("{other:?}"),
+                }
+                assert_eq!(fs::read(&target).unwrap(), bytes);
+            }
+            (
+                true,
+                TransferState::Failed {
+                    checksum, partial, ..
+                },
+            ) => {
+                assert!(checksum.is_some(), "the two checksums are shown");
+                assert!(partial.contains("removed"), "{partial}");
+                assert!(!target.exists());
+                assert!(!part.exists());
+            }
+            (_, other) => panic!("tamper {tamper}: {other:?}"),
+        }
+    }
 }

@@ -13,8 +13,8 @@ use enodix_core::credentials::{
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{
-    CloseReason, HostKeyDecision, LoginQuestion, OpenError, SessionEvents, SessionManager,
-    SessionState, SessionTarget, SshAuth, SshTarget, TelnetTarget, TerminalSize,
+    AskingDevice, CloseReason, HostKeyDecision, LoginQuestion, OpenError, SessionEvents,
+    SessionManager, SessionState, SessionTarget, SshAuth, SshTarget, TelnetTarget, TerminalSize,
 };
 use enodix_core::workspace::{HostId, JumpChainError, Workspace};
 use support::telnet::{TestTelnetServer, PASSWORD_PROMPT, TELNET_PROMPT, USERNAME_PROMPT};
@@ -302,10 +302,7 @@ async fn a_jump_host_asking_for_a_code_is_named_in_the_question() {
         &workspace,
         &[
             password_profile("lab", PASSWORD),
-            CredentialProfile {
-                username: OTP_USERNAME.into(),
-                ..password_profile("bastion", PASSWORD)
-            },
+            password_profile("bastion", PASSWORD).with_username(OTP_USERNAME),
         ],
     );
 
@@ -316,9 +313,14 @@ async fn a_jump_host_asking_for_a_code_is_named_in_the_question() {
     );
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
     let prompt = next_prompt(&mut events).await;
+    // The jump host's words stay its own; the app names who asks (#345).
+    assert_eq!(prompt.name, CODE_NAME);
     assert_eq!(
-        prompt.name,
-        format!("Jump host Site/bastion.yaml: {CODE_NAME}")
+        prompt.device,
+        Some(AskingDevice {
+            host: "127.0.0.1".into(),
+            jump_host: Some("Site/bastion.yaml".into()),
+        })
     );
     assert_eq!(prompt.questions[0].text, CODE_QUESTION);
     manager.answer(id, vec![ONE_TIME_CODE.into()]).unwrap();
@@ -767,6 +769,26 @@ async fn a_telnet_host_with_a_jump_host_connects_through_it() {
     );
 }
 
+/// A raw TCP port goes through the jump host like telnet does (#133).
+#[tokio::test]
+async fn a_raw_host_with_a_jump_host_connects_through_it() {
+    let bastion = TestSshServer::start().await;
+    let device = TestTelnetServer::start().await;
+    let (_temp, workspace) = telnet_behind_bastion(bastion.port(), device.port());
+    let store = store(&workspace, &[password_profile("bastion", PASSWORD)]);
+
+    let target = Profiles::new(&store, &workspace)
+        .raw_target(&HostId::new("Site/console.yaml"))
+        .unwrap();
+    let manager = support::manager();
+    let (_id, mut events) = manager.open(SessionTarget::Raw(target), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    // Bytes as they are: the device's own login prompt, through the bastion.
+    output_ending_with(&mut events, USERNAME_PROMPT).await;
+    assert_eq!(bastion.forwarded(), 1);
+}
+
 #[tokio::test]
 async fn a_telnet_device_the_jump_host_cannot_reach_is_reported() {
     let bastion = TestSshServer::start().await;
@@ -947,10 +969,7 @@ async fn an_answer_naming_another_question_does_not_answer_the_login_prompt() {
         &workspace,
         &[
             password_profile("lab", PASSWORD),
-            CredentialProfile {
-                username: OTP_USERNAME.into(),
-                ..password_profile("bastion", PASSWORD)
-            },
+            password_profile("bastion", PASSWORD).with_username(OTP_USERNAME),
         ],
     );
     let manager = SessionManager::new(KnownHosts::in_memory());
@@ -1060,10 +1079,7 @@ async fn a_jump_host_s_login_answer_from_before_a_reconnect_does_not_answer_the_
         &workspace,
         &[
             password_profile("lab", PASSWORD),
-            CredentialProfile {
-                username: OTP_USERNAME.into(),
-                ..password_profile("bastion", PASSWORD)
-            },
+            password_profile("bastion", PASSWORD).with_username(OTP_USERNAME),
         ],
     );
     // Both connections ask the same questions in the same order: the

@@ -13,13 +13,17 @@ export interface CustomField {
   value: string;
 }
 
-export type Protocol = "ssh" | "telnet" | "serial";
+export type Protocol = "ssh" | "telnet" | "raw" | "serial";
 export type Environment = "production" | "staging" | "lab";
 
 /** What the Backspace key sends (#100). */
 export type BackspaceKey = "delete" | "control-h";
 /** What the Delete key sends (#100). */
 export type DeleteKey = "vt220" | "delete" | "control-h";
+/** What Enter sends over telnet and raw TCP (#133). */
+export type EnterSends = "crlf" | "cr";
+/** Whether telnet and raw sessions echo typed input themselves (#133). */
+export type LocalEcho = "auto" | "on" | "off";
 /** The zone of the times in a session log's lines (#150). */
 export type LogTimeZone = "local" | "offset" | "utc";
 /** How a device's bytes stand for characters. */
@@ -49,6 +53,11 @@ export interface PasteSafety {
 /** The core's limits on the config history's retention settings. */
 export const MAX_BACKUP_KEEP_VERSIONS = 100_000;
 export const MAX_BACKUP_KEEP_DAYS = 36_500;
+
+/** The core's limits on the session log's retention (days) and the size
+ * (MiB) at which it starts a new file (#152). */
+export const MAX_LOG_KEEP_DAYS = 36_500;
+export const MAX_LOG_MAX_SIZE_MIB = 10_240;
 
 /** The core's limits on `keepalive` and `anti_idle` (seconds), on
  * `keepalive_max`, and on the anti-idle string (bytes). */
@@ -92,6 +101,13 @@ export interface Settings {
   legacy_crypto: boolean | null;
   /** Forward the SSH agent to the host (off unless set). */
   agent_forwarding: boolean | null;
+  /** Telnet and serial sessions answer the device's login questions from
+   * the credential profile (off unless set, #131). */
+  answer_login: boolean | null;
+  /** Telnet and serial sessions whose login was answered go on to enter
+   * privileged mode with the profile's enable secret (off unless set,
+   * #131). */
+  enter_enable: boolean | null;
   /** Seconds opening a session may wait on the device. */
   connect_timeout: number | null;
   /** Seconds between SSH keepalives, or "off" (null: one per connect
@@ -116,6 +132,15 @@ export interface Settings {
   log_time_zone: LogTimeZone | null;
   /** Whether a session log starts with who, where and when and ends with when and why. */
   log_header: boolean | null;
+  /** Whether a session log starts a new file at midnight; on when null. */
+  log_rotate_daily: boolean | null;
+  /** MiB at which a session log starts a new file (0: never; null: 100). */
+  log_max_size: number | null;
+  /** Days session logs are kept (0 or null: all). */
+  log_keep_days: number | null;
+  /** Whether the bytes as received are also logged, to a raw file. */
+  log_raw: boolean | null;
+  log_actions: boolean | null;
   /** Whether SSH sessions save the configuration once connected. */
   backup_on_login: boolean | null;
   /** Versions the config history keeps (0 or null: all). */
@@ -134,6 +159,22 @@ export interface Settings {
   backspace: BackspaceKey | null;
   /** What the Delete key sends. */
   delete_key: DeleteKey | null;
+  /** What Enter sends over telnet and raw TCP. */
+  enter_sends: EnterSends | null;
+  /** Whether telnet and raw sessions echo typed input themselves. */
+  local_echo: LocalEcho | null;
+  /** Whether telnet runs over TLS (#133). */
+  telnet_tls: boolean | null;
+  /** The CA file telnet over TLS checks certificates against (#133). */
+  tls_ca_file: string | null;
+  /** The proxy the first hop goes through (#127): `socks5://host:port`,
+   * `http://host:port`, or `off`. */
+  proxy: string | null;
+  /** The named secret holding the proxy's login (#127). */
+  proxy_login: string | null;
+  /** A program that carries the first hop over its input and output
+   * (#127), with `%h`, `%p` and `%r`; never set with `proxy`. */
+  proxy_command: string | null;
   /** The kind of device (`eos`, `srlinux`, ...); any text. */
   platform: string | null;
   web_links: WebLink[];
@@ -170,6 +211,10 @@ export interface EffectiveSettings {
   legacy_crypto: Effective<boolean>;
   /** Off by default. */
   agent_forwarding: Effective<boolean>;
+  /** Off by default (#131). */
+  answer_login: Effective<boolean>;
+  /** Off by default (#131). */
+  enter_enable: Effective<boolean>;
   /** In seconds. */
   connect_timeout: Effective<number>;
   /** Null: one per connect timeout. */
@@ -190,6 +235,15 @@ export interface EffectiveSettings {
   log_time_zone: Effective<LogTimeZone>;
   /** On by default. */
   log_header: Effective<boolean>;
+  /** On by default. */
+  log_rotate_daily: Effective<boolean>;
+  /** In MiB; 100 by default, 0 for no limit. */
+  log_max_size: Effective<number>;
+  /** 0 (keep all) by default. */
+  log_keep_days: Effective<number>;
+  /** Off by default. */
+  log_raw: Effective<boolean>;
+  log_actions: Effective<boolean>;
   /** Off by default. */
   backup_on_login: Effective<boolean>;
   /** 0 (keep all) by default. */
@@ -209,6 +263,20 @@ export interface EffectiveSettings {
   backspace: Effective<BackspaceKey>;
   /** `vt220` (`ESC [ 3 ~`) by default. */
   delete_key: Effective<DeleteKey>;
+  /** `crlf` by default. */
+  enter_sends: Effective<EnterSends>;
+  /** `auto` by default. */
+  local_echo: Effective<LocalEcho>;
+  /** Off by default. */
+  telnet_tls: Effective<boolean>;
+  /** `null`: the system's certificate authorities. */
+  tls_ca_file: Effective<string> | null;
+  /** `null`: connected directly, as `off` is. */
+  proxy: Effective<string> | null;
+  /** `null`: the proxy is sent no login. */
+  proxy_login: Effective<string> | null;
+  /** `null`: none, or a nearer `proxy` counts. */
+  proxy_command: Effective<string> | null;
   platform: Effective<string> | null;
   web_links: Effective<WebLink>[];
   forwards: Effective<ForwardSetting>[];
@@ -453,6 +521,28 @@ export interface PlatformDefinition {
   checksumAlgorithm: string | null;
   /** Where files belong on the device, as it writes the path (`flash:`). */
   fileFolder: string | null;
+  /**
+   * Commands the command guard asks about on top of those the app always
+   * guards (#120): one per line or separated by commas, written as
+   * `rel[oad]` (the part in brackets may be left out). Only adds.
+   */
+  guardedCommands: string | null;
+  /** The whole last line of a telnet or serial login's username question,
+   * answered from the credential profile when the host says so (#131). */
+  usernamePrompt?: string | null;
+  /** The same for the password question. */
+  passwordPrompt?: string | null;
+  /**
+   * The command that logs out of the device (`exit`), sent at the end of a
+   * job on a serial console (#134): closing the port does not log out.
+   */
+  logoutCommand?: string | null;
+  /**
+   * A pattern for secrets the built-in masking rules miss (#346): the text
+   * of its first group, or the whole match, is masked on every line of a
+   * configuration that leaves the app masked. Only adds.
+   */
+  secretPatterns?: string | null;
 }
 
 /**
@@ -474,6 +564,49 @@ export interface PlatformInUse {
  */
 export function approvePlatform(name: string, digest: string) {
   return invoke<void>("platform_approve", { name, digest });
+}
+
+/** Which retention setting a workspace asks to delete by (#357). */
+export type RetentionKind = "backupVersions" | "backupDays" | "logDays";
+
+/**
+ * A retention a host's settings ask for that is not approved on this
+ * computer (#357): until it is, it deletes nothing.
+ */
+export interface RetentionAsk {
+  kind: RetentionKind;
+  /** The setting's key, such as `backup_keep_versions`. */
+  setting: string;
+  value: number;
+  /** How many config versions or log files it would delete now. */
+  wouldDelete: number;
+  /** Approved, but deleting by age is held: the yes asked is to delete
+   * `wouldDelete` versions now (`deleteHeldRetention`). */
+  held: boolean;
+  /** The question, in the user's words. */
+  question: string;
+}
+
+/** The retentions the open workspace's host `host` asks for that are not
+ * approved on this computer. */
+export function retentionAsks(host: string) {
+  return invoke<RetentionAsk[]>("retention_asks", { host });
+}
+
+/** Approves the open workspace's host `host` keeping `value` of `kind` on
+ * this computer, as the user was asked (another host asks for itself). */
+export function approveRetention(
+  host: string,
+  kind: RetentionKind,
+  value: number,
+) {
+  return invoke<void>("retention_approve", { host, kind, value });
+}
+
+/** Deletes the `count` versions of `host` a held deleting by age of `days`
+ * would delete, as the user was shown; refused if that changed. */
+export function deleteHeldRetention(host: string, days: number, count: number) {
+  return invoke<number>("retention_delete_held", { host, days, count });
 }
 
 /** A platform definition as the workspace lists it. */
@@ -504,12 +637,22 @@ export interface Snippet {
 export type StepWait =
   { kind: "prompt" } | { kind: "for"; pattern: string } | { kind: "nothing" };
 
+/** When a step runs (#162). */
+export type StepCondition =
+  { kind: "if"; pattern: string } | { kind: "unless"; pattern: string };
+
 /** A snippet's steps, as the snippets file holds them (#23). */
 export interface SnippetSteps {
   steps: {
     send: string | null;
     wait: StepWait;
     timeoutSecs: number | null;
+    /** Run only if, or unless, the pattern showed in the last output
+     * (#162); null or absent: always. */
+    condition?: StepCondition | null;
+    /** The values kept from the step's output, for `{{name}}` in the
+     * lines of later steps (#162). */
+    capture?: { name: string; pattern: string }[];
   }[];
   answers: { when: string; send: string }[];
   stops: string[];
@@ -632,8 +775,15 @@ export type FolderKind = "workspace" | "empty" | "other";
  * data folder) that the user should be told.
  */
 export interface DataNotice {
-  what: "configs" | "jobs" | "python";
-  kind: "notMoved" | "bothHold" | "otherCopyRunning" | "leftBehind";
+  /** `data`: a data folder itself (a `notPrivate` notice, #356). */
+  what: "configs" | "jobs" | "python" | "data";
+  kind:
+    | "notMoved"
+    | "bothHold"
+    | "otherCopyRunning"
+    | "leftBehind"
+    | "setUpAgain"
+    | "notPrivate";
   message: string;
 }
 
@@ -1430,6 +1580,20 @@ export function searchHosts(query: string, limit: number) {
 
 export function applyFilter(filter: SavedFilter) {
   return invoke<FilterView>("filter_apply", { filter });
+}
+
+/** What "Export hosts…" saved: how many hosts, and what could not be written. */
+export interface HostsSaved {
+  hosts: number;
+  leftOut: string[];
+}
+
+/**
+ * Writes the hosts `filter` shows to `path` (JSON for a `.json` name, else
+ * CSV in the import's columns).
+ */
+export function exportHostsTo(filter: SavedFilter, path: string) {
+  return invoke<HostsSaved>("hosts_export", { filter, path });
 }
 
 /** Saves a filter, replacing the one of the same name. */

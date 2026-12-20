@@ -128,9 +128,9 @@ impl PythonChoice {
     /// file whole (keys `interpreter`, `setup`).
     pub fn save(&self, data_folder: &Path) -> io::Result<()> {
         let text = serde_norway::to_string(self).map_err(io::Error::other)?;
-        fs::create_dir_all(data_folder)?;
+        crate::private::make_folders(data_folder)?;
         let temporary = data_folder.join(format!("{CHOICE_FILE}.tmp"));
-        fs::write(&temporary, text)?;
+        crate::private::write(&temporary, text)?;
         fs::rename(&temporary, data_folder.join(CHOICE_FILE))
     }
 

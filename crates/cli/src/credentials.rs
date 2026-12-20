@@ -21,10 +21,11 @@ use std::sync::OnceLock;
 use enodix_core::app_state::resolved_path;
 use enodix_core::credentials::{
     vault_file, vault_missing, vault_record_file, AgentApproval, AgentEndpoint, AgentStore,
-    CredentialStore, HostCredentials, KeychainStore, NamedSecret, Profiles, RemovedEntries,
-    Secrets, StoreError, Vault, VaultError, VaultStatus,
+    CredentialStore, HostCredentials, KeychainStore, LoginPlaces, NamedSecret, ProfileError,
+    Profiles, RemovedEntries, Secrets, StoreError, Vault, VaultError, VaultStatus,
 };
 use enodix_core::data_folders::{name_in_use, NameFolders, NameInUse, FORMER_IDENTIFIERS};
+use enodix_core::inventory::Limit;
 use enodix_core::job::script::ScriptTargets;
 use enodix_core::workspace::{HostId, Workspace};
 use zeroize::Zeroize;
@@ -101,8 +102,12 @@ const FORMER_KEYCHAIN_PREFIXES_VARIABLE: &str = "ENODIX_FORMER_KEYCHAIN_PREFIXES
 /// How many times a wrong master password may be typed.
 const PASSWORD_ATTEMPTS: usize = 3;
 
-/// `credentials <workspace> <host id>`.
+/// `credentials <workspace> <host id>`, or the batched form
+/// `credentials <workspace> --host <id>...` ([`hosts`], #395).
 pub fn host(args: &[String]) -> Result<(), Failure> {
+    if batched(args) {
+        return hosts(args);
+    }
     let [root, id] = two_arguments(args, "a host id")?;
     let workspace = open_workspace(root)?;
     let id = HostId::new(id.replace('\\', "/"));
@@ -115,13 +120,125 @@ pub fn host(args: &[String]) -> Result<(), Failure> {
         )));
     }
     let store = open_store()?;
+    // A password the host's address changed under is not handed out (#93).
+    let places = LoginPlaces::in_data_folder(&data_folder()?);
     let profile = Profiles::new(store.store(), &workspace)
+        .for_command_line()
+        .with_places(places)
         .host_profile(&id)
         .map_err(|error| Failure::Error(error.to_string()))?;
     print_secret(
         &HostCredentials::new(id, profile),
         approval_to_print(&store),
     )
+}
+
+/// Whether `args` are the batched form: a `--host` among the options.
+fn batched(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| *arg != END_OF_OPTIONS)
+        .any(|arg| crate::option_and_value(arg).0 == "--host")
+}
+
+/// One host's answer in the batched form: its login, or why it is refused.
+#[derive(serde::Serialize)]
+struct HostAnswer {
+    host: HostId,
+    login: Option<HostCredentials>,
+    refused: Option<String>,
+}
+
+/// What the batched form prints (format 1).
+#[derive(serde::Serialize)]
+struct HostAnswers {
+    format: u32,
+    hosts: Vec<HostAnswer>,
+}
+
+/// `credentials <workspace> --host <id>...` (#395): each host's login,
+/// checked for that host as `credentials <workspace> <host id>` checks it
+/// (its own login place, way and profile, #343; its proxy, #344), in one
+/// run: one store opened, one question in the app, one master password.
+/// A host the check refuses is answered with the reason (`refused`), and
+/// the others are still answered. An unknown host, one outside the script
+/// job's, or a store that cannot be read fails the whole run (status 1)
+/// before anything is printed.
+fn hosts(args: &[String]) -> Result<(), Failure> {
+    let ([root], limit) = crate::arguments_and_limit(args, ["workspace folder"])?;
+    let Limit::Hosts(given) = limit else {
+        return Err(Failure::Usage(
+            "credentials takes --host only, not --folder or --filter".into(),
+        ));
+    };
+    let workspace = open_workspace(root)?;
+    let mut ids: Vec<HostId> = Vec::with_capacity(given.len());
+    for id in given {
+        let id = HostId::new(id.replace('\\', "/"));
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let unknown: Vec<String> = ids
+        .iter()
+        .filter(|id| workspace.resolve_host(id).is_none())
+        .map(ToString::to_string)
+        .collect();
+    if !unknown.is_empty() {
+        return Err(Failure::Error(format!(
+            "there is no host {}",
+            unknown.join(", ")
+        )));
+    }
+    if let Some(targets) = crate::job_scope(&workspace)? {
+        let outside: Vec<String> = ids
+            .iter()
+            .filter(|id| !targets.allows(id))
+            .map(ToString::to_string)
+            .collect();
+        match outside.as_slice() {
+            [] => {}
+            [one] => {
+                return Err(Failure::Error(format!(
+                    "the host {one} is not among the hosts of the job this script runs in"
+                )))
+            }
+            _ => {
+                return Err(Failure::Error(format!(
+                    "the hosts {} are not among the hosts of the job this script runs in",
+                    outside.join(", ")
+                )))
+            }
+        }
+    }
+    let store = open_store()?;
+    let places = LoginPlaces::in_data_folder(&data_folder()?);
+    let profiles = Profiles::new(store.store(), &workspace)
+        .for_command_line()
+        .with_places(places);
+    let mut answers = HostAnswers {
+        format: 1,
+        hosts: Vec::with_capacity(ids.len()),
+    };
+    for id in ids {
+        let answer = match profiles.host_profile(&id) {
+            Ok(profile) => HostAnswer {
+                login: Some(HostCredentials::new(id.clone(), profile)),
+                host: id,
+                refused: None,
+            },
+            // The store itself failed (the app said no, its vault locked):
+            // no host's check, so nothing is answered, and nobody is asked
+            // once per host.
+            Err(error @ ProfileError::Store(_)) => return Err(Failure::Error(error.to_string())),
+            Err(error) => HostAnswer {
+                host: id,
+                login: None,
+                refused: Some(error.to_string()),
+            },
+        };
+        answers.hosts.push(answer);
+    }
+    print_secret(&answers, approval_to_print(&store))
 }
 
 /// `secret <workspace> <name>`.
@@ -131,7 +248,10 @@ pub fn secret(args: &[String]) -> Result<(), Failure> {
     let workspace = open_workspace(root)?;
     crate::job_scope(&workspace)?;
     let store = open_store()?;
+    // Not for a folder the workspace's identifier was not approved at (#93).
+    let places = LoginPlaces::in_data_folder(&data_folder()?);
     let value = Secrets::new(store.store(), &workspace)
+        .with_places(&places, &workspace)
         .get(name)
         .map_err(|error| Failure::Error(error.to_string()))?
         .ok_or_else(|| Failure::Error(format!("there is no secret called {name}")))?;
@@ -159,9 +279,9 @@ pub fn clear_keychain(args: &[String]) -> Result<(), Failure> {
             "this runs for a script job, and removes no saved logins".into(),
         ));
     }
-    if !KeychainStore::is_supported() {
+    if let Some(reason) = KeychainStore::unavailable() {
         return print(&format!(
-            "{PRODUCT} keeps nothing in a keychain on this system: nothing removed\n"
+            "{PRODUCT} has no keychain here ({reason}): nothing removed\n"
         ));
     }
     let stores = keychains();
@@ -267,7 +387,7 @@ fn two_arguments<'a>(args: &'a [String], second: &str) -> Result<[&'a str; 2], F
     }
 }
 
-fn open_workspace(root: &str) -> Result<Workspace, Failure> {
+pub(crate) fn open_workspace(root: &str) -> Result<Workspace, Failure> {
     Workspace::open(resolved_path(Path::new(root)))
         .map_err(|error| Failure::Error(error.to_string()))
 }
@@ -302,21 +422,31 @@ pub(crate) struct WithApproval<'a, T: serde::Serialize> {
 /// app has moved it), or `ENODIX_DATA_DIR`.
 pub(crate) fn data_folder() -> Result<PathBuf, Failure> {
     if let Some(folder) = std::env::var_os(DATA_DIR_VARIABLE) {
-        return Ok(PathBuf::from(folder));
+        return Ok(kept_private(PathBuf::from(folder)));
     }
     names()
-        .map(|(_, folder, _)| folder)
+        .map(|(_, folder, _)| kept_private(folder))
         .ok_or_else(|| Failure::Error("cannot tell where this user's data folder is".into()))
+}
+
+/// `folder`, made the user's alone (0700 on Unix, #97) if it is there, as
+/// the app makes it at every start: the binary may be the first to run
+/// after an upgrade. What it creates there is created private anyway.
+fn kept_private(folder: PathBuf) -> PathBuf {
+    if folder.is_dir() {
+        let _ = enodix_core::private::private_folder(&folder);
+    }
+    folder
 }
 
 /// The app's local data folder (where the vault's record is): as the app
 /// finds it, or `ENODIX_DATA_DIR`, which holds both.
-fn local_folder() -> Result<PathBuf, Failure> {
+pub(crate) fn local_folder() -> Result<PathBuf, Failure> {
     if let Some(folder) = std::env::var_os(DATA_DIR_VARIABLE) {
-        return Ok(PathBuf::from(folder));
+        return Ok(kept_private(PathBuf::from(folder)));
     }
     names()
-        .map(|(_, _, folder)| folder)
+        .map(|(_, _, folder)| kept_private(folder))
         .ok_or_else(|| Failure::Error("cannot tell where this user's data folder is".into()))
 }
 
@@ -392,21 +522,49 @@ pub(crate) fn open_store() -> Result<Opened, Failure> {
             VaultStatus::Missing => return Err(vault_is_missing(&vault_file(&data))),
         }
     }
-    let vault = vault_file(&data);
+    stored_here(&data, app_locked).map(Opened::Here)
+}
+
+/// The store read here, the app not running (#387): an approval given from
+/// the command line is written to the same file the app writes, so it is
+/// given only while the app is closed (else the two could lose each
+/// other's change), and the app is never asked for the profiles.
+pub(crate) fn open_store_here() -> Result<Box<dyn CredentialStore>, Failure> {
+    refuse_while_the_app_runs()?;
+    stored_here(&data_folder()?, false)
+}
+
+/// Refused while the app runs for this data folder (#387): it gives these
+/// approvals itself, and both would write `login-places.json`.
+pub(crate) fn refuse_while_the_app_runs() -> Result<(), Failure> {
+    let agent = AgentStore::connect(&AgentEndpoint::for_data_folder(&data_folder()?))
+        .map_err(|error| Failure::Error(error.to_string()))?;
+    if agent.is_some() {
+        return Err(Failure::Error(format!(
+            "{PRODUCT} is running on this computer: give this approval there (the card of the logins that wait for a yes, or the Credentials view), or close it first; nothing was changed"
+        )));
+    }
+    Ok(())
+}
+
+/// The vault (asking for its master password) or the keychain.
+fn stored_here(data: &Path, app_locked: bool) -> Result<Box<dyn CredentialStore>, Failure> {
+    let vault = vault_file(data);
     if Vault::exists(&vault) {
-        return Ok(Opened::Here(Box::new(unlock(&vault, app_locked)?)));
+        return Ok(Box::new(unlock(&vault, app_locked)?));
     }
     // The vault was on and its file is gone (#98): the keychain is not
     // read in its place.
     if vault_missing(&vault, &vault_record_file(&local_folder()?)) {
         return Err(vault_is_missing(&vault));
     }
-    if !KeychainStore::is_supported() {
+    // The same keychain the app uses, or none, for the same reason (#97).
+    if let Some(reason) = KeychainStore::unavailable() {
         return Err(Failure::Error(format!(
-            "no credentials are stored: on this system {PRODUCT} keeps them only in its vault, which is not turned on (Preferences, Security)"
+            "no credentials are stored: {PRODUCT} has no keychain here ({reason}), so it keeps them only in its vault, which is not turned on (Preferences, Security)"
         )));
     }
-    Ok(Opened::Here(Box::new(keychain())))
+    Ok(Box::new(keychain()))
 }
 
 /// Why nothing is read while the vault's file is missing.
@@ -452,14 +610,14 @@ fn unlock(vault: &Path, app_locked: bool) -> Result<Vault, Failure> {
 /// started without one, such as a scheduled task's, may still have a hidden
 /// console nobody can type into; a pseudo console has a window of its own).
 #[cfg(windows)]
-fn has_terminal() -> bool {
+pub(crate) fn has_terminal() -> bool {
     // SAFETY: no arguments; it returns null when there is no window.
     !unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null()
 }
 
 /// Whether someone can be asked: a controlling terminal.
 #[cfg(not(windows))]
-fn has_terminal() -> bool {
+pub(crate) fn has_terminal() -> bool {
     std::fs::File::open("/dev/tty").is_ok()
 }
 
@@ -471,7 +629,7 @@ fn has_terminal() -> bool {
 /// which no screen shows: its console has a window, and nobody will ever
 /// type into it.
 #[cfg(windows)]
-fn seen_by_someone() -> bool {
+pub(crate) fn seen_by_someone() -> bool {
     pseudo_console() || on_a_shown_window_station()
 }
 
@@ -522,7 +680,7 @@ fn on_a_shown_window_station() -> bool {
 
 /// A terminal is someone's.
 #[cfg(not(windows))]
-fn seen_by_someone() -> bool {
+pub(crate) fn seen_by_someone() -> bool {
     true
 }
 

@@ -29,14 +29,16 @@ use std::sync::{Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::session::{
-    AgentKeyChoice, JumpHost, KeyOwner, SerialTarget, SshAgent, SshAuth, SshTarget, SystemSshHost,
-    TelnetTarget, DEFAULT_SSH_PORT,
+    AgentKeyChoice, JumpHost, KeyOwner, Proxy, ProxyLogin, ProxyRoute, SerialTarget, SshAgent,
+    SshAuth, SshTarget, SystemSshHost, SystemSshJumps, TelnetTarget, DEFAULT_SSH_PORT,
 };
 use crate::workspace::{Folder, HostId, JumpChainError, Protocol, ResolvedHost, Workspace};
 
 mod access;
 mod agent;
 mod keychain;
+mod locker;
+mod places;
 mod secrets;
 mod vault;
 
@@ -50,6 +52,12 @@ pub use agent::{
     AgentEndpoint, AgentError, AgentServer, AgentStore, HostCredentials, NamedSecret, AGENT_SOCKET,
 };
 pub use keychain::{CopiedEntries, KeychainStore, RemovedEntries};
+pub use locker::{Moment, VaultLocker, MAX_IDLE_LOCK_MINUTES};
+pub use places::{
+    logins_digest, AddressChange, AddressChanges, FolderAccess, LoginPlace, LoginPlaces, LoginWay,
+    FILE_NAME as LOGIN_PLACES_FILE,
+};
+pub(crate) use secrets::validate_name as validate_secret_name;
 pub use secrets::{SecretError, SecretValue, Secrets, MAX_SECRET_NAME};
 pub use vault::{
     vault_file, vault_missing, vault_record_file, ActiveStore, KdfParams, OlderVaultFile, Vault,
@@ -123,6 +131,26 @@ impl ProfileAuth {
 }
 
 impl CredentialProfile {
+    /// This profile with `username`. A profile wipes its secrets when
+    /// dropped, so it cannot be built from another with `..` (#355).
+    pub fn with_username(mut self, username: impl Into<String>) -> Self {
+        self.username = username.into();
+        self
+    }
+
+    /// This profile logging in with `auth`, the old one wiped.
+    pub fn with_auth(mut self, auth: ProfileAuth) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    /// This profile with the enable secret `secret`, the old one wiped.
+    pub fn with_enable_secret(mut self, secret: impl Into<String>) -> Self {
+        zeroize::Zeroize::zeroize(&mut self.enable_secret);
+        self.enable_secret = Some(secret.into());
+        self
+    }
+
     /// Overwrites the secrets in memory (a vault does it on drop).
     pub(crate) fn wipe(&mut self) {
         use zeroize::Zeroize;
@@ -132,6 +160,27 @@ impl CredentialProfile {
             ProfileAuth::Agent { .. } => {}
         }
         self.enable_secret.zeroize();
+    }
+}
+
+impl Drop for CredentialProfile {
+    /// Every copy (a lookup's, a list's) is overwritten in memory when
+    /// dropped, not only let go (#355); its auth wipes itself.
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.enable_secret);
+    }
+}
+
+impl Drop for ProfileAuth {
+    /// The password or passphrase is overwritten in memory when dropped
+    /// (#355).
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        match self {
+            Self::Password { password } => password.zeroize(),
+            Self::PrivateKey { passphrase, .. } => passphrase.zeroize(),
+            Self::Agent { .. } => {}
+        }
     }
 }
 
@@ -180,6 +229,18 @@ pub trait CredentialStore: Send + Sync {
     fn list(&self, scope: &str) -> Result<Vec<CredentialProfile>, StoreError>;
     /// The profile called `name` (ignoring case), if there is one.
     fn get(&self, scope: &str, name: &str) -> Result<Option<CredentialProfile>, StoreError>;
+    /// Every profile kept for `scope` without its secrets, for a lookup
+    /// that needs no more (#355). A store that must decode a whole entry to
+    /// read it (the keychain) wipes the decoded copy; one that holds its
+    /// profiles in memory (the vault) copies no secret.
+    fn summaries(&self, scope: &str) -> Result<Vec<ProfileSummary>, StoreError> {
+        Ok(self.list(scope)?.iter().map(ProfileSummary::from).collect())
+    }
+    /// The profile called `name` (ignoring case) without its secrets, as
+    /// [`Self::summaries`].
+    fn summary(&self, scope: &str, name: &str) -> Result<Option<ProfileSummary>, StoreError> {
+        Ok(self.get(scope, name)?.as_ref().map(ProfileSummary::from))
+    }
     /// Keeps `profile`, replacing the one of the same name (ignoring case).
     fn put(&self, scope: &str, profile: &CredentialProfile) -> Result<(), StoreError>;
     /// Removes the profile called `name` (ignoring case); `false` if there
@@ -538,9 +599,17 @@ pub enum HostLogin {
     /// nothing is asked before connecting. Connect with
     /// [`Profiles::telnet_target`].
     Telnet,
+    /// Over raw TCP (#133): as telnet, and the session answers nothing.
+    /// Connect with [`Profiles::raw_target`].
+    Raw,
     /// Over its serial console: like telnet, the device asks for any login
     /// in the terminal. Connect with [`Profiles::serial_target`].
     Serial,
+    /// Over SSH, and the host (or a jump host on the way) is at another
+    /// address than its stored password last went to on this computer
+    /// (#93): nothing is sent until the user confirms the new address
+    /// ([`Profiles::accept_address`]); then ask again.
+    Moved(AddressChanges),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -561,6 +630,15 @@ pub enum ProfileError {
     /// The host's settings name no serial port to open.
     #[error("{0} has no serial port set; choose one in its serial line settings")]
     NoSerialPort(HostId),
+    /// A stored password would go to another address than it last went to
+    /// on this computer (#93): see [`HostLogin::Moved`].
+    #[error("{0}")]
+    AddressChanged(AddressChanges),
+    /// The workspace's identifier was approved at another folder on this
+    /// computer, and not at this one (#93): its stored profiles are neither
+    /// used nor changed from here.
+    #[error("this folder is not approved to use the credential profiles stored on this computer for the workspace {0}: approve it first")]
+    FolderNotApproved(String),
 }
 
 /// The credential profiles of one workspace.
@@ -568,6 +646,157 @@ pub struct Profiles<'a> {
     store: &'a dyn CredentialStore,
     workspace: &'a Workspace,
     scope: String,
+    /// Where logins went before, and which folders may use the profiles
+    /// (#93); `None`: neither is checked (tests, tools that keep nothing).
+    places: Option<LoginPlaces>,
+    /// The workspace's folder may use the profiles stored under its
+    /// identifier ([`LoginPlaces::folder_access`]).
+    approved: bool,
+    /// The user's approvals of platform definitions: a definition from the
+    /// workspace gives the login questions a telnet or serial session
+    /// answers (#131) only once approved. `None`: only built-in ones do.
+    approvals: Option<crate::approvals::Approvals>,
+    /// The profiles' [`LegProfile`]s by folded name, while
+    /// [`Self::logins_waiting`] runs: each read once from the store.
+    memo: Mutex<Option<BTreeMap<String, Option<LegProfile>>>>,
+    /// Read by a command-line user ([`Self::for_command_line`]): what a
+    /// refusal asks for is said as done in the app or with the
+    /// `enodix-cli` command that does it (#344, #387).
+    command_line: bool,
+}
+
+/// What a leg needs of a profile: no secret.
+#[derive(Clone)]
+struct LegProfile {
+    name: String,
+    password: bool,
+    enable_secret: bool,
+}
+
+/// Whether `a` and `b` name the same credential profile: ignoring
+/// surrounding blanks, case and Unicode form, as profiles are found.
+pub fn same_profile_name(a: &str, b: &str) -> bool {
+    names::same_trimmed_name(a, b)
+}
+
+/// What a host was when this computer first saw it (#343): where its own
+/// login would go, the way its protocol goes, and the profile it named.
+/// Nothing has gone there yet; it is kept to compare with.
+pub(crate) struct Sighting {
+    pub(crate) host: HostId,
+    pub(crate) way: LoginWay,
+    pub(crate) place: LoginPlace,
+    pub(crate) profile: Option<String>,
+}
+
+/// The [`Sighting`] of each of the hosts `ids` of `workspace`: none for a
+/// host that is not there, a raw TCP one, or a serial one with no port.
+pub(crate) fn sightings(workspace: &Workspace, ids: &[HostId]) -> Vec<Sighting> {
+    ids.iter()
+        .filter_map(|id| {
+            let host = workspace.resolve_host(id)?;
+            let way = match host.settings.protocol.value {
+                Protocol::Ssh => LoginWay::Ssh,
+                Protocol::Telnet => LoginWay::Telnet,
+                Protocol::Serial => LoginWay::Serial,
+                Protocol::Raw => return None,
+            };
+            let mut place = place_of(&host, way)?;
+            if way != LoginWay::Serial {
+                let first = workspace.first_hop(&host);
+                if first.host.id == host.host.id {
+                    place = place.through(first.proxy_route().map(|proxy| proxy.to_string()));
+                }
+            }
+            Some(Sighting {
+                host: host.host.id.clone(),
+                way,
+                place,
+                profile: host
+                    .settings
+                    .credential_profile
+                    .as_ref()
+                    .map(|named| named.value.trim().to_owned()),
+            })
+        })
+        .collect()
+}
+
+/// A host that would send the named secret to a proxy (#387): its first
+/// hop goes through `proxy` and names the secret as its `proxy_login`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProxyLoginUse {
+    pub host: HostId,
+    /// The proxy, as the host's `proxy` setting gives it.
+    pub proxy: String,
+}
+
+/// The hosts of `workspace` that would send the named secret `secret`
+/// (ignoring case) to a proxy, once it is marked as a proxy login: what
+/// the user is shown before marking it from the command line (#387).
+pub fn proxy_login_uses(workspace: &Workspace, secret: &str) -> Vec<ProxyLoginUse> {
+    fn walk(folder: &Folder, ids: &mut Vec<HostId>) {
+        ids.extend(folder.hosts.iter().map(|host| host.id.clone()));
+        for child in &folder.folders {
+            walk(child, ids);
+        }
+    }
+    let mut ids = Vec::new();
+    walk(workspace.tree(), &mut ids);
+    let secret = secret.trim().to_lowercase();
+    ids.into_iter()
+        .filter_map(|id| {
+            let host = workspace.resolve_host(&id)?;
+            let first = workspace.first_hop(&host);
+            let named = first
+                .settings
+                .proxy_login
+                .as_ref()?
+                .value
+                .trim()
+                .to_lowercase();
+            let proxy = first.proxy_address()?;
+            (named == secret).then(|| ProxyLoginUse {
+                host: id,
+                proxy: proxy.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Where `host`'s own login going `way` goes, before any proxy: none for a
+/// serial host with no port, or a proxy login.
+fn place_of(host: &ResolvedHost, way: LoginWay) -> Option<LoginPlace> {
+    match way {
+        LoginWay::Ssh => Some(LoginPlace::new(
+            host.host.address.trim(),
+            host.port_or(DEFAULT_SSH_PORT),
+        )),
+        LoginWay::Telnet => Some(
+            LoginPlace::new(host.host.address.trim(), host.telnet_port())
+                .with_tls(host.settings.telnet_tls.value),
+        ),
+        // The console is wherever the host's serial port leads.
+        LoginWay::Serial => host
+            .settings
+            .serial
+            .port
+            .as_ref()
+            .map(|port| LoginPlace::new(port.value.trim(), 0)),
+        LoginWay::Proxy => None,
+    }
+}
+
+/// One login on the way to a host that uses a stored profile: the host, or
+/// a jump host.
+struct Leg {
+    host: HostId,
+    name: String,
+    profile: String,
+    now: LoginPlace,
+    sends_secret: bool,
+    jump_host: bool,
+    way: LoginWay,
 }
 
 impl<'a> Profiles<'a> {
@@ -576,6 +805,60 @@ impl<'a> Profiles<'a> {
             store,
             workspace,
             scope: workspace.credential_scope(),
+            places: None,
+            approved: true,
+            approvals: None,
+            memo: Mutex::new(None),
+            command_line: false,
+        }
+    }
+
+    /// These profiles, with the user's approvals of platform definitions:
+    /// a host whose platform comes from the workspace gets its login
+    /// questions answered by that definition's patterns once it is
+    /// approved (#131); else by the defaults.
+    pub fn with_approvals(mut self, approvals: crate::approvals::Approvals) -> Self {
+        self.approvals = Some(approvals);
+        self
+    }
+
+    /// These profiles as `enodix-cli` uses them (#344): a refusal that
+    /// waits on the user (marking a secret as a proxy login, confirming
+    /// where a login goes) names the app and the `enodix-cli` command that
+    /// gives it (#387).
+    pub fn for_command_line(mut self) -> Self {
+        self.command_line = true;
+        self
+    }
+
+    /// These profiles, checked against where logins went before on this
+    /// computer and which folders may use them (#93): a stored password
+    /// going to another address waits for [`Self::accept_address`]
+    /// ([`HostLogin::Moved`], [`ProfileError::AddressChanged`]), and a
+    /// workspace whose folder is not approved for its identifier logs in
+    /// as if no profile were stored ([`HostLogin::NotSetUp`]).
+    pub fn with_places(mut self, places: LoginPlaces) -> Self {
+        self.approved = places.folder_access(self.workspace).approved();
+        if self.approved {
+            // A workspace seen here for the first time is taken as it is
+            // (#343); a host added to it outside the app later asks.
+            let _ = places.note_hosts(self.workspace);
+        }
+        self.places = Some(places);
+        self
+    }
+
+    /// Whether the workspace's folder may use its stored profiles (always,
+    /// without [`Self::with_places`]).
+    pub fn folder_approved(&self) -> bool {
+        self.approved
+    }
+
+    fn refuse_unapproved(&self) -> Result<(), ProfileError> {
+        if self.approved {
+            Ok(())
+        } else {
+            Err(ProfileError::FolderNotApproved(self.scope.clone()))
         }
     }
 
@@ -584,17 +867,48 @@ impl<'a> Profiles<'a> {
         self.workspace
     }
 
+    /// Whether the profiles are kept in a vault that is locked now (#96):
+    /// nothing stored can be read until it is unlocked.
+    pub fn vault_locked(&self) -> bool {
+        self.store.vault_status() == VaultStatus::Locked
+    }
+
     /// The stored profiles, by name ignoring case.
     pub fn list(&self) -> Result<Vec<ProfileSummary>, ProfileError> {
-        let mut profiles = self.store.list(&self.scope)?;
+        let mut profiles = self.store.summaries(&self.scope)?;
         profiles.sort_by_cached_key(|profile| (profile.name.to_lowercase(), profile.name.clone()));
-        Ok(profiles.iter().map(ProfileSummary::from).collect())
+        Ok(profiles)
     }
 
     /// The profile called `name` (ignoring case, and Unicode form: a host
     /// file written on a Mac names `Café` with a combining accent, #132),
     /// secrets included.
+    /// None while the workspace's folder is not approved for them (#93).
     pub fn profile(&self, name: &str) -> Result<Option<CredentialProfile>, ProfileError> {
+        if !self.approved {
+            return Ok(None);
+        }
+        self.stored_profile(name)
+    }
+
+    /// [`Self::profile`] without its secrets, for a lookup that needs no
+    /// more (#355): no copy of a password is made for it.
+    pub fn profile_summary(&self, name: &str) -> Result<Option<ProfileSummary>, ProfileError> {
+        if !self.approved {
+            return Ok(None);
+        }
+        let name = name.trim();
+        if let Some(profile) = self.store.summary(&self.scope, name)? {
+            return Ok(Some(profile));
+        }
+        let composed = names::composed(name);
+        if composed == name {
+            return Ok(None);
+        }
+        Ok(self.store.summary(&self.scope, &composed)?)
+    }
+
+    fn stored_profile(&self, name: &str) -> Result<Option<CredentialProfile>, ProfileError> {
         let name = name.trim();
         if let Some(profile) = self.store.get(&self.scope, name)? {
             return Ok(Some(profile));
@@ -611,7 +925,7 @@ impl<'a> Profiles<'a> {
     pub fn missing(&self) -> Result<Vec<String>, ProfileError> {
         let stored: BTreeSet<String> = self
             .store
-            .list(&self.scope)?
+            .summaries(&self.scope)?
             .into_iter()
             .map(|profile| names::folded(&profile.name))
             .collect();
@@ -632,6 +946,7 @@ impl<'a> Profiles<'a> {
         previous: Option<&str>,
         draft: &ProfileDraft,
     ) -> Result<ProfileSummary, ProfileError> {
+        self.refuse_unapproved()?;
         // Stored in one Unicode form, the one hosts are looked up in.
         let name = names::composed(draft.name.trim());
         let name = name.as_str();
@@ -731,6 +1046,7 @@ impl<'a> Profiles<'a> {
 
     /// Deletes the profile called `name` (ignoring case).
     pub fn delete(&self, name: &str) -> Result<(), ProfileError> {
+        self.refuse_unapproved()?;
         if self.store.delete(&self.scope, name.trim())? {
             Ok(())
         } else {
@@ -761,8 +1077,29 @@ impl<'a> Profiles<'a> {
         host: &ResolvedHost,
         protocol: Protocol,
     ) -> Result<HostLogin, ProfileError> {
+        // The host's own profile over SSH, and over telnet or serial when
+        // it answers the device's login questions (#131); jump hosts
+        // unless on the serial console.
+        let answers = host.settings.answer_login.value;
+        let own = match protocol {
+            Protocol::Ssh => Some(LoginWay::Ssh),
+            Protocol::Telnet => answers.then_some(LoginWay::Telnet),
+            Protocol::Serial => answers.then_some(LoginWay::Serial),
+            // Raw TCP answers nothing (#133): the jump hosts' own logins
+            // are all that is kept an eye on.
+            Protocol::Raw => None,
+        };
+        let waiting = self.waiting(host, own, protocol != Protocol::Serial)?;
+        if !waiting.is_empty() {
+            return Ok(HostLogin::Moved(AddressChanges {
+                command_line: self.command_line,
+                host: host.host.id.clone(),
+                changes: waiting,
+            }));
+        }
         match protocol {
             Protocol::Telnet => return Ok(HostLogin::Telnet),
+            Protocol::Raw => return Ok(HostLogin::Raw),
             Protocol::Serial => return Ok(HostLogin::Serial),
             Protocol::Ssh => {}
         }
@@ -778,7 +1115,7 @@ impl<'a> Profiles<'a> {
                         profile: profile.name.clone(),
                     }))),
                 ),
-                profile: profile.name,
+                profile: profile.name.clone(),
             },
             None => HostLogin::NotSetUp {
                 profile: name.value.clone(),
@@ -788,9 +1125,20 @@ impl<'a> Profiles<'a> {
 
     /// The profile the host `id` logs in with over SSH, secrets included
     /// (what the headless binary hands to scripts); an error says why there
-    /// is none (an unknown host, no profile, or one not set up here).
+    /// is none (an unknown host, no profile, or one not set up here, or its
+    /// address changed since its stored password last went there: #93).
     pub fn host_profile(&self, id: &HostId) -> Result<CredentialProfile, ProfileError> {
         let host = self.resolve(id)?;
+        // Refused at a new address; else the place is kept, so that a host
+        // only scripts reach is guarded too. A script logs in the way the
+        // host's protocol goes (#343): a telnet host's password goes over
+        // telnet, to its telnet port.
+        let (way, jumps) = match host.settings.protocol.value {
+            Protocol::Telnet => (LoginWay::Telnet, true),
+            Protocol::Serial => (LoginWay::Serial, false),
+            Protocol::Ssh | Protocol::Raw => (LoginWay::Ssh, true),
+        };
+        self.settle(&host, Some(way), jumps)?;
         let Some(name) = host.settings.credential_profile.as_ref() else {
             return Err(ProfileError::Invalid(format!(
                 "{id} has no credential profile"
@@ -803,18 +1151,23 @@ impl<'a> Profiles<'a> {
     /// The target the host `id` logs in with through its profile, jump
     /// hosts included, for connecting without a prompt; an error says why
     /// it cannot (no profile, or one that is not set up here, or a jump
-    /// host that cannot be used).
+    /// host that cannot be used, or a stored password that would go to a
+    /// new address: [`ProfileError::AddressChanged`], #93).
     pub fn profile_target(&self, id: &HostId) -> Result<SshTarget, ProfileError> {
-        let mut target = match self.login_with(id, Protocol::Ssh)? {
+        let host = self.resolve(id)?;
+        self.settle(&host, Some(LoginWay::Ssh), true)?;
+        let mut target = match self.login_over(&host, Protocol::Ssh)? {
             HostLogin::Profile { target, .. } => target,
             HostLogin::NotSetUp { profile } => return Err(ProfileError::NotSetUp(profile)),
-            HostLogin::Prompt | HostLogin::Telnet | HostLogin::Serial => {
+            HostLogin::Moved(changes) => return Err(ProfileError::AddressChanged(changes)),
+            HostLogin::Prompt | HostLogin::Telnet | HostLogin::Raw | HostLogin::Serial => {
                 return Err(ProfileError::Invalid(format!(
                     "{id} has no credential profile"
                 )))
             }
         };
         target.jump_hosts = self.jump_hosts(id)?;
+        target.proxy = self.proxy_of(&host)?;
         Ok(target)
     }
 
@@ -829,7 +1182,86 @@ impl<'a> Profiles<'a> {
         let host = self.resolve(id)?;
         let mut target = host.ssh_target(username, password);
         target.jump_hosts = self.jump_hosts(id)?;
+        target.proxy = self.proxy_of(&host)?;
         Ok(target)
+    }
+
+    /// The proxy the host `id`'s first hop goes through (#127): its
+    /// `proxy` setting, with the login its `proxy_login` secret holds;
+    /// `None` when unset or `off`. Refused when the secret is not stored
+    /// here, or holds no `username:password`.
+    pub fn proxy(&self, id: &HostId) -> Result<Option<Proxy>, ProfileError> {
+        self.proxy_of(&self.resolve(id)?)
+    }
+
+    /// [`Self::proxy`] for `host`: the proxy of its first hop
+    /// ([`Workspace::first_hop`]: its first jump host, else itself), with
+    /// that hop's `proxy_login`. A proxy login going to another proxy than
+    /// it last went to waits for the user's yes
+    /// ([`ProfileError::AddressChanged`], #93).
+    pub(crate) fn proxy_of(&self, host: &ResolvedHost) -> Result<Option<Proxy>, ProfileError> {
+        let first = self.workspace.first_hop(host);
+        let address = match first.proxy_route() {
+            None => return Ok(None),
+            // A proxy command (#127, part 2): run once approved on this
+            // computer, in these approvals (a terminal session uses its
+            // manager's). It has no login.
+            Some(ProxyRoute::Command(spec)) => {
+                // Never a program the workspace's writer could replace.
+                let command = crate::session::ProxyCommand::new(spec)
+                    .refusing_folders(self.workspace.folders_it_controls());
+                return Ok(Some(Proxy::Command(match &self.approvals {
+                    Some(approvals) => command.with_approvals(approvals.clone()),
+                    None => command,
+                })));
+            }
+            Some(ProxyRoute::Server(address)) => address,
+        };
+        let Some(secret) = first.settings.proxy_login.as_ref() else {
+            return Ok(Some(Proxy::new(address)));
+        };
+        let name = secret.value.trim();
+        self.refuse_unapproved()?;
+        // Only a secret the user marked as a proxy login goes to a proxy
+        // (#344): the workspace names the proxy and the secret, so any other
+        // (a NetBox token, a script's key) would go wherever it says.
+        if !self.marked_proxy_login(name) {
+            let what = if self.command_line {
+                "Mark it as a proxy login on this computer, in the app (its Credentials view) or with enodix-cli proxy-login mark, only if it was made to log in to that proxy"
+            } else {
+                "Mark it in the Credentials view's Secrets only if it was made to log in to that proxy"
+            };
+            return Err(ProfileError::Invalid(format!(
+                "{}: the proxy login is the secret {name}, which is not marked as a proxy login on this computer, so it is not sent to the proxy {address}. {what}",
+                first.host.id
+            )));
+        }
+        let mut value = self.store.get_secret(&self.scope, name)?.ok_or_else(|| {
+            let what = if self.command_line {
+                "add it in the app on this computer (its Credentials view)"
+            } else {
+                "add it in the Credentials view's Secrets"
+            };
+            ProfileError::Invalid(format!(
+                "{}: the proxy login is the secret {name}, which is not stored on this computer: {what}, as username:password",
+                first.host.id
+            ))
+        })?;
+        let login = ProxyLogin::from_secret(name, value.expose());
+        value.wipe();
+        let mut login = login
+            .map_err(|problem| ProfileError::Invalid(format!("{}: {problem}", first.host.id)))?;
+        // Its first use at a proxy, or another proxy, waits for a yes.
+        if let Some(leg) = self.proxy_leg(host) {
+            if let Err(error) = self.settle_legs(&host.host.id, &[leg]) {
+                login.wipe();
+                return Err(error);
+            }
+        }
+        Ok(Some(Proxy::Server {
+            address,
+            login: Some(login),
+        }))
     }
 
     /// The target for reaching the host `id` by telnet, whatever protocol
@@ -837,32 +1269,115 @@ impl<'a> Profiles<'a> {
     /// through its jump hosts (as [`Profiles::jump_hosts`]): the last one
     /// opens the TCP connection to the device.
     pub fn telnet_target(&self, id: &HostId) -> Result<TelnetTarget, ProfileError> {
-        let mut target = self.resolve(id)?.telnet_target();
+        let host = self.resolve(id)?;
+        let mut target = host.telnet_target();
         target.jump_hosts = self.jump_hosts(id)?;
+        target.proxy = self.proxy_of(&host)?;
+        // A CA file is relative to the workspace folder (#133), and stays
+        // in it.
+        if let Some(file) = target.tls.as_mut().and_then(|tls| tls.ca_file.as_mut()) {
+            if file.is_relative() {
+                *file = inside_workspace(self.workspace.root(), file).map_err(|reason| {
+                    ProfileError::Invalid(format!(
+                        "{id}: the TLS CA file {} {reason}",
+                        file.display()
+                    ))
+                })?;
+            }
+        }
+        Ok(target)
+    }
+
+    /// Why the host `id` has no Files tab, if it has none: it is reached
+    /// over raw TCP (#133), which speaks neither SFTP nor SCP.
+    pub fn files_refusal(&self, id: &HostId) -> Result<(), ProfileError> {
+        let host = self.resolve(id)?;
+        if host.settings.protocol.value == Protocol::Raw {
+            return Err(ProfileError::Invalid(format!(
+                "{id} is reached over raw TCP, and files go over SSH: a raw port does not speak SFTP or SCP"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The target for reaching the host `id` over raw TCP (#133), whatever
+    /// protocol its settings name, through its jump hosts like
+    /// [`Self::telnet_target`]. Raw has no default port: a host that sets
+    /// none is refused.
+    pub fn raw_target(&self, id: &HostId) -> Result<TelnetTarget, ProfileError> {
+        let host = self.resolve(id)?;
+        if host.settings.port.is_none() {
+            return Err(ProfileError::Invalid(format!(
+                "{id} has no port: a raw TCP connection has no default one"
+            )));
+        }
+        let host = self.resolve(id)?;
+        let mut target = self.telnet_target(id)?;
+        // Raw TCP is never over TLS (#133).
+        target.tls = None;
+        // Raw consoles want a bare CR: the default, unless a level says.
+        if host.settings.enter_sends.origin == crate::workspace::Origin::Default {
+            target.line.enter_sends = crate::workspace::EnterSends::Cr;
+        }
         Ok(target)
     }
 
     /// The host `id` for the system's ssh client (#27): its address, its
     /// port (SSH's default when nothing sets one) and the username of its
-    /// credential profile, if it has a usable one. Never a secret: the
-    /// client asks for the password itself. Jump hosts are not followed,
-    /// so a host that has one is refused rather than reached around it.
+    /// credential profile, if it has a usable one, with the profile's key
+    /// file if it logs in with one (#129) or the agent key it names (#262).
+    /// Never a secret: the client asks for the password or passphrase
+    /// itself. A host behind jump hosts has them (as [`Self::jump_hosts`]:
+    /// each logs in with its own profile), which the app connects itself
+    /// and tunnels the client through.
     pub fn system_ssh_host(&self, id: &HostId) -> Result<SystemSshHost, ProfileError> {
         let host = self.resolve(id)?;
-        if let Some(jump) = self.workspace.jump_chain(&host)?.last() {
-            return Err(ProfileError::Invalid(format!(
-                "{id} is reached through the jump host {}: the system's ssh client would skip it",
-                jump.host.id
-            )));
+        let jump_hosts = self.jump_hosts(id)?;
+        let proxy = self.proxy_of(&host)?;
+        if jump_hosts.is_empty() {
+            if let Some(proxy) = &proxy {
+                return Err(ProfileError::Invalid(format!(
+                    "{id} is reached through the proxy {proxy}, which the system's ssh client \
+                     is not taken through: open it with the app's own SSH, or behind a jump host"
+                )));
+            }
         }
-        let username = match host.settings.credential_profile.as_ref() {
-            Some(named) => self.profile(&named.value)?.map(|profile| profile.username),
+        let jumps = (!jump_hosts.is_empty()).then(|| SystemSshJumps {
+            jump_hosts,
+            connect_timeout: std::time::Duration::from_secs(
+                host.settings.connect_timeout.value.into(),
+            ),
+            proxy,
+        });
+        // Never a secret: only what the profile says, not its password.
+        let profile = match host.settings.credential_profile.as_ref() {
+            Some(named) => self.profile_summary(&named.value)?,
             None => None,
         };
+        let identity_file = profile.as_ref().and_then(|profile| match &profile.auth {
+            AuthSummary::PrivateKey { key_file, .. } => Some(key_file.clone()),
+            _ => None,
+        });
+        // The agent key the profile names (#262), as an SSH session reads it.
+        let agent_key = profile.as_ref().and_then(|profile| match &profile.auth {
+            AuthSummary::Agent {
+                key: Some(key),
+                only_this_key,
+            } if !key.trim().is_empty() => Some(AgentKeyChoice {
+                key: key.trim().to_owned(),
+                only: *only_this_key,
+            }),
+            _ => None,
+        });
         Ok(SystemSshHost {
-            host: host.host.address.clone(),
+            host: host.host.address.trim().to_owned(),
             port: host.port_or(DEFAULT_SSH_PORT),
-            username: username.filter(|name| !name.is_empty()),
+            username: profile
+                .map(|profile| profile.username.clone())
+                .filter(|name| !name.is_empty()),
+            identity_file,
+            agent_key,
+            jumps,
         })
     }
 
@@ -880,11 +1395,13 @@ impl<'a> Profiles<'a> {
     /// are connected, each logging in with its own profile. A jump host
     /// without a usable profile (none, or one not set up here) asks for
     /// its username and password while connecting ([`SshAuth::Prompt`],
-    /// empty username).
+    /// empty username). A jump host whose stored password would go to a
+    /// new address is [`ProfileError::AddressChanged`] (#93).
     pub fn jump_hosts(&self, id: &HostId) -> Result<Vec<JumpHost>, ProfileError> {
         let host = self.resolve(id)?;
-        self.workspace
-            .jump_chain(&host)?
+        let chain = self.workspace.jump_chain(&host)?;
+        self.settle(&host, None, true)?;
+        chain
             .into_iter()
             .map(|jump| self.jump_host_of(&jump))
             .collect()
@@ -903,6 +1420,7 @@ impl<'a> Profiles<'a> {
             .into());
         }
         let mut chain = self.jump_hosts(id)?;
+        self.settle(&host, Some(LoginWay::Ssh), true)?;
         chain.push(self.jump_host_of(&host)?);
         Ok(chain)
     }
@@ -920,7 +1438,7 @@ impl<'a> Profiles<'a> {
                 scope: self.scope.clone(),
                 profile: p.name.clone(),
             };
-            (p.username, p.auth.ssh_auth(Some(Box::new(owner))))
+            (p.username.clone(), p.auth.ssh_auth(Some(Box::new(owner))))
         });
         let target = jump.ssh_target_with(username, auth);
         Ok(JumpHost {
@@ -938,6 +1456,558 @@ impl<'a> Profiles<'a> {
         self.workspace
             .resolve_host(id)
             .ok_or_else(|| ProfileError::NotFound(id.to_string()))
+    }
+
+    /// The address changes of the host `id` (with its own profile) and of
+    /// the jump hosts on the way, each against where its stored profile
+    /// last logged in on this computer (#93): those with
+    /// [`AddressChange::sends_secret`] wait for [`Self::accept_address`],
+    /// the others are only said (on the host-key card). Empty without
+    /// [`Self::with_places`], and for hosts never logged in to here.
+    pub fn address_changes(&self, id: &HostId) -> Result<Vec<AddressChange>, ProfileError> {
+        let host = self.resolve(id)?;
+        Ok(self.changes_of(&self.legs(&host, Some(LoginWay::Ssh), true)?))
+    }
+
+    /// The user confirmed the changes they were `shown` (from
+    /// [`HostLogin::Moved`] or [`ProfileError::AddressChanged`]): logins to
+    /// the host `id` and its jump hosts with their stored profiles go there
+    /// from now on, without asking again (#93). Refused, with the changes
+    /// of now ([`ProfileError::AddressChanged`]), when the workspace moved
+    /// a host meanwhile: a place nobody was shown is never kept.
+    pub fn accept_address(&self, id: &HostId, shown: &[AddressChange]) -> Result<(), ProfileError> {
+        let host = self.resolve(id)?;
+        let Some(places) = &self.places else {
+            return Ok(());
+        };
+        // The way the host's own login goes, as the card showed it: a
+        // telnet or serial login answered from the profile (#131), else SSH.
+        let own = shown
+            .iter()
+            .find(|change| !change.jump_host && change.way != LoginWay::Proxy && change.host == *id)
+            .map_or(LoginWay::Ssh, |change| change.way);
+        let legs = self.legs(&host, Some(own), own != LoginWay::Serial)?;
+        // What the card shows: the changes that send a secret. A key or
+        // agent login's move is not asked about (settling keeps it).
+        let mut now = self.changes_of(&legs);
+        now.retain(|change| change.sends_secret);
+        let unseen = legs.iter().any(|leg| {
+            match shown.iter().find(|change| change.host == leg.host) {
+                // Shown, at another place (or with another profile) than
+                // the workspace says now.
+                Some(change) => {
+                    !change.now.same(&leg.now)
+                        || (leg.way != LoginWay::Proxy
+                            && !names::same_name(&change.profile, &leg.profile))
+                }
+                // Not shown, yet waiting.
+                None => now.iter().any(|change| change.host == leg.host),
+            }
+        });
+        if unseen {
+            return Err(ProfileError::AddressChanged(AddressChanges {
+                command_line: self.command_line,
+                host: id.clone(),
+                changes: now,
+            }));
+        }
+        for leg in legs {
+            self.remember(places, &leg).map_err(|error| {
+                StoreError(format!(
+                    "the new address of {} could not be kept: {error}",
+                    leg.name
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Every login with a stored profile in the workspace that waits for
+    /// the user's yes (#343): each host's own (the way its protocol goes)
+    /// and its jump hosts', once each. A workspace whose hosts were added
+    /// outside the app (a pulled change, a new workspace with an existing
+    /// identifier) lists them here, to be answered together
+    /// ([`Self::accept_logins`]) rather than one connection at a time.
+    pub fn logins_waiting(&self) -> Result<Vec<AddressChange>, ProfileError> {
+        if self.places.is_none() || !self.approved {
+            return Ok(Vec::new());
+        }
+        *self.memo.lock().unwrap_or_else(PoisonError::into_inner) = Some(BTreeMap::new());
+        let found = self.every_leg();
+        *self.memo.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let mut changes = self.changes_of(&found?);
+        changes.retain(|change| change.sends_secret);
+        Ok(changes)
+    }
+
+    /// Every leg of every host, once per host and way.
+    fn every_leg(&self) -> Result<Vec<Leg>, ProfileError> {
+        fn walk(folder: &Folder, ids: &mut Vec<HostId>) {
+            ids.extend(folder.hosts.iter().map(|host| host.id.clone()));
+            for child in &folder.folders {
+                walk(child, ids);
+            }
+        }
+        let mut ids = Vec::new();
+        walk(self.workspace.tree(), &mut ids);
+        let mut legs: Vec<Leg> = Vec::new();
+        for id in ids {
+            let Some(host) = self.workspace.resolve_host(&id) else {
+                continue;
+            };
+            let protocol = host.settings.protocol.value;
+            let answers = host.settings.answer_login.value;
+            let own = match protocol {
+                Protocol::Ssh => Some(LoginWay::Ssh),
+                Protocol::Telnet => answers.then_some(LoginWay::Telnet),
+                Protocol::Serial => answers.then_some(LoginWay::Serial),
+                Protocol::Raw => None,
+            };
+            for leg in self.legs(&host, own, protocol != Protocol::Serial)? {
+                // A jump host's own login and its login as a later hop may
+                // go to different places (its proxy is only for the first
+                // hop): each is listed.
+                let twice = legs.iter().any(|other| {
+                    other.host == leg.host && other.way == leg.way && other.now.same(&leg.now)
+                });
+                if !twice {
+                    legs.push(leg);
+                }
+            }
+        }
+        Ok(legs)
+    }
+
+    /// The user said yes to the logins `shown` (from
+    /// [`Self::logins_waiting`]): each one still waiting as shown (same
+    /// host, way, place and profile) goes there from now on. Returns those
+    /// that still wait: not shown, or changed since.
+    pub fn accept_logins(
+        &self,
+        shown: &[AddressChange],
+    ) -> Result<Vec<AddressChange>, ProfileError> {
+        let Some(places) = &self.places else {
+            return Ok(Vec::new());
+        };
+        if !self.approved {
+            return Err(ProfileError::FolderNotApproved(self.scope.clone()));
+        }
+        *self.memo.lock().unwrap_or_else(PoisonError::into_inner) = Some(BTreeMap::new());
+        let found = self.every_leg();
+        *self.memo.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let mut left = Vec::new();
+        for leg in found? {
+            let Some(change) = self.change_of(places, &leg) else {
+                continue;
+            };
+            if !change.sends_secret {
+                continue;
+            }
+            let seen = shown.iter().any(|yes| {
+                yes.host == change.host
+                    && yes.way == change.way
+                    && yes.now.same(&change.now)
+                    && names::same_name(&yes.profile, &change.profile)
+            });
+            if !seen {
+                left.push(change);
+                continue;
+            }
+            self.remember(places, &leg).map_err(|error| {
+                StoreError(format!(
+                    "where the login of {} goes could not be kept: {error}",
+                    leg.name
+                ))
+            })?;
+        }
+        Ok(left)
+    }
+
+    /// The logins with a stored profile on the way to `host`: `host`'s own
+    /// going `own` (if any), then its jump hosts' (if `jumps`). A jump
+    /// chain that cannot be worked out adds none (connecting says why).
+    fn legs(
+        &self,
+        host: &ResolvedHost,
+        own: Option<LoginWay>,
+        jumps: bool,
+    ) -> Result<Vec<Leg>, ProfileError> {
+        let mut legs = Vec::new();
+        if self.places.is_none() {
+            return Ok(legs);
+        }
+        // The first hop's place is through its proxy (#127): a proxy put
+        // in front of a login that sends a secret waits for a yes too, and
+        // so does a proxy command added or changed (part 2).
+        let first = self.workspace.first_hop(host);
+        let via = |hop: &ResolvedHost| {
+            (hop.host.id == first.host.id)
+                .then(|| first.proxy_route().map(|proxy| proxy.to_string()))
+                .flatten()
+        };
+        if let Some(way) = own {
+            let via = if way == LoginWay::Serial {
+                None
+            } else {
+                via(host)
+            };
+            legs.extend(self.leg(host, way, false, via)?);
+        }
+        if !jumps {
+            return Ok(legs);
+        }
+        if let Ok(chain) = self.workspace.jump_chain(host) {
+            for jump in &chain {
+                legs.extend(self.leg(jump, LoginWay::Ssh, true, via(jump))?);
+            }
+        }
+        if own != Some(LoginWay::Serial) {
+            legs.extend(self.proxy_leg(host));
+        }
+        Ok(legs)
+    }
+
+    /// Whether the secret `name` was marked as a proxy login on this
+    /// computer (#344). Never without login places: nowhere to read it.
+    fn marked_proxy_login(&self, name: &str) -> bool {
+        self.places
+            .as_ref()
+            .is_some_and(|places| places.is_proxy_login(&self.scope, name))
+    }
+
+    /// The proxy login on the way to `host` (#127): the secret its first
+    /// hop's `proxy_login` names, going to that hop's proxy. Kept by the
+    /// secret's name ([`LoginWay::Proxy`]). None for a secret not marked as
+    /// a proxy login (#344): it is refused, never asked about.
+    fn proxy_leg(&self, host: &ResolvedHost) -> Option<Leg> {
+        let first = self.workspace.first_hop(host);
+        let proxy = first.proxy_address()?;
+        let secret = first.settings.proxy_login.as_ref()?.value.trim().to_owned();
+        if !self.marked_proxy_login(&secret) {
+            return None;
+        }
+        Some(Leg {
+            host: HostId::new(secret.clone()),
+            name: secret.clone(),
+            profile: secret,
+            now: LoginPlace::new(proxy.to_string(), proxy.port),
+            sends_secret: true,
+            jump_host: false,
+            way: LoginWay::Proxy,
+        })
+    }
+
+    fn leg(
+        &self,
+        host: &ResolvedHost,
+        way: LoginWay,
+        jump_host: bool,
+        via: Option<String>,
+    ) -> Result<Option<Leg>, ProfileError> {
+        if way == LoginWay::Proxy {
+            return Ok(None);
+        }
+        let Some(named) = host.settings.credential_profile.as_ref() else {
+            return Ok(None);
+        };
+        let Some(profile) = self.leg_profile(&named.value)? else {
+            return Ok(None);
+        };
+        // A jump host is never sent the enable secret, nor a telnet or
+        // serial login answered from the profile (#131); a telnet or serial
+        // login is sent it when the host enters enable mode.
+        let enable = !jump_host
+            && (way == LoginWay::Ssh || host.settings.enter_enable.value)
+            && profile.enable_secret;
+        let Some(now) = place_of(host, way) else {
+            return Ok(None);
+        };
+        Ok(Some(Leg {
+            host: host.host.id.clone(),
+            name: host.host.name.clone(),
+            profile: profile.name,
+            now: now.through(via),
+            sends_secret: enable || profile.password,
+            jump_host,
+            way,
+        }))
+    }
+
+    /// What a leg needs of the profile called `name`, no secret in it;
+    /// from [`Self::logins_waiting`]'s memo while it runs.
+    fn leg_profile(&self, name: &str) -> Result<Option<LegProfile>, ProfileError> {
+        let key = names::folded(name.trim());
+        if let Some(memo) = self
+            .memo
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            if let Some(found) = memo.get(&key) {
+                return Ok(found.clone());
+            }
+        }
+        let found = self.profile(name)?.map(|mut profile| {
+            let summary = LegProfile {
+                name: profile.name.clone(),
+                password: matches!(profile.auth, ProfileAuth::Password { .. }),
+                enable_secret: profile
+                    .enable_secret
+                    .as_deref()
+                    .is_some_and(|secret| !secret.is_empty()),
+            };
+            profile.wipe();
+            summary
+        });
+        if let Some(memo) = self
+            .memo
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            memo.insert(key, found.clone());
+        }
+        Ok(found)
+    }
+
+    fn changes_of(&self, legs: &[Leg]) -> Vec<AddressChange> {
+        let Some(places) = &self.places else {
+            return Vec::new();
+        };
+        legs.iter()
+            .filter_map(|leg| self.change_of(places, leg))
+            .collect()
+    }
+
+    /// What differs for `leg` from where its login last went (#93, #343),
+    /// or from what the host was when first seen here: the place (address,
+    /// port, proxy, TLS), the way, the profile; or the host was never seen
+    /// here. `None` when nothing does, or only what keeping it now says
+    /// nothing about: a key or agent login's first one, TLS turned on.
+    fn change_of(&self, places: &LoginPlaces, leg: &Leg) -> Option<AddressChange> {
+        let change = |was: Option<LoginPlace>| AddressChange {
+            host: leg.host.clone(),
+            name: leg.name.clone(),
+            profile: leg.profile.clone(),
+            was,
+            now: leg.now.clone(),
+            sends_secret: leg.sends_secret,
+            jump_host: leg.jump_host,
+            way: leg.way,
+            was_way: None,
+            profile_changed: false,
+            was_profile: None,
+            was_sighted: false,
+        };
+        if leg.way == LoginWay::Proxy {
+            // Kept by the secret's name, wherever it goes from. Its first
+            // use waits too (#344): the workspace chose the proxy.
+            return match places.last_by(&self.scope, &leg.host, leg.way) {
+                Some(was) => (!was.same(&leg.now)).then(|| change(Some(was))),
+                None => Some(change(None)),
+            };
+        }
+        let Some(kept) = places
+            .kept_by(&self.scope, &leg.host, leg.way)
+            .or_else(|| places.kept_otherwise(&self.scope, &leg.host, leg.way))
+        else {
+            // A host this computer has not seen (nothing kept, not even
+            // what it was when first seen) waits, if it would send a secret.
+            return leg.sends_secret.then(|| change(None));
+        };
+        let same_way = kept.way == leg.way;
+        // Turning TLS on is no reason to ask.
+        let same_place = kept.place.same(&leg.now)
+            || (!kept.place.tls
+                && leg.now.tls
+                && kept.place.same(&leg.now.clone().with_tls(false)));
+        let same_profile = kept
+            .profile
+            .as_deref()
+            .is_some_and(|before| names::same_name(before, &leg.profile));
+        if same_way && same_place && same_profile {
+            return None;
+        }
+        let mut change = change(Some(kept.place));
+        change.was_way = (!same_way).then_some(kept.way);
+        change.profile_changed = !same_profile;
+        change.was_profile = kept.profile;
+        change.was_sighted = kept.sighted;
+        Some(change)
+    }
+
+    /// The changes of the jump hosts on the way to `host` that wait for the
+    /// user (#93): asked with a typed login's own move.
+    pub(crate) fn jump_hosts_waiting(
+        &self,
+        host: &ResolvedHost,
+    ) -> Result<Vec<AddressChange>, ProfileError> {
+        self.waiting(host, None, true)
+    }
+
+    /// The changes on the way to `host` that wait for the user.
+    fn waiting(
+        &self,
+        host: &ResolvedHost,
+        own: Option<LoginWay>,
+        jumps: bool,
+    ) -> Result<Vec<AddressChange>, ProfileError> {
+        let mut changes = self.changes_of(&self.legs(host, own, jumps)?);
+        changes.retain(|change| change.sends_secret);
+        Ok(changes)
+    }
+
+    /// Before a login to `host` (with its own profile going `own`, if
+    /// any, and through its jump hosts if `jumps`) is handed out: refused
+    /// while a stored password would go to a new address; else where each
+    /// login goes now is kept (the first one here, or the new address of a
+    /// key or agent login, said and not waited on).
+    fn settle(
+        &self,
+        host: &ResolvedHost,
+        own: Option<LoginWay>,
+        jumps: bool,
+    ) -> Result<(), ProfileError> {
+        let legs = self.legs(host, own, jumps)?;
+        self.settle_legs(&host.host.id, &legs)
+    }
+
+    /// Whether `leg` is kept exactly as it goes now: way, place, profile,
+    /// and as gone there (not only as first seen).
+    fn kept_as_now(&self, places: &LoginPlaces, leg: &Leg) -> bool {
+        places
+            .kept_by(&self.scope, &leg.host, leg.way)
+            .is_some_and(|kept| {
+                !kept.sighted
+                    && kept.place.same(&leg.now)
+                    && (leg.way == LoginWay::Proxy
+                        || kept
+                            .profile
+                            .as_deref()
+                            .is_some_and(|before| names::same_name(before, &leg.profile)))
+            })
+    }
+
+    /// Keeps where `leg` goes now, with its profile (#343).
+    fn remember(&self, places: &LoginPlaces, leg: &Leg) -> std::io::Result<()> {
+        let profile = (leg.way != LoginWay::Proxy).then_some(leg.profile.as_str());
+        places.remember_login(&self.scope, &leg.host, leg.way, &leg.now, profile)
+    }
+
+    /// [`Self::settle`] for the logins `legs` on the way to the host `id`.
+    fn settle_legs(&self, id: &HostId, legs: &[Leg]) -> Result<(), ProfileError> {
+        let Some(places) = &self.places else {
+            return Ok(());
+        };
+        let waiting: Vec<AddressChange> = self
+            .changes_of(legs)
+            .into_iter()
+            .filter(|change| change.sends_secret)
+            .collect();
+        if !waiting.is_empty() {
+            return Err(ProfileError::AddressChanged(AddressChanges {
+                command_line: self.command_line,
+                host: id.clone(),
+                changes: waiting,
+            }));
+        }
+        for leg in legs {
+            if !self.kept_as_now(places, leg) {
+                // A place not kept only makes the next login a first one
+                // again: nothing better to do here.
+                let _ = self.remember(places, leg);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Profiles<'_> {
+    /// What a telnet or serial session to `host` answers the device's
+    /// login questions with (#131): the username and password of its
+    /// profile, by its platform's patterns (a definition from the
+    /// workspace only once approved) or the defaults; with its enable
+    /// secret too when its `enter_enable` setting is on and the platform
+    /// has a privilege command. `None` unless its `answer_login` setting
+    /// is on and its profile is usable here.
+    /// Refused ([`ProfileError::AddressChanged`]) while the stored password
+    /// would go to another address, port or serial port than it last went
+    /// to that way (#93); else that place is kept.
+    pub(crate) fn login_answers(
+        &self,
+        host: &ResolvedHost,
+        way: LoginWay,
+    ) -> Result<Option<crate::session::LoginAnswers>, ProfileError> {
+        if way == LoginWay::Ssh || !host.settings.answer_login.value {
+            return Ok(None);
+        }
+        let Some(named) = host.settings.credential_profile.as_ref() else {
+            return Ok(None);
+        };
+        let Some(mut profile) = self.profile(&named.value)? else {
+            return Ok(None);
+        };
+        if let Err(error) = self.settle(host, Some(way), false) {
+            profile.wipe();
+            return Err(error);
+        }
+        let password = match &profile.auth {
+            ProfileAuth::Password { password } => Some(password.clone()),
+            ProfileAuth::PrivateKey { .. } | ProfileAuth::Agent { .. } => None,
+        };
+        let mut answers = crate::session::LoginAnswers::new(
+            profile.name.clone(),
+            profile.username.clone(),
+            password,
+            self.login_patterns(host),
+        );
+        if host.settings.enter_enable.value {
+            answers = answers.entering_enable(profile.enable_secret.clone());
+        }
+        profile.wipe();
+        Ok(Some(answers))
+    }
+
+    /// The patterns `host`'s login questions and prompt are known by: its
+    /// platform's, if built in or approved; else the defaults.
+    fn login_patterns(&self, host: &ResolvedHost) -> crate::session::LoginPatterns {
+        let mut patterns = crate::session::LoginPatterns::default();
+        let Some(listed) = self.workspace.host_platform_listed(&host.host.id) else {
+            return patterns;
+        };
+        let trusted = listed.source == crate::platform::PlatformSource::BuiltIn
+            || self.approvals.as_ref().is_some_and(|approvals| {
+                approvals.trusts(&crate::platform::PlatformInUse::from(listed))
+            });
+        if !trusted {
+            return patterns;
+        }
+        let definition = &listed.definition;
+        patterns.prompt = definition.prompt.clone();
+        if let Some(username) = &definition.username_prompt {
+            patterns.username = username.clone();
+        }
+        if let Some(password) = &definition.password_prompt {
+            patterns.password = password.clone();
+        }
+        // The same privilege command and question jobs go by, and only
+        // both together, as jobs answer the secret (`job/login.rs`): a
+        // command whose question cannot be told is never sent.
+        let given = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        if let (Some(command), Some(question)) = (
+            given(&definition.privilege_command),
+            given(&definition.privilege_prompt),
+        ) {
+            patterns.privilege_command = Some(command);
+            patterns.privilege_prompt = Some(question);
+        }
+        patterns
     }
 }
 
@@ -1060,4 +2130,27 @@ fn collect_profile_names(folder: &Folder, names: &mut BTreeMap<String, String>) 
     for child in &folder.folders {
         collect_profile_names(child, names);
     }
+}
+
+/// The CA file `written` (a relative path) inside the workspace folder
+/// `root` (#133), or why it is refused: it must be plain names, no `..`
+/// nor a drive or root, and no part of it a link (a symbolic link or a
+/// junction), which could lead out of the workspace, to a network share
+/// say. The parts that do not exist are left to the reading to report.
+fn inside_workspace(root: &Path, written: &Path) -> Result<PathBuf, &'static str> {
+    use std::path::Component;
+    let mut path = root.to_path_buf();
+    for part in written.components() {
+        match part {
+            Component::Normal(name) => path.push(name),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("leads out of the workspace folder");
+            }
+        }
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err("goes through a link, which could lead out of the workspace folder");
+        }
+    }
+    Ok(path)
 }

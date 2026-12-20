@@ -16,20 +16,28 @@ mod encoding;
 mod forward;
 mod input;
 mod local;
+mod login_answer;
 mod modem;
 mod origin;
 mod output;
 mod output_watch;
 mod passphrase;
+mod proxy;
+mod proxy_command;
 mod record;
 mod recording;
 mod relay;
 mod relays;
+mod remote_approval;
 mod serial;
 mod ssh;
 mod system_ssh;
+pub(crate) use proxy_command::{device_name, is_network_path};
+#[cfg(windows)]
+pub(crate) use system_ssh::exclusive_address_use;
 mod tcp;
 mod telnet;
+mod tls;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -42,8 +50,8 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use crate::known_hosts::{HostKey, KnownHosts};
-use crate::logging::{LogDetails, LogFailure, LogReporter, Logger, SessionLog};
-pub use crate::workspace::{Encoding, TerminalType};
+use crate::logging::{LogDetails, LogFailure, LogNotes, LogReporter, Logger, SessionLog};
+pub use crate::workspace::{Encoding, EnterSends, LocalEcho, TerminalType};
 pub use agent::{list_agent_keys, AgentKey};
 pub use agent_approval::{
     AgentApprovals, AgentForwardingDecision, AgentForwardingKey, AgentForwardingQuestion,
@@ -52,40 +60,69 @@ pub use algorithms::{
     is_legacy, offered_algorithms, AlgorithmKind, AlgorithmLists, NegotiatedAlgorithms,
     NegotiationFailure, LEGACY_ALGORITHMS, UNSUPPORTED_ALGORITHMS,
 };
-pub use anti_idle::{AntiIdle, Keepalive, MultiSendSessions, SessionSet, DEFAULT_KEEPALIVE_MAX};
+pub use anti_idle::{
+    AntiIdle, AntiIdleQuestion, AntiIdleText, Keepalive, MultiSendSessions, SessionSet,
+    ANTI_IDLE_TEXT_ALGORITHM, DEFAULT_KEEPALIVE_MAX,
+};
 pub use auto_reconnect::{
     AutoReconnect, AutoReconnects, Retry, AUTO_RECONNECT_DELAYS, AUTO_RECONNECT_STABLE,
 };
-pub use forward::{ForwardKind, ForwardState, ForwardStatus, PortForward, SOCKS_HANDSHAKE_TIMEOUT};
+pub use forward::{
+    ForwardKind, ForwardState, ForwardStatus, PortForward, REMOTE_CONNECTIONS_MAX,
+    SOCKS_HANDSHAKE_TIMEOUT,
+};
 use input::{Input, InputQueue};
 pub use input::{INPUT_ROOM, MAX_INPUT_QUEUED};
 pub use local::{
     local_environment, local_shell_for, local_shells, local_start_folder, pick_local_shell,
     LocalShell, LocalTarget, CLI_VARIABLE, WORKSPACE_VARIABLE,
 };
+pub use login_answer::{
+    LoginAnswered, LoginAnswers, LoginPatterns, DEFAULT_PASSWORD_PROMPT, DEFAULT_PROMPT,
+    DEFAULT_USERNAME_PROMPT, MAX_OUTPUT as LOGIN_ANSWER_MAX_OUTPUT,
+    MAX_TIME as LOGIN_ANSWER_MAX_TIME, SETTLE as LOGIN_ANSWER_SETTLE,
+};
 pub use modem::{
-    ModemProtocol, TransferAction, TransferDirection, TransferError, TransferRequest,
-    TransferState, TransferStatus, TransferTimeouts,
+    Announced, ModemProtocol, ReceiveLimits, TransferAction, TransferDirection, TransferError,
+    TransferQuestion, TransferRequest, TransferState, TransferStatus, TransferTimeouts,
+    DEFAULT_RECEIVE_BYTES, DEFAULT_RECEIVE_FILES, MAX_RECEIVE_FILES,
 };
 pub use origin::{HostOrigin, HostSession, HostWay, ReconnectRefused, Reconnection, TypedLogin};
 use output::Flow;
 pub use output::{OutputOptions, SessionEvents};
 use output_watch::Watchers;
-pub use output_watch::{OutputWatch, WATCH_LIMIT};
+pub use output_watch::{OutputSignal, OutputWatch, WATCH_LIMIT};
 pub use passphrase::{
-    forget_key_passphrases, key_needing_passphrase, on_save_key_passphrase, PASSPHRASE_ATTEMPTS,
+    forget_key_passphrases, hold_remembering, key_needing_passphrase, on_save_key_passphrase,
+    remembers_key_passphrases, resume_remembering, PASSPHRASE_ATTEMPTS,
+};
+pub(crate) use proxy::open_unattended as open_first_hop_unattended;
+pub use proxy::{
+    Proxy, ProxyAddress, ProxyFailure, ProxyKind, ProxyLogin, ProxyRoute, ProxySetting, PROXY_RULE,
+};
+pub use proxy_command::{
+    resolve_program, ProxyCommand, ProxyCommandKey, ProxyCommandQuestion, ProxyCommandSpec,
+    MAX_STDERR as PROXY_COMMAND_MAX_STDERR, PROXY_COMMAND_ALGORITHM, PROXY_COMMAND_RULE,
 };
 pub use record::{SessionRecord, SessionRecords};
 pub use relay::{Attached, Consumer, ConsumerGone, ConsumerKey, HandoverError, Relay, Reported};
 pub use relays::SessionRelays;
+pub use remote_approval::{
+    RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardKey, RemoteForwardQuestion,
+};
 pub use serial::{
     PortNameRule, SerialLine, SerialParameters, SerialPortInfo, SerialPortKind, SerialPorts,
     SerialTarget, SystemSerialPorts, BREAK_DURATION, MAX_PORT_NAME_LEN, SERIAL_POLL,
 };
 pub(crate) use ssh::JumpConnections;
 pub use system_ssh::{
-    ask_client_algorithms, filter_known_algorithms, legacy_options, system_ssh_target,
-    ClientAlgorithms, SystemSshHost, SYSTEM_SSH_PROGRAM, SYSTEM_SSH_WARNING,
+    ask_client_algorithms, ask_client_algorithms_within, filter_known_algorithms, find_program,
+    find_program_in, host_key_alias, kept_client_algorithms, legacy_options, private_folders_root,
+    private_folders_root_from, sweep_stale, system_ssh_target, system_ssh_target_asking,
+    ClientAlgorithms, SystemSshHost, SystemSshJumps, SystemSshTarget, AGENT_KEY_FILE,
+    FALLBACK_HOST_KEY_ALIAS, KNOWN_HOSTS_FILE, NO_IDENTITY_FILE, PRIVATE_FOLDER_LOCK,
+    PRIVATE_FOLDER_PREFIX, QUERY_LIMIT, SCANNED_FILE, SYSTEM_SSH_PROGRAM, SYSTEM_SSH_WARNING,
+    TYPED_WHILE_ASKING, WAITING_FOR_CLIENT,
 };
 
 /// Identifies one session within its [`SessionManager`].
@@ -104,19 +141,28 @@ pub struct TerminalSize {
 pub enum SessionTarget {
     Ssh(SshTarget),
     Telnet(TelnetTarget),
+    /// A raw TCP port (#133): the same endpoint as telnet's, with the
+    /// bytes carried as they are, no negotiation. `terminal_type` is
+    /// not used.
+    Raw(TelnetTarget),
     Serial(SerialTarget),
     Local(LocalTarget),
+    /// The system's ssh client in a local pseudo terminal (#27), its host
+    /// key checked against the known hosts (#129).
+    SystemSsh(SystemSshTarget),
 }
 
 impl SessionTarget {
     /// Whether the session's traffic is safe from eavesdroppers on the
-    /// network: SSH encrypts it; telnet sends everything, passwords
-    /// included, in the clear. A serial line does not cross a network, so
-    /// it counts as safe, and so does a local shell.
+    /// network: SSH encrypts it, and telnet over TLS (#133); plain telnet
+    /// and raw TCP send everything, passwords included, in the clear. A
+    /// serial line does not cross a network, so it counts as safe, and so
+    /// does a local shell.
     pub fn encrypted(&self) -> bool {
         match self {
-            Self::Ssh(_) | Self::Serial(_) | Self::Local(_) => true,
-            Self::Telnet(_) => false,
+            Self::Ssh(_) | Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => true,
+            Self::Telnet(target) => target.tls.is_some(),
+            Self::Raw(_) => false,
         }
     }
 
@@ -127,7 +173,11 @@ impl SessionTarget {
     pub fn agent_forwarding(&self) -> bool {
         match self {
             Self::Ssh(target) => target.agent_forwarding,
-            Self::Telnet(_) | Self::Serial(_) | Self::Local(_) => false,
+            Self::Telnet(_)
+            | Self::Raw(_)
+            | Self::Serial(_)
+            | Self::Local(_)
+            | Self::SystemSsh(_) => false,
         }
     }
 
@@ -136,8 +186,224 @@ impl SessionTarget {
         match self {
             Self::Ssh(_) => Transport::Ssh,
             Self::Telnet(_) => Transport::Telnet,
+            Self::Raw(_) => Transport::Raw,
             Self::Serial(_) => Transport::Serial,
-            Self::Local(_) => Transport::Local,
+            // A program on this computer, as a local shell is.
+            Self::Local(_) | Self::SystemSsh(_) => Transport::Local,
+        }
+    }
+
+    /// The logins it holds, overwritten in memory where they are: every
+    /// password and key passphrase, the jump hosts' too.
+    pub(crate) fn wipe(&mut self) {
+        for auth in self.logins() {
+            auth.wipe();
+        }
+        if let Some(login) = self.proxy_login() {
+            login.wipe();
+        }
+    }
+
+    /// The logins it holds dropped (#96): wiped, a password replaced by
+    /// asking for it while connecting (the username kept), a key's
+    /// passphrase by none (asked if the key needs one), a proxy's
+    /// password by none (the proxy is then not connected through).
+    pub(crate) fn forget_secrets(&mut self) {
+        for auth in self.logins() {
+            auth.forget_secret();
+        }
+        if let Some(login) = self.proxy_login() {
+            login.forget();
+        }
+    }
+
+    /// Whether it holds a password or a key passphrase, or a proxy's
+    /// password.
+    fn holds_secret(&mut self) -> bool {
+        self.proxy_login()
+            .is_some_and(|login| login.holds_password())
+            || self.logins().into_iter().any(|auth| {
+                matches!(
+                    auth,
+                    SshAuth::Password(_)
+                        | SshAuth::PrivateKey {
+                            passphrase: Some(_),
+                            ..
+                        }
+                )
+            })
+    }
+
+    /// The proxy its first hop goes through (#127), as it connects: what
+    /// the session header shows.
+    pub fn proxy(&self) -> Option<&Proxy> {
+        match self {
+            Self::Ssh(target) => target.proxy.as_ref(),
+            Self::Telnet(target) | Self::Raw(target) => target.proxy.as_ref(),
+            Self::SystemSsh(target) => target
+                .host
+                .jumps
+                .as_ref()
+                .and_then(|jumps| jumps.proxy.as_ref()),
+            Self::Serial(_) | Self::Local(_) => None,
+        }
+    }
+
+    /// The login of the proxy its first hop goes through, if it has one.
+    fn proxy_login(&mut self) -> Option<&mut ProxyLogin> {
+        let proxy = match self {
+            Self::Ssh(target) => target.proxy.as_mut(),
+            Self::Telnet(target) | Self::Raw(target) => target.proxy.as_mut(),
+            Self::SystemSsh(target) => target.proxy_mut(),
+            Self::Serial(_) | Self::Local(_) => None,
+        };
+        proxy.and_then(Proxy::login_mut)
+    }
+
+    /// The proxy command its first hop goes through, if it goes through
+    /// one (#127).
+    fn proxy_command_mut(&mut self) -> Option<&mut ProxyCommand> {
+        let proxy = match self {
+            Self::Ssh(target) => target.proxy.as_mut(),
+            Self::Telnet(target) | Self::Raw(target) => target.proxy.as_mut(),
+            Self::SystemSsh(target) => target.proxy_mut(),
+            Self::Serial(_) | Self::Local(_) => None,
+        };
+        proxy.and_then(Proxy::command_mut)
+    }
+
+    fn anti_idle_text_mut(&mut self) -> Option<&mut AntiIdleText> {
+        let anti_idle = match self {
+            Self::Ssh(target) => target.anti_idle.as_mut(),
+            Self::Telnet(target) | Self::Raw(target) => target.anti_idle.as_mut(),
+            Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => None,
+        };
+        anti_idle.and_then(|anti_idle| anti_idle.send.as_mut())
+    }
+
+    /// Whether it holds a stored login a lock of the vault must stop
+    /// (#355): a password, a passphrase, a proxy's password, or a key read
+    /// from a credential profile ([`KeyOwner`]).
+    fn holds_stored_login(&mut self) -> bool {
+        self.holds_secret()
+            || self
+                .logins()
+                .into_iter()
+                .any(|auth| matches!(auth, SshAuth::PrivateKey { owner: Some(_), .. }))
+    }
+
+    fn logins(&mut self) -> Vec<&mut SshAuth> {
+        let (auth, jumps) = match self {
+            Self::Ssh(target) => (Some(&mut target.auth), &mut target.jump_hosts),
+            Self::Telnet(target) | Self::Raw(target) => (None, &mut target.jump_hosts),
+            Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => return Vec::new(),
+        };
+        auth.into_iter()
+            .chain(jumps.iter_mut().map(|jump| &mut jump.auth))
+            .collect()
+    }
+}
+
+impl SshTarget {
+    /// [`SessionTarget::holds_stored_login`] of this target (#355).
+    pub(crate) fn holds_stored_login(&self) -> bool {
+        let stored = |auth: &SshAuth| {
+            matches!(
+                auth,
+                SshAuth::Password(_)
+                    | SshAuth::PrivateKey {
+                        passphrase: Some(_),
+                        ..
+                    }
+                    | SshAuth::PrivateKey { owner: Some(_), .. }
+            )
+        };
+        stored(&self.auth)
+            || self.jump_hosts.iter().any(|jump| stored(&jump.auth))
+            || self
+                .proxy
+                .as_ref()
+                .and_then(Proxy::login)
+                .is_some_and(ProxyLogin::holds_password)
+    }
+
+    /// Its passwords and key passphrases (the jump hosts' too) overwritten
+    /// in memory, where they are (#96).
+    pub(crate) fn wipe(&mut self) {
+        self.auth.wipe();
+        for jump in &mut self.jump_hosts {
+            jump.auth.wipe();
+        }
+        if let Some(login) = self.proxy.as_mut().and_then(Proxy::login_mut) {
+            login.wipe();
+        }
+    }
+}
+
+impl TelnetTarget {
+    /// Its jump hosts' passwords and key passphrases dropped, wiped
+    /// (#96), as [`SessionTarget::forget_secrets`] does.
+    pub(crate) fn forget_secrets(&mut self) {
+        for jump in &mut self.jump_hosts {
+            jump.auth.forget_secret();
+        }
+        if let Some(login) = self.proxy.as_mut().and_then(Proxy::login_mut) {
+            login.forget();
+        }
+    }
+
+    /// Whether a jump host holds a password or a key passphrase, or the
+    /// proxy a password.
+    pub(crate) fn holds_secret(&self) -> bool {
+        let proxy = self
+            .proxy
+            .as_ref()
+            .and_then(Proxy::login)
+            .is_some_and(ProxyLogin::holds_password);
+        proxy
+            || self.jump_hosts.iter().any(|jump| {
+                matches!(
+                    jump.auth,
+                    SshAuth::Password(_)
+                        | SshAuth::PrivateKey {
+                            passphrase: Some(_),
+                            ..
+                        }
+                )
+            })
+    }
+}
+
+impl Drop for SshAuth {
+    /// Every copy of a login (a target's, a jump host's, a reconnect's) is
+    /// overwritten in memory when dropped, not only let go (#355).
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+impl SshAuth {
+    /// Its secret overwritten in memory, where it is.
+    fn wipe(&mut self) {
+        use zeroize::Zeroize;
+        match self {
+            Self::Password(password) => password.zeroize(),
+            Self::PrivateKey {
+                passphrase: Some(passphrase),
+                ..
+            } => passphrase.zeroize(),
+            _ => {}
+        }
+    }
+
+    /// Its secret wiped and dropped: a password becomes asking for it, a
+    /// passphrase none.
+    fn forget_secret(&mut self) {
+        self.wipe();
+        match self {
+            Self::Password(_) => *self = Self::Prompt,
+            Self::PrivateKey { passphrase, .. } => *passphrase = None,
+            _ => {}
         }
     }
 }
@@ -148,6 +414,8 @@ impl SessionTarget {
 pub enum Transport {
     Ssh,
     Telnet,
+    /// A raw TCP connection (#133).
+    Raw,
     Serial,
     /// A shell on this computer (#22), not a device.
     Local,
@@ -211,10 +479,15 @@ pub struct SshTarget {
     pub anti_idle: Option<AntiIdle>,
     /// The terminal type announced in the pty request.
     pub terminal_type: TerminalType,
+    /// The SOCKS5 or HTTP proxy the first hop's TCP connection goes
+    /// through (#127): to the first jump host if there are any, else to
+    /// the target. `None`: connected directly.
+    pub proxy: Option<Proxy>,
 }
 
-/// A telnet server. Telnet has no login of its own: the device asks for
-/// one in its output, and the user answers in the terminal.
+/// A telnet server (or, in [`SessionTarget::Raw`], a raw TCP port).
+/// Telnet has no login of its own: the device asks for one in its output,
+/// and the user answers in the terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TelnetTarget {
     pub host: String,
@@ -231,6 +504,36 @@ pub struct TelnetTarget {
     pub jump_hosts: Vec<JumpHost>,
     /// The terminal type answered to the device's request (RFC 1091).
     pub terminal_type: TerminalType,
+    /// What Enter sends and whether typed input is echoed (#133).
+    pub line: LineOptions,
+    /// Telnet over TLS (#133): `None` is plain telnet. A raw session
+    /// ([`SessionTarget::Raw`]) never uses it.
+    pub tls: Option<TelnetTls>,
+    /// The proxy the first hop's TCP connection goes through (#127), as
+    /// [`SshTarget::proxy`].
+    pub proxy: Option<Proxy>,
+}
+
+/// How a telnet session over TLS checks the device's certificate (#133):
+/// see the `tls` module. TLS 1.2 or newer, the host name checked.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TelnetTls {
+    /// A file of the certificate authorities (PEM, or one DER certificate)
+    /// to check the device's certificate against, instead of the system's;
+    /// then nothing else is trusted for it and the user is never asked.
+    /// `None`: the system's trusted authorities, and a certificate the
+    /// user trusted for the host and port.
+    pub ca_file: Option<PathBuf>,
+}
+
+/// The port telnet over TLS uses when nothing sets one (`telnets`).
+pub const DEFAULT_TELNET_TLS_PORT: u16 = 992;
+
+/// The line options of a telnet or raw session (#133).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LineOptions {
+    pub enter_sends: crate::workspace::EnterSends,
+    pub local_echo: crate::workspace::LocalEcho,
 }
 
 /// An SSH host a session tunnels through, with its own login. Its host
@@ -360,6 +663,12 @@ pub enum SessionEvent {
     /// Nothing is sent to the device until
     /// [`SessionManager::decide_agent_forwarding`] (or closing) decides.
     AgentForwarding(AgentForwardingQuestion),
+    /// Before connecting, a session to a workspace host with a remote port
+    /// forward (`R`, #126) asks whether to open it, once per forward,
+    /// unless the user has approved it for this host or answered for this
+    /// session already. Nothing is sent to the device until
+    /// [`SessionManager::decide_remote_forward`] (or closing) decides.
+    RemoteForward(RemoteForwardQuestion),
     /// The algorithms each connection of the session agreed on, in connect
     /// order (jump hosts first, the device last). Sent once, just before
     /// [`SessionState::Connected`]; a session using any of the outdated
@@ -378,12 +687,37 @@ pub enum SessionEvent {
     /// connection through one that failed), and empty when the connection
     /// ends. [`SessionManager::forwards`] gives the same list.
     Forwards(Vec<ForwardStatus>),
-    /// How the XMODEM or YMODEM transfer started with
+    /// How the XMODEM, YMODEM or ZMODEM transfer started with
     /// [`SessionManager::start_transfer`] stands: sent as it starts, as
     /// blocks go through, and once when it ends (its state then says how).
     /// While it runs, the device's output goes to the transfer, not to
     /// [`SessionEvent::Output`].
     Transfer(TransferStatus),
+    /// The device started ZMODEM's `sz` (the app would
+    /// [`TransferDirection::Receive`]) or `rz` (it would
+    /// [`TransferDirection::Send`]) on a serial or SSH session with no
+    /// transfer running: its whole announcement, with a right CRC, came in
+    /// the output (#135). Only an offer: nothing happens until the user
+    /// starts the transfer ([`SessionManager::start_transfer`]) or turns
+    /// it down ([`SessionManager::refuse_zmodem`]). No other offer follows
+    /// within 30 seconds of it or of a refusal, as the device's program
+    /// repeats itself.
+    ZmodemOffer(TransferDirection),
+    /// The open [`SessionEvent::ZmodemOffer`] closed by itself: the
+    /// device's program is over (it printed text again, such as its
+    /// prompt) or it went quiet for 15 seconds. Refusing it would send
+    /// nothing now; the window drops it.
+    ZmodemOfferClosed,
+    /// A telnet or serial session answered a login question of the device
+    /// from the host's credential profile (#131): sent after each answer,
+    /// saying which questions were answered so far. Never the secret.
+    LoginAnswered(LoginAnswered),
+    /// While connecting, what the session waits for before it can go on,
+    /// in plain words ("asking ssh which algorithms it supports", #413),
+    /// and `None` once that wait is over. It stands until then, or until
+    /// the next [`SessionEvent::State`]. Closing the session stops the
+    /// wait.
+    Waiting(Option<String>),
 }
 
 /// Names one question a session or file connection asks its owner (a
@@ -490,6 +824,48 @@ pub struct HostKeyQuestion {
     /// it presented one: the question is then about the key inside it, as
     /// OpenSSH falls back to it.
     pub certificate: Option<Box<str>>,
+    /// The host was at another address when its stored profile last logged
+    /// in on this computer (#93): "r1 was 10.0.0.1 and is now 203.0.113.9".
+    pub moved: Option<Box<str>>,
+    /// The host is trusted only through certificate authorities, and the
+    /// device presented a plain key, or a certificate none of them vouches
+    /// for, instead of one they signed (the system ssh tab, #129).
+    pub unvouched: bool,
+    /// Why the key cannot be remembered for this host, if it cannot
+    /// ([`crate::known_hosts::not_rememberable`]): only "Trust once" is
+    /// offered, and [`HostKeyDecision::TrustAndRemember`] fails the
+    /// connection.
+    #[serde(rename = "cannotRemember")]
+    pub cannot_remember: Option<Box<str>>,
+    /// The question is about the CA file a workspace names for a telnet
+    /// session over TLS (#133), not a key: its path and the authorities in
+    /// it. The key is then the file (algorithm `TLS CA file`, the SHA-256
+    /// of its contents). [`HostKeyDecision::TrustAndRemember`] approves the
+    /// file with these contents in `approvals.json`.
+    #[serde(rename = "caFile")]
+    pub ca_file: Option<Box<CaFileQuestion>>,
+    /// The question is about a telnet session's TLS certificate (#133),
+    /// not an SSH host key: why no trusted authority vouches for it. The
+    /// key is then the certificate (algorithm `TLS certificate`) and its
+    /// SHA-256 fingerprint; [`HostKeyDecision::TrustAndRemember`] keeps it
+    /// in the trusted certificates. Never about a changed one: that is
+    /// refused ([`OpenError::CertificateChanged`]).
+    pub tls: Option<Box<str>>,
+    /// The question is about a proxy command the workspace names (#127),
+    /// not a key: the program and its arguments, before anything runs. The
+    /// key is then the command (algorithm `proxy command`, the program's
+    /// full path); see [`ProxyCommandQuestion`] for the answers.
+    #[serde(rename = "proxyCommand")]
+    pub proxy_command: Option<Box<ProxyCommandQuestion>>,
+    /// The question is about the anti-idle text a host's settings name
+    /// (#340), not a key, before the session first types it. The key is
+    /// then the text (algorithm `anti-idle text`, its SHA-256).
+    /// [`HostKeyDecision::TrustAndRemember`] approves the text on this
+    /// computer, `TrustOnce` sends it in this tab, and `Cancel` connects
+    /// without it (what anti-idle sends without a text). Never cancels the
+    /// connection.
+    #[serde(rename = "antiIdle")]
+    pub anti_idle: Option<Box<AntiIdleQuestion>>,
 }
 
 impl HostKeyQuestion {
@@ -497,6 +873,25 @@ impl HostKeyQuestion {
     pub fn changed(&self) -> bool {
         !self.stored.is_empty()
     }
+}
+
+/// A CA file a workspace names for telnet over TLS, as the user is asked
+/// about it (#133).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CaFileQuestion {
+    /// Its full path.
+    pub path: String,
+    /// The authorities it holds, in file order.
+    pub authorities: Vec<CaAuthority>,
+}
+
+/// A certificate authority of a CA file (#133).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CaAuthority {
+    /// Its subject, such as `CN=Lab CA, O=Example`.
+    pub subject: String,
+    /// The SHA-256 fingerprint of its certificate.
+    pub fingerprint: String,
 }
 
 /// The user's answer to a [`HostKeyQuestion`].
@@ -529,6 +924,123 @@ pub struct LoginPrompt {
     /// once, `"session"` remember it until the app closes, `"profile"`
     /// save it in the profile).
     pub passphrase: Option<PassphraseAsk>,
+    /// Set when a server wrote these questions (a keyboard-interactive
+    /// request, #345): who asks, as the app names it. `name`,
+    /// `instructions` and the question texts are then the server's words
+    /// ([`device_text`] tidied), never to be shown as the app's. `None` for
+    /// the app's own questions (a key's passphrase, the login it asks for).
+    pub device: Option<AskingDevice>,
+    /// Where the answers go when they leave this computer (#345): the
+    /// server being logged in to, for its own questions and for the login
+    /// the app asks for it alike. `None` for a key's passphrase, which
+    /// never leaves.
+    #[serde(rename = "sentTo")]
+    pub sent_to: Option<AskingDevice>,
+}
+
+/// The server that wrote a login question (#345), named by the app: never
+/// by anything the server sent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskingDevice {
+    /// The host connected to, as the target names it.
+    pub host: String,
+    /// The jump host's name, when a jump host on the way asks rather than
+    /// the device.
+    pub jump_host: Option<String>,
+}
+
+/// The longest name a server's login question is shown with, in characters
+/// ([`device_text`]).
+pub const MAX_DEVICE_NAME: usize = 80;
+/// The longest instructions a server's login question is shown with.
+pub const MAX_DEVICE_INSTRUCTIONS: usize = 600;
+/// The longest text of one of a server's login questions.
+pub const MAX_DEVICE_QUESTION: usize = 120;
+
+/// The most lines a server's instructions are shown with ([`device_text`]):
+/// the card's first line, naming the host, stays in view above them.
+pub const MAX_DEVICE_LINES: usize = 8;
+/// The most questions a server may ask in one keyboard-interactive round
+/// (#345); a round with more fails the login, saying so.
+pub const MAX_DEVICE_QUESTIONS: usize = 16;
+/// The most combining marks kept on one character of a server's words: a
+/// run of them draws over the lines around it.
+const MAX_COMBINING_MARKS: usize = 2;
+
+/// `text` a server sent, as the user is shown it beside the app's own words
+/// (#345): every control character dropped (line ends kept as `\n` when
+/// `lines`, made blanks otherwise), and so is each character that shows as
+/// nothing or reorders the text around it ([`crate::platform::invisible`])
+/// and each combining mark past [`MAX_COMBINING_MARKS`] on one character.
+/// With `lines`, runs of blank lines become one, blank lines at either end
+/// go, and only [`MAX_DEVICE_LINES`] lines are kept. Then cut to `max`
+/// characters. A cut ends in an ellipsis. Blanks at either end of the
+/// text are kept: the interface trims what it shows.
+pub fn device_text(text: &str, max: usize, lines: bool) -> String {
+    let mut kept = String::with_capacity(text.len().min(max * 4));
+    let mut chars = text.chars().peekable();
+    let mut marks = 0;
+    while let Some(c) = chars.next() {
+        if combining_mark(c) {
+            marks += 1;
+            if marks <= MAX_COMBINING_MARKS {
+                kept.push(c);
+            }
+            continue;
+        }
+        marks = 0;
+        match c {
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' | '\n' if lines => kept.push('\n'),
+            '\r' | '\n' | '\t' => kept.push(' '),
+            c if c.is_control() || crate::platform::invisible(c) => {}
+            c => kept.push(c),
+        }
+    }
+    let mut cut_lines = false;
+    if lines {
+        let mut shown: Vec<&str> = Vec::new();
+        for line in kept.split('\n') {
+            let blank = line.trim().is_empty();
+            if blank && shown.last().is_none_or(|last| last.trim().is_empty()) {
+                continue;
+            }
+            shown.push(if blank { "" } else { line });
+        }
+        while shown.last().is_some_and(|last| last.is_empty()) {
+            shown.pop();
+        }
+        if shown.len() > MAX_DEVICE_LINES {
+            shown.truncate(MAX_DEVICE_LINES);
+            while shown.last().is_some_and(|last| last.is_empty()) {
+                shown.pop();
+            }
+            cut_lines = true;
+        }
+        kept = shown.join("\n");
+    }
+    if kept.chars().count() <= max && !cut_lines {
+        return kept;
+    }
+    let mut cut: String = kept.chars().take(max.saturating_sub(1)).collect();
+    cut.truncate(cut.trim_end().len());
+    cut.push('\u{2026}');
+    cut
+}
+
+/// Whether `c` is a combining mark of the blocks that hold only them (the
+/// ones a run of marks to draw over other lines is made of).
+fn combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
 }
 
 /// The passphrase of an encrypted private key being asked for (#121).
@@ -662,6 +1174,32 @@ pub enum OpenError {
          of the connection"
     )]
     HostKeySignature,
+    /// The user did not trust the TLS certificate of a telnet session's
+    /// device (#133).
+    #[error("the device's TLS certificate was not trusted")]
+    CertificateNotTrusted,
+    /// The user did not approve the CA file the workspace names for the
+    /// host (#133).
+    #[error("the workspace's TLS CA file was not approved")]
+    CaFileNotApproved,
+    /// The device's TLS certificate is not the one the user trusted for
+    /// this host and port, and no trusted authority vouches for the new
+    /// one (#133): refused, never asked about.
+    #[error(
+        "the device's TLS certificate has changed since it was trusted ({presented} now, \
+         {stored} before); the connection was refused"
+    )]
+    CertificateChanged {
+        host: String,
+        port: u16,
+        stored: String,
+        presented: String,
+    },
+    /// Telnet over TLS could not be set up (#133): the device's
+    /// certificate is not valid, a CA file cannot be read, the device
+    /// offers no TLS 1.2 or newer, or the handshake failed.
+    #[error("TLS: {0}")]
+    Tls(String),
     /// The trusted host keys could not be read, or the key could not be
     /// saved.
     #[error("{0}")]
@@ -694,6 +1232,18 @@ pub enum OpenError {
         name: String,
         error: Box<OpenError>,
     },
+    /// The proxy the first hop goes through failed (#127): `proxy` as its
+    /// setting writes it (never with a login), `failure` how.
+    #[error("the proxy {proxy} {failure}")]
+    Proxy {
+        proxy: String,
+        failure: ProxyFailure,
+    },
+    /// The vault was locked while the session waited for the user (a
+    /// host-key or passphrase card, a login question) with a stored login
+    /// to send afterwards (#355): it ends instead, and sends nothing.
+    #[error("the vault was locked while the login waited for you: unlock it and connect again")]
+    VaultLocked,
 }
 
 /// The step of opening a session at which the device (or the jump host
@@ -740,6 +1290,18 @@ pub enum ConnectStage {
     /// request for the subsystem `name` (`sftp`).
     #[error("logged in, but the request for the {name} subsystem got no answer")]
     Subsystem { name: String },
+    /// Connected over TCP, but the TLS handshake of telnet over TLS did
+    /// not finish (#133).
+    #[error("connected, but the TLS handshake did not finish")]
+    Tls,
+    /// The proxy did not connect onwards to `host` on `port` (#127): it
+    /// was not reached, or did not answer its handshake.
+    #[error("no connection to {host} port {port} through the proxy {proxy}")]
+    Proxy {
+        proxy: String,
+        host: String,
+        port: u16,
+    },
 }
 
 /// Why logging in with an SSH agent did not work.
@@ -824,6 +1386,13 @@ impl OpenError {
                 it offers SHA-2) is refused the same way, with Legacy crypto on or off, as \
                 OpenSSH refuses it, and needs updating."
                 .into(),
+            Self::CertificateChanged { host, port, .. } => format!(
+                "If the device was given a new certificate, check its fingerprint with the \
+                 device, remove the line for {} from the trusted certificates file ({} in the \
+                 app's data folder), then connect again and trust it.",
+                crate::known_hosts::certificate_entry_name(host, *port),
+                crate::known_hosts::CERTIFICATES_FILE_NAME,
+            ),
             Self::JumpHost { name, error } => {
                 return error.advice().map(|advice| {
                     let mut chars = advice.chars();
@@ -868,6 +1437,15 @@ impl ConnectStage {
                 login but went no further: it may be busy, or out of sessions for this user. Try \
                 again, or a longer Connect timeout."
                 .into(),
+            Self::Tls => "Check the Port setting: what answers there may not speak TLS (a plain \
+                telnet port, say), or the device is slow to compute the handshake: try a longer \
+                Connect timeout."
+                .into(),
+            Self::Proxy { proxy, .. } => format!(
+                "Check the Proxy setting ({proxy}), that the proxy is up and reachable from \
+                 this computer, and that it can reach the device; a slow one may need a longer \
+                 Connect timeout."
+            ),
         }
     }
 }
@@ -890,9 +1468,13 @@ impl OpenError {
             // TACACS+) that counts each try against the account.
             Self::TimedOut { stage, .. } => matches!(
                 stage,
-                ConnectStage::Tcp { .. } | ConnectStage::Identification | ConnectStage::KeyExchange
+                ConnectStage::Tcp { .. }
+                    | ConnectStage::Proxy { .. }
+                    | ConnectStage::Identification
+                    | ConnectStage::KeyExchange
             ),
             Self::JumpHost { error, .. } => error.allows_auto_reconnect(),
+            Self::Proxy { failure, .. } => failure.allows_auto_reconnect(),
             _ => false,
         }
     }
@@ -966,6 +1548,10 @@ pub enum SessionError {
     /// [`SessionManager::input_room`] before writing much.
     #[error("the device is not taking input: more than 16 MiB waits to be sent")]
     InputFull,
+    /// The vault was locked while the session's login was being worked out
+    /// (#96): the login it read then is not kept.
+    #[error("the vault was locked while the login was being worked out: connect again")]
+    VaultLocked,
 }
 
 /// How [`SessionManager::open_with`] opens a session, beyond its target.
@@ -1019,6 +1605,8 @@ pub struct ConnectedSession {
     id: SessionId,
     /// That connection's events; once it has ended, reports go nowhere.
     events: mpsc::WeakUnboundedSender<SessionEvent>,
+    /// [`SessionManager::logins_generation`] when it started connecting.
+    logins_as_of: u64,
 }
 
 impl ConnectedSession {
@@ -1029,6 +1617,18 @@ impl ConnectedSession {
 
     pub fn id(&self) -> SessionId {
         self.id
+    }
+
+    /// Whether the vault was locked since this connection started (#96):
+    /// what was given to run once connected was read before the lock.
+    pub fn vault_locked_since_connecting(&self) -> bool {
+        self.manager.logins_generation() != self.logins_as_of
+    }
+
+    /// [`SessionManager::logins_generation`] when this connection started
+    /// connecting: what is opened for it afterwards is opened as of it.
+    pub(crate) fn logins_as_of(&self) -> u64 {
+        self.logins_as_of
     }
 
     /// Tells the session's owner how its backup ended
@@ -1054,6 +1654,12 @@ struct Inner {
     /// The number the next connection of any session gets
     /// ([`SessionManager::connection`]).
     next_connection: AtomicU64,
+    /// How many times the kept logins were dropped
+    /// ([`SessionManager::forget_logins`]).
+    logins_forgotten: AtomicU64,
+    /// The same count, for the sessions waiting for the user to follow
+    /// (#355: a lock ends a wait with a stored login behind it).
+    locks: watch::Sender<u64>,
     output: OutputOptions,
     /// The host keys SSH sessions trust without asking.
     known_hosts: KnownHosts,
@@ -1061,6 +1667,10 @@ struct Inner {
     serial_ports: Arc<dyn SerialPorts>,
     /// The hosts the user always forwards the agent to.
     agent_approvals: AgentApprovals,
+    /// The remote forwards the user always opens (#126).
+    remote_approvals: RemoteForwardApprovals,
+    /// The CA files of telnet over TLS the user approved (#133).
+    approvals: crate::approvals::Approvals,
     /// Every session not discarded, open or closed.
     sessions: Mutex<HashMap<SessionId, Entry>>,
     /// Which members the multi-send line being typed has reached (#118).
@@ -1071,6 +1681,21 @@ struct Inner {
     multi_send: MultiSendSessions,
     /// The sessions snippet steps run on now (#111).
     step_runs: SessionSet,
+    /// The serial ports jobs hold (#134), by name: one job's host at a
+    /// time on each ([`SessionManager::claim_serial_port`]).
+    serial_claims: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// What else holds logins worked out for sessions to come, dropped
+    /// with the sessions' ([`SessionManager::hold_logins`], #96): the
+    /// running jobs' hosts that have not connected yet.
+    held_logins: Mutex<Vec<std::sync::Weak<dyn HeldLogins>>>,
+}
+
+/// Logins worked out for sessions not opened yet, kept outside the
+/// manager (a running job's hosts waiting for their turn), that a lock of
+/// the vault drops with the sessions' ([`SessionManager::hold_logins`]).
+pub(crate) trait HeldLogins: Send + Sync {
+    /// Wipes and drops the logins (#96: the vault was locked).
+    fn forget_logins(&self);
 }
 
 /// How long nothing typed in the multi-send group ends the line being
@@ -1106,6 +1731,15 @@ struct Entry {
     agent_answer: Arc<Mutex<Option<agent_approval::TabAnswer>>>,
     /// Whether this connection forwards the agent, once settled.
     agent_live: Arc<AtomicBool>,
+    /// What the tab answered about its remote forwards, for its
+    /// reconnects (#126).
+    remote_answers: remote_approval::TabAnswers,
+    /// What the tab answered about running its proxy command, for its
+    /// reconnects (#127).
+    proxy_answers: proxy_command::TabAnswers,
+    /// What the tab answered about typing its anti-idle text, for its
+    /// reconnects (#340).
+    anti_idle_answers: anti_idle::TabAnswers,
     /// For a second channel: whether it asks the device to forward the
     /// agent on it (as its session's connection does). A duplicated
     /// terminal does; the channel a backup on login runs on does not.
@@ -1117,6 +1751,17 @@ struct Entry {
     connection: u64,
     /// What its latest connection writes in ([`SessionManager::encoding`]).
     encoding: Encoding,
+    /// A job's session on a serial port it has claimed (#134): the only
+    /// kind that may open a port a job holds.
+    job_claim: bool,
+}
+
+impl Drop for Entry {
+    /// The login kept for its reconnects is overwritten in memory, not only
+    /// let go (#96); a typed login in its origin wipes itself.
+    fn drop(&mut self) {
+        self.target.wipe();
+    }
 }
 
 /// What a duplicate keeps of the session it copies.
@@ -1137,6 +1782,74 @@ struct SessionHandle {
     forwards: Arc<forward::Forwards>,
     /// Who watches its output beside its consumer (#23).
     watchers: Arc<Watchers>,
+    /// Where notes for its log go (#153).
+    log_notes: Arc<LogNotes>,
+    /// The address this computer's connection to the device is connected
+    /// to, once connected straight to it (#352).
+    device_address: DeviceAddress,
+}
+
+/// An open session's device, as [`SessionManager::session_devices`] lists
+/// it (#352).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDevice {
+    /// The device's address or name, as the session was told it.
+    pub host: String,
+    pub reach: DeviceReach,
+}
+
+/// How this computer reaches an open session's device (#352).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DeviceReach {
+    /// Straight: this computer's connection is to `address`, as its
+    /// socket says.
+    Direct { address: std::net::IpAddr },
+    /// Through a jump host: the device's own address is not known here.
+    JumpHost,
+    /// Through a SOCKS5 or HTTP proxy, or a proxy command: the proxy
+    /// reaches the device, so its address is not known here.
+    Proxy,
+    /// Through the system's ssh client, whose own settings may route it.
+    SystemClient,
+    /// Not connected (yet, or again).
+    NotConnected,
+}
+
+/// Where a transport records the address its connection to the device is
+/// connected to: set only when that connection goes straight from this
+/// computer to the device (no jump host, proxy or proxy command), from the
+/// socket itself, never from a name looked up again (#352).
+type DeviceAddress = Arc<Mutex<Option<std::net::IpAddr>>>;
+
+/// A serial port's name as the system tells ports apart (#134): blanks
+/// around it dropped; ignoring case on Windows, where `COM3` and `com3` are
+/// the same port; exact elsewhere, where `/dev/ttyUSB0` is case sensitive.
+fn port_key(port: &str) -> String {
+    let port = port.trim();
+    if cfg!(windows) {
+        port.to_ascii_uppercase()
+    } else {
+        port.to_string()
+    }
+}
+
+/// Why a session cannot open the serial port `port` that a job holds
+/// (#134).
+fn port_held_by_job(port: &str) -> String {
+    format!("a job is running on {port}; open it again once the job has finished with it")
+}
+
+/// A job's turn on a serial port ([`SessionManager::claim_serial_port`]):
+/// the port is the job's until it is dropped.
+#[must_use = "the port is free again once the claim is dropped"]
+pub struct SerialPortClaim(#[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>);
+
+impl fmt::Debug for SerialPortClaim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SerialPortClaim")
+    }
 }
 
 /// What [`SessionManager::write_to_each`] did, per session, in the order
@@ -1189,17 +1902,33 @@ impl SessionManager {
             inner: Arc::new(Inner {
                 next_id: AtomicU64::new(0),
                 next_connection: AtomicU64::new(1),
+                logins_forgotten: AtomicU64::new(0),
+                locks: watch::channel(0).0,
                 output: options,
                 known_hosts,
                 serial_ports,
                 agent_approvals: AgentApprovals::in_memory(),
+                remote_approvals: RemoteForwardApprovals::in_memory(),
+                approvals: crate::approvals::Approvals::in_memory(),
                 sessions: Mutex::default(),
                 group_line: Mutex::default(),
                 group_line_pause: GROUP_LINE_PAUSE,
                 multi_send: MultiSendSessions::default(),
                 step_runs: SessionSet::default(),
+                serial_claims: Mutex::default(),
+                held_logins: Mutex::default(),
             }),
         }
+    }
+
+    /// The manager, with the approvals (`approvals.json`) a workspace's CA
+    /// file for telnet over TLS is checked against (#133); in memory, none
+    /// at first, unless set. Call it on a new manager, before cloning it.
+    pub fn with_approvals(mut self, approvals: crate::approvals::Approvals) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("set before the manager is shared")
+            .approvals = approvals;
+        self
     }
 
     /// This manager, keeping the hosts the user always forwards the agent
@@ -1209,6 +1938,16 @@ impl SessionManager {
         Arc::get_mut(&mut self.inner)
             .expect("agent approvals are set on a new manager")
             .agent_approvals = approvals;
+        self
+    }
+
+    /// This manager, keeping the remote forwards the user always opens in
+    /// `approvals` (by default, in memory only). Call it on a new manager,
+    /// before cloning it.
+    pub fn with_remote_forward_approvals(mut self, approvals: RemoteForwardApprovals) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("remote forward approvals are set on a new manager")
+            .remote_approvals = approvals;
         self
     }
 
@@ -1294,7 +2033,47 @@ impl SessionManager {
         size: TerminalSize,
         options: OpenOptions,
     ) -> (SessionId, SessionEvents) {
-        self.add(target, options, None, None, None, size)
+        self.add(target, options, None, None, None, size, None, false)
+            .expect("unchecked")
+    }
+
+    /// [`Self::open_with`], refused with [`SessionError::VaultLocked`]
+    /// (and `target`'s login and `options` dropped, wiped) if the kept
+    /// logins were dropped since `as_of` ([`Self::logins_generation`], read
+    /// before `target` was worked out): a lock in between leaves no
+    /// password behind (#96).
+    ///
+    /// Must be called from within a Tokio runtime.
+    pub fn open_with_as_of(
+        &self,
+        target: SessionTarget,
+        size: TerminalSize,
+        options: OpenOptions,
+        as_of: u64,
+    ) -> Result<(SessionId, SessionEvents), SessionError> {
+        self.add(target, options, None, None, None, size, Some(as_of), false)
+    }
+
+    /// [`Self::open_host`], refused as [`Self::open_with_as_of`] is.
+    ///
+    /// Must be called from within a Tokio runtime.
+    pub fn open_host_as_of(
+        &self,
+        session: HostSession,
+        size: TerminalSize,
+        options: OpenOptions,
+        as_of: u64,
+    ) -> Result<(SessionId, SessionEvents), SessionError> {
+        self.add(
+            session.target,
+            options,
+            Some(session.origin),
+            None,
+            None,
+            size,
+            Some(as_of),
+            false,
+        )
     }
 
     /// Like [`Self::open_with`], for a session to a workspace host worked
@@ -1317,6 +2096,33 @@ impl SessionManager {
             None,
             None,
             size,
+            None,
+            false,
+        )
+        .expect("unchecked")
+    }
+
+    /// [`Self::open_host`] for a job's session to a serial console whose
+    /// port the job holds ([`Self::claim_serial_port`], #134): the one
+    /// session that may open a port a job holds.
+    ///
+    /// Refused as [`Self::open_host_as_of`] is.
+    pub(crate) fn open_host_claimed_as_of(
+        &self,
+        session: HostSession,
+        size: TerminalSize,
+        options: OpenOptions,
+        as_of: u64,
+    ) -> Result<(SessionId, SessionEvents), SessionError> {
+        self.add(
+            session.target,
+            options,
+            Some(session.origin),
+            None,
+            None,
+            size,
+            Some(as_of),
+            true,
         )
     }
 
@@ -1361,11 +2167,23 @@ impl SessionManager {
             (entry.target.clone(), of)
         };
         // It carries jobs (the backup on login): never the agent.
-        Ok(self.add(target, OpenOptions::default(), None, Some(of), None, size))
+        Ok(self
+            .add(
+                target,
+                OpenOptions::default(),
+                None,
+                Some(of),
+                None,
+                size,
+                None,
+                false,
+            )
+            .expect("unchecked"))
     }
 
     /// Adds a session and starts it; `copied`: the session it duplicates,
     /// whose answer about forwarding the agent it keeps.
+    #[allow(clippy::too_many_arguments)]
     fn add(
         &self,
         target: SessionTarget,
@@ -1374,11 +2192,20 @@ impl SessionManager {
         channel_of: Option<SessionId>,
         copied: Option<Copied>,
         size: TerminalSize,
-    ) -> (SessionId, SessionEvents) {
+        as_of: Option<u64>,
+        job_claim: bool,
+    ) -> Result<(SessionId, SessionEvents), SessionError> {
+        // Under the sessions' lock, which `forget_logins` holds: no lock
+        // can come between the check and the keeping.
+        let mut sessions = self.inner.sessions();
+        if as_of.is_some_and(|as_of| as_of != self.logins_generation()) {
+            let mut target = target;
+            target.wipe();
+            return Err(SessionError::VaultLocked);
+        }
         let channel_agent = copied.is_some();
         let agent_answer = copied.and_then(|copied| copied.agent_answer);
         let id = SessionId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
-        let mut sessions = self.inner.sessions();
         let parent = channel_of.and_then(|of| {
             open_session(&sessions, of)
                 .ok()
@@ -1393,15 +2220,19 @@ impl SessionManager {
                 channel_of,
                 agent_answer: Arc::new(Mutex::new(agent_answer)),
                 agent_live: Arc::new(AtomicBool::new(false)),
+                remote_answers: remote_approval::TabAnswers::default(),
+                proxy_answers: proxy_command::TabAnswers::default(),
+                anti_idle_answers: anti_idle::TabAnswers::default(),
                 channel_agent,
                 open: None,
                 connection: 0,
                 encoding: Encoding::Utf8,
+                job_claim,
             },
         );
         let entry = sessions.get_mut(&id).expect("just added");
         let events = self.start(id, entry, size, parent);
-        (id, events)
+        Ok((id, events))
     }
 
     /// Opens a closed session again, to the same target with the same
@@ -1442,17 +2273,73 @@ impl SessionManager {
         size: TerminalSize,
         options: OpenOptions,
     ) -> Result<SessionEvents, SessionError> {
+        self.reconnect_host_checked(id, session, size, options, None)
+    }
+
+    fn reconnect_host_checked(
+        &self,
+        id: SessionId,
+        mut session: HostSession,
+        size: TerminalSize,
+        options: OpenOptions,
+        as_of: Option<u64>,
+    ) -> Result<SessionEvents, SessionError> {
+        // Under the sessions' lock, which `forget_logins` holds while it
+        // counts: no lock can come between the check and the keeping.
         let mut sessions = self.inner.sessions();
+        if as_of.is_some_and(|as_of| as_of != self.logins_generation()) {
+            session.target.wipe();
+            return Err(SessionError::VaultLocked);
+        }
         let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
         if entry.open.is_some() {
             return Err(SessionError::StillOpen);
         }
         let parent = parent_commands(&sessions, entry.channel_of);
         let entry = sessions.get_mut(&id).expect("just found");
+        entry.target.wipe();
         entry.target = session.target;
+        // The ticket the user gave when the session opened (#151) names the
+        // files of its later connections too.
+        let ticket = entry
+            .options
+            .log
+            .as_ref()
+            .and_then(|log| log.ticket().map(str::to_owned));
         entry.options = options;
+        if ticket.is_some() {
+            entry.options.log = entry
+                .options
+                .log
+                .take()
+                .map(|log| log.with_ticket(ticket.as_deref()));
+        }
         entry.origin = Some(session.origin);
         Ok(self.start(id, entry, size, parent))
+    }
+
+    /// [`Self::reconnect_host`], refused with [`SessionError::VaultLocked`]
+    /// (and `session`'s login wiped) if the kept logins were dropped since
+    /// `as_of` ([`Self::logins_generation`], read before `session` was
+    /// worked out): a lock in between leaves no password behind (#96).
+    ///
+    /// Must be called from within a Tokio runtime.
+    pub fn reconnect_host_as_of(
+        &self,
+        id: SessionId,
+        session: HostSession,
+        size: TerminalSize,
+        options: OpenOptions,
+        as_of: u64,
+    ) -> Result<SessionEvents, SessionError> {
+        self.reconnect_host_checked(id, session, size, options, Some(as_of))
+    }
+
+    /// How many times the kept logins were dropped so far
+    /// ([`Self::forget_logins`]): read it before working a login out, and
+    /// give it to [`Self::reconnect_host_as_of`].
+    pub fn logins_generation(&self) -> u64 {
+        self.inner.logins_forgotten.load(Ordering::SeqCst)
     }
 
     /// Opens a new session to the same target as the session `id` (open
@@ -1491,7 +2378,18 @@ impl SessionManager {
                 copied,
             )
         };
-        Ok(self.add(target, options, origin, channel_of, Some(copied), size))
+        Ok(self
+            .add(
+                target,
+                options,
+                origin,
+                channel_of,
+                Some(copied),
+                size,
+                None,
+                false,
+            )
+            .expect("unchecked"))
     }
 
     /// The hosts of `moves` in the workspace at `root` have new ids (#99):
@@ -1524,14 +2422,133 @@ impl SessionManager {
             .count()
     }
 
+    /// Waits until no job holds the serial port `port` (#134), then holds
+    /// it for a job until the claim is dropped: a job's hosts on one
+    /// console, and the hosts of jobs running at once, take turns on it, in
+    /// the order they asked. Terminals do not claim ports: a job that has
+    /// the claim still checks [`Self::serial_port_session`] before it
+    /// opens the port, and refuses one a terminal has open.
+    pub async fn claim_serial_port(&self, port: &str) -> SerialPortClaim {
+        let turn = self
+            .inner
+            .serial_claims
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(port_key(port))
+            .or_default()
+            .clone();
+        SerialPortClaim(turn.lock_owned().await)
+    }
+
+    /// Whether a job holds the serial port `port`, or waits for it
+    /// ([`Self::claim_serial_port`]).
+    fn serial_port_claimed(&self, port: &str) -> bool {
+        self.inner
+            .serial_claims
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&port_key(port))
+            .is_some_and(|turn| turn.try_lock().is_err())
+    }
+
+    /// The open session (not closed, not discarded) that holds the serial
+    /// port `port`, if one does (#134): a terminal's, or a job's while it
+    /// runs a host there. Port names are compared as the system does
+    /// ([`port_key`]: `COM3` is `com3` on Windows).
+    pub fn serial_port_session(&self, port: &str) -> Option<SessionId> {
+        let key = port_key(port);
+        self.inner
+            .sessions()
+            .iter()
+            .find(|(_, entry)| {
+                entry.open.is_some()
+                    && matches!(&entry.target, SessionTarget::Serial(serial) if port_key(&serial.port) == key)
+            })
+            .map(|(id, _)| *id)
+    }
+
     /// Forgets the session, closing it first if it is open: it can no
     /// longer be reconnected or duplicated, and what it held (its login
     /// included) is dropped. Nothing happens if it is unknown.
     pub fn discard(&self, id: SessionId) {
         let entry = self.inner.sessions().remove(&id);
-        if let Some(SessionHandle { commands, .. }) = entry.and_then(|entry| entry.open) {
+        if let Some(SessionHandle { commands, .. }) = entry.and_then(|mut entry| entry.open.take())
+        {
             let _ = commands.send(Command::Close);
         }
+    }
+
+    /// Drops the logins every session keeps for its reconnects and
+    /// duplicates (#96: the vault was locked), open or closed: each password
+    /// and key passphrase is wiped from memory, and the typed logins of
+    /// sessions to workspace hosts and the login answers of telnet and
+    /// serial ones (#131) too, and what each does once connected (the
+    /// backup on login, which holds the profile's login and enable
+    /// secret). Open sessions stay connected. A
+    /// later reconnect works its login out again: from the host's profile
+    /// (which needs the vault unlocked: [`ReconnectRefused::VaultLocked`]),
+    /// or by asking for the password while connecting. Returns how many
+    /// sessions held one.
+    pub fn forget_logins(&self) -> usize {
+        let mut sessions = self.inner.sessions();
+        let generation = self.inner.logins_forgotten.fetch_add(1, Ordering::SeqCst) + 1;
+        // Sessions waiting for the user with a stored login end (#355).
+        self.inner.locks.send_replace(generation);
+        let held = sessions
+            .values_mut()
+            .map(|entry| {
+                let held = entry.target.holds_secret()
+                    | entry
+                        .origin
+                        .as_mut()
+                        .is_some_and(HostOrigin::forget_typed_password)
+                    | entry
+                        .origin
+                        .as_mut()
+                        .is_some_and(HostOrigin::forget_login_answers)
+                    // What is done once connected (the backup on login)
+                    // holds the profile's login and enable secret: a
+                    // reconnect made as before backs up no more.
+                    | entry.options.when_connected.take().is_some();
+                entry.target.forget_secrets();
+                held
+            })
+            .filter(|held| *held)
+            .count();
+        drop(sessions);
+        // After the count went up, so that what is held and read after
+        // this point sees the lock ([`Self::hold_logins`]).
+        let others: Vec<_> = std::mem::take(
+            &mut *self
+                .inner
+                .held_logins
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for logins in others.iter().filter_map(std::sync::Weak::upgrade) {
+            logins.forget_logins();
+        }
+        held
+    }
+
+    /// Keeps `logins` to drop at the next [`Self::forget_logins`] (#96),
+    /// as long as it is around. Whether the logins were dropped since
+    /// `as_of` ([`Self::logins_generation`], read before they were worked
+    /// out): then the caller drops them itself, as a lock in between
+    /// missed them.
+    pub(crate) fn hold_logins(&self, logins: std::sync::Weak<dyn HeldLogins>, as_of: u64) -> bool {
+        {
+            let mut held = self
+                .inner
+                .held_logins
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            held.retain(|kept| kept.strong_count() > 0);
+            held.push(logins);
+        }
+        // Read after it is held: a lock that took the list before has
+        // counted already.
+        self.logins_generation() != as_of
     }
 
     /// Starts the transport of the session `id` described by `entry`; a
@@ -1553,6 +2570,8 @@ impl SessionManager {
         let connected = Arc::new(AtomicBool::new(false));
         let forwards = Arc::new(forward::Forwards::default());
         let watchers = Arc::new(Watchers::new());
+        let log_notes = Arc::new(LogNotes::default());
+        let device_address = DeviceAddress::default();
         entry.open = Some(SessionHandle {
             commands: command_tx,
             input: Arc::new(InputQueue::default()),
@@ -1560,6 +2579,8 @@ impl SessionManager {
             connected: connected.clone(),
             forwards: forwards.clone(),
             watchers: watchers.clone(),
+            log_notes: log_notes.clone(),
+            device_address: device_address.clone(),
         });
 
         // The task holds the manager weakly so that dropping the last manager
@@ -1567,8 +2588,28 @@ impl SessionManager {
         let manager = Arc::downgrade(&self.inner);
         let link_flow = flow.clone();
         let known_hosts = self.inner.known_hosts.clone();
+        let approvals = self.inner.approvals.clone();
         let serial_ports = self.inner.serial_ports.clone();
-        let target = entry.target.clone();
+        // A terminal (or a reconnect) never opens a port a job holds (#134).
+        let held_by_job = match &entry.target {
+            SessionTarget::Serial(serial) if !entry.job_claim => {
+                self.serial_port_claimed(&serial.port)
+            }
+            _ => false,
+        };
+        let mut target = entry.target.clone();
+        // A proxy command runs once approved in this computer's approvals,
+        // or as the tab answered: kept across its reconnects (#127).
+        if let Some(command) = target.proxy_command_mut() {
+            command.approvals = approvals.clone();
+            command.answers = entry.proxy_answers.clone();
+        }
+        // An anti-idle text is typed once approved in this computer's
+        // approvals, or as the tab answered (#340).
+        if let Some(text) = target.anti_idle_text_mut() {
+            text.approvals = approvals.clone();
+            text.answers = entry.anti_idle_answers.clone();
+        }
         let log = entry.options.log.clone();
         let log_details = log
             .as_ref()
@@ -1582,11 +2623,33 @@ impl SessionManager {
             entry.options.encoding
         };
         entry.encoding = encoding;
-        let forward_options = if channel {
+        let mut forward_options = if channel {
             Vec::new()
         } else {
             entry.options.forwards.clone()
         };
+        // A remote forward lets the device reach this computer: one from a
+        // workspace host is requested only once the user approves it (on
+        // connecting, each in turn); a session opened by its target alone
+        // requests none (#126).
+        let mut remote_gates = Vec::new();
+        match (&entry.target, &entry.origin) {
+            (SessionTarget::Ssh(ssh), Some(origin)) => {
+                for forward in forward_options.iter().filter(|f| f.is_remote()) {
+                    remote_gates.push(remote_approval::Gate {
+                        workspace: origin.workspace_identity(),
+                        host: origin.host().to_string(),
+                        name: origin.name().to_owned(),
+                        address: ssh.host.clone(),
+                        port: ssh.port,
+                        forward: forward.clone(),
+                        approvals: self.inner.remote_approvals.clone(),
+                        answers: entry.remote_answers.clone(),
+                    });
+                }
+            }
+            _ => forward_options.retain(|f| !f.is_remote()),
+        }
         // A session to a workspace host whose settings ask to forward the
         // agent settles it with the user before connecting; one opened by
         // its target alone forwards only if its options say so in so many
@@ -1605,6 +2668,7 @@ impl SessionManager {
                         port: ssh.port,
                     },
                     question: AgentForwardingQuestion {
+                        id: QuestionId::default(),
                         name: origin.name().to_owned(),
                         host: ssh.host.clone(),
                         port: ssh.port,
@@ -1617,6 +2681,23 @@ impl SessionManager {
         };
         let multi_send = self.inner.multi_send.clone();
         let step_runs = self.inner.step_runs.clone();
+        let moves: Arc<[crate::credentials::AddressChange]> = entry
+            .origin
+            .as_ref()
+            .map(|origin| origin.address_moves().into())
+            .unwrap_or_else(|| Arc::from([]));
+        let login_answers = match &entry.target {
+            SessionTarget::Telnet(_) | SessionTarget::Serial(_) => entry
+                .origin
+                .as_ref()
+                .and_then(|origin| origin.login_answers().cloned()),
+            _ => None,
+        };
+        let logins_as_of = self.logins_generation();
+        // A connection that would send a stored login once the user has
+        // answered a card ends if the vault locks meanwhile (#355).
+        let lock_gate = (entry.target.holds_stored_login() || login_answers.is_some())
+            .then(|| LockGate::new(self.inner.locks.subscribe(), logins_as_of));
         let when_connected = entry.options.when_connected.clone().map(|hook| {
             let manager = manager.clone();
             Box::new(move |events: &mpsc::UnboundedSender<SessionEvent>| {
@@ -1625,6 +2706,7 @@ impl SessionManager {
                         manager: SessionManager { inner },
                         id,
                         events: events.downgrade(),
+                        logins_as_of,
                     });
                 }
             }) as OnConnected
@@ -1638,18 +2720,25 @@ impl SessionManager {
                 log,
                 log_details,
                 logger: None,
+                log_notes,
                 connected,
+                device_address,
                 watchers,
                 when_connected,
                 login_banner,
                 encoding,
                 forward_options,
                 forwards,
+                remote_targets: Vec::new(),
                 id,
                 multi_send,
                 step_runs,
+                moves,
+                login_answers,
+                lock_gate,
             };
             link.state(SessionState::Connecting);
+            let raw = matches!(target, SessionTarget::Raw(_));
             let reason = match target {
                 SessionTarget::Ssh(_) if channel => {
                     ssh::run_channel(parent, channel_agent, &mut link).await
@@ -1664,11 +2753,59 @@ impl SessionManager {
                         target.agent_forwarding &= forward_unasked;
                     }
                     agent_live.store(target.agent_forwarding, Ordering::Release);
+                    for gate in remote_gates {
+                        let name = gate.forward.name.clone();
+                        let Some(settled) = gate.settle(&mut link, target.connect_timeout).await
+                        else {
+                            break 'ssh CloseReason::ClosedLocally;
+                        };
+                        match settled {
+                            remote_approval::Settled::Open(at) => {
+                                link.remote_targets.push((name, Ok(at)));
+                            }
+                            remote_approval::Settled::Unresolved(reason) => {
+                                link.remote_targets.push((name, Err(reason)));
+                            }
+                            remote_approval::Settled::Denied => {
+                                link.forward_options.retain(|f| f.name != name);
+                            }
+                        }
+                    }
+                    let (host, port) = (target.host.clone(), target.port);
+                    if !link
+                        .settle_anti_idle(&mut target.anti_idle, &host, port)
+                        .await
+                    {
+                        break 'ssh CloseReason::ClosedLocally;
+                    }
                     ssh::run(target, known_hosts, &mut link).await
                 }
-                SessionTarget::Telnet(target) => telnet::run(target, known_hosts, &mut link).await,
+                SessionTarget::Telnet(mut target) | SessionTarget::Raw(mut target) => 'telnet: {
+                    let (host, port) = (target.host.clone(), target.port);
+                    if !link
+                        .settle_anti_idle(&mut target.anti_idle, &host, port)
+                        .await
+                    {
+                        break 'telnet CloseReason::ClosedLocally;
+                    }
+                    telnet::run(target, raw, known_hosts, approvals, &mut link).await
+                }
+                SessionTarget::Serial(target) if held_by_job => {
+                    CloseReason::Failed(OpenError::SerialPort {
+                        reason: port_held_by_job(target.port.trim()),
+                        port: target.port.trim().to_string(),
+                    })
+                }
                 SessionTarget::Serial(target) => serial::run(target, serial_ports, &mut link).await,
                 SessionTarget::Local(target) => local::run(target, &mut link).await,
+                SessionTarget::SystemSsh(target) => {
+                    system_ssh::run(target, known_hosts, &mut link).await
+                }
+            };
+            let reason = if link.lock_gate.as_ref().is_some_and(LockGate::was_hit) {
+                CloseReason::Failed(OpenError::VaultLocked)
+            } else {
+                reason
             };
             // Mark the session closed before announcing it, so that nobody
             // who has seen `Closed` can still reach it, and anybody can
@@ -1768,6 +2905,31 @@ impl SessionManager {
         async move {
             queue?.room().await;
             Ok(())
+        }
+    }
+
+    /// Resolves once the input written to the session `id` before this
+    /// call has been handed on to the device (to its transport's writer:
+    /// the SSH channel's window, the telnet socket, the serial port), or
+    /// dropped because the connection ended (#353). A paste waits for this
+    /// after each line, so that its lines not yet sent stay with the paste,
+    /// where a stop drops them, rather than in the session's queue. An
+    /// unknown or closed session resolves at once.
+    pub fn input_handed_on(
+        &self,
+        id: SessionId,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let queue = {
+            let sessions = self.inner.sessions();
+            open_session(&sessions, id)
+                .ok()
+                .map(|session| session.input.clone())
+        };
+        let taken = queue.as_ref().map(|queue| queue.taken());
+        async move {
+            if let (Some(queue), Some(taken)) = (queue, taken) {
+                queue.handed_on(taken).await;
+            }
         }
     }
 
@@ -1919,6 +3081,23 @@ impl SessionManager {
         Ok(session.watchers.watch())
     }
 
+    /// Writes `text` as a line of its own into the log of the session
+    /// `id`, after what the device had shown (#153): "--- paste of 12 lines
+    /// confirmed ---". `false` when it is not written: no such session, it
+    /// is not logged, its `log_actions` setting is off, or the log is not
+    /// started or gave up. Never part of the output the terminal or the
+    /// watchers get.
+    pub fn log_note(&self, id: SessionId, text: &str) -> bool {
+        let notes = {
+            let sessions = self.inner.sessions();
+            match open_session(&sessions, id) {
+                Ok(session) => session.log_notes.clone(),
+                Err(_) => return false,
+            }
+        };
+        notes.note(text)
+    }
+
     /// The number of the session `id`'s latest connection: another after
     /// each reconnect, never one an earlier connection had. `None`: no such
     /// session.
@@ -1968,13 +3147,75 @@ impl SessionManager {
         self.send(id, Command::Answer(Reply::to(prompt, answers)))
     }
 
-    /// Answers the last [`SessionEvent::AgentForwarding`] question.
+    /// Answers the [`SessionEvent::AgentForwarding`] question waiting,
+    /// whichever it is: for a program answering what it was just asked. A
+    /// person's answers go through [`Self::decide_agent_forwarding_question`].
     pub fn decide_agent_forwarding(
         &self,
         id: SessionId,
         decision: AgentForwardingDecision,
     ) -> Result<(), SessionError> {
-        self.send(id, Command::AgentForwarding(decision))
+        self.send(id, Command::AgentForwarding(Reply::current(decision)))
+    }
+
+    /// Answers the agent forwarding question `question`
+    /// ([`AgentForwardingQuestion::id`]) only: if another question waits by
+    /// the time it arrives, or none, the answer is dropped and the question
+    /// waiting stays asked (#350).
+    pub fn decide_agent_forwarding_question(
+        &self,
+        id: SessionId,
+        question: QuestionId,
+        decision: AgentForwardingDecision,
+    ) -> Result<(), SessionError> {
+        self.send(id, Command::AgentForwarding(Reply::to(question, decision)))
+    }
+
+    /// Answers the [`SessionEvent::RemoteForward`] question waiting,
+    /// whichever it is: for a program answering what it was just asked
+    /// (a job, refusing). A person's answers go through
+    /// [`Self::decide_remote_forward_question`].
+    pub fn decide_remote_forward(
+        &self,
+        id: SessionId,
+        decision: RemoteForwardDecision,
+    ) -> Result<(), SessionError> {
+        self.send(
+            id,
+            Command::RemoteForward(RemoteAnswer {
+                shown: None,
+                reply: Reply::current(decision),
+            }),
+        )
+    }
+
+    /// Answers the remote forward question `question`
+    /// ([`RemoteForwardQuestion::id`]) only, which showed the forward
+    /// `spec` ([`RemoteForwardQuestion::spec`]): if another question waits
+    /// by the time it arrives, or none, or the one waiting showed another
+    /// forward, the answer is dropped and the question waiting stays asked
+    /// (#350: the second click of a double-click, landing on the next
+    /// forward's question, approves nothing it did not name).
+    pub fn decide_remote_forward_question(
+        &self,
+        id: SessionId,
+        question: QuestionId,
+        spec: &str,
+        decision: RemoteForwardDecision,
+    ) -> Result<(), SessionError> {
+        self.send(
+            id,
+            Command::RemoteForward(RemoteAnswer {
+                shown: Some(spec.into()),
+                reply: Reply::to(question, decision),
+            }),
+        )
+    }
+
+    /// The remote forwards its sessions always open (shared: the same
+    /// store, not a copy).
+    pub fn remote_forward_approvals(&self) -> RemoteForwardApprovals {
+        self.inner.remote_approvals.clone()
     }
 
     /// Decides the [`SessionEvent::HostKey`] question waiting, whichever it
@@ -2022,13 +3263,18 @@ impl SessionManager {
     }
 
     /// Starts sending or receiving files with XMODEM or YMODEM on the
-    /// connected serial session `id` (#47). Its files are opened (or the
-    /// file to receive into created) before it returns: a problem with them
-    /// is the error. From then on, until it ends, the device's output goes
-    /// to the transfer and input written to the session waits; progress
-    /// arrives as [`SessionEvent::Transfer`]. Telnet and SSH sessions
-    /// refuse ([`TransferError::Unsupported`]), and so does a session
-    /// running a transfer already.
+    /// connected serial session `id` (#47), or with ZMODEM on a serial or
+    /// SSH session (#135). Its files are opened (or the file to receive
+    /// into created) before it returns: a problem with them is the error.
+    /// From then on, until it ends, the device's output goes to the
+    /// transfer and input written to the session waits; progress arrives
+    /// as [`SessionEvent::Transfer`]. Other sessions refuse
+    /// ([`TransferError::Unsupported`]), and so does a session running a
+    /// transfer already.
+    ///
+    /// This is the only way a file is written from what a device sends:
+    /// a device's `sz` showing up in the output is only offered
+    /// ([`SessionEvent::ZmodemOffer`]), never acted on.
     pub async fn start_transfer(
         &self,
         id: SessionId,
@@ -2037,7 +3283,14 @@ impl SessionManager {
         let commands = {
             let sessions = self.inner.sessions();
             let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
-            if entry.target.transport() != Transport::Serial {
+            let supported = match entry.target.transport() {
+                Transport::Serial => true,
+                Transport::Ssh => request.protocol == ModemProtocol::Zmodem,
+                // Raw TCP (#133) is binary-clean but runs in the telnet
+                // loop, which holds no transfer: refused as telnet is.
+                Transport::Telnet | Transport::Raw | Transport::Local => false,
+            };
+            if !supported {
                 return Err(TransferError::Unsupported);
             }
             let session = open_session(&sessions, id)?;
@@ -2062,6 +3315,28 @@ impl SessionManager {
     /// removed, and the terminal gets the line back.
     pub fn cancel_transfer(&self, id: SessionId) -> Result<(), SessionError> {
         self.send(id, Command::CancelTransfer)
+    }
+
+    /// Answers the question `question` the ZMODEM receive on session `id`
+    /// asks ([`TransferStatus::question`], #351): `yes` takes more, no
+    /// stops (more files) or skips the file (a larger one). Dropped unless
+    /// that question is the one waiting: a second click, or one made
+    /// before the next question showed, never answers it.
+    pub fn answer_transfer(
+        &self,
+        id: SessionId,
+        question: QuestionId,
+        yes: bool,
+    ) -> Result<(), SessionError> {
+        self.send(id, Command::AnswerTransfer { question, yes })
+    }
+
+    /// Turns down the ZMODEM transfer session `id` offered
+    /// ([`SessionEvent::ZmodemOffer`]): the device's `sz` or `rz` is sent
+    /// the cancel, so it stops waiting, and the next one is offered again.
+    /// Nothing is sent if no offer is waiting.
+    pub fn refuse_zmodem(&self, id: SessionId) -> Result<(), SessionError> {
+        self.send(id, Command::RefuseZmodem)
     }
 
     /// Closes the session. The `Closed` state follows on its event stream.
@@ -2090,6 +3365,81 @@ impl SessionManager {
             .collect();
         all.sort_by_key(|(id, _)| id.0);
         all
+    }
+
+    /// The devices of the open sessions, each once, and how this computer
+    /// reaches each (#352): an SSH, telnet or raw TCP session connected
+    /// straight to its device gives the address its socket is connected
+    /// to; one through a jump host or a proxy (or a proxy command), or
+    /// through the system's ssh client, gives none, as the device's own
+    /// address is not known here. Serial and local sessions, and second
+    /// channels of a connection, are not listed. A temporary server
+    /// limited to the open sessions' devices answers only the
+    /// [`DeviceReach::Direct`] addresses: no name is looked up again.
+    pub fn session_devices(&self) -> Vec<SessionDevice> {
+        let sessions = self.inner.sessions();
+        let mut devices: Vec<SessionDevice> = sessions
+            .values()
+            .filter(|entry| entry.channel_of.is_none())
+            .filter_map(|entry| {
+                let open = entry.open.as_ref()?;
+                let (host, jumped, proxied) = match &entry.target {
+                    SessionTarget::Ssh(target) => (
+                        target.host.clone(),
+                        !target.jump_hosts.is_empty(),
+                        target.proxy.is_some(),
+                    ),
+                    SessionTarget::Telnet(target) | SessionTarget::Raw(target) => (
+                        target.host.clone(),
+                        !target.jump_hosts.is_empty(),
+                        target.proxy.is_some(),
+                    ),
+                    SessionTarget::SystemSsh(target) => {
+                        return Some(SessionDevice {
+                            host: target.host.host.clone(),
+                            reach: DeviceReach::SystemClient,
+                        })
+                    }
+                    SessionTarget::Serial(_) | SessionTarget::Local(_) => return None,
+                };
+                let reach = if jumped {
+                    DeviceReach::JumpHost
+                } else if proxied {
+                    DeviceReach::Proxy
+                } else {
+                    let address = *open
+                        .device_address
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    match address {
+                        Some(address) if open.connected.load(Ordering::Acquire) => {
+                            DeviceReach::Direct { address }
+                        }
+                        _ => DeviceReach::NotConnected,
+                    }
+                };
+                Some(SessionDevice { host, reach })
+            })
+            .collect();
+        devices.sort();
+        devices.dedup();
+        devices
+    }
+
+    /// The addresses of [`Self::session_devices`] reached straight, each
+    /// once: those a server limited to the open sessions answers (#352).
+    pub fn device_addresses(&self) -> Vec<std::net::IpAddr> {
+        let mut addresses: Vec<_> = self
+            .session_devices()
+            .into_iter()
+            .filter_map(|device| match device.reach {
+                DeviceReach::Direct { address } => Some(address),
+                _ => None,
+            })
+            .collect();
+        addresses.sort();
+        addresses.dedup();
+        addresses
     }
 
     /// Stops the forward `name` of the open session `id`: it listens no
@@ -2133,6 +3483,25 @@ fn parent_commands(
     Some(session.commands.clone())
 }
 
+/// An answer about opening a remote forward, and what it answers.
+struct RemoteAnswer {
+    /// The forward the question showed ([`RemoteForwardQuestion::spec`]);
+    /// `None` with an answer to whichever question waits.
+    shown: Option<Box<str>>,
+    reply: Reply<RemoteForwardDecision>,
+}
+
+impl RemoteAnswer {
+    /// Whether this answers `question`, asked with that id.
+    fn answers(&self, question: &RemoteForwardQuestion) -> bool {
+        self.reply.answers(question.id)
+            && self
+                .shown
+                .as_deref()
+                .is_none_or(|shown| shown == question.spec)
+    }
+}
+
 /// What a session's owner asks of its transport.
 enum Command {
     /// Input for the device, counted against the session's input queue
@@ -2144,7 +3513,9 @@ enum Command {
     /// The decision on a host key.
     HostKey(Reply<HostKeyDecision>),
     /// The answer about forwarding the agent.
-    AgentForwarding(AgentForwardingDecision),
+    AgentForwarding(Reply<AgentForwardingDecision>),
+    /// The answer about opening a remote forward.
+    RemoteForward(RemoteAnswer),
     /// A break on a serial line.
     Break,
     /// Another shell on this session's SSH connection, for a second
@@ -2156,14 +3527,22 @@ enum Command {
         forward_agent: bool,
         reply: tokio::sync::oneshot::Sender<Result<ssh::OpenedChannel, OpenError>>,
     },
-    /// An XMODEM or YMODEM transfer, on a serial line; other transports
-    /// drop the reply.
+    /// A file transfer: XMODEM and YMODEM on a serial line, ZMODEM there
+    /// and on SSH; other transports drop the reply.
     Transfer {
         transfer: Box<modem::Transfer>,
         reply: tokio::sync::oneshot::Sender<Result<(), TransferError>>,
     },
     /// Stops the transfer running, if any.
     CancelTransfer,
+    /// The user's answer to what the running transfer asks.
+    AnswerTransfer {
+        question: QuestionId,
+        yes: bool,
+    },
+    /// Turns down the ZMODEM transfer the device offered: it is sent the
+    /// cancel, if an offer is waiting.
+    RefuseZmodem,
     Close,
 }
 
@@ -2189,8 +3568,13 @@ struct Link {
     /// What the log's header says about the connection.
     log_details: LogDetails,
     logger: Option<Logger>,
+    /// Shared with the manager's handle: where notes for the log go.
+    log_notes: Arc<LogNotes>,
     /// Shared with the manager's handle: set once connected.
     connected: Arc<AtomicBool>,
+    /// Shared with the manager's handle: the address the connection to
+    /// the device is connected to, when it goes straight to it (#352).
+    device_address: DeviceAddress,
     /// Shared with the manager's handle: given a copy of the output.
     watchers: Arc<Watchers>,
     /// Called on every [`SessionState::Connected`].
@@ -2204,13 +3588,112 @@ struct Link {
     forward_options: Vec<PortForward>,
     /// Those forwards, as they run (shared with the manager's handle).
     forwards: Arc<forward::Forwards>,
+    /// Where each approved remote forward's connections go, by name, as
+    /// looked up before connecting (or why it could not be) (#126).
+    remote_targets: Vec<(String, Result<Vec<std::net::SocketAddr>, String>)>,
     /// This session, and the sessions in the multi-send group (#111).
     id: SessionId,
     multi_send: MultiSendSessions,
     step_runs: SessionSet,
+    /// The hosts on the way at another address than their stored profile
+    /// last logged in at (#93): a host-key question about one says so.
+    moves: Arc<[crate::credentials::AddressChange]>,
+    /// What a telnet or serial session answers the device's login
+    /// questions with (#131), if its host's settings say so.
+    login_answers: Option<LoginAnswers>,
+    /// Ends the waits for the user if the vault locks meanwhile, when the
+    /// connection holds a stored login (#355).
+    lock_gate: Option<LockGate>,
+}
+
+/// What ends a session's waits for the user when the vault locks (#355):
+/// its connection holds a stored login it would send once the user has
+/// answered, so a card answered after the lock must not lead to it.
+#[derive(Clone)]
+pub(crate) struct LockGate {
+    /// [`SessionManager::logins_generation`], as it changes.
+    locks: watch::Receiver<u64>,
+    /// The generation the connection's login was read at.
+    as_of: u64,
+    /// Set when a lock ended a wait: the session ends as
+    /// [`OpenError::VaultLocked`].
+    hit: Arc<AtomicBool>,
+}
+
+impl LockGate {
+    /// A gate that `locks` (a count of locks, as it changes) closes once it
+    /// is no longer `as_of`.
+    pub(crate) fn new(locks: watch::Receiver<u64>, as_of: u64) -> Self {
+        Self {
+            locks,
+            as_of,
+            hit: Arc::default(),
+        }
+    }
+
+    /// Whether the vault was locked since the login was read.
+    pub(crate) fn locked(&self) -> bool {
+        *self.locks.borrow() != self.as_of
+    }
+
+    /// Returns once the vault locks (never, if the manager is gone).
+    async fn lock(&self) {
+        let mut locks = self.locks.clone();
+        let as_of = self.as_of;
+        if locks.wait_for(|now| *now != as_of).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// `waiting` (a wait for the user), ended with `None` if the vault
+    /// locks first, or was locked already.
+    async fn until_lock<T>(
+        &self,
+        waiting: impl std::future::Future<Output = Option<T>>,
+    ) -> Option<T> {
+        if self.locked() {
+            self.hit.store(true, Ordering::SeqCst);
+            return None;
+        }
+        tokio::select! {
+            answer = waiting => answer,
+            () = self.lock() => {
+                self.hit.store(true, Ordering::SeqCst);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn was_hit(&self) -> bool {
+        self.hit.load(Ordering::SeqCst)
+    }
 }
 
 impl Link {
+    /// A watch of this connection's first output for the device's login
+    /// questions, if the session answers them (#131). The answers move
+    /// into it: once the watch ends (30 s at most) they are wiped, not
+    /// kept for the life of the connection (#355).
+    /// Whether the vault was locked since this connection's login was
+    /// read: its login watch answers nothing more (#355).
+    fn login_locked(&self) -> bool {
+        self.lock_gate.as_ref().is_some_and(LockGate::locked)
+    }
+
+    fn login_watch(&mut self) -> Option<login_answer::LoginWatch> {
+        self.login_answers.take().map(login_answer::LoginWatch::new)
+    }
+
+    /// `answer` as input in the device's encoding, counted against no
+    /// queue; wiped when dropped, as the writers wipe what they wrote.
+    fn login_input(&self, answer: &login_answer::Answer) -> zeroize::Zeroizing<Vec<u8>> {
+        zeroize::Zeroizing::new(if self.encoding == Encoding::Utf8 {
+            answer.text.clone()
+        } else {
+            self.encoding.encode(&answer.text)
+        })
+    }
+
     /// The anti-idle string to send the device now, as input in the
     /// device's encoding and counted against no queue; `None` while the
     /// session is in the multi-send group or snippet steps run on it
@@ -2249,6 +3732,17 @@ impl Link {
     /// opened. Input typed meanwhile is dropped; resizes are remembered;
     /// answers to login prompts and host-key decisions go to `replies`.
     async fn close_requested(&mut self, replies: &Replies) {
+        self.close_requested_noting_input(replies, None).await;
+    }
+
+    /// [`Link::close_requested`] that says, once, with `note` in the pane
+    /// through `prompter`, that what is typed is not sent (#413: the
+    /// system ssh tab asking its client before it starts).
+    async fn close_requested_noting_input(
+        &mut self,
+        replies: &Replies,
+        mut note: Option<(&Prompter, &str)>,
+    ) {
         loop {
             match self.command().await {
                 Command::Close => return,
@@ -2259,13 +3753,20 @@ impl Link {
                 Command::HostKey(decision) => {
                     let _ = replies.decisions.send(decision);
                 }
+                Command::Write(_) => {
+                    if let Some((prompter, text)) = note.take() {
+                        prompter.notice(text);
+                    }
+                }
                 // Not connected: a second channel cannot open yet.
-                Command::Write(_)
-                | Command::AgentForwarding(_)
+                Command::AgentForwarding(_)
+                | Command::RemoteForward(_)
                 | Command::Break
                 | Command::OpenChannel { .. }
                 | Command::Transfer { .. }
-                | Command::CancelTransfer => {}
+                | Command::CancelTransfer
+                | Command::AnswerTransfer { .. }
+                | Command::RefuseZmodem => {}
             }
         }
     }
@@ -2286,12 +3787,16 @@ impl Link {
     ) -> (Prompter, HostKeyAsker, Replies) {
         let (answers_tx, answers) = mpsc::unbounded_channel();
         let (decisions_tx, decisions) = mpsc::unbounded_channel();
-        let user = UserWait::default();
+        let user = UserWait {
+            gate: self.lock_gate.clone(),
+            ..UserWait::default()
+        };
         let ids = QuestionIds;
         let prompter = Prompter {
             events: events.clone(),
             answers,
             jump_host: None,
+            host: String::new(),
             user: user.clone(),
             banners: None,
             notices: None,
@@ -2302,6 +3807,7 @@ impl Link {
             decisions,
             user,
             ids,
+            moves: self.moves.clone(),
         };
         let replies = Replies {
             answers: answers_tx,
@@ -2322,27 +3828,44 @@ impl Link {
         self.forward_counted(bytes)
     }
 
+    /// The session's own echo of what was typed (telnet's local echo): to
+    /// the terminal and the log like output, but not to the output
+    /// watches, which see only what the device sent (#162: a recording
+    /// tells what the device echoed from what it did not).
+    fn local_echo(&mut self, bytes: Vec<u8>) -> bool {
+        self.flow.read(bytes.len());
+        self.forward(bytes, false)
+    }
+
     /// Passes on output that another thread read from the device and
     /// already counted in [`Link::flow`]. Returns `false` if nobody is
     /// listening any more.
     fn forward_counted(&mut self, bytes: Vec<u8>) -> bool {
+        self.forward(bytes, true)
+    }
+
+    /// [`Self::forward_counted`], to the output watches too when `watched`.
+    fn forward(&mut self, bytes: Vec<u8>, watched: bool) -> bool {
         // In UTF-8 for the terminal and the log; the extra bytes count as
         // read, so that acknowledging what was delivered balances.
-        let bytes = if self.encoding == Encoding::Utf8 {
-            bytes
+        let (bytes, received) = if self.encoding == Encoding::Utf8 {
+            (bytes, None)
         } else {
             let converted = self.encoding.decode(&bytes);
             self.flow.read(converted.len() - bytes.len());
-            converted
+            (converted, Some(bytes))
         };
         self.start_log();
         if let Some(logger) = &mut self.logger {
             // Queued for the log's own thread: never waits for the disk.
-            if !logger.write(&bytes) {
+            // A raw log gets the bytes as the device sent them.
+            if !logger.write(&bytes, received.as_deref()) {
                 self.logger = None;
             }
         }
-        self.watchers.output(&bytes);
+        if watched {
+            self.watchers.output(&bytes);
+        }
         self.events.send(SessionEvent::Output(bytes)).is_ok()
     }
 
@@ -2355,7 +3878,10 @@ impl Link {
                 let _ = events.send(SessionEvent::LogFailed(failure));
             });
             match Logger::start(&log, reporter, self.log_details.clone()) {
-                Ok(logger) => self.logger = Some(logger),
+                Ok(logger) => {
+                    logger.offer_notes(&self.log_notes);
+                    self.logger = Some(logger);
+                }
                 Err(failure) => self.log_failed(failure),
             }
         }
@@ -2383,7 +3909,10 @@ impl Link {
     /// its shell has started).
     async fn start_forwards(&mut self, device: ssh::DeviceConnection) {
         let options = std::mem::take(&mut self.forward_options);
-        self.forwards.start(&options, device, &self.events).await;
+        let targets = std::mem::take(&mut self.remote_targets);
+        self.forwards
+            .start(&options, &targets, device, &self.events)
+            .await;
     }
 
     /// Ends the session's forwards: its connection has ended. They listen
@@ -2397,13 +3926,80 @@ impl Link {
         let _ = self.events.send(event);
     }
 
+    /// Settles whether `anti_idle`'s text may be typed into the device
+    /// (#340), before connecting: approved, answered for the tab, or asked;
+    /// if not, the session sends what it would without a text. `false`:
+    /// the session was closed meanwhile.
+    async fn settle_anti_idle(
+        &mut self,
+        anti_idle: &mut Option<AntiIdle>,
+        host: &str,
+        port: u16,
+    ) -> bool {
+        let Some(plan) = anti_idle.as_mut().filter(|plan| plan.send.is_some()) else {
+            return true;
+        };
+        let (_prompter, mut asker, replies) = self.askers();
+        let send = tokio::select! {
+            send = anti_idle::settle(plan, host, port, &mut asker) => send,
+            () = self.close_requested(&replies) => return false,
+        };
+        if !send {
+            plan.send = None;
+        }
+        true
+    }
+
     /// Asks whether to forward the agent and waits for the answer, before
     /// anything is sent to the device. Input typed meanwhile is dropped;
     /// resizes are remembered. `None`: the session was closed.
     async fn ask_agent_forwarding(
         &mut self,
-        question: AgentForwardingQuestion,
+        mut question: AgentForwardingQuestion,
     ) -> Option<AgentForwardingDecision> {
+        question.id = QuestionIds.next();
+        let id = question.id;
+        self.ask_before_connecting(
+            SessionEvent::AgentForwarding(question),
+            |command| match command {
+                Command::AgentForwarding(reply) if reply.answers(id) => Some(*reply.value()),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    /// Asks whether to open a remote forward and waits for the answer,
+    /// before anything is sent to the device, as
+    /// [`Link::ask_agent_forwarding`] does. Only an answer naming this
+    /// question, and the forward it showed, counts (#350).
+    async fn ask_remote_forward(
+        &mut self,
+        mut question: RemoteForwardQuestion,
+    ) -> Option<RemoteForwardDecision> {
+        question.id = QuestionIds.next();
+        let asked = question.clone();
+        self.ask_before_connecting(
+            SessionEvent::RemoteForward(question),
+            |command| match command {
+                Command::RemoteForward(answer) if answer.answers(&asked) => {
+                    Some(*answer.reply.value())
+                }
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    /// Sends `question` and waits for the command `answer` takes; any
+    /// other answer (one naming an earlier question) is dropped. Input
+    /// typed meanwhile is dropped; resizes are remembered. `None`: the
+    /// session was closed.
+    async fn ask_before_connecting<T>(
+        &mut self,
+        question: SessionEvent,
+        answer: impl Fn(&Command) -> Option<T>,
+    ) -> Option<T> {
         // Answers sent before this question was asked were not about it.
         while let Ok(command) = self.commands.try_recv() {
             match command {
@@ -2412,17 +4008,34 @@ impl Link {
                 _ => {}
             }
         }
-        self.events
-            .send(SessionEvent::AgentForwarding(question))
-            .ok()?;
-        loop {
-            match self.command().await {
-                Command::AgentForwarding(decision) => return Some(decision),
-                Command::Close => return None,
-                Command::Resize(size) => self.size = size,
-                _ => {}
+        self.events.send(question).ok()?;
+        let gate = self.lock_gate.clone();
+        let waiting = async {
+            loop {
+                let command = self.command().await;
+                if let Some(answer) = answer(&command) {
+                    return Some(answer);
+                }
+                match command {
+                    Command::Close => return None,
+                    Command::Resize(size) => self.size = size,
+                    _ => {}
+                }
             }
+        };
+        match gate {
+            Some(gate) => gate.until_lock(waiting).await,
+            None => waiting.await,
         }
+    }
+
+    /// Records the address this connection to the device is connected to:
+    /// `None` when it does not go straight there (#352).
+    fn reached(&self, address: Option<std::net::IpAddr>) {
+        *self
+            .device_address
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = address.map(|ip| ip.to_canonical());
     }
 
     fn algorithms(&mut self, algorithms: Vec<NegotiatedAlgorithms>) {
@@ -2467,6 +4080,7 @@ impl Link {
 /// that asks questions. The reason names the key or the questions.
 pub(crate) async fn open_jump_chain_unattended(
     jump_hosts: &[JumpHost],
+    proxy: Option<&Proxy>,
     known_hosts: &KnownHosts,
 ) -> Result<JumpConnections, String> {
     let (events, mut asked) = mpsc::unbounded_channel();
@@ -2479,6 +4093,7 @@ pub(crate) async fn open_jump_chain_unattended(
         events: events.clone(),
         answers,
         jump_host: None,
+        host: String::new(),
         user: user.clone(),
         banners: None,
         notices: None,
@@ -2489,8 +4104,17 @@ pub(crate) async fn open_jump_chain_unattended(
         decisions,
         user,
         ids,
+        moves: Arc::from([]),
     };
-    let error = match ssh::open_jump_chain(jump_hosts, known_hosts, asker, prompter).await {
+    let error = match ssh::open_jump_chain(
+        jump_hosts,
+        proxy,
+        known_hosts,
+        &Arc::new(tokio::sync::Mutex::new(asker)),
+        prompter,
+    )
+    .await
+    {
         Ok(chain) => return Ok(chain),
         Err(error) => error,
     };
@@ -2535,6 +4159,9 @@ struct Prompter {
     /// The jump host being logged in to, if any: its questions say so in
     /// their [`LoginPrompt::name`], so they are not taken for the device's.
     jump_host: Option<String>,
+    /// The host being logged in to, as the target names it: a server's
+    /// own questions name it ([`LoginPrompt::device`]).
+    host: String,
     /// Says when the session waits for the user's answers.
     user: UserWait,
     /// Where the login banners of the connections it logs in go: `None`
@@ -2552,22 +4179,30 @@ struct Prompter {
 /// questions or decide on a host key) rather than for the network: the
 /// connect timeout stops meanwhile. Shared by the session's askers.
 #[derive(Clone)]
-struct UserWait(Arc<watch::Sender<bool>>);
+struct UserWait {
+    flag: Arc<watch::Sender<bool>>,
+    /// Ends the wait if the vault locks (#355); `None`: nothing does.
+    gate: Option<LockGate>,
+}
 
 impl Default for UserWait {
     fn default() -> Self {
-        Self(Arc::new(watch::channel(false).0))
+        Self {
+            flag: Arc::new(watch::channel(false).0),
+            gate: None,
+        }
     }
 }
 
 impl UserWait {
     /// Follows whether the user is being waited for.
     fn subscribe(&self) -> watch::Receiver<bool> {
-        self.0.subscribe()
+        self.flag.subscribe()
     }
 
-    /// Runs `waiting` (which waits for the user) with the flag set.
-    async fn during<T>(&self, waiting: impl std::future::Future<Output = T>) -> T {
+    /// Runs `waiting` (which waits for the user) with the flag set; `None`
+    /// if the vault locks first, when the session holds a stored login.
+    async fn during<T>(&self, waiting: impl std::future::Future<Output = Option<T>>) -> Option<T> {
         /// Clears the flag however `waiting` ends, dropped included.
         struct Clear<'a>(&'a watch::Sender<bool>);
         impl Drop for Clear<'_> {
@@ -2575,9 +4210,12 @@ impl UserWait {
                 self.0.send_replace(false);
             }
         }
-        self.0.send_replace(true);
-        let _clear = Clear(&self.0);
-        waiting.await
+        self.flag.send_replace(true);
+        let _clear = Clear(&self.flag);
+        match &self.gate {
+            Some(gate) => gate.until_lock(waiting).await,
+            None => waiting.await,
+        }
     }
 }
 
@@ -2593,8 +4231,8 @@ impl Prompter {
         let _ = self.events.send(SessionEvent::Output(line.into_bytes()));
     }
 
-    /// The answers to `prompt`, exactly one per question; `None` if nobody
-    /// is listening any more.
+    /// The answers to the app's own `prompt`, exactly one per question;
+    /// `None` if nobody is listening any more. A jump host's is named so.
     async fn ask(&mut self, mut prompt: LoginPrompt) -> Option<Vec<String>> {
         if let Some(jump_host) = &self.jump_host {
             prompt.name = if prompt.name.is_empty() {
@@ -2603,6 +4241,38 @@ impl Prompter {
                 format!("Jump host {jump_host}: {}", prompt.name)
             };
         }
+        prompt.device = None;
+        prompt.sent_to = prompt.passphrase.is_none().then(|| self.asking());
+        self.send(prompt).await
+    }
+
+    /// The answers to `prompt`, which the server being logged in to wrote
+    /// (#345): its words are tidied ([`device_text`]) and left as they are
+    /// otherwise, and the prompt names the server, so that nothing it says
+    /// can pass for the app's own question.
+    async fn ask_for_device(&mut self, mut prompt: LoginPrompt) -> Option<Vec<String>> {
+        // The caller refuses a longer round before asking.
+        debug_assert!(prompt.questions.len() <= MAX_DEVICE_QUESTIONS);
+        prompt.name = device_text(&prompt.name, MAX_DEVICE_NAME, false);
+        prompt.instructions = device_text(&prompt.instructions, MAX_DEVICE_INSTRUCTIONS, true);
+        for question in &mut prompt.questions {
+            question.text = device_text(&question.text, MAX_DEVICE_QUESTION, false);
+        }
+        prompt.passphrase = None;
+        prompt.device = Some(self.asking());
+        prompt.sent_to = Some(self.asking());
+        self.send(prompt).await
+    }
+
+    /// The server being logged in to, as the app names it.
+    fn asking(&self) -> AskingDevice {
+        AskingDevice {
+            host: self.host.clone(),
+            jump_host: self.jump_host.clone(),
+        }
+    }
+
+    async fn send(&mut self, mut prompt: LoginPrompt) -> Option<Vec<String>> {
         let id = self.ids.next();
         prompt.id = id;
         // Answers sent before this prompt was asked were for an earlier one;
@@ -2636,6 +4306,8 @@ struct HostKeyAsker {
     user: UserWait,
     /// Gives each question its id; shared with the session's prompter.
     ids: QuestionIds,
+    /// [`Link::moves`]: said in the question about the host that moved.
+    moves: Arc<[crate::credentials::AddressChange]>,
 }
 
 impl HostKeyAsker {
@@ -2643,6 +4315,16 @@ impl HostKeyAsker {
     async fn ask(&mut self, mut question: HostKeyQuestion) -> Option<HostKeyDecision> {
         let id = self.ids.next();
         question.id = id;
+        if question.moved.is_none() {
+            question.moved = self
+                .moves
+                .iter()
+                .find(|moved| {
+                    moved.now.port == question.port
+                        && moved.now.address.eq_ignore_ascii_case(question.host.trim())
+                })
+                .map(|moved| moved.to_string().into_boxed_str());
+        }
         // Decisions sent before this question was asked were not about it;
         // one arriving later that names another question is dropped too.
         while self.decisions.try_recv().is_ok() {}

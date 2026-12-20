@@ -2,8 +2,8 @@
 
 `enodix-cli.exe` is a command-line companion to the app, for scripts and
 automation. It has no window and does not need the app running. It prints
-your inventory as JSON, hands out stored logins and opens tunnels through
-jump hosts. It is installed beside `enodix.exe` (and is in the portable
+your inventory as JSON, hands out stored logins, opens tunnels through
+jump hosts, and runs saved jobs and config backups. It is installed beside `enodix.exe` (and is in the portable
 zip); on Linux the packages put `enodix-cli` on the `PATH`.
 
 ## Export the inventory
@@ -43,9 +43,27 @@ enodix-cli tunnel C:\Work\inventory --folder Europe/Madrid --port 830 --port 443
 `credentials` prints the login of the credential profile a host uses, and
 `secret` a named secret of the workspace, as JSON. They come from the
 running app when it is open and its vault unlocked; otherwise from the
-keychain, or from the vault after asking its master password on the
-terminal. A password is never taken from the command line or the
+keychain (Windows Credential Manager, on Linux the Secret Service of the
+session: none in an SSH session or WSL, and it says so), or from the vault
+after asking its master password on the terminal. A password is never taken from the command line or the
 environment, and nothing is written to disk.
+
+For many hosts at once, name each with `--host`:
+
+```powershell
+enodix-cli credentials C:\Work\inventory --host Europe/Madrid/core-r1.yaml --host Europe/Madrid/core-r2.yaml
+```
+
+It prints `{"format": 1, "hosts": [...]}`: one entry per host, in the order
+given and once each, with `host` and either `login` (what the one-host form
+prints) or `refused` (why, as the one-host form says it), the other `null`.
+Each host is checked by itself, as the one-host form checks it: a host file
+this computer has not seen, or one whose address, port, way, proxy or
+profile changed, is refused until you confirm it (see below), while the
+other hosts still get their logins, and the exit status stays 0. The app is
+asked once, and the vault's master password typed once, for the whole run.
+An unknown host, a host outside a script job's, or a store that cannot be
+read (the app said no, its vault is locked) exits with 1 and prints nothing.
 
 ## Open tunnels to hosts behind jump hosts
 
@@ -85,10 +103,18 @@ would create, and the hosts that are `noLongerInNetbox`. Each device also
 has `synced`: `true` when its host carries the device's id, so
 `apply --update` would rewrite it; `false` for an `exists` host that only has
 the same name (never touched) and for every device that is not `exists`.
-A summary and every problem go to standard error. Names and texts from the
-system are shown with control characters and invisible or text-reordering
-characters as `\u{..}`; a device whose name holds one is skipped, and a tag
-or custom field that holds one is left out and listed.
+A device renamed in the system has `rename` (`from`, `to`, and `refused`
+when another host of its folder already has the new name): its host keeps
+its name unless you apply with `--update --rename`. A `synced` host also
+has `clearsOnUpdate` (`fields`, `tags`, `custom`) when `apply --update` would
+clear something on it; it is shown whether or not you will pass `--update`,
+and standard error says it in words. The preview ends with a `digest` of
+everything it shows (also printed on standard error). A summary
+and every problem go to standard error. Names and texts from the system are
+shown with control characters and invisible or text-reordering characters as
+`\u{..}`; a device whose name, site or address holds one is skipped, and a
+tag, custom field or other text field that holds one is left out and listed
+(the value the host has stays).
 
 What a device becomes:
 
@@ -106,9 +132,29 @@ What a device becomes:
 | the device's id | `custom`: `netbox_id` (`nautobot_id`) |
 
 `apply` creates the hosts that are new. With `--update` it also gives the
-hosts that carry a device's id (`netbox_id`) that device's current values
-(what the device has; anything else in the host file is kept), even if the
-host was renamed or moved to another folder. A host with the same name that
+hosts that carry a device's id (`netbox_id`) that device's current values,
+even if the host was renamed or moved to another folder. Each host the sync
+writes records what it wrote under `netbox_sync` (`nautobot_sync`): the
+system's address, a short hash of each field and custom field value it
+wrote, and the tags it owns. So an update also clears what the system
+cleared (a tag removed, a serial number emptied, a custom field gone), but
+only while the host still holds what the sync wrote: a value you changed
+since is yours and stays. Tags and custom fields you added yourself, a tag
+you had before the system first gave it, and every field the sync never
+wrote are kept. A host written by an earlier version has no record yet: its
+first update records one and clears nothing; the tags it has that the
+system gives are taken as the sync's. With `--rename` an update also gives a renamed device's host
+its new name (`name:` in the file; the file keeps its name and the host its
+id), unless another host of its folder has that name.
+
+To apply exactly what you reviewed, as a scheduled run should, pass the
+preview's digest: `apply --update --expect-digest <digest>` writes nothing
+and exits with 1 when the system now answers otherwise (another address, a
+new device, a removed tag) or a host it would rewrite was edited since:
+preview again and review it. The digest covers what the preview shows
+(whatever order the system lists the devices in) and the content of each
+host an update would rewrite; it does not cover `--url` or the switches:
+`--update` and `--rename` decide what of it is written. A host with the same name that
 someone wrote is never replaced, and a host edited on disk since the
 workspace was read is refused, as in any import. A device whose name is that
 of another device's host (device 1 was renamed in NetBox and a new device took
@@ -124,10 +170,14 @@ other jobs find it, unless a platform of your workspace's own
 (`_platforms.yaml`) answers to the slug: then it is kept for that one. Any
 other slug is kept as it is.
 
-Hosts are found again by `netbox_id` only inside the `--folder` you sync
-into: a host moved out of it is created again. Two NetBox (or Nautobot)
-instances synced into one folder share one id namespace, so give each its own
-`--folder`. `--status` takes what the system's API takes: the name for
+Hosts are found again by `netbox_id` inside the `--folder` you sync into,
+and anywhere else in the workspace when their record names the same system
+(the same `--url`): a host moved out of the folder is updated where it is,
+not created again. Inside the folder too, a host whose record names another
+system is not this one's. Only the folder's hosts are listed as
+`no_longer_in_netbox`. Hosts written by an earlier version have no record,
+so two NetBox (or Nautobot) instances synced into one folder still share one
+id namespace for them: give each its own `--folder`. `--status` takes what the system's API takes: the name for
 Nautobot (`Active`), the lowercase value for NetBox (`active`).
 
 The filters `--site`, `--role`, `--tag` and `--status` (each can be repeated:
@@ -149,11 +199,314 @@ in all is an error: narrow it with a filter.
 answers, not a real NetBox or Nautobot. A device that is not in the result of
 one run is never told apart from one that was deleted.
 
+## Run saved jobs and config backups without the window
+
+`enodix-cli run` runs a saved job of a workspace, and `enodix-cli backup`
+backs up the configuration of its hosts, the way the app does, with no
+window. Run them by hand, or from a scheduler for a nightly backup:
+
+```powershell
+enodix-cli backup C:\Work\inventory
+enodix-cli backup C:\Work\inventory --folder Europe/Madrid
+enodix-cli run C:\Work\inventory "Madrid versions"
+enodix-cli run C:\Work\inventory "Madrid versions" --host Europe/Madrid/core-r1.yaml --json
+```
+
+- `run` takes a saved job by name (the **Jobs** view saves them): a
+  snippet, sending a file or fetching one. A job that runs a Python script
+  is refused for now. Without a limit it runs on the job's own folder,
+  filter or host; `--folder`, `--filter` or `--host` narrow it to those of
+  its hosts they also name.
+- `backup` backs up the hosts in `--folder`, `--filter` or `--host`, or
+  every host of the workspace without one.
+- Both keep the run with the app's runs (the **Jobs** view lists it) and
+  the configurations in the app's config history (and its git store, if
+  you set one in Preferences), as if you had run them from the app. The
+  workspace must have been opened in the app once, which gives it the id
+  runs and backups are kept by; nothing is written into the workspace.
+
+Nobody is asked anything while it runs, so what the app would ask is
+decided up front:
+
+- **Production hosts** are left out, with the reason, unless you add
+  `--production`.
+- **Guarded commands** (see [Jobs](jobs.md)): a host whose lines the
+  command guard would ask about is left out unless you add
+  `--confirm-guarded`, which is only taken together with `--expect-digest`
+  (below): the yes is for the lines you looked at, never for whatever a
+  snippet says later. A production host with guarded lines needs
+  `--production` too.
+- **Host keys**: only the keys the app trusts are accepted. A host the app
+  has never connected to, or whose key changed, fails with the reason;
+  connect to it once from the app to trust its key. Nothing is ever added
+  to the trusted keys from here.
+- **Logins** come as for `credentials`: from the running app, else the
+  keychain, else the vault after asking its master password on the
+  terminal. With the vault on and nobody at a terminal (a scheduled task
+  while nobody is logged on), the run is refused before anything starts.
+  While the app is running, the app asks you to give the logins out, as
+  for any program. A scheduled run suits logins kept in the keychain (the
+  vault off) best.
+- A snippet with steps is refused, as in a job from the app, and so is a
+  job whose snippet needs a value nobody filled in.
+
+### Look first: `--plan` and `--expect-digest`
+
+`--plan` is a dry run: it prints each host that would run with every line
+it would be sent (guarded ones marked), the hosts left out and why, and the
+plan's **digest**, and connects to nothing (it reads the logins, to know who
+can run). The digest names exactly what would be done: the step, the hosts
+with their addresses, and how each is reached and logged in to (SSH,
+telnet or serial; the port; telnet over TLS or in the clear and the
+certificate authorities it trusts; the serial line's speed, bits, parity
+and flow control; every jump host with its address, port, login name and
+kind of login; the proxy or proxy command; the credential profile and
+login name; legacy algorithms and agent forwarding; the connect,
+keepalive, quiet and longest-command times), every line,
+where a file goes or comes from and how an upload is checked, and for a
+file job the file's name, size, time and content (its SHA-256: the run
+refuses to send other bytes, even at the same size and time). It is the same from one run to the next until something changes.
+
+```powershell
+enodix-cli run C:\Work\inventory "Reset BGP" --plan --confirm-guarded
+enodix-cli run C:\Work\inventory "Reset BGP" --confirm-guarded --expect-digest 3f9a...c1
+```
+
+With `--expect-digest <digest>` the run is refused (exit 1, nothing sent,
+both digests printed) when its plan has another digest: a teammate changed
+the snippet or the saved job in the shared workspace, a host was added to
+the folder, a host's platform changed, a host's port, TLS, jump host or
+proxy changed. Look at it again with `--plan` and
+take the new digest if it is what you want. Give `--expect-digest` to every
+scheduled run, so that a change made in the workspace is never sent unseen
+at night; the price is that a host added to a backed-up folder stops the
+backup until you take the new digest.
+
+A new version can change what the digest covers: then every digest taken
+before no longer matches, and each scheduled run is refused (exit 1, both
+digests printed) until you run `--plan` again and give the scheduler the
+new digest. Version 0.9.0 does so: its digest also covers how
+each host is reached.
+
+### What it prints
+
+It prints a summary: each host done (for a backup, the version saved or
+"unchanged since"), failed with the reason, or skipped with why. `--json`
+prints the same as one JSON document (`format`, `digest`, `run`, `hosts`
+with their `state` and `backup`, `skipped` with their `reason`, `git`,
+`ok`); a failure before the summary is printed as `{"format": 1, "error":
+...}`; `ok` is true when every host that ran finished, and `unkept` says
+why the run could not be kept whole, if it could not. The exit status:
+
+| Status | When |
+| --- | --- |
+| 0 | Every host ran and finished |
+| 1 | A host failed or was cancelled (the others still run), the git store could not take the backup, nothing could run, the digest differs, or the job could not start |
+| 2 | The command line is not understood |
+| 3 | Every host that ran finished, but hosts were left out (production hosts, guarded lines, no stored login, a platform not approved...). `--allow-skipped` makes this 0 |
+| 4 | Every host that ran finished, but the run could not be kept whole with the app's runs. `--allow-skipped` does not change it |
+
+The first that applies counts, in the order 1, 4, 3. `--plan` exits with 0,
+or 1 when the digest differs. The whole output of each
+host is in the kept run, in the app, which shows the run as running while
+it runs (it cannot be deleted there meanwhile). Ctrl+C stops it: the hosts
+not finished are cancelled and the kept run says it was interrupted.
+
+### On a schedule
+
+Take the digest first, with `--plan` and the same command line, then
+schedule the run with `--expect-digest`. On Windows, make a task in
+**Task Scheduler** that runs every night at 02:00, as you, while you are
+logged on (so the keychain is yours):
+
+```powershell
+schtasks /Create /TN "enodix nightly backup" /SC DAILY /ST 02:00 /TR "\"%LOCALAPPDATA%\enodix\enodix-cli.exe\" backup C:\Work\inventory --folder Europe --expect-digest <digest>"
+```
+
+or with PowerShell:
+
+```powershell
+$action = New-ScheduledTaskAction -Execute "$env:LOCALAPPDATA\enodix\enodix-cli.exe" `
+  -Argument 'backup C:\Work\inventory --json --expect-digest <digest>'
+$trigger = New-ScheduledTaskTrigger -Daily -At 2am
+Register-ScheduledTask -TaskName 'enodix nightly backup' -Action $action -Trigger $trigger
+```
+
+The task's last result is the exit status: 0 when every host was backed
+up, 1 when one failed or the plan changed, 3 when hosts were left out (add
+`--allow-skipped` if that is expected, say production hosts you back up
+in another task), 4 when the run could not be kept.
+
+On Linux, with **cron** (`crontab -e`):
+
+```
+0 2 * * * /usr/bin/enodix-cli backup "$HOME/inventory" --expect-digest <digest> >> "$HOME/enodix-backup.log" 2>&1
+```
+
+or a **systemd** user timer. `~/.config/systemd/user/enodix-backup.service`:
+
+```ini
+[Unit]
+Description=enodix config backup
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/enodix-cli backup %h/inventory --expect-digest <digest>
+```
+
+and `~/.config/systemd/user/enodix-backup.timer`:
+
+```ini
+[Unit]
+Description=enodix config backup every night
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+then `systemctl --user enable --now enodix-backup.timer`;
+`journalctl --user -u enodix-backup` shows the summaries. The Secret
+Service (the Linux keychain) answers only within a desktop session that is
+logged in: outside one there is no keychain, the logins can only be in the
+vault, and a timer cannot type its master password, so the run is refused
+with the reason.
+
+The app itself keeps no schedule yet: the system's scheduler runs it.
+
+## Confirm waiting logins and mark proxy logins
+
+Some approvals keep a stored login from going where a workspace edit sends
+it. The app gives them in its card of the logins that wait for a yes and in
+its Credentials view. On a computer that runs only `enodix-cli` or the
+Python package (an automation host with no desktop), these commands give
+the same approvals:
+
+- **A login waiting for a yes.** This covers a host file this computer has
+  not seen, a host whose address, port, proxy, way of logging in (SSH,
+  telnet, serial) or profile changed, TLS turned off, a place kept by
+  0.8.1 or before (which did not record the profile), and the first use of
+  a proxy login at a proxy. Until
+  it is confirmed, `run`, `backup`, `credentials` and `tunnel` refuse that
+  host, and say so.
+- **A named secret marked as a proxy login.** Only a marked secret is ever
+  sent to the proxy a host names in `proxy_login`.
+
+```powershell
+enodix-cli logins list C:\Work\inventory
+enodix-cli logins list C:\Work\inventory --profile lab --json
+enodix-cli logins accept C:\Work\inventory
+enodix-cli logins accept C:\Work\inventory --expect-digest 5be0...91
+enodix-cli proxy-login list C:\Work\inventory
+enodix-cli proxy-login mark C:\Work\inventory corp-proxy
+enodix-cli proxy-login unmark C:\Work\inventory corp-proxy
+```
+
+`logins list` prints each login that waits as the app's card says it (for
+example `r1 was 10.0.0.1 and is now 203.0.113.9`, or `evil at 203.0.113.9
+is new on this computer: ...`), then the listing's **digest**. A control
+character or an invisible one (a zero-width space, a right-to-left mark) in
+a host id, name, address or profile is shown as `\u{202e}`, and a
+backslash as `\\`, so a name cannot hide what it is or pass for an escaped
+character. The host id is shown before each line. `--profile <name>` and `--proxy-login <secret>` (each
+repeated) narrow the listing to those profiles and proxy logins; `--json`
+prints it as JSON:
+
+```json
+{
+  "format": 1,
+  "workspace": { "root": "C:\\\\Work\\\\inventory", "id": "inventory" },
+  "waiting": [
+    {
+      "host": "site/evil.yaml", "name": "evil", "way": "ssh",
+      "profile": "lab", "proxy_login": null, "jump_host": false,
+      "was": null, "was_way": null, "was_profile": null,
+      "was_sighted": false, "profile_changed": false,
+      "now": { "address": "203.0.113.9", "port": 22, "via": null, "tls": false },
+      "text": "evil at 203.0.113.9 is new on this computer: ..."
+    }
+  ],
+  "digest": "5be0...91"
+}
+```
+
+Every string the workspace or a device decides (`workspace.root` and
+`id`, `host`, `name`, `profile`, `proxy_login`, `was_profile`, the
+places' `address` and `via`, `text`) is escaped in the JSON the same way:
+`"site/ev\\u{202e}il.yaml"` is a host file name holding a right-to-left
+mark, and the path `C:\Work\inventory` is `C:\\Work\\inventory` once
+escaped (`"C:\\\\Work\\\\inventory"` in the JSON text). `way` is `ssh`,
+`telnet`, `serial` or `proxy`. A proxy login's first use
+has `"way": "proxy"`, `"host": null`, its secret in `proxy_login` and the
+proxy in `now.address`. `was` is where the login went before (or, with
+`was_sighted`, what the host was when this computer first saw it); `null`
+means never.
+
+`logins accept` confirms the listing and nothing else:
+
+- On a terminal it shows the logins that wait there (not on standard
+  output, which may be redirected) and asks you to type `yes`. Any other
+  answer confirms nothing.
+- With nobody to ask (a scheduled task, a pipe, an SSH command with no
+  terminal) it takes only `--expect-digest <digest>`, the digest that
+  `logins list` printed, with the same `--profile` and `--proxy-login`. It
+  is refused if anything changed since: a host edited, added or removed, or
+  another listing given. There is no option that confirms whatever waits.
+  The digest binds the yes to a listing, not to a person: whoever runs it
+  should have read that listing. A program that runs as your user can list
+  and accept too, as it can write the app's data folder; keeping such code
+  off the host is not something these commands can do.
+- A login that changed between the listing and the yes is never confirmed;
+  it is named and still waits (exit 1).
+
+It prints `confirmed N logins` and exits 0, or exits 1 with the reason.
+
+`proxy-login list` lists the workspace's named secrets, which of them are
+proxy logins, and the hosts that name each one with their proxy (`--json`:
+`{"format": 1, "secrets": [{"name", "proxy_login", "used_by": [{"host",
+"proxy"}]}]}`, escaped as above). `proxy-login mark` shows the hosts and proxies that would
+get the secret and asks on the terminal. With nobody to ask, it needs
+`--yes`, which marks only the one secret named on the command line. Mark a
+secret only if it was made to log in to that proxy. Its first use at each
+proxy still waits for `logins accept`. `proxy-login unmark` takes the mark
+away, and marking it again asks again before its next use.
+
+These commands:
+
+- work only for a workspace folder approved on this computer, as in the
+  app. Listing writes no approval, and ties the workspace to no folder.
+  The first `logins accept` or `proxy-login mark` that writes an approval
+  for a workspace id with no approved folder yet makes its folder the
+  approved one, as the app does when it first opens it. After that a copy
+  elsewhere with the same id is refused here, and so are `run`, `backup`,
+  `credentials` and `tunnel` from it (approve it in the app). A host that
+  checks the workspace out at a new path for each build should give its
+  approvals from the path it keeps;
+- are refused in a script job, and while the app runs on this computer:
+  give the approvals there, or close it first (the two would write the
+  same file);
+- read the logins as `credentials` does when the app is closed: from the
+  keychain, or from the vault after asking its master password on the
+  terminal. With a vault and no terminal, nothing can be listed or
+  confirmed.
+
+On a headless host, after a `git pull` that adds or changes hosts, list
+what waits, read it, and confirm it, by hand or with the digest you read:
+
+```sh
+enodix-cli logins list ~/inventory
+enodix-cli logins accept ~/inventory     # asks
+```
+
 ## Remove every saved login
 
 `enodix-cli clear-keychain --yes` removes every saved login (credential
 profiles and named secrets, of every workspace) enodix keeps in Windows
-Credential Manager, under its name, under the name it had up to 0.8.1 and
+Credential Manager (on Linux, in the Secret Service of the session it runs
+in), under its name, under the name it had up to 0.8.1 and
 under the one only test builds had, and says how many. Without `--yes` it only says how many
 it would remove, and removes nothing. The vault is not touched. The
 uninstaller runs it when you tick the data box (see [Uninstall](install.md#uninstall)).

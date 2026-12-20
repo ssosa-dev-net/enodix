@@ -29,8 +29,11 @@
     type SaveOutcome,
     type ShownPlan,
     allLinesText,
+    guardAsks,
     hostLinesText,
+    jobGuardedLines,
     lineLabel,
+    stateText,
     type UploadVerification,
   } from "./jobs";
   import { forgetFinished, launchJob, type LiveJob } from "./jobs.svelte";
@@ -38,12 +41,15 @@
   import { jobDrafts, showPlan, started } from "./jobTabs.svelte";
   import { inventory } from "./inventory.svelte";
   import PlatformReview from "./PlatformReview.svelte";
+  import GuardedLines from "./GuardedLines.svelte";
+  import { preferences } from "./preferences.svelte";
   import { visible } from "./visible";
   import SaveJobForm from "./SaveJobForm.svelte";
   import { approvePlatform, type PlatformInUse } from "./workspace";
   import { openView } from "./views";
   import { detachRun } from "./windows";
   import { python, pythonOff, refreshPython } from "./python.svelte";
+  import { stepsText } from "./steps";
 
   interface Props {
     /** The tab's subject: the key of its draft (see `jobTabs.svelte.ts`). */
@@ -73,15 +79,20 @@
   const usesPython = scripting || enriching;
   /** Whether the job sends a file (fixed too). */
   const sending = draft.kind === "file";
+  /** Whether it fetches a file from each host (fixed too). */
+  const fetching = draft.kind === "fetch";
+  /** Whether it moves a file (sends or fetches): one file per host. */
+  const filing = sending || fetching;
   const initialStep = initial?.step.kind === "snippet" ? initial.step : null;
   const initialFile = initial?.step.kind === "sendFile" ? initial.step : null;
+  const initialFetch = initial?.step.kind === "fetchFile" ? initial.step : null;
   let step = $state<Step>(
     backingUp || enriching
       ? "preflight"
       : initial === null
         ? scripting
           ? "script"
-          : sending
+          : filing
             ? "file"
             : "snippet"
         : initial.missingVariables.length > 0
@@ -89,12 +100,16 @@
           : "preflight",
   );
   /** The step to go back to from pre-flight. */
-  const firstStep: Step = scripting ? "script" : sending ? "file" : "snippet";
+  const firstStep: Step = scripting ? "script" : filing ? "file" : "snippet";
 
   /** The local file to send, its destination folder and overwrite. */
   let filePath = $state(initialFile?.file ?? "");
   let destination = $state(initialFile?.destination ?? "");
   let overwrite = $state(initialFile?.overwrite ?? false);
+  /** The file to fetch from each host, the local folder, and overwrite. */
+  let fetchPath = $state(initialFetch?.path ?? "");
+  let fetchFolder = $state(initialFetch?.folder ?? "");
+  let fetchOverwrite = $state(initialFetch?.overwrite ?? false);
   /** Whether a snippet job carries on after errors the device prints. */
   let carryOn = $state(initialStep?.carryOn ?? false);
 
@@ -105,6 +120,15 @@
       directory: false,
     });
     if (typeof chosen === "string") filePath = chosen;
+  }
+
+  async function browseFolder() {
+    const chosen = await openDialog({
+      title: "Choose the folder to fetch into",
+      multiple: false,
+      directory: true,
+    });
+    if (typeof chosen === "string") fetchFolder = chosen;
   }
 
   /** The workspace's scripts, once listed. */
@@ -135,6 +159,11 @@
   let snippet = $state(
     untrack(() => initialStep?.name ?? snippets[0]?.name ?? ""),
   );
+  const chosenSnippet = $derived(
+    snippets.find((entry) => entry.name === snippet),
+  );
+  /** The chosen snippet's steps, if it has some: each host runs them (#162). */
+  const chosenSteps = $derived(chosenSnippet?.steps ?? null);
   let answers = $state<Record<string, string>>({
     ...(initialStep?.answers ?? {}),
     ...Object.fromEntries(
@@ -145,6 +174,8 @@
    * Start runs exactly it (#121). */
   let plan = $state<ShownPlan | null>(initial);
   let productionConfirmed = $state(false);
+  /** The user's yes to the lines that can take a device down (#120). */
+  let guardedConfirmed = $state(false);
   /** Whether the shell refused to start the plan shown (then it can be
    * planned again from here). */
   let refused = $state(false);
@@ -154,7 +185,7 @@
   let parallel = $state<number | null>(
     initial?.settings?.parallel ??
       initial?.defaultParallel ??
-      (sending ? DEFAULT_FILE_PARALLEL : DEFAULT_PARALLEL),
+      (filing ? DEFAULT_FILE_PARALLEL : DEFAULT_PARALLEL),
   );
   /** What a saved job set for itself: kept even when it equals the default. */
   const savedParallel = initial?.settings?.parallel ?? null;
@@ -180,7 +211,7 @@
     ),
   );
   /** Whether the job has times of its own to set (it drives devices). */
-  const timed = $derived(!usesPython && !sending);
+  const timed = $derived(!usesPython && !filing);
   /** What the job sets for itself: what differs from the built-in defaults. */
   const settings = $derived<JobSettings>({
     ...(timed && quiet !== null ? { quietTimeout: quiet } : {}),
@@ -189,7 +220,7 @@
     // Against the app's own default, not the plan's: a replan with this
     // job's settings reports its own hosts at once as the default.
     (parallel === savedParallel ||
-      parallel !== (sending ? DEFAULT_FILE_PARALLEL : DEFAULT_PARALLEL))
+      parallel !== (filing ? DEFAULT_FILE_PARALLEL : DEFAULT_PARALLEL))
       ? { parallel }
       : {}),
   });
@@ -241,6 +272,14 @@
     if (backingUp) return { kind: "configBackup" };
     if (enriching) return { kind: "enrich" };
     if (scripting) return { kind: "script", path: scriptPath };
+    if (fetching) {
+      return {
+        kind: "fetchFile",
+        path: fetchPath.trim(),
+        folder: fetchFolder.trim(),
+        overwrite: fetchOverwrite,
+      };
+    }
     if (sending) {
       return {
         kind: "sendFile",
@@ -272,6 +311,7 @@
       }
       plan = planned;
       productionConfirmed = false;
+      guardedConfirmed = false;
       refused = false;
       if (planned.missingVariables.length > 0) {
         for (const name of planned.missingVariables) answers[name] ??= "";
@@ -297,6 +337,7 @@
           target,
           label,
           parallel ?? plan.defaultParallel,
+          guardedConfirmed,
         );
       } catch (reason) {
         refused = true;
@@ -363,6 +404,15 @@
     plan?.hosts.filter((host) => host.hostKeys).length ?? 0,
   );
 
+  /** The lines that can take a device down (#120), and whether the start
+   * needs the user's yes to them (production: always; elsewhere the
+   * preference). */
+  const guardedLines = $derived(plan ? jobGuardedLines(plan) : []);
+  const guarding = $derived(
+    plan !== null &&
+      guardAsks(plan, preferences.current.guardOutsideProduction),
+  );
+
   const ready = $derived(
     plan !== null &&
       plan.hosts.length > 0 &&
@@ -373,7 +423,8 @@
       parallelValid &&
       timesValid &&
       scriptOff === null &&
-      (plan.production.length === 0 || productionConfirmed),
+      (plan.production.length === 0 || productionConfirmed) &&
+      (!guarding || guardedConfirmed),
   );
 
   /** The production hosts that will run, by name (their id if names clash). */
@@ -389,9 +440,10 @@
 
   const STATE_LABELS: Record<HostState["kind"], string> = {
     waiting: "Waiting",
+    waitingForPort: "Waiting for its port",
     connecting: "Connecting",
-    running: sending ? "Sending" : "Running",
-    done: sending ? "Sent" : "Done",
+    running: sending ? "Sending" : fetching ? "Fetching" : "Running",
+    done: sending ? "Sent" : fetching ? "Fetched" : "Done",
     alreadyThere: "Already there",
     failed: "Failed",
     cancelled: "Cancelled",
@@ -430,7 +482,9 @@
           ? `Run a script for ${label}`
           : sending
             ? `Send a file to ${label}`
-            : `Run a snippet on ${label}`}
+            : fetching
+              ? `Fetch a file from ${label}`
+              : `Run a snippet on ${label}`}
   </h2>
 
   {#if scriptOff !== null && step !== "running"}
@@ -444,7 +498,73 @@
     </div>
   {/if}
 
-  {#if step === "file"}
+  {#if step === "file" && fetching}
+    <form
+      data-job-fetch-form
+      onsubmit={(event) => {
+        event.preventDefault();
+        void preflight();
+      }}
+    >
+      <label>
+        File on each host
+        <input
+          name="job-fetch-path"
+          bind:this={firstInput}
+          bind:value={fetchPath}
+          placeholder="/var/tmp/tech-support.tgz, or flash:crash.txt"
+          autocomplete="off"
+          spellcheck="false"
+        />
+      </label>
+      <label>
+        Folder on this computer
+        <span class="file-row">
+          <input
+            name="job-fetch-folder"
+            bind:value={fetchFolder}
+            placeholder="Each host gets a folder of its name in it"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button type="button" data-job="browse-folder" onclick={browseFolder}
+            >Browse…</button
+          >
+        </span>
+      </label>
+      <label class="check">
+        <input
+          type="checkbox"
+          name="job-fetch-overwrite"
+          bind:checked={fetchOverwrite}
+        />
+        <span>Replace a file of that name already in the host folder</span>
+      </label>
+      <p class="note" data-job-fetch-note>
+        The path may use the host variables snippets use, such as <code
+          >{"/flash/{{name}}-tech.tgz"}</code
+        >. Each file goes into <code>folder/host name/</code> under the name it
+        has on the host; a host name that is not a plain folder name (slashes,
+        reserved Windows names, trailing dots) is made one, and two hosts whose
+        names differ only in case get folders of their own. A file already there
+        is never replaced without the box above: the new one gets a numbered
+        name, such as <code>tech (2).tgz</code>. Nothing is written through a
+        link. Each host logs in with its own credential profile over a file
+        connection of its own (SFTP, or SCP where the device has no SFTP); a
+        host without the file fails with the device's message and the others go
+        on. Nothing is fetched before you start.
+      </p>
+      <div class="actions">
+        <button
+          type="submit"
+          class="primary"
+          data-job="plan"
+          disabled={busy || !fetchPath.trim() || !fetchFolder.trim()}
+          >Next</button
+        >
+      </div>
+    </form>
+  {:else if step === "file"}
     <form
       data-job-file-form
       onsubmit={(event) => {
@@ -569,22 +689,37 @@
             {/each}
           </select>
         </label>
-        <pre class="text" data-job-snippet-text>{snippets.find(
-            (entry) => entry.name === snippet,
-          )?.text ?? ""}</pre>
+        <pre class="text" data-job-snippet-text>{chosenSteps
+            ? stepsText(chosenSteps)
+            : (chosenSnippet?.text ?? "")}</pre>
         <label class="check">
           <input type="checkbox" name="job-carry-on" bind:checked={carryOn} />
           <span>Carry on after errors</span>
         </label>
-        <p class="note" data-job-carry-on-note>
-          Each host logs in with its own credential profile, over its own
-          session (your terminals are not touched), and gets the snippet line by
-          line, waiting for its prompt after each. A host stops at the first
-          line its device prints that matches its platform's error patterns
-          (such as <code>% Invalid input</code>), fails with that line and is
-          sent nothing more; with the option on, every line is sent whatever the
-          device answers. Nothing is sent before you start.
-        </p>
+        {#if chosenSteps}
+          <p class="note" data-job-steps-note>
+            This snippet has steps. Each host logs in with its own credential
+            profile, over its own session (your terminals are not touched), and
+            runs the steps as a terminal does: each line waits for what its step
+            waits for, questions get their answers, and values a step keeps are
+            the host's own. A stop pattern, a wait that runs out (a question
+            nothing answers) or a line that matches the platform's error
+            patterns fails that host at that step, and it is sent nothing more;
+            the other hosts carry on. With the option on, the platform's error
+            patterns are left alone; the snippet's own stops still stop. Nothing
+            is sent before you start.
+          </p>
+        {:else}
+          <p class="note" data-job-carry-on-note>
+            Each host logs in with its own credential profile, over its own
+            session (your terminals are not touched), and gets the snippet line
+            by line, waiting for its prompt after each. A host stops at the
+            first line its device prints that matches its platform's error
+            patterns (such as <code>% Invalid input</code>), fails with that
+            line and is sent nothing more; with the option on, every line is
+            sent whatever the device answers. Nothing is sent before you start.
+          </p>
+        {/if}
         <div class="actions">
           <button
             type="submit"
@@ -666,6 +801,13 @@
         {plan.step.kind === "script" ? plan.step.path : ""} runs for
         {plan.hosts.length === 1 ? "1 host" : `${plan.hosts.length} hosts`},
         {plan.skipped.length} skipped.
+      {:else if fetching && plan.step.kind === "fetchFile"}
+        <strong data-job-fetch-path>{plan.step.path}</strong> is fetched from
+        {plan.hosts.length === 1 ? "1 host" : `${plan.hosts.length} hosts`}
+        into <span data-job-fetch-folder>{plan.step.folder}</span>,
+        {plan.skipped.length} skipped{plan.step.overwrite
+          ? "; a file of that name is replaced"
+          : "; a file already there is kept (the new one gets a numbered name)"}.
       {:else if sending && plan.file}
         <strong data-job-file-name>{plan.file.name}</strong>
         (<span data-job-file-size={plan.file.size}
@@ -760,7 +902,9 @@
                     ? "In inventory"
                     : sending
                       ? "Gets it"
-                      : "Runs"}</td
+                      : fetching
+                        ? "Fetches"
+                        : "Runs"}</td
               >
               <td>{host.name}</td>
               <td>{host.address}</td>
@@ -771,6 +915,8 @@
               >
                 {[
                   host.destination ? `To ${host.destination}` : "",
+                  host.fetchFrom ? `From ${host.fetchFrom}` : "",
+                  host.fetchInto ? `Into ${host.fetchInto}` : "",
                   host.platform
                     ? `Platform ${host.platform}${sourceText(host.platformInUse)}`
                     : "",
@@ -794,6 +940,28 @@
                   {#if host.differs}
                     <span class="differs" data-job-differs={host.id}
                       >Differs from the other hosts</span
+                    >
+                  {/if}
+                {/if}
+                {#if (host.protocol === "telnet" && !host.tls) || host.protocol === "raw"}
+                  <span class="unencrypted" data-job-unencrypted
+                    >{host.protocol === "raw" ? "raw TCP" : "telnet"} (unencrypted):
+                    the login and everything sent go in the clear</span
+                  >
+                {/if}
+                {#if host.protocol === "serial" && host.serialPort}
+                  <span class="console" data-job-serial={host.serialPort}
+                    >serial console on {host.serialPort}: one host at a time on
+                    the port, and none while a terminal has it open</span
+                  >
+                  {#if host.logout}
+                    <span class="console" data-job-logout
+                      >logs out at the end with "{visible(host.logout)}"</span
+                    >
+                  {:else}
+                    <span class="unencrypted" data-job-no-logout
+                      >its platform has no logout command: the console stays
+                      logged in after the job</span
                     >
                   {/if}
                 {/if}
@@ -848,6 +1016,21 @@
         </tbody>
       </table>
     </div>
+    {#if guardedLines.length > 0}
+      <div class="guarded" data-job-guarded>
+        <GuardedLines lines={guardedLines} />
+        {#if guarding}
+          <label class="production-confirm">
+            <input
+              type="checkbox"
+              name="job-confirm-guarded"
+              bind:checked={guardedConfirmed}
+            />
+            <span>Send these lines</span>
+          </label>
+        {/if}
+      </div>
+    {/if}
     {#if plan.production.length > 0}
       <label class="production-confirm" data-job-production>
         <input
@@ -863,7 +1046,9 @@
               ? "Run the script for"
               : sending
                 ? "Send to"
-                : "Run on"}
+                : fetching
+                  ? "Fetch from"
+                  : "Run on"}
           {plan.production.length === 1
             ? "the production host"
             : `${plan.production.length} production hosts`}:
@@ -961,7 +1146,9 @@
             ? "Run the script for"
             : sending
               ? "Send to"
-              : "Run on"}
+              : fetching
+                ? "Fetch from"
+                : "Run on"}
         {plan.hosts.length}
         {plan.hosts.length === 1 ? "host" : "hosts"}</button
       >
@@ -989,7 +1176,9 @@
         open
       >
         <summary>
-          <span class="state {state.kind}">{STATE_LABELS[state.kind]}</span>
+          <span class="state {state.kind}"
+            >{stateText(state, STATE_LABELS)}</span
+          >
           <span
             >{plan.step.kind === "script"
               ? plan.step.path
@@ -1061,7 +1250,7 @@
   {:else if step === "running" && plan}
     <p class="note" data-job-progress data-finished={finished ? "" : undefined}>
       {finished ? "Finished" : "Running"}: {counts.done}
-      {sending ? "sent" : "done"}{counts.alreadyThere
+      {sending ? "sent" : fetching ? "fetched" : "done"}{counts.alreadyThere
         ? `, ${counts.alreadyThere} already there`
         : ""}, {counts.failed}
       failed{counts.cancelled ? `, ${counts.cancelled} cancelled` : ""} of
@@ -1084,7 +1273,9 @@
           open={plan.hosts.length === 1}
         >
           <summary>
-            <span class="state {state.kind}">{STATE_LABELS[state.kind]}</span>
+            <span class="state {state.kind}"
+              >{stateText(state, STATE_LABELS)}</span
+            >
             <span>{host.name}</span>
             {#if state.kind === "failed"}
               <span class="reason" data-job-reason>{state.reason}</span>
@@ -1097,7 +1288,7 @@
                 >{outcomeText(backups[host.id])}</span
               >
             {/if}
-            {#if sending && state.kind === "running" && progress[host.id]}
+            {#if filing && state.kind === "running" && progress[host.id]}
               {@const [done, total] = progress[host.id]}
               <span
                 class="sending"
@@ -1109,12 +1300,22 @@
                 {progressText(done, total)}
               </span>
             {/if}
-            {#if sending && live?.bytes[host.id] !== undefined}
+            {#if filing && live?.bytes[host.id] !== undefined}
               <span class="backup" data-job-bytes={live.bytes[host.id]}
                 >{sizeText(live.bytes[host.id])}</span
               >
             {/if}
+            {#if fetching && live?.fetched[host.id]}
+              <span class="backup" data-job-fetched={live.fetched[host.id].path}
+                >{live.fetched[host.id].path}</span
+              >
+            {/if}
           </summary>
+          {#if live?.retention?.[host.id]}
+            <p class="retention" data-job-retention={host.id}>
+              {live.retention[host.id]}
+            </p>
+          {/if}
           <pre data-job-output={host.id}>{outputs[host.id] ?? ""}</pre>
         </details>
       {/each}
@@ -1288,6 +1489,15 @@
     color: var(--warning);
   }
 
+  .unencrypted {
+    display: block;
+    color: var(--warning);
+  }
+
+  .console {
+    display: block;
+  }
+
   .sent-lines {
     margin: 0;
     padding: var(--space-1-5) var(--space-2) var(--space-1-5) var(--space-4);
@@ -1295,6 +1505,11 @@
     font-size: var(--text-xs);
     background: var(--surface);
     border-radius: var(--radius-sm);
+  }
+
+  /* A snippet's steps (#162) say their own numbers ("1. Send ..."). */
+  .sent-lines li[data-job-line-kind="step"] {
+    list-style: none;
   }
 
   .sent-lines code {
@@ -1378,6 +1593,11 @@
     color: var(--muted, inherit);
     font-size: var(--text-sm);
   }
+  .guarded {
+    display: grid;
+    gap: var(--space-2);
+  }
+
   .production-confirm {
     display: flex;
     gap: var(--space-2);
@@ -1445,6 +1665,13 @@
 
   .backup {
     color: var(--muted);
+  }
+
+  .retention {
+    margin: var(--space-1) 0;
+    padding-left: var(--space-1-5);
+    border-left: 2px solid var(--warning);
+    font-size: var(--text-xs);
   }
 
   .state.cancelled {

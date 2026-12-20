@@ -52,6 +52,7 @@ const EOS: PlatformDefinition = {
   checksumCommand: null,
   checksumAlgorithm: null,
   fileFolder: "/mnt/flash",
+  guardedCommands: null,
 };
 
 test("a changed definition says what it changes from the built-in one", () => {

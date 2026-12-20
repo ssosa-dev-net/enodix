@@ -114,18 +114,111 @@ In order of preference:
    (insecure)** button. It opens a tab running the computer's own `ssh`
    with the outdated algorithms allowed, and the header shows an
    **Insecure** marker. This is not an enodix SSH session: enodix does
-   not check the host key against its own list, log the session, use the
-   credential profile's password (you type it in the terminal; only the
-   profile's username is passed) or go through jump hosts (a host behind
-   one is refused). It is as insecure as the algorithms the device
-   forces on it. The button is in the main window's tabs, not in a
-   session window.
+   not use the credential profile's password (you type it in the
+   terminal; only the profile's username and key file are passed). It is
+   as insecure as the algorithms the device forces on it. The button is
+   in a session window's tabs too: there it opens the tab in the main
+   window, and the failed tab in the session window closes. The tab is logged like any
+   session when the host's logging is on (see
+   [Session logs](sessions.md#session-logs)): the log's header says
+   `Protocol: system ssh` and names the client as insecure, and the password
+   you type at the client's prompt is not in it (the client does not echo
+   it).
+
+   **The host key is checked against enodix's own list**, the one its SSH
+   sessions use, not against your `~/.ssh/known_hosts`:
+
+   - When enodix already trusts a key for the host, the client is given
+     that key (and any certificate authority of yours that vouches for
+     the host) and nothing else, with strict checking. A device that
+     presents another key is refused: the client says the host
+     identification has changed and the connection is not made. Its
+     advice to edit the file it names does not apply: that file is a
+     temporary copy. If the device's key really changed, remove the old
+     key from `<data folder>\known_hosts` and open the tab again.
+   - When enodix has no key for the host, it first has the client fetch
+     the device's key (no login is tried), then shows you the key's type
+     and fingerprint as for any new host. **Trust and remember** or
+     **Trust once** lets the client connect with that key alone;
+     with **Cancel** the client never connects. A host enodix trusts only
+     through a certificate authority, that presents a plain key rather
+     than a certificate, is asked about the same way, with a warning that
+     the device did not present a certificate your authority signed;
+     Cancel has the focus. If the key cannot be fetched
+     (the device cannot be reached, or the client cannot agree on
+     algorithms with it) nothing is asked: the client runs with no key for
+     the host, so it stops and its own message says why. A device that
+     does not answer within 15 seconds ends the tab with a message saying
+     the key could not be fetched in time.
+   - A key a `@revoked` line names for the host is refused without
+     asking, with a message that says it is revoked.
+
+   **Your `~/.ssh/config` no longer applies to this tab.** The client
+   reads no configuration file (`ssh -F none`), so `Ciphers`,
+   `KexAlgorithms`, `MACs`, `HostKeyAlgorithms`, a per-host
+   `IdentityFile`, `User`, `HostName`, `Port`, `ProxyJump`,
+   `ProxyCommand`, a `KnownHostsCommand` or a shared connection written
+   there are all ignored. What the client is given instead:
+
+   - the outdated algorithms it knows (the table below), added to its own
+     defaults;
+   - the host's address and port, and the credential profile's username;
+   - the profile's key file when the profile logs in with one (`-i`, with
+     `IdentitiesOnly`, so only that key is offered; you type its
+     passphrase in the terminal). A relative path is taken from enodix's
+     own working folder, as for an SSH session. A path with `${` in it
+     ends the tab before the client starts, with a message: the client
+     would read it as a variable. Move or rename that key file. With no key file, the client offers its
+     default keys (`~/.ssh/id_*`) and your SSH agent's, as it would
+     anyway;
+   - enodix's host keys, as above.
+
+   A DSA (`ssh-dss`) key of yours was usable only when your config turned
+   on `PubkeyAcceptedAlgorithms +ssh-dss` for the host; that no longer
+   applies, so such a key is not offered. Use a password, an RSA key, or
+   a session started by hand.
+
+   **A host behind jump hosts is reached through them.** The computer's
+   `ssh` does not connect to the jump hosts: enodix does, with its own SSH,
+   exactly as for an SSH session through them. Each jump host's key is
+   checked against enodix's list (a new one is asked about in the tab, a
+   revoked one is refused), and each logs in with its own credential
+   profile, or asks for its login in the tab. enodix then opens a tunnel:
+   a new port on `127.0.0.1` that takes one connection, which the last
+   jump host carries to the device; the port stays held, accepting nothing
+   else, until that connection ends. The client connects to that port and
+   checks the device's key (by the device's name, not by `127.0.0.1`), as
+   above. Only the leg from the last jump host to the device uses the
+   outdated algorithms. A jump host that cannot reach the device ends the
+   tab with a message that names it, before the client starts, and the
+   tab's header names the jump host as for an SSH session. The log's
+   header lists the jump hosts.
+
+   The tunnel's port is reachable from your computer only, but by any
+   program on it, of your account or another, for the moment between
+   opening and the client's connection: a program that connected first
+   would get the one connection to the device instead (it skips the jump
+   hosts' logins, not the device's), and the tab's client would then be
+   refused and say so. enodix does not yet check that the connection comes
+   from your own account, which matters on a computer others log in to. The port and the jump hosts' connections close when
+   the tab's session ends. When the jump host itself is the one that
+   offers only unsupported algorithms, the button is not offered: enodix
+   connects the jump hosts itself, and would fail the same way.
+
+   The keys are written for each session into a new folder in your
+   temporary folder that only your account can open, and removed when
+   the session ends. A folder left behind by a crash is removed the next
+   time a system ssh tab opens, once it is older than ten minutes and no
+   session is using it.
 
    **What this reaches depends on the client.** A current OpenSSH has
    itself dropped some of these algorithms, and refuses a whole option
    that names one it does not know. enodix therefore asks the client
    (`ssh -Q`) what it knows and passes only that; if the client cannot be
-   asked, it passes none and the client's own message shows. As the two
+   asked, it passes none and the client's own message shows. The tab opens
+   first and its status line says "Connecting: asking ssh which algorithms
+   it supports…" while it asks (a client can be slow the first time);
+   closing the tab then starts nothing. As the two
    clients on the computer this was written on report it (OpenSSH for
    Windows 9.5 and OpenSSH 10.6 from Git):
 

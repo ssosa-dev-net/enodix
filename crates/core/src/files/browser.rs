@@ -23,18 +23,36 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-use super::sftp::{EntryKind, FileError, RemoteEntry, Sftp, StartError};
+mod edit;
+mod folder;
+mod permissions;
+mod sync;
+pub use edit::{
+    sweep_edit_scratch, EditError, EditFormat, EditOpened, FileVersion, LineEnding, SaveOptions,
+    SaveOutcome, TextEncoding, EDIT_MAX_BYTES, SCRATCH_KEPT,
+};
+pub use folder::{
+    FolderFailure, FolderPlan, FolderRunId, FolderStarted, FolderSummary, PlanId, Skipped,
+    FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX,
+};
+pub use permissions::Permissions;
+pub use sync::{Side, SyncDelete, SyncItem, SyncMode, SyncPlan, SyncReason};
+
+use super::sftp::{EntryKind, FileError, RemoteEntry, Sftp, Space, StartError};
 use super::transfer::{
     Connect, ConnectFailure, Connecting, Direction, Hashes, Link, Outcome, Partial, Presence,
     ResumeError, ResumeOffer, SizeCheck, Status, Transfer, TransferError, TransferId,
-    TransferWatch, Transfers,
+    TransferWatch, Transfers, PARALLEL_DEFAULT,
 };
 use super::verify::{ChecksumMismatch, UploadCheck, Verification};
 use super::{Files, Protocol, Scp};
+use crate::credentials::AddressChange;
 use crate::known_hosts::KnownHosts;
 use crate::platform::PlatformDefinition;
 use crate::session::connection::{ConnectError, FileConnection, OpeningEvent};
-use crate::session::{HostKeyDecision, HostKeyQuestion, LoginPrompt, QuestionId, Reply, SshTarget};
+use crate::session::{
+    HostKeyDecision, HostKeyQuestion, LockGate, LoginPrompt, QuestionId, Reply, SshTarget,
+};
 
 /// How long a closed browser's connection stays for its host's cancelled
 /// transfer to clean up (remove its partial file).
@@ -107,9 +125,19 @@ pub enum BrowseError {
     BadName { reason: String },
     #[error("{0}")]
     File(#[from] FileError),
+    /// A mode that is not up to four octal digits (#167).
+    #[error("{reason}")]
+    BadMode { reason: String },
+    /// The device took a new mode, but asking what it holds now failed
+    /// (#167): the change was made.
+    #[error("the permissions were changed, but reading them back failed: {reason}")]
+    ChangedNotRead { reason: String },
     /// A transfer cannot go on from where it stopped.
     #[error("{0}")]
     Resume(#[from] ResumeError),
+    /// A folder the device says it has no room for (#165).
+    #[error("the device has {free} bytes free and the folder is {needed} bytes: it may not fit. Nothing was sent")]
+    NoRoom { free: u64, needed: u64 },
 }
 
 enum Command {
@@ -141,12 +169,29 @@ struct Slot {
     asking: Arc<AtomicBool>,
     /// How the browser's uploads are checked on the device (#166).
     check: UploadCheck,
+    /// Its transfers give the finished file its source's modification time
+    /// (#167). On as it starts.
+    keep_times: Arc<AtomicBool>,
+    /// Its SCP transfers send the file's time too (`scp -p`). Off as it
+    /// starts: a device's `scp` may refuse the flag (#167).
+    keep_times_scp: Arc<AtomicBool>,
+    /// The window whose tab it serves, once named ([`FileBrowsers::set_owner`]).
+    owner: Option<u64>,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// The numbers of an upload that does not fit (#167).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct NotEnoughSpace {
+    /// Bytes the device says are free in the folder.
+    pub free: u64,
+    /// Bytes the file needs.
+    pub needed: u64,
 }
 
 /// A transfer a browser added, as the Files tab lists it.
@@ -170,7 +215,11 @@ pub struct Added {
 /// A transfer's [`Status`] as the Files tab shows it: the outcome's parts
 /// in the app's words.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum TransferState {
     Waiting,
     /// Connecting for the transfer (SCP).
@@ -194,6 +243,12 @@ pub enum TransferState {
         placed: Option<String>,
         /// What the check on the device said (#166).
         verification: Verification,
+        /// Why the file's modification time was not kept, when it was
+        /// asked to be and was not (#167).
+        time: Option<String>,
+        /// A resume that sent the whole file again, its part being no
+        /// longer the file's (#359): why.
+        restarted: Option<String>,
     },
     Failed {
         /// The device's words, or the app's.
@@ -202,6 +257,9 @@ pub enum TransferState {
         /// place, which it was not allowed to (#168): sent again with
         /// `send_in_place`, it goes.
         in_place_only: bool,
+        /// An upload the device said it has no room for, before a byte was
+        /// sent (#167): the numbers for the question; `send_anyway` sends it.
+        not_enough_space: Option<NotEnoughSpace>,
         /// The app's hint for that refusal, apart from it.
         hint: Option<String>,
         /// What was left behind.
@@ -212,6 +270,10 @@ pub enum TransferState {
         /// For an upload whose checksum on the device differs: both
         /// values (#166).
         checksum: Option<ChecksumMismatch>,
+        /// A synchronisation's copy left out because its target changed
+        /// since the comparison (#359): not a failure, and the run's
+        /// summary counts it as left out.
+        left_out: bool,
     },
     Cancelled {
         partial: String,
@@ -237,6 +299,8 @@ impl From<&Status> for TransferState {
                 checked: done.size == SizeCheck::Checked,
                 placed: done.placed.note(),
                 verification: done.verification.clone(),
+                time: done.time.note(),
+                restarted: done.restarted.clone(),
             },
             Status::Finished(Outcome::Failed { error, partial }) => Self::Failed {
                 reason: error.to_string(),
@@ -244,6 +308,13 @@ impl From<&Status> for TransferState {
                     error,
                     TransferError::OnlyInPlace { .. } | TransferError::NoRoomForCopy { .. }
                 ),
+                not_enough_space: match error {
+                    TransferError::NotEnoughSpace { free, needed, .. } => Some(NotEnoughSpace {
+                        free: *free,
+                        needed: *needed,
+                    }),
+                    _ => None,
+                },
                 hint: match error {
                     TransferError::Scp(error) => error.hint().map(str::to_owned),
                     _ => None,
@@ -262,6 +333,7 @@ impl From<&Status> for TransferState {
                     }),
                     _ => None,
                 },
+                left_out: matches!(error, TransferError::TargetChanged { .. }),
             },
             Status::Finished(Outcome::Cancelled { partial }) => Self::Cancelled {
                 partial: partial.to_string(),
@@ -297,7 +369,11 @@ pub async fn follow(
 pub fn existing_locally(folder: &Path, names: &[String]) -> Vec<String> {
     names
         .iter()
-        .filter(|name| local_path(folder, name).is_ok_and(|path| path.exists()))
+        .filter(|name| {
+            // Any entry counts, a link that points nowhere included: the
+            // download would put its file over it.
+            local_path(folder, name).is_ok_and(|path| std::fs::symlink_metadata(path).is_ok())
+        })
         .cloned()
         .collect()
 }
@@ -306,28 +382,30 @@ pub fn existing_locally(folder: &Path, names: &[String]) -> Vec<String> {
 /// unless the name cannot be one file there. A device names files as it
 /// likes: on Unix a backslash or a colon is an ordinary character, while on
 /// Windows `..\x`, `C:x` or `\\server\share` would leave `into` or name
-/// another computer. Refused on every system, the same as a log's name:
-/// control characters, `/ \ : * ? " < > |`, Windows' device names, a
-/// trailing dot or space (Windows drops it), and anything that is not one
-/// plain name.
+/// another computer. Refused on every system by the one rule for a name a
+/// device gives ([`crate::names::plain_file_name`], ZMODEM's and the TFTP
+/// server's too, #351).
 fn local_path(into: &Path, name: &str) -> Result<PathBuf, BrowseError> {
-    let refused = || {
-        bad_name(&format!(
-            "{name} cannot be a file here: rename it on the device first (a local \
-             name cannot hold control characters or / \\ : * ? \" < > |, be a \
-             Windows device name such as CON, or end in a dot or a space)"
-        ))
-    };
-    if name.chars().any(crate::workspace::forbidden_in_file_names)
-        || crate::workspace::is_device_name(name)
-        || name.ends_with(['.', ' '])
-    {
-        return Err(refused());
+    if let Err(why) = crate::names::plain_file_name(name) {
+        return Err(bad_name(&format!(
+            "{name} cannot be a file here ({why}): rename it on the device first"
+        )));
     }
     let mut parts = Path::new(name).components();
     match (parts.next(), parts.next()) {
         (Some(std::path::Component::Normal(_)), None) => Ok(into.join(name)),
-        _ => Err(refused()),
+        _ => Err(bad_name(&format!(
+            "{name} cannot be a file here: rename it on the device first"
+        ))),
+    }
+}
+
+/// [`FileBrowsers::locks`], as it changes.
+struct LockSignal(tokio::sync::watch::Sender<u64>);
+
+impl Default for LockSignal {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(0).0)
     }
 }
 
@@ -340,11 +418,41 @@ pub struct FileBrowsers {
     transfers: Transfers,
     /// Every host given a transfer, for [`FileBrowsers::close_all`].
     hosts: Mutex<HashSet<String>>,
+    /// Folder plans waiting for a yes, and started folders (#165).
+    plans: Mutex<HashMap<u64, folder::StoredPlan>>,
+    syncs: Mutex<HashMap<u64, sync::StoredSync>>,
+    runs: Mutex<HashMap<u64, folder::Run>>,
+    next_plan: AtomicU64,
+    /// How many times the logins were dropped ([`Self::forget_logins`]):
+    /// a browser still logging in at a lock keeps nothing (#96).
+    locks: Arc<AtomicU64>,
+    /// The same count, for the browsers waiting for the user to follow
+    /// (#355: a lock ends a card with a stored login behind it).
+    lock_signal: LockSignal,
+    /// The transfers each window's tabs added to a host (#167), by window
+    /// and host so that a reconnect (a new browser) keeps them: closing the
+    /// tab cancels these, and only these, whatever other tabs the host has.
+    owned: Mutex<HashMap<(u64, String), Vec<TransferId>>>,
+    /// Where the editor's scratch folders go (#359): the app's private
+    /// data folder; the system's temporary folder when none was given.
+    scratch: Option<PathBuf>,
 }
 
 impl FileBrowsers {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// As [`Self::new`], with the editor's scratch folders (a device's file
+    /// in transit, a configuration often) made in `folder`, the app's
+    /// private data folder, instead of the system's temporary folder
+    /// (#359). Old ones a crash left there are removed by
+    /// [`sweep_edit_scratch`], which the app runs at start.
+    pub fn with_scratch_folder(folder: PathBuf) -> Self {
+        Self {
+            scratch: Some(folder),
+            ..Self::default()
+        }
     }
 
     fn slots(&self) -> MutexGuard<'_, HashMap<BrowserId, Slot>> {
@@ -367,12 +475,23 @@ impl FileBrowsers {
         start: Option<String>,
         platform: Option<&PlatformDefinition>,
     ) -> (BrowserId, mpsc::UnboundedReceiver<BrowserEvent>) {
-        self.open_checking(host, target, known_hosts, start, platform, UploadCheck::Off)
+        self.open_checking(
+            host,
+            target,
+            known_hosts,
+            start,
+            platform,
+            UploadCheck::Off,
+            Vec::new(),
+        )
     }
 
     /// As [`Self::open`], and the browser's uploads are checked on the
     /// device as `check` says once sent (#166; build it with
-    /// `Workspace::upload_check`).
+    /// `Workspace::upload_check`). A host-key question about a host of
+    /// `moves` says it moved (#93; `Profiles::address_changes`, worked out
+    /// before the target).
+    #[allow(clippy::too_many_arguments)]
     pub fn open_checking(
         &self,
         host: &str,
@@ -381,18 +500,64 @@ impl FileBrowsers {
         start: Option<String>,
         platform: Option<&PlatformDefinition>,
         check: UploadCheck,
+        moves: Vec<AddressChange>,
+    ) -> (BrowserId, mpsc::UnboundedReceiver<BrowserEvent>) {
+        let as_of = self.locks();
+        self.open_checking_as_of(
+            host,
+            target,
+            known_hosts,
+            start,
+            platform,
+            check,
+            moves,
+            as_of,
+        )
+    }
+
+    /// How many times the logins were dropped so far
+    /// ([`Self::forget_logins`]): read it before working the target out,
+    /// and give it to [`Self::open_checking_as_of`].
+    pub fn locks(&self) -> u64 {
+        self.locks.load(Ordering::SeqCst)
+    }
+
+    /// [`Self::open_checking`], for a `target` worked out when
+    /// [`Self::locks`] was `as_of`: if the logins were dropped since (#96:
+    /// the vault was locked), the browser does not go on with it once its
+    /// login is made ([`VAULT_LOCKED_WHILE_LOGGING_IN`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_checking_as_of(
+        &self,
+        host: &str,
+        target: SshTarget,
+        known_hosts: KnownHosts,
+        start: Option<String>,
+        platform: Option<&PlatformDefinition>,
+        check: UploadCheck,
+        moves: Vec<AddressChange>,
+        as_of: u64,
     ) -> (BrowserId, mpsc::UnboundedReceiver<BrowserEvent>) {
         let id = BrowserId(self.next.fetch_add(1, Ordering::Relaxed) + 1);
         let (events_tx, events) = mpsc::unbounded_channel();
         let (commands_tx, commands) = mpsc::unbounded_channel();
         let open = Arc::new(Mutex::new(Reach::default()));
         let asking = Arc::new(AtomicBool::new(false));
+        // A card with a stored login behind it ends at a lock (#355).
+        let lock_gate = target
+            .holds_stored_login()
+            .then(|| LockGate::new(self.lock_signal.0.subscribe(), as_of));
         let task = tokio::spawn(run(
             Run {
+                lock_gate,
+                locks: self.locks.clone(),
+                as_of,
+                key: id.0,
                 host: host.to_owned(),
                 transfers: self.transfers.clone(),
                 target,
                 known_hosts,
+                moves,
                 start,
                 platform: platform.cloned(),
                 asking: asking.clone(),
@@ -410,9 +575,124 @@ impl FileBrowsers {
                 open,
                 asking,
                 check,
+                keep_times: Arc::new(AtomicBool::new(true)),
+                keep_times_scp: Arc::new(AtomicBool::new(false)),
+                owner: None,
             },
         );
         (id, events)
+    }
+
+    /// Names the window (any number the caller keeps) whose Files tab the
+    /// browser serves (#167), so that closing one window's tab or the window
+    /// itself leaves the browsers of another window's tab to the same host
+    /// alone ([`Self::close_host_of`], [`Self::close_owner`]).
+    pub fn set_owner(&self, id: BrowserId, owner: u64) {
+        if let Some(slot) = self.slots().get_mut(&id) {
+            slot.owner = Some(owner);
+        }
+    }
+
+    /// The host's Files tab of `owner` closed (#167): its browsers close and
+    /// the transfers they added are cancelled, running and waiting, and
+    /// nothing else: another window's tab to the host keeps its connection
+    /// and its transfers. Those may run over this tab's connection (the
+    /// host's link is the newest browser's): each running transfer holds the
+    /// connection it runs on until it ends, and the host's waiting ones go
+    /// on over the other tab's (#348). With no other owner on the host this
+    /// is [`Self::close_host`]. A cancelled upload removes its partial file
+    /// over its own connection first, as for a closed host.
+    pub fn close_host_of(&self, host: &str, owner: u64) {
+        self.prune_owned();
+        let (mine, mut others): (Vec<BrowserId>, bool) = {
+            let slots = self.slots();
+            let mut mine = Vec::new();
+            let mut others = false;
+            for (id, slot) in slots.iter().filter(|(_, slot)| slot.host == host) {
+                if slot.owner == Some(owner) {
+                    mine.push(*id);
+                } else {
+                    others = true;
+                }
+            }
+            (mine, others)
+        };
+        let ids: Vec<TransferId> = {
+            let mut owned = self.owned();
+            // A tab of another window that is mid-reconnect has no browser
+            // but still has transfers on the host.
+            others |= owned
+                .keys()
+                .any(|(window, other)| *window != owner && other == host);
+            owned.remove(&(owner, host.to_owned())).unwrap_or_default()
+        };
+        if !others {
+            return self.close_host(host);
+        }
+        for id in &ids {
+            self.transfers.cancel_closing(*id);
+        }
+        let closing: Vec<(BrowserId, Slot)> = {
+            let mut all = self.slots();
+            mine.iter()
+                .filter_map(|id| all.remove(id).map(|slot| (*id, slot)))
+                .collect()
+        };
+        // Released with the slots unlocked: the host's link goes to a
+        // browser still open on it.
+        let slots: Vec<Slot> = closing
+            .into_iter()
+            .map(|(id, slot)| {
+                self.release(id, &slot);
+                slot
+            })
+            .collect();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return drop(slots);
+        };
+        let transfers = self.transfers.clone();
+        let host = host.to_owned();
+        runtime.spawn(async move {
+            let _ = tokio::time::timeout(CLOSE_WAIT, async {
+                while ids.iter().any(|id| transfers.is_active(*id)) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                while transfers.discarding(&host) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
+            drop(slots);
+        });
+    }
+
+    /// The window `owner` is gone (#167): every host it had a browser on is
+    /// closed for it ([`Self::close_host_of`]).
+    pub fn close_owner(&self, owner: u64) {
+        let mut hosts: HashSet<String> = self
+            .slots()
+            .values()
+            .filter(|slot| slot.owner == Some(owner))
+            .map(|slot| slot.host.clone())
+            .collect();
+        // A tab whose browser was replaced (a reconnect) still has its transfers.
+        hosts.extend(
+            self.owned()
+                .keys()
+                .filter(|(window, _)| *window == owner)
+                .map(|(_, host)| host.clone()),
+        );
+        for host in hosts {
+            self.close_host_of(&host, owner);
+        }
+    }
+
+    /// How many browsers `owner`'s tabs have open (#167).
+    pub fn owned_by(&self, owner: u64) -> usize {
+        self.slots()
+            .values()
+            .filter(|slot| slot.owner == Some(owner))
+            .count()
     }
 
     fn command(&self, id: BrowserId, command: Command) {
@@ -458,27 +738,78 @@ impl FileBrowsers {
     }
 
     /// Closes the browser and its connection; nothing more is reported. A
-    /// transfer asking over it is cancelled, and the host's waiting ones
-    /// wait for the next browser to ask over.
+    /// transfer asking over it is cancelled; one running over its SFTP
+    /// connection holds it until it ends (#348). The host's waiting ones go
+    /// on over another browser open on the host, else wait for the next.
     pub fn close(&self, id: BrowserId) {
         let slot = self.slots().remove(&id);
         if let Some(slot) = &slot {
-            let link = slot
-                .open
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .link
-                .clone();
-            if let Some(link) = link {
-                self.transfers.forget_scp(&slot.host, &link);
-            }
-            if slot.asking.load(Ordering::SeqCst) {
-                if let Some(running) = self.transfers.running(&slot.host) {
-                    self.transfers.cancel(running);
-                }
-            }
+            self.release(id, slot);
         }
         drop(slot);
+    }
+
+    /// What closing a browser undoes besides dropping its slot.
+    fn release(&self, id: BrowserId, slot: &Slot) {
+        self.transfers.remove_notice(&slot.host, id.0);
+        let link = slot
+            .open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .link
+            .clone();
+        // The host's transfers go on over another browser's link (#348).
+        let others: Vec<Link> = self
+            .slots()
+            .values()
+            .filter(|other| other.host == slot.host)
+            .filter_map(|other| {
+                other
+                    .open
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .link
+                    .clone()
+            })
+            .collect();
+        self.transfers.hand_over(&slot.host, link.as_ref(), others);
+        if slot.asking.load(Ordering::SeqCst) {
+            for connecting in self.transfers.connecting(&slot.host) {
+                self.transfers.cancel(connecting);
+            }
+        }
+    }
+
+    fn owned(&self) -> MutexGuard<'_, HashMap<(u64, String), Vec<TransferId>>> {
+        self.owned.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The key `browser`'s transfers are kept under: its window (any, until
+    /// named) and host.
+    fn owner_key(&self, browser: BrowserId) -> Option<(u64, String)> {
+        let slots = self.slots();
+        let slot = slots.get(&browser)?;
+        Some((slot.owner.unwrap_or(u64::MAX), slot.host.clone()))
+    }
+
+    fn own(&self, browser: BrowserId, transfer: TransferId) {
+        if let Some(key) = self.owner_key(browser) {
+            self.prune_owned();
+            self.owned().entry(key).or_default().push(transfer);
+        }
+    }
+
+    /// Forgets the transfers that are done or forgotten, and the entries left empty, so a
+    /// long-lived tab's list stays small.
+    fn prune_owned(&self) {
+        let mut owned = self.owned();
+        for ids in owned.values_mut() {
+            // A failed or cancelled one that can still be resumed keeps its tab.
+            ids.retain(|id| {
+                self.transfers.is_active(*id) || self.transfers.ended_transfer(*id).is_some()
+            });
+        }
+        owned.retain(|_, ids| !ids.is_empty());
     }
 
     /// Closes the host's browsers and cancels its transfers, running and
@@ -498,9 +829,35 @@ impl FileBrowsers {
         self.drop_after_cancelled(vec![host.to_owned()], slots);
     }
 
+    /// Drops the logins kept for later connections (#96: the vault was
+    /// locked): an SCP-only browser's transfers are refused from now on
+    /// ([`super::VAULT_LOCKED_LOGIN`]) and its tab is told it lost its
+    /// login; a browser connected over SFTP stays connected.
+    pub fn forget_logins(&self) {
+        // First: a browser that keeps its link after this sees it.
+        let locks = self.locks.fetch_add(1, Ordering::SeqCst) + 1;
+        self.lock_signal.0.send_replace(locks);
+        let links: Vec<Link> = self
+            .slots()
+            .values()
+            .filter_map(|slot| {
+                slot.open
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .link
+                    .clone()
+            })
+            .collect();
+        for link in links {
+            link.forget_login();
+        }
+        self.transfers.forget_logins();
+    }
+
     /// Closes every browser and cancels every transfer (the window that
     /// showed them is gone).
     pub fn close_all(&self) {
+        self.owned().clear();
         let slots: Vec<Slot> = self.slots().drain().map(|(_, slot)| slot).collect();
         let hosts: Vec<String> = self.hosts().drain().collect();
         for host in &hosts {
@@ -562,8 +919,40 @@ impl FileBrowsers {
         id: BrowserId,
         transfers: Vec<(String, Transfer)>,
     ) -> Result<Vec<(Added, TransferWatch)>, BrowseError> {
+        self.add_keeping(id, transfers, true)
+    }
+
+    /// As [`Self::add`]; `keep` says whether a failed or cancelled SFTP
+    /// transfer keeps its partial file to go on from (the tab's own do; a
+    /// folder's files do not).
+    fn add_keeping(
+        &self,
+        id: BrowserId,
+        transfers: Vec<(String, Transfer)>,
+        keep: bool,
+    ) -> Result<Vec<(Added, TransferWatch)>, BrowseError> {
+        self.add_with(id, transfers, keep, true)
+    }
+
+    /// As [`Self::add_keeping`]; `times` says whether the browser's
+    /// [`Self::keep_times`] choice applies (the editor's scratch files
+    /// have no time worth keeping).
+    fn add_with(
+        &self,
+        id: BrowserId,
+        transfers: Vec<(String, Transfer)>,
+        keep: bool,
+        times: bool,
+    ) -> Result<Vec<(Added, TransferWatch)>, BrowseError> {
         let (host, link, check) = self.link_checking(id)?;
         let scp = link.protocol() == Protocol::Scp;
+        // SFTP sets the time after the transfer; SCP only sends it, with
+        // `-p`, which is its own choice (a device may refuse it).
+        let times = times
+            && match scp {
+                true => self.keep_times_scp(id),
+                false => self.keep_times(id),
+            };
         // A link the engine dropped (an SCP connection that failed) is
         // given again: the browser still reaches the device that way.
         if !self.transfers.is_connected(&host) {
@@ -574,17 +963,17 @@ impl FileBrowsers {
             .into_iter()
             .map(|(name, transfer)| {
                 // The tab keeps a partial file to go on from (#164).
-                let transfer = transfer.keep_part(true);
-                let transfer = match transfer.direction {
-                    Direction::Upload => transfer.checking(check.clone()),
-                    Direction::Download => transfer,
-                };
+                let transfer = transfer.keep_part(keep).keeping_time(times);
+                // An upload is checked on the device once sent; a download
+                // only when it went on from a part (#359).
+                let transfer = transfer.checking(check.clone());
                 let direction = transfer.direction;
                 let remote = transfer.remote.clone();
                 let local = transfer.local.clone();
-                let (id, watch) = self.transfers.add(&host, transfer);
+                let (transfer_id, watch) = self.transfers.add(&host, transfer);
+                self.own(id, transfer_id);
                 let added = Added {
-                    id,
+                    id: transfer_id,
                     direction,
                     name,
                     remote,
@@ -594,6 +983,59 @@ impl FileBrowsers {
                 (added, watch)
             })
             .collect())
+    }
+
+    /// How many transfers the browser's host runs at once (#167): up to
+    /// [`super::PARALLEL_MAX`], [`PARALLEL_DEFAULT`] until set. A device that
+    /// refuses an extra channel lowers it, and the tab is told once
+    /// ([`BrowserEvent::Notice`]).
+    pub fn parallel(&self, id: BrowserId) -> usize {
+        self.slots()
+            .get(&id)
+            .map_or(PARALLEL_DEFAULT, |slot| self.transfers.parallel(&slot.host))
+    }
+
+    /// Sets how many transfers the browser's host runs at once, between 1
+    /// and [`PARALLEL_MAX`] (clamped). Running ones go on.
+    pub fn set_parallel(&self, id: BrowserId, count: usize) {
+        let host = self.slots().get(&id).map(|slot| slot.host.clone());
+        if let Some(host) = host {
+            self.transfers.set_parallel(&host, count);
+        }
+    }
+
+    /// Whether the browser's SFTP transfers keep the files' modification
+    /// time (#167). On as a browser opens.
+    pub fn keep_times(&self, id: BrowserId) -> bool {
+        self.slots()
+            .get(&id)
+            .is_none_or(|slot| slot.keep_times.load(Ordering::Relaxed))
+    }
+
+    /// Whether the browser's SCP transfers send `-p`, to keep the files'
+    /// modification time (#167). Off as a browser opens.
+    pub fn keep_times_scp(&self, id: BrowserId) -> bool {
+        self.slots()
+            .get(&id)
+            .is_some_and(|slot| slot.keep_times_scp.load(Ordering::Relaxed))
+    }
+
+    /// Chooses whether the browser's SCP transfers added from now on run
+    /// `scp -p` (#167). Some devices refuse the flag, so it is never sent
+    /// unless this is on.
+    pub fn set_keep_times_scp(&self, id: BrowserId, keep: bool) {
+        if let Some(slot) = self.slots().get(&id) {
+            slot.keep_times_scp.store(keep, Ordering::Relaxed);
+        }
+    }
+
+    /// Chooses whether the browser's SFTP transfers added from now on keep
+    /// the files' modification time (#167): uploads and downloads give the
+    /// finished file its source's time (SCP: see [`Self::set_keep_times_scp`]).
+    pub fn set_keep_times(&self, id: BrowserId, keep: bool) {
+        if let Some(slot) = self.slots().get(&id) {
+            slot.keep_times.store(keep, Ordering::Relaxed);
+        }
     }
 
     /// Uploads the local files `locals` into `folder` on the device, under
@@ -628,7 +1070,7 @@ impl FileBrowsers {
         let transfers = names
             .into_iter()
             .map(|name| {
-                let name = checked_name(&name)?.to_owned();
+                listed_name(&name)?;
                 let remote = join_path(folder, &name);
                 let local = local_path(into, &name)?;
                 Ok((name, Transfer::download(remote, local)))
@@ -660,6 +1102,18 @@ impl FileBrowsers {
         self.send_allowing(id, local, remote, true)
     }
 
+    /// As [`Self::send`], whatever the device says about its free space
+    /// (the answer to a transfer that failed with
+    /// `TransferError::NotEnoughSpace`, #167).
+    pub fn send_anyway(
+        &self,
+        id: BrowserId,
+        local: PathBuf,
+        remote: &str,
+    ) -> Result<(Added, TransferWatch), BrowseError> {
+        self.send_with(id, local, remote, false, true)
+    }
+
     fn send_allowing(
         &self,
         id: BrowserId,
@@ -667,14 +1121,25 @@ impl FileBrowsers {
         remote: &str,
         in_place: bool,
     ) -> Result<(Added, TransferWatch), BrowseError> {
-        let remote = remote.trim();
-        let name = checked_name(remote_name(remote))
+        self.send_with(id, local, remote, in_place, false)
+    }
+
+    fn send_with(
+        &self,
+        id: BrowserId,
+        local: PathBuf,
+        remote: &str,
+        in_place: bool,
+        ignore_space: bool,
+    ) -> Result<(Added, TransferWatch), BrowseError> {
+        let name = listed_name(remote_name(remote))
             .map_err(|_| bad_name("a path on the device, ending in the file's name, is needed"))?
             .to_owned();
         local_name(&local)?;
         let upload = Transfer::upload(local, remote)
             .in_place(in_place)
-            .write_in_place(in_place);
+            .write_in_place(in_place)
+            .ignore_space(ignore_space);
         let mut added = self.add(id, vec![(name, upload)])?;
         Ok(added.pop().expect("one added"))
     }
@@ -687,13 +1152,20 @@ impl FileBrowsers {
         remote: &str,
         into: &Path,
     ) -> Result<(Added, TransferWatch), BrowseError> {
-        let remote = remote.trim();
-        let name = checked_name(remote_name(remote))
+        let name = listed_name(remote_name(remote))
             .map_err(|_| bad_name("a path to a file on the device is needed"))?
             .to_owned();
         let local = local_path(into, &name)?;
         let mut added = self.add(id, vec![(name, Transfer::download(remote, local))])?;
         Ok(added.pop().expect("one added"))
+    }
+
+    /// The free and total space of the file system holding `folder`, where
+    /// the device says (#167). `None` is unknown: over SCP, or a device
+    /// without the statvfs extension. Never a guess.
+    pub async fn space(&self, id: BrowserId, folder: &str) -> Result<Option<Space>, BrowseError> {
+        let (_, link) = self.link(id)?;
+        Ok(link.space(folder).await?)
     }
 
     /// Which of `names` are already in `folder` on the device. Over SCP
@@ -725,11 +1197,37 @@ impl FileBrowsers {
     /// Goes on with a failed or cancelled transfer from its kept partial
     /// file, as a new transfer after the host's others (#164).
     pub fn resume(&self, transfer: TransferId) -> Result<(Added, TransferWatch), BrowseError> {
+        self.resume_with(transfer, false)
+    }
+
+    /// As [`Self::resume`], whatever the device says about its free space
+    /// (the answer to a resumed upload that failed with
+    /// `TransferError::NotEnoughSpace`, #167).
+    pub fn resume_anyway(
+        &self,
+        transfer: TransferId,
+    ) -> Result<(Added, TransferWatch), BrowseError> {
+        self.resume_with(transfer, true)
+    }
+
+    fn resume_with(
+        &self,
+        transfer: TransferId,
+        ignore_space: bool,
+    ) -> Result<(Added, TransferWatch), BrowseError> {
         let old = self
             .transfers
             .ended_transfer(transfer)
             .ok_or(ResumeError::Nothing)?;
-        let (id, watch) = self.transfers.resume(transfer)?;
+        let (id, watch) = self.transfers.resume_with(transfer, ignore_space)?;
+        // The resumed transfer belongs to the tab the old one did.
+        if let Some(own) = self
+            .owned()
+            .values_mut()
+            .find(|own| own.contains(&transfer))
+        {
+            own.push(id);
+        }
         let name = match old.direction {
             Direction::Upload => remote_name(&old.remote).to_owned(),
             Direction::Download => local_name(&old.local)?,
@@ -815,14 +1313,27 @@ impl FileBrowsers {
 
 /// What a browser's task is given.
 struct Run {
+    /// The browser's id: what its notice is kept under.
+    key: u64,
     host: String,
     transfers: Transfers,
     target: SshTarget,
     known_hosts: KnownHosts,
+    moves: Vec<AddressChange>,
     start: Option<String>,
     platform: Option<PlatformDefinition>,
     asking: Arc<AtomicBool>,
+    /// [`FileBrowsers::locks`], and its count when the browser opened.
+    locks: Arc<AtomicU64>,
+    as_of: u64,
+    /// Ends its login's waits for the user at a lock (#355).
+    lock_gate: Option<LockGate>,
 }
+
+/// Why a browser that was logging in when the vault was locked (#96) did
+/// not go on: the login it made had been read from the vault.
+pub const VAULT_LOCKED_WHILE_LOGGING_IN: &str =
+    "the vault was locked while this tab was logging in: unlock it and connect again";
 
 /// A browser's life: log in (passing questions out and answers in), start
 /// SFTP (or fall back to SCP, whose transfers then ask over the browser),
@@ -834,18 +1345,30 @@ async fn run(
     open: Arc<Mutex<Reach>>,
 ) {
     let Run {
+        key,
         host,
         transfers,
         target,
         known_hosts,
+        moves,
         start,
         platform,
         asking,
+        locks,
+        as_of,
+        lock_gate,
     } = run;
+    let locked = || locks.load(Ordering::SeqCst) != as_of;
     let send = |event| {
         let _ = events.send(event);
     };
-    let mut opening = FileConnection::open(target, known_hosts);
+    // The tab is told, once, when the device takes fewer transfers at once
+    // than asked (#167).
+    let notices = events.clone();
+    transfers.on_notice(&host, key, move |text| {
+        let _ = notices.send(BrowserEvent::Notice { text });
+    });
+    let mut opening = FileConnection::open_gated(target, known_hosts, moves, lock_gate);
     let connection = loop {
         tokio::select! {
             event = opening.next() => match event {
@@ -873,11 +1396,23 @@ async fn run(
         }
     };
     drop(opening);
+    if locked() {
+        connection.close().await;
+        return send(BrowserEvent::Failed {
+            reason: VAULT_LOCKED_WHILE_LOGGING_IN.into(),
+        });
+    }
     let (connection, sftp) = match connection.start_files(platform.as_ref()).await {
         Ok(Files::Sftp { connection, sftp }) => (connection, sftp),
         Ok(Files::Scp(scp)) => {
             let reason = StartError::NoSftp(scp.no_sftp()).to_string();
             let hint = scp.hint().map(str::to_owned);
+            // A lock since the login began: the new `Scp` starts forgotten,
+            // before any transfer can connect with it.
+            let locked_before = locked();
+            if locked_before {
+                scp.forget_login();
+            }
             let link = Link::scp(Asking {
                 scp,
                 events: events.clone(),
@@ -885,12 +1420,22 @@ async fn run(
                 asking,
             });
             open.lock().unwrap_or_else(|e| e.into_inner()).link = Some(link.clone());
-            transfers.connect(&host, link);
-            return send(BrowserEvent::TransferOnly {
+            transfers.connect(&host, link.clone());
+            send(BrowserEvent::TransferOnly {
                 reason,
                 hint,
                 folder: start,
             });
+            if locked_before {
+                send(BrowserEvent::Lost {
+                    reason: super::VAULT_LOCKED_LOGIN.into(),
+                });
+            } else if locked() {
+                // A lock while the link was being kept: it may have missed
+                // it.
+                link.forget_login();
+            }
+            return;
         }
         Err(error) => {
             return send(BrowserEvent::Failed {
@@ -920,7 +1465,9 @@ async fn run(
         }
     };
     let connection = Arc::new(connection);
-    let link = Link::sftp_on(sftp.clone(), &connection);
+    // The link holds the connection too (#348): transfers running over it,
+    // whichever window added them, outlive this browser.
+    let link = Link::sftp_held(sftp.clone(), connection.clone());
     let browser = Arc::new(Browser { sftp, connection });
     *open.lock().unwrap_or_else(|e| e.into_inner()) = Reach {
         browser: Some(browser.clone()),
@@ -941,8 +1488,9 @@ async fn run(
 /// attended, as the browser's own login was. A host-key or login question
 /// goes out as the browser's event and its answer comes in through the
 /// browser's commands. The login typed for the tab is in the target, so
-/// only what the device itself asks is asked. Transfers run one at a time
-/// per host, so one connection asks at a time.
+/// only what the device itself asks is asked. Transfers run several at a
+/// time per host: a question is asked by one connection at a time (each
+/// waits for the commands), and the others go on.
 struct Asking {
     scp: Scp,
     events: mpsc::UnboundedSender<BrowserEvent>,
@@ -954,6 +1502,16 @@ struct Asking {
 impl Connect for Asking {
     fn connect(&self) -> Connecting<'_> {
         Box::pin(self.attended())
+    }
+
+    fn forget_login(&self) {
+        if self.scp.login_forgotten() {
+            return;
+        }
+        self.scp.forget_login();
+        let _ = self.events.send(BrowserEvent::Lost {
+            reason: super::VAULT_LOCKED_LOGIN.into(),
+        });
     }
 
     fn no_sftp(&self) -> Option<super::NoSftp> {
@@ -991,6 +1549,13 @@ impl Drop for Open<'_> {
 impl Asking {
     async fn attended(&self) -> Result<FileConnection, ConnectFailure> {
         let failed = |error: ConnectError| ConnectFailure::Failed(error.to_string());
+        // Declined, not failed: the link stays, so every transfer waiting
+        // is refused at once rather than left waiting for a new one.
+        if self.scp.login_forgotten() {
+            return Err(ConnectFailure::Declined(
+                ConnectError::VaultLocked.to_string(),
+            ));
+        }
         let mut commands = self.commands.lock().await;
         // What was sent while nothing was asked answers nothing now.
         loop {
@@ -1039,8 +1604,11 @@ impl Asking {
                     Some(OpeningEvent::Opened(connection)) => return Ok(connection),
                     Some(OpeningEvent::Failed(error)) => {
                         let reason = error.to_string();
+                        let no_more = matches!(error, crate::session::OpenError::ClosedBeforeLogin);
                         return Err(if declined {
                             ConnectFailure::Declined(reason)
+                        } else if no_more {
+                            ConnectFailure::Refused(reason)
                         } else {
                             ConnectFailure::Failed(reason)
                         });
@@ -1136,9 +1704,17 @@ fn remote_name(path: &str) -> &str {
     path.rsplit(['/', ':']).next().unwrap_or(path)
 }
 
-/// A name for a new folder or a rename, trimmed, unless it cannot be one.
+/// A name the user typed for a new folder or a rename, trimmed, unless it
+/// cannot be one.
 fn checked_name(name: &str) -> Result<&str, BrowseError> {
-    let name = name.trim();
+    listed_name(name.trim())
+}
+
+/// A name as the device listed it (or the last part of a path), used
+/// exactly as it is (#359): a name with a blank at either end is another
+/// file than the one without, so it is never trimmed. Refused only when it
+/// cannot be one name in a folder.
+pub(super) fn listed_name(name: &str) -> Result<&str, BrowseError> {
     let reason = if name.is_empty() {
         "a name is needed"
     } else if name.contains('/') {

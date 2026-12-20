@@ -1,5 +1,7 @@
-//! The real Windows Credential Manager in tests (#138): the sweep of what
-//! test processes killed part-way left behind.
+//! The real keychain in tests: whether there is one to test against
+//! ([`keychain_here`]; on Linux a Secret Service, #97), and in Windows'
+//! Credential Manager (#138) the sweep of what test processes killed
+//! part-way left behind.
 //!
 //! Every test that writes Credential Manager uses a random
 //! `enodix-test-<hex>` prefix and removes everything under it when it
@@ -14,12 +16,42 @@
 //!
 //! Only names starting with [`TEST_PREFIX`] are looked at; nothing else in
 //! the user's Credential Manager is read, changed or removed.
-#![cfg(windows)]
+//!
+//! On Linux there is no sweep: the Secret Service keeps no time an item
+//! was written that the app's store reads. CI starts a keyring of its own
+//! for each run; on a desktop, what a killed test left is under
+//! `enodix-test-*` in the login keyring (Seahorse shows it).
+#![cfg(any(windows, target_os = "linux"))]
 
+#[cfg(windows)]
 use std::collections::BTreeMap;
+#[cfg(windows)]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use enodix_core::credentials::KeychainStore;
+
+/// Set (as in CI, which starts a Secret Service on Linux): a test that
+/// needs the keychain fails without one instead of passing with a word.
+pub const REQUIRE_VARIABLE: &str = "ENODIX_REQUIRE_KEYCHAIN";
+
+/// Whether there is a keychain to test against. Without one (Linux with no
+/// Secret Service in the session: headless, WSL) the test is skipped,
+/// saying so, unless [`REQUIRE_VARIABLE`] is set: then it fails.
+pub fn keychain_here() -> bool {
+    match KeychainStore::unavailable() {
+        None => true,
+        Some(reason) => {
+            assert!(
+                std::env::var_os(REQUIRE_VARIABLE).is_none(),
+                "{REQUIRE_VARIABLE} is set, and there is no keychain: {reason}"
+            );
+            eprintln!(
+                "skipped: no keychain to test against ({reason}); start a Secret Service (docs/linux.md) to run it"
+            );
+            false
+        }
+    }
+}
 
 /// What every test prefix starts with.
 pub const TEST_PREFIX: &str = "enodix-test-";
@@ -27,11 +59,19 @@ pub const TEST_PREFIX: &str = "enodix-test-";
 /// How long ago a prefix's every entry must have been written for its
 /// entries to be leftovers. No test runs this long, so no running test's
 /// entries are taken.
+#[cfg(windows)]
 pub const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// [`sweep`] once per test process, before its first entry is written.
 /// A failure is printed, not fatal: the test goes on and says what it
+/// meets. Nothing on Linux (module documentation).
+#[cfg(not(windows))]
+pub fn sweep_leftovers() {}
+
+/// [`sweep`] once per test process, before its first entry is written.
+/// A failure is printed, not fatal: the test goes on and says what it
 /// meets.
+#[cfg(windows)]
 pub fn sweep_leftovers() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| match sweep(LEFTOVER_AGE) {
@@ -49,6 +89,7 @@ pub fn sweep_leftovers() {
 /// (so it takes turns with every other process), and only if every name
 /// under it starts with the prefix exactly as written (Credential
 /// Manager's filter ignores case). Returns how many prefixes were removed.
+#[cfg(windows)]
 pub fn sweep(age: Duration) -> Result<usize, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -94,6 +135,7 @@ pub fn sweep(age: Duration) -> Result<usize, String> {
 /// The prefix a test entry's name was written under: what comes before the
 /// first `:`, without a named secret's `.secret`. `None` for a name not
 /// starting with [`TEST_PREFIX`] as written, or with no `:`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn prefix_of(target: &str) -> Option<&str> {
     if !target.starts_with(TEST_PREFIX) {
         return None;
@@ -106,6 +148,7 @@ pub fn prefix_of(target: &str) -> Option<&str> {
 /// The name and last-written time (seconds since 1970) of every generic
 /// credential matching `filter`, which must start with [`TEST_PREFIX`].
 /// Their secrets are not looked at.
+#[cfg(windows)]
 pub fn entries(filter: &str) -> Result<Vec<(String, u64)>, String> {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
     use windows_sys::Win32::Security::Credentials::{

@@ -11,12 +11,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::fs::{File, Metadata};
 use russh_sftp::client::{Config, SftpSession};
-use russh_sftp::protocol::{OpenFlags, StatusCode};
+use russh_sftp::protocol::{Close, OpenDir, OpenFlags, Packet, ReadDir, StatusCode};
 use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{watch, OwnedSemaphorePermit};
 
 use super::{FileConnection, Lost};
 use crate::session::connection::SubsystemRefusal;
+
+mod router;
 
 /// How many SFTP requests may wait for their answer at once, for reads and
 /// for writes: about 2 MiB of writes in flight, which the lab's fastest
@@ -39,6 +41,22 @@ pub(super) const STALL_TIMEOUTS: u32 = 3;
 /// request queued behind 2 MiB of others on a slow link can wait longer than
 /// the stall limit while bytes still arrive.
 const REQUEST_BACKSTOP_SECS: u64 = 24 * 60 * 60;
+
+/// The most entries a folder's listing may hold (#349): past it the listing
+/// ends with [`FileError::TooManyEntries`], and nothing more of it is held.
+pub const LIST_MAX_ENTRIES: usize = 100_000;
+
+/// The most batches a device may send for one listing (#349): one that
+/// sends empty or near empty batches without end is cut there
+/// ([`FileError::EndlessListing`]).
+pub const LIST_MAX_BATCHES: usize = 10_000;
+
+/// The longest name a listing may hold, in bytes (#349): a device's packet
+/// may be 256 KiB, so the entry cap alone does not bound what is held.
+pub const LIST_MAX_NAME: usize = 4096;
+
+/// The most bytes of names one listing may hold in all (#349).
+pub const LIST_MAX_NAME_BYTES: usize = 32 * 1024 * 1024;
 
 /// Why a device has no SFTP ([`StartError::NoSftp`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -96,9 +114,24 @@ pub enum FileError {
     /// `action` ("list a folder").
     #[error("this device offers transfer only (SCP, no SFTP), so it cannot {action}")]
     TransferOnly { action: String },
+    /// The folder's listing went past [`LIST_MAX_ENTRIES`]: it was cut
+    /// there, and the connection goes on (#349).
+    #[error("the folder {path} holds more than {limit} entries")]
+    TooManyEntries { path: String, limit: usize },
+    /// The device sent more than [`LIST_MAX_BATCHES`] batches for one
+    /// listing without ending it (#349).
+    #[error("the device did not end the listing of {path} after {batches} batches")]
+    EndlessListing { path: String, batches: usize },
+    /// The listing holds a name longer than [`LIST_MAX_NAME`] bytes, or
+    /// more than [`LIST_MAX_NAME_BYTES`] of names in all (#349).
+    #[error("the folder {path} lists {what}, more than the app reads")]
+    ListingTooLarge { path: String, what: String },
 }
 
 fn detail(message: &str) -> String {
+    // The device's words, in the app's sentence (#345).
+    let message =
+        crate::session::device_text(message, crate::session::MAX_DEVICE_INSTRUCTIONS, false);
     let message = message.trim();
     let bare = ["", "failure", "ok", "bad message", "operation unsupported"];
     if bare.contains(&message.to_lowercase().as_str()) {
@@ -118,6 +151,31 @@ pub enum EntryKind {
     Link,
     /// Anything else, or a device that did not say.
     Other,
+}
+
+/// What a statvfs answer says in bytes: the fragment size is the unit of
+/// the counts, the block size stands in when a server leaves it 0, and a
+/// server that gives neither says nothing (`None`: never a guess).
+fn space_of(info: &russh_sftp::extensions::Statvfs) -> Option<Space> {
+    let unit = match (info.fragment_size, info.block_size) {
+        (0, 0) => return None,
+        (0, block) => block,
+        (fragment, _) => fragment,
+    };
+    Some(Space {
+        free: info.blocks_avail.saturating_mul(unit),
+        total: info.blocks.saturating_mul(unit),
+    })
+}
+
+/// The free and total space of a file system on the device, as the device
+/// says it (#167).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Space {
+    /// Bytes free to this login.
+    pub free: u64,
+    /// Bytes in all.
+    pub total: u64,
 }
 
 /// A file or folder on the device, as a listing or [`Sftp::stat`] gives
@@ -165,7 +223,7 @@ fn unix_seconds<S: serde::Serializer>(
 }
 
 /// `mode`'s permission bits as `ls` shows them.
-fn permission_text(mode: u32) -> String {
+pub(crate) fn permission_text(mode: u32) -> String {
     let mut text = String::with_capacity(9);
     for shift in [6, 3, 0] {
         let bits = (mode >> shift) & 0o7;
@@ -198,6 +256,8 @@ pub struct Sftp {
 /// What an SFTP session and its streams share.
 struct Shared {
     session: SftpSession,
+    /// Carries the app's own listing requests beside russh-sftp's (#349).
+    router: router::Router,
     ended: watch::Receiver<Option<Lost>>,
     timeout: Duration,
     /// Set once a rename of an upload's file went through on this
@@ -256,10 +316,12 @@ impl FileConnection {
             answered: answered.clone(),
             received: received.clone(),
         };
+        let (router, stream) = router::Router::start(stream);
         match SftpSession::new_with_config(stream, config).await {
             Ok(session) => Ok(Sftp {
                 shared: Arc::new(Shared {
                     session,
+                    router,
                     ended: self.ended(),
                     timeout,
                     renames: AtomicBool::new(false),
@@ -298,22 +360,32 @@ impl Shared {
         &self,
         operation: impl Future<Output = Result<T, SftpError>>,
     ) -> Result<T, SftpError> {
-        self.unless_stalled(operation, |_| SftpError::Timeout).await
+        self.unless_stalled(operation, true, |_| SftpError::Timeout)
+            .await
     }
 
     /// `operation`, failing with `stalled(limit)` when the device sends no
     /// byte for the stall limit. The clock restarts at every byte the
     /// device sends on the channel, so a slow link that keeps answering
-    /// never stalls (#164).
+    /// never stalls (#164). With `one_request` (an operation that is a
+    /// single request), it also fails when the request is still unanswered
+    /// the stall limit after the device answered one sent after it (#359):
+    /// a request the device dropped stalls even while another transfer
+    /// keeps bytes coming, and one the device answers late but within the
+    /// limit does not. Answers may come out of order, so only the call's own
+    /// request counts: a request lost elsewhere never fails it.
     async fn unless_stalled<T, E>(
         &self,
         operation: impl Future<Output = Result<T, E>>,
+        one_request: bool,
         stalled: impl FnOnce(Duration) -> E,
     ) -> Result<T, E> {
         let limit = self.timeout;
         let tick = (limit / 50).clamp(Duration::from_millis(5), Duration::from_millis(100));
+        let from = self.router.sent();
         let mut seen = self.received.load(Ordering::Acquire);
         let mut since = tokio::time::Instant::now();
+        let mut passed: Option<tokio::time::Instant> = None;
         tokio::pin!(operation);
         loop {
             tokio::select! {
@@ -324,6 +396,12 @@ impl Shared {
                         seen = now;
                         since = tokio::time::Instant::now();
                     } else if since.elapsed() >= limit {
+                        return Err(stalled(limit));
+                    }
+                    if one_request && passed.is_none() && self.router.answered_since(from) {
+                        passed = Some(tokio::time::Instant::now());
+                    }
+                    if passed.is_some_and(|passed| passed.elapsed() >= limit) {
                         return Err(stalled(limit));
                     }
                 }
@@ -424,7 +502,7 @@ impl Sftp {
         operation: impl Future<Output = Result<T, E>>,
         stalled: impl FnOnce(Duration) -> E,
     ) -> Result<T, E> {
-        self.shared.unless_stalled(operation, stalled).await
+        self.shared.unless_stalled(operation, false, stalled).await
     }
 
     /// The folder the login lands in, as an absolute path.
@@ -447,17 +525,105 @@ impl Sftp {
     }
 
     /// What is in the folder `path`: files, folders and links, hidden ones
-    /// included, without `.` and `..`, in the device's order.
+    /// included, without `.` and `..`, in the device's order. Read batch by
+    /// batch, with [`LIST_MAX_ENTRIES`] and [`LIST_MAX_BATCHES`] applied as
+    /// they come (#349): the one listing the tab, folder transfers,
+    /// Synchronise and the fetch job use.
     pub async fn list(&self, path: &str) -> Result<Vec<RemoteEntry>, FileError> {
         let shared = &self.shared;
-        let entries = shared
-            .guard(shared.session.read_dir(path))
+        let failed = |error| self.list_failed(error, path);
+        let router = &shared.router;
+        let opened = shared
+            .guard(router.request(Packet::OpenDir(OpenDir {
+                id: router.id(),
+                path: path.to_owned(),
+            })))
             .await
-            .map_err(|error| shared.failed(error, path, || format!("list {path}")))?;
-        Ok(entries
-            .filter(|entry| !matches!(entry.file_name().as_str(), "." | ".."))
-            .map(|entry| RemoteEntry::new(entry.file_name(), &entry.metadata()))
-            .collect())
+            .map_err(failed)?;
+        let handle = match opened {
+            Packet::Handle(handle) => handle.handle,
+            Packet::Status(status) => return Err(failed(SftpError::Status(status))),
+            _ => return Err(failed(SftpError::UnexpectedPacket)),
+        };
+        let listed = self.read_listing(path, &handle).await;
+        // Closed whatever happened, without waiting for the answer: a
+        // device that never gives it delays nothing.
+        router.send(Packet::Close(Close {
+            id: router.id(),
+            handle,
+        }));
+        listed
+    }
+
+    /// A failed listing request in the app's words: an answer that is not
+    /// SFTP's, or not the kind asked for, is the device's doing, not the
+    /// end of the session.
+    fn list_failed(&self, error: SftpError, path: &str) -> FileError {
+        match error {
+            SftpError::UnexpectedPacket => FileError::Refused {
+                action: format!("list {path}"),
+                message: "its answer was not a listing".into(),
+            },
+            error => self.shared.failed(error, path, || format!("list {path}")),
+        }
+    }
+
+    /// The entries of the open folder `handle`, batch by batch.
+    async fn read_listing(&self, path: &str, handle: &str) -> Result<Vec<RemoteEntry>, FileError> {
+        let shared = &self.shared;
+        let failed = |error| self.list_failed(error, path);
+        let router = &shared.router;
+        let mut entries = Vec::new();
+        let mut name_bytes = 0usize;
+        let too_large = |what: String| FileError::ListingTooLarge {
+            path: path.to_owned(),
+            what,
+        };
+        for _ in 0..LIST_MAX_BATCHES {
+            let batch = shared
+                .guard(router.request(Packet::ReadDir(ReadDir {
+                    id: router.id(),
+                    handle: handle.to_owned(),
+                })))
+                .await
+                .map_err(failed)?;
+            let files = match batch {
+                Packet::Name(name) => name.files,
+                Packet::Status(status) if status.status_code == StatusCode::Eof => {
+                    return Ok(entries)
+                }
+                Packet::Status(status) => return Err(failed(SftpError::Status(status))),
+                _ => return Err(failed(SftpError::UnexpectedPacket)),
+            };
+            for file in files {
+                if matches!(file.filename.as_str(), "." | "..") {
+                    continue;
+                }
+                if entries.len() >= LIST_MAX_ENTRIES {
+                    return Err(FileError::TooManyEntries {
+                        path: path.to_owned(),
+                        limit: LIST_MAX_ENTRIES,
+                    });
+                }
+                if file.filename.len() > LIST_MAX_NAME {
+                    return Err(too_large(format!(
+                        "a name longer than {LIST_MAX_NAME} bytes"
+                    )));
+                }
+                name_bytes += file.filename.len();
+                if name_bytes > LIST_MAX_NAME_BYTES {
+                    return Err(too_large(format!(
+                        "more than {} MiB of names",
+                        LIST_MAX_NAME_BYTES / (1024 * 1024)
+                    )));
+                }
+                entries.push(RemoteEntry::new(file.filename, &file.attrs));
+            }
+        }
+        Err(FileError::EndlessListing {
+            path: path.to_owned(),
+            batches: LIST_MAX_BATCHES,
+        })
     }
 
     /// The file or folder `path` (what a link points to, for a link).
@@ -470,6 +636,16 @@ impl Sftp {
                 shared.failed(error, path, || format!("read the details of {path}"))
             })?;
         Ok(RemoteEntry::new(last_part(path), &metadata))
+    }
+
+    /// What the device says of `path` (what a link points to), as it says
+    /// it: mode, owner and group, size and times.
+    pub(crate) async fn attributes(&self, path: &str) -> Result<Metadata, FileError> {
+        let shared = &self.shared;
+        shared
+            .guard(shared.session.metadata(path))
+            .await
+            .map_err(|error| shared.failed(error, path, || format!("read the details of {path}")))
     }
 
     /// Whether a rename went through on this connection.
@@ -497,6 +673,13 @@ impl Sftp {
     /// The bytes free to this login in the file system of `path`, where the
     /// device says (the OpenSSH statvfs extension).
     pub(crate) async fn free_bytes(&self, path: &str) -> Result<Option<u64>, FileError> {
+        Ok(self.space(path).await?.map(|space| space.free))
+    }
+
+    /// The free and total space of the file system holding the folder
+    /// `path`, where the device says: `Ok(None)` when it does not offer
+    /// the OpenSSH `statvfs@openssh.com` extension (#167). Never a guess.
+    pub async fn space(&self, path: &str) -> Result<Option<Space>, FileError> {
         let shared = &self.shared;
         let info = shared
             .guard(shared.session.fs_info(path))
@@ -504,7 +687,7 @@ impl Sftp {
             .map_err(|error| {
                 shared.failed(error, path, || format!("ask the free space of {path}"))
             })?;
-        Ok(info.map(|info| info.blocks_avail.saturating_mul(info.fragment_size)))
+        Ok(info.and_then(|info| space_of(&info)))
     }
 
     /// Sets the permission bits of `path`.
@@ -520,6 +703,41 @@ impl Sftp {
             .map_err(|error| {
                 shared.failed(error, path, || format!("set the permissions of {path}"))
             })
+    }
+
+    /// Sets the modification time of `path` (its access time too: the
+    /// protocol sets both together), to the second.
+    pub(crate) async fn set_modified(&self, path: &str, time: SystemTime) -> Result<(), FileError> {
+        let shared = &self.shared;
+        let seconds = time
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|since| u32::try_from(since.as_secs()).ok())
+            .ok_or_else(|| FileError::Refused {
+                action: format!("set the time of {path}"),
+                message: "that time cannot be set".into(),
+            })?;
+        let metadata = Metadata {
+            atime: Some(seconds),
+            mtime: Some(seconds),
+            ..Metadata::default()
+        };
+        shared
+            .guard(shared.session.set_metadata(path, metadata))
+            .await
+            .map_err(|error| shared.failed(error, path, || format!("set the time of {path}")))
+    }
+
+    /// The file, folder or link `path` itself (a link is not followed).
+    pub(crate) async fn lstat(&self, path: &str) -> Result<RemoteEntry, FileError> {
+        let shared = &self.shared;
+        let metadata = shared
+            .guard(shared.session.symlink_metadata(path))
+            .await
+            .map_err(|error| {
+                shared.failed(error, path, || format!("read the details of {path}"))
+            })?;
+        Ok(RemoteEntry::new(last_part(path), &metadata))
     }
 
     /// Whether `path` exists (for telling what a bare failure meant).
@@ -619,7 +837,7 @@ impl Sftp {
             let shared = &self.shared;
             let seeking = async { reader.file.seek(io::SeekFrom::Start(offset)).await };
             shared
-                .unless_stalled(seeking, |_| io::Error::from(io::ErrorKind::TimedOut))
+                .unless_stalled(seeking, false, |_| io::Error::from(io::ErrorKind::TimedOut))
                 .await
                 .map_err(|error| shared.stream_failed(error, path, "read"))
                 .map_err(file_error)?;
@@ -678,6 +896,12 @@ struct Stall {
     seen: u64,
     /// Whether the last poll was left waiting (the clock runs).
     waiting: bool,
+    /// The requests sent from the moment the stream began waiting: when
+    /// the device answers one of them while the stream still waits, the
+    /// stream's own request was passed over.
+    from: u64,
+    /// When the stream was first seen passed over in this wait.
+    passed: Option<tokio::time::Instant>,
 }
 
 impl Stall {
@@ -686,11 +910,15 @@ impl Stall {
             sleep: Box::pin(tokio::time::sleep(shared.timeout)),
             seen: shared.received.load(Ordering::Acquire),
             waiting: false,
+            from: shared.router.sent(),
+            passed: None,
         }
     }
 
     /// The operation `poll` is waiting on, or its result; `Ready(Err)` when
-    /// the device has gone quiet for the stall limit.
+    /// the device has gone quiet for the stall limit, or has answered
+    /// requests sent after the stream began waiting while leaving the
+    /// stream's own unanswered for the stall limit (#359).
     fn watch<T>(
         &mut self,
         shared: &Shared,
@@ -698,27 +926,42 @@ impl Stall {
         poll: Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
         let now = shared.received.load(Ordering::Acquire);
-        let restart = || tokio::time::Instant::now() + shared.timeout;
+        let limit = shared.timeout;
         if poll.is_ready() {
             self.waiting = false;
             return poll;
         }
+        if !self.waiting {
+            self.from = shared.router.sent();
+            self.passed = None;
+        }
         if !self.waiting || now != self.seen {
             self.waiting = true;
             self.seen = now;
-            self.sleep.as_mut().reset(restart());
+            let at = tokio::time::Instant::now() + limit;
+            let at = self.passed.map_or(at, |passed| at.min(passed + limit));
+            self.sleep.as_mut().reset(at);
         }
-        match self.sleep.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(()) => {
-                let now = shared.received.load(Ordering::Acquire);
-                if now != self.seen {
+        loop {
+            match self.sleep.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => {
+                    let timed_out = Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)));
+                    let clock = tokio::time::Instant::now();
+                    if self.passed.is_none() && shared.router.answered_since(self.from) {
+                        self.passed = Some(clock);
+                    }
+                    if self.passed.is_some_and(|passed| clock >= passed + limit) {
+                        return timed_out;
+                    }
+                    let now = shared.received.load(Ordering::Acquire);
+                    if now == self.seen {
+                        return timed_out;
+                    }
                     self.seen = now;
-                    self.sleep.as_mut().reset(restart());
-                    let _ = self.sleep.as_mut().poll(cx);
-                    Poll::Pending
-                } else {
-                    Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)))
+                    let at = clock + limit;
+                    let at = self.passed.map_or(at, |passed| at.min(passed + limit));
+                    self.sleep.as_mut().reset(at);
                 }
             }
         }
@@ -836,5 +1079,54 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Answered<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod space_tests {
+    use super::{space_of, Space};
+    use russh_sftp::extensions::Statvfs;
+
+    fn answer(block_size: u64, fragment_size: u64) -> Statvfs {
+        Statvfs {
+            block_size,
+            fragment_size,
+            blocks: 100,
+            blocks_free: 40,
+            blocks_avail: 30,
+            inodes: 0,
+            inodes_free: 0,
+            inodes_avail: 0,
+            fs_id: 0,
+            flags: 0,
+            name_max: 255,
+        }
+    }
+
+    #[test]
+    fn the_fragment_size_is_the_unit() {
+        assert_eq!(
+            space_of(&answer(4096, 512)),
+            Some(Space {
+                free: 30 * 512,
+                total: 100 * 512
+            })
+        );
+    }
+
+    #[test]
+    fn a_zero_fragment_size_falls_back_to_the_block_size() {
+        assert_eq!(
+            space_of(&answer(4096, 0)),
+            Some(Space {
+                free: 30 * 4096,
+                total: 100 * 4096
+            })
+        );
+    }
+
+    #[test]
+    fn with_neither_size_the_space_is_unknown() {
+        assert_eq!(space_of(&answer(0, 0)), None);
     }
 }

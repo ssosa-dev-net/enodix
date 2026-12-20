@@ -84,14 +84,13 @@ impl NornirInventory {
     }
 }
 
-/// Whether text that is not YAML is an INI inventory: it has a `[section]`
-/// line, or no line of it is a YAML `key: value`.
+/// Whether text that is not YAML is an INI inventory: no line of it,
+/// read without its comment as Ansible reads it, is YAML's (a `key:` or
+/// `key: value`, a `- item`, a flow `{...}` or `[a, b]`). A bracketed line
+/// alone does not make it INI: broken YAML can hold a flow list, and is then
+/// refused with its YAML error instead of being read as hosts named after
+/// its lines. A host written `[2001:db8::1]:22` is an INI line.
 fn looks_like_ini(text: &str) -> bool {
-    let lines = || {
-        text.lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-    };
     let yaml_key = |line: &str| {
         line.find(':').is_some_and(|at| {
             at > 0
@@ -99,7 +98,60 @@ fn looks_like_ini(text: &str) -> bool {
                 && (line[at + 1..].is_empty() || line[at + 1..].starts_with(' '))
         })
     };
-    lines().any(|line| line.starts_with('[') && line.ends_with(']')) || !lines().any(yaml_key)
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        // Group names have no comma: `[a, b]` is a YAML list.
+        if let Some(name) = section_header(line) {
+            if name.contains(',') {
+                return false;
+            }
+            continue;
+        }
+        let line = without_comment(line);
+        if line.is_empty() {
+            continue;
+        }
+        let yaml = if line.starts_with('[') {
+            // A bracketed host (IPv6), closed, with no list in it.
+            line.find(']').is_none_or(|end| line[..end].contains(','))
+        } else {
+            line.starts_with('{') || line == "-" || line.starts_with("- ") || yaml_key(line)
+        };
+        if yaml {
+            return false;
+        }
+    }
+    true
+}
+
+/// The name of an INI section header (`[web]`, `[web:vars]`), which may
+/// have a comment right after it (`[web]# front`, as Ansible's `\s*#`);
+/// `None` for any other line, a host such as `[2001:db8::1]:22` included.
+fn section_header(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let after = rest[end + 1..].trim_start();
+    (after.is_empty() || after.starts_with('#')).then(|| rest[..end].trim())
+}
+
+/// An INI line without its comment, as Ansible reads one: from a `#` that
+/// starts a word (at the start, or after white space) outside quotes.
+fn without_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut after_space = true;
+    for (at, c) in line.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '#' && after_space => return line[..at].trim_end(),
+            None => {}
+        }
+        after_space = c.is_whitespace();
+    }
+    line.trim_end()
 }
 
 /// A host being collected.
@@ -253,8 +305,9 @@ impl Builder {
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
-            if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-                let header = header.trim();
+            // A section header may have a comment after it; a bracketed
+            // host (`[2001:db8::1]:22`) is not one.
+            if let Some(header) = section_header(line) {
                 section = match header.rsplit_once(':') {
                     Some((group, "vars")) => Section::Vars(group.trim().to_string()),
                     Some((group, "children")) => Section::Children(group.trim().to_string()),
@@ -284,7 +337,7 @@ impl Builder {
                     self.place(name, Some(index + 1), &group, &vars);
                 }
                 Section::Vars(group) => {
-                    if let Some((key, value)) = line.split_once('=') {
+                    if let Some((key, value)) = without_comment(line).split_once('=') {
                         let mut vars = Mapping::new();
                         vars.insert(
                             key.trim().into(),

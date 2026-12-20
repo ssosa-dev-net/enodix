@@ -21,14 +21,15 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
 
+use super::held::JobLogins;
 use super::{
     HostResult, HostState, JobEvent, JobPlan, JobReport, PlannedFile, PlannedHost, SentFile,
-    PROGRESS_EVERY,
+    HOST_VAULT_LOCKED, PROGRESS_EVERY,
 };
 use crate::approvals::Approvals;
 use crate::files::{
     hash_file, Done, FileConnection, Files, Hashes, Link, Outcome, Partial, Presence, Status,
-    Transfer, Transfers, Verification,
+    Transfer, TransferId, TransferWatch, Transfers, Verification,
 };
 use crate::known_hosts::KnownHosts;
 use crate::workspace::HostId;
@@ -38,8 +39,10 @@ const CANNOT_TELL: &str =
     "this device cannot say whether the file is there; tick overwrite to send it anyway";
 
 /// Runs the planned file job, reporting on `events`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn(
     plan: JobPlan,
+    logins: Arc<JobLogins>,
     overwrite: bool,
     parallel: usize,
     known_hosts: KnownHosts,
@@ -69,8 +72,10 @@ pub(super) fn spawn(
     let tasks: Vec<_> = plan
         .hosts
         .into_iter()
-        .map(|host| {
+        .enumerate()
+        .map(|(index, host)| {
             let named = (host.id.clone(), host.name.clone());
+            let login = (logins.clone(), index);
             let sender = Sender {
                 id: host.id.clone(),
                 events: events.clone(),
@@ -84,7 +89,7 @@ pub(super) fn spawn(
             };
             (
                 named,
-                tokio::spawn(sender.run(host, room.clone(), cancel.clone())),
+                tokio::spawn(sender.run(host, login, room.clone(), cancel.clone())),
             )
         })
         .collect();
@@ -108,6 +113,7 @@ pub(super) fn spawn(
                     exit_status: None,
                     facts: None,
                     bytes: None,
+                    fetched: None,
                 }
             });
             hosts.push(result);
@@ -156,6 +162,17 @@ fn planned_hashes(file: &PlannedFile) -> Result<Hashes, Reference> {
     unchanged()?;
     let hashes = hash_file(&file.path).map_err(|error| Reference::Unreadable(error.to_string()))?;
     unchanged()?;
+    // Its content pinned when it was planned (#159): the same size and
+    // time do not make other bytes the planned file.
+    if file
+        .sha256
+        .as_ref()
+        .is_some_and(|pinned| *pinned != hashes.sha256)
+    {
+        return Err(Reference::Changed(
+            "its content is not the content it had when it was planned".into(),
+        ));
+    }
     Ok(hashes)
 }
 
@@ -196,7 +213,7 @@ async fn planned_reference(
 }
 
 /// Resolves once the job is cancelled (never, if its handle is gone).
-async fn cancelled(cancel: &mut watch::Receiver<bool>) {
+pub(super) async fn cancelled(cancel: &mut watch::Receiver<bool>) {
     if cancel.wait_for(|cancelled| *cancelled).await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -219,16 +236,133 @@ struct Sender {
 }
 
 /// A host connected and ready to send to.
-struct Ready {
-    link: Link,
+pub(super) struct Ready {
+    pub(super) link: Link,
     /// The SFTP connection, closed once the file is sent (SCP connects
     /// per transfer, in the engine).
-    connection: Option<Arc<FileConnection>>,
+    pub(super) connection: Option<Arc<FileConnection>>,
+}
+
+/// Connects to `host` over an unattended file connection and reaches its
+/// files (SFTP, or SCP where it has no SFTP); the line to put in its
+/// output (`doing` is "sending" or "fetching"), or why the host fails.
+pub(super) async fn open_link(
+    host: &PlannedHost,
+    logins: &JobLogins,
+    known_hosts: &KnownHosts,
+    doing: &str,
+) -> Result<(Ready, String), HostState> {
+    let target = host
+        .work
+        .target
+        .clone()
+        .ok_or_else(|| failed("there is nothing to connect it with".into()))?;
+    let connection = FileConnection::open_unattended(target, known_hosts.clone())
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    // A lock while it logged in (#96): the connection is not the
+    // manager's, so nothing refused it; it is closed before it is used.
+    if logins.locked() {
+        connection.close().await;
+        return Err(failed(HOST_VAULT_LOCKED.into()));
+    }
+    let files = connection
+        .start_files(host.work.definition.as_ref())
+        .await
+        .map_err(|error| failed(format!("its files cannot be reached: {error}")))?;
+    Ok(match files {
+        Files::Sftp { connection, sftp } => {
+            let connection = Arc::new(connection);
+            (
+                Ready {
+                    link: Link::sftp_on(sftp, &connection),
+                    connection: Some(connection),
+                },
+                "Connected over SFTP.".to_string(),
+            )
+        }
+        Files::Scp(scp) => {
+            let said = format!(
+                "This device offers no SFTP ({}): {doing} over SCP.",
+                scp.no_sftp()
+            );
+            (
+                Ready {
+                    link: Link::scp(scp),
+                    connection: None,
+                },
+                said,
+            )
+        }
+    })
+}
+
+/// Something worth reporting while a transfer runs.
+pub(super) enum Tick {
+    /// `done` of `total` bytes moved (at most every [`PROGRESS_EVERY`]).
+    Progress { done: u64, total: Option<u64> },
+    /// An upload is being checked on the device.
+    Verifying,
+}
+
+/// Follows the transfer `id` to its outcome, reporting its progress at most
+/// every [`PROGRESS_EVERY`]; cancelling the job cancels the transfer, and
+/// the engine's outcome (with its partial file dealt with) is what comes
+/// back.
+pub(super) async fn await_outcome(
+    transfers: &Transfers,
+    id: TransferId,
+    mut watch: TransferWatch,
+    cancel: &mut watch::Receiver<bool>,
+    mut tick: impl FnMut(Tick),
+) -> Outcome {
+    let mut sent_at: Option<Instant> = None;
+    let mut unsent: Option<(u64, Option<u64>)> = None;
+    let mut cancelling = false;
+    let mut verifying = false;
+    loop {
+        let flush = sent_at.map_or_else(Instant::now, |at| at + PROGRESS_EVERY);
+        tokio::select! {
+            status = watch.changed() => match status {
+                Some(Status::Finished(outcome)) => return outcome,
+                None => match watch.status() {
+                    Status::Finished(outcome) => return outcome,
+                    _ => unreachable!("a watch ends finished"),
+                },
+                Some(Status::Running { done, total }) => {
+                    if sent_at.is_some_and(|at| at.elapsed() < PROGRESS_EVERY) {
+                        unsent = Some((done, total));
+                    } else {
+                        tick(Tick::Progress { done, total });
+                        sent_at = Some(Instant::now());
+                        unsent = None;
+                    }
+                }
+                Some(Status::Verifying) => {
+                    if !verifying {
+                        verifying = true;
+                        tick(Tick::Verifying);
+                    }
+                }
+                Some(Status::Waiting | Status::Connecting) => {}
+            },
+            () = tokio::time::sleep_until(flush), if unsent.is_some() => {
+                if let Some((done, total)) = unsent.take() {
+                    tick(Tick::Progress { done, total });
+                    sent_at = Some(Instant::now());
+                }
+            }
+            () = cancelled(cancel), if !cancelling => {
+                cancelling = true;
+                transfers.cancel(id);
+            }
+        }
+    }
 }
 
 /// Closes the SFTP connection once the file is sent: the link's own handle
 /// on it is weak, so this is the last one.
-async fn close_connection(connection: Option<Arc<FileConnection>>) {
+pub(super) async fn close_connection(connection: Option<Arc<FileConnection>>) {
     if let Some(connection) = connection.and_then(|shared| Arc::try_unwrap(shared).ok()) {
         connection.close().await;
     }
@@ -237,7 +371,8 @@ async fn close_connection(connection: Option<Arc<FileConnection>>) {
 impl Sender {
     async fn run(
         mut self,
-        host: PlannedHost,
+        mut host: PlannedHost,
+        (logins, index): (Arc<JobLogins>, usize),
         room: Arc<Semaphore>,
         mut cancel: watch::Receiver<bool>,
     ) -> HostResult {
@@ -250,6 +385,20 @@ impl Sender {
                 return self.finish(host, HostState::Failed { reason }, None);
             }
         }
+        // A pinned file (#159) is checked before anything is sent: other
+        // bytes in its place never reach the device.
+        if self.file.sha256.is_some() {
+            let reference = tokio::select! {
+                reference = planned_reference(self.reference.clone()) => reference,
+                () = cancelled(&mut cancel) => {
+                    return self.finish(host, HostState::Cancelled, None);
+                }
+            };
+            if let Some(Err(Reference::Changed(how))) = reference.as_deref() {
+                let reason = changed_before(how);
+                return self.finish(host, HostState::Failed { reason }, None);
+            }
+        }
         let permit = tokio::select! {
             permit = room.acquire_owned() => permit.ok(),
             () = cancelled(&mut cancel) => None,
@@ -257,9 +406,17 @@ impl Sender {
         let Some(permit) = permit else {
             return self.finish(host, HostState::Cancelled, None);
         };
+        // Its login, just before it connects: none after a lock (#96).
+        match logins.take(index) {
+            Some(work) => host.work = work,
+            None => {
+                let reason = HOST_VAULT_LOCKED.into();
+                return self.finish(host, HostState::Failed { reason }, None);
+            }
+        }
         self.state(HostState::Connecting);
         let ready = tokio::select! {
-            ready = self.connect(&host) => ready,
+            ready = self.connect(&host, &logins) => ready,
             () = cancelled(&mut cancel) => Err(HostState::Cancelled),
         };
         let (state, bytes) = match ready {
@@ -273,35 +430,14 @@ impl Sender {
 
     /// Connects, reaches the host's files and, without overwrite, looks
     /// whether the file is there; the host's final state if it ends here.
-    async fn connect(&mut self, host: &PlannedHost) -> Result<Ready, HostState> {
+    async fn connect(
+        &mut self,
+        host: &PlannedHost,
+        logins: &JobLogins,
+    ) -> Result<Ready, HostState> {
         let remote = remote(host);
-        let target = host
-            .work
-            .target
-            .clone()
-            .ok_or_else(|| failed("there is nothing to connect it with".into()))?;
-        let connection = FileConnection::open_unattended(target, self.known_hosts.clone())
-            .await
-            .map_err(|error| failed(error.to_string()))?;
-        let files = connection
-            .start_files(host.work.definition.as_ref())
-            .await
-            .map_err(|error| failed(format!("its files cannot be reached: {error}")))?;
-        let (link, connection) = match files {
-            Files::Sftp { connection, sftp } => {
-                self.line("Connected over SFTP.");
-                let connection = Arc::new(connection);
-                (Link::sftp_on(sftp, &connection), Some(connection))
-            }
-            Files::Scp(scp) => {
-                self.line(&format!(
-                    "This device offers no SFTP ({}): sending over SCP.",
-                    scp.no_sftp()
-                ));
-                (Link::scp(scp), None)
-            }
-        };
-        let ready = Ready { link, connection };
+        let (ready, said) = open_link(host, logins, &self.known_hosts, "sending").await?;
+        self.line(&said);
         if self.overwrite {
             return Ok(ready);
         }
@@ -360,56 +496,18 @@ impl Sender {
         let check = self
             .approvals
             .gate_check(host.work.upload_check.clone(), host.work.listed.as_ref());
-        let (id, mut watch) = self.transfers.add(
+        let (id, watch) = self.transfers.add(
             key,
             Transfer::upload(&self.file.path, remote)
                 .in_place(self.overwrite)
                 .checking(check),
         );
-        let mut sent_at: Option<Instant> = None;
-        let mut unsent: Option<(u64, Option<u64>)> = None;
-        let mut cancelling = false;
-        let mut verifying = false;
-        let outcome = loop {
-            let flush = sent_at.map_or_else(Instant::now, |at| at + PROGRESS_EVERY);
-            tokio::select! {
-                status = watch.changed() => match status {
-                    Some(Status::Finished(outcome)) => break outcome,
-                    None => match watch.status() {
-                        Status::Finished(outcome) => break outcome,
-                        _ => unreachable!("a watch ends finished"),
-                    },
-                    Some(Status::Running { done, total }) => {
-                        if sent_at.is_some_and(|at| at.elapsed() < PROGRESS_EVERY) {
-                            unsent = Some((done, total));
-                        } else {
-                            self.progress(done, total);
-                            sent_at = Some(Instant::now());
-                            unsent = None;
-                        }
-                    }
-                    Some(Status::Verifying) => {
-                        if !verifying {
-                            verifying = true;
-                            self.line(&format!(
-                                "Sent {remote}: checking it on the device."
-                            ));
-                        }
-                    }
-                    Some(Status::Waiting | Status::Connecting) => {}
-                },
-                () = tokio::time::sleep_until(flush), if unsent.is_some() => {
-                    if let Some((done, total)) = unsent.take() {
-                        self.progress(done, total);
-                        sent_at = Some(Instant::now());
-                    }
-                }
-                () = cancelled(cancel), if !cancelling => {
-                    cancelling = true;
-                    self.transfers.cancel(id);
-                }
-            }
-        };
+        let transfers = self.transfers.clone();
+        let outcome = await_outcome(&transfers, id, watch, cancel, |tick| match tick {
+            Tick::Progress { done, total } => self.progress(done, total),
+            Tick::Verifying => self.line(&format!("Sent {remote}: checking it on the device.")),
+        })
+        .await;
         self.transfers.close(key);
         close_connection(ready.connection).await;
         match outcome {
@@ -495,6 +593,7 @@ impl Sender {
             exit_status: None,
             facts: None,
             bytes,
+            fetched: None,
         }
     }
 
@@ -532,6 +631,6 @@ fn remote(host: &PlannedHost) -> &str {
         .expect("a file job plans each host's destination")
 }
 
-fn failed(reason: String) -> HostState {
+pub(super) fn failed(reason: String) -> HostState {
     HostState::Failed { reason }
 }

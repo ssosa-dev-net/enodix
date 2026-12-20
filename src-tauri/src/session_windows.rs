@@ -32,12 +32,13 @@ use std::time::Duration;
 
 use enodix_core::layout::{
     close_workspace_sessions, live_in_session_windows, place_session_window, take_over_dead_window,
-    Answered, Frame, PageAnswers, PhysicalRect, TabId, WindowId, WindowView, Windows,
-    PAGE_ASK_EVERY, SESSION_WINDOW_MIN_SIZE,
+    Answered, FilesActivity, Frame, PageAnswers, PhysicalRect, TabId, WindowId, WindowView,
+    Windows, PAGE_ASK_EVERY, SESSION_WINDOW_MIN_SIZE,
 };
 use enodix_core::session::{
-    AgentForwardingQuestion, HostKeyQuestion, LoginPrompt, NegotiatedAlgorithms, SessionId,
-    SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState, Transport,
+    AgentForwardingQuestion, HostKeyQuestion, LoginAnswered, LoginPrompt, NegotiatedAlgorithms,
+    RemoteForwardQuestion, SessionId, SessionManager, SessionRecord, SessionRecords, SessionRelays,
+    SessionState, Transport,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use serde::{Deserialize, Serialize};
@@ -437,8 +438,10 @@ pub(super) enum MainRequest {
     /// Connect to the host, asking its credentials (#88: from a session
     /// window's palette, `main_window_connect`).
     Connect,
-    /// Open its host's Files tab (#103), which lives in the main window.
-    Files,
+    /// Open its host with the system's ssh client (#129): the app's SSH
+    /// could not negotiate with the device. The tab opens in the main
+    /// window; the asking window closes its own.
+    SystemSsh,
 }
 
 /// A request, with the session's record, as the main window is told it.
@@ -690,6 +693,8 @@ pub(super) struct Attached {
     algorithms: Option<Vec<NegotiatedAlgorithms>>,
     log_failure: Option<String>,
     backup: Option<LoginBackupOutcome>,
+    /// The login questions it answered from the credential profile (#131).
+    login_answered: Option<LoginAnswered>,
 }
 
 /// The calling window is shown the session `id` from now on: it must show
@@ -709,6 +714,7 @@ pub(super) async fn session_attach(
     on_prompt: Channel<LoginPrompt>,
     on_host_key: Channel<HostKeyQuestion>,
     on_agent_forwarding: Channel<AgentForwardingQuestion>,
+    on_remote_forward: Channel<RemoteForwardQuestion>,
     on_algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     on_log_failure: Channel<String>,
     on_backup: Channel<LoginBackupOutcome>,
@@ -738,6 +744,7 @@ pub(super) async fn session_attach(
                 prompt: on_prompt,
                 host_key: on_host_key,
                 agent_forwarding: on_agent_forwarding,
+                remote_forward: on_remote_forward,
                 algorithms: on_algorithms,
                 log_failure: on_log_failure,
                 backup: on_backup,
@@ -756,11 +763,16 @@ pub(super) async fn session_attach(
             .map(StateMessage::from)
             .map(|state| match state {
                 StateMessage::Connected { .. } => StateMessage::Connected { agent_forwarded },
+                // What it still waits for (#413), said to the window before.
+                StateMessage::Connecting { .. } => StateMessage::Connecting {
+                    waiting: reported.waiting.clone().map(Some),
+                },
                 other => other,
             }),
         algorithms: reported.algorithms,
         log_failure: reported.log_failure.map(|failure| failure.to_string()),
         backup: reported.backup,
+        login_answered: reported.login_answered,
     })
 }
 
@@ -922,6 +934,31 @@ pub(super) fn session_windows_live(
     live_in_session_windows(&tabs.lock(), &relays, &records, workspace.as_deref())
 }
 
+/// What the Files tabs of the session windows have that closing the app
+/// would lose (#167, the core's `Windows::files_activity_in_session_windows`):
+/// the quit and workspace questions add it to the main window's own.
+#[tauri::command]
+pub(super) fn session_windows_files(tabs: State<'_, Tabs>) -> FilesActivity {
+    tabs.lock().files_activity_in_session_windows()
+}
+
+/// The calling window's Files tab `tab` says what closing it would lose
+/// (#167): `transfers` running or waiting, and whether it holds unsaved
+/// text. The core keeps it for the quit question and drops it with the tab.
+#[tauri::command]
+pub(super) fn files_activity(
+    window: WebviewWindow,
+    tabs: State<'_, Tabs>,
+    tab: TabId,
+    transfers: usize,
+    unsaved: bool,
+) -> Result<(), String> {
+    let window = calling_window(&window)?;
+    tabs.lock()
+        .report_files(window, tab, transfers, unsaved)
+        .map_err(|error| error.to_string())
+}
+
 /// The main window switched away from the workspace at `workspace`, and
 /// the user chose to close its sessions (#88): in every session window,
 /// each session to one of its hosts closes (the core's
@@ -964,6 +1001,44 @@ pub(super) fn session_windows_close_workspace(
         }
     }
     announce(&app, &tabs, &records);
+    Ok(())
+}
+
+/// The main window switched workspace, whatever was chosen about the
+/// sessions (#167): a Files tab names a host of the workspace left, so
+/// every session window's Files tabs close (the core's
+/// `close_session_window_files`); a window left without a tab is destroyed,
+/// the others told their layout. Main only.
+#[tauri::command]
+pub(super) fn session_windows_close_files(
+    app: AppHandle,
+    window: WebviewWindow,
+    tabs: State<'_, Tabs>,
+) -> Result<(), String> {
+    if calling_window(&window)? != WindowId::MAIN {
+        return Err("only the main window switches workspace".into());
+    }
+    let (closed, views) = {
+        let mut windows = tabs.lock();
+        let (closed, changed) = windows.close_session_window_files();
+        let views: Vec<_> = changed
+            .into_iter()
+            .filter_map(|window| Some((window, windows.view(window)?)))
+            .collect();
+        (closed, views)
+    };
+    for (window, view) in views {
+        let _ = app.emit_to(
+            label_of(window).as_str(),
+            super::group::LAYOUT_CHANGED_EVENT,
+            view,
+        );
+    }
+    for window in closed {
+        if let Some(webview) = app.get_webview_window(&label_of(window)) {
+            let _ = webview.destroy();
+        }
+    }
     Ok(())
 }
 

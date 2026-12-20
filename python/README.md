@@ -109,21 +109,37 @@ What you get:
   Custom fields whose names say they hold a secret are never exported (they
   are listed in `withheld`). Filter as usual:
   `nr.filter(F(tags__contains="core"))`, `nr.filter(site="MAD")`.
-- **Logins** come from each host's credential profile, read once per
-  profile:
+- **Logins** come from each host's credential profile, checked for each
+  host by itself (one run of `enodix-cli credentials --host ...` for many
+  hosts; never one host's answer reused for another host of the same
+  profile):
   - a password profile sets `username` and `password`;
   - a key profile sets `username` and, in the `netmiko`, `scrapli` and
     `napalm` connection options, the key file and its passphrase
     (`use_keys`/`key_file`/`passphrase`, `auth_private_key`/
     `auth_private_key_passphrase`, `optional_args`);
-  - an agent profile sets only `username`: the library uses your SSH agent
-    itself (Netmiko and NAPALM get `allow_agent`);
+  - an agent profile sets `username`, and the library uses your SSH agent
+    itself (Netmiko and NAPALM get `allow_agent`). If the profile names a
+    key, Netmiko and NAPALM get that key as `pkey` (signed by the agent):
+    with **Only this key** alone (`allow_agent` and `use_keys` false),
+    otherwise first; scrapli, with **Only this key**, gets its public half
+    as `auth_private_key` with `IdentitiesOnly=yes`. **Only this key** with
+    a key the agent does not hold gives the host no login
+    (`enodix.login_withheld` says why), and other plugins (NAPALM drivers
+    that do not go through Netmiko among them) get none. A key is picked
+    by its fingerprint or comment, never a certificate's comment;
   - an enable secret goes to those options too (`secret`,
     `auth_secondary`).
 
-  A host without a profile has no login. A profile that is not set up on
-  this computer stops the load and names the host: set it up, limit the
-  inventory, or load with `credentials: False`.
+  A host without a profile has no login. **A host whose login is refused
+  stops the load**: a host that waits for your yes (see "Approvals on a
+  computer without the app" below: a host file this computer has not seen,
+  a changed address or profile), or a profile that is not set up on this
+  computer. Nothing is loaded rather than an inventory that quietly lacks a
+  host or gives it no login: the error, `enodix.LoginsRefused` (an
+  `EnodixError`), names every refused host and why, and its `refused` maps
+  each host id to the reason. Confirm the login, set the profile up, limit
+  the inventory to other hosts, or load with `credentials: False`.
 
 Credentials come from the running app (unlocked) like from an SSH agent.
 While the app runs it decides what it gives: a script it runs as a job
@@ -145,6 +161,42 @@ nobody sees, as a scheduled task run while nobody is logged on has) and
 without the running app unlocked, a vault is refused at once, saying so:
 unattended runs against a vault that is not unlocked in the running app are
 deliberately impossible.
+
+### Approvals on a computer without the app
+
+Some logins wait for your yes before they are handed out: a host file this
+computer has not seen (a `git pull` that adds hosts), a host whose address,
+port, proxy, way of logging in, TLS or profile changed, and the first use
+of a proxy login at a proxy. A named secret goes to a proxy only once it
+is marked as a proxy login. Until then `enodix-cli` refuses that host's
+login (and its tunnel), with the reason, which names the command to run.
+
+The app gives these approvals in its card of the logins that wait and in
+its Credentials view. On a host that runs only the package (a Linux
+automation server with no desktop), give them with `enodix-cli`, as the
+same user, in a terminal on that host (an SSH session will do):
+
+```sh
+enodix-cli logins list ~/inventory          # what waits, and its digest
+enodix-cli logins accept ~/inventory        # shows it again and asks
+enodix-cli proxy-login mark ~/inventory corp-proxy
+```
+
+For a pipeline with nobody at a terminal, read `logins list` yourself and
+give the digest it printed: `enodix-cli logins accept ~/inventory
+--expect-digest <digest>` confirms exactly that listing, and is refused if
+anything changed since. The package never confirms anything by itself.
+The digest ties the yes to a listing, not to a person: a program running as
+the same user could list and accept as well, as it could write the app's
+data folder, so such code is outside what this protects against.
+
+The first approval written for a workspace (`logins accept`, `proxy-login
+mark`) makes the folder it was given from the workspace's approved one on
+this computer; listing ties it to nothing. If your pipeline checks the
+workspace out at a new path for each build, give approvals and run your
+scripts from one path you keep: another checkout of the same workspace is
+then refused until it is approved in the app. See
+[Confirm waiting logins and mark proxy logins](../docs/guide/cli.md#confirm-waiting-logins-and-mark-proxy-logins).
 
 ### Host keys and who gets the login
 
@@ -218,6 +270,16 @@ share its connection. The data keeps `enodix.behind_jump_host` and
 The tunnels close when the script ends, however it ends, killed included
 (the binary serves only while the pipe the plugin holds stays open).
 `enodix.tunnels(...)` opens them without Nornir.
+
+A host the app reaches through a proxy (its first hop's `proxy` setting,
+in the export as `proxy`) is tunnelled the same way, even with no jump
+host: each connection to its tunnel goes through the proxy, never
+directly. It is marked `enodix.behind_jump_host` too. Unlike a host behind
+jump hosts, one behind a proxy that is not tunnelled (a telnet or raw host,
+a tunnel that failed, or `tunnels=False`) does not keep its own address:
+its `hostname` and `port` are `None` and it gets no login, so its tasks
+fail rather than connect around the proxy, and `enodix.tunnel_error` says
+why.
 
 Nothing is asked and nothing is trusted on your behalf. A host is not
 tunnelled, keeps its own address and carries the reason in
@@ -405,6 +467,8 @@ import enodix
 token = enodix.secret(r"C:\Work\inventory", "netbox-token")  # a named secret
 export = enodix.inventory(r"C:\Work\inventory", filter="Edge")  # the binary's JSON
 login = enodix.credentials(r"C:\Work\inventory", "Madrid/core-r1.yaml")
+# Many hosts, each checked by itself: host id -> {"login", "refused"}
+answers = enodix.host_credentials(r"C:\Work\inventory", ["Madrid/core-r1.yaml", "Madrid/core-r2.yaml"])
 with enodix.tunnels(r"C:\Work\inventory", folder="Madrid") as opened:
     print(opened.hosts)  # host id -> address, port, known_hosts (or error)
 ```
@@ -464,7 +528,13 @@ with enodix.tunnels(ws, filter="Arista", ports=[443]) as opened:
 ```
 
 Errors are `enodix.EnodixError` (`CliNotFound`, `CliFailed` with the
-binary's `status` and `reason`, or `Unreachable`). A binary of another
+binary's `status` and `reason`, or `Unreachable`). `CliFailed.kind` names
+the status: `"failed"` (1), `"usage"` (2), and for `enodix-cli run` and
+`backup` `"skipped"` (3: every host that ran finished, but hosts were left
+out; `--allow-skipped` makes it 0) and `"not_kept"` (4: the run finished but
+could not be kept whole with the app's runs). The statuses are also
+`enodix.EXIT_OK`, `EXIT_FAILED`, `EXIT_USAGE`, `EXIT_SKIPPED` and
+`EXIT_NOT_KEPT`. A binary of another
 version than the package is a `enodix.VersionWarning` (a `UserWarning`),
 given once; silence it with `warnings.filterwarnings("ignore",
 category=enodix.VersionWarning)`.

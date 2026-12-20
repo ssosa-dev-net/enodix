@@ -8,15 +8,26 @@ knows which hosts are production.
 ![The Files tab on a device, with its listing and transfers](../images/files.png)
 
 There are two ways in: the **Files tab** of one host, and **Send file…**,
-a job that sends one file to many hosts. Both work over SSH only (not
-telnet, not serial, not a quick connection).
+a job that sends one file to many hosts, and **Fetch file…**, its
+counterpart. They work over SSH only (not telnet, not raw TCP, not serial,
+not a quick connection). The Files tab of a raw host says so rather than ask
+for a login.
 
 ## The Files tab
 
 **Files** on a host's details sheet, in the tree's context menu and in a
 session's menu (or its tab's menu) opens a tab named "Files" and the
-host's name, beside the terminals, in the main window. Asked from a
-session window, it opens in the main window.
+host's name, beside the terminals, in the window you asked in. Asked from
+a session window (its session's menu, or its tab's menu), the tab opens in
+that window, with the same local pane, editor, permissions, settings and
+transfers as in the main window. Closing a session window (or quitting the
+app) while its Files tab has transfers running or text edited and not saved
+asks first, as closing the tab does. Two Files tabs to one host, one in each
+window, are two connections that share the host's limit of transfers at once
+(see **At once**). Closing one of them leaves the other's transfers running:
+a transfer keeps the connection it runs on until it ends, and the other
+tab's waiting ones go on over its own connection. A Files tab is not kept when you save a layout, and
+switching workspace closes the Files tabs of every window, whichever way you answer about the sessions.
 
 The tab makes a connection of its own, the way a terminal would: the
 host's credential profile, its jump hosts, its legacy-crypto setting and
@@ -41,6 +52,176 @@ hidden files included, each with its size, time and permissions.
   Explorer on the tab. They go into the folder shown.
 - Tick files and **Download** puts them in a folder you pick; the next
   download starts there.
+- **Edit** on a file opens it in a text editor in place of the listing
+  (over SCP, where there is no listing, type the path in Fetch a file and
+  press Edit). The editor opens text files up to 1 MiB and refuses a binary
+  file, text that is not UTF-8 or UTF-16 with a byte order mark, and a file
+  over the limit, each with its reason, so a file is never opened in a way
+  that would change its bytes. The file passes through a scratch folder in
+  the app's own local data folder (its `edit` folder), removed
+  as soon as the file is read or written; one an app crash left behind is
+  removed the next time the app starts, once it is a day old. The file's encoding (UTF-8 with or without a
+  BOM, UTF-16) and line ending (LF, CRLF or CR) are kept when it is saved;
+  a file that mixes endings says so and is saved with the commonest one.
+  **Save** (or Ctrl+S) writes the file back through the transfer engine,
+  the same way an upload does: under a temporary name, then renamed over the
+  old file, so a failure leaves the old file as it was. A device that cannot
+  rename, and every device reached over SCP, can only be written directly: a
+  failure part-way would leave the file partly written. The editor says so
+  before you save (SCP), or asks first (an SFTP device that refuses the
+  rename: **Write directly**). If the file changed on the device since you
+  opened it (its size or modified time, or over SCP, which cannot say, its
+  contents read again), Save asks before it overwrites it, Cancel first;
+  nothing is written until you say **Overwrite**. A production host asks
+  before every Save. A permission denied or a full disk shows in the editor
+  and your text stays. **Close** with unsaved text asks before it drops it,
+  and so do closing the Files tab, quitting the app and switching workspace.
+- **Permissions…** on a row shows the file's or folder's mode as the
+  device says it: a grid of read, write and execute for the owner, the group
+  and others, and the same as four octal digits (`0644`), with the owner and
+  group above it. Owner and group are shown only; nothing here changes them.
+  Tick boxes or type the octal and **Set permissions** sends the new mode
+  (SFTP's `setstat`); the tab then says what the device holds, which is not
+  always what you asked (a file system that has no modes keeps its own), and
+  the listing's Permissions column is read again. The setuid, setgid and
+  sticky bits are kept as the device has them unless you type them into the
+  octal. A production host asks once more, Back first. A refusal (permission
+  denied, no such file) shows in the dialog, which stays open. Over SCP there
+  is no row and no action: the tab says that permissions cannot be changed
+  on a device that offers transfer only.
+- **Keep file times**, in the tab's header and on as it opens, gives each
+  finished SFTP transfer its source's modification time: an upload sets the
+  file's time on the device with `setstat`, and a download sets the local
+  file's time to the device's. SFTP keeps whole seconds. A device or a disk
+  that refuses leaves the file with the time of the transfer, and the
+  transfer's row says so. The choice is the tab's: it holds while the tab is
+  open and across a reconnect, and starts on again with the next tab. It
+  applies to the files of a folder upload or download as well, and not to the
+  editor's saves (which write a scratch file). It does not touch a file's
+  mode: an upload keeps the mode of the file it replaces, as before, and a
+  new file gets the device's default. Over SCP nothing is asked of the device
+  unless you tick **Send file times over SCP** (off as the tab opens): the
+  app then runs `scp -p`, an upload sends the time before the file and a
+  download takes the time the device sends. Some devices' `scp` refuse that
+  flag and the transfer then fails: leave it off for them. An SCP upload says
+  the time was sent, since SCP cannot say whether the device kept it. A
+  time the device sends that this computer cannot hold or read (out of
+  range, negative, not a number) is left out: the file comes with the time
+  of the transfer and its row says why. A device that answers outside SCP
+  (a second time line, a line of more than 8 KiB) fails that one transfer
+  with the reason, and the host's next transfer runs.
+- **Local pane** shows a folder of this computer beside the device's
+  listing, starting in your home folder. Its path box takes an absolute
+  path or one from the folder shown; a folder's name opens it, and there
+  are Up, Refresh and, on Windows, a Drive list. Tick files in it and
+  **Upload** sends them into the folder shown on the device; tick files on
+  the device and **Download here** (or the tab's Download) puts them into
+  the folder the pane shows, with no folder to pick. They are the same
+  transfers as the others, so a name already there (on the device for an
+  upload, in the folder for a download) is asked about first and nothing
+  is replaced before you say Replace, and a production host asks before
+  an upload. The pane lists again when a transfer ends. Hide it with the
+  same button. Links are listed as what they point to; names that are not
+  text are not shown, and the pane says how many. A folder is opened, not
+  sent: use Upload folder for that.
+- **Upload folder** sends a whole folder, with everything in it, into the
+  folder shown (it goes to `<folder shown>/<its name>`); a folder's row has
+  **Download**, which brings the folder and everything in it into a folder
+  you pick. Nothing moves first: the tab asks with the number of files and
+  folders and their total size, what it will leave out and why (a link is
+  never followed, and a name from the device that cannot be one local file
+  is skipped), and the device's free space where it says it. Each file then
+  goes as any transfer does (same-name files are replaced, the checks of an
+  upload on the device and of the free space apply). The folder is one row,
+  not one row per file: it counts the files as they end, has **Cancel
+  folder** (files not begun never start, the running one stops), and the
+  listing is read again every few seconds, not at every file. A file that
+  fails does not stop the others: when all have ended the row says how many
+  went, how many failed (the first ones listed with their reasons, with the
+  count) and what was skipped. A single failed file of a folder cannot be
+  resumed; a folder that stopped partly sent starts over (the app keeps the
+  latest 64 ended transfers to resume, so a folder run is not one of
+  them). Names on the device that differ only in capital letters (`A.txt`
+  and `a.txt`) would be one file on Windows and macOS, so the second is
+  skipped; names that are not valid text are skipped; nothing is written
+  through a link or junction already in the folder you chose.
+- **Synchronise…** compares a local folder you pick with the folder shown
+  (both must exist; it needs SFTP, not SCP) and brings them level. You choose
+  the direction first:
+  - **Mirror up** makes the device's folder match the local one: new files
+    and files that differ go up.
+  - **Mirror down** makes the local folder match the device's.
+  - **Both ways** copies what is on one side only to the other and, for a
+    file on both that differs, the newer one. It never deletes. A file whose
+    size differs but whose time is the same on both sides is left alone and
+    listed, because nothing says which is right.
+
+  A file counts as the same when its size is and its time is within two
+  seconds (devices keep whole seconds, and some disks two). A mirror
+  overwrites a file that differs even when the target's is the newer one,
+  whatever the sizes; the dialog counts those on a line of their own and lists
+  them apart ("will replace a newer file on the other side"). Before anything moves
+  the dialog lists what would be copied each way with the sizes, the folders
+  that would be made, what is the same, and what is left alone and why (links
+  are never followed, copied or deleted; names that differ only in capital
+  letters or in how an accent is written (a composed and a decomposed é), names
+  that cannot be local files and a file on one side where
+  the other has a folder are left alone).
+
+  **Clocks.** Which file is newer is read from the modification times, so
+  both ways trusts the clock of the device as much as this computer's. The
+  app cannot read a device's clock over SFTP, but it looks at the times: when
+  the device has a file dated before 2000 (a clock never set), or most of the
+  files on both sides (at least three) have times more than an hour apart,
+  the plan shows a warning above the lists, and the copy waits until you tick
+  "Yes, the clocks are right". Check the device's date before a both-ways
+  run (the dialog says so too). A mirror does not depend on it, except for
+  the warning about replacing a newer file.
+
+  **Partial files.** The hidden partial file a cancelled or failed transfer
+  kept (`.<name>.part` here, `.<name>.part-<digits>` on the device) is never
+  copied either way nor deleted: the plan lists it as left out. A mirror
+  does not delete the folder that holds one either. A hidden file of your
+  own with the same shape of name (such as `.config.part`) cannot be told
+  from one and is left out too.
+
+  **Each copy is checked as it starts and before it is put in place.** A
+  large synchronisation runs for a while. Just before each copy starts, and
+  again just before the copied file replaces its target, the target is
+  looked at again; if it changed since the comparison (you edited the local
+  file meanwhile), it is not overwritten: the copy is removed, its row says
+  Skipped and the summary lists it as skipped. A mirror then deletes
+  nothing, as when a copy fails.
+
+  **Deleting is off.** A mirror leaves files that exist only on its target
+  where they are and says how many. Tick "Also list what a mirror would
+  delete" to see them (both ways cannot delete); even then the dialog's
+  "Yes, delete these as well" box is unticked, and the copy button only
+  deletes when it is ticked ("Copy and delete"). Deleting happens last, only
+  when every copy went through (one failed or cancelled copy, or one skipped
+  because its target changed, holds all deletions back, and the summary says
+  so), and each file only if it is
+  still as it was when compared and no folder on its way has become a link (on
+  this computer or the device) since; a copy is made only if the file it would
+  replace is still as it was when compared; a folder is removed only when it is empty.
+  Deleted files are gone: there is no bin. Files copied keep the time of the
+  file they came from, so comparing again right after finds nothing to do (a
+  device that refuses to set times makes the next run copy those files
+  again). The run is one row, like a folder's, with Cancel folder and a
+  summary that counts the deletions. Cancel stops the copies and deletes
+  nothing.
+- Above the listing the tab shows the **free space** of the folder shown
+  ("16 MiB free of 64 MiB"), read again after each listing and each transfer.
+  Only a device that offers OpenSSH's `statvfs` extension can say it; any
+  other (a switch with SFTP that has no such extension) shows "Free space:
+  the device does not say". The app runs no command on a device to find
+  out, and never guesses.
+- An upload of a new file larger than the free space shown is not started:
+  the row says how much is free and how large the file is, that nothing was
+  written, and offers **Try anyway**. Leave the row as it is to cancel. A
+  device that does not say how much is free is never blocked. Free space
+  is the device's own figure for your login, which a quota or a file
+  system that compresses can make wrong, hence Try anyway.
 - The tab stays connected while it is open. A lost connection is said with
   its reason and a Reconnect button; transfers that were waiting run once
   it is back.
@@ -58,11 +239,20 @@ of the listing, and says why:
   (`flash:`) and gets the file's name once a file is chosen
   (`flash:image.bin`), until you type over it.
 - **Fetch a file**: the path on the device, typed, and the local folder.
+- **Send folder files…**: the files directly inside a local folder, one by
+  one, into the folder shown above. SCP cannot make a folder on the device,
+  so the folders inside are skipped (the confirmation lists them). A folder
+  cannot be fetched: SCP cannot list it.
 
 With SCP the app connects for each file and holds no connection in
 between: IOS-XE closes the connection after each transfer anyway, and an
 idle connection would take one of the device's few lines. The tab says
 that no connection is held.
+
+So the tab keeps the login for the next file. Locking the vault drops it:
+the tab then says the vault is locked and offers **Unlock**, and it logs in
+again once the master password is typed. A login you typed in the tab is
+asked again.
 
 SCP puts the path on a command line (`scp -t <path>`), which a device may
 hand to a shell (Linux, FRR, the shells of EOS and Junos, a Windows
@@ -134,8 +324,19 @@ in the two cases above.
 Below the listing (or the form) is the list of transfers: each one's
 direction, name, progress and speed.
 
-- One transfer runs at a time per host; the rest wait in order and can be
-  removed. A running one can be cancelled.
+- Up to three transfers run at once per host over SFTP, one over SCP; the rest wait in order and can
+  be removed. A running one can be cancelled, and the others go on. The
+  **At once** box in the tab's header sets how many, from 1 to 8 (use 1
+  for a device that takes one at a time, or when the order of the files
+  matters). Two transfers to the same path on the device never run
+  together: the second waits for the first. A folder's folders are made
+  before any of its files go, and its files run side by side. Over SCP each
+  transfer is a separate login (a one-time code is asked for each), so the
+  box stays at 1 until you raise it. When a device refuses one more
+  session, the tab runs fewer at once from then on, says so once, and no
+  transfer fails for it. A failed login or a rejected code fails that
+  transfer and is not tried again. The free-space check of an upload counts the bytes of the
+  uploads already under way to the same folder.
 - Transfers go on while another tab is shown. Closing the tab, closing the
   main window or switching workspace while one runs or waits asks first.
 - After a transfer the size is checked: a download against the size the
@@ -180,13 +381,22 @@ direction, name, progress and speed.
 - A cancelled or failed SFTP transfer in the Files tab keeps its partial
   file (the hidden `.part-<digits>` file beside an upload's target, the
   `.<name>.part` file beside a download's) and says so, and its row has a
-  **Resume** button. Resume first compares the part with the other side:
-  the size, and the last 256 KiB read back from both. The question shows
-  how much is already there and that the check passed; **Resume** then
-  sends only the rest, into the same part, and the file is put in place
-  when it is whole, as for any transfer. A part that does not match (the
-  file changed, or the part is longer than the file) is refused and
-  removed; send the file again. Closing the tab removes the parts instead
+  **Resume** button. The part remembers the size and time the file it
+  copies had when the part was started. Resume first compares the part with
+  the other side: that size and time, the part's size, and the last 256 KiB
+  read back from both. The question shows how much is already there and that
+  the check passed; **Resume** then sends only the rest, into the same part,
+  and the file is put in place when it is whole, as for any transfer. A
+  download that went on from a part is then hashed whole and compared with
+  the device's checksum where its platform has a checksum command (the one
+  used to check uploads): a difference fails it and removes the file. On a
+  host that checks uploads but has no checksum command, the finished row
+  says the resumed download was not checked whole. If the part cannot be
+  read to hash it, the transfer fails and the part is kept. A
+  part that does not match (the file changed since, or the part is longer
+  than the file) cannot be gone on from: the question says why and offers
+  **Send again**, which removes the part and sends the whole file; the
+  finished row says it was sent whole again and why. Closing the tab removes the parts instead
   (also those of transfers that ended earlier), and so does sending the
   same file to the same place again: only the part of the latest try is
   kept. A part cannot be removed when the connection is already gone: the
@@ -199,7 +409,11 @@ direction, name, progress and speed.
   partial file may remain.
 - A transfer fails as stalled when the device sends no byte for three
   connect timeouts (45 s with the default timeout of 15 s). A slow link
-  that keeps answering is never stalled, however long the file takes.
+  that keeps answering is never stalled, however long the file takes. A
+  request the device never answers stalls after the same time even while
+  other transfers keep bytes coming, once the device has answered requests
+  sent after it. A device may answer requests out of order: one answered
+  late, but within that time, does not stall.
 - Finished transfers stay listed while the tab is open.
 
 ### Production hosts and existing files
@@ -241,6 +455,52 @@ cannot say whether the file is there, unless **Overwrite** is ticked.
 The kept run records the file's name, size, MD5 and SHA-256, the
 destination and what happened on each host. A file job cannot be saved as
 a job (it names a file on this computer); "Run again" works.
+
+## Fetch a file from many hosts
+
+**Fetch file…** sits beside Send file…, in the same places, and takes the
+same targets. It brings one named file from each host, for a tech-support
+bundle or a crash file. It opens a job tab:
+
+1. The path of the file on the devices (`/var/tmp/tech.tgz`, or
+   `flash:crash.txt`), a folder on this computer (Browse…) and **Replace**.
+   The path may use the host variables snippets use, such as
+   `/flash/{{name}}-tech.tgz`; a host without a value for one is skipped.
+2. The list beforehand: where each host's file comes from and the folder it
+   goes into, and the hosts that will be skipped with the reason (the same
+   as for Send file…: not SSH, no stored profile, a jump host that needs a
+   typed login). Production hosts are confirmed once. Nothing is made on
+   this computer before the start.
+3. The run: three hosts at once unless changed, each over a file connection
+   of its own (SFTP, or SCP where the device has no SFTP), through its jump
+   hosts. Each host shows Fetching with its progress, Fetched or Failed. A
+   host without the file fails with the device's own message and the others
+   go on.
+
+Where a file lands:
+
+- In `<folder>/<host name>/`, under the name it has on the device. The
+  folder is made when the host is reached, and taken away again if the
+  host gave nothing.
+- A host name that is not a plain folder name is made one: a `/`, `\`,
+  `:` or another character Windows refuses becomes `_`, a name left empty
+  or made of dots becomes `host`, a trailing dot or space goes, and a name
+  Windows keeps for devices (`CON`, `NUL.txt`, `COM1`) gets a `_` in front.
+  Two hosts whose folder names are the same ignoring case (`edge` in one
+  folder and `EDGE` in another) get `edge` and `edge (2)`, in the order
+  of the list, so that one never writes into the other's folder.
+- Nothing is written through a link: a host folder that is a symbolic link
+  or a junction fails that host with the reason. The folder you choose is
+  yours to point wherever you like.
+- A file already there is never replaced without asking. Without
+  **Replace**, the new file gets a numbered name (`tech (2).tgz`,
+  `tech (3).tgz`) and the host's output says so; with it, the file is
+  replaced. Running the job again therefore keeps every earlier fetch.
+
+The kept run records the path, the folder, and for each host the path it
+was saved at, its size and its MD5 and SHA-256 (read from the saved file).
+A fetch job cannot be saved as a job (it names a folder on this computer);
+"Run again" works.
 
 ## Checking an upload on the device
 
@@ -308,6 +568,77 @@ file named for its own hash is not mistaken for it.
 - A file job's pre-flight lists, for each host, the command that will run,
   that the check is off, or why the upload cannot be checked.
 
+## A TFTP server for devices that fetch files
+
+Some devices can only fetch a file themselves (`copy tftp: flash:`, a
+boot loader, ROMMON), or send one with `copy running-config tftp:`. For
+them the app can run a TFTP server for a while. **TFTP server** in the
+palette (Ctrl+K) opens its panel:
+
+- **Folder**: the one folder it serves. Nothing outside it is read or
+  written.
+- **Address**: where it listens. The panel offers this computer's
+  addresses, the one facing an open session's device first (marked
+  "faces a device"). 127.0.0.1 is only for programs on this computer: a
+  device never reaches it.
+- **Port**: 69, TFTP's own, unless you change it.
+- **Minutes**: how long it listens, 30 unless you change it, at most 120.
+  It stops by itself then, and also if the computer sleeps.
+- **Answer any address**: off by default. Off, it answers only the
+  devices of the SSH, telnet and raw TCP sessions open in the app that
+  this computer connects to straight, at the address the connection is
+  connected to, and a device whose session opens while it runs; a closed
+  session's device is no longer answered. A session through a jump host,
+  a proxy or the system's ssh client answers nothing by itself: the panel
+  lists it as not answered, as the address the device sends from is not
+  known here. Type that address under **Also answer these addresses**
+  (IP addresses, separated by commas). Any other address gets no reply
+  at all.
+- **Let devices send files**: off by default, so it is read only. On, a
+  device can send a file into the folder (or a folder in it that exists);
+  a file already there is never replaced: the upload is saved as
+  `name (2).ext`, then `name (3).ext`, and the log says which. An upload is
+  limited to 64 MB, and the uploads to one server to 1 GB and 200 files
+  in all; one is refused if the disk lacks the room. While it comes in it
+  is `<name>.enodix-partial`, renamed once whole; one that does not
+  complete is removed, also when the server stops or the app quits. Only
+  the server's own partial files are ever removed: one left by an app that
+  was killed is named in the log and the panel when a server next starts
+  on the folder, and left for you to delete.
+
+While it listens, the status line shows **TFTP address:port · n min** with
+**Stop**, in every window, and the panel shows where it listens, whom it
+answers and when it stops, and the log: every request with the time, the
+address it came from, the file, and what came of it (sent, saved as,
+refused and why, failed and why). The log of the last server stays in the
+panel until the next one starts. Only one server runs at a time.
+
+Windows may ask, the first time, whether to let enodix use the network.
+TFTP works only if you allow it for the kind of network the device is on;
+the app adds no firewall rule of its own. On Linux, port 69 needs
+privileges: choose a port above 1023 and point the device at it.
+
+What a device cannot do:
+
+- Fetch or write a file outside the folder: a name with `..`, an absolute
+  path, a drive (`C:`), a network path (`\\server`), a stream (`a:b`), a
+  link or junction, or a name Windows keeps for a device (`CON`, `NUL`,
+  `COM1`) is refused, and logged.
+- Replace a file, or send more than 64 MB (1 GB and 200 files in all).
+- Keep the server busy: at most 16 transfers at once and 4 from one
+  address; an address that sends more than 30 requests in 10 seconds is
+  ignored for the rest of them, and the panel counts what was ignored. A
+  device that stops answering is given up within a minute, and any
+  transfer after an hour. Requests from addresses not allowed are only
+  counted, and the first of each 10 seconds logged.
+
+Nothing else starts a server: no workspace file, job or script can.
+
+Text mode (`netascii`) is served as the file is on disk; the server
+changes no line ends. Block size (up to 8192 bytes), transfer size and
+timeout options are answered (RFC 2347 to 2349; a timeout of at most 10
+seconds).
+
 ## Where files belong
 
 Each platform definition can name the folder where files belong on that
@@ -329,8 +660,10 @@ Which device platforms and versions this was tried on is in the
 
 ## Trust
 
-- The app listens on nothing for this. No file server is started; every
-  file moves over an SSH connection the app opens to the device.
+- The Files tab and file jobs listen on nothing. No file server is
+  started for them; every file moves over an SSH connection the app opens
+  to the device. The TFTP server (above) is the one exception, and only
+  while you run it.
 - Every file connection is one you started: opening a Files tab, sending
   or fetching a file in it, or starting a file job. Nothing connects in
   the background, and a tab that is closed has no connection.
@@ -378,17 +711,77 @@ Which device platforms and versions this was tried on is in the
   needs a typed login.
 - **Renaming onto an existing name fails** on every device tried, and is
   reported as such.
-- **Resume is SFTP only**, and the check is the size and the last 256 KiB,
-  not a hash of the whole part: the SFTP library has no way to ask the
-  device for one. An upload goes back 2 MiB from the end of the part and
+- **Resume is SFTP only**, and the check before it goes on is the file's
+  size and time when the part was started, the part's size and the last
+  256 KiB, not a hash of the whole part: the SFTP library has no way to ask
+  the device for one. A file rewritten in the same second at the same size
+  would pass it. A resumed download is hashed whole afterwards only where
+  the platform has a checksum command (which runs over an exec channel
+  beside SFTP). An upload goes back 2 MiB from the end of the part and
   sends that again, so a device that wrote requests out of order and was
   cut leaves no hole; the size shown after the transfer is still checked,
   and an upload is checked against the device's own checksum.
+- **A name with a blank at its start or end is used as the device lists
+  it**, never trimmed: the editor opens and saves that file, and a download
+  of it is refused with the reason (Windows cannot keep such a name), so
+  the file without the blank is never fetched in its place.
 - **The checksum commands are mostly unchecked on the lab.** What each
   platform runs is in the table above; the lab check (`lab_upload_checksum`)
   says which of them a device answers over an exec channel, and a device
   that does not run its command shows Not verified with the device's words.
   NX-OS's was never tried on a device.
-- No whole folders, no editing in place, no change of
-  permissions, no free-space display, no fetching a file from many hosts.
-  A Files tab lives in the main window only.
+- **Permissions are SFTP only, and only the mode.** The app does not change
+  an owner or group (SFTP v3 gives their numbers, rarely names, so the dialog
+  shows what the device says), and runs no `chmod` on a device that offers
+  SCP only. A device whose SFTP server refuses `setstat` says so in its own
+  words.
+- **Keeping a file's time over SCP is opt-in** (Send file times over SCP),
+  because it needs `scp -p`, which a minimal device `scp` may refuse or
+  hang on; with it off the commands sent are `scp -t` and `scp -f` as ever.
+  SFTP and SCP times are whole seconds, so a file's fractions are lost, and a
+  time before 1970 or after 2106 is not set. Typing up to three octal digits
+  in Permissions keeps the setuid, setgid and sticky bits the device has;
+  four digits set the whole mode.
+- **Free space is shown only where SFTP's `statvfs` extension answers.**
+  Over SCP, on a device whose SFTP server lacks the extension (IOS-XE and
+  Junos were not tried; an SCP-only device cannot be asked at all) the tab
+  says the device does not say, and nothing checks an upload against it.
+  It is the figure for the folder shown, not the whole device: flash and
+  bootflash are separate file systems. The check before an upload is only
+  for a new file; a file that replaces another has its own check for the
+  second copy (see above). Several files are checked one by one as each
+  starts, not together: two files that each fit but not both fail the
+  second when its turn comes. A file job does not check free space yet.
+- **Folders** (up to 20,000 files, 20,000 folders and 100,000 entries, 32
+  levels deep; the first 200 skipped entries and failures are listed, the
+  rest only counted): over SCP only the files
+  directly in a folder go, and a folder cannot be downloaded; links are
+  skipped, not followed; the free space check of an upload looks at the
+  folder's total once, then each file as it starts; there is no check of the
+  free space on this computer for a download; the folders are made before
+  the files, and a folder the device refuses to make fails the files under
+  it only. A synchronisation is a snapshot too: it compares first and acts
+  on that.
+- **A folder of more than 100,000 entries cannot be listed** over SFTP: the
+  tab, a folder's transfer, Synchronise and the fetch job stop reading it
+  there and say the folder holds more than 100,000 entries; the connection
+  stays usable for other folders. A device that sends 10,000 answers to one
+  listing without ending it is stopped the same way, and so is a listing
+  with a name longer than 4,096 bytes or more than 32 MiB of names in all. Sizes the device states
+  are added without wrapping: a total too large to count shows as the
+  largest number the app can hold.
+- **The local pane moves files, not folders**: ticking is for files, and a
+  folder is opened. A whole folder goes with Upload folder and a folder's
+  Download. Nothing is dragged between the panes, and only one folder of
+  this computer is shown at a time.
+- **The editor is for small text files**: up to 1 MiB, UTF-8 or UTF-16 with
+  a BOM; a file in another encoding (Latin-1, for one) is refused rather
+  than guessed. Over SCP the check for a change reads the file again, and
+  the file is only ever written directly. Over SFTP a change that keeps
+  the size and lands in the same second as you opened the file is not seen.
+  Permissions of a file are kept
+  by the transfer engine where the device says them, never edited here.
+- **Two Files tabs to one host share its limit, not its lists.** The
+  host's transfers at once are counted together, but each tab lists, and
+  closing it cancels, only the transfers it started. A Files tab does not move to another window: close it and
+  open it in the one you want.

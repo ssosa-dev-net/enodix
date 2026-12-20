@@ -78,6 +78,7 @@ fn result(id: &str, state: HostState, output: &str) -> HostResult {
         exit_status: None,
         facts: None,
         bytes: None,
+        fetched: None,
     }
 }
 
@@ -118,6 +119,7 @@ fn events_are_kept_and_numbered_from_one() {
                 outcome: SaveOutcome::Saved {
                     version: "2026-11-15_10-00-01".into(),
                 },
+                retention: None,
             },
         ),
         Some(4)

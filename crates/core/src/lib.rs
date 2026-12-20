@@ -5,6 +5,7 @@
 //! single test seam (see `CONTRIBUTING.md`: tests check what a user would see,
 //! through this API).
 
+pub mod activity;
 pub mod app_state;
 pub mod approvals;
 pub mod configs;
@@ -12,12 +13,15 @@ pub mod credentials;
 pub mod data_folders;
 pub mod diff;
 pub mod enrich;
+pub mod export;
 pub mod files;
+pub mod guard;
 pub mod highlight;
 pub mod history;
 pub mod import;
 pub mod inventory;
 pub mod job;
+pub mod keymap;
 pub mod keys;
 pub mod known_hosts;
 pub mod layout;
@@ -27,10 +31,13 @@ pub mod opener;
 pub mod paste;
 pub mod platform;
 pub mod preferences;
+pub mod private;
 mod process;
 pub mod python;
 pub mod quick;
+pub mod retention;
 pub mod scrollback;
+pub mod serve;
 pub mod session;
 pub mod steps;
 pub mod template;

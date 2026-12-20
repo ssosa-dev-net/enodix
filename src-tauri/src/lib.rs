@@ -8,15 +8,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use enodix_core::app_state::{resolved_path, AppState, KnownWorkspace};
+use enodix_core::activity::{ActivityEntry, ActivityLog};
+use enodix_core::app_state::{resolved_path, same_folder, AppState, KnownWorkspace};
 use enodix_core::approvals::Approvals;
 use enodix_core::configs::{
     BackedUpHost, ConfigSearch, ConfigSearchResults, ConfigStore, ConfigVersion, HostComparison,
+    MaskRules,
 };
 use enodix_core::credentials::{
-    prepare_workspace, vault_file, vault_record_file, ActiveStore, AgentAccess, AgentDecision,
-    AgentEndpoint, AgentQuestion, AgentRequest, AgentServer, HostLogin, KeychainStore, MemoryStore,
-    OlderVaultFile, ProfileDraft, ProfileError, ProfileSummary, Profiles, Secrets, VaultError,
+    prepare_workspace, vault_file, vault_record_file, ActiveStore, AddressChange, AddressChanges,
+    AgentAccess, AgentDecision, AgentEndpoint, AgentQuestion, AgentRequest, AgentServer,
+    FolderAccess, HostLogin, KeychainStore, LoginPlaces, MemoryStore, Moment, OlderVaultFile,
+    ProfileDraft, ProfileError, ProfileSummary, Profiles, Secrets, VaultError, VaultLocker,
     VaultStatus,
 };
 use enodix_core::data_folders;
@@ -26,7 +29,7 @@ use enodix_core::highlight::{HighlightRule, Highlighter, ListedRule, Span};
 use enodix_core::history::{self, LeftHistory};
 use enodix_core::import::csv::{
     suggest_mapping, ColumnTarget, CsvImport, CsvTable, ExistingProfile, ImportPreview,
-    ProfileChoice, Separator,
+    ImportSetting, ProfileChoice, Separator,
 };
 use enodix_core::import::mobaxterm::MobaXterm;
 use enodix_core::import::nornir::{GroupFolder, NornirImport, NornirInventory, NornirPreview};
@@ -37,37 +40,42 @@ use enodix_core::import::ssh_config::{SshConfig, SshConfigImport, SshConfigPrevi
 use enodix_core::import::ImportReport;
 use enodix_core::job::results::{OutputRef, RunList, RunStore, SearchHit, StoredRun};
 use enodix_core::job::{
-    self, JobEvent, JobOptions, JobPlan, JobSettings, JobStep, JobTarget, KeptPlan, KeptPlans,
-    LiveJob, LiveJobs, LoginBackup, LoginBackupDecision, LoginBackupGate, LoginBackupOutcome,
-    NewLiveJob, PlanId, RunningJobs,
+    self, GuardAnswer, JobEvent, JobOptions, JobPlan, JobSettings, JobStep, JobTarget, KeptPlan,
+    KeptPlans, LiveJob, LiveJobs, LoginBackup, LoginBackupDecision, LoginBackupGate,
+    LoginBackupOutcome, NewLiveJob, PlanId, RunningJobs,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::layout::{
     InputOrigin, LayoutError, LayoutStore, Offered, PaneId, Released, RestoredTab, SavedTab, Split,
     TabId, View, WindowId, WindowView, Windows,
 };
-use enodix_core::logging::{LogFolder, SessionLog};
+use enodix_core::logging::{
+    approve_suggestion, choose_root, LogFolder, LogNameTemplate, LogRoot, Migrated, SessionLog,
+    DEFAULT_TEMPLATE, FIELDS,
+};
 use enodix_core::paste::{
     confirm_joining, is_mouse_report, is_typing, GatedGroupPastePlan, GatedPastePlan, PasteGate,
     PasteRefused, PasteSafety, PasteToken, SessionNow,
 };
 use enodix_core::platform::{ListedPlatform, PlatformDefinition, PlatformName};
 use enodix_core::preferences::{FontZoom, Preferences, Theme};
+use enodix_core::private;
 use enodix_core::quick::{
     quick_ssh_target, quick_telnet_target, QuickHost, QuickLogin, QuickSsh, QuickTelnet,
 };
 use enodix_core::session::{
-    ask_client_algorithms, list_agent_keys, local_environment, local_shell_for, local_shells,
-    local_start_folder, system_ssh_target, AgentApprovals, AgentForwardingDecision,
-    AgentForwardingQuestion, AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone,
-    ConsumerKey, ForwardStatus, HostKeyDecision, HostKeyQuestion, HostSession, HostWay,
-    LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId, Reconnection,
+    list_agent_keys, local_environment, local_shell_for, local_shells, local_start_folder,
+    system_ssh_target_asking, AgentApprovals, AgentForwardingDecision, AgentForwardingQuestion,
+    AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone, ConsumerKey,
+    ForwardStatus, HostKeyDecision, HostKeyQuestion, HostSession, HostWay, LoginAnswered,
+    LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId, ReconnectRefused,
+    Reconnection, RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion,
     SerialParameters, SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId,
     SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget,
-    SshAgent, TerminalSize, TerminalType, TransferRequest, TransferStatus, Transport, TypedLogin,
-    WhenConnected, SYSTEM_SSH_WARNING,
+    SshAgent, TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus,
+    Transport, TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
 };
-use enodix_core::steps::StepRuns;
+use enodix_core::steps::{Recordings, StepRuns};
 use enodix_core::template::Variables;
 use enodix_core::update::{InstallKind, UpdateChecker, UpdateSource, UpdateStatus};
 use enodix_core::workspace::{
@@ -92,15 +100,18 @@ pub(crate) type Runtime = tauri::test::MockRuntime;
 pub(crate) type AppHandle = tauri::AppHandle<Runtime>;
 pub(crate) type WebviewWindow = tauri::WebviewWindow<Runtime>;
 
+mod computer_lock;
 mod files;
 mod group;
 mod page_watch;
 mod paste_wait;
 mod python;
+mod recording;
 mod session_windows;
 mod steps;
 #[cfg(test)]
 mod tests;
+mod tftp;
 
 /// Overrides the per-user application data folder (the smoke test uses it to
 /// start from a known state).
@@ -185,16 +196,47 @@ const FORWARDS_CHANGED_EVENT: &str = "forwards-changed";
 /// session saving a key's passphrase in it (#121): the Credentials view
 /// asks for the profiles again.
 const PROFILES_CHANGED_EVENT: &str = "profiles-changed";
-/// Told to every window as an XMODEM or YMODEM transfer on a serial
-/// session moves (#47), with the session's id and the transfer's status:
+/// The vault was locked or unlocked (#96), sent to every window with its
+/// status now.
+const VAULT_CHANGED_EVENT: &str = "vault-changed";
+/// How often the idle lock (#96) looks whether it is time.
+const IDLE_LOCK_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
+/// Told to every window as an XMODEM, YMODEM or ZMODEM transfer on a
+/// session moves (#47, #135), with the session's id and the transfer's status:
 /// the window showing the session updates its progress card.
 const TRANSFER_EVENT: &str = "session-transfer";
+/// Told to every window when a device's ZMODEM `sz` or `rz` announced
+/// itself on a session (#135), with the session's id and the direction the
+/// app would take: the window showing it offers the transfer. A `null`
+/// direction says the offer closed by itself (the device's program is
+/// over): the window drops it.
+const ZMODEM_OFFER_EVENT: &str = "session-zmodem-offer";
+/// Told to every window when a telnet or serial session answered a login
+/// question of its device from the credential profile (#131), with the
+/// session's id and what was answered (never the secret): the window
+/// showing it says so in its header.
+const LOGIN_ANSWERED_EVENT: &str = "session-login-answered";
+
+/// A login answered, as [`LOGIN_ANSWERED_EVENT`] carries it.
+#[derive(Clone, Serialize)]
+struct LoginAnsweredMessage {
+    id: u64,
+    answered: LoginAnswered,
+}
 
 /// A transfer's progress, as [`TRANSFER_EVENT`] carries it.
 #[derive(Clone, Serialize)]
 struct TransferMessage {
     id: u64,
     status: TransferStatus,
+}
+
+/// A ZMODEM offer, as [`ZMODEM_OFFER_EVENT`] carries it.
+#[derive(Clone, Serialize)]
+struct ZmodemOfferMessage {
+    id: u64,
+    /// `None` once the offer closed.
+    direction: Option<TransferDirection>,
 }
 
 /// The main window's label; a detached run window's is this prefix and
@@ -224,10 +266,15 @@ const AGENT_QUESTION_EVENT: &str = "credential-agent-question";
 const AGENT_QUESTION_CLOSED_EVENT: &str = "credential-agent-question-closed";
 
 /// Tells the agent which workspace a program outside a job is answered
-/// for: the open one's credential scope.
-fn answer_for(app: &AppHandle, workspace: &Workspace) {
+/// for: the open one's credential scope, if its folder may use the profiles
+/// stored under it (#93); else none.
+fn answer_for(app: &AppHandle, workspace: &Workspace, places: &LoginPlaces) {
     if let Some(requests) = app.try_state::<AgentRequests>() {
-        requests.0.set_open_scopes([workspace.credential_scope()]);
+        if places.folder_access(workspace).approved() {
+            requests.0.set_open_scopes([workspace.credential_scope()]);
+        } else {
+            requests.0.set_open_scopes(std::iter::empty::<String>());
+        }
     }
 }
 
@@ -237,13 +284,22 @@ struct Shell {
     /// What the user approved on this computer of what a workspace sends
     /// out of sight (#89): platform definitions, backups on login.
     approvals: Approvals,
+    /// Where each host's stored login last went, and the folders each
+    /// workspace identifier may use its stored profiles at (#93).
+    places: LoginPlaces,
     data_folder: PathBuf,
     /// The layouts kept for the next start and the ones saved by name (#104).
     layouts: LayoutStore,
     /// Held while `state.yaml` is read, changed and written back.
     app_state: Mutex<()>,
-    /// Where session logs go: per user, outside every workspace.
+    /// Where session logs go: per user, outside every workspace. The
+    /// app's own folder; [`Shell::log_folder`] is what applies now (the
+    /// user's folder and file name template, a workspace's approved
+    /// suggestion).
     logs: LogFolder,
+    /// The log folder and file name template of the preferences (#151),
+    /// as last saved.
+    log_preferences: Mutex<(String, String)>,
     /// The keychain, or the vault once its file exists (locked until the
     /// interface's unlock screen unlocks it).
     credentials: Arc<ActiveStore>,
@@ -253,6 +309,15 @@ struct Shell {
 }
 
 impl Shell {
+    /// The credential profiles of `workspace`, checked against where their
+    /// logins went before and the folders approved for them (#93). Locks
+    /// nothing.
+    fn profiles<'a>(&'a self, workspace: &'a Workspace) -> Profiles<'a> {
+        Profiles::new(&*self.credentials, workspace)
+            .with_places(self.places.clone())
+            .with_approvals(self.approvals.clone())
+    }
+
     /// The open workspace, held until the guard is dropped. Never call
     /// anything that takes it again while holding it: the second lock never
     /// returns (0.8.0's system ssh tab). The shell's tests check every call
@@ -271,6 +336,66 @@ impl Shell {
         WorkspaceGuard(guard)
     }
 
+    /// The log folder for sessions of `workspace` (none: a quick connection
+    /// with no workspace open): the user's folder, else the one the
+    /// workspace suggests that the user approved, else the app's own, with
+    /// the user's file name template. Takes no workspace lock, so it may be
+    /// called under one.
+    fn log_folder(&self, workspace: Option<&Workspace>) -> LogFolder {
+        let (folder, name) = self
+            .log_preferences
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let root = choose_root(self.logs.root(), &folder, workspace, &self.approvals);
+        let template = LogNameTemplate::parse(&name).unwrap_or_default();
+        self.logs
+            .clone()
+            .with_root(root.folder)
+            .with_name_template(template)
+            // A workspace's log retention deletes only once approved (#357).
+            .with_approvals(self.approvals.clone())
+    }
+
+    /// Moves the logs `workspace` wrote before logs were kept apart by
+    /// workspace id (#151) to its folder now, unless another workspace
+    /// known here has a folder of the same name (whose they are cannot be
+    /// told). What is left, and why, is said on stderr.
+    fn migrate_logs(&self, workspace: &Workspace) {
+        let others: Vec<PathBuf> = {
+            let _held = self
+                .app_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            AppState::load(&self.data_folder)
+                .known_workspaces(None)
+                .into_iter()
+                .map(|known| known.path)
+                .filter(|path| !same_folder(path, workspace.root()))
+                .collect()
+        };
+        // Both folders the logs could be in: the app's own, and the user's
+        // choice.
+        let mut folders = vec![self.log_folder(Some(workspace))];
+        let own = self.logs.clone();
+        if folders[0].root() != own.root() {
+            folders.push(own);
+        }
+        for logs in folders {
+            match logs.migrate_workspace_logs(workspace, &others) {
+                Migrated::Nothing | Migrated::Moved { .. } => {}
+                Migrated::Shared { folder } => eprintln!(
+                    "the logs in {} may belong to more than one workspace (their folders share the name), so they stay; move them by hand into the folder of the one they belong to",
+                    folder.display()
+                ),
+                Migrated::Left { from, files, reason } => eprintln!(
+                    "{files} log file(s) stay in {}: {reason}",
+                    from.display()
+                ),
+            }
+        }
+    }
+
     /// Makes `workspace` the open one and watches its folder, so that
     /// changes from outside (a git pull, an editor) reach the interface.
     fn open(&self, app: &AppHandle, mut workspace: Workspace) -> WorkspaceView {
@@ -278,6 +403,8 @@ impl Shell {
         // folder if it has none yet). Without one they stay under its path;
         // the interface shows why with the files that could not be loaded.
         let unprepared = prepare_workspace(&*self.credentials, &mut workspace).err();
+        // Moving old logs may touch a share: after the open, off its path.
+        let for_logs = workspace.clone();
         // Hosts whose config history changed folder (#127) get theirs
         // before anything reads it; what stays is said on stderr.
         let claimed = app
@@ -285,8 +412,32 @@ impl Shell {
             .map(|configs| configs.0.claim_history(&workspace))
             .unwrap_or_default();
         let root = workspace.root().to_path_buf();
-        answer_for(app, &workspace);
+        // The first folder its identifier is seen at may use its profiles;
+        // another asks (#93).
+        let approved = match self.places.note_folder(&workspace) {
+            Ok(access) => access.approved(),
+            Err(error) => {
+                eprintln!("cannot keep the workspace's folder: {error}");
+                self.places.folder_access(&workspace).approved()
+            }
+        };
+        // A workspace opened here for the first time is taken as it is; a
+        // host added to it outside the app asks before a stored login
+        // goes to it (#343). Not from a folder not approved for its
+        // identifier: its hosts are taken once it is.
+        if approved {
+            if let Err(error) = self.places.note_hosts(&workspace) {
+                eprintln!("cannot keep the workspace's hosts: {error}");
+            }
+        }
+        answer_for(app, &workspace, &self.places);
         *self.workspace() = Some(workspace);
+        {
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                app.state::<Shell>().migrate_logs(&for_logs);
+            });
+        }
         // The plans on screen were the other workspace's (#121).
         if let Some(plans) = app.try_state::<JobPlans>() {
             plans.lock().clear();
@@ -415,8 +566,23 @@ impl Shell {
         };
         let workspace = guard.as_mut().expect("checked just above");
         let result = workspace.refresh_with(fresh);
-        // Its id may have changed with `_workspace.yaml`.
-        answer_for(app, workspace);
+        // Its id may have changed with `_workspace.yaml`: one never seen
+        // here is noted at this folder, one approved elsewhere asks (#93).
+        let approved = match self.places.note_folder(workspace) {
+            Ok(access) => access.approved(),
+            Err(error) => {
+                eprintln!("cannot keep the workspace's folder: {error}");
+                self.places.folder_access(workspace).approved()
+            }
+        };
+        // Only a workspace opened here for the first time takes its hosts
+        // as they are; this reload's new hosts are not seen (#343).
+        if approved {
+            if let Err(error) = self.places.note_hosts(workspace) {
+                eprintln!("cannot keep the workspace's hosts: {error}");
+            }
+        }
+        answer_for(app, workspace, &self.places);
         let view = (workspace.revision() != revision).then(|| WorkspaceView::from(&*workspace));
         let unreachable = matches!(
             workspace.unavailable(),
@@ -512,6 +678,9 @@ enum ConnectTarget {
     /// A host of the open workspace, by telnet (whatever its protocol
     /// setting): the device asks for the login in the terminal.
     Telnet { id: HostId },
+    /// A host of the open workspace, over raw TCP (whatever its protocol
+    /// setting; #133).
+    Raw { id: HostId },
     /// A host of the open workspace, on its serial console (whatever its
     /// protocol setting), with its serial settings.
     Serial { id: HostId },
@@ -525,7 +694,7 @@ enum ConnectTarget {
     Local { shell: Option<String> },
     /// A host of the open workspace through the system's ssh client in a
     /// local shell (#27): for a device the app's own SSH cannot negotiate
-    /// with. Marked insecure; not logged.
+    /// with. Marked insecure; logged like the host's other sessions (#151).
     SystemSsh { id: HostId },
 }
 
@@ -677,13 +846,20 @@ impl From<Size> for TerminalSize {
 // variant would only add noise.
 #[allow(clippy::large_enum_variant)]
 enum StateMessage {
-    Connecting,
+    /// Connecting. `waiting` (#413: the system ssh tab asking its client)
+    /// is left out of a change of state; it is what the session now waits
+    /// for, in plain words, or `null` once that wait is over, and then the
+    /// state itself is not new (the interface keeps what it had, such as a
+    /// close asked for).
+    #[serde(rename_all = "camelCase")]
+    Connecting {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        waiting: Option<Option<String>>,
+    },
     /// Connected; `agent_forwarded`: whether this connection forwards the
     /// SSH agent (settled before it connected; the header's badge).
     #[serde(rename_all = "camelCase")]
-    Connected {
-        agent_forwarded: bool,
-    },
+    Connected { agent_forwarded: bool },
     #[serde(rename_all = "camelCase")]
     Closed {
         reason: String,
@@ -734,7 +910,7 @@ struct NegotiationMessage {
 impl From<SessionState> for StateMessage {
     fn from(state: SessionState) -> Self {
         match state {
-            SessionState::Connecting => Self::Connecting,
+            SessionState::Connecting => Self::Connecting { waiting: None },
             // The relay's consumer says whether it forwards the agent.
             SessionState::Connected => Self::Connected {
                 agent_forwarded: false,
@@ -806,7 +982,18 @@ fn workspace_folder_kind(path: PathBuf) -> Result<FolderKind, String> {
 /// other things ([`FolderKind::Other`]) is opened, and so written into,
 /// only once the user said yes (`confirmed`).
 #[tauri::command]
-fn workspace_open(
+async fn workspace_open(
+    app: AppHandle,
+    path: PathBuf,
+    confirmed: Option<bool>,
+) -> Result<WorkspaceView, String> {
+    off_app(app, move |app| {
+        workspace_open_now(app.clone(), app.state::<Shell>(), path, confirmed)
+    })
+    .await?
+}
+
+fn workspace_open_now(
     app: AppHandle,
     shell: State<'_, Shell>,
     path: PathBuf,
@@ -836,7 +1023,14 @@ fn refuse_other_folder(root: &Path) -> Result<(), String> {
 
 /// Creates a new, empty workspace in the folder at `path` and opens it.
 #[tauri::command]
-fn workspace_create(
+async fn workspace_create(app: AppHandle, path: PathBuf) -> Result<WorkspaceView, String> {
+    off_app(app, move |app| {
+        workspace_create_now(app.clone(), app.state::<Shell>(), path)
+    })
+    .await?
+}
+
+fn workspace_create_now(
     app: AppHandle,
     shell: State<'_, Shell>,
     path: PathBuf,
@@ -870,7 +1064,14 @@ fn workspace_forget(shell: State<'_, Shell>, path: PathBuf) -> Result<Vec<KnownW
 
 /// Reopens the workspace that was open last, if there was one.
 #[tauri::command]
-fn workspace_restore(
+async fn workspace_restore(app: AppHandle) -> Result<Option<WorkspaceView>, String> {
+    off_app(app, move |app| {
+        workspace_restore_now(app.clone(), app.state::<Shell>())
+    })
+    .await?
+}
+
+fn workspace_restore_now(
     app: AppHandle,
     shell: State<'_, Shell>,
 ) -> Result<Option<WorkspaceView>, String> {
@@ -924,11 +1125,20 @@ fn relocate<T>(
     let mut guard = shell.workspace();
     let workspace = guard.as_mut().ok_or("no workspace is open")?;
     let moved = change(workspace).map_err(|error| error.to_string())?;
+    // Where their logins went stays theirs under their new ids (#343).
+    let carried: Vec<(HostId, HostId)> = moved
+        .hosts
+        .iter()
+        .map(|host| (host.from.clone(), host.to.clone()))
+        .collect();
+    if let Err(error) = shell.places.carry_hosts(workspace, &carried) {
+        eprintln!("cannot carry where the moved hosts' logins went: {error}");
+    }
     let records = app.state::<SessionRecords>();
     let carried = history::carry(
         workspace,
         &moved.hosts,
-        &shell.logs,
+        &shell.log_folder(Some(workspace)),
         &app.state::<Configs>().0,
         Some(history::Sessions {
             manager: &app.state::<SessionManager>(),
@@ -975,6 +1185,92 @@ fn edit<T>(
         workspace: WorkspaceView::from(&*workspace),
         result,
     })
+}
+
+/// [`edit`] for an edit the user makes in the app that writes the
+/// credential profile `chosen` gives (the edit's own value: the host's, the
+/// folder's when the save changes it, the setting written; worked out from
+/// the workspace as shown, before the edit) for the hosts `hosts` gives: a host that
+/// names it afterwards, and named another before, keeps where its login
+/// went, as gone with the profile chosen (#343). Only the value the edit
+/// writes counts: a profile changed outside the app (on disk, not yet
+/// shown) still asks, whatever else the edit saves.
+fn edit_choosing_profiles<T>(
+    shell: &Shell,
+    hosts: impl Fn(&Workspace) -> Vec<HostId>,
+    chosen: impl FnOnce(&Workspace) -> Option<String>,
+    change: impl FnOnce(&mut Workspace) -> Result<T, EditError>,
+) -> Result<Edited<T>, String> {
+    let mut guard = shell.workspace();
+    let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    let chosen = chosen(workspace);
+    let chosen = chosen
+        .as_deref()
+        .map(str::trim)
+        .filter(|chosen| !chosen.is_empty());
+    let ids = match chosen {
+        Some(_) => hosts(workspace),
+        None => Vec::new(),
+    };
+    let before = named_profiles(workspace, &ids);
+    let result = change(workspace).map_err(|error| error.to_string())?;
+    let Some(chosen) = chosen else {
+        return Ok(Edited {
+            workspace: WorkspaceView::from(&*workspace),
+            result,
+        });
+    };
+    for (id, now) in named_profiles(workspace, &ids) {
+        let then = before
+            .iter()
+            .find(|(was, _)| *was == id)
+            .and_then(|(_, then)| then.clone());
+        // The host names the profile the edit wrote (its own, or inherited
+        // from the folder written), and named another before.
+        let written = now.filter(|now| enodix_core::credentials::same_profile_name(now, chosen));
+        if let Some(now) = written.filter(|now| {
+            !then
+                .as_deref()
+                .is_some_and(|then| enodix_core::credentials::same_profile_name(then, now))
+        }) {
+            if let Err(error) = shell
+                .places
+                .profile_chosen(workspace, &id, then.as_deref(), &now)
+            {
+                eprintln!("cannot keep the profile chosen for {id}: {error}");
+            }
+        }
+    }
+    Ok(Edited {
+        workspace: WorkspaceView::from(&*workspace),
+        result,
+    })
+}
+
+/// The credential profile each of the hosts `ids` names now.
+fn named_profiles(workspace: &Workspace, ids: &[HostId]) -> Vec<(HostId, Option<String>)> {
+    ids.iter()
+        .filter_map(|id| {
+            let host = workspace.resolve_host(id)?;
+            let named = host.settings.credential_profile.map(|named| named.value);
+            Some((id.clone(), named))
+        })
+        .collect()
+}
+
+/// The hosts in the folder `path` and every folder below it.
+fn hosts_below(workspace: &Workspace, path: &str) -> Vec<HostId> {
+    fn walk(folder: &enodix_core::workspace::Folder, ids: &mut Vec<HostId>) {
+        ids.extend(folder.hosts.iter().map(|host| host.id.clone()));
+        for child in &folder.folders {
+            walk(child, ids);
+        }
+    }
+    let mut ids = Vec::new();
+    if let Some(folder) = workspace.folder(path) {
+        walk(folder, &mut ids);
+    }
+    ids
 }
 
 #[tauri::command]
@@ -1039,7 +1335,21 @@ fn folder_save_settings(
     path: String,
     settings: Settings,
 ) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| {
+    let below = |workspace: &Workspace| hosts_below(workspace, &path);
+    // The folder's profile is chosen only when this save changes it: a
+    // save of another setting re-stamps nothing, even for a host that
+    // inherits it since an outside edit not yet shown.
+    let chosen = |workspace: &Workspace| {
+        let now = workspace
+            .folder(&path)
+            .and_then(|folder| folder.settings.credential_profile.clone());
+        let written = settings.credential_profile.clone()?;
+        let same = now
+            .as_deref()
+            .is_some_and(|now| enodix_core::credentials::same_profile_name(now, &written));
+        (!same).then_some(written)
+    };
+    edit_choosing_profiles(&shell, below, chosen, |workspace| {
         workspace.write_folder_settings(&path, &settings)
     })
 }
@@ -1086,9 +1396,36 @@ struct ProfilesView {
     missing: Vec<String>,
     /// The names of the workspace's named secrets (never their values).
     secrets: Vec<String>,
+    /// Those the user marked as proxy logins on this computer (#344).
+    proxy_logins: Vec<String>,
     /// Nothing can be stored until the vault is turned on: the system has
     /// no keychain the app can use (Linux).
     needs_vault: bool,
+    /// Why there is no keychain (on Linux, no Secret Service in this
+    /// session, #97), said plainly in the Credentials view; `None` when
+    /// there is one.
+    no_keychain: Option<String>,
+}
+
+/// Whether the store has a keychain and, if not, why: the system's
+/// reason, or the smoke's `ENODIX_CREDENTIAL_STORE=none`. One reading
+/// (#356): a keychain that appears between the two questions is taken as
+/// there, never given the wrong reason. May look for the Secret Service
+/// (seconds): never call it while holding the workspace.
+fn keychain_reading(store: &ActiveStore) -> (bool, Option<String>) {
+    if store.has_keychain() {
+        return (true, None);
+    }
+    match KeychainStore::unavailable() {
+        Some(reason) => (false, Some(reason)),
+        // The system has one: it appeared just now, or this store was
+        // made without one.
+        None if store.has_keychain() => (true, None),
+        None => (
+            false,
+            Some(format!("{CREDENTIAL_STORE_VARIABLE}=none turns it off")),
+        ),
+    }
 }
 
 /// Runs `action` on the open workspace's credential profiles and secrets
@@ -1097,17 +1434,25 @@ fn with_profiles<E: std::fmt::Display>(
     shell: &Shell,
     action: impl FnOnce(&Profiles<'_>, &Secrets<'_>) -> Result<(), E>,
 ) -> Result<ProfilesView, String> {
+    // Before the workspace is held: deciding the keychain may look for
+    // the Secret Service, which takes seconds (#356). The calls under the
+    // lock then find its answer kept (a keychain for the run, a failure for
+    // half a minute), so none of them looks again.
+    let (has_keychain, no_keychain) = keychain_reading(&shell.credentials);
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
-    let profiles = Profiles::new(&*shell.credentials, workspace);
-    let secrets = Secrets::new(&*shell.credentials, workspace);
+    let profiles = shell.profiles(workspace);
+    let secrets =
+        Secrets::new(&*shell.credentials, workspace).with_places(&shell.places, workspace);
     action(&profiles, &secrets).map_err(|error| error.to_string())?;
     let text = |error: ProfileError| error.to_string();
     Ok(ProfilesView {
         profiles: profiles.list().map_err(text)?,
         missing: profiles.missing().map_err(text)?,
         secrets: secrets.list().map_err(|error| error.to_string())?,
-        needs_vault: shell.credentials.needs_vault(),
+        proxy_logins: secrets.proxy_logins().map_err(|error| error.to_string())?,
+        needs_vault: !has_keychain && shell.credentials.status() == VaultStatus::Off,
+        no_keychain,
     })
 }
 
@@ -1118,6 +1463,15 @@ fn with_profiles<E: std::fmt::Display>(
 struct VaultFailure {
     kind: &'static str,
     message: String,
+}
+
+impl From<String> for VaultFailure {
+    fn from(message: String) -> Self {
+        Self {
+            kind: "failed",
+            message,
+        }
+    }
 }
 
 impl From<VaultError> for VaultFailure {
@@ -1137,9 +1491,12 @@ impl From<VaultError> for VaultFailure {
     }
 }
 
+/// Off the main thread, as every command that can wait on the vault or the
+/// keychain (#355): a store deciding its keychain, or one copy of the app
+/// noticing another's vault, may wait.
 #[tauri::command]
-fn vault_status(shell: State<'_, Shell>) -> VaultStatus {
-    shell.credentials.status()
+async fn vault_status(app: AppHandle) -> Result<VaultStatus, String> {
+    off_main(app, |shell| shell.credentials.status()).await
 }
 
 /// What the credential agent was asked lately, newest first (#95).
@@ -1176,21 +1533,103 @@ fn credential_agent_forget(agent: State<'_, AgentRequests>, id: u64) -> bool {
 /// Whether the system has a keychain the app keeps credentials in while
 /// the vault is off; without one (Linux) the vault is the only store.
 #[tauri::command]
-fn vault_keychain(shell: State<'_, Shell>) -> bool {
-    shell.credentials.has_keychain()
+async fn vault_keychain(app: AppHandle) -> Result<bool, String> {
+    off_main(app, |shell| shell.credentials.has_keychain()).await
+}
+
+/// Runs `work` with the shell on a thread of the blocking pool, never on
+/// the main thread: what reads or writes the keychain may wait for it (on
+/// Linux the Secret Service, at most a few seconds, #97), and the window
+/// must not freeze meanwhile.
+async fn off_main<T: Send + 'static>(
+    app: AppHandle,
+    work: impl FnOnce(&Shell) -> T + Send + 'static,
+) -> Result<T, String> {
+    off_app(app, move |app| work(&app.state::<Shell>())).await
+}
+
+/// Runs `work` with the app on a thread of the blocking pool, as
+/// [`off_main`]: every command that may reach the keychain (opening a
+/// workspace reads its profiles, an import lists them, a job plan resolves
+/// logins, the vault moves entries in and out) is an async command that
+/// runs its `<name>_now` this way, so the window never waits for the
+/// Secret Service (#97).
+async fn off_app<T: Send + 'static>(
+    app: AppHandle,
+    work: impl FnOnce(&AppHandle) -> T + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || work(&app))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Unlocks the vault for as long as the app runs. The password is used for
 /// this call only.
 #[tauri::command]
-fn vault_unlock(shell: State<'_, Shell>, password: String) -> Result<(), VaultFailure> {
-    Ok(shell.credentials.unlock(&password)?)
+async fn vault_unlock(app: AppHandle, password: String) -> Result<(), VaultFailure> {
+    off_app(app, move |app| {
+        vault_unlock_now(app.clone(), app.state::<Shell>(), password)
+    })
+    .await?
+}
+
+fn vault_unlock_now(
+    app: AppHandle,
+    shell: State<'_, Shell>,
+    password: String,
+) -> Result<(), VaultFailure> {
+    shell.credentials.unlock(&password)?;
+    let _ = app.emit(VAULT_CHANGED_EVENT, VaultStatus::Unlocked);
+    Ok(())
+}
+
+/// The app's vault locker (#96): the Lock command and the idle lock.
+struct VaultLock(Arc<VaultLocker>);
+
+/// Locks the vault now (#96): its key, what was read from it and the logins
+/// sessions keep for their reconnects are wiped; open sessions stay
+/// connected. Every window is told.
+#[tauri::command]
+async fn vault_lock(app: AppHandle) -> Result<VaultStatus, VaultFailure> {
+    off_app(app, |app| {
+        app.state::<VaultLock>().0.lock()?;
+        let _ = app.emit(VAULT_CHANGED_EVENT, VaultStatus::Locked);
+        Ok(VaultStatus::Locked)
+    })
+    .await?
+}
+
+/// What of the computer is watched for the lock with the computer, and why
+/// not the rest (#355): the Security preferences say it beside the option.
+#[tauri::command]
+fn computer_watch_status(
+    watch: State<'_, computer_lock::ComputerWatch>,
+) -> computer_lock::WatchStatus {
+    watch.now()
+}
+
+/// The user gave a window input (#96): the idle lock waits again. The
+/// interface sends it at most every so often, never with what was typed.
+#[tauri::command]
+fn vault_user_input(lock: State<'_, VaultLock>) {
+    lock.0.input();
 }
 
 /// Turns the vault on, moving every workspace's profiles and secrets out of
 /// the keychain into it.
 #[tauri::command]
-fn vault_turn_on(
+async fn vault_turn_on(
+    app: AppHandle,
+    password: String,
+    repeated: String,
+) -> Result<VaultStatus, VaultFailure> {
+    off_app(app, move |app| {
+        vault_turn_on_now(app.state::<Shell>(), password, repeated)
+    })
+    .await?
+}
+
+fn vault_turn_on_now(
     shell: State<'_, Shell>,
     password: String,
     repeated: String,
@@ -1201,21 +1640,34 @@ fn vault_turn_on(
 
 /// Changes the master password; `current` must open the vault.
 #[tauri::command]
-fn vault_change_password(
-    shell: State<'_, Shell>,
+async fn vault_change_password(
+    app: AppHandle,
     current: String,
     password: String,
     repeated: String,
 ) -> Result<(), VaultFailure> {
-    Ok(shell
-        .credentials
-        .change_password(&current, &password, &repeated)?)
+    off_main(app, move |shell| {
+        Ok(shell
+            .credentials
+            .change_password(&current, &password, &repeated)?)
+    })
+    .await?
 }
 
 /// Turns the vault off (the master password asked again), moving
 /// everything back to the keychain.
 #[tauri::command]
-fn vault_turn_off(shell: State<'_, Shell>, password: String) -> Result<VaultStatus, VaultFailure> {
+async fn vault_turn_off(app: AppHandle, password: String) -> Result<VaultStatus, VaultFailure> {
+    off_app(app, move |app| {
+        vault_turn_off_now(app.state::<Shell>(), password)
+    })
+    .await?
+}
+
+fn vault_turn_off_now(
+    shell: State<'_, Shell>,
+    password: String,
+) -> Result<VaultStatus, VaultFailure> {
     shell.credentials.turn_off(&password)?;
     Ok(shell.credentials.status())
 }
@@ -1223,7 +1675,11 @@ fn vault_turn_off(shell: State<'_, Shell>, password: String) -> Result<VaultStat
 /// Deletes the locked vault and everything in it (the unlock screen's
 /// "Start over", after its confirmation).
 #[tauri::command]
-fn vault_start_over(shell: State<'_, Shell>) -> Result<VaultStatus, VaultFailure> {
+async fn vault_start_over(app: AppHandle) -> Result<VaultStatus, VaultFailure> {
+    off_app(app, move |app| vault_start_over_now(app.state::<Shell>())).await?
+}
+
+fn vault_start_over_now(shell: State<'_, Shell>) -> Result<VaultStatus, VaultFailure> {
     shell.credentials.start_over()?;
     Ok(shell.credentials.status())
 }
@@ -1256,20 +1712,30 @@ fn app_quit(app: AppHandle) {
 }
 
 #[tauri::command]
-fn profiles_list(shell: State<'_, Shell>) -> Result<ProfilesView, String> {
-    with_profiles(&shell, |_, _| Ok::<_, ProfileError>(()))
+async fn profiles_list(app: AppHandle) -> Result<ProfilesView, String> {
+    off_main(app, |shell| {
+        // The Credentials view is opening: a keychain not found earlier is
+        // looked for again (#356), here, before `with_profiles` holds the
+        // workspace.
+        KeychainStore::look_again();
+        with_profiles(shell, |_, _| Ok::<_, ProfileError>(()))
+    })
+    .await?
 }
 
 /// Creates a profile (no `previous`) or changes the one called `previous`.
 #[tauri::command]
-fn profile_save(
-    shell: State<'_, Shell>,
+async fn profile_save(
+    app: AppHandle,
     previous: Option<String>,
     draft: ProfileDraft,
 ) -> Result<ProfilesView, String> {
-    with_profiles(&shell, |profiles, _| {
-        profiles.save(previous.as_deref(), &draft).map(drop)
+    off_main(app, move |shell| {
+        with_profiles(shell, |profiles, _| {
+            profiles.save(previous.as_deref(), &draft).map(drop)
+        })
     })
+    .await?
 }
 
 /// The keys of the SSH agent this computer runs, for a profile to pick its
@@ -1282,31 +1748,63 @@ async fn agent_keys() -> Result<Vec<enodix_core::session::AgentKey>, String> {
 }
 
 #[tauri::command]
-fn profile_delete(shell: State<'_, Shell>, name: String) -> Result<ProfilesView, String> {
-    with_profiles(&shell, |profiles, _| profiles.delete(&name))
+async fn profile_delete(app: AppHandle, name: String) -> Result<ProfilesView, String> {
+    off_main(app, move |shell| {
+        with_profiles(shell, |profiles, _| profiles.delete(&name))
+    })
+    .await?
 }
 
-/// Adds a named secret (`replace` false) or replaces the value of the one
-/// called `name`. The value is never sent back.
+/// Adds a named secret (`replace` false), marked as a proxy login if
+/// `proxy_login` (#344), or replaces the value of the one called `name`.
+/// The value is never sent back.
 #[tauri::command]
-fn secret_save(
-    shell: State<'_, Shell>,
+async fn secret_save(
+    app: AppHandle,
     name: String,
     value: String,
     replace: bool,
+    proxy_login: Option<bool>,
 ) -> Result<ProfilesView, String> {
-    with_profiles(&shell, |_, secrets| {
-        if replace {
-            secrets.replace(&name, &value)
-        } else {
-            secrets.add(&name, &value).map(drop)
-        }
+    off_main(app, move |shell| {
+        with_profiles(shell, |_, secrets| {
+            if replace {
+                secrets.replace(&name, &value)
+            } else {
+                secrets
+                    .add_as(&name, &value, proxy_login == Some(true))
+                    .map(drop)
+            }
+        })
     })
+    .await?
+}
+
+/// Marks the named secret `name` as a proxy login, or no longer (#344):
+/// only a marked secret is sent to the proxy a host names it for.
+#[tauri::command]
+async fn secret_proxy_login(
+    app: AppHandle,
+    name: String,
+    proxy_login: bool,
+) -> Result<ProfilesView, String> {
+    let view = off_main(app.clone(), move |shell| {
+        with_profiles(shell, |_, secrets| {
+            secrets.mark_proxy_login(&name, proxy_login)
+        })
+    })
+    .await??;
+    // The logins waiting for a yes change with it.
+    let _ = app.emit(PROFILES_CHANGED_EVENT, ());
+    Ok(view)
 }
 
 #[tauri::command]
-fn secret_delete(shell: State<'_, Shell>, name: String) -> Result<ProfilesView, String> {
-    with_profiles(&shell, |_, secrets| secrets.delete(&name))
+async fn secret_delete(app: AppHandle, name: String) -> Result<ProfilesView, String> {
+    off_main(app, move |shell| {
+        with_profiles(shell, |_, secrets| secrets.delete(&name))
+    })
+    .await?
 }
 
 /// How a host logs in, as the interface needs to know it.
@@ -1321,14 +1819,30 @@ enum LoginView {
     Prompt,
     /// Over telnet: connect at once; the device asks in the terminal.
     Telnet,
+    /// Over raw TCP (#133): connect at once; nothing is answered.
+    Raw,
     /// On its serial console: connect at once, as for telnet.
     Serial,
+    /// The host or a jump host is at another address than its stored
+    /// password last went to (#93): asked before anything is sent.
+    Moved(AddressChanges),
 }
 
 /// How the host `id` logs in over `protocol`, or over its own protocol
 /// setting if none is given.
 #[tauri::command]
-fn host_login(
+async fn host_login(
+    app: AppHandle,
+    id: HostId,
+    protocol: Option<Protocol>,
+) -> Result<LoginView, String> {
+    off_app(app, move |app| {
+        host_login_now(app.state::<Shell>(), id, protocol)
+    })
+    .await?
+}
+
+fn host_login_now(
     shell: State<'_, Shell>,
     id: HostId,
     protocol: Option<Protocol>,
@@ -1341,8 +1855,91 @@ fn host_login(
         HostLogin::NotSetUp { profile } => LoginView::NotSetUp { profile },
         HostLogin::Prompt => LoginView::Prompt,
         HostLogin::Telnet => LoginView::Telnet,
+        HostLogin::Raw => LoginView::Raw,
         HostLogin::Serial => LoginView::Serial,
+        HostLogin::Moved(changes) => LoginView::Moved(changes),
     })
+}
+
+/// The user confirmed `changes`, the new addresses they were shown of the
+/// open workspace's host `id` and its jump hosts: their stored logins go
+/// there from now on (#93). Refused if the workspace moved one since.
+#[tauri::command]
+async fn login_address_accept(
+    app: AppHandle,
+    id: HostId,
+    changes: Vec<AddressChange>,
+) -> Result<(), String> {
+    off_app(app, move |app| {
+        login_address_accept_now(app.state::<Shell>(), id, changes)?;
+        // The bottom notice of waiting logins asks again (#343).
+        let _ = app.emit(PROFILES_CHANGED_EVENT, ());
+        Ok(())
+    })
+    .await?
+}
+
+fn login_address_accept_now(
+    shell: State<'_, Shell>,
+    id: HostId,
+    changes: Vec<AddressChange>,
+) -> Result<(), String> {
+    with_open_profiles(&shell, |profiles| profiles.accept_address(&id, &changes))
+}
+
+/// Every stored login of the open workspace that waits for the user's yes
+/// (#343): hosts this computer has not seen, moved hosts, another profile,
+/// another way, TLS turned off. The bottom notice lists them, by profile.
+#[tauri::command]
+async fn logins_waiting(app: AppHandle) -> Result<Vec<AddressChange>, String> {
+    off_app(app, move |app| {
+        with_open_profiles(&app.state::<Shell>(), |profiles| profiles.logins_waiting())
+    })
+    .await?
+}
+
+/// The user said yes to the waiting logins `changes` they were shown: each
+/// still as shown goes there from now on (#343). Returns those that still
+/// wait. Tells every window.
+#[tauri::command]
+async fn logins_accept(
+    app: AppHandle,
+    changes: Vec<AddressChange>,
+) -> Result<Vec<AddressChange>, String> {
+    off_app(app, move |app| {
+        let left = with_open_profiles(&app.state::<Shell>(), |profiles| {
+            profiles.accept_logins(&changes)
+        })?;
+        let _ = app.emit(PROFILES_CHANGED_EVENT, ());
+        Ok(left)
+    })
+    .await?
+}
+
+/// Whether the open workspace's folder may use the credential profiles
+/// stored under its identifier on this computer (#93).
+#[tauri::command]
+fn workspace_folder_access(shell: State<'_, Shell>) -> Result<FolderAccess, String> {
+    let guard = shell.workspace();
+    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    Ok(shell.places.folder_access(workspace))
+}
+
+/// The user said yes: the open workspace's folder may use the credential
+/// profiles stored under its identifier (#93). Tells every window.
+#[tauri::command]
+fn workspace_folder_approve(app: AppHandle, shell: State<'_, Shell>) -> Result<(), String> {
+    {
+        let guard = shell.workspace();
+        let workspace = guard.as_ref().ok_or("no workspace is open")?;
+        shell
+            .places
+            .approve_folder(workspace)
+            .map_err(|error| format!("the approval could not be kept: {error}"))?;
+        answer_for(&app, workspace, &shell.places);
+    }
+    let _ = app.emit(PROFILES_CHANGED_EVENT, ());
+    Ok(())
 }
 
 fn profile_login(
@@ -1363,7 +1960,7 @@ fn with_open_profiles<T>(
 ) -> Result<T, String> {
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
-    query(&Profiles::new(&*shell.credentials, workspace)).map_err(|error| error.to_string())
+    query(&shell.profiles(workspace)).map_err(|error| error.to_string())
 }
 
 /// The hosts of the open workspace matching `query` (the Ctrl+K palette).
@@ -1387,6 +1984,21 @@ fn read<T>(shell: &Shell, query: impl FnOnce(&Workspace) -> T) -> Result<T, Stri
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
     Ok(query(workspace))
+}
+
+/// Writes the hosts the window shows (the typed words and the saved filter,
+/// as `filter` holds them) to the file the user picked: JSON for a `.json`
+/// name, else CSV in the import's columns (#148).
+#[tauri::command]
+fn hosts_export(
+    shell: State<'_, Shell>,
+    filter: SavedFilter,
+    path: PathBuf,
+) -> Result<enodix_core::export::HostsSaved, String> {
+    read(&shell, |workspace| {
+        enodix_core::export::save_shown(workspace, &filter, &path)
+            .map_err(|error| error.to_string())
+    })?
 }
 
 #[tauri::command]
@@ -1621,9 +2233,41 @@ fn host_create(
     name: String,
     address: String,
 ) -> Result<Edited<HostId>, String> {
-    edit(&shell, |workspace| {
+    edit_adding_host(&shell, |workspace| {
         workspace.create_host(&folder, &name, &address)
     })
+}
+
+/// [`edit`] for an edit that adds a host to the open workspace: the host it
+/// returns is kept as the app wrote it (#343), under the same hold of the
+/// workspace, so a reload in between cannot take an outside edit of the
+/// new file for the app's own.
+fn edit_adding_host(
+    shell: &Shell,
+    change: impl FnOnce(&mut Workspace) -> Result<HostId, EditError>,
+) -> Result<Edited<HostId>, String> {
+    let mut guard = shell.workspace();
+    let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    let id = change(workspace).map_err(|error| error.to_string())?;
+    if let Err(error) = shell.places.see_hosts(workspace, std::slice::from_ref(&id)) {
+        eprintln!("cannot keep the new host as seen: {error}");
+    }
+    Ok(Edited {
+        workspace: WorkspaceView::from(&*workspace),
+        result: id,
+    })
+}
+
+/// [`see_hosts`] for the hosts an import created.
+fn see_imported(shell: &Shell, workspace: &Workspace, report: &enodix_core::import::ImportReport) {
+    let created: Vec<HostId> = report
+        .created
+        .iter()
+        .filter_map(|entry| entry.host.clone())
+        .collect();
+    if let Err(error) = shell.places.see_hosts(workspace, &created) {
+        eprintln!("cannot keep the imported hosts as seen: {error}");
+    }
 }
 
 #[tauri::command]
@@ -1669,7 +2313,14 @@ fn hosts_setting_write(
     ids: Vec<HostId>,
     setting: SettingEdit,
 ) -> Result<Edited<SettingWritten>, String> {
-    edit(&shell, |workspace| workspace.write_setting(&ids, &setting))
+    let chosen = |_: &Workspace| ids.clone();
+    let profile = |_: &Workspace| match setting.setting {
+        ImportSetting::CredentialProfile => setting.value.clone(),
+        _ => None,
+    };
+    edit_choosing_profiles(&shell, chosen, profile, |workspace| {
+        workspace.write_setting(&ids, &setting)
+    })
 }
 
 /// Moves the hosts `ids` into a folder; the answer's result lists the hosts
@@ -1704,7 +2355,7 @@ fn host_save_quick(
     legacy_crypto: bool,
     terminal_type: TerminalType,
 ) -> Result<Edited<HostId>, String> {
-    edit(&shell, |workspace| {
+    edit_adding_host(&shell, |workspace| {
         workspace.save_quick_host(
             &folder,
             &name,
@@ -1723,7 +2374,14 @@ fn host_save_quick(
 /// Saves a host's fields, as edited in the side panel.
 #[tauri::command]
 fn host_save(shell: State<'_, Shell>, host: Host) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| workspace.write_host(&host))
+    let id = host.id.clone();
+    let profile = host.settings.credential_profile.clone();
+    edit_choosing_profiles(
+        &shell,
+        |_| vec![id.clone()],
+        |_| profile,
+        |workspace| workspace.write_host(&host),
+    )
 }
 
 /// The CSV file being imported, as read once: the preview and the import
@@ -1789,7 +2447,27 @@ fn csv_import(
 
 /// What importing the CSV file read last would do; writes nothing.
 #[tauri::command]
-fn csv_import_preview(
+async fn csv_import_preview(
+    app: AppHandle,
+    mapping: Vec<ColumnTarget>,
+    target: String,
+    split_port: bool,
+    profiles: Vec<ProfileChoice>,
+) -> Result<ImportPreview, String> {
+    off_app(app, move |app| {
+        csv_import_preview_now(
+            app.state::<Shell>(),
+            app.state::<CsvFile>(),
+            mapping,
+            target,
+            split_port,
+            profiles,
+        )
+    })
+    .await?
+}
+
+fn csv_import_preview_now(
     shell: State<'_, Shell>,
     file: State<'_, CsvFile>,
     mapping: Vec<ColumnTarget>,
@@ -1810,7 +2488,8 @@ fn csv_import_preview(
 /// be listed (a locked vault) gives none, and the import goes on without the
 /// check.
 fn existing_profiles(shell: &Shell, workspace: &Workspace) -> Vec<ExistingProfile> {
-    Profiles::new(&*shell.credentials, workspace)
+    shell
+        .profiles(workspace)
         .list()
         .map(|profiles| {
             profiles
@@ -1827,7 +2506,29 @@ fn existing_profiles(shell: &Shell, workspace: &Workspace) -> Vec<ExistingProfil
 /// Imports the CSV file read last. Existing hosts are only written if
 /// listed in `replace` (the user confirmed them).
 #[tauri::command]
-fn csv_import_run(
+async fn csv_import_run(
+    app: AppHandle,
+    mapping: Vec<ColumnTarget>,
+    target: String,
+    split_port: bool,
+    profiles: Vec<ProfileChoice>,
+    replace: Vec<HostId>,
+) -> Result<Edited<ImportReport>, String> {
+    off_app(app, move |app| {
+        csv_import_run_now(
+            app.state::<Shell>(),
+            app.state::<CsvFile>(),
+            mapping,
+            target,
+            split_port,
+            profiles,
+            replace,
+        )
+    })
+    .await?
+}
+
+fn csv_import_run_now(
     shell: State<'_, Shell>,
     file: State<'_, CsvFile>,
     mapping: Vec<ColumnTarget>,
@@ -1843,6 +2544,7 @@ fn csv_import_run(
     let report = import
         .run(workspace, &replace)
         .map_err(|error| error.to_string())?;
+    see_imported(&shell, workspace, &report);
     Ok(Edited {
         workspace: WorkspaceView::from(&*workspace),
         result: report,
@@ -1871,7 +2573,25 @@ fn ssh_config_default_path() -> Option<PathBuf> {
 /// importing its hosts into `target` would do; writes nothing. With no
 /// `path`, the file read last is used again (the user named a profile).
 #[tauri::command]
-fn ssh_config_import_preview(
+async fn ssh_config_import_preview(
+    app: AppHandle,
+    path: Option<PathBuf>,
+    target: String,
+    profiles: Vec<ProfileChoice>,
+) -> Result<SshConfigPreview, String> {
+    off_app(app, move |app| {
+        ssh_config_import_preview_now(
+            app.state::<Shell>(),
+            app.state::<SshConfigFiles>(),
+            path,
+            target,
+            profiles,
+        )
+    })
+    .await?
+}
+
+fn ssh_config_import_preview_now(
     shell: State<'_, Shell>,
     files: State<'_, SshConfigFiles>,
     path: Option<PathBuf>,
@@ -1902,7 +2622,23 @@ fn ssh_config_import_preview(
 /// (the user confirmed them). The profiles the hosts name are made when
 /// their login is known (a key file or the agent).
 #[tauri::command]
-fn ssh_config_import_run(
+async fn ssh_config_import_run(
+    app: AppHandle,
+    profiles: Vec<ProfileChoice>,
+    replace: Vec<HostId>,
+) -> Result<Edited<ImportReport>, String> {
+    off_app(app, move |app| {
+        ssh_config_import_run_now(
+            app.state::<Shell>(),
+            app.state::<SshConfigFiles>(),
+            profiles,
+            replace,
+        )
+    })
+    .await?
+}
+
+fn ssh_config_import_run_now(
     shell: State<'_, Shell>,
     files: State<'_, SshConfigFiles>,
     profiles: Vec<ProfileChoice>,
@@ -1919,7 +2655,8 @@ fn ssh_config_import_run(
     let mut report = import
         .run(workspace, &replace)
         .map_err(|error| error.to_string())?;
-    report.create_profiles(&Profiles::new(&*shell.credentials, workspace));
+    report.create_profiles(&shell.profiles(workspace));
+    see_imported(&shell, workspace, &report);
     Ok(Edited {
         workspace: WorkspaceView::from(&*workspace),
         result: report,
@@ -1958,7 +2695,7 @@ fn session_import_read(
                 .sessions
         }
         // PuTTY and KiTTY: a `.reg` export, a session file or a folder of
-        // them; no path reads PuTTY's registry (Windows).
+        // them; no path reads PuTTY's and KiTTY's registry (Windows).
         "putty" if path.as_os_str().is_empty() => {
             Putty::read_registry()
                 .map_err(|error| error.to_string())?
@@ -1996,7 +2733,23 @@ fn session_import(
 /// What importing the sessions read last into `target` would do; writes
 /// nothing.
 #[tauri::command]
-fn session_import_preview(
+async fn session_import_preview(
+    app: AppHandle,
+    target: String,
+    profiles: Vec<ProfileChoice>,
+) -> Result<SessionPreview, String> {
+    off_app(app, move |app| {
+        session_import_preview_now(
+            app.state::<Shell>(),
+            app.state::<SessionFiles>(),
+            target,
+            profiles,
+        )
+    })
+    .await?
+}
+
+fn session_import_preview_now(
     shell: State<'_, Shell>,
     files: State<'_, SessionFiles>,
     target: String,
@@ -2013,7 +2766,25 @@ fn session_import_preview(
 /// Imports the sessions read last. Existing hosts are only written if
 /// listed in `replace` (the user confirmed them).
 #[tauri::command]
-fn session_import_run(
+async fn session_import_run(
+    app: AppHandle,
+    target: String,
+    profiles: Vec<ProfileChoice>,
+    replace: Vec<HostId>,
+) -> Result<Edited<ImportReport>, String> {
+    off_app(app, move |app| {
+        session_import_run_now(
+            app.state::<Shell>(),
+            app.state::<SessionFiles>(),
+            target,
+            profiles,
+            replace,
+        )
+    })
+    .await?
+}
+
+fn session_import_run_now(
     shell: State<'_, Shell>,
     files: State<'_, SessionFiles>,
     target: String,
@@ -2027,6 +2798,7 @@ fn session_import_run(
     let report = import
         .run(workspace, &replace)
         .map_err(|error| error.to_string())?;
+    see_imported(&shell, workspace, &report);
     Ok(Edited {
         workspace: WorkspaceView::from(&*workspace),
         result: report,
@@ -2111,6 +2883,7 @@ fn nornir_import_run(
     let report = import
         .run(workspace, &replace)
         .map_err(|error| error.to_string())?;
+    see_imported(&shell, workspace, &report);
     Ok(Edited {
         workspace: WorkspaceView::from(&*workspace),
         result: report,
@@ -2200,6 +2973,17 @@ fn workspace_id(shell: &Shell) -> Result<String, String> {
         .ok_or_else(no_workspace_id)
 }
 
+/// The masking rules of `host`'s configuration (#346): the built-in ones
+/// and its platform's secret patterns.
+fn mask_rules(shell: &Shell, host: &HostId) -> MaskRules {
+    let guard = shell.workspace();
+    MaskRules::of(
+        guard
+            .as_ref()
+            .and_then(|workspace| workspace.host_platform(host)),
+    )
+}
+
 /// Plans in the open workspace, marks the hosts whose host keys the run
 /// would refuse as the app's known hosts are now (#129: advice; the run
 /// decides), and keeps the plan for `job_start`, under the id it is shown
@@ -2211,20 +2995,28 @@ fn keep_plan(
     target: JobTarget,
     plan: impl FnOnce(&Workspace, &Profiles<'_>) -> Result<JobPlan, String>,
 ) -> Result<ShownPlan, String> {
+    // A lock while it is worked out keeps nothing of it (#96), and a lock
+    // between its start and the job plans' forgetting runs no host of it.
+    let as_of = plans.lock().locks();
+    let logins_as_of = manager.logins_generation();
     let kept = {
         let guard = shell.workspace();
         let workspace = guard.as_ref().ok_or("no workspace is open")?;
-        let mut plan = plan(workspace, &Profiles::new(&*shell.credentials, workspace))?;
+        let mut plan = plan(workspace, &shell.profiles(workspace))?;
         plan.check_host_keys(&manager.known_hosts());
         plan.check_platforms(&shell.approvals);
         KeptPlan {
             workspace: workspace.id().map(str::to_string),
             plan,
             target,
+            logins_as_of: Some(logins_as_of),
         }
     };
     let plan = kept.plan.clone();
-    let id = plans.lock().keep(kept);
+    let id = plans
+        .lock()
+        .keep_as_of(kept, as_of)
+        .map_err(|refused| refused.to_string())?;
     let digest = plan.digest();
     Ok(ShownPlan { id, digest, plan })
 }
@@ -2234,7 +3026,26 @@ fn keep_plan(
 /// the snippet variables still to ask for. Connects to nothing; kept for
 /// `job_start` under the id it carries.
 #[tauri::command]
-fn job_plan(
+async fn job_plan(
+    app: AppHandle,
+    target: JobTarget,
+    step: JobStep,
+    settings: Option<JobSettings>,
+) -> Result<ShownPlan, String> {
+    off_app(app, move |app| {
+        job_plan_now(
+            app.state::<Shell>(),
+            app.state::<JobPlans>(),
+            app.state::<SessionManager>(),
+            target,
+            step,
+            settings,
+        )
+    })
+    .await?
+}
+
+fn job_plan_now(
     shell: State<'_, Shell>,
     plans: State<'_, JobPlans>,
     manager: State<'_, SessionManager>,
@@ -2272,7 +3083,20 @@ struct PlannedAgain {
 /// Plans the kept run `run` again on its target, as the open workspace is
 /// now; kept for `job_start` like `job_plan`'s.
 #[tauri::command]
-fn job_run_again(
+async fn job_run_again(app: AppHandle, run: String) -> Result<PlannedAgain, String> {
+    off_app(app, move |app| {
+        job_run_again_now(
+            app.state::<Shell>(),
+            app.state::<Runs>(),
+            app.state::<JobPlans>(),
+            app.state::<SessionManager>(),
+            run,
+        )
+    })
+    .await?
+}
+
+fn job_run_again_now(
     shell: State<'_, Shell>,
     runs: State<'_, Runs>,
     plans: State<'_, JobPlans>,
@@ -2328,7 +3152,19 @@ fn saved_job_delete(shell: State<'_, Shell>, name: String) -> Result<Edited<()>,
 /// what is gone, if its step or target is); kept for `job_start` like
 /// `job_plan`'s.
 #[tauri::command]
-fn saved_job_plan(
+async fn saved_job_plan(app: AppHandle, name: String) -> Result<PlannedAgain, String> {
+    off_app(app, move |app| {
+        saved_job_plan_now(
+            app.state::<Shell>(),
+            app.state::<JobPlans>(),
+            app.state::<SessionManager>(),
+            name,
+        )
+    })
+    .await?
+}
+
+fn saved_job_plan_now(
     shell: State<'_, Shell>,
     plans: State<'_, JobPlans>,
     manager: State<'_, SessionManager>,
@@ -2337,12 +3173,8 @@ fn saved_job_plan(
     let (target, plan) = {
         let guard = shell.workspace();
         let workspace = guard.as_ref().ok_or("no workspace is open")?;
-        job::plan_saved(
-            workspace,
-            &Profiles::new(&*shell.credentials, workspace),
-            &name,
-        )
-        .map_err(|error| error.to_string())?
+        job::plan_saved(workspace, &shell.profiles(workspace), &name)
+            .map_err(|error| error.to_string())?
     };
     let plan = keep_plan(&shell, &plans, &manager, target.clone(), |_, _| Ok(plan))?;
     Ok(PlannedAgain { target, plan })
@@ -2392,9 +3224,10 @@ fn jobs_forget_finished(live: State<'_, Arc<Live>>, keep: Option<String>) {
 /// Starts the kept plan `plan` (the one its pre-flight showed), with its
 /// own sessions (never logged, never a terminal's), at most `parallel`
 /// hosts at once (default: the plan's), keeping its run on disk. Refused
-/// if the plan is no longer kept (plan again), or if it has production
+/// if the plan is no longer kept (plan again), if it has production
 /// hosts that `confirmed_production` (the production hosts its pre-flight's
-/// user confirmed) does not all name. It is recorded in `Live` (`label` =
+/// user confirmed) does not all name, or if it sends a line the command
+/// guard asks about (#120) and `confirmed_guarded` is not set. It is recorded in `Live` (`label` =
 /// what it runs on) and announced to every window (`job-started`), and its
 /// progress is broadcast (`job-event`) until `finished`, whoever listens.
 #[tauri::command]
@@ -2402,6 +3235,7 @@ fn jobs_forget_finished(live: State<'_, Arc<Live>>, keep: Option<String>) {
 async fn job_start(
     app: AppHandle,
     shell: State<'_, Shell>,
+    preferred: State<'_, UserPreferences>,
     manager: State<'_, SessionManager>,
     plans: State<'_, JobPlans>,
     runs: State<'_, Runs>,
@@ -2412,6 +3246,8 @@ async fn job_start(
     agent: State<'_, AgentRequests>,
     plan: PlanId,
     confirmed_production: Vec<HostId>,
+    // Absent: not confirmed.
+    confirmed_guarded: Option<bool>,
     parallel: Option<usize>,
     label: String,
     // The digest the pre-flight showed; the interface always sends it.
@@ -2423,9 +3259,13 @@ async fn job_start(
         .as_ref()
         .map(|workspace| workspace.root().display().to_string())
         .ok_or("no workspace is open")?;
+    let guard = GuardAnswer {
+        confirmed: confirmed_guarded.unwrap_or(false),
+        outside_production: preferred.lock().guard_outside_production,
+    };
     let peeked = plans
         .lock()
-        .ready(plan, &confirmed_production)
+        .ready(plan, &confirmed_production, guard)
         .map_err(|refused| refused.to_string())?
         .plan
         .clone();
@@ -2447,7 +3287,7 @@ async fn job_start(
     // Kept since the look before the interpreter check (a plan under an
     // id never changes).
     let planned = plans
-        .ready(plan, &confirmed_production)
+        .ready(plan, &confirmed_production, guard)
         .map_err(|refused| refused.to_string())?
         .clone();
     let workspace = planned.workspace.clone().ok_or_else(no_workspace_id)?;
@@ -2459,6 +3299,7 @@ async fn job_start(
         // The lines the pre-flight showed: a plan that sends others is
         // refused (#158).
         previewed,
+        logins_as_of: planned.logins_as_of,
         ..JobOptions::default()
     };
     // A start that would be refused keeps no run.
@@ -2546,6 +3387,18 @@ fn job_runs(shell: State<'_, Shell>, runs: State<'_, Runs>) -> Result<RunsView, 
         list: runs.0.list(id).map_err(|error| error.to_string())?,
         running: runs.0.running(id),
     })
+}
+
+/// What was done on `day` (`YYYY-MM-DD`; none: today) from this computer,
+/// newest first: job runs, snippet steps and confirmed pastes (#153).
+#[tauri::command]
+fn activity_day(
+    activity: State<'_, ActivityLog>,
+    day: Option<String>,
+) -> Result<Vec<ActivityEntry>, String> {
+    activity
+        .day(&day.unwrap_or_else(ActivityLog::today))
+        .map_err(|error| error.to_string())
 }
 
 /// The preview last made of a "Fill in from devices" run: applying it
@@ -2825,9 +3678,16 @@ fn config_export(
     folder: PathBuf,
 ) -> Result<String, String> {
     let masked = preferred.lock().config_export_mask_secrets;
+    let rules = masked.then(|| mask_rules(&shell, &host));
     configs
         .0
-        .export_masked(&workspace_id(&shell)?, &host, &version, &folder, masked)
+        .export_masked(
+            &workspace_id(&shell)?,
+            &host,
+            &version,
+            &folder,
+            rules.as_ref(),
+        )
         .map(|copy| copy.display().to_string())
         .map_err(|error| error.to_string())
 }
@@ -2843,9 +3703,10 @@ fn config_text_for_export(
     version: String,
 ) -> Result<String, String> {
     let masked = preferred.lock().config_export_mask_secrets;
+    let rules = masked.then(|| mask_rules(&shell, &host));
     configs
         .0
-        .read_for_export(&workspace_id(&shell)?, &host, &version, masked)
+        .read_for_export(&workspace_id(&shell)?, &host, &version, rules.as_ref())
         .map_err(|error| error.to_string())
 }
 
@@ -2895,11 +3756,13 @@ async fn session_open(
     on_prompt: Channel<LoginPrompt>,
     on_host_key: Channel<HostKeyQuestion>,
     on_agent_forwarding: Channel<AgentForwardingQuestion>,
+    on_remote_forward: Channel<RemoteForwardQuestion>,
     on_algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     on_log_failure: Channel<String>,
     on_backup: Channel<LoginBackupOutcome>,
     python: State<'_, Arc<python::PythonSetup>>,
     preferred: State<'_, UserPreferences>,
+    ticket: Option<String>,
 ) -> Result<Opened, String> {
     let window = calling_window(&window)?;
     // A tab a restored layout made opens no session until the core has
@@ -2907,6 +3770,8 @@ async fn session_open(
     tabs.lock()
         .check_open(window, tab)
         .map_err(|error| error.to_string())?;
+    // A lock while the login is worked out keeps nothing of it (#96).
+    let logins_as_of = manager.logins_generation();
     let (made, options, record) = match target {
         ConnectTarget::Quick {
             host,
@@ -2917,7 +3782,7 @@ async fn session_open(
             legacy_crypto,
             terminal_type,
         } => {
-            let log = Some(shell.logs.quick_log(&host));
+            let log = Some(quick_log(&shell, &host, ticket.as_deref()));
             let quick = QuickSsh {
                 host,
                 port,
@@ -2930,16 +3795,12 @@ async fn session_open(
             let target = {
                 // Locked once, here: the target is built under it.
                 let guard = shell.workspace();
-                let profiles = guard
-                    .as_ref()
-                    .map(|workspace| Profiles::new(&*shell.credentials, workspace));
+                let profiles = guard.as_ref().map(|workspace| shell.profiles(workspace));
                 quick_ssh_target(profiles.as_ref(), quick).map_err(|error| error.to_string())?
             };
-            (
-                Made::Quick(SessionTarget::Ssh(target)),
-                quick_options(log),
-                SessionRecord::new(&name, &title),
-            )
+            let target = SessionTarget::Ssh(target);
+            let record = SessionRecord::new(&name, &title).through(&target);
+            (Made::Quick(target), quick_options(log), record)
         }
         ConnectTarget::QuickTelnet {
             host,
@@ -2947,7 +3808,7 @@ async fn session_open(
             jump_host,
             terminal_type,
         } => {
-            let log = Some(shell.logs.quick_log(&host));
+            let log = Some(quick_log(&shell, &host, ticket.as_deref()));
             let quick = QuickTelnet {
                 host,
                 port,
@@ -2956,19 +3817,15 @@ async fn session_open(
             };
             let target = {
                 let guard = shell.workspace();
-                let profiles = guard
-                    .as_ref()
-                    .map(|workspace| Profiles::new(&*shell.credentials, workspace));
+                let profiles = guard.as_ref().map(|workspace| shell.profiles(workspace));
                 quick_telnet_target(profiles.as_ref(), quick).map_err(|error| error.to_string())?
             };
-            (
-                Made::Quick(SessionTarget::Telnet(target)),
-                quick_options(log),
-                SessionRecord::new(&name, &title),
-            )
+            let target = SessionTarget::Telnet(target);
+            let record = SessionRecord::new(&name, &title).through(&target);
+            (Made::Quick(target), quick_options(log), record)
         }
         ConnectTarget::QuickSerial { port, parameters } => {
-            let log = Some(shell.logs.quick_log(&port));
+            let log = Some(quick_log(&shell, &port, ticket.as_deref()));
             let target = SessionTarget::Serial(SerialTarget { port, parameters });
             (
                 Made::Quick(target),
@@ -2991,36 +3848,89 @@ async fn session_open(
             )
         }
         ConnectTarget::SystemSsh { id } => {
-            // Ask the client what it knows before the workspace is locked.
-            let client = ask_client_algorithms(None).await;
+            // The client is asked what it knows by the session, in the tab
+            // (#413), not here: a slow first answer would hold the tab back.
             // Before the workspace is locked below: it locks it too (a
-            // second lock of the same mutex never returned).
-            let (folder, environment) = local_start(&shell, &python);
+            // second lock of the same mutex never returned). Only its
+            // environment: the client starts in its own private folder.
+            let (_, environment) = local_start(&shell, &python);
             let guard = shell.workspace();
             let workspace = guard.as_ref().ok_or("no workspace is open")?;
-            let profiles = Profiles::new(&*shell.credentials, workspace);
+            let profiles = shell.profiles(workspace);
             let host = profiles
                 .system_ssh_host(&id)
                 .map_err(|error| error.to_string())?;
+            // Its host key is checked against the app's (#129), asked over
+            // the pane as for an SSH session when there is none yet. A host
+            // behind jump hosts is reached through a tunnel the session
+            // opens over them, with the app's own SSH.
+            let jump_host = host
+                .jumps
+                .as_ref()
+                .and_then(|jumps| jumps.jump_hosts.last())
+                .map(|jump| jump.name.clone());
             let target =
-                SessionTarget::Local(system_ssh_target(None, &host, folder, environment, &client));
-            let record = SessionRecord::for_host(workspace, &id, Transport::Local, &name, &title)
-                .unwrap_or_else(|| SessionRecord::new(&name, &title))
-                .insecure(SYSTEM_SSH_WARNING);
-            // Not logged: it is not an enodix session to a device.
-            (Made::Quick(target), OpenOptions::default(), record)
+                SessionTarget::SystemSsh(system_ssh_target_asking(None, &host, environment));
+            let mut record =
+                SessionRecord::for_host(workspace, &id, Transport::Local, &name, &title)
+                    .unwrap_or_else(|| SessionRecord::new(&name, &title))
+                    .insecure(SYSTEM_SSH_WARNING);
+            // The header says which jump host it goes through, as an SSH
+            // session's does, and the proxy the first one is reached through.
+            record.jump_host = jump_host;
+            record = record.through(&target);
+            // Logged like any session (#129, #151): what the terminal shows.
+            // The target gives the header the host's address and port, the
+            // protocol "system ssh" and the client it runs.
+            let options = OpenOptions {
+                log: shell
+                    .log_folder(Some(workspace))
+                    .host_log(workspace, &id)
+                    .map(|log| log.with_ticket(ticket.as_deref())),
+                ..OpenOptions::default()
+            };
+            (Made::Quick(target), options, record)
         }
         ConnectTarget::Host { id, credentials } => {
             let typed = credentials
                 .map(|Prompted { username, password }| TypedLogin { username, password });
-            host_made(&shell, &configs, id, HostWay::Ssh { typed }, &name, &title)?
+            host_made(
+                &shell,
+                &configs,
+                id,
+                HostWay::Ssh { typed },
+                &name,
+                &title,
+                ticket.as_deref(),
+            )?
         }
-        ConnectTarget::Telnet { id } => {
-            host_made(&shell, &configs, id, HostWay::Telnet, &name, &title)?
-        }
-        ConnectTarget::Serial { id } => {
-            host_made(&shell, &configs, id, HostWay::Serial, &name, &title)?
-        }
+        ConnectTarget::Telnet { id } => host_made(
+            &shell,
+            &configs,
+            id,
+            HostWay::Telnet,
+            &name,
+            &title,
+            ticket.as_deref(),
+        )?,
+        ConnectTarget::Raw { id } => host_made(
+            &shell,
+            &configs,
+            id,
+            HostWay::Raw,
+            &name,
+            &title,
+            ticket.as_deref(),
+        )?,
+        ConnectTarget::Serial { id } => host_made(
+            &shell,
+            &configs,
+            id,
+            HostWay::Serial,
+            &name,
+            &title,
+            ticket.as_deref(),
+        )?,
     };
     let (encrypted, transport) = match &made {
         Made::Quick(target) | Made::Host(HostSession { target, .. }) => {
@@ -3028,9 +3938,10 @@ async fn session_open(
         }
     };
     let (id, events) = match made {
-        Made::Quick(target) => manager.open_with(target, size.into(), options),
-        Made::Host(session) => manager.open_host(session, size.into(), options),
-    };
+        Made::Quick(target) => manager.open_with_as_of(target, size.into(), options, logins_as_of),
+        Made::Host(session) => manager.open_host_as_of(session, size.into(), options, logins_as_of),
+    }
+    .map_err(|error| error.to_string())?;
     // Settled before it connects (a workspace host asks the user first):
     // the connected state says it again.
     let agent_forwarded = manager.agent_forwarded(id).unwrap_or(false);
@@ -3047,6 +3958,7 @@ async fn session_open(
             prompt: on_prompt,
             host_key: on_host_key,
             agent_forwarding: on_agent_forwarding,
+            remote_forward: on_remote_forward,
             algorithms: on_algorithms,
             log_failure: on_log_failure,
             backup: on_backup,
@@ -3072,6 +3984,16 @@ enum Made {
     /// A workspace host, as the core worked it out (#130: reconnecting
     /// works it out again).
     Host(HostSession),
+}
+
+/// Where a quick connection to `name` is logged: the log folder and file
+/// names of the preferences, `ticket` being what the user was asked.
+fn quick_log(shell: &Shell, name: &str, ticket: Option<&str>) -> SessionLog {
+    let workspace = shell.workspace();
+    shell
+        .log_folder(workspace.as_ref())
+        .quick_log(name)
+        .with_ticket(ticket)
 }
 
 /// A quick connection is always logged, and backs nothing up. Its
@@ -3117,17 +4039,20 @@ fn host_made(
     way: HostWay,
     name: &str,
     title: &str,
+    ticket: Option<&str>,
 ) -> Result<(Made, OpenOptions, SessionRecord), String> {
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
-    let profiles = Profiles::new(&*shell.credentials, workspace);
+    let profiles = shell.profiles(workspace);
     let session = profiles
         .host_session(&id, way)
         .map_err(|error| error.to_string())?;
-    let options = host_options(shell, configs, &profiles, &session);
+    let options = host_options(shell, configs, &profiles, &session, ticket);
     let transport = session.target.transport();
+    // The proxy the header shows is the one the target goes through.
     let record = SessionRecord::for_host(workspace, &id, transport, name, title)
-        .unwrap_or_else(|| SessionRecord::new(name, title));
+        .unwrap_or_else(|| SessionRecord::new(name, title))
+        .through(&session.target);
     Ok((Made::Host(session), options, record))
 }
 
@@ -3140,6 +4065,7 @@ fn host_options(
     configs: &Configs,
     profiles: &Profiles<'_>,
     session: &HostSession,
+    ticket: Option<&str>,
 ) -> OpenOptions {
     let workspace = profiles.workspace();
     let host = session.origin.host();
@@ -3153,7 +4079,7 @@ fn host_options(
             &configs.1,
         )
         .map(|backup| Arc::new(backup) as Arc<dyn WhenConnected>),
-        Transport::Telnet | Transport::Serial | Transport::Local => None,
+        Transport::Telnet | Transport::Raw | Transport::Serial | Transport::Local => None,
     };
     // The host's port forwards (#21), over its SSH connection.
     let forwards = match session.target.transport() {
@@ -3161,10 +4087,13 @@ fn host_options(
             .resolve_host(host)
             .map(|host| host.port_forwards())
             .unwrap_or_default(),
-        Transport::Telnet | Transport::Serial | Transport::Local => Vec::new(),
+        Transport::Telnet | Transport::Raw | Transport::Serial | Transport::Local => Vec::new(),
     };
     OpenOptions {
-        log: shell.logs.host_log(workspace, host),
+        log: shell
+            .log_folder(Some(workspace))
+            .host_log(workspace, host)
+            .map(|log| log.with_ticket(ticket)),
         when_connected,
         // A terminal shows the login banner (#134); the backup's channel
         // or connection does not.
@@ -3184,7 +4113,9 @@ fn host_options(
 #[tauri::command]
 fn logs_open_folder(app: AppHandle, shell: State<'_, Shell>, id: HostId) -> Result<(), String> {
     let folder = read(&shell, |workspace| {
-        shell.logs.create_host_folder(workspace, &id)
+        shell
+            .log_folder(Some(workspace))
+            .create_host_folder(workspace, &id)
     })?
     .map_err(|error| format!("cannot create the log folder: {error}"))?;
     let opened = if enodix_core::opener::in_a_bundle() {
@@ -3196,6 +4127,151 @@ fn logs_open_folder(app: AppHandle, shell: State<'_, Shell>, id: HostId) -> Resu
             .map_err(|error| error.to_string())
     };
     opened.map_err(|error| format!("cannot open the log folder {}: {error}", folder.display()))
+}
+
+/// What the Settings panel shows of where logs go (#151).
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogSettings {
+    /// The app's own folder, where logs go with nothing chosen.
+    default_folder: String,
+    /// The folder logs go to now, and whose choice it is.
+    root: LogRoot,
+    /// The fields a file name may use, with what each is.
+    fields: Vec<(String, String)>,
+    /// The default file name template.
+    default_template: String,
+}
+
+/// Where logs go now: the user's folder, a workspace's approved
+/// suggestion, or the app's own, and what the open workspace suggests.
+#[tauri::command]
+fn log_settings(shell: State<'_, Shell>) -> LogSettings {
+    let folder = shell
+        .log_preferences
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+        .clone();
+    let guard = shell.workspace();
+    let root = choose_root(shell.logs.root(), &folder, guard.as_ref(), &shell.approvals);
+    LogSettings {
+        default_folder: shell.logs.root().display().to_string(),
+        root,
+        fields: FIELDS
+            .iter()
+            .map(|(name, what)| ((*name).to_owned(), (*what).to_owned()))
+            .collect(),
+        default_template: DEFAULT_TEMPLATE.to_owned(),
+    }
+}
+
+/// The retentions the open workspace's host `host` asks for that are not
+/// approved on this computer, and an approved deleting by age that is
+/// held (#357), each with what it would delete now.
+#[tauri::command]
+fn retention_asks(
+    shell: State<'_, Shell>,
+    configs: State<'_, Configs>,
+    host: HostId,
+) -> Result<Vec<enodix_core::retention::RetentionAsk>, String> {
+    let guard = shell.workspace();
+    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    // `log_folder` takes no workspace lock.
+    let logs = shell.log_folder(Some(workspace));
+    Ok(enodix_core::retention::asks(
+        workspace,
+        &host,
+        &shell.approvals,
+        &configs.0,
+        &logs,
+    ))
+}
+
+/// Approves the open workspace's host `host` keeping `value` of `kind` on
+/// this computer (#357), as the user was asked.
+#[tauri::command]
+fn retention_approve(
+    shell: State<'_, Shell>,
+    host: HostId,
+    kind: enodix_core::approvals::RetentionKind,
+    value: u32,
+) -> Result<(), String> {
+    let guard = shell.workspace();
+    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    enodix_core::retention::approve(workspace, &host, kind, value, &shell.approvals)
+}
+
+/// The user said yes to deleting the `count` versions of `host` a held
+/// deleting by age of `days` would delete (#357); how many went.
+#[tauri::command]
+fn retention_delete_held(
+    shell: State<'_, Shell>,
+    configs: State<'_, Configs>,
+    host: HostId,
+    days: u32,
+    count: usize,
+) -> Result<usize, String> {
+    let guard = shell.workspace();
+    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    enodix_core::retention::delete_held(workspace, &host, days, count, &shell.approvals, &configs.0)
+}
+
+/// Approves the log folder the open workspace suggests, as the user was
+/// shown it (`path`): from then on, with no folder of the user's own, logs
+/// go there.
+#[tauri::command]
+fn log_folder_approve(shell: State<'_, Shell>, path: String) -> Result<(), String> {
+    let guard = shell.workspace();
+    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    approve_suggestion(workspace, &path, &shell.approvals)
+}
+
+/// A file name template read: an example file name for it, or why it is
+/// not one.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogNamePreview {
+    example: Option<String>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+fn log_file_name_preview(template: String) -> LogNamePreview {
+    match LogNameTemplate::parse(&template) {
+        Ok(template) => LogNamePreview {
+            example: Some(template.example()),
+            error: None,
+        },
+        Err(error) => LogNamePreview {
+            example: None,
+            error: Some(error),
+        },
+    }
+}
+
+/// Whether a session to `target` is logged to a file named with a
+/// `{ticket}`: the window then asks for one before it opens the session.
+#[tauri::command]
+fn log_ticket_needed(shell: State<'_, Shell>, target: ConnectTarget) -> bool {
+    let guard = shell.workspace();
+    let logs = shell.log_folder(guard.as_ref());
+    if !logs.uses_ticket() {
+        return false;
+    }
+    match target {
+        ConnectTarget::Quick { .. }
+        | ConnectTarget::QuickTelnet { .. }
+        | ConnectTarget::QuickSerial { .. } => true,
+        ConnectTarget::Local { .. } => false,
+        ConnectTarget::Host { id, .. }
+        | ConnectTarget::Telnet { id }
+        | ConnectTarget::Raw { id }
+        | ConnectTarget::Serial { id }
+        | ConnectTarget::SystemSsh { id } => guard
+            .as_ref()
+            .is_some_and(|workspace| logs.host_log(workspace, &id).is_some()),
+    }
 }
 
 /// The web links of the host `id`, each with the URL it opens or why it
@@ -3279,6 +4355,8 @@ struct Channels {
     host_key: Channel<HostKeyQuestion>,
     /// Whether to forward the SSH agent, asked before connecting.
     agent_forwarding: Channel<AgentForwardingQuestion>,
+    /// Whether to open a remote forward (#126), asked before connecting.
+    remote_forward: Channel<RemoteForwardQuestion>,
     algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     /// Why the session's log could not be written.
     log_failure: Channel<String>,
@@ -3324,6 +4402,7 @@ impl Consumer for Channels {
             SessionEvent::Prompt(prompt) => self.prompt.send(prompt),
             SessionEvent::HostKey(question) => self.host_key.send(question),
             SessionEvent::AgentForwarding(question) => self.agent_forwarding.send(question),
+            SessionEvent::RemoteForward(question) => self.remote_forward.send(question),
             SessionEvent::Algorithms(algorithms) => self.algorithms.send(algorithms),
             SessionEvent::LogFailed(failure) => self.log_failure.send(failure.to_string()),
             SessionEvent::Backup(outcome) => {
@@ -3350,6 +4429,34 @@ impl Consumer for Channels {
                     status,
                 };
                 let _ = self.app.emit(TRANSFER_EVENT, message);
+                Ok(())
+            }
+            SessionEvent::ZmodemOffer(direction) => {
+                let message = ZmodemOfferMessage {
+                    id: self.session.0,
+                    direction: Some(direction),
+                };
+                let _ = self.app.emit(ZMODEM_OFFER_EVENT, message);
+                Ok(())
+            }
+            SessionEvent::ZmodemOfferClosed => {
+                let message = ZmodemOfferMessage {
+                    id: self.session.0,
+                    direction: None,
+                };
+                let _ = self.app.emit(ZMODEM_OFFER_EVENT, message);
+                Ok(())
+            }
+            // Shown with the connecting state, until the next state.
+            SessionEvent::Waiting(what) => self.state.send(StateMessage::Connecting {
+                waiting: Some(what),
+            }),
+            SessionEvent::LoginAnswered(answered) => {
+                let message = LoginAnsweredMessage {
+                    id: self.session.0,
+                    answered,
+                };
+                let _ = self.app.emit(LOGIN_ANSWERED_EVENT, message);
                 Ok(())
             }
         };
@@ -3385,6 +4492,13 @@ struct Reconnected {
 struct ReconnectFailure {
     reason: String,
     advice: Option<String>,
+    /// A stored password would go to a new address (#93): the interface
+    /// asks, and `login_address_accept` with its host before reconnecting
+    /// with these changes as `confirmed`.
+    confirm: Option<AddressChanges>,
+    /// The login is stored and the vault is locked (#96): the interface
+    /// asks for the master password, then reconnects.
+    locked: bool,
 }
 
 impl From<String> for ReconnectFailure {
@@ -3392,6 +4506,8 @@ impl From<String> for ReconnectFailure {
         Self {
             reason,
             advice: None,
+            confirm: None,
+            locked: false,
         }
     }
 }
@@ -3414,6 +4530,7 @@ async fn session_reconnect(
     configs: State<'_, Configs>,
     relays: State<'_, SessionRelays>,
     records: State<'_, SessionRecords>,
+    stops: State<'_, PasteStops>,
     id: u64,
     size: Size,
     on_output: Channel<InvokeResponseBody>,
@@ -3421,26 +4538,48 @@ async fn session_reconnect(
     on_prompt: Channel<LoginPrompt>,
     on_host_key: Channel<HostKeyQuestion>,
     on_agent_forwarding: Channel<AgentForwardingQuestion>,
+    on_remote_forward: Channel<RemoteForwardQuestion>,
     on_algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     on_log_failure: Channel<String>,
     on_backup: Channel<LoginBackupOutcome>,
+    automatic: Option<bool>,
+    confirmed: Option<Vec<AddressChange>>,
 ) -> Result<Reconnected, ReconnectFailure> {
     let window = calling_window(&window)?;
     let session = SessionId(id);
+    // The new connection is not being closed: a stop for the old one,
+    // handled after its close, ends here (#353 follow-up).
+    stops.done(id);
     let failed = |error: enodix_core::session::SessionError| error.to_string();
+    // Read before the login is: a lock meanwhile refuses to keep it (#96).
+    let logins_as_of = manager.logins_generation();
     // A quick connection has no origin: it reconnects as made.
     let worked_out = match manager.origin(session).map_err(failed)? {
         None => None,
         Some(origin) => {
             let guard = shell.workspace();
-            let open = guard
-                .as_ref()
-                .map(|workspace| Profiles::new(&*shell.credentials, workspace));
-            match Reconnection::work_out(&origin, open.as_ref()) {
+            let open = guard.as_ref().map(|workspace| shell.profiles(workspace));
+            // The automatic reconnect follows no address change (#93).
+            let worked_out = if automatic.unwrap_or(false) {
+                Reconnection::work_out_automatically(&origin, open.as_ref())
+            } else {
+                // The address changes the user just said yes to.
+                Reconnection::work_out_confirmed(
+                    &origin,
+                    open.as_ref(),
+                    confirmed.as_deref().unwrap_or_default(),
+                )
+            };
+            match worked_out {
                 Err(refused) => {
                     return Err(ReconnectFailure {
                         reason: refused.to_string(),
                         advice: refused.advice(),
+                        confirm: match &refused {
+                            ReconnectRefused::AddressToConfirm(changes) => Some(changes.clone()),
+                            _ => None,
+                        },
+                        locked: matches!(refused, ReconnectRefused::VaultLocked { .. }),
                     })
                 }
                 Ok(Reconnection::AsMade { note }) => Some((None, note)),
@@ -3451,7 +4590,7 @@ async fn session_reconnect(
                     }
                     let options = open
                         .as_ref()
-                        .map(|profiles| host_options(&shell, &configs, profiles, &host))
+                        .map(|profiles| host_options(&shell, &configs, profiles, &host, None))
                         .unwrap_or_default();
                     let note = host.note.clone();
                     Some((Some((host, options)), note.unwrap_or_default()))
@@ -3461,13 +4600,19 @@ async fn session_reconnect(
     };
     let (events, note) = match worked_out {
         Some((Some((host, options)), note)) => (
-            manager.reconnect_host(session, host, size.into(), options),
+            manager.reconnect_host_as_of(session, host, size.into(), options, logins_as_of),
             Some(note),
         ),
         Some((None, note)) => (manager.reconnect(session, size.into()), Some(note)),
         None => (manager.reconnect(session, size.into()), None),
     };
-    let events = events.map_err(failed)?;
+    let events = events.map_err(|error| match error {
+        enodix_core::session::SessionError::VaultLocked => ReconnectFailure {
+            locked: true,
+            ..ReconnectFailure::from(error.to_string())
+        },
+        error => ReconnectFailure::from(error.to_string()),
+    })?;
     let note = note.filter(|note| !note.is_empty());
     let consumer = relays.start(
         SessionId(id),
@@ -3480,6 +4625,7 @@ async fn session_reconnect(
             prompt: on_prompt,
             host_key: on_host_key,
             agent_forwarding: on_agent_forwarding,
+            remote_forward: on_remote_forward,
             algorithms: on_algorithms,
             log_failure: on_log_failure,
             backup: on_backup,
@@ -3512,6 +4658,7 @@ async fn session_duplicate(
     on_prompt: Channel<LoginPrompt>,
     on_host_key: Channel<HostKeyQuestion>,
     on_agent_forwarding: Channel<AgentForwardingQuestion>,
+    on_remote_forward: Channel<RemoteForwardQuestion>,
     on_algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     on_log_failure: Channel<String>,
     on_backup: Channel<LoginBackupOutcome>,
@@ -3534,6 +4681,7 @@ async fn session_duplicate(
             prompt: on_prompt,
             host_key: on_host_key,
             agent_forwarding: on_agent_forwarding,
+            remote_forward: on_remote_forward,
             algorithms: on_algorithms,
             log_failure: on_log_failure,
             backup: on_backup,
@@ -3715,7 +4863,7 @@ fn layout_reset(
     // runtime, so that a cancelled upload removes its partial file first).
     {
         let _runtime = tauri::async_runtime::handle().inner().enter();
-        files.browsers.close_all();
+        files.browsers.close_owner(WindowId::MAIN.0);
     }
     let view = {
         let mut windows = tabs.lock();
@@ -3848,7 +4996,7 @@ fn layout_restore(
     // Files tabs of the layout replaced close their connections.
     {
         let _runtime = tauri::async_runtime::handle().inner().enter();
-        files.browsers.close_all();
+        files.browsers.close_owner(WindowId::MAIN.0);
     }
     let (restored, released, layout) = {
         let mut windows = tabs.lock();
@@ -4053,8 +5201,10 @@ fn session_discard(
     records: State<'_, SessionRecords>,
     auto: State<'_, AutoReconnects>,
     stops: State<'_, PasteStops>,
+    recordings: State<'_, Recordings>,
     id: u64,
 ) {
+    recordings.discard(SessionId(id));
     relays.forget(SessionId(id));
     manager.discard(SessionId(id));
     records.forget(SessionId(id));
@@ -4076,16 +5226,35 @@ fn session_answer(
         .map_err(|error| error.to_string())
 }
 
-/// Answers whether to forward the SSH agent, as the session asked last
-/// (the approval store and its keying live in the core).
+/// Answers the question `question` of session `id` whether to forward the
+/// SSH agent: dropped in the core if another question waits by then (#350;
+/// the approval store and its keying live in the core).
 #[tauri::command]
 fn session_decide_agent_forwarding(
     manager: State<'_, SessionManager>,
     id: u64,
+    question: QuestionId,
     decision: AgentForwardingDecision,
 ) -> Result<(), String> {
     manager
-        .decide_agent_forwarding(SessionId(id), decision)
+        .decide_agent_forwarding_question(SessionId(id), question, decision)
+        .map_err(|error| error.to_string())
+}
+
+/// Answers the question `question` of session `id` whether to open the
+/// remote forward `spec` (#126): dropped in the core if another question
+/// waits by then, or it showed another forward (#350; the approval store
+/// and its keying live in the core).
+#[tauri::command]
+fn session_decide_remote_forward(
+    manager: State<'_, SessionManager>,
+    id: u64,
+    question: QuestionId,
+    spec: String,
+    decision: RemoteForwardDecision,
+) -> Result<(), String> {
+    manager
+        .decide_remote_forward_question(SessionId(id), question, &spec, decision)
         .map_err(|error| error.to_string())
 }
 
@@ -4141,8 +5310,9 @@ fn session_decide_host_key(
 /// A pasted line waits until the session has room for input (#98): a
 /// device that takes input slowly holds the rest of the paste back here,
 /// and the interface sends the next line only once this one is answered.
-/// Once the session is being closed (`session_paste_stop`), a pasted line
-/// with no room is not sent: answered `false`, and `true` otherwise.
+/// Once the session is being closed (`session_paste_stop`), no pasted line
+/// is sent. Answered how the line went ([`LineAnswer`]): a line not sent
+/// ends the paste there in the window, which says why (#353).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn session_input(
@@ -4154,24 +5324,84 @@ async fn session_input(
     records: State<'_, SessionRecords>,
     gate: State<'_, PasteGate>,
     stops: State<'_, PasteStops>,
+    recordings: State<'_, Recordings>,
     id: u64,
     data: Vec<u8>,
     origin: InputOrigin,
     paste: Option<u64>,
     token: Option<PasteToken>,
-) -> Result<bool, String> {
+) -> Result<LineAnswer, String> {
     // A paste goes only to `id` (`Windows::input_targets`). Waited for
     // before the checks below, so they see the session as it is when the
-    // line goes. A session gone ends the wait, and the checks refuse.
-    if matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste)
-        && !stops.room(&manager, id).await
-    {
-        return Ok(false);
+    // line goes. A session gone ends the wait, and the checks refuse. A
+    // paste stopped (#353) sends nothing more: a line of it that waits
+    // gives up at the stop.
+    if matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste) {
+        let room = match &token {
+            // A session being closed takes no more of a paste (#353).
+            _ if stops.stopping(id) => false,
+            Some(token) if gate.is_stopped(token) => false,
+            Some(token) => tokio::select! {
+                biased;
+                () = gate.until_stopped(token) => false,
+                room = stops.room(&manager, id) => room,
+            },
+            None => stops.room(&manager, id).await,
+        };
+        if !room {
+            return Ok(LineAnswer::Stopped);
+        }
     }
-    session_input_now(
-        &app, &shell, &manager, &tabs, &runs, &records, &gate, id, data, origin, paste, token,
+    let pasted = matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste);
+    let stop = token.clone();
+    let answer = session_input_now(
+        &app,
+        &shell,
+        &manager,
+        &tabs,
+        &runs,
+        &records,
+        &gate,
+        &recordings,
+        id,
+        data,
+        origin,
+        paste,
+        token,
     );
-    Ok(true)
+    // A pasted line is answered once it is handed on to the device
+    // (#353): the paste's next line waits in the window until then, where
+    // a stop drops it, instead of in the session's queue, where nothing
+    // could. A stop of the paste, or the session being closed, ends the
+    // wait (the line itself is on its way: it was sent).
+    if answer == LineAnswer::Sent && pasted {
+        let handed_on = manager.input_handed_on(SessionId(id));
+        match &stop {
+            Some(token) => tokio::select! {
+                () = handed_on => {}
+                () = gate.until_stopped(token) => {}
+                () = stops.until_stopping(id) => {}
+            },
+            None => tokio::select! {
+                () = handed_on => {}
+                () = stops.until_stopping(id) => {}
+            },
+        }
+    }
+    Ok(answer)
+}
+
+/// How a line of input went (#353), as `session_input` answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum LineAnswer {
+    /// It went to the session (a pasted line: handed on, or on its way).
+    Sent,
+    /// Not sent: its paste was stopped, or the session is being closed.
+    Stopped,
+    /// Not sent: the core refused it, for `reason` (also said in the
+    /// terminal, `paste-refused`).
+    Refused { reason: String },
 }
 
 /// The sessions a window is closing (#98): their pasted lines stop waiting
@@ -4200,6 +5430,20 @@ impl PasteStops {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<u64>> {
         self.stopping.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Resolves once the session `id` is being closed from its window.
+    async fn until_stopping(&self, id: u64) {
+        loop {
+            let stopped = self.stopped.notified();
+            tokio::pin!(stopped);
+            // Registered before looking, so a stop in between wakes it.
+            stopped.as_mut().enable();
+            if self.stopping(id) {
+                return;
+            }
+            stopped.await;
+        }
     }
 
     /// Waits until the session `id` has room for a pasted line (or is
@@ -4235,7 +5479,27 @@ fn session_paste_stop(stops: State<'_, PasteStops>, id: u64) {
     stops.stop(id);
 }
 
-/// [`session_input`] once a pasted line has room.
+/// Stops the paste of `token` in flight (#353): none of its lines not
+/// yet sent goes out, to any session, and a line of it waiting for room
+/// gives up; its plan is forgotten. Every window is told
+/// (`paste-stopped`), so a group paste's members shown elsewhere end their
+/// part, and their bar, at once. The bar's Stop, a key typed during the
+/// paste and closing the session call it.
+#[tauri::command]
+fn paste_stop(app: AppHandle, gate: State<'_, PasteGate>, token: PasteToken) {
+    gate.stop(&token);
+    let _ = app.emit(PASTE_STOPPED_EVENT, PasteStopped { token });
+}
+
+/// Sent to every window when a paste is stopped (#353).
+const PASTE_STOPPED_EVENT: &str = "paste-stopped";
+
+#[derive(Clone, Serialize)]
+struct PasteStopped {
+    token: PasteToken,
+}
+
+/// [`session_input`] once a pasted line has room: how it went.
 #[allow(clippy::too_many_arguments)]
 fn session_input_now(
     app: &AppHandle,
@@ -4245,12 +5509,13 @@ fn session_input_now(
     runs: &StepRuns,
     records: &SessionRecords,
     gate: &PasteGate,
+    recordings: &Recordings,
     id: u64,
     data: Vec<u8>,
     origin: InputOrigin,
     paste: Option<u64>,
     token: Option<PasteToken>,
-) {
+) -> LineAnswer {
     // A paste goes out only as the core planned it, with its token, while
     // the session is as it was planned (#116); text marked typed that
     // holds several lines, or is longer than typing, is no typing (#187).
@@ -4273,15 +5538,20 @@ fn session_input_now(
         _ => Err(PasteRefused::NotTyping),
     };
     if let Err(refused) = admitted {
-        // Said to the user in the session's terminal, not only logged.
+        // Said to the user in the session's terminal, not only logged; a
+        // stopped paste's window says that itself (#353).
+        if refused == PasteRefused::Stopped {
+            return LineAnswer::Stopped;
+        }
+        let reason = refused.to_string();
         let _ = app.emit(
             PASTE_REFUSED_EVENT,
             PasteNotSent {
                 id,
-                reason: refused.to_string(),
+                reason: reason.clone(),
             },
         );
-        return;
+        return LineAnswer::Refused { reason };
     }
     let targets = tabs.lock().input_targets(SessionId(id), origin);
     // The user's input stops a snippet's steps running on a target, which
@@ -4296,26 +5566,36 @@ fn session_input_now(
     } else {
         targets
     };
+    // A recording of this session sees its own input as it went (#162),
+    // never another member's typing that reached it.
+    let recorded = targets.contains(&SessionId(id));
     // Backspace and Delete send what each target's host wants (#100).
     let pasted = matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste);
+    let mut answer = LineAnswer::Sent;
     for (targets, data) in records.route_input(&targets, origin, &data) {
         let fanout = manager.write_to_sessions(&targets, &data);
         // A pasted line refused because the device takes no input (#98):
         // said in the session's terminal, as a refused paste is.
         if pasted && fanout.full.contains(&SessionId(id)) {
+            let reason = enodix_core::session::SessionError::InputFull.to_string();
             let _ = app.emit(
                 PASTE_REFUSED_EVENT,
                 PasteNotSent {
                     id,
-                    reason: enodix_core::session::SessionError::InputFull.to_string(),
+                    reason: reason.clone(),
                 },
             );
+            answer = LineAnswer::Refused { reason };
         }
+    }
+    if recorded {
+        recordings.input(SessionId(id), origin, &data);
     }
     // Who waits for the next line of the group's typing.
     if origin == InputOrigin::Typed {
         group::GroupWaiting::announce(app, manager, &group);
     }
+    answer
 }
 
 /// Sent to every window when input for a session was not sent (#116): a
@@ -4369,7 +5649,8 @@ fn session_break(manager: State<'_, SessionManager>, id: u64) -> Result<(), Stri
         .map_err(|error| error.to_string())
 }
 
-/// Starts an XMODEM or YMODEM transfer on the serial session `id` (#47);
+/// Starts an XMODEM or YMODEM transfer on the serial session `id` (#47), or
+/// a ZMODEM one on a serial or SSH session (#135);
 /// its progress arrives as `session-transfer` events.
 #[tauri::command]
 async fn session_transfer_start(
@@ -4388,6 +5669,31 @@ async fn session_transfer_start(
 fn session_transfer_cancel(manager: State<'_, SessionManager>, id: u64) -> Result<(), String> {
     manager
         .cancel_transfer(SessionId(id))
+        .map_err(|error| error.to_string())
+}
+
+/// Answers the question `question` the ZMODEM receive on the session `id`
+/// asks (#351): `yes` takes more files or the larger file, no stops or
+/// skips it. An answer to another question than the one waiting is
+/// dropped.
+#[tauri::command]
+fn session_transfer_answer(
+    manager: State<'_, SessionManager>,
+    id: u64,
+    question: u64,
+    yes: bool,
+) -> Result<(), String> {
+    manager
+        .answer_transfer(SessionId(id), QuestionId(question), yes)
+        .map_err(|error| error.to_string())
+}
+
+/// Turns down the ZMODEM transfer the session `id` offered (#135): the
+/// device's `sz` or `rz` is told to stop.
+#[tauri::command]
+fn session_zmodem_refuse(manager: State<'_, SessionManager>, id: u64) -> Result<(), String> {
+    manager
+        .refuse_zmodem(SessionId(id))
         .map_err(|error| error.to_string())
 }
 
@@ -4491,6 +5797,9 @@ fn adopt_preferences(
     current: &mut Preferences,
     next: Preferences,
 ) -> Result<Preferences, String> {
+    if let Err(error) = LogNameTemplate::parse(&next.log_file_name) {
+        return Err(format!("the log file name is not valid: {error}"));
+    }
     let next = next.normalized();
     next.save(&shell.data_folder)
         .map_err(|error| format!("the preferences could not be saved: {error}"))?;
@@ -4501,7 +5810,20 @@ fn adopt_preferences(
     app.state::<Configs>()
         .0
         .set_git_masking(next.config_git_mask_secrets);
+    if next.vault_lock_minutes != current.vault_lock_minutes {
+        if let Some(lock) = app.try_state::<VaultLock>() {
+            lock.0.set_idle_minutes(next.vault_lock_minutes);
+        }
+    }
+    if let Some(lock) = app.try_state::<VaultLock>() {
+        lock.0.set_lock_with_computer(next.vault_lock_with_computer);
+    }
     // Saved: from here on these are the preferences, whatever the frame does.
+    *shell
+        .log_preferences
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) =
+        (next.log_folder.clone(), next.log_file_name.clone());
     *current = next.clone();
     if theme_changed {
         for window in app.webview_windows().values() {
@@ -4563,7 +5885,13 @@ fn preferences_zoom(
 /// How `text` is pasted into the session `id`: its lines, whether the user
 /// confirms it first, and the token its lines go out with (#116). The
 /// safety is the core's record of the session's host, not the window's.
+///
+/// `key`: the chord of the mapped key that pastes `text` (#374, #375). When
+/// the user's keymap maps it to exactly this text, it is planned as a
+/// mapped key (`PasteGate::plan_mapped`); otherwise as any paste, so a
+/// window cannot make other text one.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn paste_plan(
     shell: State<'_, Shell>,
     preferred: State<'_, UserPreferences>,
@@ -4572,15 +5900,38 @@ fn paste_plan(
     gate: State<'_, PasteGate>,
     id: u64,
     text: String,
+    key: Option<String>,
 ) -> GatedPastePlan {
-    let rules = preferred.lock().paste_rules();
+    let (rules, mapped) = {
+        let preferences = preferred.lock();
+        (
+            preferences.paste_rules(),
+            mapped_paste_of(&preferences, key.as_deref(), [text.as_str()]),
+        )
+    };
     let now = SessionNow::of(
         &manager,
         &records,
         SessionId(id),
         shell.workspace().as_ref(),
     );
-    gate.plan(SessionId(id), &text, now, rules)
+    match mapped {
+        Some(mapped) => gate.plan_mapped(SessionId(id), &mapped, now, rules),
+        None => gate.plan(SessionId(id), &text, now, rules),
+    }
+}
+
+/// The paste of the mapped key `key` (#374, #375), if the user's keymap
+/// maps it to a paste whose text is each of `texts` (at least one).
+fn mapped_paste_of<'a>(
+    preferences: &Preferences,
+    key: Option<&str>,
+    texts: impl IntoIterator<Item = &'a str>,
+) -> Option<enodix_core::keymap::MappedPaste> {
+    let mapped = preferences.mapped_paste(key?)?;
+    let mut texts = texts.into_iter().peekable();
+    texts.peek()?;
+    texts.all(|text| text == mapped.text()).then_some(mapped)
 }
 
 /// One member's text of a paste to the multi-send group: its session and
@@ -4596,7 +5947,8 @@ struct GroupPasteMember {
 /// the core has them now (#116), each the text the window gives it (a
 /// member it gives none still counts for the question); one confirmation
 /// for all, one token for all their lines. Refused if the tab is no
-/// longer a member.
+/// longer a member. `key`: as for `paste_plan`, the mapped key whose text
+/// every member is given (#374, #375).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn paste_plan_group(
@@ -4609,8 +5961,19 @@ fn paste_plan_group(
     gate: State<'_, PasteGate>,
     tab: TabId,
     members: Vec<GroupPasteMember>,
+    key: Option<String>,
 ) -> Result<GatedGroupPastePlan, String> {
-    let rules = preferred.lock().paste_rules();
+    let (rules, mapped) = {
+        let preferences = preferred.lock();
+        (
+            preferences.paste_rules(),
+            mapped_paste_of(
+                &preferences,
+                key.as_deref(),
+                members.iter().map(|member| member.text.as_str()),
+            ),
+        )
+    };
     let calling = calling_window(&window)?;
     let group = tabs
         .lock()
@@ -4636,7 +5999,16 @@ fn paste_plan_group(
             (*session, text, now)
         })
         .collect();
-    Ok(gate.plan_group(&planned, rules, group.revision))
+    Ok(match mapped {
+        Some(mapped) => {
+            let receiving: Vec<(SessionId, bool, SessionNow)> = planned
+                .into_iter()
+                .map(|(session, text, now)| (session, text.is_some(), now))
+                .collect();
+            gate.plan_group_mapped(&receiving, &mapped, rules, group.revision)
+        }
+        None => gate.plan_group(&planned, rules, group.revision),
+    })
 }
 
 /// How one text is pasted into several sessions that are not the
@@ -4671,8 +6043,15 @@ fn paste_plan_sessions(
 
 /// The user said yes to the paste of `token` (#116): its lines may go out.
 #[tauri::command]
-fn paste_approve(gate: State<'_, PasteGate>, token: PasteToken) -> bool {
-    gate.approve(&token)
+fn paste_approve(
+    gate: State<'_, PasteGate>,
+    manager: State<'_, SessionManager>,
+    activity: State<'_, ActivityLog>,
+    token: PasteToken,
+) -> bool {
+    // The core notes the paste in the sessions' logs and the day's list
+    // (#153).
+    gate.approve_noted(&token, &manager, Some(&activity))
 }
 
 /// The paste of `token` is not sent (cancelled): forgotten.
@@ -4998,6 +6377,7 @@ pub fn run() {
         serial_ports: None,
         updater_config,
         updater_plugin,
+        watch_computer: true,
     };
     with_app(builder, start)
         .build(context)
@@ -5043,6 +6423,9 @@ struct Start {
     updater_config: Option<serde_json::Value>,
     /// Whether the updater plugin was added (it installs updates).
     updater_plugin: bool,
+    /// Whether the system is watched for the computer locking or going to
+    /// sleep (#96). The tests give those events themselves.
+    watch_computer: bool,
 }
 
 /// The app on `builder`: its state, its main window, its window events and
@@ -5054,13 +6437,27 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
         serial_ports: ports,
         updater_config,
         updater_plugin,
+        watch_computer,
     } = start;
     builder
         .setup(move |app| {
+            // Who the user is, asked of the system off the main thread: a
+            // record made before it answers uses the environment's answer,
+            // marked, never waiting (#363).
+            enodix_core::logging::start_operator_lookup();
             // The app's identifier, defined once (`tauri.conf.json`): its
             // data folders and its keychain entries are named after it.
             let identifier = app.config().identifier.clone();
-            let keychain_wanted = credential_store.is_none() && KeychainStore::is_supported();
+            // The keychain is looked for beside the start (on Linux the
+            // Secret Service may take seconds to answer, #97); nothing
+            // here waits for it.
+            if credential_store.is_none() {
+                KeychainStore::look_for();
+            }
+            // Saved logins under a former identifier exist only in
+            // Credential Manager: the Linux keychain came after the rename
+            // (#185), so the move never waits for the Secret Service.
+            let keychain_wanted = credential_store.is_none() && cfg!(windows);
             let (data_folder, local_folder, log_folder, keychain_prefix, renamed) =
                 match data_folder {
                     Some(folder) => {
@@ -5134,6 +6531,37 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                         }
                     }
                 };
+            // Only this user may read the data folders (#97, Unix): made
+            // 0700 at every start, before anything is written in them.
+            let own_folders = [
+                data_folder.clone(),
+                local_folder.clone(),
+                log_folder.clone(),
+            ];
+            let own: Vec<&Path> = own_folders.iter().map(PathBuf::as_path).collect();
+            // Said in the data notice too: a data folder that is a link to
+            // a folder others can open is left as it is (#356).
+            let mut not_private = Vec::new();
+            for (folder, error) in private::private_folders(&own) {
+                // Printed with the other notices below.
+                not_private.push(data_folders::Notice {
+                    what: data_folders::DATA_FOLDER,
+                    kind: data_folders::NoticeKind::NotPrivate,
+                    message: format!("{} cannot be made private: {error}", folder.display()),
+                });
+            }
+            // What an older version wrote with the system's default
+            // permissions is tightened once, beside the start: a large log
+            // tree is walked once, not at every start.
+            let record = local_folder.join(private::TIGHTENED_FILE);
+            std::thread::spawn(move || {
+                let own: Vec<&Path> = own_folders.iter().map(PathBuf::as_path).collect();
+                if let Some(done) = private::tighten_once(&own, &record) {
+                    for (path, error) in done.failed {
+                        eprintln!("{} cannot be made private: {error}", path.display());
+                    }
+                }
+            });
             // Before anything reads them: what an older version kept in
             // the roaming folder moves to the local one, once (#128).
             let mut settled = data_folders::settle(&data_folder, &local_folder);
@@ -5142,6 +6570,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             if let Some(taken) = renamed {
                 settled.notices.splice(0..0, taken.notices);
             }
+            settled.notices.extend(not_private);
             for what in &settled.moved {
                 eprintln!("moved {what} to {}", local_folder.display());
             }
@@ -5161,10 +6590,19 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     // Entries are named after the app's identifier (the
                     // former one while the data is still under it), which
                     // stays put if the product is renamed.
-                    _ if KeychainStore::is_supported() => {
-                        ActiveStore::new(Box::new(KeychainStore::new(keychain_prefix)), vault)
-                    }
-                    _ => ActiveStore::without_keychain(vault),
+                    // Decided the first time it is needed, so that the window
+                    // never waits for the Secret Service (#97), and asked
+                    // again while there is none: a keyring that starts
+                    // after the app is used without a restart (#356).
+                    _ => ActiveStore::deciding(
+                        move || {
+                            KeychainStore::is_supported().then(|| {
+                                Box::new(KeychainStore::new(keychain_prefix.clone()))
+                                    as Box<dyn enodix_core::credentials::CredentialStore>
+                            })
+                        },
+                        vault,
+                    ),
                 }
                 // Its record in the local folder, apart from the vault,
                 // which roams (#98).
@@ -5224,11 +6662,34 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     ports,
                 ),
             };
-            let manager =
-                manager.with_agent_approvals(AgentApprovals::in_data_folder(&data_folder));
+            let manager = manager
+                .with_agent_approvals(AgentApprovals::in_data_folder(&data_folder))
+                // The remote forwards always opened, in
+                // remote_forwards.json (#126).
+                .with_remote_forward_approvals(RemoteForwardApprovals::in_data_folder(&data_folder))
+                // A workspace's CA file for telnet over TLS is approved
+                // in approvals.json (#133).
+                .with_approvals(Approvals::in_data_folder(&data_folder));
             // Anti-idle strings are never sent to a multi-send member (#111).
             let tabs = Tabs::new();
             tabs.lock().share_group_with(manager.multi_send_sessions());
+            // Locking the vault drops the logins the sessions keep (#96).
+            let locker = Arc::new(VaultLocker::new(credentials.clone(), manager.clone()));
+            // The other places logins wait in: the job plans on screen and
+            // the Files tabs' connections to come.
+            let forgetting = app.handle().clone();
+            locker.on_lock(move || {
+                if let Some(plans) = forgetting.try_state::<JobPlans>() {
+                    plans.lock().forget_for_lock();
+                }
+                if let Some(files) = forgetting.try_state::<files::FileTabs>() {
+                    files.browsers.forget_logins();
+                }
+                // The backups on login, waiting at their question or not.
+                if let Some(configs) = forgetting.try_state::<Configs>() {
+                    configs.1.forget_logins();
+                }
+            });
             app.manage(manager);
             // A key's passphrase the user chose to save in the profile (#121)
             // goes where the profile's secrets go.
@@ -5242,7 +6703,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     let Some(workspace) = guard.as_ref() else {
                         return Err("no workspace is open".into());
                     };
-                    Profiles::new(&*shell.credentials, workspace)
+                    shell
+                        .profiles(workspace)
                         .save_key_passphrase(owner, key_file, passphrase)
                         .map_err(|error| error.to_string())?;
                 }
@@ -5250,9 +6712,22 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 let _ = saving.emit(PROFILES_CHANGED_EVENT, ());
                 Ok(())
             });
-            // The Files tab's connections (#103) check the same keys.
+            // The Files tab's connections (#103) check the same keys. The
+            // editor's scratch folders (a device's file in transit) go in
+            // the private local folder; those a crash left, there or in
+            // the temporary folder where older versions made them, go
+            // once a day old (#359).
+            let scratch = local_folder.join("edit");
+            {
+                let scratch = scratch.clone();
+                std::thread::spawn(move || {
+                    let now = std::time::SystemTime::now();
+                    enodix_core::files::sweep_edit_scratch(&scratch, now);
+                    enodix_core::files::sweep_edit_scratch(&std::env::temp_dir(), now);
+                });
+            }
             app.manage(files::FileTabs {
-                browsers: enodix_core::files::FileBrowsers::new(),
+                browsers: enodix_core::files::FileBrowsers::with_scratch_folder(scratch),
                 known_hosts,
             });
             app.manage(tabs);
@@ -5263,8 +6738,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(SessionRelays::new());
             app.manage(SessionRecords::new());
             app.manage(AutoReconnects::new());
-            app.manage(StepRuns::new());
             app.manage(enodix_core::paste::PasteWaits::new());
+            app.manage(Recordings::new());
             app.manage(CsvFile(Mutex::new(None)));
             app.manage(NornirFiles(Mutex::new(None)));
             app.manage(SshConfigFiles(Mutex::new(None)));
@@ -5273,7 +6748,12 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(EnrichPreviews(Mutex::new(None)));
             // Job runs are per user, in the local data folder, keyed by
             // workspace id.
-            let runs = RunStore::new(folders.jobs.clone());
+            let version = app.package_info().version.to_string();
+            let runs = RunStore::new(folders.jobs.clone()).with_app_version(&version);
+            // What was done from this computer, for the day's list (#153).
+            let activity = ActivityLog::new(runs.clone()).with_app_version(&version);
+            app.manage(StepRuns::new().with_activity(activity.clone()));
+            app.manage(activity.clone());
             // Runs kept before secret answers were left out are cleaned
             // of them, once (#94).
             app.manage(RunsCleaned(Mutex::new(runs.clean_secret_answers_once())));
@@ -5291,6 +6771,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(DataMove(settled));
             app.manage(RunningJobs::new());
             app.manage(Arc::new(Live::default()));
+            app.manage(tftp::TftpServers::default());
             let preferences = Preferences::load(&data_folder);
             app.state::<Configs>()
                 .0
@@ -5299,7 +6780,35 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 .0
                 .set_git_masking(preferences.config_git_mask_secrets);
             let theme = window_theme(preferences.theme);
+            let log_preferences = (
+                preferences.log_folder.clone(),
+                preferences.log_file_name.clone(),
+            );
+            locker.set_idle_minutes(preferences.vault_lock_minutes);
+            locker.set_lock_with_computer(preferences.vault_lock_with_computer);
             app.manage(UserPreferences(Mutex::new(preferences)));
+            app.manage(VaultLock(locker.clone()));
+            // The computer locking or going to sleep (#96): the core locks
+            // if the preference says so.
+            // What is watched is said to the user (#355).
+            app.manage(computer_lock::ComputerWatch(Mutex::new(
+                computer_lock::WatchStatus::not_watched(if watch_computer {
+                    "not watched yet: starting"
+                } else {
+                    "this run of the app does not watch the system"
+                }),
+            )));
+            if watch_computer {
+                computer_lock::watch(app.handle().clone());
+            }
+            // The idle lock (#96): the core says when it is time.
+            let idle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(IDLE_LOCK_CHECK);
+                if locker.lock_if_idle(Moment::now()) {
+                    let _ = idle.emit(VAULT_CHANGED_EVENT, VaultStatus::Locked);
+                }
+            });
             let program_folder = std::env::current_exe()?
                 .parent()
                 .map(PathBuf::from)
@@ -5332,13 +6841,18 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             });
             app.manage(Shell {
                 approvals,
+                places: LoginPlaces::in_data_folder(&data_folder),
                 layouts: LayoutStore::new(data_folder.clone()),
                 data_folder,
                 app_state: Mutex::new(()),
-                logs: LogFolder::new(log_folder).with_app(
-                    &product_name(app.handle()),
-                    &app.package_info().version.to_string(),
-                ),
+                log_preferences: Mutex::new(log_preferences),
+                // A log that could not be closed is listed in Today (#363).
+                logs: LogFolder::new(log_folder)
+                    .with_app(
+                        &product_name(app.handle()),
+                        &app.package_info().version.to_string(),
+                    )
+                    .with_activity(activity),
                 credentials,
                 workspace: Mutex::new(None),
                 watcher: Mutex::new(None),
@@ -5377,6 +6891,13 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 window.state::<files::FileTabs>().browsers.close_all();
                 close_detached(window.app_handle());
             } else {
+                // Its Files tabs' connections go with it (#167).
+                // On the runtime, so that a cancelled upload removes its
+                // partial file before the browsers drop.
+                if let Some(id) = session_windows::window_of(window.label()) {
+                    let _runtime = tauri::async_runtime::handle().inner().enter();
+                    window.state::<files::FileTabs>().browsers.close_owner(id.0);
+                }
                 session_windows::destroyed(window.app_handle(), window.label());
             }
         })
@@ -5389,16 +6910,37 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             files::files_close_host,
             files::files_upload,
             files::files_download,
+            files::files_plan_upload_folder,
+            files::files_plan_download_folder,
+            files::files_discard_plan,
+            files::files_start_folder,
+            files::files_folder_summary,
+            files::files_cancel_folder,
+            files::files_plan_sync,
+            files::files_start_sync,
             files::files_send,
             files::files_send_in_place,
+            files::files_send_anyway,
+            files::files_space,
+            files::files_edit_open,
+            files::files_edit_save,
+            files::files_resume_anyway,
             files::files_fetch,
             files::files_present,
             files::files_existing_locally,
+            files::files_list_local,
+            files::files_local_roots,
             files::files_check_resume,
             files::files_resume,
             files::files_cancel_transfer,
             files::files_list,
             files::files_rename,
+            files::files_permissions,
+            files::files_set_permissions,
+            files::files_set_keep_times,
+            files::files_set_keep_times_scp,
+            files::files_set_parallel,
+            files::files_parallel,
             files::files_delete,
             files::files_make_folder,
             data_notices,
@@ -5429,6 +6971,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_windows::main_window_connect,
             session_windows::main_window_close,
             session_windows::session_windows_live,
+            session_windows::session_windows_files,
+            session_windows::session_windows_close_files,
+            session_windows::files_activity,
             session_windows::session_windows_close_workspace,
             session_snippet_expand,
             snippet_buttons,
@@ -5442,6 +6987,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_auto_reconnect_restart,
             app_quit,
             vault_status,
+            computer_watch_status,
             credential_agent_requests,
             credential_agent_questions,
             credential_agent_answer,
@@ -5456,8 +7002,12 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             vault_older_file,
             vault_accept_file,
             vault_forget_missing,
+            vault_lock,
+            vault_user_input,
             workspace_open,
             workspace_folder_kind,
+            workspace_folder_access,
+            workspace_folder_approve,
             workspace_create,
             workspaces_list,
             workspace_forget,
@@ -5472,6 +7022,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             settings_resolve,
             workspace_search,
             filter_apply,
+            hosts_export,
             filter_save,
             filter_delete,
             highlight_lines,
@@ -5496,6 +7047,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             saved_job_secret_answers,
             saved_job_plan,
             job_runs,
+            activity_day,
             job_run,
             job_run_output,
             job_run_search,
@@ -5529,8 +7081,19 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             profile_delete,
             agent_keys,
             secret_save,
+            secret_proxy_login,
             secret_delete,
             host_login,
+            log_settings,
+            log_folder_approve,
+            retention_asks,
+            retention_approve,
+            retention_delete_held,
+            log_file_name_preview,
+            log_ticket_needed,
+            login_address_accept,
+            logins_waiting,
+            logins_accept,
             session_open,
             session_write,
             session_paste_stop,
@@ -5538,12 +7101,17 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             steps::steps_preview,
             steps::steps_start,
             steps::steps_stop,
+            steps::steps_check,
             paste_wait::paste_wait_begin,
+            recording::session_record_start,
+            recording::session_record_stop,
+            recording::session_record_discard,
             paste_wait::paste_wait_line,
             paste_wait::paste_wait_end,
             session_answer,
             session_decide_host_key,
             session_decide_agent_forwarding,
+            session_decide_remote_forward,
             session_decide_login_backup,
             platform_approve,
             session_acknowledge,
@@ -5552,9 +7120,15 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_break,
             session_transfer_start,
             session_transfer_cancel,
+            session_transfer_answer,
+            session_zmodem_refuse,
             session_forwards,
             forwards_list,
             forward_stop,
+            tftp::tftp_offer,
+            tftp::tftp_start,
+            tftp::tftp_status,
+            tftp::tftp_stop,
             serial_ports,
             local_shell_list,
             session_reconnect,
@@ -5590,6 +7164,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             paste_plan_sessions,
             paste_approve,
             paste_forget,
+            paste_stop,
             group_join_check,
             group::group_members,
             group::group_overview,
@@ -5617,6 +7192,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
 /// nothing: a script's processes end with the app all the same, see
 /// `enodix_core::job`.)
 fn end_with_the_app(app: &AppHandle) {
+    tftp::stop_on_exit(app);
     let until = std::time::Instant::now() + job::APP_CLOSE_WAIT;
     let setup = app.state::<Arc<python::PythonSetup>>().cancel_running();
     let left = app

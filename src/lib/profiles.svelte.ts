@@ -6,14 +6,16 @@
 import { listen } from "@tauri-apps/api/event";
 import * as api from "./credentials";
 import type { ProfileDraft, ProfilesView } from "./credentials";
-import { vaultStatus, type VaultStatus } from "./vault";
+import { onVaultChanged, vaultStatus, type VaultStatus } from "./vault";
 
 export const profiles = $state({
   view: {
     profiles: [],
     missing: [],
     secrets: [],
+    proxy_logins: [],
     needs_vault: false,
+    no_keychain: null,
   } as ProfilesView,
   /** Why the profiles could not be read, if they could not. */
   error: null as string | null,
@@ -50,9 +52,13 @@ export async function refreshProfiles() {
 let following: Promise<unknown> | null = null;
 
 /** Asks for the profiles again whenever the core changed one on its own,
- * as a session saving a key's passphrase in it (#121); once per window. */
+ * as a session saving a key's passphrase in it (#121), or the vault was
+ * locked or unlocked (#96); once per window. */
 export function followProfiles(): Promise<unknown> {
-  following ??= listen("profiles-changed", () => void refreshProfiles());
+  following ??= Promise.all([
+    listen("profiles-changed", () => void refreshProfiles()),
+    onVaultChanged(() => void refreshProfiles()),
+  ]);
   return following;
 }
 
@@ -76,8 +82,18 @@ export function deleteProfile(name: string) {
 }
 
 /** Resolves to an error to show, or null once saved. */
-export function saveSecret(name: string, value: string, replace: boolean) {
-  return adopt(api.saveSecret(name, value, replace));
+export function saveSecret(
+  name: string,
+  value: string,
+  replace: boolean,
+  proxyLogin = false,
+) {
+  return adopt(api.saveSecret(name, value, replace, proxyLogin));
+}
+
+/** Resolves to an error to show, or null once marked or unmarked. */
+export function markProxyLogin(name: string, proxyLogin: boolean) {
+  return adopt(api.markProxyLogin(name, proxyLogin));
 }
 
 /** Resolves to an error to show, or null once deleted. */

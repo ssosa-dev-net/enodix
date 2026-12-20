@@ -20,6 +20,7 @@
     type RunList,
     type SearchHit,
     type StoredRun,
+    stateText,
   } from "./jobs";
   import { liveJob, liveJobs } from "./jobs.svelte";
   import { runTitles } from "./jobTabs.svelte";
@@ -195,6 +196,7 @@
 
   const STATE_LABELS: Record<HostState["kind"], string> = {
     waiting: "Waiting",
+    waitingForPort: "Waiting for its port",
     connecting: "Connecting",
     running: "Running",
     done: "Done",
@@ -209,7 +211,11 @@
       if (state.kind === "running") return "Sending";
       if (state.kind === "done") return "Sent";
     }
-    return STATE_LABELS[state.kind];
+    if (entry.step.kind === "fetchFile") {
+      if (state.kind === "running") return "Fetching";
+      if (state.kind === "done") return "Fetched";
+    }
+    return stateText(state, STATE_LABELS);
   }
 
   /** What a file run did to the file a device had of that name. */
@@ -407,7 +413,9 @@
               ? "Plan the same script for the same target, as the workspace is now"
               : run.step.kind === "sendFile"
                 ? "Plan sending the same file to the same target, as the workspace is now"
-                : "Plan the same snippet on the same target, as the workspace is now"}
+                : run.step.kind === "fetchFile"
+                  ? "Plan fetching the same file from the same target, as the workspace is now"
+                  : "Plan the same snippet on the same target, as the workspace is now"}
             onclick={again}>Run again…</button
           >
           {#key run.id}
@@ -467,6 +475,21 @@
         </dl>
       {/if}
 
+      {#if run.step.kind === "fetchFile"}
+        <dl class="file" data-run-fetch={run.step.path}>
+          <dt>File</dt>
+          <dd data-run-fetch-path>{run.step.path}</dd>
+          <dt>Folder</dt>
+          <dd data-run-fetch-folder>{run.step.folder}</dd>
+          <dt>Already there</dt>
+          <dd data-run-fetch-overwrite={run.step.overwrite ? "yes" : "no"}>
+            {run.step.overwrite
+              ? "replaced"
+              : "kept: the new file gets a numbered name"}
+          </dd>
+        </dl>
+      {/if}
+
       <div class="hosts">
         {#each run.hosts as entry (entry.id)}
           {@const state = stateOf(run, entry.id)}
@@ -494,8 +517,20 @@
             {#if (live?.bytes[entry.id] ?? entry.bytes) !== undefined}
               {@const bytes = (live?.bytes[entry.id] ?? entry.bytes)!}
               <span class="backup" data-run-bytes={bytes}
-                >{sizeText(bytes)} sent</span
+                >{sizeText(bytes)}
+                {run.step.kind === "fetchFile" ? "fetched" : "sent"}</span
               >
+            {/if}
+            {#if live?.fetched[entry.id] ?? entry.fetched}
+              {@const fetched = (live?.fetched[entry.id] ?? entry.fetched)!}
+              <span class="backup" data-run-fetched={fetched.path}
+                >{fetched.path}</span
+              >
+              {#if fetched.hashes}
+                <span class="backup hash" data-run-fetched-sha256
+                  >SHA-256 {fetched.hashes.sha256}</span
+                >
+              {/if}
             {/if}
             {#if (live?.exits[entry.id] ?? entry.exit_status) !== undefined}
               <span

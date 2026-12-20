@@ -21,18 +21,14 @@ planned. What each release added is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Next
 
-- **Import from SecureCRT, PuTTY and KiTTY, and MobaXterm**
-  ([#138](https://github.com/ssosa-dev-net/enodix/issues/138),
-  [#139](https://github.com/ssosa-dev-net/enodix/issues/139),
-  [#140](https://github.com/ssosa-dev-net/enodix/issues/140)).
-- **Locking the vault** on idle, when the computer locks and on demand
-  ([#96](https://github.com/ssosa-dev-net/enodix/issues/96)).
 - **Scripting a live session from Python**
   ([#161](https://github.com/ssosa-dev-net/enodix/issues/161)): a script
   outside the app sends to, waits on and reads a tab you have already logged
   in to, once you grant it that session.
-- **An update checked end to end:** a copy of 0.6.0 updating itself to the
-  next release.
+- **An update checked end to end with the real key:** the Sandbox check
+  covers the update path with a test key
+  ([#88](https://github.com/ssosa-dev-net/enodix/issues/88)); a signed
+  release updating itself is still checked by hand at each release.
 - **An independent security review.** An internal review was done in
   November 2026 and its findings fixed; nobody outside the project has
   reviewed the code yet.
@@ -52,18 +48,19 @@ These need hardware, devices or setups the project does not have.
   (its platform definition is a handful of values you can correct in the
   app), the flash names of physical Catalyst switches, transfer speeds on real
   hardware, a jump host that asks for a typed login.
+- **The vault locking with the computer** ([#96](https://github.com/ssosa-dev-net/enodix/issues/96)).
+  The tests give the app the lock and sleep events themselves; a real
+  Windows lock screen, suspend or hibernation, and logind's signals on a
+  real Linux desktop, are not checked by a test.
 
 ## Later, undated
 
-- NetBox sync, read-only and one-way, as something beside the app rather
-  than built in.
-- Temporary TFTP, FTP and SFTP servers serving a chosen folder, for old
-  devices that can only fetch files.
+- Temporary FTP and SFTP servers serving a chosen folder, beside the TFTP
+  server, for old devices that can only fetch files that way.
 - Dragging tabs out of a window and between windows; remembering session
   windows across restarts.
 - Checking TLS certificates for ports a script reaches through a tunnel.
-- Remote port forwards (`ssh -R`), and port forwards opened without a
-  terminal, as a Files connection is.
+- Port forwards opened without a terminal, as a Files connection is.
 - Quick tools: ping, traceroute, a subnet calculator, MAC vendor lookup.
 - A topology map from LLDP and CDP neighbours.
 - **Waiting until the app is further along:**

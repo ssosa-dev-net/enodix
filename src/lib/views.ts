@@ -5,7 +5,8 @@
 // does terminals.
 //
 // Adding a view: its name in `ViewName` (`layout.ts`), an entry in `VIEWS`
-// (title, icon), and a branch in `App.svelte`'s view slot.
+// (title, icon), a loader in `viewLoaders.ts`, and a branch in `App.svelte`'s
+// view slot that renders it through `Lazy` (#81).
 
 import Archive from "@lucide/svelte/icons/archive";
 import ClipboardCheck from "@lucide/svelte/icons/clipboard-check";
@@ -25,6 +26,7 @@ import { following, unsaved } from "./hostDrafts.svelte";
 import { inventory, selectedHost } from "./inventory.svelte";
 import type { ViewName, ViewRef } from "./layout";
 import { findHost } from "./workspace";
+import { isRecorded } from "./recordedSnippets";
 import {
   addDraft,
   draftOfRun,
@@ -86,9 +88,15 @@ export const VIEWS: Record<ViewName, ViewInfo> = {
     },
     icon: SquarePen,
   } /** A snippet's editor (#10, item 8): subject the snippet's name; null
-   * is a new snippet. */,
+   * is a new snippet; `recorded:<n>` a new one with a recording's steps
+   * (#162). */,
   snippet: {
-    title: (name) => (name ? `Snippet ${name}` : "New snippet"),
+    title: (name) =>
+      isRecorded(name)
+        ? "Recorded snippet"
+        : name
+          ? `Snippet ${name}`
+          : "New snippet",
     icon: FileCode,
   },
 };

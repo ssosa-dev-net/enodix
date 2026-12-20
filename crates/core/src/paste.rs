@@ -9,9 +9,20 @@
 //! ends with its line break. In a multi-send group of several sessions any
 //! line break asks under the first one. A paste with control characters
 //! (an escape sequence, a backspace) asks on every host, shown with visible
-//! marks, and the bracketed-paste end marker is taken out of it. The text is
+//! marks, and the bracketed-paste end marker is taken out of it; but not
+//! the text of a key the user mapped, for the C0 controls they wrote in it
+//! (#375, `plan_mapped_paste`). The text is
 //! sent line by line, each line with its own line break, with an optional delay
 //! between lines for slow devices (the inherited `paste_line_delay` setting).
+//!
+//! A line that runs a command the command guard knows (`reload`, `write
+//! erase`: [`crate::guard`], #120) asks too, naming the line: on a
+//! production host always, elsewhere as the user's preference says
+//! ([`PasteRules::guard_outside_production`]). It is the same question as
+//! the paste's own, never a second one, and the plan's token is not good
+//! until it is answered (#116). Only a line sent with its line break counts:
+//! the last line of a paste without one runs nothing until the user types
+//! Enter, and typed keys are out of the guard's reach.
 //!
 //! The environment a host is marked as (production, staging, lab) also gives
 //! its sessions their tab and border colour; the interface draws them from
@@ -19,6 +30,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::guard::{CommandGuard, GuardHit};
 use crate::workspace::{EffectiveSettings, Encoding, Environment};
 
 mod gate;
@@ -96,14 +108,18 @@ pub struct PasteRules {
     pub confirm_multi_line: bool,
     /// A single line that ends with its line break asks.
     pub confirm_line_break: bool,
+    /// A line the command guard knows asks on a host that is not marked
+    /// production (#120); on production it always asks.
+    pub guard_outside_production: bool,
 }
 
 impl PasteRules {
-    /// Both questions turned off: only production hosts and control
+    /// Every question turned off: only production hosts and control
     /// characters still ask.
     pub const OFF: PasteRules = PasteRules {
         confirm_multi_line: false,
         confirm_line_break: false,
+        guard_outside_production: false,
     };
 }
 
@@ -112,6 +128,7 @@ impl Default for PasteRules {
         Self {
             confirm_multi_line: true,
             confirm_line_break: false,
+            guard_outside_production: true,
         }
     }
 }
@@ -151,25 +168,90 @@ pub struct PastePlan {
     /// code alone (`U+200B`), so an invisible, right-to-left or control
     /// character is named, never drawn or written to a terminal.
     pub unencodable_shown: String,
+    /// The lines that run a command the command guard knows (#120), sent
+    /// with their line break, each with the command it matched. When the
+    /// guard asks ([`crate::guard::asks`]) the plan is confirmed, and the
+    /// question names them.
+    pub guarded: Vec<GuardHit>,
+    /// The text is the user's own mapping of a key (#374, #375,
+    /// [`crate::keymap::MappedPaste`]): the control characters they wrote
+    /// in it do not ask by themselves, and the terminal sends its lines
+    /// without the bracketed-paste markers, as typed keys, so that a CLI
+    /// with bracketed paste on runs the line.
+    pub mapped_key: bool,
 }
 
 impl PastePlan {
     /// Whether any line ends with a line break.
     pub fn has_line_break(&self) -> bool {
-        self.lines
-            .iter()
-            .any(|line| line.ends_with('\n') || line.ends_with('\r'))
+        self.lines.iter().any(|line| ends_with_break(line))
     }
 }
 
-/// How `text` is pasted into a session with `safety`. It asks when it holds
-/// control characters; on a production host when it holds a line break;
-/// else when it has more than one line (`confirm_multi_line`) or a line
-/// break (`confirm_line_break`). A line with no line break goes in at once:
-/// it runs nothing.
+/// How `text` is pasted into a session with `safety`, guarded by what
+/// every host guards ([`CommandGuard::everywhere`]): see
+/// [`plan_guarded_paste`].
 pub fn plan_paste(text: &str, safety: &PasteSafety, rules: PasteRules) -> PastePlan {
+    plan_guarded_paste(text, safety, rules, &CommandGuard::everywhere())
+}
+
+/// How `text` is pasted into a session with `safety` and `guard`. It asks
+/// when it holds control characters; on a production host when it holds a
+/// line break; else when it has more than one line (`confirm_multi_line`)
+/// or a line break (`confirm_line_break`); and when a line sent with its
+/// line break runs a guarded command, on production always, elsewhere
+/// under `guard_outside_production`. A line with no line break goes in at
+/// once: it runs nothing.
+pub fn plan_guarded_paste(
+    text: &str,
+    safety: &PasteSafety,
+    rules: PasteRules,
+    guard: &CommandGuard,
+) -> PastePlan {
+    plan_text(text, safety, rules, guard, false)
+}
+
+/// How the text of a key the user mapped (#375) is pasted: as
+/// [`plan_guarded_paste`], but a control character the user wrote in the
+/// mapping (C0, such as `^U` or Escape, and DEL) does not ask by itself
+/// outside production, as the user wrote them as they wrote its Enter.
+/// Keypad Enter (`ESC O M`) is a line break like any ([`ENTER`]). Every other
+/// question stands: production, the line-break and multi-line preferences, the
+/// command guard (which reads each line as the device would run it, a
+/// `^U` before `reload` included: [`CommandGuard::check`]), characters
+/// that cannot be seen or reorder text (zero-width, bidirectional, C1),
+/// and a bracketed-paste end marker taken out.
+pub(crate) fn plan_mapped_paste(
+    text: &str,
+    safety: &PasteSafety,
+    rules: PasteRules,
+    guard: &CommandGuard,
+) -> PastePlan {
+    plan_text(text, safety, rules, guard, true)
+}
+
+fn plan_text(
+    text: &str,
+    safety: &PasteSafety,
+    rules: PasteRules,
+    guard: &CommandGuard,
+    mapped_key: bool,
+) -> PastePlan {
     let (clean, marker_removed) = without_paste_end(text);
     let controls = has_controls(text) || has_lone_return(&clean);
+    // What asks of the controls: for a mapped key only what the user could
+    // not have meant to write in it (or a lone CR, which `as_pasted` never
+    // leaves), and a marker taken out of it. Never on production: a C0 key
+    // can run a line there (`^Z` in IOS configuration mode, `^O` in
+    // readline), so every control asks as in any paste (#375 review).
+    let controls_ask = if mapped_key && !safety.always_confirms() {
+        text.chars()
+            .any(|c| is_control(c) && !written_in_a_mapping(c))
+            || has_lone_return(&clean)
+            || marker_removed
+    } else {
+        controls
+    };
     let mut plan = PastePlan {
         lines: paste_lines(&clean),
         confirm: false,
@@ -180,13 +262,63 @@ pub fn plan_paste(text: &str, safety: &PasteSafety, rules: PasteRules) -> PasteP
         marker_removed,
         unencodable: safety.encoding.unencodable(&clean),
         unencodable_shown: String::new(),
+        guarded: Vec::new(),
+        mapped_key,
     };
     plan.unencodable_shown = shown_characters(&plan.unencodable);
+    // Each line as the guard reads it: without its Enter (keypad Enter
+    // would otherwise be read as text). A line sent with its Enter counts;
+    // so does one with a control character in it, which may run it
+    // without one (`^O` in readline, `^Z` in IOS configuration mode).
+    plan.guarded = guard
+        .check(plan.lines.iter().map(|line| without_enter(line)))
+        .into_iter()
+        .filter(|hit| {
+            let line = &plan.lines[hit.number - 1];
+            ends_with_break(line) || line.chars().any(is_control)
+        })
+        .collect();
     let line_break = plan.has_line_break();
-    plan.confirm = controls
+    plan.confirm = controls_ask
         || (line_break && (safety.always_confirms() || rules.confirm_line_break))
-        || (plan.lines.len() > 1 && rules.confirm_multi_line);
+        || (plan.lines.len() > 1 && rules.confirm_multi_line)
+        || crate::guard::asks(
+            &plan.guarded,
+            safety.environment,
+            rules.guard_outside_production,
+        );
     plan
+}
+
+/// A control character a user writes in a mapping with its escapes
+/// (`^U`, `\e`, `\x7f`): C0 and DEL. Never one that cannot be seen or
+/// that reorders text (zero-width, bidirectional, C1), which can come
+/// into the field unseen.
+fn written_in_a_mapping(character: char) -> bool {
+    matches!(character, '\u{0}'..='\u{1f}' | '\u{7f}')
+}
+
+/// What a device takes as Enter (#375): CR LF, keypad Enter in application
+/// mode (`ESC O M`), CR and LF, longest first. The one definition the
+/// keymap ([`crate::keymap::typed_chunks`]), typing ([`is_typing`]) and a
+/// paste's lines ([`paste_lines`]) share.
+pub const ENTER: &[&str] = &["\r\n", "\x1bOM", "\r", "\n"];
+
+/// The Enter `text` begins with, if it begins with one.
+pub(crate) fn enter_at(text: &str) -> Option<&'static str> {
+    ENTER.iter().copied().find(|enter| text.starts_with(enter))
+}
+
+fn ends_with_break(line: &str) -> bool {
+    ENTER.iter().any(|enter| line.ends_with(enter))
+}
+
+/// `line` without the Enter it ends with.
+fn without_enter(line: &str) -> &str {
+    ENTER
+        .iter()
+        .find_map(|enter| line.strip_suffix(enter))
+        .unwrap_or(line)
 }
 
 /// Characters the user cannot see, or that change what they see, which is
@@ -194,7 +326,7 @@ pub fn plan_paste(text: &str, safety: &PasteSafety, rules: PasteRules) -> PasteP
 /// but tab and the line breaks, DEL, C1 (the 8-bit CSI among them), and the
 /// invisible format characters: zero-width ones, the byte order mark and the
 /// bidirectional controls that reorder text on screen ("Trojan Source").
-fn is_control(character: char) -> bool {
+pub(crate) fn is_control(character: char) -> bool {
     (character.is_control() && !matches!(character, '\t' | '\n' | '\r'))
         || matches!(
             character,
@@ -208,7 +340,40 @@ fn is_control(character: char) -> bool {
 }
 
 fn has_controls(text: &str) -> bool {
-    text.chars().any(is_control)
+    !control_characters(text, false).is_empty()
+}
+
+/// The characters of `text` a paste asks about ([`is_control`]), and a tab
+/// too when `tab` says (a snippet's steps refuse one, #342: it completes a
+/// word), each once, in the order they appear. A paste and a snippet's
+/// steps share this rule.
+pub(crate) fn control_characters(text: &str, tab: bool) -> String {
+    let mut found = String::new();
+    for character in text.chars() {
+        if (is_control(character) || (tab && character == '\t')) && !found.contains(character) {
+            found.push(character);
+        }
+    }
+    found
+}
+
+/// `characters` (from [`control_characters`]) named for a message, never
+/// drawn: a C0 control or DEL as its mark and code (`^U (U+0015)`,
+/// `^? (U+007F)`), any other by its code alone (`U+200B`), separated by
+/// spaces.
+pub(crate) fn named_controls(characters: &str) -> String {
+    characters
+        .chars()
+        .map(|c| match c as u32 {
+            code @ 0..=0x1f => format!(
+                "^{} (U+{code:04X})",
+                char::from_u32(code + 64).unwrap_or('?')
+            ),
+            0x7f => "^? (U+007F)".to_string(),
+            code => format!("U+{code:04X}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Whether `text` has a carriage return that is not followed by a line
@@ -286,22 +451,19 @@ pub fn confirms_steps(safety: &PasteSafety, confirm_multi_line: bool) -> bool {
     confirm_multi_line || safety.always_confirms()
 }
 
-/// `text` split after each line break (`\r\n`, `\n` or a lone `\r`),
-/// keeping the breaks; text after the last break is a line of its own.
+/// `text` split after each Enter ([`ENTER`]: `\r\n`, keypad Enter
+/// `ESC O M`, `\n` or a lone `\r`), keeping the breaks; text after the last
+/// break is a line of its own.
 pub fn paste_lines(text: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut start = 0;
-    let bytes = text.as_bytes();
     let mut index = 0;
-    while index < bytes.len() {
-        let end = match bytes[index] {
-            b'\r' if bytes.get(index + 1) == Some(&b'\n') => index + 2,
-            b'\r' | b'\n' => index + 1,
-            _ => {
-                index += 1;
-                continue;
-            }
+    while index < text.len() {
+        let Some(enter) = enter_at(&text[index..]) else {
+            index += text[index..].chars().next().map_or(1, char::len_utf8);
+            continue;
         };
+        let end = index + enter.len();
         lines.push(text[start..end].to_string());
         start = end;
         index = end;
@@ -341,11 +503,37 @@ pub struct GroupPastePlan {
 
 /// How a paste goes out to the group's `members`, each the text it is to
 /// receive (the same for a paste; a snippet is filled per member) and its
-/// safety. See [`plan_paste`] for each member's own rules.
+/// safety, each guarded by what every host guards. See
+/// [`plan_guarded_group_paste`].
 pub fn plan_group_paste(members: &[(&str, PasteSafety)], rules: PasteRules) -> GroupPastePlan {
+    let everywhere = CommandGuard::everywhere();
+    let members: Vec<(&str, PasteSafety, &CommandGuard)> = members
+        .iter()
+        .map(|(text, safety)| (*text, *safety, &everywhere))
+        .collect();
+    plan_guarded_group_paste(&members, rules)
+}
+
+/// How a paste goes out to the group's `members`, each the text it is to
+/// receive, its safety and its command guard. See [`plan_guarded_paste`]
+/// for each member's own rules: the group asks once if any member would.
+pub fn plan_guarded_group_paste(
+    members: &[(&str, PasteSafety, &CommandGuard)],
+    rules: PasteRules,
+) -> GroupPastePlan {
+    plan_group_text(members, rules, false)
+}
+
+/// [`plan_guarded_group_paste`] for the text of a key the user mapped, each
+/// member's plan as `plan_mapped_paste` makes it.
+fn plan_group_text(
+    members: &[(&str, PasteSafety, &CommandGuard)],
+    rules: PasteRules,
+    mapped_key: bool,
+) -> GroupPastePlan {
     let plans: Vec<PastePlan> = members
         .iter()
-        .map(|(text, safety)| plan_paste(text, safety, rules))
+        .map(|(text, safety, guard)| plan_text(text, safety, rules, guard, mapped_key))
         .collect();
     // Several sessions at once: a line break anywhere runs on all of them,
     // and most imported hosts are not marked, so it asks under the
@@ -356,7 +544,7 @@ pub fn plan_group_paste(members: &[(&str, PasteSafety)], rules: PasteRules) -> G
             || (several && rules.confirm_multi_line && plans.iter().any(PastePlan::has_line_break)),
         environment: members
             .iter()
-            .filter_map(|(_, safety)| safety.environment)
+            .filter_map(|(_, safety, _)| safety.environment)
             .max_by_key(|&environment| strictness(environment)),
         members: plans,
     }

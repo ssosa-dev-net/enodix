@@ -21,6 +21,7 @@ import {
   type JobTarget,
   type GitOutcome,
   type SaveOutcome,
+  type FetchedFile,
   type SentFile,
   type ShownPlan,
 } from "./jobs";
@@ -40,6 +41,9 @@ export interface LiveJob {
   outputs: Record<string, string>;
   /** What a config backup kept, per host. */
   backups: Record<string, SaveOutcome>;
+  /** Why a backup did not delete all its host's retention asks (#357),
+   * per host; live only. */
+  retention?: Record<string, string>;
   /** What writing a backup run to the git store did, when one is named. */
   gitStore: GitOutcome | null;
   /** A script's exit status, once it ended with one. */
@@ -48,6 +52,8 @@ export interface LiveJob {
   progress: Record<string, [number, number | null]>;
   /** A file job's bytes sent per host, once its file went through. */
   bytes: Record<string, number>;
+  /** A fetch job's file per host, once it was fetched. */
+  fetched: Record<string, FetchedFile>;
   /** A file job's file, once it ended (with its hashes). */
   file: SentFile | null;
   finished: boolean;
@@ -100,13 +106,17 @@ export function liveJob(run: string): LiveJob | undefined {
   );
 }
 
-function apply(job: LiveJob, event: JobEvent) {
+/** Takes a running job's `event` into `job` (exported for its tests). */
+export function apply(job: LiveJob, event: JobEvent) {
   if (event.kind === "state") {
     job.states[event.host] = event.state;
   } else if (event.kind === "output") {
     job.outputs[event.host] = (job.outputs[event.host] ?? "") + event.text;
   } else if (event.kind === "backup") {
     job.backups[event.host] = event.outcome;
+    if (event.retention) {
+      job.retention = { ...job.retention, [event.host]: event.retention };
+    }
     noteBackup();
   } else if (event.kind === "gitStore") {
     job.gitStore = event.outcome;
@@ -119,6 +129,7 @@ function apply(job: LiveJob, event: JobEvent) {
       if (host.backup) job.backups[host.id] = host.backup;
       if (host.exit_status !== null) job.exits[host.id] = host.exit_status;
       if (host.bytes !== null) job.bytes[host.id] = host.bytes;
+      if (host.fetched) job.fetched[host.id] = host.fetched;
     }
     job.file = event.file ?? null;
     job.finished = true;
@@ -196,6 +207,7 @@ export async function launchJob(
   target: JobTarget,
   label: string,
   parallel: number,
+  confirmedGuarded = false,
 ): Promise<LiveJob> {
   void startLiveJobs();
   const begun = await startJob(
@@ -204,6 +216,7 @@ export async function launchJob(
     parallel,
     label,
     plan.digest,
+    confirmedGuarded,
   );
   // Its announcement can come after the answer.
   let job = liveJobs.jobs.find((entry) => entry.id === begun.id);
@@ -222,6 +235,7 @@ export async function launchJob(
       exits: {},
       progress: {},
       bytes: {},
+      fetched: {},
       file: null,
       finished: false,
       events: 0,

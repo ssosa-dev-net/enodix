@@ -3,6 +3,7 @@
   import LockOpen from "@lucide/svelte/icons/lock-open";
   import KeyRound from "@lucide/svelte/icons/key-round";
   import GroupStatus from "./GroupStatus.svelte";
+  import TftpStatusItem from "./TftpStatusItem.svelte";
   import type { LayoutEdit } from "./layout";
   import type { VaultStatus } from "./vault";
 
@@ -15,9 +16,24 @@
      * shows while the group has members, in every window. */
     layout?: { groupSize: number; groupRevision: number } | null;
     onedit?: (edit: LayoutEdit) => void;
+    /** Locks the unlocked vault (#96); without it the item only shows. */
+    onlock?: () => void;
+    /** Asks for the master password of the locked vault (#96). */
+    onunlock?: () => void;
+    /** Opens the TFTP panel (#137); without it the server's item only
+     * shows (with its Stop button). */
+    ontftp?: () => void;
   }
 
-  let { vault, session, layout = null, onedit }: Props = $props();
+  let {
+    vault,
+    session,
+    layout = null,
+    onedit,
+    onlock,
+    onunlock,
+    ontftp,
+  }: Props = $props();
 
   const VAULT_TEXT: Record<VaultStatus, string> = {
     off: "Vault off",
@@ -29,7 +45,7 @@
   const VAULT_TITLE: Record<VaultStatus, string> = {
     off: "The vault is off (Preferences turns it on)",
     locked: "The vault is locked",
-    unlocked: "Credentials are kept in the vault, unlocked for this run",
+    unlocked: "Credentials are kept in the vault, unlocked",
     missing:
       "The vault was on, but its file is gone: saved logins wait until it is back or the vault is turned off",
   };
@@ -47,6 +63,23 @@
       {/if}
       {VAULT_TEXT[vault]}
     </span>
+    {#if vault === "unlocked" && onlock}
+      <button
+        type="button"
+        class="action"
+        data-vault-lock
+        title="Lock the vault: stored logins wait for the master password; open sessions stay connected"
+        onclick={onlock}>Lock</button
+      >
+    {:else if vault === "locked" && onunlock}
+      <button
+        type="button"
+        class="action"
+        data-vault-unlock
+        title="Type the master password to unlock the vault"
+        onclick={onunlock}>Unlock</button
+      >
+    {/if}
   {/if}
   {#if layout && onedit}
     <GroupStatus
@@ -55,6 +88,7 @@
       {onedit}
     />
   {/if}
+  <TftpStatusItem onopen={ontftp} />
   <span class="spacer"></span>
   {#if session}
     <span class="item name" data-status-session>{session.name}</span>
@@ -89,6 +123,12 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
+  }
+
+  .action {
+    height: 18px;
+    padding: 0 var(--space-2);
+    font-size: var(--text-2xs);
   }
 
   .name {

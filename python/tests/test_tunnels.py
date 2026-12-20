@@ -16,7 +16,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from typing import List
+from typing import Any, List
 
 import paramiko
 from nornir import InitNornir
@@ -514,6 +514,178 @@ class TunnelPorts(JumpHostsTest):
                 driver.close()
                 said = str(failed.exception)
                 self.assertEqual("public key does not match" in said, not accepted, said)
+
+
+class Socks5:
+    """A SOCKS5 proxy (no login) on ``127.0.0.1``: resolves ``names`` (a
+    name to the port it reaches on ``127.0.0.1``) and keeps the targets it
+    was asked for."""
+
+    def __init__(self, names: dict) -> None:
+        self.names = names
+        self.asked: List[str] = []
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.closed = False
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def close(self) -> None:
+        self.closed = True
+        self.listener.close()
+
+    def _serve(self) -> None:
+        while not self.closed:
+            try:
+                client, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._one, args=(client,), daemon=True).start()
+
+    def _one(self, client: socket.socket) -> None:
+        def exactly(count: int) -> bytes:
+            data = b""
+            while len(data) < count:
+                more = client.recv(count - len(data))
+                if not more:
+                    raise OSError("closed")
+                data += more
+            return data
+
+        try:
+            _, methods = exactly(2)
+            exactly(methods)
+            client.sendall(bytes([5, 0]))
+            _, _, _, kind = exactly(4)
+            if kind == 3:
+                name = exactly(exactly(1)[0]).decode()
+            elif kind == 1:
+                name = socket.inet_ntoa(exactly(4))
+            else:
+                raise OSError("unsupported")
+            port = int.from_bytes(exactly(2), "big")
+            self.asked.append(f"{name}:{port}")
+            target = self.names.get(name)
+            if target is None:
+                client.sendall(bytes([5, 4, 0, 1, 0, 0, 0, 0, 0, 0]))
+                return
+            device = socket.create_connection(("127.0.0.1", target))
+            client.sendall(bytes([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]))
+        except OSError:
+            client.close()
+            return
+
+        def pipe(source: socket.socket, sink: socket.socket) -> None:
+            try:
+                while True:
+                    data = source.recv(65536)
+                    if not data:
+                        break
+                    sink.sendall(data)
+            except OSError:
+                pass
+            for end in (source, sink):
+                try:
+                    end.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        threading.Thread(target=pipe, args=(client, device), daemon=True).start()
+        threading.Thread(target=pipe, args=(device, client), daemon=True).start()
+
+
+class ProxyTunnels(JumpHostsTest):
+    """A host reached through a proxy and no jump host (#127): scripts go
+    through the tunnel, which goes through the proxy, never directly. The
+    device's name resolves only at the proxy."""
+
+    NAME = "r9.proxy.test"
+
+    def setUp(self) -> None:
+        super().setUp()
+        device = self.server.device_port
+        self.proxy = Socks5({self.NAME: device})
+        self.addCleanup(self.proxy.close)
+        self.workspace.write(
+            "proxied/r9.yaml",
+            f"address: {self.NAME}\nport: {device}\nplatform: cisco_ios\n"
+            f"proxy: socks5://127.0.0.1:{self.proxy.port}\ncredential_profile: lab\n",
+        )
+        self.workspace.write(
+            "proxied/t9.yaml",
+            f"address: {self.NAME}\nprotocol: telnet\nproxy: socks5://127.0.0.1:{self.proxy.port}\n",
+        )
+        self.trust(f"[{self.NAME}]:{device} {self.server.device_key}")
+
+    def test_the_export_names_the_proxy_and_a_task_goes_through_it(self) -> None:
+        exported = {host["id"]: host for host in enodix.inventory(self.workspace.root)["hosts"]}
+        r9 = exported["proxied/r9.yaml"]
+        self.assertEqual(r9["proxy"], f"socks5://127.0.0.1:{self.proxy.port}")
+        self.assertEqual(r9["jump_hosts"], [])
+        self.assertIsNone(exported["devices/r-pass.yaml"]["proxy"])
+        # Never its own address: there are no tunnels.
+        with self.assertRaises(enodix.Unreachable) as none:
+            enodix.endpoint(r9, self.server.device_port)
+        self.assertIn("or a proxy", str(none.exception))
+
+        nr = self.nornir(["proxied/r9.yaml"])
+        host = nr.inventory.hosts["proxied/r9.yaml"]
+        self.assertEqual(host.hostname, "127.0.0.1")
+        self.assertNotEqual(host.port, self.server.device_port)
+        self.assertTrue(host["enodix"]["behind_jump_host"])
+        self.assertIsNone(host["enodix"]["tunnel_error"])
+        result = nr.run(task=netmiko_send_command, command_string="show hostname")["proxied/r9.yaml"]
+        self.assertFalse(result.failed, result[0].exception)
+        self.assertIn(DEVICE_HOSTNAME, result[0].result)
+        self.assertIn(f"{self.NAME}:{self.server.device_port}", self.proxy.asked)
+
+    def test_a_telnet_host_behind_a_proxy_is_never_reached_directly(self) -> None:
+        loader = EnodixInventory(
+            str(self.workspace.root), hosts=["proxied/t9.yaml", "proxied/r9.yaml"], credentials=False, tunnels=True
+        )
+        inventory = loader.load()
+        if loader.opened is not None:
+            self.addCleanup(loader.opened.close)
+        error = self.cut_off(inventory.hosts["proxied/t9.yaml"])
+        self.assertIn("through a proxy, and only SSH is tunnelled", error)
+        exported = {host["id"]: host for host in enodix.inventory(self.workspace.root)["hosts"]}
+        with self.assertRaises(enodix.Unreachable) as refused:
+            enodix.endpoint(exported["proxied/t9.yaml"], 23)
+        self.assertIn("through a proxy, and only SSH is tunnelled", str(refused.exception))
+
+    def cut_off(self, host: Any) -> str:
+        """Checks that the proxied ``host`` is never connected to directly
+        (no address, no port, no login) and returns why it has no tunnel."""
+        data = host["enodix"]
+        self.assertTrue(data["behind_jump_host"])
+        self.assertIsNone(data["tunnel"])
+        self.assertIsNone(host.hostname)
+        self.assertIsNone(host.port)
+        self.assertIsNone(host.username)
+        self.assertIsNone(host.password)
+        self.assertEqual(dict(host.connection_options), {})
+        self.assertIsNotNone(data["tunnel_error"])
+        return data["tunnel_error"]
+
+    def test_a_proxied_host_whose_tunnel_failed_is_never_reached_directly(self) -> None:
+        # The app no longer trusts the device's key: the tunnel is refused.
+        known = self.workspace.data / "known_hosts"
+        lines = known.read_text(encoding="utf-8").splitlines()
+        known.write_text("".join(f"{line}\n" for line in lines if self.NAME not in line), encoding="utf-8")
+        nr = self.nornir(["proxied/r9.yaml"])
+        host = nr.inventory.hosts["proxied/r9.yaml"]
+        self.assertIn("connect to it once in the app", self.cut_off(host))
+        result = nr.run(task=netmiko_send_command, command_string="show hostname")["proxied/r9.yaml"]
+        self.assertTrue(result.failed)
+        self.assertEqual(self.proxy.asked, [])
+        warning = self.records.wait_for("could not be tunnelled")
+        self.assertIn("proxied/r9.yaml", warning)
+        self.assertNotIn("proxied/r9.yaml", "\n".join(line for line in self.records.lines if "were given NO login" in line))
+
+    def test_with_tunnels_off_a_proxied_host_is_never_reached_directly(self) -> None:
+        inventory = EnodixInventory(str(self.workspace.root), hosts=["proxied/r9.yaml"], tunnels=False).load()
+        host = inventory.hosts["proxied/r9.yaml"]
+        self.assertIn("tunnels off", self.cut_off(host))
+        self.assertIn("through a proxy and not tunnelled", host["enodix"]["login_withheld"])
 
 
 if __name__ == "__main__":

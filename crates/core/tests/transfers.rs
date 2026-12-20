@@ -233,6 +233,8 @@ async fn transfers_for_one_host_run_one_after_the_other_in_order() {
     let bytes = content(8 * MIB);
     let path = local_file(&local, "image.bin", &bytes);
     let transfers = engine(&server).await;
+    // These tests are about one transfer after another (#167).
+    transfers.set_parallel(HOST, 1);
     server.sftp_quirks().hold_from(MIB as u64);
 
     let (first, mut first_watch) = transfers.add(HOST, Transfer::upload(&path, "/a.bin"));
@@ -602,6 +604,8 @@ async fn a_cut_connection_fails_the_running_transfer_at_once_and_the_rest_wait()
     let local = TempDir::new().unwrap();
     let path = local_file(&local, "image.bin", &content(8 * MIB));
     let transfers = engine(&server).await;
+    // These tests are about one transfer after another (#167).
+    transfers.set_parallel(HOST, 1);
     server.sftp_quirks().hold_from(MIB as u64);
 
     let (_, mut first) = transfers.add(HOST, Transfer::upload(&path, "/a.bin"));
@@ -713,6 +717,8 @@ async fn closing_a_host_cancels_its_running_and_waiting_transfers() {
     let local = TempDir::new().unwrap();
     let path = local_file(&local, "image.bin", &content(8 * MIB));
     let transfers = engine(&server).await;
+    // These tests are about one transfer after another (#167).
+    transfers.set_parallel(HOST, 1);
     server.sftp_quirks().hold_from(MIB as u64);
 
     let (_, mut first) = transfers.add(HOST, Transfer::upload(&path, "/a.bin"));
@@ -1631,7 +1637,7 @@ async fn a_download_cut_by_the_link_goes_on_after_the_host_is_linked_again() {
 }
 
 #[tokio::test]
-async fn a_part_that_is_not_the_file_is_refused_and_removed() {
+async fn a_part_that_is_not_the_file_starts_over_and_says_why() {
     let (server, remote) = sftp_server().await;
     let local = TempDir::new().unwrap();
     let bytes = content(8 * MIB);
@@ -1655,30 +1661,23 @@ async fn a_part_that_is_not_the_file_is_refused_and_removed() {
     held[last] ^= 0xff;
     fs::write(&part, &held).unwrap();
 
-    let Err(ResumeError::Check(TransferError::ResumeRefused(why))) =
-        transfers.check_resume(id).await
-    else {
-        panic!("the check should refuse")
-    };
+    // #359: the offer is to send the whole file again, with why.
+    let offer = transfers.check_resume(id).await.unwrap();
+    assert_eq!(offer.bytes, 0);
+    assert_eq!(offer.total, bytes.len() as u64);
+    let why = offer.starts_over.expect("it starts over");
     assert!(why.contains("are not the local file"), "{why}");
     let (_, watch) = transfers.resume(id).unwrap();
-    let Outcome::Failed { error, partial } = outcome(watch).await else {
-        panic!("not failed")
-    };
-    assert!(
-        matches!(error, TransferError::ResumeRefused(_)),
-        "{error:?}"
-    );
-    assert!(error
-        .to_string()
-        .starts_with("the partial file cannot be continued: "));
-    assert_eq!(partial, Partial::RemovedFromDevice);
+    let finished = done(outcome(watch).await);
+    let restarted = finished.restarted.expect("it says it started over");
+    assert!(restarted.contains("are not the local file"), "{restarted}");
+    assert_eq!(finished.hashes, Some(hashes_of(&bytes)));
+    assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), bytes);
     assert_eq!(leftovers(&remote), 0);
-    assert!(!exists(&remote, "image.bin"));
 }
 
 #[tokio::test]
-async fn a_part_longer_than_the_local_file_is_refused() {
+async fn a_part_longer_than_the_local_file_starts_over() {
     let (server, _remote) = sftp_server().await;
     let local = TempDir::new().unwrap();
     let path = local_file(&local, "image.bin", &content(8 * MIB));
@@ -1695,12 +1694,105 @@ async fn a_part_longer_than_the_local_file_is_refused() {
 
     // The local file was replaced by a shorter one.
     fs::write(&path, content(100)).unwrap();
-    let Err(ResumeError::Check(TransferError::ResumeRefused(why))) =
-        transfers.check_resume(id).await
-    else {
-        panic!("the check should refuse")
+    let offer = transfers.check_resume(id).await.unwrap();
+    assert_eq!((offer.bytes, offer.total), (0, 100));
+    let why = offer.starts_over.expect("it starts over");
+    assert!(
+        why.contains("the local file") && why.contains("changed"),
+        "{why}"
+    );
+}
+
+/// Sets the modification time of `path` to `seconds` after 1970.
+fn set_time(path: &Path, seconds: u64) {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+        .unwrap();
+}
+
+/// #359: a local file rewritten near its start since the part was made
+/// (the same size, the same bytes where the part ends) is not spliced: the
+/// part records the file's size and time, and the resume starts over.
+#[tokio::test]
+async fn an_upload_whose_local_file_changed_only_at_its_start_starts_over() {
+    let (server, remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let bytes = content(8 * MIB);
+    let path = local_file(&local, "image.bin", &bytes);
+    set_time(&path, 1_700_000_000);
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) =
+        transfers.add(HOST, Transfer::upload(&path, "/image.bin").keep_part(true));
+    moving(&mut watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    transfers.cancel(id);
+    server.sftp_quirks().release();
+    outcome(watch).await;
+
+    let mut rewritten = bytes.clone();
+    rewritten[..16].copy_from_slice(b"a new first line");
+    fs::write(&path, &rewritten).unwrap();
+    set_time(&path, 1_700_000_100);
+    let offer = transfers.check_resume(id).await.unwrap();
+    assert_eq!(offer.bytes, 0);
+    assert!(offer.starts_over.is_some(), "{offer:?}");
+
+    let (_, watch) = transfers.resume(id).unwrap();
+    let finished = done(outcome(watch).await);
+    assert!(finished.restarted.is_some());
+    assert_eq!(
+        fs::read(remote.path().join("image.bin")).unwrap(),
+        rewritten
+    );
+}
+
+/// #359: the device's file replaced meanwhile by one that shares the bytes
+/// at the part's end (a configuration rewritten near its start) is not
+/// spliced: old head, new tail. The resume starts over and says why.
+#[tokio::test]
+async fn a_download_whose_device_file_changed_only_at_its_start_starts_over() {
+    let (server, remote) = sftp_server().await;
+    let bytes = content(8 * MIB);
+    let on_device = remote.path().join("image.bin");
+    fs::write(&on_device, &bytes).unwrap();
+    set_time(&on_device, 1_700_000_000);
+    let local = TempDir::new().unwrap();
+    let target = local.path().join("image.bin");
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) = transfers.add(
+        HOST,
+        Transfer::download("/image.bin", &target).keep_part(true),
+    );
+    moving(&mut watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    transfers.cancel(id);
+    let Outcome::Cancelled { partial } = outcome(watch).await else {
+        panic!("not cancelled")
     };
-    assert!(why.contains("the local file changed"), "{why}");
+    kept(&partial);
+    server.sftp_quirks().release();
+
+    let mut rewritten = bytes.clone();
+    rewritten[..16].copy_from_slice(b"a new first line");
+    fs::write(&on_device, &rewritten).unwrap();
+    set_time(&on_device, 1_700_000_100);
+    let offer = transfers.check_resume(id).await.unwrap();
+    assert_eq!(offer.bytes, 0);
+    let why = offer.starts_over.expect("it starts over");
+    assert!(why.contains("changed"), "{why}");
+
+    let (_, watch) = transfers.resume(id).unwrap();
+    let finished = done(outcome(watch).await);
+    assert!(finished.restarted.is_some());
+    assert_eq!(fs::read(&target).unwrap(), rewritten);
+    assert!(!local.path().join(".image.bin.part").exists());
 }
 
 #[tokio::test]

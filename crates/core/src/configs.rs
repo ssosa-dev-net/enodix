@@ -42,8 +42,8 @@ use crate::workspace::{Host, HostId, Workspace};
 
 mod git;
 mod mask;
-pub use git::{GitOutcome, GIT_FILE_EXTENSION};
-pub use mask::{mask_secrets, MASK};
+pub use git::{GitOutcome, MayHoldSecret, RefusedFile, GIT_FILE_EXTENSION};
+pub use mask::{mask_config, mask_secrets, MaskRules, Masked, MASK};
 
 /// The extension of a version's file.
 pub const VERSION_EXTENSION: &str = "txt";
@@ -93,6 +93,70 @@ impl Retention {
     /// Whether it keeps everything.
     pub fn keeps_everything(&self) -> bool {
         self.keep_versions.is_none() && self.keep_days.is_none()
+    }
+}
+
+/// What [`ConfigStore::prune`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pruned {
+    /// The versions removed, newest first.
+    pub removed: Vec<String>,
+    /// Why deleting by age removed nothing this time, if it was held.
+    pub held: Option<PruneHeld>,
+}
+
+/// Why [`ConfigStore::prune`] held deleting by age (#357): it would have
+/// removed too much at once for a pass to be trusted. Nothing was removed
+/// for its age; what the number of versions removes still goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PruneHeld {
+    /// The newest version is older than the days kept (a clock ahead, or a
+    /// configuration unchanged that long): every older version would go.
+    #[serde(rename_all = "camelCase")]
+    NewestTooOld {
+        newest_days: i64,
+        keep_days: u32,
+        would_remove: usize,
+    },
+    /// The pass would remove more than half of the host's versions.
+    #[serde(rename_all = "camelCase")]
+    TooMany {
+        would_remove: usize,
+        versions: usize,
+        keep_days: u32,
+    },
+}
+
+impl PruneHeld {
+    /// Why, in the user's words.
+    pub fn explanation(&self) -> String {
+        let versions = |n: usize| {
+            if n == 1 {
+                "1 version".to_string()
+            } else {
+                format!("{n} versions")
+            }
+        };
+        match self {
+            Self::NewestTooOld {
+                newest_days,
+                keep_days,
+                would_remove,
+            } => format!(
+                "Nothing deleted by age: the newest version is {newest_days} days old, more than the {keep_days} days kept, so the clock may be ahead; deleting by age would remove {}.",
+                versions(*would_remove)
+            ),
+            Self::TooMany {
+                would_remove,
+                versions: all,
+                keep_days,
+            } => format!(
+                "Nothing deleted by age: keeping {keep_days} days would remove {} of {all} at once, more than half; the clock may be wrong.",
+                versions(*would_remove)
+            ),
+        }
     }
 }
 
@@ -446,7 +510,7 @@ impl ConfigStore {
             });
             return;
         }
-        if let Err(error) = fs::create_dir_all(&own) {
+        if let Err(error) = crate::private::make_folders(&own) {
             claimed.left.push((
                 host.id.clone(),
                 format!(
@@ -527,26 +591,27 @@ impl ConfigStore {
             if significant(&kept, ignored.as_ref()) == significant(text, ignored.as_ref()) {
                 // Only a note for the backups view: failing to write it
                 // does not fail the backup.
-                let _ = fs::write(folder.join(UNCHANGED_NOTE), stamp_of(now));
+                let _ = crate::private::write(&folder.join(UNCHANGED_NOTE), stamp_of(now));
                 return Ok(SaveOutcome::Unchanged { version: latest });
             }
         }
-        fs::create_dir_all(&folder).map_err(io_error(&folder))?;
+        crate::private::make_folders(&folder).map_err(io_error(&folder))?;
         let stamp = stamp_of(now);
-        let version = (1..)
-            .map(|n| match n {
-                1 => stamp.clone(),
-                n => format!("{stamp}_{n}"),
-            })
-            .find(|name| !version_path(&folder, name).exists())
-            .expect("an unused name is found");
-        let path = version_path(&folder, &version);
-        // Written whole, then named, so that a version is never read half
-        // written.
-        let temporary = folder.join(format!(".{version}.{VERSION_EXTENSION}.tmp"));
-        fs::write(&temporary, text)
-            .and_then(|()| fs::rename(&temporary, &path))
-            .map_err(io_error(&path))?;
+        // Written whole under a name of its own (another process, such as
+        // the headless binary, may save the same host now: #159), then
+        // given the first version name nobody has, claimed so that it is
+        // never taken twice: a version is never read half written, and two
+        // saves in the same second never overwrite one another.
+        let temporary = folder.join(format!(
+            ".{stamp}.{}.{}.{VERSION_EXTENSION}.tmp",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // Only the user can read a device's configuration (#97).
+        crate::private::write(&temporary, text).map_err(io_error(&temporary))?;
+        let claimed = claim_version(&folder, &stamp, &temporary);
+        let _ = fs::remove_file(&temporary);
+        let version = claimed?;
         match fs::remove_file(folder.join(UNCHANGED_NOTE)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
                 return Err(io_error(&folder.join(UNCHANGED_NOTE))(error))
@@ -560,9 +625,43 @@ impl ConfigStore {
     /// those beyond the newest `keep_versions`, and those saved more than
     /// `keep_days` days before now, never the newest, and nothing at all
     /// for a retention that keeps everything. Only files named like a
-    /// version are considered; the ids removed, newest first. A backup
-    /// calls it after keeping a version.
+    /// version are considered. A backup calls it after keeping a version,
+    /// with only the retention the user approved
+    /// ([`crate::approvals::Approvals::allowed_retention`], #357).
+    ///
+    /// Deleting by age is held (nothing removed for `keep_days`, said in
+    /// [`Pruned::held`]) when it would remove versions while the newest is
+    /// older than `keep_days` itself (a clock ahead, or a configuration
+    /// unchanged that long), or more than half of the host's versions (and
+    /// more than one) in one pass ([`PruneHeld`]).
     pub fn prune(
+        &self,
+        workspace: &str,
+        host: &HostId,
+        retention: Retention,
+    ) -> Result<Pruned, ConfigError> {
+        if retention.keeps_everything() {
+            return Ok(Pruned::default());
+        }
+        let folder = self.host_folder(workspace, host)?;
+        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let (doomed, held) = self.pass(&folder, retention, true)?;
+        let mut removed = Vec::new();
+        for id in doomed {
+            let path = version_path(&folder, &id);
+            match fs::remove_file(&path) {
+                Ok(()) => removed.push(id),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(&path)(error)),
+            }
+        }
+        Ok(Pruned { removed, held })
+    }
+
+    /// The versions of `host` that `retention` would remove now, newest
+    /// first, deleting nothing: what a retention not yet approved asks
+    /// to delete (#357). The holds of [`Self::prune`] are not applied.
+    pub fn prune_preview(
         &self,
         workspace: &str,
         host: &HostId,
@@ -572,24 +671,51 @@ impl ConfigStore {
             return Ok(Vec::new());
         }
         let folder = self.host_folder(workspace, host)?;
+        Ok(self.pass(&folder, retention, false)?.0)
+    }
+
+    /// Why [`Self::prune`] would hold deleting by age for `host` now, if
+    /// it would; deletes nothing (#357).
+    pub fn prune_held(
+        &self,
+        workspace: &str,
+        host: &HostId,
+        retention: Retention,
+    ) -> Result<Option<PruneHeld>, ConfigError> {
+        if retention.keeps_everything() {
+            return Ok(None);
+        }
+        let folder = self.host_folder(workspace, host)?;
+        Ok(self.pass(&folder, retention, true)?.1)
+    }
+
+    /// Removes what `retention` removes from `host`'s history now, holds
+    /// ignored, once the user said yes to deleting exactly `expected`
+    /// versions (#357): if the pass would remove another number (the
+    /// history changed since the question), nothing is removed and the
+    /// number now is the error.
+    pub fn prune_confirmed(
+        &self,
+        workspace: &str,
+        host: &HostId,
+        retention: Retention,
+        expected: usize,
+    ) -> Result<Result<Vec<String>, usize>, ConfigError> {
+        if retention.keeps_everything() {
+            return Ok(if expected == 0 {
+                Ok(Vec::new())
+            } else {
+                Err(0)
+            });
+        }
+        let folder = self.host_folder(workspace, host)?;
         let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = (self.clock.0)();
-        let cutoff = retention
-            .keep_days
-            .map(|days| now - chrono::Duration::days(i64::from(days)));
+        let (doomed, _) = self.pass(&folder, retention, false)?;
+        if doomed.len() != expected {
+            return Ok(Err(doomed.len()));
+        }
         let mut removed = Vec::new();
-        let named: Vec<_> = version_entries(&folder)?
-            .into_iter()
-            .filter(|(id, _)| split_id(id).is_some())
-            .collect();
-        for (place, (id, at)) in named.into_iter().enumerate().skip(1) {
-            let too_many = retention
-                .keep_versions
-                .is_some_and(|keep| place >= keep.max(1) as usize);
-            let too_old = cutoff.is_some_and(|cutoff| at < cutoff);
-            if !(too_many || too_old) {
-                continue;
-            }
+        for id in doomed {
             let path = version_path(&folder, &id);
             match fs::remove_file(&path) {
                 Ok(()) => removed.push(id),
@@ -597,7 +723,66 @@ impl ConfigStore {
                 Err(error) => return Err(io_error(&path)(error)),
             }
         }
-        Ok(removed)
+        Ok(Ok(removed))
+    }
+
+    /// The versions in `folder` a pass of `retention` removes, newest
+    /// first, and (with `hold`) why deleting by age was held.
+    fn pass(
+        &self,
+        folder: &Path,
+        retention: Retention,
+        hold: bool,
+    ) -> Result<(Vec<String>, Option<PruneHeld>), ConfigError> {
+        let now = (self.clock.0)();
+        let named: Vec<_> = version_entries(folder)?
+            .into_iter()
+            .filter(|(id, _)| split_id(id).is_some())
+            .collect();
+        let mut by_count = Vec::new();
+        let mut by_age = Vec::new();
+        for (place, (id, at)) in named.iter().enumerate().skip(1) {
+            let too_many = retention
+                .keep_versions
+                .is_some_and(|keep| place >= keep.max(1) as usize);
+            let too_old = retention.keep_days.is_some_and(|days| {
+                now.checked_sub_signed(chrono::Duration::days(i64::from(days)))
+                    .is_some_and(|cutoff| *at < cutoff)
+            });
+            if too_many {
+                by_count.push(id.clone());
+            } else if too_old {
+                by_age.push(id.clone());
+            }
+        }
+        let held = match (retention.keep_days, named.first()) {
+            (Some(keep_days), Some((_, newest))) if hold && !by_age.is_empty() => {
+                let newest_age = (now - *newest).num_days();
+                if newest_age > i64::from(keep_days) {
+                    Some(PruneHeld::NewestTooOld {
+                        newest_days: newest_age,
+                        keep_days,
+                        would_remove: by_age.len(),
+                    })
+                } else if by_age.len() > 1 && by_age.len() * 2 > named.len() {
+                    Some(PruneHeld::TooMany {
+                        would_remove: by_age.len(),
+                        versions: named.len(),
+                        keep_days,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if held.is_none() {
+            by_count.extend(by_age);
+        }
+        // Newest first, as the versions are listed.
+        let order = |id: &String| named.iter().position(|(named, _)| named == id);
+        by_count.sort_by_key(order);
+        Ok((by_count, held))
     }
 
     /// Those of `hosts` (in that order) that have kept versions in
@@ -790,16 +975,20 @@ impl ConfigStore {
     }
 
     /// The text of a version as it leaves the app: with its secrets
-    /// masked ([`mask_secrets`]) when `masked`.
+    /// masked ([`mask_config`], with the host platform's rules) when
+    /// `masked` is given.
     pub fn read_for_export(
         &self,
         workspace: &str,
         host: &HostId,
         version: &str,
-        masked: bool,
+        masked: Option<&MaskRules>,
     ) -> Result<String, ConfigError> {
         let text = self.read(workspace, host, version)?;
-        Ok(if masked { mask_secrets(&text) } else { text })
+        Ok(match masked {
+            Some(rules) => mask_config(&text, rules).text,
+            None => text,
+        })
     }
 
     /// A line diff of two versions of `host`'s configuration (`old` first),
@@ -827,18 +1016,19 @@ impl ConfigStore {
         version: &str,
         to: &Path,
     ) -> Result<PathBuf, ConfigError> {
-        self.export_masked(workspace, host, version, to, false)
+        self.export_masked(workspace, host, version, to, None)
     }
 
     /// [`ConfigStore::export`], with the secrets of the copy masked
-    /// ([`mask_secrets`]) when `masked`; the kept version is not changed.
+    /// ([`mask_config`], with the host platform's rules) when `masked` is
+    /// given; the kept version is not changed.
     pub fn export_masked(
         &self,
         workspace: &str,
         host: &HostId,
         version: &str,
         to: &Path,
-        masked: bool,
+        masked: Option<&MaskRules>,
     ) -> Result<PathBuf, ConfigError> {
         let path = self.existing(workspace, host, version)?;
         if !to.is_dir() {
@@ -860,9 +1050,9 @@ impl ConfigStore {
                 Err(error) => return Err(io_error(&copy)(error)),
                 Ok(file) => {
                     drop(file);
-                    if masked {
+                    if let Some(rules) = masked {
                         let bytes = fs::read(&path).map_err(io_error(&path))?;
-                        let text = mask_secrets(&String::from_utf8_lossy(&bytes));
+                        let text = mask_config(&String::from_utf8_lossy(&bytes), rules).text;
                         fs::write(&copy, text).map_err(io_error(&copy))?;
                     } else {
                         fs::copy(&path, &copy).map_err(io_error(&copy))?;
@@ -1126,4 +1316,43 @@ fn is_plain_name(name: &str) -> bool {
         && !name
             .chars()
             .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
+}
+
+/// Tells the temporary files of the saves of this process apart.
+static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Gives the written `temporary` file the first version name from `stamp`
+/// (`stamp`, `stamp_2`, ...) that no file has, without ever replacing one
+/// (another process may claim names at the same time): a hard link, which
+/// fails on a name that exists. Where the file system has no hard links,
+/// the name is claimed by creating it (`create_new`) and the text renamed
+/// over the claim. The version's id.
+fn claim_version(folder: &Path, stamp: &str, temporary: &Path) -> Result<String, ConfigError> {
+    for n in 1.. {
+        let version = match n {
+            1 => stamp.to_string(),
+            n => format!("{stamp}_{n}"),
+        };
+        let path = version_path(folder, &version);
+        match fs::hard_link(temporary, &path) {
+            Ok(()) => return Ok(version),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {}
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => {
+                return fs::copy(temporary, folder.join(format!(".{version}.claimed.tmp")))
+                    .and_then(|_| fs::rename(folder.join(format!(".{version}.claimed.tmp")), &path))
+                    .map(|()| version)
+                    .map_err(io_error(&path));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_error(&path)(error)),
+        }
+    }
+    unreachable!("an unused name is found")
 }

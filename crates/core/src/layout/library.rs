@@ -190,13 +190,13 @@ impl LayoutStore {
     }
 
     fn save(&self, library: &mut Library) -> io::Result<()> {
-        fs::create_dir_all(&self.folder)?;
+        crate::private::make_folders(&self.folder)?;
         // Never older than what a newer version wrote.
         library.version = library.version.max(VERSION);
         let text = serde_json::to_string_pretty(library).map_err(io::Error::other)?;
         // A name of its own: two copies of the app never write one file.
         let temporary = self.folder.join(format!("{FILE_NAME}.{}.tmp", unique()));
-        fs::write(&temporary, text)?;
+        crate::private::write(&temporary, text)?;
         fs::rename(&temporary, self.folder.join(FILE_NAME)).inspect_err(|_| {
             let _ = fs::remove_file(&temporary);
         })

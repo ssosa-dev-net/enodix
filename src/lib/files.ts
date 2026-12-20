@@ -22,6 +22,19 @@ export interface RemoteEntry {
   permissions: string | null;
 }
 
+/** The free and total space of the file system holding a folder, as the
+ * device says it (#167). Null is unknown, never a guess. */
+export interface Space {
+  free: number;
+  total: number;
+}
+
+/** The numbers of an upload the device has no room for (#167). */
+export interface NotEnoughSpace {
+  free: number;
+  needed: number;
+}
+
 /** One folder: folders first, then files, each by name. */
 export interface Listing {
   folder: string;
@@ -85,6 +98,192 @@ export const closeFiles = (id: number) => invoke<void>("files_close", { id });
 export const listFiles = (id: number, folder: string, path: string) =>
   invoke<Listing>("files_list", { id, folder, path });
 
+/** The free and total space of `folder`, where the device says (#167). */
+export const folderSpace = (id: number, folder: string) =>
+  invoke<Space | null>("files_space", { id, folder });
+
+/** Something in a folder that will not go, and why (#165). */
+export interface Skipped {
+  /** Its path inside the folder, with `/` between the parts. */
+  path: string;
+  reason: string;
+}
+
+/** A file or folder that did not go, and why. */
+export interface FolderFailure {
+  path: string;
+  reason: string;
+}
+
+/** What a folder transfer would do, worked out before anything moves. */
+export interface FolderPlan {
+  id: number;
+  direction: Direction;
+  name: string;
+  source: string;
+  target: string;
+  files: number;
+  /** Folders to make, the top one included (none over SCP). */
+  folders: number;
+  bytes: number;
+  skipped: Skipped[];
+  /** How many in all; `skipped` holds the first 200. */
+  skippedCount: number;
+  notEnoughSpace: NotEnoughSpace | null;
+  /** Said when the plan is not what is expected, as over SCP. */
+  note: string | null;
+}
+
+export interface FolderStarted {
+  run: number;
+  added: Added[];
+  failures: FolderFailure[];
+  /** How many in all; `failures` holds the first 200. */
+  failureCount: number;
+}
+
+export interface FolderSummary {
+  done: number;
+  bytes: number;
+  failed: FolderFailure[];
+  failedCount: number;
+  cancelled: number;
+  skipped: Skipped[];
+  skippedCount: number;
+  /** A synchronisation's deletions made (files and folders). */
+  deleted: number;
+  /** Why deletions that were said yes to were held back. */
+  deletesHeld: string | null;
+}
+
+/** What uploading the local folder `local` into `folder` would do (#165). */
+export const planUploadFolder = (id: number, folder: string, local: string) =>
+  invoke<FolderPlan>("files_plan_upload_folder", { id, folder, local });
+
+/** What downloading the folder `name` of `folder` into `into` would do. */
+export const planDownloadFolder = (
+  id: number,
+  folder: string,
+  name: string,
+  into: string,
+) =>
+  invoke<FolderPlan>("files_plan_download_folder", {
+    id,
+    folder,
+    name,
+    into,
+  });
+
+export const discardFolderPlan = (plan: number) =>
+  invoke<void>("files_discard_plan", { plan });
+
+/** Does what a confirmed plan said; `anyway` goes on over the device's
+ * word that it has no room. */
+export const startFolder = (
+  plan: number,
+  anyway: boolean,
+  onupdate: (update: TransferUpdate) => void,
+) =>
+  invoke<FolderStarted>("files_start_folder", {
+    plan,
+    anyway,
+    onUpdate: updates(onupdate),
+  });
+
+/** Which way a synchronisation goes (#165): up and down make one side match
+ * the other; both copies what is missing and the newer file. */
+export type SyncMode = "up" | "down" | "both";
+
+export type SyncReason = "new" | "size" | "newer" | "targetNewer";
+
+export interface SyncItem {
+  path: string;
+  size: number;
+  reason: SyncReason;
+}
+
+export interface SyncDelete {
+  path: string;
+  side: "local" | "remote";
+  folder: boolean;
+  size: number;
+}
+
+/** What a synchronisation would do; the lists hold the first 200 and the
+ * counts are all. */
+export interface SyncPlan {
+  id: number;
+  mode: SyncMode;
+  /** Whether the plan holds deletions. */
+  delete: boolean;
+  local: string;
+  remote: string;
+  up: SyncItem[];
+  upCount: number;
+  upBytes: number;
+  down: SyncItem[];
+  downCount: number;
+  downBytes: number;
+  foldersUp: number;
+  foldersDown: number;
+  deletes: SyncDelete[];
+  deleteCount: number;
+  deleteBytes: number;
+  same: number;
+  /** Files copied that replace a newer file on the other side. */
+  targetNewer: number;
+  /** Only on the target and left there, as deleting is off. */
+  extra: number;
+  skipped: Skipped[];
+  skippedCount: number;
+  notEnoughSpace: NotEnoughSpace | null;
+  /** Both ways only: why the clocks look wrong. The plan starts only with
+   * its own yes (`startSync`'s `clocks`, #359). */
+  clockWarning: string | null;
+}
+
+/** Compares the local folder with the device's `folder`, moving nothing. */
+export const planSync = (
+  id: number,
+  folder: string,
+  local: string,
+  mode: SyncMode,
+  del: boolean,
+) =>
+  invoke<SyncPlan>("files_plan_sync", {
+    id,
+    folder,
+    local,
+    mode,
+    delete: del,
+  });
+
+/** Does what a confirmed comparison said. `del` is the separate yes to its
+ * deletions; without it only the copies are made. `clocks` is the yes to
+ * the plan's warning about the clocks (#359). */
+export const startSync = (
+  plan: number,
+  anyway: boolean,
+  del: boolean,
+  clocks: boolean,
+  onupdate: (update: TransferUpdate) => void,
+) =>
+  invoke<FolderStarted>("files_start_sync", {
+    plan,
+    anyway,
+    delete: del,
+    clocks,
+    onUpdate: updates(onupdate),
+  });
+
+/** Stops a started folder whole: what has not begun never starts. */
+export const cancelFolder = (run: number) =>
+  invoke<number>("files_cancel_folder", { run });
+
+/** Resolves when every file of the folder has ended. */
+export const folderSummary = (run: number) =>
+  invoke<FolderSummary | null>("files_folder_summary", { run });
+
 export const renameFile = (
   id: number,
   folder: string,
@@ -102,6 +301,59 @@ export const deleteFile = (
 export const makeFolder = (id: number, folder: string, name: string) =>
   invoke<Listing>("files_make_folder", { id, folder, name });
 
+/** What a device says of a file's permissions (#167). */
+export interface Permissions {
+  /** The mode's bits, 0 to 0o7777. */
+  mode: number;
+  /** The nine bits as `ls` shows them: `rwxr-xr-x`. */
+  text: string;
+  /** Four octal digits: `0644`. */
+  octal: string;
+  /** The owner's name, or its number when the device gives no name. */
+  owner: string | null;
+  group: string | null;
+  kind: EntryKind;
+}
+
+/** The permissions of `name` in `folder`: refused over SCP, which has no
+ * SFTP, with the reason. */
+export const filePermissions = (id: number, folder: string, name: string) =>
+  invoke<Permissions>("files_permissions", { id, folder, name });
+
+/** Sets the mode of `name` in `folder` (0 to 0o7777); gives what the
+ * device holds afterwards. */
+export const setFilePermissions = (
+  id: number,
+  folder: string,
+  name: string,
+  mode: number,
+) => invoke<Permissions>("files_set_permissions", { id, folder, name, mode });
+
+/** Whether this browser's SFTP transfers keep the files' modification time
+ * (on as a browser opens). */
+export const setKeepTimes = (id: number, keep: boolean) =>
+  invoke<void>("files_set_keep_times", { id, keep });
+
+/** Whether this browser's SCP transfers send `-p` to keep the files' time
+ * (off as a browser opens: some devices refuse the flag). */
+export const setKeepTimesScp = (id: number, keep: boolean) =>
+  invoke<void>("files_set_keep_times_scp", { id, keep });
+
+/** How many transfers this browser's host runs at once, 1 to 8 (3 as a
+ * browser opens). */
+export const setParallel = (id: number, count: number) =>
+  invoke<void>("files_set_parallel", { id, count });
+
+/** How many transfers this browser's host runs at once now: the choice, or
+ * the default of its protocol (3 over SFTP, 1 over SCP), or what a device
+ * that refused an extra session was lowered to. */
+export const getParallel = (id: number) =>
+  invoke<number>("files_parallel", { id });
+
+/** The default and the largest number of transfers a host runs at once. */
+export const PARALLEL_DEFAULT = 3;
+export const PARALLEL_MAX = 8;
+
 /** `bytes` as a person reads it. */
 export function sizeText(bytes: number | null): string {
   if (bytes === null) return "";
@@ -114,6 +366,14 @@ export function sizeText(bytes: number | null): string {
     unit += 1;
   }
   return `${value.toFixed(value < 10 ? 1 : 0)} ${units[unit]}`;
+}
+
+/** Two sizes to set side by side: as `sizeText`, but exact bytes when they
+ * would round to the same text, so the two are never shown as equal. */
+export function sizeTexts(a: number, b: number): [string, string] {
+  const [x, y] = [sizeText(a), sizeText(b)];
+  if (a === b || x !== y) return [x, y];
+  return [`${a.toLocaleString("en-US")} B`, `${b.toLocaleString("en-US")} B`];
 }
 
 /** A modification time in the computer's own format. */
@@ -170,6 +430,12 @@ export type TransferState =
       placed: string | null;
       /** What the check of the upload on the device said (#166). */
       verification: Verification;
+      /** Why the file's modification time was not kept, when it was asked
+       * to be and was not (#167). */
+      time: string | null;
+      /** A resume whose part was no longer the file's sent the whole file
+       * again: why (#359). */
+      restarted: string | null;
     }
   | {
       kind: "failed";
@@ -179,12 +445,18 @@ export type TransferState =
       /** The device cannot rename, so the file could only be overwritten
        * in place, which was not allowed: `sendFileInPlace` allows it (#168). */
       inPlaceOnly: boolean;
+      /** An upload the device said it has no room for, before a byte was
+       * sent: `sendFileAnyway` sends it (#167). */
+      notEnoughSpace: NotEnoughSpace | null;
       /** The partial file was kept: `resumeTransfer` goes on from it
        * (#164). */
       resumable: boolean;
       /** For an upload whose checksum on the device differs: both values
        * (#166). */
       checksum: ChecksumMismatch | null;
+      /** A synchronisation's copy left out because its target changed
+       * since the comparison (#359): not a failure. */
+      leftOut: boolean;
     }
   | { kind: "cancelled"; partial: string; resumable: boolean };
 
@@ -255,6 +527,21 @@ export const sendFileInPlace = (
     onUpdate: updates(onupdate),
   });
 
+/** As `sendFile`, whatever the device says about its free space (the
+ * answer to an upload that does not fit, #167). */
+export const sendFileAnyway = (
+  id: number,
+  local: string,
+  remote: string,
+  onupdate: (update: TransferUpdate) => void,
+) =>
+  invoke<Added>("files_send_anyway", {
+    id,
+    local,
+    remote,
+    onUpdate: updates(onupdate),
+  });
+
 /** Fetches the device path `remote` into the local folder `into`. */
 export const fetchFile = (
   id: number,
@@ -273,6 +560,38 @@ export const fetchFile = (
 export const presentFiles = (id: number, folder: string, names: string[]) =>
   invoke<string[]>("files_present", { id, folder, names });
 
+/** A file or folder of this computer, in the local pane (#167). */
+export interface LocalEntry {
+  name: string;
+  /** Its whole path, as this system writes it: what an upload is given. */
+  path: string;
+  kind: EntryKind;
+  size: number | null;
+  modified: number | null;
+}
+
+/** One local folder: folders first, then files, each by name. */
+export interface LocalListing {
+  folder: string;
+  /** Null at a root (`/`, `C:\`). */
+  parent: string | null;
+  entries: LocalEntry[];
+  /** Entries left out because their names are not text. */
+  unnamed: number;
+  /** Entries the system would not give. */
+  unreadable: number;
+  /** Entries beyond the first ones listed, left out. */
+  cut: number;
+}
+
+/** The local folder `path` as typed while `folder` was shown ("" = `folder`
+ * again); with no `folder`, the home folder. */
+export const listLocal = (folder: string | null, path: string) =>
+  invoke<LocalListing>("files_list_local", { folder, path });
+
+/** The tops of this computer's folders (the drives on Windows). */
+export const localRoots = () => invoke<string[]>("files_local_roots");
+
 /** Which of `names` are in the local folder `folder`. */
 export const existingLocally = (folder: string, names: string[]) =>
   invoke<string[]>("files_existing_locally", { folder, names });
@@ -282,14 +601,29 @@ export const existingLocally = (folder: string, names: string[]) =>
 export interface ResumeOffer {
   /** Where the transfer would go on from. */
   bytes: number;
+  /** The file's size (0 when the device does not give it). */
   total: number;
   /** How many bytes at the end of the part were read back from both sides
    * and found equal. */
   compared: number;
+  /** The part cannot be gone on from (the file changed since it was
+   * started, or its bytes are not the file's): resuming sends the whole
+   * file again, and this says why (#359). */
+  startsOver: string | null;
 }
 
 export const checkResume = (transfer: number) =>
   invoke<ResumeOffer>("files_check_resume", { transfer });
+
+/** As `resumeTransfer`, whatever the device says about its free space (#167). */
+export const resumeTransferAnyway = (
+  transfer: number,
+  onupdate: (update: TransferUpdate) => void,
+) =>
+  invoke<Added>("files_resume_anyway", {
+    transfer,
+    onUpdate: updates(onupdate),
+  });
 
 /** Goes on with a failed or cancelled transfer from its kept part. */
 export const resumeTransfer = (
@@ -315,4 +649,83 @@ export function joinPath(folder: string, name: string): string {
 /** A local path's last part. */
 export function baseName(path: string): string {
   return path.split(/[\\/]/).pop() ?? path;
+}
+
+/** How a text file's bytes were written, kept to write it back (#167). */
+export interface EditFormat {
+  encoding: "utf8" | "utf8Bom" | "utf16Le" | "utf16Be";
+  lineEnding: "lf" | "crLf" | "cr";
+  /** The file mixed line endings: Save writes `lineEnding` on every line. */
+  mixed: boolean;
+}
+
+/** A file as it was on the device when opened, to tell a change by. */
+export interface FileVersion {
+  size: number;
+  /** Seconds since 1970; null over SCP. */
+  modified: number | null;
+  sha256: string;
+}
+
+/** A file opened for editing (#167). */
+export interface EditOpened {
+  path: string;
+  name: string;
+  /** With `\n` between lines. */
+  text: string;
+  format: EditFormat;
+  version: FileVersion;
+  /** What to say about writing it back, before the user saves. */
+  notice: string | null;
+}
+
+/** What Save asks for beyond the text. */
+export interface SaveOptions {
+  /** Write over a file that changed on the device meanwhile. */
+  overwrite: boolean;
+  /** Write directly, on a device that cannot rename. */
+  direct: boolean;
+}
+
+export type SaveOutcome =
+  | { kind: "saved"; version: FileVersion; note: string | null }
+  | { kind: "changed"; reason: string }
+  | { kind: "directOnly"; reason: string };
+
+/** The editor opens files up to this size (the core's `EDIT_MAX_BYTES`). */
+export const EDIT_MAX_BYTES = 1024 * 1024;
+
+/** Opens the text file `path` on the device for editing: refused, with the
+ * reason, for a binary file or one over the limit. */
+export const openForEdit = (id: number, path: string) =>
+  invoke<EditOpened>("files_edit_open", { id, path });
+
+/** Writes the edited `text` back to `path`. */
+export const saveEdit = (
+  id: number,
+  path: string,
+  text: string,
+  format: EditFormat,
+  opened: FileVersion,
+  options: SaveOptions,
+) =>
+  invoke<SaveOutcome>("files_edit_save", {
+    id,
+    path,
+    text,
+    format,
+    opened,
+    options,
+  });
+
+/** The encoding and line ending as the editor's status line says them. */
+export function formatText(format: EditFormat): string {
+  const encoding = {
+    utf8: "UTF-8",
+    utf8Bom: "UTF-8 with BOM",
+    utf16Le: "UTF-16 LE",
+    utf16Be: "UTF-16 BE",
+  }[format.encoding];
+  const ending = { lf: "LF", crLf: "CRLF", cr: "CR" }[format.lineEnding];
+  return `${encoding}, ${ending}`;
 }

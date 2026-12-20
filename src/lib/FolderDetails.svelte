@@ -1,6 +1,7 @@
 <script lang="ts">
   import Archive from "@lucide/svelte/icons/archive";
   import FileCode from "@lucide/svelte/icons/file-code";
+  import FileDown from "@lucide/svelte/icons/file-down";
   import FileInput from "@lucide/svelte/icons/file-input";
   import FileUp from "@lucide/svelte/icons/file-up";
   import FolderInput from "@lucide/svelte/icons/folder-input";
@@ -25,6 +26,7 @@
     openCsvImport,
     openJob,
     openScript,
+    openFetchFile,
     openSendFile,
     openNornirImport,
     openSessionImport,
@@ -146,6 +148,14 @@
         title="Send a file from this computer to every host in this folder, as a job"
         onclick={() =>
           openSendFile({ kind: "folder", path: folder.path }, folder.name)}
+      />
+      <IconButton
+        icon={FileDown}
+        label="Fetch file…"
+        data-folder-fetch-file
+        title="Fetch a named file from every host in this folder into a folder on this computer, as a job"
+        onclick={() =>
+          openFetchFile({ kind: "folder", path: folder.path }, folder.name)}
       />
       <IconButton
         icon={Archive}

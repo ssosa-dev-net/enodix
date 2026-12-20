@@ -70,8 +70,8 @@ front of you, over SSH, telnet or a serial console alike.
 
 ![The Snippets view, with a snippet marked Steps](../images/snippet-steps.png)
 
-Steps are written in `_snippets.yaml` (the editor shows them but does not
-edit them):
+Steps are written in the snippet's editor tab (see "Write and edit
+snippets" below) or in `_snippets.yaml`; the file looks like this:
 
 ```yaml
 Save the configuration:
@@ -114,9 +114,80 @@ Save the configuration:
 - **Variables** in the lines sent and the answers are filled as in any
   snippet; what the host does not have is asked first.
 
+### Keep a value, run a step only if
+
+A step can **keep** a value from what the device showed while it waited,
+for `{{name}}` in the lines of the steps after it. And a step can run only
+**if**, or **unless**, a pattern showed in the last output:
+
+```yaml
+Save if changed:
+  steps:
+    - send: show version
+      capture:                              # name: pattern
+        version: /Version (\S+),/
+    - send: show archive config differences
+    - send: write memory
+      unless: "!No changes were found"      # only if that did not show
+    - send: send log Saved on {{version}}
+```
+
+- **capture** maps names to patterns. A pattern's first group (the part in
+  brackets) is the value; without a group, the whole match. Blanks around
+  it are dropped. It is looked for in what the device showed during that
+  step's wait, from after the line's echo to where the wait ended. A
+  step that waits for nothing cannot keep a value.
+- If the pattern does not show, the run stops there: nothing more is sent.
+- A kept value is never asked for. Only the lines of later steps can use
+  it, not the answers, nor the line of the step that keeps it.
+- **if** and **unless** look at the **last output**: what the device showed
+  during the last step that ran and waited for something. A step skipped,
+  or a step that waits for nothing, leaves it as it was. The first step
+  cannot have a condition, nor a step after only steps that wait for
+  nothing; a step has one or the other, not both.
+- For a regular expression across lines, start it with `(?m)` (`^` and `$`
+  then match at each line) or `(?s)` (`.` then matches a line break).
+  A pattern is at most 1,024 characters.
+- The preview shows each condition, each value kept, and the lines with
+  their `{{name}}` still in them, saying which names are kept from the
+  device. A change to any of them after the preview stops the run, as any
+  change does.
+
+A kept value comes from the device, so the app does not trust it. It may
+hold only letters and digits (ASCII) and `. _ : / @ + , = -`: enough for a
+version, an interface, an address or a file name, and nothing that can
+change what a line does. The run stops, and nothing more is sent, when the
+value:
+
+- holds anything else: a blank (a new word), `|` `;` `&` `$` `(` `)`,
+  quotes, `\`, `<` `>`, `!`, `?` (the help key on most devices), a line
+  break, a tab or another control character, or a letter outside ASCII;
+- starts with `-`, which a command would take as an option;
+- is longer than 256 characters;
+- or would change which command that can take a device down (`reload`,
+  `write erase`) the line runs: one more, another, or none where the line
+  as previewed (and confirmed) had one.
+
+The value is never cut or cleaned to make it fit: what goes to the device is
+the value as kept, or nothing. The bar under the terminal says which step
+was skipped and what was kept.
+
+Within those characters, a kept value fills its place in the line as it
+is: it can still be any word, an address or a URL such as
+`ftp://192.0.2.9/image.bin`, whatever the device printed there. So write
+patterns narrowly, anchored to a label you know, such as
+`/(?m)^Cisco IOS Software.*Version ([\w.]+),/` rather than `/Version (\S+)/`,
+and keep values from your own devices' output rather than from text a
+neighbour or a user controls (an LLDP system name, a description).
+
 Click the snippet as any other. You first see what it will do, step by step,
 and **Run** it (the same rule as a paste: asked unless you turned **Ask
 before pasting more than one line** off, and always on a production host).
+Steps that send a command able to take a device down (`reload`, `write
+erase`) ask first on a production host, and elsewhere when **Ask before a
+line that can take a device down** is on in Preferences (it is by default);
+the question names the line (see [commands that take a device
+down](sessions.md#commands-that-take-a-device-down)).
 While it runs, a bar under the terminal shows the step and what it waits
 for, with **Stop**. **Typing in the terminal also stops it**, and the key you
 typed is not sent, so you can always take over. So does a paste (or a
@@ -129,9 +200,92 @@ If a line or answer of the steps holds a character the host's `encoding`
 cannot hold (it would be sent as `?`, the help key), the steps do not run
 and nothing is sent; the window names the characters by their Unicode code.
 
+A line or answer of the steps, and every value filled into one (a host's
+variable, a CSV column, what you answer when asked), may not hold a control
+character: Ctrl-U, a backspace, DEL, Escape, a tab, or an invisible or
+text-reordering character. The device acts on these rather than showing
+them (`show clock`, Ctrl-U, `reload` runs `reload`), so the line it runs
+would not be the one you previewed and the guard checked. Steps that hold
+one cannot be saved; a value that holds one keeps the steps from running on
+that host, and the message names the variable and the character (`^U
+(U+0015)`), never the value. A job leaves that host out, `enodix-cli run`
+too, whatever switch it is given.
+
 Steps run on one session at a time. They are not sent to a
 [multi-send](multi-send.md) group (take the tab out of the group to run
-them), and not run in a job.
+them). A job runs them on each of its hosts, one session per host: see
+[Jobs](jobs.md#snippets-with-steps).
+
+### Record the steps from a session
+
+Rather than write steps, you can do the work once by hand and keep it.
+
+1. In a connected session, open the session's menu (the "…" in its header,
+   or the tab's context menu) and choose **Record…**. The header shows a red
+   **Recording** mark with **Stop** and **Discard**.
+2. Work as usual: type your commands, answer the device's questions. Pastes
+   and snippets without steps you send are recorded as their lines.
+   Recording only watches: it never changes what is sent.
+3. Press **Stop**. A snippet tab opens with a new snippet whose steps are
+   what you did, unsaved. Check them, give the snippet a name and **Save**
+   it. Nothing is written until you save; **Discard**, or closing the tab
+   unsaved, keeps nothing.
+
+How the steps are made:
+
+- Each line you send with Enter at a prompt is a step that sends it.
+- Each step waits for the prompt the device showed after it. When the host
+  has a platform and its prompt pattern fits, the step waits for the
+  prompt; otherwise it waits for that very line, as an anchored pattern
+  such as `/(?m)^r1\#[ \t]*$/`. That names the device: loosen it in the
+  editor (to **prompt**, say) before you run the snippet on other hosts.
+- A line you type at a question in the middle of a command (`[confirm]`,
+  `Destination filename [startup-config]?`, `Password:`) is an answer to
+  that question, not a step. A question is a line that ends with `?` or
+  `:`, or holds `[confirm]`, `(y/n)` or `[yes/no]`. Answers belong to the
+  whole snippet: they are given whenever their question shows, so only
+  the first answer to a question is kept; the draft says when a second,
+  different one was dropped.
+- **Passwords are never recorded.** What you type at a password or secret
+  question (the platform's password patterns, and questions that mention a
+  password, passphrase, secret, PIN, token or code), and anything the
+  device does not echo back, is recorded as a variable such as
+  `{{password}}` or `{{secret}}`, never the text. When the app cannot tell,
+  it takes the line as secret. A line the device echoes as asterisks, a
+  line typed before the device showed its prompt, and a password the app
+  echoes for a telnet device (local echo) count as not echoed.
+- **Secrets inside a line are masked too.** In a command such as
+  `username admin secret …`, `enable secret …`, `snmp-server community …`,
+  `pre-shared-key …`, `key-string …`, `authentication-key …` or
+  `… md5 …`, the value after the keyword becomes `{{secret}}`
+  (`{{secret_2}}` and so on), whether typed, pasted, recalled from history
+  or sent by a snippet. After `password`, `passwd`, `secret` or
+  `psksecret` everything to the end of the line is masked (but the type
+  words before the value, and `role` or `privilege` after it), as are
+  values such as `password=…` and `secret=…` (on a RouterOS
+  `/snmp community` or `/ppp secret` line, `name=…` too) and the word
+  after `-p` or `--password`; the lines you type at a
+  `>` continuation prompt after such a line are masked whole, until the
+  device's prompt comes back. The draft
+  lists each step masked this way: check
+  it, since a value after a word the app does not know is kept as typed. You are asked for those variables, hidden,
+  when the snippet runs. What you typed is kept only in memory while it
+  records, and wiped when the recording stops or is discarded.
+- A line edited with Tab completion or the arrow keys is recorded as the
+  device showed it.
+
+Limits of recording:
+
+- It starts at the prompt you are at: the first line you type is always a
+  step.
+- In a [multi-send](multi-send.md) group, a recording keeps only what you
+  type in its own tab, not what other members' typing sends to it.
+- The lines a snippet's steps send are not recorded, and a reconnect ends
+  the recording (it is discarded, and the terminal says so).
+- Recording is offered in the main window, with a workspace open; a session
+  being recorded cannot move to another window.
+- A command you type with `{{` and `}}` in it reads as a variable in the
+  recorded step.
 
 ## Pin snippets to a button bar
 
@@ -194,8 +348,37 @@ The editor has:
 - a **Variables** list beside the text, showing the variables it finds as
   you type, and a short **How variables work** note.
 
+A snippet with text can become a snippet with steps: **Run as steps
+instead** turns each line of the text into a step (a blank line becomes a
+step that sends just Enter; blank lines at the end are dropped). A snippet with steps shows
+its steps in place of the text:
+
+- **Add step**, **Up**, **Down** and **Remove** change the list. Each step has
+  what to **Send** (a line, just Enter, or nothing: it only waits), what it
+  **waits for** (the
+  prompt, a pattern, or nothing), when it **runs** (always, or if or unless
+  the last output showed a pattern), its own **Timeout**, and the values it
+  **keeps** from the device's output.
+- **Answers** (a question and the line that answers it), **Stop at**
+  patterns and the snippet's **Timeout** are below the steps.
+- The editor checks the steps as you type, with the same rules that refuse
+  them when the snippet is run, and shows each problem beside its field: a
+  pattern that is not a valid regular expression, a `{{name}}` used before
+  a step keeps it, a step that neither sends nor waits, a timeout out of
+  range. **Save** stays off while any problem is left.
+- An answer is stored as written in the file, so never write a password in
+  one. Write a variable such as `{{password}}`: you are asked for it, hidden
+  as you type, when the steps run, and it is never saved.
+- Running the steps is unchanged: from the Snippets view, a button or a job,
+  you still see what they will do first, and always on production hosts you
+  are asked to confirm. The editor cannot run them.
+- Unsaved edits to steps count like any unsaved change: closing the tab,
+  quitting or opening another workspace asks first.
+
 **Save** (or Ctrl+S) writes the snippet to the workspace. Closing the tab
-with unsaved changes asks first. A snippet needs a name and some text.
+with unsaved changes asks first. A snippet needs a name and some text or steps. Saving rewrites
+`_snippets.yaml` in the app's own layout: the other snippets stay, but
+comments in the file do not.
 
 Snippets are stored in `_snippets.yaml` at the workspace root. You can edit
 the file by hand, too:
@@ -218,8 +401,9 @@ A snippet written badly is left out and reported as a problem on the file.
 - Plain snippets are sent line by line and the app does not wait for the
   device's prompt between lines. For a device that drops fast input, set a
   **Paste line delay (ms)** on the host, or give the snippet steps.
-- Variables are plain text substitution; there is no conditional or loop,
-  in steps either. Steps are written in `_snippets.yaml`, not in the editor.
+- Variables are plain text substitution. Steps can keep a value and run a
+  step if or unless a pattern showed, but there is no loop, no jump to
+  another step and no condition on a kept value.
 - Steps wait for the prompt, so a device that pages long output
   (`--More--`) waits there: start with `terminal length 0` (or your
   platform's command) as a step.

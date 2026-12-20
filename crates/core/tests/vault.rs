@@ -95,7 +95,7 @@ fn behaves_as_a_store(store: &dyn CredentialStore) {
         .list(SCOPE_A)
         .unwrap()
         .into_iter()
-        .map(|profile| profile.name)
+        .map(|profile| profile.name.clone())
         .collect();
     names.sort();
     assert_eq!(names, ["Core-RW", "automation"]);
@@ -1421,4 +1421,53 @@ fn with_a_keychain_the_vault_is_never_needed() {
     let store = ActiveStore::new(Box::new(MemoryStore::new()), data.vault());
     assert!(store.has_keychain());
     assert!(!store.needs_vault());
+}
+
+/// A keychain that appears after the start (a keyring that started after
+/// the app, #356) is used from the next time one is needed, without a
+/// restart; until then the store is the one of a system without one. The
+/// keychain it gives is kept: it is not asked again.
+#[test]
+fn a_keychain_that_appears_later_is_used_without_a_restart() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let data = DataFolder::new();
+    let there = Arc::new(AtomicBool::new(false));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let store = {
+        let (there, asked) = (Arc::clone(&there), Arc::clone(&asked));
+        ActiveStore::deciding(
+            move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                there
+                    .load(Ordering::SeqCst)
+                    .then(|| Box::new(MemoryStore::new()) as Box<dyn CredentialStore>)
+            },
+            data.vault(),
+        )
+    };
+
+    assert!(!store.has_keychain());
+    assert!(store.needs_vault());
+    let refused = store
+        .put(SCOPE_A, &password_profile("core", "pw"))
+        .unwrap_err();
+    assert!(refused.0.contains("turn on the vault"), "{refused}");
+
+    there.store(true, Ordering::SeqCst);
+    assert!(store.has_keychain());
+    assert!(!store.needs_vault());
+    store.put(SCOPE_A, &password_profile("core", "pw")).unwrap();
+    assert_eq!(
+        store.get(SCOPE_A, "core").unwrap(),
+        Some(password_profile("core", "pw"))
+    );
+    let asked_once_there = asked.load(Ordering::SeqCst);
+    store.list(SCOPE_A).unwrap();
+    assert!(store.has_keychain());
+    assert_eq!(asked.load(Ordering::SeqCst), asked_once_there);
+    // Kept in the keychain, not a vault.
+    assert_eq!(store.status(), VaultStatus::Off);
+    assert!(!data.files().iter().any(|file| file == VAULT_FILE));
 }

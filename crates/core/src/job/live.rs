@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use super::{HostState, JobEvent, JobPlan, JobTarget, SentFile};
+use super::{FetchedFile, HostState, JobEvent, JobPlan, JobTarget, SentFile};
 use crate::configs::{GitOutcome, SaveOutcome};
 use crate::workspace::HostId;
 
@@ -53,6 +53,8 @@ pub struct LiveJob {
     pub progress: BTreeMap<HostId, (u64, Option<u64>)>,
     /// A file job's bytes sent per host, once its file went through.
     pub bytes: BTreeMap<HostId, u64>,
+    /// A fetch job's file per host, once it was fetched.
+    pub fetched: BTreeMap<HostId, FetchedFile>,
     /// A file job's file, once it ended (with its hashes).
     pub file: Option<SentFile>,
     /// Whether its last event (the report) has come.
@@ -77,6 +79,7 @@ impl LiveJob {
             exits: BTreeMap::new(),
             progress: BTreeMap::new(),
             bytes: BTreeMap::new(),
+            fetched: BTreeMap::new(),
             file: None,
             finished: false,
             events: 0,
@@ -92,7 +95,7 @@ impl LiveJob {
             JobEvent::Output { host, text } => {
                 self.outputs.entry(host.clone()).or_default().push_str(text);
             }
-            JobEvent::Backup { host, outcome } => {
+            JobEvent::Backup { host, outcome, .. } => {
                 self.backups.insert(host.clone(), outcome.clone());
             }
             JobEvent::GitStore { outcome } => {
@@ -115,6 +118,9 @@ impl LiveJob {
                     if let Some(bytes) = result.bytes {
                         self.bytes.insert(result.id.clone(), bytes);
                     }
+                    if let Some(fetched) = &result.fetched {
+                        self.fetched.insert(result.id.clone(), fetched.clone());
+                    }
                 }
                 self.file.clone_from(&report.file);
                 self.finished = true;
@@ -133,8 +139,12 @@ pub struct LiveJobs {
 }
 
 impl LiveJobs {
-    /// Adds a job that has just started; returns its record.
-    pub fn start(&mut self, job: NewLiveJob) -> &LiveJob {
+    /// Adds a job that has just started; returns its record. The record
+    /// keeps the plan to show it, never the logins it runs with: they are
+    /// dropped here ([`JobPlan::forget_logins`], #96), so a job's record
+    /// holds no password however long its tab stays open.
+    pub fn start(&mut self, mut job: NewLiveJob) -> &LiveJob {
+        job.plan.forget_logins();
         self.jobs.push(LiveJob::new(job));
         self.jobs.last().expect("just added")
     }

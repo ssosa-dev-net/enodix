@@ -30,7 +30,7 @@
 //                      panes done n times over (default once)
 
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, X509Certificate } from "node:crypto";
 import {
   cpSync,
   existsSync,
@@ -42,6 +42,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -50,6 +51,7 @@ import {
   createServer as createTcpServer,
   connect as tcpConnect,
 } from "node:net";
+import { createSocket } from "node:dgram";
 import { tmpdir as osTmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -87,8 +89,16 @@ const UNSUPPORTED_PORT = 22728;
 // A device whose group exchange sends a 1024-bit group (#83), refused even
 // with legacy crypto on.
 const SMALL_GROUP_PORT = 22730;
+// The test telnet device over TLS, with a self-signed certificate (#133).
+const TELNET_TLS_PORT = 22731;
+// The same device over TLS, its certificate signed by a CA the test server
+// makes and writes to `labCaFile` (#133), for the workspace's CA file.
+const TELNET_TLS_CA_PORT = 22732;
 // Where a workspace host's local port forward listens (the test's own).
 const FORWARD_PORT = 22729;
+// Where the temporary TFTP server listens (#137), on 127.0.0.1 (UDP): apart
+// from the run of TCP ports above, which other branches extend (22731, #133).
+const TFTP_PORT = 22740;
 const DEVTOOLS_PORT = 9333;
 // A port of this computer nobody listens on, for the refused connection.
 const CLOSED_PORT = 1;
@@ -116,6 +126,22 @@ const ENRICH_TAB = ".slot.view:not([hidden]) [data-view=enrich]";
 const PYTHON_SETUP_TAB = ".slot.view:not([hidden]) [data-view=python-setup]";
 /** The Jobs side view (#69): running jobs, saved jobs, past runs. */
 const JOBS_SIDE = "[data-side-view=jobs]";
+
+/**
+ * The folder the logs of the workspace whose folder is called `name` go
+ * to, below the log folder `logs` (#151): its name and a short form of its
+ * id. Fails when there is none, or more than one.
+ */
+function workspaceLogs(logs, name) {
+  const base = join(logs, "workspaces");
+  const found = existsSync(base)
+    ? readdirSync(base).filter((entry) => entry.startsWith(`${name}-`))
+    : [];
+  if (found.length !== 1) {
+    fail(`logs of ${name} in ${base}: ${JSON.stringify(found)}`);
+  }
+  return join(base, found[0]);
+}
 
 /** Opens Preferences from the rail (a tab; its own if open) and waits for
  * it to be on screen. */
@@ -175,6 +201,7 @@ const HOST_MENU_OF = {
   "data-host-run-snippet": "run",
   "data-host-run-script": "run",
   "data-host-send-file": "run",
+  "data-host-fetch-file": "run",
   "data-host-back-up": "run",
   "data-host-enrich": "run",
   "data-host-move": "more",
@@ -193,6 +220,7 @@ async function pressKey(evaluate, key, code = key, modifiers = 0) {
     Home: 36,
     End: 35,
     Tab: 9,
+    F5: 116,
   };
   const press = {
     key,
@@ -408,6 +436,8 @@ const openedLinks = join(userData, "opened-links.txt");
 const sftpFolder = join(userData, "sftp");
 /** The folder the SCP-only server serves, as `/` (#106). */
 const scpFolder = join(userData, "scp");
+/** The CA the test server signs its second TLS device's certificate with. */
+const labCaFile = join(userData, "lab-ca.pem");
 /** The test server's client key, encrypted, and its passphrase (#121). */
 const encryptedKey = join(userData, "encrypted_key");
 const KEY_PASSPHRASE = "key phrase";
@@ -1170,6 +1200,7 @@ async function sidePanels({
       "data-host-run-snippet",
       "data-host-run-script",
       "data-host-send-file",
+      "data-host-fetch-file",
       "data-host-back-up",
       "data-host-enrich",
     ])
@@ -1593,6 +1624,13 @@ async function mouseClickElement(evaluate, element, what, options) {
  * the look and the click, as it would under a user's mouse.
  */
 async function settled(evaluate, element, what) {
+  // A question card takes no answer for a moment after it appears (#350):
+  // wait it out, as a user's click after reading it does.
+  const held = `!!(${element})?.closest("[data-card-held]")`;
+  for (let tries = 0; await evaluate(held); tries++) {
+    if (tries === 100) fail(`${what} stayed on a held card`);
+    await sleep(40);
+  }
   let last = await reachableElement(evaluate, element, what);
   for (let tries = 0; tries < 20; tries++) {
     await sleep(40);
@@ -1700,6 +1738,41 @@ async function foldedToolEntries(evaluate, bar, what) {
   return entries;
 }
 
+/**
+ * Hosts written outside the app are new to this computer: their stored
+ * logins wait for a yes (#343), given here in the bottom card, every
+ * profile's group in turn (a group's yes is offered once its list is
+ * open), before the steps use them.
+ */
+async function sendWaitingLogins(evaluate, what) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const card = "[data-logins-waiting]";
+  const accept = "[data-logins-waiting-accept]";
+  // The card follows the reload that read the files: a moment.
+  const deadline = Date.now() + 10_000;
+  while (!(await exists(card))) {
+    if (Date.now() > deadline) return;
+    await sleep(100);
+  }
+  for (let round = 0; await exists(card); round += 1) {
+    if (round === 10) fail(`${what}' logins were never sent`);
+    // Each yes folds the card back to one line: unfold it.
+    if (!(await exists(accept))) {
+      await clickOn("[data-logins-waiting-action=review]");
+    }
+    await until(`${what}' logins listed`, () => exists(accept));
+    await clickOn("[data-logins-waiting-profile] summary");
+    await until(`${what}' first list open`, () =>
+      evaluate(`!document.querySelector(${json(accept)}).disabled`),
+    );
+    await clickOn(accept);
+    await until(`${what}' logins sent`, async () => !(await exists(accept)));
+  }
+}
+
 /** Clicks `selector` with the mouse if it is on the page. */
 async function mouseClickIfThere(evaluate, selector) {
   if (await evaluate(`!!document.querySelector(${JSON.stringify(selector)})`))
@@ -1745,8 +1818,23 @@ async function sessionAction(
       return !!entry && !entry.disabled;
     })()`);
     if (offered) {
-      await mouseClick(evaluate, entry);
-      break;
+      try {
+        await mouseClick(evaluate, entry);
+        break;
+      } catch (error) {
+        // The menu closes by itself when the window loses focus for a
+        // moment (a blur closes it): gone between the look and the click,
+        // it is opened again, as a user would. Anything else is a failure.
+        if (
+          (await evaluate(
+            `!!document.querySelector("[data-session-actions]")`,
+          )) ||
+          Date.now() >= deadline
+        )
+          throw error;
+        await sleep(250);
+        continue;
+      }
     }
     await mouseClick(evaluate, menu);
     await until("the session's menu closed", async () =>
@@ -1804,10 +1892,19 @@ function startServer() {
       String(OLD_DEVICE_PORT),
       "--telnet",
       String(TELNET_PORT),
+      "--telnet-tls",
+      String(TELNET_TLS_PORT),
+      "--telnet-tls-ca",
+      String(TELNET_TLS_CA_PORT),
+      labCaFile,
       "--device",
       String(DEVICE_PORT),
       "--sftp",
       sftpFolder,
+      // Reports 16 MiB free of 64 MiB over SFTP (statvfs, #167).
+      "--sftp-space",
+      String(16 * 1024 * 1024),
+      String(64 * 1024 * 1024),
       "--scp-only",
       String(SCP_PORT),
       scpFolder,
@@ -2162,8 +2259,23 @@ async function captureFailure(folder) {
           open,
           atMiddle: middle && { tag: middle.tagName.toLowerCase(), data: [...middle.attributes].filter((a) => a.name.startsWith("data-")).map((a) => a.name + "=" + a.value), text: shorten(middle) },
           focused: document.activeElement && document.activeElement.tagName.toLowerCase(),
+          visibility: document.visibilityState,
         };
       })()`);
+      // Whether the page's timers ran on time (#394): the question cards
+      // are held by one. Null when a 100 ms timer had not fired in 5 s.
+      const timer = await Promise.race([
+        devtools.send("Runtime.evaluate", {
+          expression: `new Promise((resolve) => {
+            const at = performance.now();
+            setTimeout(() => resolve(Math.round(performance.now() - at)), 100);
+          })`,
+          awaitPromise: true,
+          returnByValue: true,
+        }),
+        sleep(5_000).then(() => null),
+      ]);
+      seen.timer100msFiredAfter = timer?.result?.value ?? null;
       const name = `failed-${index}-${seen.label ?? "window"}`.replace(
         /[^A-Za-z0-9_-]/g,
         "_",
@@ -2882,20 +2994,53 @@ async function main() {
   const doubleClick = (selector) =>
     mouseClick(evaluate, selector, { double: true });
   // Waits for the host-key question of the given kind ("first-use" or
-  // "changed") and returns its text and fingerprints.
-  const hostKeyCheck = (kind) =>
-    until(`the ${kind} host-key question`, () =>
-      evaluate(`(() => {
-        const card = document.querySelector("[data-host-key=${kind}]");
-        const shown = (which) =>
-          card.querySelector("[data-fingerprint=" + which + "]")?.textContent;
-        return card && !card.querySelector("button:disabled") && {
-          text: card.textContent,
-          presented: shown("presented"),
-          stored: shown("stored"),
-        };
-      })()`),
+  // "changed") and returns its text and fingerprints. The card comes once
+  // the app has the device's key: after the TCP connect, the SSH
+  // identification and the key exchange, each of which the app gives its
+  // connect timeout (DEFAULT_CONNECT_TIMEOUT, 15 s). A wait of 15 s in all
+  // failed connects the app still counted in time (#394: two CI runs where
+  // the card came about 15 s after the click, its hold not yet over), so
+  // the wait outlasts the three; a slow one is noted, and a timeout says
+  // whether the card was missing, held, or waiting for its session.
+  const hostKeyCheck = async (kind) => {
+    const started = Date.now();
+    const found = await until(
+      `the ${kind} host-key question`,
+      async () => {
+        const seen = await evaluate(`(() => {
+          const card = document.querySelector("[data-host-key=${kind}]");
+          const tab = document.querySelector("[role=tab][aria-selected=true]");
+          if (!card) return { missing: true, tab: tab?.dataset.tabState ?? null };
+          const shown = (which) =>
+            card.querySelector("[data-fingerprint=" + which + "]")?.textContent;
+          return {
+            held: card.hasAttribute("data-card-held"),
+            ready: !card.querySelector("button:disabled"),
+            text: card.textContent,
+            presented: shown("presented"),
+            stored: shown("stored"),
+          };
+        })()`);
+        if (seen.ready) return seen;
+        throw new Error(
+          seen.missing
+            ? `no card yet, the selected tab ${seen.tab}`
+            : seen.held
+              ? "the card is shown, held"
+              : "the card is shown, its buttons off (no session yet)",
+        );
+      },
+      // Three of the app's connect timeouts, and a little for the card.
+      3 * 15_000 + 5_000,
     );
+    const took = Date.now() - started;
+    if (took > 5_000) {
+      console.log(
+        `note: the ${kind} host-key question took ${(took / 1000).toFixed(1)} s`,
+      );
+    }
+    return found;
+  };
   // With the mouse: a button something is drawn over fails here.
   const decideHostKey = (decision) =>
     mouseClick(evaluate, `[data-decision=${decision}]`);
@@ -3196,6 +3341,8 @@ async function main() {
   );
   step("full-screen program output is handled");
 
+  await zmodemOffers({ type, evaluate, screen, screenshot, step });
+
   await inputOrigins({ type, evaluate, mouse, centreOf, devtools, step });
 
   // Resizing the window resizes the remote terminal.
@@ -3339,8 +3486,13 @@ async function main() {
       "clear-scrollback",
       "save-scrollback",
       "hex-view",
+      // Record the typed lines as a snippet's steps (#162).
+      "record",
       "disconnect",
       "multi-send",
+      // ZMODEM to and from the device's rz and sz (#135).
+      "send-file",
+      "receive-file",
     ])
   ) {
     fail(`the header's menu offers ${JSON.stringify(headerEntries)}`);
@@ -3594,10 +3746,9 @@ async function main() {
     (await screen()).includes("down up"),
   );
   const logFolder = join(appData, "logs");
+  // Kept apart by the workspace's id (#151): `<folder name>-<short id>`.
   const hostLogs = join(
-    logFolder,
-    "workspaces",
-    "smoke-workspace",
+    workspaceLogs(logFolder, "smoke-workspace"),
     "Lab",
     "smoke-r1",
   );
@@ -3628,8 +3779,22 @@ async function main() {
   ) {
     fail("the logging setting does not warn that logs can contain secrets");
   }
-  // The Backspace and Delete settings are among the connection settings.
-  for (const key of ["backspace", "delete_key"]) {
+  // The Backspace and Delete settings are among the connection settings, and
+  // so are the line options of telnet and raw TCP (#133), with the raw
+  // protocol among the protocols to choose, and the proxy and its login
+  // (#127).
+  for (const key of [
+    "backspace",
+    "delete_key",
+    "enter_sends",
+    "local_echo",
+    "telnet_tls",
+    "tls_ca_file",
+    "log_actions",
+    "proxy",
+    "proxy_login",
+    "proxy_command",
+  ]) {
     if (
       !(await evaluate(
         `!!document.querySelector(${JSON.stringify(`${HOST_EDITOR} [data-setting=${key}]`)})`,
@@ -3638,11 +3803,94 @@ async function main() {
       fail(`the host editor has no ${key} setting`);
     }
   }
+  if (
+    !(await evaluate(
+      `!!document.querySelector(${JSON.stringify(`${HOST_EDITOR} [data-setting=protocol] option[value=raw]`)})`,
+    ))
+  ) {
+    fail("the host editor's protocol setting does not offer raw TCP");
+  }
   await closeHostEditor(evaluate);
   if (!(await hostActionOffered(evaluate, "data-open-logs"))) {
     fail("the side panel has no action to open the host's log folder");
   }
   step("sessions were logged as plain text by workspace, path, host and time");
+
+  // Where logs go and what the files are called (#151): per computer, in
+  // Preferences. A template the core refuses says why and is not saved; a
+  // ticket in the name is asked over the pane as the session opens.
+  const preferencesFile = join(appData, "preferences.yaml");
+  const setPreference = (name, value) =>
+    evaluate(`(() => {
+      const field = document.querySelector(${JSON.stringify(`${PREFERENCES} [name=${name}]`)});
+      field.value = ${JSON.stringify(value)};
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+  const slashes = (path) => path.replace(/[\\/]+/g, "/").toLowerCase();
+  await openPreferences(evaluate);
+  await until("the session log section", () =>
+    evaluate(
+      `!!document.querySelector("${PREFERENCES} [data-log-folder-now]")`,
+    ),
+  );
+  if (
+    !slashes(await text(`${PREFERENCES} [data-log-folder-now]`)).includes(
+      slashes(logFolder),
+    )
+  ) {
+    fail(
+      `the preferences say logs go to: ${await text(`${PREFERENCES} [data-log-folder-now]`)}`,
+    );
+  }
+  await setPreference("preference-log-file-name", "{nothing}");
+  await until("the refused template's reason", async () =>
+    (await text(`${PREFERENCES} [data-log-name-error]`)).includes("{nothing}"),
+  );
+  if (readFileSync(preferencesFile, "utf8").includes("{nothing}")) {
+    fail("a file name template the core refuses was saved");
+  }
+  await setPreference("preference-log-file-name", "{ticket}_{host}");
+  await until("the file name template saved", () =>
+    readFileSync(preferencesFile, "utf8").includes("{ticket}_{host}"),
+  );
+  await closePreferences(evaluate);
+
+  await doubleClick(hostButton);
+  await until("the credentials prompt", async () =>
+    (await text("main h2")).includes("smoke-r1"),
+  );
+  await fillForm({ username: USERNAME, password: PASSWORD });
+  await until("the ticket question over the pane", () =>
+    evaluate(`!!document.querySelector("${SHOWN_SESSION} [data-log-ticket]")`),
+  );
+  if (existsSync(join(hostLogs, "CHG77_smoke-r1.log"))) {
+    fail("the log file was made before the ticket was answered");
+  }
+  await screenshot("log-ticket");
+  await fillForm({ "log-ticket": "CHG77" }, "[data-log-ticket] form");
+  await until(
+    "the Connected status",
+    async () => (await status()) === "Connected",
+  );
+  await until("the log file named with the ticket and the host", () =>
+    existsSync(join(hostLogs, "CHG77_smoke-r1.log")),
+  );
+  await sessionAction(evaluate, "disconnect");
+  await until("the closed status", async () =>
+    (await status()).startsWith("Closed"),
+  );
+  await closeTabOf(evaluate, SHOWN_SESSION);
+  await openPreferences(evaluate);
+  await setPreference("preference-log-file-name", "");
+  await until(
+    "the file name template back to the default",
+    () => !readFileSync(preferencesFile, "utf8").includes("{ticket}_{host}"),
+  );
+  await closePreferences(evaluate);
+  step(
+    "the log file name template was set in the preferences, a bad one refused, and the ticket was asked over the pane before the session opened",
+  );
 
   // Each host shows its role's icon and colour in the tree, and so does its
   // session's header; a role the workspace does not define shows neutrally.
@@ -3837,6 +4085,18 @@ async function main() {
     step,
   });
 
+  await terminalKeys({
+    evaluate,
+    fillForm,
+    doubleClick,
+    text,
+    status,
+    screen,
+    type,
+    devtools,
+    step,
+  });
+
   await pasteSafety({
     evaluate,
     fillForm,
@@ -3856,6 +4116,7 @@ async function main() {
   await crashedSessionWindow({ evaluate, devtools, step });
 
   await hungSessionWindow({ evaluate, devtools, step });
+  await systemSshFromSessionWindow({ evaluate, devtools, step });
 
   await webLinks({ evaluate, text, screenshot, step });
 
@@ -3868,6 +4129,10 @@ async function main() {
     screenshot,
     step,
   });
+
+  await exportHosts({ evaluate, step });
+
+  await tftpServer({ evaluate, screenshot, step });
 
   await secureCrtImport({ evaluate, fillForm, text, screenshot, step });
 
@@ -4129,6 +4394,24 @@ function evaluateIn(devtools) {
   return evaluate;
 }
 
+/** What the shell's command `command` answers to `args`, through the page
+ * of `evaluate` (`evaluateIn`): awaited, as `evaluate` itself does not. */
+async function invokeShell(evaluate, command, args = {}) {
+  const { result, exceptionDetails } = await evaluate.devtools.send(
+    "Runtime.evaluate",
+    {
+      expression: `window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`,
+      awaitPromise: true,
+      returnByValue: true,
+    },
+  );
+  if (exceptionDetails) {
+    const detail = exceptionDetails.exception?.description ?? "";
+    fail(`${command} failed: ${exceptionDetails.text} ${detail}`);
+  }
+  return result.value;
+}
+
 /** Ends `app` and starts it again (with `env` added to its environment);
  * resolves to the new one and its page. */
 async function restartApp(app, devtools, env = {}) {
@@ -4211,6 +4494,10 @@ async function vault({ app, devtools, evaluate, step }) {
     ),
   );
   step("the Credentials view marked a missing profile and set it up");
+  // vault-r1 was written on disk while the workspace was open: with its
+  // profile set up, its stored login waits for a yes (#343), unless the
+  // workspace was first noted after the file came.
+  await sendWaitingLogins(evaluate, "vault-r1");
 
   // Turning the vault on asks for the password twice, with the warning.
   await clickOn("[data-open-preferences]");
@@ -4395,7 +4682,183 @@ async function vault({ app, devtools, evaluate, step }) {
     "the headless binary was refused while the vault was locked, and got the login from the unlocked app once the user allowed it",
   );
 
+  await lockWhileRunning({ current: next, step });
+
   return vaultUpkeep({ current: next, vaultFile, hostRow, step });
+}
+
+/**
+ * Locking the vault while the app runs (#96), on the unlocked app `current`
+ * with vault-r1's session connected: the status line's Lock locks it, the
+ * session stays connected and the headless binary is told "locked"; the
+ * device ends the session, and Enter's reconnect asks for the master
+ * password in the pane, then logs in with the vault's profile. Then the
+ * palette's Lock, and the status line's Unlock asks over the window.
+ */
+async function lockWhileRunning({ current, step }) {
+  const { evaluate, devtools } = current;
+  const shown = (selector) =>
+    evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
+  const status = () =>
+    evaluate(
+      `document.querySelector("${SHOWN_SESSION} [role=status]")?.textContent ?? ""`,
+    );
+  const type = async (keys) => {
+    for (const char of keys) {
+      const key =
+        char === "\r"
+          ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
+          : { key: char };
+      await devtools.send("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        text: char,
+        ...key,
+      });
+      await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+    }
+  };
+  const giveMaster = (card) =>
+    evaluate(`(() => {
+      const input = document.querySelector(${JSON.stringify(`${card} [name=vault-unlock-card-password]`)});
+      input.value = ${JSON.stringify(MASTER_PASSWORD)};
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.form.requestSubmit();
+    })()`);
+  const vaultSays = (status) =>
+    until(`the vault ${status} on the status line`, () =>
+      shown(`[data-status-line] [data-status-vault=${status}]`),
+    );
+
+  await mouseClick(evaluate, "[data-status-line] [data-vault-lock]");
+  await vaultSays("locked");
+  if ((await status()) !== "Connected")
+    fail(`locking the vault left the session ${await status()}`);
+  const lockedCli = headlessCredentials("vault-r1.yaml");
+  if (lockedCli.status !== 1 || !lockedCli.stderr.includes("locked")) {
+    fail(
+      `enodix-cli after the Lock: ${lockedCli.status} ${lockedCli.stderr} ${lockedCli.error ?? ""}`,
+    );
+  }
+  step(
+    "the status line's Lock locked the vault: the session stayed connected, the headless binary was told it is locked",
+  );
+
+  await mouseClick(evaluate, `${SHOWN_SESSION} .xterm`);
+  await type("exit\r");
+  await until("the closed status", async () =>
+    (await status()).startsWith("Closed"),
+  );
+  await type("\r");
+  const paneCard = `${SHOWN_SESSION} [data-vault-unlock-card]`;
+  await until("the master password asked in the pane", () => shown(paneCard));
+  if (!(await shown(`${paneCard}[data-app-question]`)))
+    fail("the master password card is not marked as the app's question");
+  await giveMaster(paneCard);
+  await until(
+    "the reconnected session",
+    async () => (await status()) === "Connected",
+  );
+  await vaultSays("unlocked");
+  if (await shown("[data-vault-unlock-card]"))
+    fail("the master password card stayed after the unlock");
+  step(
+    "Enter's reconnect asked for the master password in the pane, then logged in with the vault's profile",
+  );
+
+  await pressKey(evaluate, "k", "KeyK", CTRL);
+  await until("the palette", () => shown("input[name=palette-query]"));
+  await paletteChoose(
+    evaluate,
+    "lock the vault",
+    '[data-palette-command="vault-lock"]',
+  );
+  await vaultSays("locked");
+  await mouseClick(evaluate, "[data-status-line] [data-vault-unlock]");
+  const windowCard = "[data-vault-unlock-card]";
+  await until("the master password asked over the window", () =>
+    shown(windowCard),
+  );
+  await giveMaster(windowCard);
+  await vaultSays("unlocked");
+  step("the palette's Lock locked it, the status line's Unlock unlocked it");
+
+  // The idle lock's minutes, in Preferences: written to the file, then
+  // set back to never, so the rest of the run is not locked under it.
+  const minutesField = `${PREFERENCES} [name=vault-lock-minutes]`;
+  const setMinutes = (minutes) =>
+    evaluate(`(() => {
+      const field = document.querySelector(${JSON.stringify(minutesField)});
+      field.value = ${JSON.stringify(String(minutes))};
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+  const preferencesSay = (line) =>
+    readFileSync(join(appData, "preferences.yaml"), "utf8")
+      .split(/\r?\n/)
+      .includes(line);
+  await openPreferences(evaluate);
+  await until("the idle lock's minutes", () => shown(minutesField));
+  await setMinutes(15);
+  await until("the idle lock saved", () =>
+    preferencesSay("vault_lock_minutes: 15"),
+  );
+  await setMinutes(0);
+  await until("the idle lock saved as never", () =>
+    preferencesSay("vault_lock_minutes: 0"),
+  );
+  step("the idle lock's minutes were set in Preferences and written");
+
+  // Locking when the computer locks or sleeps (#96): on as it starts,
+  // turned off and on again, each written. The run cannot lock the
+  // computer itself: the shell's tests give it those events.
+  const withComputer = `${PREFERENCES} [name=vault-lock-with-computer]`;
+  const withComputerChecked = () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(withComputer)})?.checked ?? null`,
+    );
+  await until("the lock with the computer shown", () => shown(withComputer));
+  const label = await evaluate(
+    `document.querySelector(${JSON.stringify(withComputer)}).closest("label").textContent`,
+  );
+  if (!label.includes("Lock when the computer locks or sleeps"))
+    fail(`the lock with the computer reads "${label}"`);
+  if ((await withComputerChecked()) !== true)
+    fail("locking with the computer is not on as it starts");
+  await mouseClick(evaluate, withComputer);
+  await until("the lock with the computer saved as off", () =>
+    preferencesSay("vault_lock_with_computer: false"),
+  );
+  if ((await withComputerChecked()) !== false)
+    fail("the lock with the computer still shows on");
+  await mouseClick(evaluate, withComputer);
+  await until("the lock with the computer saved as on", () =>
+    preferencesSay("vault_lock_with_computer: true"),
+  );
+  // What is watched is said (#355): the shell answers it once its watcher
+  // has started, and the option says so exactly when the session locking
+  // is not heard (a runner's session may refuse its notifications).
+  const watchNote = `${PREFERENCES} [data-computer-watch]`;
+  let watch = null;
+  await until("the computer watcher says what it watches", async () => {
+    watch = await invokeShell(evaluate, "computer_watch_status");
+    return watch && watch.problem !== "not watched yet: starting";
+  });
+  if (!watch.locking) {
+    await until("the option says the computer locking is not heard", () =>
+      shown(watchNote),
+    );
+    const said = await evaluate(
+      `document.querySelector(${JSON.stringify(watchNote)}).textContent`,
+    );
+    if (watch.problem && !said.includes(watch.problem))
+      fail(`the note beside the option reads "${said}"`);
+  } else if (await shown(watchNote)) {
+    fail("the option says the computer is not watched while it is");
+  }
+  step(
+    `what the computer watcher hears is said beside the option (locking ${watch.locking}, sleep ${watch.sleeping})`,
+  );
+  await closePreferences(evaluate);
+  step("locking with the computer showed on, was turned off and on, written");
 }
 
 const NEW_MASTER_PASSWORD = "smoke n3w master password";
@@ -4735,6 +5198,16 @@ async function noKeychain({ current, vaultFile, step }) {
   await until("the Credentials view's vault note", () =>
     shown(`${profilesDialog} [data-profiles-needs-vault]`),
   );
+  // Why there is no keychain, said plainly (#97): on Linux, no Secret
+  // Service in the session; here the variable that turns it off.
+  const absent = await textOf(`${profilesDialog} [data-profiles-no-keychain]`);
+  if (
+    !/No keychain is available here/.test(absent) ||
+    !/ENODIX_CREDENTIAL_STORE=none/.test(absent) ||
+    !/only in the vault/.test(absent)
+  )
+    fail(`the Credentials view on the missing keychain: ${absent}`);
+  step("without a keychain, the Credentials view said why");
   await newProfile(ev);
   await fillForm(
     {
@@ -4770,6 +5243,8 @@ async function noKeychain({ current, vaultFile, step }) {
   if (!existsSync(vaultFile)) fail("no vault file after turning it on");
   if (await shown(`${profilesDialog} [data-profiles-needs-vault]`))
     fail("the vault note stayed after turning the vault on");
+  if (!(await shown(`${profilesDialog} [data-profiles-no-keychain]`)))
+    fail("the missing keychain went unsaid once the vault was on");
   await showSideView(ev, "hosts");
   step(
     "without a keychain, saving a profile offered the vault, and the profile went into it",
@@ -5079,6 +5554,9 @@ async function pythonBridge({ evaluate, screenshot, step, ready }) {
         production: d.querySelector("[data-job-production-names]")?.textContent ?? "",
         startDisabled: d.querySelector("[data-job=start]").disabled,
         parallel: !!d.querySelector("[data-job-parallel]"),
+        unencrypted: [...d.querySelectorAll("[data-job-host]")]
+          .filter((r) => r.querySelector("[data-job-unencrypted]"))
+          .map((r) => r.dataset.jobHost),
       };
     })()`);
     const targets = [
@@ -5090,6 +5568,13 @@ async function pythonBridge({ evaluate, screenshot, step, ready }) {
       fail(`the script's pre-flight lists ${json(plan)}`);
     if (plan.production !== "jobs-r1" || !plan.startDisabled || plan.parallel)
       fail(`the script's production confirmation: ${json(plan)}`);
+    // A script picks its own way to a host: even the telnet host is not
+    // marked unencrypted here, only in a snippet or backup job (#134).
+    if (json(plan.unencrypted) !== json([]))
+      fail(`a script's pre-flight marks ${json(plan.unencrypted)} unencrypted`);
+    step(
+      "a script job's pre-flight marks no host as telnet (unencrypted) (#134)",
+    );
     await clickOn(`${dialog} [name=job-confirm-production]`);
     await until("the script's start enabled", () =>
       evaluate(
@@ -5307,6 +5792,8 @@ async function enrichment({ evaluate, screenshot, step, ready }) {
     );
     const folderRow = 'nav button[data-item=folder][data-path="Enrich"]';
     await until("the Enrich folder in the tree", () => exists(folderRow));
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the Enrich hosts");
 
     /** Fill in from the side panel's `button`; resolves at the review. */
     const fillIn = async (row, button, hosts) => {
@@ -6040,6 +6527,167 @@ async function highlighting({ evaluate, fillForm, type, screenshot, step }) {
 }
 
 /**
+ * Keys of the announced terminal type (#109): a host announcing vt100 sends
+ * its own bytes for F1, F5, Home, Delete and the keypad (while the device has
+ * turned application keypad mode on), a linux host the console's, and an
+ * xterm host what xterm.js sends. The test server's `keys` command shows
+ * each chunk it receives in hex.
+ */
+async function terminalKeys({
+  evaluate,
+  fillForm,
+  doubleClick,
+  text,
+  status,
+  screen,
+  type,
+  devtools,
+  step,
+}) {
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
+  const press = async (key, code, windowsVirtualKeyCode) => {
+    const event = { key, code, windowsVirtualKeyCode };
+    await devtools.send("Input.dispatchKeyEvent", {
+      type: "keyDown",
+      ...event,
+    });
+    await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
+  };
+  const keys = {
+    F1: () => press("F1", "F1", 112),
+    F5: () => press("F5", "F5", 116),
+    F12: () => press("F12", "F12", 123),
+    Home: () => press("Home", "Home", 36),
+    End: () => press("End", "End", 35),
+    Delete: () => press("Delete", "Delete", 46),
+    Numpad5: () => press("5", "Numpad5", 101),
+    NumpadEnter: () => press("Enter", "NumpadEnter", 13),
+  };
+  // Each host, what it should have received for the keys in order, nothing
+  // for a key its type does not have.
+  const hosts = [
+    {
+      name: "keys-vt100",
+      type: "vt100",
+      expect: [
+        ["F1", "1b4f50"],
+        ["F5", "1b4f74"],
+        ["F12", "1b5b32347e"],
+        ["Home", "1b5b48"],
+        ["End", "1b5b46"],
+        ["Delete", "1b5b337e"],
+        ["Numpad5", "1b4f75"],
+        ["NumpadEnter", "1b4f4d"],
+      ],
+    },
+    {
+      name: "keys-linux",
+      type: "linux",
+      expect: [
+        ["F1", "1b5b5b41"],
+        ["F5", "1b5b5b45"],
+        ["F12", "1b5b32347e"],
+        ["Home", "1b5b317e"],
+        ["End", "1b5b347e"],
+        ["Delete", "1b5b337e"],
+        ["Numpad5", "35"],
+        ["NumpadEnter", "0d"],
+      ],
+    },
+    {
+      name: "keys-xterm",
+      type: "xterm-256color",
+      expect: [
+        ["F1", "1b4f50"],
+        ["F5", "1b5b31357e"],
+        ["F12", "1b5b32347e"],
+        ["Home", "1b5b48"],
+        ["End", "1b5b46"],
+        ["Delete", "1b5b337e"],
+        ["Numpad5", "35"],
+        ["NumpadEnter", "0d"],
+      ],
+    },
+  ];
+  for (const host of hosts) {
+    writeFileSync(
+      join(workspace, `${host.name}.yaml`),
+      `address: 127.0.0.1\nport: ${SSH_PORT}\nterminal_type: ${host.type}\n`,
+    );
+    const button = `[data-host="${host.name}.yaml"]`;
+    await until("the host in the tree", () => exists(button));
+    await doubleClick(button);
+    await until("the credentials prompt", async () =>
+      (await text("main h2")).includes(host.name),
+    );
+    await fillForm({ username: USERNAME, password: PASSWORD });
+    await until(
+      "the Connected status",
+      async () => (await status()) === "Connected",
+    );
+    await until("the shell prompt", async () =>
+      (await screen()).includes("test-ssh$"),
+    );
+    // The device turns application keypad mode on, as a menu program does.
+    await type("keys\r");
+    await until("the keys command running", async () =>
+      /keys\s*$/.test((await screen()).trimEnd()),
+    );
+    for (const [name, hex] of host.expect) {
+      const before = (await screen()).match(/key [0-9a-f]+/g)?.length ?? 0;
+      await keys[name]();
+      if (hex === null) {
+        // Nothing is sent: a key that is sent afterwards is the next line.
+        await keys.Delete();
+        await until(`${host.name}: Delete after ${name}`, async () => {
+          const lines = (await screen()).match(/key [0-9a-f]+/g) ?? [];
+          return lines.length === before + 1 && lines.at(-1) === "key 1b5b337e";
+        });
+        continue;
+      }
+      await until(`${host.name}: ${name} sent ${hex}`, async () => {
+        const lines = (await screen()).match(/key [0-9a-f]+/g) ?? [];
+        return lines.length > before && lines.at(-1) === `key ${hex}`;
+      });
+    }
+    await type("q");
+    await until("the prompt after keys", async () =>
+      /q\s*test-ssh\$/.test(await screen()),
+    );
+    step(`a ${host.type} host sent the keys of its terminal type`);
+    // Close the session (answering the question a live one asks) and
+    // forget the host, so later steps find the tree as it was.
+    const tab = await evaluate(
+      `document.querySelector(${JSON.stringify(SHOWN_SESSION)})?.dataset.tab ?? null`,
+    );
+    if (tab === null) fail("no tab shows the keys session");
+    await mouseClick(
+      evaluate,
+      `[data-tab-bar] [data-tab="${tab}"] [data-tab-close]`,
+    );
+    await until(
+      "the keys tab closed or its question",
+      async () =>
+        (await exists("[data-confirm-close]")) ||
+        !(await exists(`.slot[data-tab="${tab}"]`)),
+    );
+    if (await exists("[data-confirm-close]")) {
+      await mouseClick(evaluate, "[data-confirm=close]");
+    }
+    await until(
+      "the keys tab closed",
+      async () => !(await exists(`.slot[data-tab="${tab}"]`)),
+    );
+    rmSync(join(workspace, `${host.name}.yaml`));
+    await until(
+      "the keys host gone from the tree",
+      async () => !(await exists(button)),
+    );
+  }
+}
+
+/**
  * Snippets: the empty Snippets view offers the first, which is created
  * and saved to the workspace; the view's filter narrows the list; it is
  * sent to a host session from the view and from the palette (its host's
@@ -6176,6 +6824,76 @@ async function snippets({
   );
   if (fileText() !== savedText) fail("Discard changed the snippets file");
   step("closing a snippet tab with unsaved text asked first");
+
+  // The steps are written in the editor (#162): a text becomes steps, a
+  // step with a bad pattern shows the core's problem beside the field and
+  // cannot be saved, and fixed it is written to the snippets file beside
+  // the other snippets. Nothing is run from here.
+  const setField = (selector, value) =>
+    evaluate(`(() => {
+      const element = document.querySelector(${json(selector)});
+      if (!element) throw new Error("no field " + ${json(selector)});
+      element.value = ${json(value)};
+      element.dispatchEvent(new Event(element.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+    })()`);
+  const stepField = (at, field) =>
+    `[data-view=snippet] [data-step="${at}"] [data-step-field=${field}]`;
+  await clickOn("[data-snippet-new]");
+  await until("the snippet editor tab", () => exists(inTab));
+  await setField("#snippet-name", "Smoke steps");
+  await setField("#snippet-text", "show clock");
+  await clickOn("[data-snippet-use-steps]");
+  await until("the steps editor", () =>
+    exists("[data-view=snippet] [data-steps-editor]"),
+  );
+  if (await exists("[data-view=snippet] textarea"))
+    fail("the text is still there beside the steps");
+  await clickOn("[data-view=snippet] [data-step-add]");
+  await until("a second step", () => exists(stepField(1, "send")));
+  await setField(stepField(1, "send"), "echo ready");
+  await setField(stepField(1, "wait"), "for");
+  await until("the pattern field", () => exists(stepField(1, "waitPattern")));
+  await setField(stepField(1, "waitPattern"), "/[unclosed/");
+  await until("the core's problem beside the field", () =>
+    exists('[data-view=snippet] [data-step="1"] [data-step-problem="wait:1"]'),
+  );
+  if (
+    !(await evaluate(
+      `document.querySelector("[data-view=snippet] [data-snippet-save]").disabled`,
+    ))
+  )
+    fail("Save is on with a step the core refuses");
+  step("a step with a bad pattern showed its problem and could not be saved");
+  await setField(stepField(1, "waitPattern"), "/ready/");
+  await setField(stepField(1, "timeout"), "7");
+  await until(
+    "the problem gone",
+    async () => !(await exists("[data-view=snippet] [data-step-problem]")),
+  );
+  await clickOn("[data-view=snippet] [data-snippet-save]");
+  await until("the steps in the snippets file", () => {
+    const written = fileText();
+    return (
+      written.includes("Smoke steps:") &&
+      written.includes("- show clock") &&
+      written.includes("wait: /ready/") &&
+      written.includes("timeout: 7") &&
+      written.includes("Smoke check:") &&
+      !written.includes("unclosed")
+    );
+  });
+  step("steps added in the snippet editor were checked and saved to the file");
+  // Back as it was for what follows.
+  await clickOn("[data-snippet-cancel]");
+  await until(
+    "the steps editor tab closed",
+    async () => !(await exists(inTab)),
+  );
+  writeFileSync(file, savedText);
+  await until(
+    "the steps snippet gone from the panel",
+    async () => !(await exists('[data-snippet="Smoke steps"]')),
+  );
 
   // The filter narrows the list as the user types (the core matches every
   // word in the name, group or text), keeping the groups.
@@ -6399,14 +7117,152 @@ async function snippets({
   await until("the bar shown again", () => exists(bar));
   step("the button bar was hidden and shown again");
 
+  // The command guard (#120): a snippet with a line that takes a device
+  // down asks first, naming the line, with Cancel focused (the host is not
+  // marked production: the preference asks, on by default). Cancelled,
+  // nothing is sent.
+  writeFileSync(file, "Guard check: |\n  guard-not-sent\n  reload\n");
+  writeFileSync(hostFile, `${hostText}buttons: [guard check]\n`);
+  await until("the guard check button", () =>
+    exists(`${bar} [data-button="guard check"]`),
+  );
+  await clickOn(`${bar} [data-button="guard check"]`);
+  const guarded = await until("the paste question naming the line", () =>
+    evaluate(`(() => {
+      const card = document.querySelector("${SHOWN_SESSION} [data-paste-confirm]");
+      const line = card?.querySelector("[data-guarded-line='2']");
+      return line && {
+        count: card.querySelector("[data-guarded]").dataset.guarded,
+        line: line.querySelector("code").textContent,
+        focused: document.activeElement?.dataset.paste ?? null,
+      };
+    })()`),
+  );
+  if (json(guarded) !== json({ count: "1", line: "reload", focused: "cancel" }))
+    fail(`the guarded line was shown as ${json(guarded)}`);
+  await screenshot("guarded-paste");
+  await clickOn(`${SHOWN_SESSION} [data-paste=cancel]`);
+  await until(
+    "the question answered",
+    async () => !(await exists(`${SHOWN_SESSION} [data-paste-confirm]`)),
+  );
+  await sleep(500);
+  if ((await screen()).includes("guard-not-sent"))
+    fail("a cancelled guarded paste sent a line");
+  step(
+    "a snippet with reload asked first, naming the line, and Cancel sent nothing",
+  );
+
   writeFileSync(hostFile, hostText);
   rmSync(file);
   await until("the bar gone with the pins", async () => !(await exists(bar)));
   // Steps, on the session the parts above left open (its host file is
   // still there, and the test server's shell).
   await snippetSteps({ evaluate, text, screen, type, screenshot, step });
+  await recordSteps({ evaluate, screen, type, screenshot, step });
   rmSync(hostFile);
   await showSideView(evaluate, "hosts");
+}
+
+/**
+ * "Record…" on a session (#162), on the session `snippetSteps` left open
+ * (the test server's shell, prompt `test-ssh$`): the menu starts it, the
+ * header shows it with Stop and Discard, two commands typed in the
+ * terminal become two steps, and Stop opens them as a new unsaved snippet
+ * in the steps editor. Nothing is written: Cancel closes it, and the
+ * snippets file is still not there.
+ */
+async function recordSteps({ evaluate, screen, type, screenshot, step }) {
+  const json = (value) => JSON.stringify(value);
+  const file = join(workspace, "_snippets.yaml");
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const recordingMark = `${SHOWN_SESSION} [data-recording]`;
+  const editor = "[data-view=snippet] [data-snippet-recorded]";
+  // The recorded draft's own view: an earlier step leaves another snippet
+  // tab open (saved, no steps), and it comes first in the page.
+  const draftView = "[data-view=snippet]:has([data-snippet-recorded])";
+  const focusTerminal = () =>
+    evaluate(
+      `document.querySelector(${json(`${SHOWN_SESSION} .xterm textarea`)}).focus()`,
+    );
+  // A command's answer, then the prompt back, at the end of the screen. The
+  // command may start its own line: late output can come after a prompt.
+  const answered = (command) => async () =>
+    new RegExp(String.raw`(?:\$ |\n)${command}\s+\S+\s+test-ssh\$\s*$`).test(
+      (await screen()).trimEnd(),
+    );
+
+  await showSessionTab(evaluate, "snip-r1");
+  // `snippetSteps` stopped two `later 8` commands whose words still come
+  // 8 s later: let them arrive first, so the answers below end the screen.
+  await until(
+    "the delayed words of the stopped runs",
+    async () => /^stay-b\s*$/m.test(await screen()),
+    30_000,
+  );
+  await clickOn(`${SHOWN_SESSION} [data-session-menu]`);
+  await until("the session's menu", () => exists("[data-session-actions]"));
+  await clickOn("[data-session-action=record]");
+  await until("the header saying it records", () => exists(recordingMark));
+  if (
+    !(await exists(`${recordingMark} [data-recording-stop]`)) ||
+    !(await exists(`${recordingMark} [data-recording-discard]`))
+  )
+    fail("the recording's header has no Stop or Discard");
+
+  // The menu took the keys: the terminal gets them back before typing.
+  await focusTerminal();
+  await type("size\r");
+  await until("the first command answered", answered("size"));
+  await focusTerminal();
+  await type("term\r");
+  await until("the second command answered", answered("term"));
+  await screenshot("recording");
+  step("Record… showed the recording in the header; two commands were typed");
+
+  await clickOn(`${recordingMark} [data-recording-stop]`);
+  await until("the recorded steps in a snippet tab", () => exists(editor));
+  if (await exists(recordingMark))
+    fail("the header still says it records after Stop");
+  const draft = await evaluate(`(() => {
+    const view = document.querySelector(${json(draftView)});
+    return {
+      unsaved: view.hasAttribute("data-unsaved"),
+      sends: [...view.querySelectorAll("[data-step-field=send]")].map(
+        (input) => input.value,
+      ),
+      waits: [...view.querySelectorAll("[data-step-field=waitPattern]")].map(
+        (input) => input.value,
+      ),
+      notes: view.querySelectorAll("[data-snippet-recorded-note]").length,
+    };
+  })()`);
+  if (
+    !draft.unsaved ||
+    draft.notes !== 0 ||
+    json(draft.sends) !== json(["size", "term"])
+  )
+    fail(`the recorded draft is ${json(draft)}`);
+  // The wait is the prompt as an escaped pattern (`test\-ssh\$`).
+  if (
+    draft.waits.some((wait) => !wait.replaceAll("\\", "").includes("test-ssh$"))
+  )
+    fail(`the recorded waits are not the prompt seen: ${json(draft.waits)}`);
+  if (existsSync(file)) fail("the recording wrote the snippets file");
+  await screenshot("recorded-draft");
+  step(
+    "Stop opened the two commands as an unsaved snippet with steps, each waiting for the prompt seen after it",
+  );
+
+  await clickOn(`${draftView} [data-snippet-cancel]`);
+  await until(
+    "the recorded snippet's tab closed",
+    async () => !(await exists(draftView)),
+  );
+  if (existsSync(file)) fail("closing the recorded draft wrote a snippet");
+  step("Cancel closed the recorded draft and nothing was written");
 }
 
 /**
@@ -6649,6 +7505,43 @@ async function snippetSteps({
     "a line with a character the host's encoding cannot hold was refused naming it, with no question and nothing sent",
   );
 
+  // A value kept from the output fills a later line, and a step whose
+  // condition does not hold is skipped (#162); the preview says both.
+  written("Smoke keep", [
+    "{send: size, wait: '/x\\d+\\s/', capture: {rows: '/x(\\d+)/'}}",
+    "{send: 'later 0 kept-{{rows}}', wait: '/kept-\\d+/'}",
+    "{send: size, wait: x, unless: kept-}",
+  ]);
+  await until("the snippet that keeps a value in the panel", () =>
+    exists(snippet("Smoke keep")),
+  );
+  await asked("Smoke keep");
+  const keepRows = await rows();
+  const keepExpected = [
+    "1. Send “size”, wait for “/x\\d+\\s/” (up to 30 s); then keep {{rows}} from “/x(\\d+)/”",
+    "2. Send “later 0 kept-{{rows}}”, wait for “/kept-\\d+/” (up to 30 s) ({{rows}} kept from the device, filled as it runs)",
+    "3. Unless the last output showed “kept-”: send “size”, wait for “x” (up to 30 s)",
+  ];
+  if (json(keepRows) !== json(keepExpected))
+    fail(`the steps' question shows ${json(keepRows)}`);
+  await clickOn("[data-steps=run]");
+  const kept = await ended("finished", "Smoke keep");
+  if (!kept.includes("Done: every step ran."))
+    fail(`the run that keeps a value ended with ${json(kept)}`);
+  const keptScreen = await screen();
+  const rowsShown = /\d+x(\d+)/.exec(keptScreen.split("$ size").at(-1) ?? "");
+  if (!rowsShown || !keptScreen.includes(`$ later 0 kept-${rowsShown[1]}`))
+    fail(
+      `the kept value did not fill the next line: ${json(keptScreen.slice(-300))}`,
+    );
+  if ((keptScreen.split("kept-").at(-1) ?? "").includes("$ size"))
+    fail("a step whose condition did not hold was sent");
+  await noError("after a run that kept a value");
+  await dismiss();
+  step(
+    "a value kept from a step's output filled the next line, and a step whose condition did not hold was skipped; the question showed both",
+  );
+
   rmSync(file);
   await until(
     "the stepped snippets gone from the panel",
@@ -6867,6 +7760,7 @@ async function puttyImport({ evaluate, fillForm, text, screenshot, step }) {
       "",
       key("pty-raw"),
       '"HostName"="192.0.2.91"',
+      '"PortNumber"=dword:00001b59',
       '"Protocol"="raw"',
       "",
     ].join("\r\n"),
@@ -6884,7 +7778,7 @@ async function puttyImport({ evaluate, fillForm, text, screenshot, step }) {
   const rows = await evaluate(
     `[...document.querySelectorAll("${dialog} [data-preview-host]")].map((row) => row.dataset.previewHost + ":" + row.dataset.outcome).join(" ")`,
   );
-  const expected = "pty-router:create pty-console:create pty-raw:skip";
+  const expected = "pty-router:create pty-console:create pty-raw:create";
   if (rows !== expected) fail(`the PuTTY preview rows ${json(rows)}`);
   if ((await text(dialog)).includes(secret))
     fail("the PuTTY preview shows the stored password");
@@ -6894,19 +7788,22 @@ async function puttyImport({ evaluate, fillForm, text, screenshot, step }) {
   const router = readFileSync(join(workspace, "pty-router.yaml"), "utf8");
   const wanted = `address: 192.0.2.90\nprotocol: ssh\nport: 2222\ncredential_profile: ptyops\nlegacy_crypto: true\nbackspace: control-h\n`;
   if (router !== wanted) fail(`pty-router.yaml holds ${json(router)}`);
-  if (existsSync(join(workspace, "pty-raw.yaml")))
-    fail("the raw session was imported");
+  // A raw session is a raw TCP host (#133).
+  const raw = readFileSync(join(workspace, "pty-raw.yaml"), "utf8");
+  if (raw !== `address: 192.0.2.91\nprotocol: raw\nport: 7001\n`)
+    fail(`pty-raw.yaml holds ${json(raw)}`);
   if ((await text(dialog)).includes(secret))
     fail("the PuTTY report shows the stored password");
   rmSync(join(workspace, "pty-router.yaml"));
   rmSync(join(workspace, "pty-console.yaml"));
+  rmSync(join(workspace, "pty-raw.yaml"));
   await clickOn(`${dialog} [data-session-import=close]`);
   await until(
     "the PuTTY import tab closed",
     async () => !(await exists(dialog)),
   );
   step(
-    "a PuTTY .reg export is previewed and imported with its port read as hexadecimal, an old cipher turning Legacy crypto on, a raw session listed, and its proxy password never read",
+    "a PuTTY .reg export is previewed and imported with its port read as hexadecimal, an old cipher turning Legacy crypto on, a raw session imported as a raw host, and its proxy password never read",
   );
 }
 
@@ -7180,6 +8077,271 @@ async function secureCrtImport({ evaluate, fillForm, text, screenshot, step }) {
   );
   step(
     "a SecureCRT export is previewed with its profiles proposed and its stored password left behind, then imported with its jump host",
+  );
+}
+
+/**
+ * Export hosts… (#148): the add menu's last entry is there. The system's
+ * save dialog cannot be driven, so the command behind it is called through
+ * the page with a file in the user data folder: a CSV of the hosts a filter
+ * shows, and the JSON of the same. The notice (`[data-export-notice]`)
+ * only follows the save dialog, which cannot be answered from here, so it
+ * is not checked.
+ */
+/**
+ * Fetches `file` from the TFTP server on 127.0.0.1:`port` as a device
+ * does (RFC 1350, 512-byte blocks): `{ data }`, `{ error, message }`, or
+ * `{ noReply: true }` when nothing answers within `wait` ms.
+ */
+function tftpGet(port, file, wait = 3000) {
+  return new Promise((resolve) => {
+    const socket = createSocket("udp4");
+    const chunks = [];
+    let settled = false;
+    let timer = null;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      // Closed a moment later: the last acknowledgement goes out first.
+      setTimeout(() => socket.close(), 500);
+      resolve(value);
+    };
+    const waitFor = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => done({ noReply: true }), wait);
+    };
+    socket.on("message", (message, from) => {
+      const opcode = message.readUInt16BE(0);
+      if (opcode === 5) {
+        done({
+          error: message.readUInt16BE(2),
+          message: message.subarray(4, message.length - 1).toString(),
+        });
+        return;
+      }
+      if (opcode !== 3) {
+        done({ error: -1, message: `opcode ${opcode}` });
+        return;
+      }
+      const block = message.readUInt16BE(2);
+      chunks[block - 1] = message.subarray(4);
+      socket.send(
+        Buffer.from([0, 4, message[2], message[3]]),
+        from.port,
+        from.address,
+      );
+      if (message.length - 4 < 512)
+        done({ data: Buffer.concat(chunks).toString() });
+      else waitFor();
+    });
+    const request = Buffer.concat([
+      Buffer.from([0, 1]),
+      Buffer.from(file),
+      Buffer.from([0]),
+      Buffer.from("octet"),
+      Buffer.from([0]),
+    ]);
+    waitFor();
+    socket.send(request, port, "127.0.0.1");
+  });
+}
+
+/**
+ * The temporary TFTP server (#137): the palette opens its panel, which
+ * starts read only and for the open sessions' devices by default. Started
+ * on 127.0.0.1 answering any address (the test is its own device), it
+ * shows in the status line; a device fetches a file, a name outside the
+ * folder is refused, both in the panel's log; Stop in the status line
+ * closes the port.
+ */
+async function tftpServer({ evaluate, screenshot, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const SMOKE_CONFIG = "hostname smoke\n";
+  const folder = join(userData, "tftp");
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "smoke.cfg"), SMOKE_CONFIG);
+
+  await pressKey(evaluate, "k", "KeyK", CTRL);
+  await until("the palette", () => exists("input[name=palette-query]"));
+  await paletteChoose(evaluate, "tftp", '[data-palette-command="tftp-server"]');
+  await until("the TFTP panel's form", () =>
+    exists("[data-dialog=tftp] [data-tftp-form]"),
+  );
+  await until("the TFTP panel's addresses", () =>
+    evaluate(
+      `document.querySelectorAll("[name=tftp-address] option").length > 0`,
+    ),
+  );
+  const defaults = await evaluate(`(() => {
+    const ticked = (name) => document.querySelector("[name=" + name + "]").checked;
+    return {
+      any: ticked("tftp-any-address"),
+      write: ticked("tftp-allow-write"),
+      minutes: document.querySelector("[name=tftp-minutes]").value,
+      also: document.querySelector("[name=tftp-also]")?.value ?? null,
+    };
+  })()`);
+  // Limited to the open sessions, it offers addresses to type (#352).
+  if (
+    defaults.any ||
+    defaults.write ||
+    defaults.minutes !== "30" ||
+    defaults.also !== ""
+  )
+    fail(`the TFTP form's defaults: ${json(defaults)}`);
+  if (await exists("[data-status-line] [data-status-tftp]"))
+    fail("the status line shows a TFTP server before one started");
+
+  await evaluate(`(() => {
+    const set = (name, value, event) => {
+      const input = document.querySelector("[name=" + name + "]");
+      if (input.type === "checkbox") input.checked = value;
+      else input.value = value;
+      input.dispatchEvent(new Event(event, { bubbles: true }));
+    };
+    set("tftp-folder", ${json(folder)}, "input");
+    set("tftp-address", "127.0.0.1", "change");
+    set("tftp-port", ${json(String(TFTP_PORT))}, "input");
+    set("tftp-minutes", "5", "input");
+    set("tftp-any-address", true, "change");
+  })()`);
+  await until("the loopback note", () => exists("[data-tftp-loopback]"));
+  await mouseClick(evaluate, "[data-tftp-start]");
+  const address = `127.0.0.1:${TFTP_PORT}`;
+  await until("the TFTP server listening", async () => {
+    const error = await evaluate(
+      `document.querySelector("[data-tftp-error]")?.textContent ?? ""`,
+    );
+    if (error) fail(`the TFTP server did not start: ${error}`);
+    return exists(`[data-tftp-running="${address}"]`);
+  });
+  await until("the TFTP server in the status line", () =>
+    exists(`[data-status-line] [data-status-tftp="${address}"]`),
+  );
+  step(
+    "the TFTP panel started a server on 127.0.0.1, shown in the status line",
+  );
+
+  const fetched = await tftpGet(TFTP_PORT, "smoke.cfg");
+  if (fetched.data !== SMOKE_CONFIG)
+    fail(`a device's fetch from the TFTP server: ${json(fetched)}`);
+  const outside = await tftpGet(TFTP_PORT, "../app-data/preferences.json");
+  if (outside.error !== 2)
+    fail(`a name outside the TFTP folder was not refused: ${json(outside)}`);
+  await until("the fetch and the refusal in the TFTP log", () =>
+    evaluate(`(() => {
+      const row = (file) => document.querySelector('[data-tftp-log-row="' + file + '"]')?.dataset.tftpOutcome;
+      return row("smoke.cfg") === "sent" && row("../app-data/preferences.json") === "refused";
+    })()`),
+  );
+  await checkContrast(evaluate, "TFTP panel");
+  await screenshot("tftp-panel");
+  step(
+    "a device fetched a file over TFTP; a name outside the folder was refused; both are in the log",
+  );
+
+  await mouseClick(evaluate, "[data-tftp-close]");
+  await until(
+    "the TFTP panel closed",
+    async () => !(await exists("[data-dialog=tftp]")),
+  );
+  await mouseClick(evaluate, "[data-status-line] [data-tftp-stop]");
+  await until(
+    "the TFTP server gone from the status line",
+    async () => !(await exists("[data-status-line] [data-status-tftp]")),
+  );
+  const after = await tftpGet(TFTP_PORT, "smoke.cfg", 1500);
+  if (!after.noReply) fail(`the stopped TFTP server answered: ${json(after)}`);
+  step("Stop in the status line closed the TFTP server's port");
+}
+
+async function exportHosts({ evaluate, step }) {
+  const json = (value) => JSON.stringify(value);
+  await mouseClick(evaluate, "[data-add-menu]");
+  await until("the add menu lists Export hosts…", async () =>
+    evaluate(
+      `document.querySelector("[data-add-entries] [data-add=export][data-export-hosts]")?.textContent.trim() === "Export hosts…"`,
+    ),
+  );
+  const last = await evaluate(
+    `[...document.querySelectorAll("[data-add-entries] [data-add]")].pop()?.dataset.add`,
+  );
+  if (last !== "export") fail(`Export hosts… is not the last entry (${last})`);
+  await mouseClick(evaluate, "[data-add-menu]");
+  await until("the add menu closed", async () =>
+    evaluate(`!document.querySelector("[data-add-entries]")`),
+  );
+
+  // The command's promise is awaited: plain `evaluate` returns it unsettled.
+  const invoke = async (path, conditions) => {
+    const { result, exceptionDetails } = await evaluate.devtools.send(
+      "Runtime.evaluate",
+      {
+        expression: `window.__TAURI_INTERNALS__.invoke("hosts_export", { filter: { name: "", conditions: ${json(conditions)} }, path: ${json(path)} })`,
+        awaitPromise: true,
+        returnByValue: true,
+      },
+    );
+    if (exceptionDetails) {
+      const detail = exceptionDetails.exception?.description ?? "";
+      fail(`hosts_export failed: ${exceptionDetails.text} ${detail}`);
+    }
+    return result.value;
+  };
+  const everything = join(userData, "export-all.csv");
+  const some = join(userData, "export-some.json");
+  // A host with a secret in a custom field named like one: it is exported
+  // (the host is) without the secret, and the result says what was left out.
+  const secret = "export-probe-secret-7";
+  const probe = join(workspace, "export-probe.yaml");
+  writeFileSync(
+    probe,
+    `address: 192.0.2.77
+custom:
+  password: ${secret}
+  circuit: CID-148
+`,
+  );
+  let probed = null;
+  await until("the workspace has the export probe host", async () => {
+    probed = await invoke(some, [{ field: "text", value: "export-probe" }]);
+    return probed.hosts === 1;
+  });
+  if (!probed.leftOut.some((entry) => entry.includes("password")))
+    fail(`the export does not say it left the password out: ${json(probed)}`);
+  const all = await invoke(everything, []);
+  const csv = readFileSync(everything, "utf8");
+  if (!csv.startsWith("﻿name,address"))
+    fail(
+      `the CSV does not start with the import's columns: ${csv.slice(0, 40)}`,
+    );
+  if (all.hosts < 1) fail("the export of everything holds no host");
+  await invoke(some, []);
+  const first = JSON.parse(readFileSync(some, "utf8")).hosts[0].name;
+  const one = await invoke(some, [{ field: "text", value: first }]);
+  const inventory = JSON.parse(readFileSync(some, "utf8"));
+  if (
+    one.hosts < 1 ||
+    one.hosts > all.hosts ||
+    inventory.hosts.length !== one.hosts ||
+    !inventory.hosts.some((host) => host.name === first)
+  )
+    fail(`the JSON export of the filter is wrong: ${json(one)} for ${first}`);
+  const probeText = readFileSync(everything, "utf8");
+  if (!probeText.includes("export-probe") || !probeText.includes("CID-148"))
+    fail("the export of everything lacks the probe host and its circuit");
+  await invoke(some, [{ field: "text", value: "export-probe" }]);
+  for (const file of [everything, some])
+    if (readFileSync(file, "utf8").includes(secret))
+      fail(`${file} holds the probe's password`);
+  rmSync(probe);
+  rmSync(everything);
+  rmSync(some);
+  step(
+    "Export hosts… ends the add menu, and its command writes the hosts a filter shows as CSV in the import's columns, or as the inventory JSON, with no secret",
   );
 }
 
@@ -8543,6 +9705,143 @@ async function hungSessionWindow({ evaluate, devtools, step }) {
 }
 
 /**
+ * "Open with the system ssh" in a session window too (#129): a tab that
+ * failed against the stand-in that offers only algorithms the app lacks
+ * is moved to a window of its own, where its card offers the button. The
+ * main window opens the system ssh tab, and the window's own tab goes (its
+ * last: the window closes). After hungSessionWindow, so that the session
+ * windows sessionWindows names by label are not shifted.
+ */
+async function systemSshFromSessionWindow({ evaluate, devtools, step }) {
+  // At the workspace's root: the Lab folder of the earlier parts is gone by
+  // now. Removed again however the step ends.
+  const file = join(workspace, "ancient-win.yaml");
+  writeFileSync(
+    file,
+    `name: ancient-win\naddress: 127.0.0.1\nport: ${UNSUPPORTED_PORT}\ncredential_profile: agent-login\n`,
+  );
+  try {
+    await systemSshFromSessionWindowSteps({ evaluate, devtools, step });
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
+
+async function systemSshFromSessionWindowSteps({ evaluate, devtools, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const known = new Set((await tabsIn(evaluate)).map((each) => each.id));
+  await pressIn(devtools, "k", "KeyK", 75, 2);
+  await until("the palette", () => exists("input[name=palette-query]"));
+  await paletteChoose(evaluate, "ancient-win", '[data-hit="ancient-win.yaml"]');
+  const failed = await until("ancient-win failed", async () =>
+    (await tabsIn(evaluate)).find(
+      (each) =>
+        !known.has(each.id) &&
+        each.name === "ancient-win" &&
+        each.state === "disconnected",
+    ),
+  );
+  const failedSlot = `.slot[data-tab="${failed.id}"]`;
+  await mouseClick(evaluate, `[data-tab-bar] [data-tab="${failed.id}"]`);
+  await until("ancient-win shown with its card", () =>
+    exists(
+      `${failedSlot}[data-active] [data-negotiation-failure=unsupported] [data-system-ssh]`,
+    ),
+  );
+  const before = new Set(await sessionWindowLabels());
+  await sessionAction(evaluate, "open-in-window", SHOWN_SESSION);
+  const label = await until("the new session window", async () =>
+    (await sessionWindowLabels()).find((each) => !before.has(each)),
+  );
+  const window = await connectWindow(label);
+  const button = "[data-negotiation-failure=unsupported] [data-system-ssh]";
+  await until("the card's system ssh button in the session window", () =>
+    window.evaluate(`!!document.querySelector(${json(button)})`),
+  );
+  if (!systemSshOnPath()) {
+    console.log(
+      "SKIPPED: no ssh client on the PATH, so the system ssh is not opened from a session window",
+    );
+    await closeWithButton(window.evaluate);
+    window.devtools.close();
+    await until(
+      "the session window closed",
+      async () => !(await windowOpen(label)),
+    );
+    return;
+  }
+  const inMain = new Set((await tabsIn(evaluate)).map((each) => each.id));
+  await mouseClick(window.evaluate, button, { mayClose: true });
+  window.devtools.close();
+  await until(
+    "the session window closed with its last tab",
+    async () => !(await windowOpen(label)),
+  );
+  const opened = await until(
+    "the system ssh tab in the main window",
+    async () =>
+      (await tabsIn(evaluate)).find(
+        (each) => !inMain.has(each.id) && each.name === "ancient-win",
+      ),
+  ).catch(async (error) =>
+    fail(
+      `${error.message}: the main window shows ${json(await tabsIn(evaluate))}`,
+    ),
+  );
+  const slot = `.slot[data-tab="${opened.id}"]`;
+  await mouseClick(evaluate, `[data-tab-bar] [data-tab="${opened.id}"]`);
+  await until("the system ssh tab shown", () => exists(`${slot}[data-active]`));
+  await until("the system ssh tab marked Insecure", async () =>
+    evaluate(
+      `document.querySelector(${json(`${slot} [data-insecure]`)})?.textContent.trim() === "Insecure"`,
+    ),
+  );
+  if (!(await exists(`${slot} [data-session-protocol=local]`)))
+    fail("the tab opened from the session window is not the system ssh tab");
+  if (systemSshRuns()) {
+    // The client fetched the stand-in's key: no to it ends the tab.
+    await until(
+      "the stand-in's host key asked about",
+      () =>
+        exists(
+          `${slot} [data-host-key=first-use] [data-decision=cancel]:not(:disabled)`,
+        ),
+      30_000,
+    );
+    await mouseClick(evaluate, `${slot} [data-decision=cancel]`);
+  } else {
+    console.log(
+      "SKIPPED: the ssh client on the PATH does not run here (ssh -V fails), so its host-key card is not checked from a session window",
+    );
+    // Ended by hand if the client has not ended by itself.
+    const state = (await tabsIn(evaluate)).find(
+      (each) => each.id === opened.id,
+    )?.state;
+    if (state !== "disconnected")
+      await sessionAction(evaluate, "disconnect", SHOWN_SESSION).catch(
+        () => {},
+      );
+  }
+  await until(
+    "the system ssh tab ended",
+    async () =>
+      (await tabsIn(evaluate)).find((each) => each.id === opened.id)?.state ===
+      "disconnected",
+    30_000,
+  );
+  await mouseClick(
+    evaluate,
+    `[data-tab-bar] [data-tab="${opened.id}"] [data-tab-close]`,
+  );
+  await until("the system ssh tab closed", async () => !(await exists(slot)));
+  step(
+    "a tab that failed for unsupported algorithms, moved to a session window, offered Open with the system ssh there: the main window opened the system ssh tab, marked Insecure, and the session window closed with its last tab",
+  );
+}
+
+/**
  * Closing the main window with a live session in a session window (#88),
  * at the end of the first run: asked once (Cancel keeps everything open),
  * then Close all ends the app and every window. The session is a telnet
@@ -8754,7 +10053,7 @@ async function jobs({
   );
   writeFileSync(
     snippetsFile,
-    `${savedSnippets ?? ""}Job check: "show hostname\\necho site {{site}}\\n"\nJob hang: hang\nJob configure: configure interface Loopback9\n`,
+    `${savedSnippets ?? ""}Job check: "show hostname\\necho site {{site}}\\n"\nJob hang: hang\nJob configure: configure interface Loopback9\nJob reload: reload\nJob steps:\n  steps:\n    - echo stepped\n`,
   );
   const folderRow = 'nav button[data-item=folder][data-path="Jobs"]';
   await until("the Jobs folder in the tree", () => exists(folderRow));
@@ -8922,11 +10221,76 @@ async function jobs({
   };
 
   try {
+    // A telnet host that answers its login from a profile with a password
+    // runs in a snippet job, and pre-flight marks it unencrypted (#134). So
+    // does a serial console's host (part 2), whose row names its port and
+    // the logout the job sends at the end (planned only: COM250 is a port
+    // no machine has, never opened). In a folder of its own, removed after,
+    // so the Jobs folder's runs stay.
+    const telnetFolder = join(workspace, "TelnetJobs");
+    mkdirSync(telnetFolder, { recursive: true });
+    writeFileSync(
+      join(telnetFolder, "jobs-answered.yaml"),
+      `address: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\nanswer_login: true\nplatform: ios\ncredential_profile: jobs-login\n`,
+    );
+    writeFileSync(
+      join(telnetFolder, "jobs-console.yaml"),
+      "address: 192.0.2.52\nprotocol: serial\nserial:\n  port: COM250\nanswer_login: true\nplatform: ios\ncredential_profile: jobs-login\n",
+    );
+    const telnetRow = 'nav button[data-item=folder][data-path="TelnetJobs"]';
+    await until("the TelnetJobs folder in the tree", () => exists(telnetRow));
+    // Written outside the app, they are hosts this computer has not seen:
+    // their stored login waits for a yes (#343), given in the bottom card.
+    await sendWaitingLogins(evaluate, "the TelnetJobs hosts");
+    await clickOn(telnetRow);
+    await showDetails(evaluate);
+    await until("the TelnetJobs folder's side panel", () =>
+      exists(".side [data-folder-run-snippet]"),
+    );
+    await clickOn(".side [data-folder-run-snippet]");
+    await until("the telnet folder's run-snippet tab", () => atStep("snippet"));
+    await pickSnippet("Job hang");
+    await clickOn(`${dialog} [data-job=plan]`);
+    await until("the telnet job's pre-flight", () => atStep("preflight"));
+    const marked = await evaluate(
+      `[...document.querySelectorAll("${dialog} [data-job-host]")].map((r) => [r.dataset.jobHost, r.querySelector("[data-job-unencrypted]")?.textContent ?? null, r.querySelector("[data-job-serial]")?.dataset.jobSerial ?? null, r.querySelector("[data-job-logout]")?.textContent.replace(/\\s+/g, " ") ?? null])`,
+    );
+    const telnetMark = marked.find(
+      ([id]) => id === "TelnetJobs/jobs-answered.yaml",
+    );
+    const consoleMark = marked.find(
+      ([id]) => id === "TelnetJobs/jobs-console.yaml",
+    );
+    if (
+      marked.length !== 2 ||
+      !telnetMark?.[1]?.includes("telnet (unencrypted)") ||
+      telnetMark[2] !== null ||
+      consoleMark?.[1] !== null ||
+      consoleMark[2] !== "COM250" ||
+      !consoleMark[3]?.includes('"exit"')
+    )
+      fail(`the telnet and serial job's pre-flight marks ${json(marked)}`);
+    await screenshot("job-preflight-telnet");
+    step(
+      'a snippet job runs on a telnet host that answers its login, and pre-flight marks it "telnet (unencrypted)"; a serial console\'s row names its port and its logout (#134)',
+    );
+    await clickOn(`${dialog} [data-job=dismiss]`);
+    await until(
+      "the telnet job tab closed",
+      async () => !(await exists(dialog)),
+    );
+    rmSync(telnetFolder, { recursive: true, force: true });
+    await until(
+      "the TelnetJobs folder gone",
+      async () => !(await exists(telnetRow)),
+    );
+
     await runFromFolder();
     await preflight(
       {
         "Jobs/jobs-odd.yaml": "noPlatform",
-        "Jobs/jobs-telnet.yaml": "notSsh",
+        // Telnet without Answer the login: a job cannot type it (#134).
+        "Jobs/jobs-telnet.yaml": "noLoginAnswers",
       },
       true,
     );
@@ -9022,6 +10386,65 @@ async function jobs({
     // A command that never returns: cancelled, its output kept.
     await hostAction(evaluate, "data-host-run-snippet");
     await until("the run-snippet tab again", () => atStep("snippet"));
+
+    // The command guard (#120): pre-flight names the line that can take
+    // the device down, and Start waits for its own yes besides the
+    // production host's. Not started: Back to the snippet.
+    await pickSnippet("Job reload");
+    await until("the reload snippet shown", async () =>
+      (await text(`${dialog} [data-job-snippet-text]`)).includes("reload"),
+    );
+    await clickOn(`${dialog} [data-job=plan]`);
+    await until("the reload pre-flight", () => atStep("preflight"));
+    const guardedJob = await until("the guarded line in pre-flight", () =>
+      evaluate(
+        `document.querySelector("${dialog} [data-job-guarded] [data-guarded-line] code")?.textContent ?? null`,
+      ),
+    );
+    if (guardedJob !== "reload")
+      fail(`pre-flight named ${json(guardedJob)} as the guarded line`);
+    await clickOn(`${dialog} [name=job-confirm-production]`);
+    await sleep(300);
+    if (!(await startDisabled()))
+      fail("a job that sends reload could start without its own yes");
+    await clickOn(`${dialog} [name=job-confirm-guarded]`);
+    await until(
+      "the start button enabled",
+      async () => !(await startDisabled()),
+    );
+    step(
+      "a job's pre-flight named its reload line and Start waited for its yes",
+    );
+    await clickButton(evaluate, "Back", dialog);
+    await until("the run-snippet tab again", () => atStep("snippet"));
+    // A snippet with steps (#162): the tab shows its steps and says how
+    // each host runs them, and pre-flight lists each step for the host.
+    // Not started: Back to the snippet.
+    await pickSnippet("Job steps");
+    await until("the steps snippet shown", async () =>
+      (await text(`${dialog} [data-job-snippet-text]`)).includes(
+        "echo stepped",
+      ),
+    );
+    if (!(await exists(`${dialog} [data-job-steps-note]`)))
+      fail("the job tab did not say how each host runs a snippet's steps");
+    await clickOn(`${dialog} [data-job=plan]`);
+    await until("the steps pre-flight", () => atStep("preflight"));
+    const stepsToggle = `${dialog} [data-job-lines-toggle="Jobs/jobs-r1.yaml"]`;
+    const stepsOpen = await evaluate(
+      `document.querySelector('${stepsToggle}')?.getAttribute("aria-expanded") ?? null`,
+    );
+    if (stepsOpen !== "true") await clickOn(stepsToggle);
+    await until("the host's steps listed", async () =>
+      (await text(`${dialog} [data-job-lines="Jobs/jobs-r1.yaml"]`)).includes(
+        "1. Send \u201cecho stepped\u201d",
+      ),
+    );
+    step(
+      "a job's tab showed a snippet's steps and pre-flight listed each step",
+    );
+    await clickButton(evaluate, "Back", dialog);
+    await until("the run-snippet tab again", () => atStep("snippet"));
     await pickSnippet("Job hang");
     await until("the hang snippet shown", async () =>
       (await text(`${dialog} [data-job-snippet-text]`)).includes("hang"),
@@ -9073,6 +10496,40 @@ async function jobs({
       ])
     ) {
       fail(`the runs listed: ${json(runs)}`);
+    }
+    // Today's activity (#153) lists the same runs, each with its operator.
+    // (It lists every workspace's runs: match ours by id.) Near midnight the
+    // runs may belong to yesterday's list: then the step is skipped.
+    const todayStamp = await evaluate(
+      `(() => { const d = new Date(), p = (n) => String(n).padStart(2, "0"); return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()); })()`,
+    );
+    if (runs.some((r) => !r.id.startsWith(todayStamp))) {
+      step(
+        "the Jobs view's Today check skipped: the runs are not of today's date (midnight)",
+      );
+    } else {
+      await until("today's activity lists the three runs", async () => {
+        const who = await evaluate(
+          `${json(runs.map((r) => r.id))}.map((id) => document.querySelector('${JOBS_SIDE} [data-activity-run="' + id + '"] [data-activity-who]')?.textContent ?? "")`,
+        );
+        return who.every((text) => text.includes("@"));
+      });
+      // Refresh must ask the shell again: the section counts the answers it
+      // has shown (Tauri's invoke cannot be wrapped: it is read-only).
+      const answers = () =>
+        evaluate(
+          `Number(document.querySelector("${JOBS_SIDE} [data-activity]")?.dataset.activityAnswers ?? 0)`,
+        );
+      const before = await answers();
+      await clickOn(`${JOBS_SIDE} [data-activity-refresh]`);
+      await until(
+        "Refresh asked for today's activity again",
+        async () => (await answers()) > before,
+      );
+      await until("today's activity still lists the runs after Refresh", () =>
+        exists(`${JOBS_SIDE} [data-activity-run="${runs[0].id}"]`),
+      );
+      step("the Jobs view's Today lists the runs with who ran them");
     }
     const [hangRun, doneRun, refusedRun] = runs.map((r) => r.id);
     const view = RUN_TAB;
@@ -9339,6 +10796,7 @@ async function jobs({
     const backupHost = "Jobs/jobs-b1.yaml";
     const backupRow = `nav [data-host="${backupHost}"]`;
     await until("jobs-b1 in the tree", () => exists(backupRow));
+    await sendWaitingLogins(evaluate, "jobs-b1");
     await clickOn(backupRow);
     await showDetails(evaluate);
     await until("jobs-b1's side panel", () => exists(".side [data-menu-run]"));
@@ -9611,6 +11069,8 @@ async function jobs({
           `${history} [name=config-other-host] option[value="${otherHostId}"]`,
         ),
       );
+      // jobs-c1 was written on disk: its login waits in the card (#343).
+      await sendWaitingLogins(evaluate, "jobs-c1");
       await clickOn(`${history} [data-config-action=compare-host]`);
       await until("the hosts' diff", () =>
         exists(`${history} [data-diff-caption]`),
@@ -9778,6 +11238,11 @@ async function jobs({
     // The config history's retention (#163): rows in the same panel.
     await editHostField(evaluate, "[name=setting-backup_keep_versions]", "5");
     await editHostField(evaluate, "[name=setting-backup_keep_days]", "30");
+    // The session log's rotation, retention and raw log (#152).
+    await editHostField(evaluate, "[name=setting-log_rotate_daily]", "off");
+    await editHostField(evaluate, "[name=setting-log_max_size]", "5");
+    await editHostField(evaluate, "[name=setting-log_keep_days]", "14");
+    await editHostField(evaluate, "[name=setting-log_raw]", "on");
     await saveHostEdits(evaluate);
     await until("backup on login set on the host", () =>
       readFileSync(backupHostFile, "utf8").includes("backup_on_login: true"),
@@ -9793,12 +11258,51 @@ async function jobs({
       step(
         "the host editor sets how many versions and days the config history keeps",
       );
+      for (const line of [
+        "log_rotate_daily: false",
+        "log_max_size: 5",
+        "log_keep_days: 14",
+        "log_raw: true",
+      ]) {
+        if (!written.includes(line)) {
+          fail(`the log settings were not written (${line}): ${json(written)}`);
+        }
+      }
+      step(
+        "the host editor sets the session log's rotation at midnight and at a size, how many days it is kept and the raw log",
+      );
     }
     if (
       !(await exists(`${HOST_EDITOR} [data-setting-note="backup_on_login"]`))
     ) {
       fail("the setting does not say where it does not apply");
     }
+    // A workspace's retention deletes nothing until allowed on this
+    // computer (#357): each value is asked about under its setting.
+    for (const setting of [
+      "backup_keep_versions",
+      "backup_keep_days",
+      "log_keep_days",
+    ]) {
+      const ask = `${HOST_EDITOR} [data-retention-ask="${setting}"]`;
+      await until(`the retention question of ${setting}`, () => exists(ask));
+      await clickOn(`${HOST_EDITOR} [data-retention-allow="${setting}"]`);
+      await until(
+        `the retention question of ${setting} gone once allowed`,
+        async () => !(await exists(ask)),
+      );
+    }
+    {
+      const kept = readFileSync(join(appData, "approvals.json"), "utf8");
+      for (const kind of ["backupVersions", "backupDays", "logDays"]) {
+        if (!kept.includes(kind)) {
+          fail(`the retention ${kind} was not approved: ${kept}`);
+        }
+      }
+    }
+    step(
+      "the host editor asks before a workspace's retention deletes history or logs, and Allow approves it on this computer",
+    );
     await closeHostEditor(evaluate);
     const loginBackup = `${SHOWN_SESSION} [data-login-backup]`;
     const backupMarker = () =>
@@ -9969,7 +11473,11 @@ async function jobs({
     // Renamed (#99): its session logs and its config versions follow it
     // to the new path, and its open history tab shows them under it.
     const logsOf = (name) =>
-      join(appData, "logs", "workspaces", basename(workspace), "Jobs", name);
+      join(
+        workspaceLogs(join(appData, "logs"), basename(workspace)),
+        "Jobs",
+        name,
+      );
     const logsBefore = existsSync(logsOf("jobs-b1"))
       ? readdirSync(logsOf("jobs-b1"))
       : [];
@@ -10213,6 +11721,8 @@ async function filesTab({
       "the files hosts in the tree",
       async () => (await exists(row(r1))) && (await exists(row(typed))),
     );
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the files hosts");
 
     // A typed login and an unknown host key, over the tab. The key is
     // unknown: the trusted keys start empty (and are put back after).
@@ -10540,20 +12050,262 @@ async function filesTab({
       "closing a Files tab closes its connection (the server sees it go); the terminal is unaffected",
     );
 
-    // From a session window: the tab opens in the main window.
-    const window = await moveToNewWindow(evaluate, "files-r1");
-    await sessionAction(window.evaluate, "files", SHOWN_SESSION);
-    await listed(r1, "/flash");
-    if (await window.evaluate(`!!document.querySelector("[data-view=files]")`))
-      fail("the Files tab opened in the session window");
-    await sessionAction(window.evaluate, "dock", SHOWN_SESSION);
-    window.devtools.close();
+    // From a session window (#167): the Files tab opens in that window,
+    // with a connection of its own and the tab's features; an upload there;
+    // closing the window asks while a transfer runs.
+    const there = await moveToNewWindow(evaluate, "files-r1");
+    const inWindow = (expression) => there.evaluate(expression);
+    const windowTab = tabOf(r1);
+    const windowState = () =>
+      inWindow(
+        `document.querySelector(${json(windowTab)})?.dataset.filesState ?? null`,
+      );
+    const windowFolder = () =>
+      inWindow(
+        `document.querySelector(${json(`${windowTab} [data-files-folder]`)})?.dataset.filesFolder ?? null`,
+      );
+    const windowNames = () =>
+      inWindow(
+        `[...document.querySelectorAll(${json(`${windowTab} [data-files-entry]`)})].map((r) => r.dataset.filesEntry)`,
+      );
+    const windowTransfers = () =>
+      inWindow(
+        `[...document.querySelectorAll(${json(`${windowTab} [data-transfer]`)})].map((r) => r.dataset.transferState)`,
+      );
+    const windowTabs = () => tabsIn(there.evaluate);
+    const terminalTab = (await windowTabs()).find(
+      (each) => each.name === "files-r1",
+    ).id;
+    // Types into the window's page, as the keyboard does.
+    const typeInWindow = async (text) => {
+      for (const char of text) {
+        const key =
+          char === "\r"
+            ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
+            : { key: char };
+        await there.devtools.send("Input.dispatchKeyEvent", {
+          type: "keyDown",
+          text: char,
+          ...key,
+        });
+        await there.devtools.send("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          ...key,
+        });
+      }
+    };
+    // The terminal is shown and given the keys back before typing in it.
+    const windowTerminal = async (command, expect) => {
+      await mouseClick(there.evaluate, `[role=tab][data-tab="${terminalTab}"]`);
+      await until("the window's terminal shown", () =>
+        inWindow(
+          `!!document.querySelector('.slot[data-tab="${terminalTab}"][data-active]')`,
+        ),
+      );
+      await inWindow(
+        `document.querySelector('.slot[data-tab="${terminalTab}"] .terminal textarea').focus()`,
+      );
+      await typeInWindow(`${command}\r`);
+      await until(`${expect} in the window's terminal`, async () =>
+        (
+          await screenOf(there.evaluate, `.slot[data-tab="${terminalTab}"]`)
+        ).includes(expect),
+      );
+    };
+    const showWindowFiles = async () => {
+      const files = await inWindow(
+        `document.querySelector(${json(windowTab)})?.closest(".slot")?.dataset.tab ?? null`,
+      );
+      await mouseClick(there.evaluate, `[role=tab][data-tab="${files}"]`);
+      await until("the window's Files tab shown", () =>
+        inWindow(
+          `!!document.querySelector('.slot[data-tab="${files}"]:not([hidden])')`,
+        ),
+      );
+    };
+    // Files dropped on the window's Files tab, as Tauri delivers them.
+    const dropInWindow = async (paths) => {
+      const position = await inWindow(`(() => {
+        const box = document.querySelector(${json(windowTab)}).getBoundingClientRect();
+        const ratio = window.devicePixelRatio || 1;
+        return { x: (box.left + box.width / 2) * ratio, y: (box.top + box.height / 2) * ratio };
+      })()`);
+      for (const [event, payload] of [
+        ["tauri://drag-enter", { paths, position }],
+        ["tauri://drag-over", { position }],
+        ["tauri://drag-drop", { paths, position }],
+      ])
+        await inWindow(
+          `window.__TAURI_INTERNALS__.invoke("plugin:event|emit_to", { target: { kind: "Webview", label: ${json(there.label)} }, event: ${json(event)}, payload: ${json(payload)} })`,
+        );
+    };
+    const windowUp = join(userData, "window-up.cfg");
+    const windowBig = join(userData, "window-big.bin");
+    writeFileSync(windowUp, "hostname window-up\n");
+    writeFileSync(windowBig, Buffer.alloc(8 * 1024 * 1024, 7));
+
+    await sessionAction(there.evaluate, "files", SHOWN_SESSION);
+    // Opening Files selects and shows its tab, as in the main window.
+    await until("the window's Files tab selected and shown", () =>
+      inWindow(`(() => {
+        const slot = document.querySelector(${json(windowTab)})?.closest(".slot");
+        if (!slot) return false;
+        const tab = document.querySelector('[role=tab][data-tab="' + slot.dataset.tab + '"]');
+        const box = slot.getBoundingClientRect();
+        return (
+          tab?.getAttribute("aria-selected") === "true" &&
+          !slot.hidden &&
+          box.width > 0 &&
+          box.height > 0
+        );
+      })()`),
+    );
     await until(
-      `${window.label} closed`,
-      async () => !(await windowOpen(window.label)),
+      "files-r1 listed in the session window",
+      async () =>
+        (await windowState()) === "connected" &&
+        (await windowFolder()) === "/flash",
+    );
+    if (await exists(tabOf(r1))) fail("the main window showed the Files tab");
+    if (!(await windowNames()).includes("boot.bin"))
+      fail(`the window lists ${json(await windowNames())}`);
+    if (
+      !(await inWindow(
+        `!!document.querySelector(${json(`${windowTab} [data-files-action=upload]`)}) && !!document.querySelector(${json(`${windowTab} [data-files-action=upload-folder]`)})`,
+      ))
+    )
+      fail("the window's Files tab lacks the upload buttons");
+    step(
+      "from a session window the Files tab opens in that window with a listing of its own, not in the main window",
+    );
+
+    await dropInWindow([windowUp]);
+    await until("the upload in the session window done", async () =>
+      (await windowTransfers()).includes("done"),
+    );
+    if (
+      readFileSync(join(sftpFolder, "flash/window-up.cfg"), "utf8") !==
+      "hostname window-up\n"
+    )
+      fail("window-up.cfg did not reach the device");
+    await until("window-up.cfg listed in the window", async () =>
+      (await windowNames()).includes("window-up.cfg"),
+    );
+    rmSync(join(sftpFolder, "flash/window-up.cfg"));
+    step(
+      "an upload dropped on the Files tab of a session window reached the device and shows in its listing",
+    );
+
+    // A transfer held part way: closing the window asks about it.
+    await windowTerminal("hold sftp 1048576", "sftp held from 1048576");
+    // Two windows on one host (#348): a Files tab on files-r1 in the main
+    // window too, opened after the window's, so the host's transfers go
+    // over its connection; the window's upload below runs over it.
+    await clickOn(row(r1));
+    await showDetails(evaluate);
+    await until("Files in the details", () => exists(".side [data-menu-open]"));
+    await hostAction(evaluate, "data-open-files");
+    await listed(r1, "/flash");
+    await showWindowFiles();
+    const doneBefore = (await windowTransfers()).length;
+    await dropInWindow([windowBig]);
+    await until(
+      "the big upload running in the window",
+      async () =>
+        (await windowTransfers()).length > doneBefore &&
+        (await windowTransfers()).at(-1) === "running",
     );
     await closeFilesTab(r1);
-    step("from a session window the Files tab opens in the main window");
+    await sleep(1000);
+    if ((await windowTransfers()).at(-1) !== "running")
+      fail(
+        `closing the main window's Files tab on the host stopped the window's upload: ${json(await windowTransfers())}`,
+      );
+    step(
+      "two windows with a Files tab on one host: closing the main window's tab left the session window's upload running",
+    );
+    await closeWithButton(there.evaluate);
+    await until("the close question with the transfer", () =>
+      inWindow(
+        `document.querySelector("[data-confirm-close-window]")?.dataset.closeWindowTransfers === "1"`,
+      ),
+    );
+    const askedClose = await inWindow(
+      `document.querySelector("[data-confirm-close-window]").textContent`,
+    );
+    if (!/1 transfer is running or waiting in Files tabs/.test(askedClose))
+      fail(`the close question says: ${askedClose}`);
+    if (screenshot) await screenshot("session-window-files-close-question");
+    await mouseClick(there.evaluate, `[data-close-window=cancel]`);
+    await until(
+      "the close question gone",
+      async () =>
+        !(await inWindow(
+          `!!document.querySelector("[data-confirm-close-window]")`,
+        )),
+    );
+    await sleep(500);
+    if (!(await windowOpen(there.label)))
+      fail("Cancel closed the session window");
+    if ((await windowTransfers()).at(-1) !== "running")
+      fail("Cancel did not leave the transfer running");
+    step(
+      "closing a session window while its Files tab has a transfer running asked, naming it; Cancel kept the window and the transfer going",
+    );
+
+    // The tab's own close question (ConfirmClose files) over its pane.
+    await showWindowFiles();
+    const windowFilesTab = await inWindow(
+      `document.querySelector(${json(windowTab)})?.closest(".slot")?.dataset.tab ?? null`,
+    );
+    await mouseClick(
+      there.evaluate,
+      `[role=tab][data-tab="${windowFilesTab}"] [data-tab-close]`,
+    );
+    await until("the Files tab's close question in the window", () =>
+      inWindow(
+        `document.querySelector("[data-confirm-close][data-confirm-transfers]")?.dataset.confirmTransfers === "1"`,
+      ),
+    );
+    await mouseClick(there.evaluate, `[data-confirm=cancel]`);
+    await until(
+      "the Files tab's question gone",
+      async () =>
+        !(await inWindow(`!!document.querySelector("[data-confirm-close]")`)),
+    );
+    if (!(await inWindow(`!!document.querySelector(${json(windowTab)})`)))
+      fail("Cancel closed the window's Files tab");
+    if ((await windowTransfers()).at(-1) !== "running")
+      fail("Cancel on the Files tab's question stopped the transfer");
+    step(
+      "closing the Files tab of a session window while a transfer runs asked over its pane, naming the transfer; Cancel kept the tab and the transfer going",
+    );
+
+    await windowTerminal("release sftp", "sftp released");
+    await until(
+      "the big upload done",
+      async () => (await windowTransfers()).at(-1) === "done",
+    );
+    rmSync(join(sftpFolder, "flash/window-big.bin"), { force: true });
+    // With nothing to lose, only the session is asked about: Dock back
+    // closes the window with its Files tab, the terminal comes back.
+    await closeWithButton(there.evaluate);
+    await until("the close question for the session", () =>
+      inWindow(
+        `document.querySelector("[data-confirm-close-window]")?.dataset.closeWindowTransfers === "0"`,
+      ),
+    );
+    await mouseClick(there.evaluate, `[data-close-window=dock]`, {
+      mayClose: true,
+    });
+    there.devtools.close();
+    await until(
+      `${there.label} closed`,
+      async () => !(await windowOpen(there.label)),
+    );
+    step(
+      "once the transfer ended the window's close question was about the session only; Dock back closed the window with its Files tab",
+    );
 
     // Not offered: telnet and serial hosts, quick connections.
     for (const host of ["Files/files-telnet.yaml", "Files/files-serial.yaml"]) {
@@ -10725,6 +12477,8 @@ async function keptLayouts({
         (await exists(row("Kept/kept-r1.yaml"))) &&
         (await exists(row("Kept/kept-prod.yaml"))),
     );
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the kept hosts");
     await doubleClick(row("Kept/kept-r1.yaml"));
     await until("kept-r1 connected", async () =>
       (await tabs()).some((tab) => tab.state === "connected"),
@@ -11062,6 +12816,8 @@ async function fileTransfers({
     await expandFolder(evaluate, folderRow);
     await until("the transfer hosts in the tree", () => exists(row(scp)));
     await until("the verified host in the tree", () => exists(row(verifyHost)));
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the transfer hosts");
 
     // A terminal to the same server, for its test shell's commands.
     await doubleClick(row(r1));
@@ -11148,6 +12904,43 @@ async function fileTransfers({
       "An upload on a platform with a checksum command is checked on the device afterwards: the row says Verified with the checksum the device printed, which is the file's",
     );
     rmSync(remote("up3.cfg"), { force: true });
+
+    // Free space (#167): the tab shows what the device says for the folder
+    // shown; a file that is larger asks before anything is written, with
+    // both numbers, and Try anyway sends it.
+    const spaceMark = `${tabOf(verifyHost)} [data-files-space=known]`;
+    await until("the free space shown", () => exists(spaceMark));
+    const spaceText = await evaluate(
+      `document.querySelector(${json(`${tabOf(verifyHost)} [data-files-space]`)}).textContent.replace(/\s+/g, " ").trim()`,
+    );
+    if (spaceText !== "16 MiB free of 64 MiB")
+      fail(`the free space read "${spaceText}"`);
+    writeFileSync(localFile("large.bin"), Buffer.alloc(20 * 1024 * 1024, 1));
+    if (!(await answerDialogs([[localFile("large.bin")]])))
+      fail("the file dialog could not be answered");
+    await clickOn(`${tabOf(verifyHost)} [data-files-action=upload]`);
+    await ended(verifyHost, 1, "failed");
+    const questionMark = `${await transferSelector(verifyHost, 1)} [data-transfer-space-question]`;
+    if (!(await exists(questionMark)))
+      fail("an upload larger than the free space did not ask");
+    const questionText = await evaluate(
+      `document.querySelector(${json(questionMark)}).textContent.replace(/\s+/g, " ")`,
+    );
+    if (!questionText.includes("16 MiB") || !questionText.includes("20 MiB"))
+      fail(`the question lacked the numbers: ${questionText}`);
+    if (existsSync(remote("large.bin")))
+      fail("the file was written before the question was answered");
+    await screenshot("files-no-room");
+    await clickOn(
+      `${await transferSelector(verifyHost, 1)} [data-transfer-action=send-anyway]`,
+    );
+    await ended(verifyHost, 2, "done");
+    if (statSync(remote("large.bin")).size !== 20 * 1024 * 1024)
+      fail("Try anyway did not send the whole file");
+    rmSync(remote("large.bin"), { force: true });
+    step(
+      "The Files tab shows the free space of the folder shown; an upload larger than it asks first with both numbers, writes nothing, and Try anyway sends it",
+    );
     // The verify host's tab is done with: closed, so later counts of
     // connections hold; the steps below are on r1's Files tab.
     const verifyTab = await tabIdOf(tabOf(verifyHost));
@@ -11239,6 +13032,533 @@ async function fileTransfers({
       "Download puts the ticked files in the folder picked; the next starts there and asks before replacing a local file",
     );
 
+    // The local pane (#167): browse a local folder beside the device's,
+    // upload the ticked files into the device's folder (asking over a name
+    // already there) and download the device's selection into the pane's
+    // folder with no folder dialog.
+    const pane = `${tabOf(r1)} [data-local-pane]`;
+    const sameFolder = (a, b) =>
+      String(a).replaceAll("/", "\\").toLowerCase() ===
+      String(b).replaceAll("/", "\\").toLowerCase();
+    const paneFolder = () =>
+      evaluate(
+        `document.querySelector(${json(pane)})?.dataset.localFolder ?? null`,
+      );
+    const paneAt = (where) =>
+      until(`the local pane in ${where}`, async () =>
+        sameFolder(await paneFolder(), where),
+      );
+    const paneNames = () =>
+      evaluate(
+        `[...document.querySelectorAll(${json(`${pane} [data-local-entry]`)})].map((r) => r.dataset.localEntry)`,
+      );
+    if (await exists(pane))
+      fail("the local pane showed before it was asked for");
+    await clickOn(`${tabOf(r1)} [data-files-action=local-pane]`);
+    await until("the local pane", () => exists(pane));
+    await until("the local pane listed", () => paneFolder());
+    await fillForm({ "local-path": into }, `${pane} form`);
+    await paneAt(into);
+    for (const each of ["up1.cfg", "up2.cfg"])
+      if (!(await paneNames()).includes(each))
+        fail(`the local pane lists ${json(await paneNames())}`);
+    if (!(await exists(`${tabOf(r1)} [data-files-entry="up1.cfg"]`)))
+      fail("the device's listing went with the local pane showing");
+    await screenshot("files-local-pane");
+    // Up from a folder inside it, and back down by clicking.
+    mkdirSync(join(into, "inner"), { recursive: true });
+    await clickOn(`${pane} [data-local-action=refresh]`);
+    await until("inner listed", async () =>
+      (await paneNames()).includes("inner"),
+    );
+    await clickOn(`${pane} [data-local-open=inner]`);
+    await paneAt(join(into, "inner"));
+    await clickOn(`${pane} [data-local-action=up]`);
+    await paneAt(into);
+
+    // Up: a new name goes straight in; a name the device has asks first.
+    writeFileSync(join(into, "pane-up.cfg"), "hostname from the pane\n");
+    await clickOn(`${pane} [data-local-action=refresh]`);
+    await until("pane-up.cfg listed", async () =>
+      (await paneNames()).includes("pane-up.cfg"),
+    );
+    if (
+      !(await evaluate(
+        `document.querySelector(${json(`${pane} [data-local-action=upload]`)}).disabled`,
+      ))
+    )
+      fail("Upload was enabled with nothing ticked in the local pane");
+    await clickOn(`${pane} [data-local-select="pane-up.cfg"]`);
+    count = (await transfers(r1)).length;
+    await clickOn(`${pane} [data-local-action=upload]`);
+    await ended(r1, count, "done");
+    if (
+      readFileSync(remote("xfer/pane-up.cfg"), "utf8") !==
+      "hostname from the pane\n"
+    )
+      fail("the pane's file did not reach the device's folder");
+    await until("pane-up.cfg on the device", async () =>
+      (await names(r1)).includes("pane-up.cfg"),
+    );
+    writeFileSync(join(into, "up1.cfg"), "pane edit\n");
+    await clickOn(`${pane} [data-local-select="pane-up.cfg"]`);
+    await clickOn(`${pane} [data-local-select="up1.cfg"]`);
+    count = (await transfers(r1)).length;
+    await clickOn(`${pane} [data-local-action=upload]`);
+    await until("the replace question over the pane's upload", () =>
+      exists(question(r1)),
+    );
+    const paneAsked = await evaluate(
+      `[...document.querySelectorAll(${json(`${question(r1)} [data-files-replace-name]`)})].map((e) => e.dataset.filesReplaceName)`,
+    );
+    if (json(paneAsked) !== json(["up1.cfg"]))
+      fail(`the pane's upload asks over ${json(paneAsked)}`);
+    await clickOn(`${question(r1)} [data-files-transfer-action=cancel]`);
+    await sleep(300);
+    if (
+      readFileSync(remote("xfer/up1.cfg"), "utf8") !== "hostname up1 changed\n"
+    )
+      fail("Cancel replaced up1.cfg from the pane");
+    if ((await transfers(r1)).length !== count)
+      fail("Cancel started the pane's upload");
+    await clickOn(`${pane} [data-local-action=upload]`);
+    await until("the replace question again", () => exists(question(r1)));
+    await clickOn(`${question(r1)} [data-files-transfer-action=confirm]`);
+    await ended(r1, count, "done");
+    if (readFileSync(remote("xfer/up1.cfg"), "utf8") !== "pane edit\n")
+      fail("Replace did not send the pane's up1.cfg");
+    await clickOn(`${pane} [data-local-select="up1.cfg"]`);
+
+    // Down: the device's ticked file goes into the pane's folder, with no
+    // folder asked for.
+    const paneDown = join(userData, "transfers-pane-down");
+    mkdirSync(paneDown, { recursive: true });
+    await fillForm({ "local-path": paneDown }, `${pane} form`);
+    await paneAt(paneDown);
+    // Untick whatever an earlier download left ticked on the device.
+    for (const each of await evaluate(
+      `[...document.querySelectorAll(${json(`${tabOf(r1)} [data-files-select]:checked`)})].map((e) => e.dataset.filesSelect)`,
+    ))
+      await clickOn(`${tabOf(r1)} [data-files-select="${each}"]`);
+    await clickOn(`${tabOf(r1)} [data-files-select="up2.cfg"]`);
+    await answerDialogs([]);
+    count = (await transfers(r1)).length;
+    await clickOn(`${pane} [data-local-action=download]`);
+    await ended(r1, count, "done");
+    if (readFileSync(join(paneDown, "up2.cfg"), "utf8") !== "hostname up2\n")
+      fail("the download did not go into the pane's folder");
+    if ((await dialogsAsked()).length !== 0)
+      fail("a download with the local pane open asked for a folder");
+    await until("the pane lists the download", async () =>
+      (await paneNames()).includes("up2.cfg"),
+    );
+    await clickOn(`${tabOf(r1)} [data-files-select="up2.cfg"]`);
+    await clickOn(`${tabOf(r1)} [data-files-action=local-pane]`);
+    await until("the local pane gone", async () => !(await exists(pane)));
+    step(
+      "the local pane lists a local folder beside the device's; its ticked files upload into the device's folder asking over a name already there; the device's selection downloads into its folder with no folder dialog",
+    );
+
+    // The editor (#167): Edit opens a text file in place of the panes, Save
+    // writes it back through a temporary name, a file changed on the device
+    // asks first, a binary file is refused, and closing with unsaved text
+    // asks (the editor's own Close and the tab's).
+    const editor = `${tabOf(r1)} [data-files-editor]`;
+    const editorText = `${editor} [data-files-editor-text]`;
+    const editorState = () =>
+      evaluate(
+        `document.querySelector(${json(`${editor} [data-files-editor-state]`)})?.textContent.trim() ?? null`,
+      );
+    const setEditorText = (text) =>
+      evaluate(
+        `(() => { const a = document.querySelector(${json(editorText)}); a.value = ${json(text)}; a.dispatchEvent(new Event("input", { bubbles: true })); })()`,
+      );
+    const editorQuestion = `${editor} [data-files-editor-question]`;
+    const editEntry = (name) =>
+      `${tabOf(r1)} [data-files-entry="${name}"] [data-files-entry-action=edit]`;
+    await clickOn(editEntry("up2.cfg"));
+    await until("the editor text", () => exists(editorText));
+    if (
+      (await evaluate(`document.querySelector(${json(editorText)}).value`)) !==
+      "hostname up2\n"
+    )
+      fail("the editor did not show the device's file");
+    if (await exists(`${tabOf(r1)} [data-files-panes]`))
+      fail("the panes showed beside the editor");
+    await screenshot("files-editor");
+    await setEditorText("hostname up2\nline two\n");
+    await until("unsaved changes said", async () =>
+      (await editorState())?.includes("Unsaved"),
+    );
+    await clickOn(`${editor} [data-files-editor-action=save]`);
+    await until("saved", async () => (await editorState()) === "Saved");
+    if (
+      readFileSync(remote("xfer/up2.cfg"), "utf8") !==
+      "hostname up2\nline two\n"
+    )
+      fail("Save did not write the file on the device");
+    if (readdirSync(remote("xfer")).some((name) => name.includes(".part")))
+      fail("Save left its temporary file behind");
+
+    // Changed on the device meanwhile: nothing is written until Overwrite.
+    await setEditorText("mine\n");
+    writeFileSync(remote("xfer/up2.cfg"), "changed on the device, longer\n");
+    await clickOn(`${editor} [data-files-editor-action=save]`);
+    await until("the changed question", () => exists(editorQuestion));
+    if (
+      (await evaluate(
+        `document.querySelector(${json(editorQuestion)}).dataset.filesEditorQuestion`,
+      )) !== "changed"
+    )
+      fail("the editor's question is not the changed one");
+    await until("Cancel focused", () =>
+      focused(`${editorQuestion} [data-files-editor-confirm=cancel]`),
+    );
+    await clickOn(`${editorQuestion} [data-files-editor-confirm=cancel]`);
+    if (
+      readFileSync(remote("xfer/up2.cfg"), "utf8") !==
+      "changed on the device, longer\n"
+    )
+      fail("a cancelled Save wrote the file");
+    await clickOn(`${editor} [data-files-editor-action=save]`);
+    await until("the changed question again", () => exists(editorQuestion));
+    await clickOn(`${editorQuestion} [data-files-editor-confirm=confirm]`);
+    await until("overwritten", async () => (await editorState()) === "Saved");
+    if (readFileSync(remote("xfer/up2.cfg"), "utf8") !== "mine\n")
+      fail("Overwrite did not write the file");
+
+    // Unsaved text: the tab's close asks (Cancel keeps it), so does Close.
+    await setEditorText("not saved\n");
+    const filesTabId = await tabIdOf(tabOf(r1));
+    await clickOn(`[data-tab-bar] [data-tab="${filesTabId}"] [data-tab-close]`);
+    await until("the close question for unsaved text", () =>
+      exists("[data-confirm-close][data-confirm-unsaved]"),
+    );
+    await until("Cancel focused", () => focused("[data-confirm=cancel]"));
+    await clickOn("[data-confirm=cancel]");
+    await until(
+      "the close question gone",
+      async () => !(await exists("[data-confirm-close]")),
+    );
+    if (!(await exists(editorText))) fail("Cancel closed the editor");
+    // So does closing the main window (#167); Cancel keeps the text.
+    await closeWithButton(evaluate);
+    const quitText = await until("the quit question for unsaved text", () =>
+      evaluate(
+        `document.querySelector("[data-confirm-quit]")?.textContent ?? null`,
+      ),
+    );
+    if (!/unsaved changes/.test(quitText))
+      fail(`the quit question does not name the unsaved text: ${quitText}`);
+    await mouseClick(evaluate, "[data-quit=cancel]");
+    await until(
+      "the quit question gone",
+      async () => !(await exists("[data-confirm-quit]")),
+    );
+    if (!(await exists(editorText))) fail("Cancel on quit closed the editor");
+    await clickOn(`${editor} [data-files-editor-action=close]`);
+    await until("the discard question", () => exists(editorQuestion));
+    await clickOn(`${editorQuestion} [data-files-editor-confirm=cancel]`);
+    if (!(await exists(editorText)))
+      fail("Cancel on Discard closed the editor");
+    await clickOn(`${editor} [data-files-editor-action=close]`);
+    await clickOn(`${editorQuestion} [data-files-editor-confirm=confirm]`);
+    await until("the editor closed", async () => !(await exists(editor)));
+    if (readFileSync(remote("xfer/up2.cfg"), "utf8") !== "mine\n")
+      fail("Discard wrote the file");
+
+    // A binary file is refused, with the reason.
+    writeFileSync(
+      remote("xfer/blob.bin"),
+      Buffer.from([0x89, 0x50, 0, 0, 1, 2]),
+    );
+    await clickOn(`${tabOf(r1)} [data-files-action=refresh]`);
+    await until("blob.bin listed", async () =>
+      (await names(r1)).includes("blob.bin"),
+    );
+    await clickOn(editEntry("blob.bin"));
+    const refusal = await until("the refusal", () =>
+      evaluate(
+        `document.querySelector(${json(`${editor} [data-files-editor-refused]`)})?.textContent ?? null`,
+      ),
+    );
+    if (!/binary/.test(refusal)) fail(`the refusal says: ${refusal}`);
+    await clickOn(`${editor} [data-files-editor-action=close]`);
+    await until("the editor closed", async () => !(await exists(editor)));
+    rmSync(remote("xfer/blob.bin"));
+    await clickOn(`${tabOf(r1)} [data-files-action=refresh]`);
+    step(
+      "Edit opens a text file in an editor in place of the panes; Save writes it through a temporary name; a file changed on the device asks before Overwrite; closing with unsaved text asks (the tab's close and the editor's); a binary file is refused with the reason",
+    );
+
+    // Permissions (#167): Permissions… shows the mode the device says, as a
+    // grid and as octal, with owner and group; Set permissions sends the
+    // new mode and the tab says what the device holds. (The smoke server's
+    // file system may not keep a mode, so what it holds is not asserted.)
+    const permissions = `${tabOf(r1)} [data-files-permissions]`;
+    const permissionsOctal = `${permissions} [data-files-permissions-octal]`;
+    await clickOn(
+      `${tabOf(r1)} [data-files-entry="up1.cfg"] [data-files-entry-action=permissions]`,
+    );
+    await until("the permissions dialog", () => exists(permissionsOctal));
+    await until("the mode shown", async () =>
+      /^[0-7]{4}$/.test(
+        await evaluate(
+          `document.querySelector(${json(permissionsOctal)}).value`,
+        ),
+      ),
+    );
+    if (!(await exists(`${permissions} [data-files-permissions-grid]`)))
+      fail("the permissions dialog has no grid");
+    const ownerLine = await evaluate(
+      `document.querySelector(${json(`${permissions} [data-files-permissions-owner]`)}).textContent`,
+    );
+    if (!ownerLine.includes("not changed"))
+      fail(`the owner line says: ${ownerLine}`);
+    await evaluate(
+      `(() => { const a = document.querySelector(${json(permissionsOctal)}); a.value = "0600"; a.dispatchEvent(new Event("input", { bubbles: true })); })()`,
+    );
+    await until("Set permissions enabled", async () =>
+      evaluate(
+        `!document.querySelector(${json(`${permissions} [data-files-permissions-action=apply]`)}).disabled`,
+      ),
+    );
+    await screenshot("files-permissions");
+    await clickOn(`${permissions} [data-files-permissions-action=apply]`);
+    await until(
+      "the permissions dialog closed",
+      async () => !(await exists(permissions)),
+    );
+    const permissionsNotice = await until("the permissions notice", () =>
+      evaluate(
+        `document.querySelector(${json(`${tabOf(r1)} [data-files-notice]`)})?.textContent ?? null`,
+      ),
+    );
+    if (!permissionsNotice.includes("up1.cfg are now"))
+      fail(`the permissions notice says: ${permissionsNotice}`);
+    step(
+      "Permissions… on a file shows the device's mode as a grid and octal with owner and group (not changed); Set permissions sends the new mode and the tab says what the device holds",
+    );
+
+    // Keep file times (#167, on): an upload gives the file on the device
+    // its local modification time, and a download gives the local file the
+    // device's.
+    if (
+      !(await evaluate(
+        `document.querySelector(${json(`${tabOf(r1)} [data-files-keep-times]`)}).checked`,
+      ))
+    )
+      fail("Keep file times is not on as the tab opens");
+    const timedSeconds = Math.floor(Date.UTC(2021, 2, 4, 5, 6, 7) / 1000);
+    writeFileSync(localFile("timed.cfg"), "hostname timed\n");
+    utimesSync(localFile("timed.cfg"), timedSeconds, timedSeconds);
+    const timedBefore = (await transfers(r1)).length;
+    if (!(await answerDialogs([[localFile("timed.cfg")]])))
+      fail("the file dialog could not be answered");
+    await clickOn(`${tabOf(r1)} [data-files-action=upload]`);
+    await ended(r1, timedBefore, "done");
+    const remoteSeconds = Math.floor(
+      statSync(remote("xfer/timed.cfg")).mtimeMs / 1000,
+    );
+    if (remoteSeconds !== timedSeconds)
+      fail(
+        `the uploaded file has the time ${remoteSeconds}, not ${timedSeconds}`,
+      );
+    await until("timed.cfg listed", async () =>
+      (await names(r1)).includes("timed.cfg"),
+    );
+    const timedInto = join(userData, "transfers-timed");
+    mkdirSync(timedInto, { recursive: true });
+    const timedRemote = timedSeconds - 86400;
+    utimesSync(remote("xfer/timed.cfg"), timedRemote, timedRemote);
+    await answerDialogs([timedInto]);
+    await clickOn(`${tabOf(r1)} [data-files-select="timed.cfg"]`);
+    await clickOn(`${tabOf(r1)} [data-files-action=download]`);
+    await ended(r1, timedBefore + 1, "done");
+    const localSeconds = Math.floor(
+      statSync(join(timedInto, "timed.cfg")).mtimeMs / 1000,
+    );
+    if (localSeconds !== timedRemote)
+      fail(
+        `the downloaded file has the time ${localSeconds}, not ${timedRemote}`,
+      );
+    await clickOn(`${tabOf(r1)} [data-files-select="timed.cfg"]`);
+    rmSync(remote("xfer/timed.cfg"));
+    await clickOn(`${tabOf(r1)} [data-files-action=refresh]`);
+    step(
+      "Keep file times (on as the tab opens): an upload gives the file on the device its local modification time, and a download gives the local file the device's",
+    );
+
+    // A whole folder up and down (#165): its counts and total first, then
+    // every file, and a summary at the end.
+    const tree = join(localFolder, "tree");
+    mkdirSync(join(tree, "sub"), { recursive: true });
+    writeFileSync(join(tree, "a.txt"), "alpha\n");
+    writeFileSync(join(tree, "sub", "b.txt"), "bravo bravo\n");
+    const folderSummary = `${tabOf(r1)} [data-files-folder-summary=done] [data-files-folder-line]`;
+    await answerDialogs([tree]);
+    await clickOn(`${tabOf(r1)} [data-files-action=upload-folder]`);
+    await until("the folder question", () => exists(question(r1)));
+    const folderQuestion = await evaluate(
+      `document.querySelector(${json(question(r1))}).textContent.replace(/\\s+/g, " ")`,
+    );
+    if (
+      !folderQuestion.includes("2 files (18 B) in 2 folders") ||
+      !folderQuestion.includes("tree")
+    )
+      fail(`the folder question says: ${folderQuestion}`);
+    if (existsSync(remote("xfer/tree")))
+      fail("the folder went before the question was answered");
+    await screenshot("files-folder-question");
+    await clickOn(`${question(r1)} [data-files-transfer-action=confirm]`);
+    await until("the folder summary", () => exists(folderSummary));
+    const upSummary = await evaluate(
+      `document.querySelector(${json(folderSummary)}).textContent.replace(/\\s+/g, " ").trim()`,
+    );
+    if (!upSummary.includes("2 files done"))
+      fail(`the upload's summary says: ${upSummary}`);
+    if (
+      readFileSync(remote("xfer/tree/a.txt"), "utf8") !== "alpha\n" ||
+      readFileSync(remote("xfer/tree/sub/b.txt"), "utf8") !== "bravo bravo\n"
+    )
+      fail("the folder did not arrive whole");
+    await clickOn(`${tabOf(r1)} [data-files-folder-action=dismiss]`);
+    const treeInto = join(userData, "transfers-folder-down");
+    mkdirSync(treeInto, { recursive: true });
+    await until("the folder listed", async () =>
+      (await names(r1)).includes("tree"),
+    );
+    await answerDialogs([treeInto]);
+    await clickOn(
+      `${tabOf(r1)} [data-files-entry="tree"] [data-files-entry-action=download-folder]`,
+    );
+    await until("the download question", () => exists(question(r1)));
+    await clickOn(`${question(r1)} [data-files-transfer-action=confirm]`);
+    await until("the download's summary", () => exists(folderSummary));
+    if (
+      readFileSync(join(treeInto, "tree", "sub", "b.txt"), "utf8") !==
+      "bravo bravo\n"
+    )
+      fail("the folder did not come down whole");
+    await clickOn(`${tabOf(r1)} [data-files-folder-action=dismiss]`);
+    step(
+      "Upload folder asks with the counts and total size first, sends every file and says how it ended; a folder's Download brings it down the same way",
+    );
+
+    // Synchronise… (#165, part 2): the differences first, the copy and the
+    // deletion each with a yes of their own.
+    const syncLocal = join(userData, "sync-local");
+    mkdirSync(syncLocal, { recursive: true });
+    writeFileSync(join(syncLocal, "a.txt"), "alpha two\n");
+    writeFileSync(join(syncLocal, "new.txt"), "fresh\n");
+    const syncDialog = `${tabOf(r1)} [data-files-sync]`;
+    const syncText = (selector) =>
+      evaluate(
+        `document.querySelector(${json(`${syncDialog} ${selector}`)})?.textContent.replace(/\\s+/g, " ").trim() ?? ""`,
+      );
+    await clickOn(`${tabOf(r1)} [data-files-open="tree"]`);
+    await listed(r1, "/xfer/tree");
+    await answerDialogs([syncLocal]);
+    await clickOn(`${tabOf(r1)} [data-files-action=sync]`);
+    await until("the comparison", () =>
+      exists(`${syncDialog} [data-files-sync-plan]`),
+    );
+    const syncSummary = await syncText("[data-files-sync-summary]");
+    if (!syncSummary.includes("To the device: 2 files (16 B)"))
+      fail(`the comparison says: ${syncSummary}`);
+    if (
+      !(await exists(`${syncDialog} [data-files-sync-item="new.txt"]`)) ||
+      !(await exists(`${syncDialog} [data-files-sync-item="a.txt"]`))
+    )
+      fail("the comparison does not list the files to copy");
+    if (
+      readFileSync(remote("xfer/tree/a.txt"), "utf8") !== "alpha\n" ||
+      existsSync(remote("xfer/tree/new.txt"))
+    )
+      fail("the synchronisation moved before the question was answered");
+    await screenshot("files-sync-question");
+    await clickOn(`${syncDialog} [data-files-sync-with-deletes]`);
+    await until("what a mirror would delete", () =>
+      exists(`${syncDialog} [data-files-sync-delete="sub/b.txt"]`),
+    );
+    if (
+      await evaluate(
+        `document.querySelector(${json(`${syncDialog} [data-files-sync-yes-delete]`)}).checked`,
+      )
+    )
+      fail("the deletion's yes was ticked by itself");
+    await clickOn(`${syncDialog} [data-files-sync-action=confirm]`);
+    await until("the synchronisation's summary", () => exists(folderSummary));
+    if (
+      readFileSync(remote("xfer/tree/a.txt"), "utf8") !== "alpha two\n" ||
+      readFileSync(remote("xfer/tree/new.txt"), "utf8") !== "fresh\n"
+    )
+      fail("the synchronisation did not copy");
+    if (!existsSync(remote("xfer/tree/sub/b.txt")))
+      fail("a file was deleted without its own yes");
+    await clickOn(`${tabOf(r1)} [data-files-folder-action=dismiss]`);
+    await answerDialogs([syncLocal]);
+    await clickOn(`${tabOf(r1)} [data-files-action=sync]`);
+    await until("the second comparison", () =>
+      exists(`${syncDialog} [data-files-sync-plan]`),
+    );
+    await clickOn(`${syncDialog} [data-files-sync-with-deletes]`);
+    await until("the deletions listed", () =>
+      exists(`${syncDialog} [data-files-sync-yes-delete]`),
+    );
+    await clickOn(`${syncDialog} [data-files-sync-yes-delete]`);
+    if (
+      (await evaluate(
+        `document.querySelector(${json(`${syncDialog} [data-files-sync-action=confirm]`)}).textContent.trim()`,
+      )) !== "Copy and delete"
+    )
+      fail("the button does not say it deletes");
+    await clickOn(`${syncDialog} [data-files-sync-action=confirm]`);
+    await until("the second summary", () => exists(folderSummary));
+    const deletedLine = await evaluate(
+      `document.querySelector(${json(folderSummary)}).textContent.replace(/\\s+/g, " ")`,
+    );
+    if (!deletedLine.includes("deleted"))
+      fail(`the summary does not say what was deleted: ${deletedLine}`);
+    if (existsSync(remote("xfer/tree/sub/b.txt")))
+      fail("the file was not deleted after its yes");
+    await clickOn(`${tabOf(r1)} [data-files-folder-action=dismiss]`);
+    // #359: a device file dated 1990 is a clock never set: Both ways warns
+    // above the lists and the copy waits for a yes of its own.
+    const unsetClock = 631152000;
+    utimesSync(remote("xfer/tree/a.txt"), unsetClock, unsetClock);
+    await answerDialogs([syncLocal]);
+    await clickOn(`${tabOf(r1)} [data-files-action=sync]`);
+    await until("the third comparison", () =>
+      exists(`${syncDialog} [data-files-sync-plan]`),
+    );
+    await clickOn(`${syncDialog} [data-files-sync-mode=both]`);
+    await until("the warning about the clocks", () =>
+      exists(`${syncDialog} [data-files-sync-clock-warning]`),
+    );
+    const clockWarning = await syncText("[data-files-sync-clock-warning]");
+    if (!clockWarning.includes("before 2000"))
+      fail(`the warning about the clocks says: ${clockWarning}`);
+    const confirmDisabled = () =>
+      evaluate(
+        `document.querySelector(${json(`${syncDialog} [data-files-sync-action=confirm]`)}).disabled`,
+      );
+    if (!(await confirmDisabled()))
+      fail("Both ways with a wrong clock can start without its own yes");
+    await screenshot("files-sync-clock-warning");
+    await clickOn(`${syncDialog} [data-files-sync-yes-clocks]`);
+    await until(
+      "the copy allowed after the yes",
+      async () => !(await confirmDisabled()),
+    );
+    await clickOn(`${syncDialog} [data-files-sync-action=cancel]`);
+    await until("the dialog closed", async () => !(await exists(syncDialog)));
+    await clickOn(`${tabOf(r1)} [data-files-action=up]`);
+    await listed(r1, "/xfer");
+    step(
+      "Synchronise… compares a folder by size and time, lists what would be copied and deleted before anything moves, copies on its yes and deletes only on a yes of its own; Both ways with a device clock before 2000 warns and waits for its own yes",
+    );
+
     // Production: an upload asks first, Cancel focused.
     await openFiles(prod);
     await listed(prod, "/xfer");
@@ -11266,7 +13586,23 @@ async function fileTransfers({
     );
 
     // A held transfer: progress and speed, the next waiting in order and
-    // removed; going on while the terminal is shown.
+    // removed; going on while the terminal is shown. Several at once is
+    // the default (#167), so the box is set to 1 for the second upload to
+    // wait, and back to 3 after.
+    const parallelBox = `${tabOf(r1)} [data-files-parallel]`;
+    const setParallelBox = (value) =>
+      evaluate(
+        `(() => { const box = document.querySelector(${json(parallelBox)}); box.value = ${json(String(value))}; box.dispatchEvent(new Event("change", { bubbles: true })); })()`,
+      );
+    const parallelValue = () =>
+      evaluate(`document.querySelector(${json(parallelBox)}).value`);
+    if ((await parallelValue()) !== "3")
+      fail(`the At once box shows ${await parallelValue()}, not 3`);
+    await setParallelBox(1);
+    await until(
+      "the At once box at 1",
+      async () => (await parallelValue()) === "1",
+    );
     await terminal("hold sftp 1048576", "sftp held from 1048576");
     const r1Tab = await tabIdOf(tabOf(r1));
     await showTab(r1Tab);
@@ -11311,8 +13647,13 @@ async function fileTransfers({
     await ended(r1, count, "done");
     if (readFileSync(remote("xfer/big.bin")).length !== big.length)
       fail("big.bin did not arrive whole while the terminal was shown");
+    await setParallelBox(3);
+    await until(
+      "the At once box back at 3",
+      async () => (await parallelValue()) === "3",
+    );
     step(
-      "a running transfer shows progress and speed, the next waits in order and Remove takes it off the list; it goes on to the end while another tab is shown",
+      "a running transfer shows progress and speed, the next waits in order (the At once box at 1) and Remove takes it off the list; it goes on to the end while another tab is shown",
     );
 
     // Cancel a running upload: its partial file is kept, and Resume goes on
@@ -11638,9 +13979,27 @@ async function fileTransfers({
     };
     await codeAsked("the tab's login");
     await answerCode();
+    // A login that ended in a failure says so at once, with its reason; a
+    // wait that times out says what the tab was doing. It lasts twice the
+    // connection's own limit (15 s): at one limit, a login that stalled
+    // and ended in the core's own timeout could not be told from a slow one.
     await until(
       "the one-time-code host's SCP form",
-      async () => (await filesState(otp)) === "transfer-only",
+      async () => {
+        const state = await filesState(otp);
+        if (state === "transfer-only") return true;
+        if (state === "failed" || state === "lost")
+          fail(
+            `the one-time-code host's tab is ${state}: ${await evaluate(
+              `document.querySelector(${json(`${tabOf(otp)} [data-files-reason]`)})?.textContent ?? ""`,
+            )}`,
+          );
+        const asking = await exists(`${tabOf(otp)} [data-login-prompt]`);
+        throw new Error(
+          `the tab is ${state}${asking ? ", a question is shown" : ""}`,
+        );
+      },
+      2 * TIMEOUT_MS,
     );
     const otpField = (name) =>
       evaluate(
@@ -11789,6 +14148,8 @@ async function fileJob({ evaluate, fillForm, screenshot, step }) {
     );
     const folderRow = 'nav button[data-item=folder][data-path="Staging"]';
     await until("the Staging folder in the tree", () => exists(folderRow));
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the Staging hosts");
 
     // From the folder's panel, a third kind beside snippet and script.
     await clickOn(folderRow);
@@ -11993,6 +14354,148 @@ async function fileJob({ evaluate, fillForm, screenshot, step }) {
     await clickOn(`${JOB_TAB} [data-job=dismiss]`);
     await until("the job tab closed", async () => !(await exists(JOB_TAB)));
     await clickOn("[data-selection-clear]");
+
+    // The fetch job (#165), a fourth file kind: the file each host sent
+    // above, fetched back into a folder of this computer, one folder per
+    // host, and again into numbered names.
+    const fetchedInto = join(localFolder, "fetched");
+    const landed = (host, name) => join(fetchedInto, host, name);
+    await clickOn(folderRow);
+    await showDetails(evaluate);
+    await until("the Staging folder's Fetch file button", () =>
+      exists(".side [data-folder-fetch-file]"),
+    );
+    await clickOn(".side [data-folder-fetch-file]");
+    await until("the fetch tab", () => atStep("file"));
+    if (!(await exists(`${JOB_TAB} [data-job-fetch-form]`)))
+      fail("Fetch file… opened the send form");
+    await fillForm(
+      { "job-fetch-path": "/stage/stage.bin", "job-fetch-folder": fetchedInto },
+      `${JOB_TAB} form`,
+    );
+    await until("the fetch pre-flight", () => atStep("preflight"));
+    const fetchPlan = await evaluate(`(() => {
+      const d = document.querySelector(${json(JOB_TAB)});
+      return {
+        runs: [...d.querySelectorAll("[data-job-host]")].map((r) => r.dataset.jobHost),
+        details: Object.fromEntries([...d.querySelectorAll("[data-job-host]")].map(
+          (r) => [r.dataset.jobHost, r.querySelector(".details")?.textContent ?? ""])),
+        skipped: Object.fromEntries([...d.querySelectorAll("[data-job-skipped]")].map(
+          (r) => [r.dataset.jobSkipped, r.dataset.skipReason])),
+        production: d.querySelector("[data-job-production-names]")?.textContent ?? "",
+        parallel: d.querySelector("[name=job-parallel]")?.value ?? "",
+        startDisabled: d.querySelector("[data-job=start]").disabled,
+      };
+    })()`);
+    if (json(fetchPlan.runs) !== json([prod, r1]))
+      fail(`the fetch job would fetch from ${json(fetchPlan.runs)}`);
+    for (const [host, name] of [
+      [prod, "stage-prod"],
+      [r1, "stage-r1"],
+    ]) {
+      const text = fetchPlan.details[host];
+      if (
+        !text.includes("From /stage/stage.bin") ||
+        !text.includes(`Into ${join(fetchedInto, name)}`)
+      )
+        fail(`pre-flight shows ${host} as ${json(text)}`);
+    }
+    if (json(fetchPlan.skipped) !== json({ [telnet]: "notSsh" }))
+      fail(`the fetch job skips ${json(fetchPlan.skipped)}`);
+    if (
+      fetchPlan.production !== "stage-prod" ||
+      !fetchPlan.startDisabled ||
+      fetchPlan.parallel !== "3"
+    )
+      fail(`the fetch pre-flight is ${json(fetchPlan)}`);
+    if (existsSync(fetchedInto)) fail("pre-flight made the folder");
+    await screenshot("fetch-job-preflight");
+    step(
+      "Fetch file… on a folder plans each host's source and its own folder, skips the telnet host, asks for production once and starts at 3 hosts at once; pre-flight writes nothing",
+    );
+
+    await confirmAndStart();
+    await finished();
+    const got = await results();
+    for (const host of [r1, prod]) {
+      if (got[host]?.state !== "done") fail(`${host} ended ${json(got[host])}`);
+    }
+    for (const [host, name] of [
+      ["stage-r1", "stage"],
+      ["stage-prod", "stage-prod"],
+    ]) {
+      if (!readFileSync(landed(host, "stage.bin")).equals(bytes))
+        fail(`${name}'s file did not land in ${host}/ byte for byte`);
+    }
+    const fetchedShown = await evaluate(
+      `[...document.querySelectorAll(${json(`${JOB_TAB} [data-job-fetched]`)})].map((e) => e.dataset.jobFetched).sort()`,
+    );
+    if (
+      json(fetchedShown) !==
+      json([landed("stage-prod", "stage.bin"), landed("stage-r1", "stage.bin")])
+    )
+      fail(`the running job shows the files as ${json(fetchedShown)}`);
+    await screenshot("fetch-job-fetched");
+    step(
+      "the fetch job brings the file into <folder>/<host>/ for each host, byte for byte, and each ends Fetched with the path shown",
+    );
+
+    // The kept run: the folder, and each host's file with its checksum.
+    await clickOn(`${JOB_TAB} [data-job=view]`);
+    await until("the fetch run's tab", () =>
+      exists(`${RUN_TAB} [data-run-fetch]`),
+    );
+    const fetchedRun = await evaluate(`(() => {
+      const d = document.querySelector(${json(RUN_TAB)});
+      return {
+        folder: d.querySelector("[data-run-fetch-folder]")?.textContent.trim() ?? "",
+        hosts: Object.fromEntries([...d.querySelectorAll("[data-run-host]")].map(
+          (r) => [r.dataset.runHost, {
+            state: r.dataset.hostState,
+            path: r.querySelector("[data-run-fetched]")?.dataset.runFetched ?? "",
+            sha256: r.querySelector("[data-run-fetched-sha256]")?.textContent.trim() ?? "",
+          }])),
+        saveTitle: d.querySelector("[data-save-job=open]")?.title ?? "",
+      };
+    })()`);
+    if (fetchedRun.folder !== fetchedInto)
+      fail(`the run keeps the folder ${fetchedRun.folder}`);
+    for (const [host, name] of [
+      [r1, "stage-r1"],
+      [prod, "stage-prod"],
+    ]) {
+      const entry = fetchedRun.hosts[host];
+      if (
+        entry?.state !== "done" ||
+        entry.path !== landed(name, "stage.bin") ||
+        !entry.sha256.endsWith(hash("sha256"))
+      )
+        fail(`the run keeps ${host} as ${json(entry)}`);
+    }
+    if (!fetchedRun.saveTitle.includes("cannot be saved"))
+      fail(`the fetch run can be saved as a job: ${fetchedRun.saveTitle}`);
+    await screenshot("fetch-job-run");
+    step(
+      "its kept run shows the folder and, for each host, the saved path and SHA-256; saving it as a job is refused with the reason",
+    );
+
+    // Run again: nothing already there is replaced.
+    await clickOn(`${RUN_TAB} [data-run-action=again]`);
+    await until("the fetch run again's pre-flight", () => atStep("preflight"));
+    await confirmAndStart();
+    await finished();
+    for (const host of ["stage-r1", "stage-prod"]) {
+      if (!readFileSync(landed(host, "stage (2).bin")).equals(bytes))
+        fail(`run again did not leave ${host}/stage (2).bin`);
+      if (!readFileSync(landed(host, "stage.bin")).equals(bytes))
+        fail(`run again changed ${host}/stage.bin`);
+    }
+    step(
+      "run again keeps the files already there and saves the new ones as stage (2).bin",
+    );
+    await clickOn(`${JOB_TAB} [data-job=close]`);
+    await until("the job tab closed", async () => !(await exists(JOB_TAB)));
+    await closeTabOf(evaluate, RUN_TAB);
   } finally {
     if (savedPlatforms === null) rmSync(platformsFile, { force: true });
     else writeFileSync(platformsFile, savedPlatforms);
@@ -12011,7 +14514,7 @@ const ALT = 1;
  * (jobs-r1 trusted with its profile, jobs-odd of an unknown platform,
  * jobs-telnet): Ctrl+click and Shift+click with the mouse, the count and
  * its clear button, Escape, the details sheet closing, the context menu's
- * five job entries and nothing else, a snippet job on exactly the
+ * six job entries and nothing else, a snippet job on exactly the
  * selected hosts that runs (and is not saveable), a right-click outside
  * the selection, Ctrl on a folder, a drag, Shift+click under the filter
  * field, and selected hosts deleted on disk leaving the selection.
@@ -12135,7 +14638,7 @@ async function hostSelection({
       "Ctrl+click added hosts to the selection and took one out; the Hosts view counted them and the details sheet closed",
     );
 
-    // The menu on a selected row: the five job entries, nothing else.
+    // The menu on a selected row: the six job entries, nothing else.
     await clickOn(row(r1), { button: "right" });
     await until("the selection's menu", () =>
       exists(`${menu}[data-menu-hosts="2"]`),
@@ -12148,6 +14651,7 @@ async function hostSelection({
         "run-snippet",
         "run-script",
         "send-file",
+        "fetch-file",
         "back-up",
         "enrich",
         "edit-setting",
@@ -12160,7 +14664,7 @@ async function hostSelection({
       fail("the right-click changed the selection");
     await screenshot("host-selection-menu");
     step(
-      "the context menu on a selected row offered Connect, the five jobs, Edit setting, Move to and Delete",
+      "the context menu on a selected row offered Connect, the six jobs, Edit setting, Move to and Delete",
     );
 
     // Edit setting, Move to and Delete on the selection (#147): each asks
@@ -12516,6 +15020,8 @@ async function twoPreflights({ evaluate, screenshot, step }) {
     await until("the TwoJobs folder in the tree", () =>
       exists('nav button[data-item=folder][data-path="TwoJobs"]'),
     );
+    // Written on disk, so their stored logins wait for a yes (#343).
+    await sendWaitingLogins(evaluate, "the TwoJobs hosts");
     await showSideView(evaluate, "snippets");
     await until("the two snippets loaded", () =>
       exists('[data-snippet="Two lab"]'),
@@ -13300,6 +15806,64 @@ async function workspaces({
     "a folder of other things typed in the switcher is asked about (Escape cancels it, nothing written), and made a workspace on yes",
   );
 
+  // A copy of the smoke workspace, its identifier with it (#93): its folder
+  // is not the one the stored profiles were approved for, so a card asks;
+  // "Use them here" approves it.
+  const copy = join(userData, "customers", "copy-of-smoke");
+  mkdirSync(copy, { recursive: true });
+  cpSync(join(workspace, "_workspace.yaml"), join(copy, "_workspace.yaml"));
+  writeFileSync(
+    join(copy, "copied-r1.yaml"),
+    `address: 127.0.0.1\nport: ${SSH_PORT}\ncredential_profile: lab-login\n`,
+  );
+  await openSwitcher();
+  await fillForm({ "workspace-folder": copy }, "[data-workspace-form=add]");
+  await until(
+    "the copy open",
+    async () => (await openName()) === "copy-of-smoke",
+  );
+  const approval = await until("the folder approval card", () =>
+    text("[data-folder-approval]"),
+  );
+  if (!approval.includes(idOf(workspace)))
+    fail(`the folder approval card says: ${approval}`);
+  if (
+    !(await text("[data-folder-approval-folders]")).includes("smoke-workspace")
+  )
+    fail("the card does not name the folder the profiles were approved for");
+  const access = async () =>
+    (await invokeShell(evaluate, "workspace_folder_access"))?.kind;
+  if ((await access()) !== "unapproved") fail("the copy may use the profiles");
+  await screenshot("folder-approval");
+  await clickOn("[data-folder-approval-action=approve]");
+  await until(
+    "the card gone",
+    async () => !(await exists("[data-folder-approval]")),
+  );
+  if ((await access()) !== "approved")
+    fail("the copy's folder was not approved");
+  await openSwitcher();
+  await clickOn(`[data-workspace=${json(second)}]`);
+  await until(
+    "customer-b open after the copy",
+    async () => (await openName()) === "customer-b",
+  );
+  await openSwitcher();
+  await clickOn(`[data-workspace=${json(copy)}] [data-workspace-remove]`);
+  await until(
+    "the copy off the list",
+    async () => json(await known()) === json([`${second} (open)`, workspace]),
+  );
+  await devtools.send("Input.dispatchKeyEvent", { type: "keyDown", ...escape });
+  await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...escape });
+  await until(
+    "the switcher closed after the copy",
+    async () => !(await exists("[data-dialog=workspaces]")),
+  );
+  step(
+    "a copy of the workspace (same identifier, another folder) asked before using the stored profiles, and was approved",
+  );
+
   // Removed from the list, the smoke workspace keeps its folder; added
   // again as an existing folder, it opens.
   await openSwitcher();
@@ -13688,6 +16252,42 @@ async function pasteSafety({
     if (await confirmation()) fail("the lab paste asked though turned off");
     await screenshot("lab-session");
     step("a lab session is marked lab and took a multi-line paste at once");
+
+    // At the default line delay (0) and no wait for the prompt, a long
+    // paste is in flight line by line too (#353): its bar shows, and Stop
+    // ends it there; the lines after it are never sent.
+    const FAST = 5000;
+    writeClipboard(
+      Array.from({ length: FAST }, (_, i) => `later 0 fast-${i + 1}\n`).join(
+        "",
+      ),
+    );
+    await pasteKeys();
+    const fast = await until("the paste bar at delay 0", () =>
+      evaluate(`(() => {
+        const bar = document.querySelector("${SHOWN_SESSION} [data-paste-run]");
+        return bar && { total: bar.dataset.pasteTotal };
+      })()`),
+    );
+    if (fast.total !== String(FAST)) {
+      fail(`the paste bar at delay 0 shows ${json(fast)}`);
+    }
+    await clickOn(`${SHOWN_SESSION} [data-paste-stop]`);
+    await until(
+      "the paste bar gone after Stop at delay 0",
+      async () => !(await exists(`${SHOWN_SESSION} [data-paste-run]`)),
+    );
+    await until("the stopped paste's note", async () =>
+      new RegExp(`Paste stopped: \\d+ of ${FAST} lines were sent`).test(
+        await screen(),
+      ),
+    );
+    await sleep(1500);
+    if (await ran(`fast-${FAST}`))
+      fail("a paste stopped at delay 0 went on to its last line");
+    step(
+      `a paste of ${FAST} lines at the default line delay showed its bar, and Stop ended it`,
+    );
 
     // Control characters show as marks and ask on any host (#114).
     writeClipboard("later 0 lab-ctl\u0008\u0008\n");
@@ -15413,6 +18013,104 @@ async function credentialProfiles({
     "a profile's password corrected in the Credentials view was used by Enter's reconnect",
   );
 
+  // A pulled change gives the host another address (#93): Enter's
+  // reconnect asks in the pane before the stored password goes there, and
+  // Stop sends nothing; a double-click asks the same in the connect view,
+  // and "Send it there" keeps the new address and connects there. The test
+  // server listens on 127.0.0.1 only, so the new address (127.0.0.2) is
+  // one nothing answers at: the try fails, and the move back is confirmed
+  // the same way and connects.
+  const hostLogin = () =>
+    invokeShell(evaluate, "host_login", {
+      id: "Lab/smoke-r1.yaml",
+      protocol: null,
+    });
+  const loginKind = async () => (await hostLogin())?.kind;
+  const moveHost = async (from, to) => {
+    writeFileSync(
+      hostFile,
+      readFileSync(hostFile, "utf8").replace(
+        `address: ${from}\n`,
+        `address: ${to}\n`,
+      ),
+    );
+    await until(
+      `the move to ${to} seen`,
+      async () => (await loginKind()) === "moved",
+    );
+  };
+  const addressCheck = (where) => `${where} [data-address-check]`;
+  await sessionAction(evaluate, "disconnect");
+  await until("the session closed again", async () =>
+    (await status()).startsWith("Closed"),
+  );
+  await moveHost("127.0.0.1", "127.0.0.2");
+  // The bottom notice lists it among the logins waiting (#343).
+  await until("the bottom notice of waiting logins", () =>
+    exists("[data-logins-waiting]"),
+  );
+  await clickOn("[data-logins-waiting-action=review]");
+  await until("the waiting login in the bottom notice", () =>
+    exists('[data-logins-waiting-change="Lab/smoke-r1.yaml"]'),
+  );
+  // Not now: it stays out of the way until the list changes.
+  await clickOn("[data-logins-waiting-action=dismiss]");
+  await until(
+    "the bottom notice of waiting logins dismissed",
+    async () => !(await exists("[data-logins-waiting]")),
+  );
+  await pressEnter();
+  const asked = await until("the address question in the pane", () =>
+    text(addressCheck(SHOWN_SESSION)),
+  );
+  if (
+    !asked.includes(
+      `smoke-r1 was 127.0.0.1 port ${SSH_PORT} and is now 127.0.0.2 port ${SSH_PORT}`,
+    )
+  ) {
+    fail(`the address question says: ${asked}`);
+  }
+  await screenshot("address-changed");
+  await clickOn(`${addressCheck(SHOWN_SESSION)} [data-address-check=stop]`);
+  await until(
+    "the question gone",
+    async () => !(await exists(addressCheck(SHOWN_SESSION))),
+  );
+  if (!(await status()).startsWith("Closed")) {
+    fail(`after Stop the session is ${await status()}`);
+  }
+  if ((await loginKind()) !== "moved") fail("Stop kept the new address");
+  await showSideView(evaluate, "hosts");
+  await doubleClick(hostRow);
+  await until("the address question in the connect view", () =>
+    exists(addressCheck(".slot.connect")),
+  );
+  await clickOn(`${addressCheck(".slot.connect")} [data-address-check=go]`);
+  // Kept before connecting; nothing answers there.
+  await until(
+    "the new address kept",
+    async () => (await loginKind()) === "profile",
+  );
+  await until("the try at 127.0.0.2 ended", async () =>
+    (await status()).startsWith("Closed"),
+  );
+  // Back where it was, confirmed the same way, for the steps after.
+  await moveHost("127.0.0.2", "127.0.0.1");
+  await doubleClick(hostRow);
+  await until("the address question again", () =>
+    exists(addressCheck(".slot.connect")),
+  );
+  await clickOn(`${addressCheck(".slot.connect")} [data-address-check=go]`);
+  await connected();
+  await until(
+    "the bottom notice of waiting logins gone",
+    async () => !(await exists("[data-logins-waiting]")),
+  );
+  await showDetails(evaluate);
+  step(
+    "a host's changed address was asked about before its stored password went there, in the session and in the connect view",
+  );
+
   // A profile the workspace names but this computer lacks is asked for by
   // name, saved, and used.
   await sessionAction(evaluate, "disconnect");
@@ -15545,6 +18243,33 @@ async function credentialProfiles({
     ),
   );
   await clickOn(`${secretForm} [data-secret-action=cancel]`);
+  // A proxy login (#344): marked when added, the list says so; unmarked
+  // in the list, it no longer is; deleted after.
+  await clickOn(`${profilesDialog} [data-secret-new]`);
+  await until("the secret form", () =>
+    exists(`${secretForm} [name=secret-proxy-login]`),
+  );
+  await clickOn(`${secretForm} [name=secret-proxy-login]`);
+  await fillForm(
+    { "secret-name": "smoke-proxy", "secret-value": "smoke:proxy-pw" },
+    secretForm,
+  );
+  await until("the proxy login listed as one", () =>
+    exists(`${secretRow("smoke-proxy")}[data-secret-proxy-login=true]`),
+  );
+  await clickOn(`${secretRow("smoke-proxy")} [data-secret-proxy-toggle]`);
+  await until("the proxy login unmarked", () =>
+    exists(`${secretRow("smoke-proxy")}[data-secret-proxy-login=false]`),
+  );
+  await clickOn(`${secretRow("smoke-proxy")} [data-secret-delete]`);
+  await until("the secret delete confirmation", () =>
+    exists(`${profilesDialog} [data-secret-action=delete]`),
+  );
+  await clickOn(`${profilesDialog} [data-secret-action=delete]`);
+  await until(
+    "the proxy login gone",
+    async () => !(await exists(secretRow("smoke-proxy"))),
+  );
   await screenshot("secrets");
   await clickOn(`${secretRow("lab-login")} [data-secret-delete]`);
   await until("the secret delete confirmation", () =>
@@ -15562,9 +18287,16 @@ async function credentialProfiles({
   }
   await showSideView(evaluate, "hosts");
   await showDetails(evaluate);
-  step("a named secret was added, replaced and deleted; only its name shown");
+  step(
+    "a named secret was added, replaced and deleted; only its name shown; a proxy login marked and unmarked",
+  );
 
-  for (const secret of [PASSWORD, "en4ble-s3cret", ...secretValues]) {
+  for (const secret of [
+    PASSWORD,
+    "en4ble-s3cret",
+    "proxy-pw",
+    ...secretValues,
+  ]) {
     if (everyFile().includes(secret)) fail(`a secret was written to a file`);
   }
   step("no secret was written to the workspace or the app's data folder");
@@ -15667,6 +18399,12 @@ async function quickConnectModes({
     const card = "[data-login-prompt][data-passphrase-prompt]";
     if (!asked && (await exists(card))) {
       asked = true;
+      // The app's own question, in the app's frame (#345).
+      if (
+        !(await exists(`${card}[data-app-question]`)) ||
+        (await exists(`${card} [data-login-asker]`))
+      )
+        fail("the key's passphrase question is not framed as the app's");
       await evaluate(`(() => {
         const card = document.querySelector(${JSON.stringify(card)});
         const input = card.querySelector("input[name=answer-0]");
@@ -15767,6 +18505,8 @@ async function quickConnectModes({
   const places = [workspace, join(workspace, "Lab")].map((folder) =>
     join(folder, "saved-from-quick.yaml"),
   );
+  // The host file is written once, whole (#409): once it is there, it
+  // holds everything.
   const saved = await until("the saved host's file", () =>
     places.find((file) => existsSync(file)),
   );
@@ -15845,6 +18585,28 @@ async function agentAndKeyboardInteractive({
   if (!(await text(loginPrompt)).includes("authenticator app")) {
     fail("the question's instructions are not shown");
   }
+  // A device's question carries the app's own line naming the host, its
+  // words quoted below it, and never the app's mark (#345).
+  if (
+    (await text(`${loginPrompt} [data-login-asker]`)).trim() !==
+    "127.0.0.1 asks; your answer is sent to it."
+  ) {
+    fail("the device's question does not say which host asks");
+  }
+  if (
+    !(await text(`${loginPrompt} [data-device-words]`)).includes(
+      "authenticator app",
+    )
+  )
+    fail("the device's words are not quoted under the app's line");
+  if (await exists(`${loginPrompt}[data-app-question]`))
+    fail("the device's question is framed as the app's");
+  if (
+    (await text(`${loginPrompt} [data-login-send]`)).trim() !==
+      "Send to 127.0.0.1" ||
+    !(await exists(`${loginPrompt} [data-device-label]`))
+  )
+    fail("the device's question does not name the host at its fields");
   await screenshot("login-question");
   for (const control of ["[name=answer-0]", "button[type=submit]"])
     await reachable(evaluate, `${loginPrompt} ${control}`);
@@ -16783,6 +19545,125 @@ async function screensOf080({
   await removeHost(agentHost);
   rmSync(agentFile, { force: true });
 
+  // ---- A remote forward (#126): asked on this computer before the device
+  // is asked to listen; once approved, a connection the device takes
+  // (the test shell's `remote` command) reaches a service of the test's own.
+  const remoteFile = join(appData, "remote_forwards.json");
+  rmSync(remoteFile, { force: true });
+  const service = createTcpServer((socket) => {
+    socket.write("remote-target-ok\n");
+    socket.pipe(socket);
+  });
+  await new Promise((resolve) => service.listen(0, "127.0.0.1", resolve));
+  const servicePort = service.address().port;
+  try {
+    const remoteHost = await labHost(
+      "rfwd-r1",
+      `forwards:\n  back: R 8022:${servicePort}\n`,
+    );
+    const remoteQuestion = async () => {
+      await doubleClick(remoteHost.row);
+      await until("the remote forward question", () =>
+        exists(
+          `${SHOWN_SESSION} [data-remote-question=back] [data-decision=doNotOpen]:not(:disabled)`,
+        ),
+      );
+    };
+    await remoteQuestion();
+    const listen = await text(`${SHOWN_SESSION} [data-remote-question-listen]`);
+    const reaches = await text(
+      `${SHOWN_SESSION} [data-remote-question-target]`,
+    );
+    if (
+      listen.trim() !== "127.0.0.1:8022" ||
+      reaches.trim() !== `127.0.0.1:${servicePort}`
+    ) {
+      fail(
+        `the remote forward question names ${JSON.stringify(listen)} and ${JSON.stringify(reaches)}`,
+      );
+    }
+    if (
+      (await status()) === "Connected" ||
+      (await screen()).includes("test-ssh$")
+    ) {
+      fail("the remote forward question came after the session connected");
+    }
+    await reachable(
+      evaluate,
+      `${SHOWN_SESSION} [data-decision=openThisSession]`,
+    );
+    // The kept approval is this forward on this host, and says so (#350).
+    const always = await text(`${SHOWN_SESSION} [data-decision=alwaysOpen]`);
+    if (!/^Always open this forward on \S/.test(always.trim())) {
+      fail(`the remote forward's always button says ${JSON.stringify(always)}`);
+    }
+    await screenshot("remote-forward-question");
+    await until("the safe answer focused", () =>
+      evaluate(`document.activeElement?.dataset.decision === "doNotOpen"`),
+    );
+    await pressKey(evaluate, "Escape");
+    await connected();
+    if (await exists(shown("[data-forwards-marker]"))) {
+      fail("a declined remote forward was opened");
+    }
+    await type("remote 8022 hi\r");
+    await until("the device has no forward", async () =>
+      (await screen()).includes("remote: not forwarded"),
+    );
+    step(
+      "the remote forward question showed where the device listens and what it reaches before connecting; Escape connected without it",
+    );
+    await closeShown();
+
+    await remoteQuestion();
+    await mouseClick(
+      evaluate,
+      `${SHOWN_SESSION} [data-decision=openThisSession]`,
+    );
+    await connected();
+    const remoteMarker = shown("[data-forwards-marker]");
+    await until(
+      "the Forwarding 1 marker",
+      async () =>
+        (await exists(remoteMarker)) &&
+        (await text(remoteMarker)).trim() === "Forwarding 1",
+    );
+    await mouseClick(evaluate, remoteMarker);
+    const row = await until("the remote forward listed", () =>
+      evaluate(
+        `document.querySelector("[data-forwards-panel] [data-forward-row=back][data-forward-state=listening]")?.textContent ?? null`,
+      ),
+    );
+    if (
+      !row.includes(
+        `The device's 127.0.0.1:8022 reaches 127.0.0.1 port ${servicePort}`,
+      )
+    ) {
+      fail(`the remote forward is listed as ${JSON.stringify(row)}`);
+    }
+    await pressKey(evaluate, "Escape");
+    // Escape closes the list but leaves the focus on the marker: give it
+    // back to the terminal before typing.
+    await evaluate(
+      `document.querySelector(${JSON.stringify(`${SHOWN_SESSION} .terminal textarea`)}).focus()`,
+    );
+    await type("remote 8022 hello\r");
+    await until("the device reached the service", async () =>
+      (await screen()).includes("remote: remote-target-ok hello"),
+    );
+    if (existsSync(remoteFile)) {
+      fail("Open for this session was written down");
+    }
+    step(
+      "Open for this session opened the remote forward (Forwarding 1, listed as the device's); the device reached a service here through it",
+    );
+    await closeShown();
+    await removeHost(remoteHost);
+  } finally {
+    service.close();
+    rmSync(remoteFile, { force: true });
+  }
+
   // ---- Automatic reconnect (#24): the closed bar counts down and tries.
   const autoHost = await labHost("auto-r1", "auto_reconnect: true\n");
   await doubleClick(autoHost.row);
@@ -16960,6 +19841,105 @@ async function screensOf080({
     "a key bound to a one-line snippet sent it once to the connected session",
   );
 
+  // ---- The keymap (#101): F5 mapped to a line with its Enter reaches the
+  // device once (as a paste since #341: a lab host and the default
+  // preferences ask nothing); a
+  // key the app keeps is refused in the editor; "send the next key as it
+  // is" makes Ctrl+V reach the device as 0x16 instead of pasting.
+  await openPreferences(evaluate);
+  if (!(await exists(`${bindings}[open]`)))
+    await mouseClick(evaluate, `${bindings} summary`);
+  const mapKey = `${bindings} [name=preference-new-keymap-key]`;
+  await mouseClick(evaluate, mapKey);
+  await pressKey(evaluate, "V", "KeyV", CTRL);
+  await until("Ctrl+V refused in the keymap", async () =>
+    (await text(`${bindings} [data-key-refused]`)).includes(
+      "Ctrl+V is kept by the app: it pastes.",
+    ),
+  );
+  if ((await valueOf(mapKey)) !== "") {
+    fail(`a refused key was recorded: ${await valueOf(mapKey)}`);
+  }
+  await pressKey(evaluate, "F5", "F5");
+  await until("F5 recorded", async () => (await valueOf(mapKey)) === "F5");
+  await evaluate(`(() => {
+    const input = document.querySelector(${JSON.stringify(`${bindings} [name=preference-new-keymap-text]`)});
+    // The escape as typed (backslash r): a single-line field drops a real CR.
+    input.value = "later 0 keymap-f5-ok\\\\r";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await mouseClick(evaluate, `${bindings} [data-keymap-add]`);
+  await until("the F5 mapping listed", () =>
+    exists(`${bindings} [data-keymap-row="F5"]`),
+  );
+  await screenshot("keymap");
+  await closePreferences(evaluate);
+  await evaluate(
+    `document.querySelector("${SHOWN_SESSION} .xterm textarea")?.focus()`,
+  );
+  await until("the session's terminal has the keys", () =>
+    evaluate(`!!document.activeElement?.closest("${SHOWN_SESSION}")`),
+  );
+  const mapSends = async () => {
+    const shownNow = await screen();
+    return {
+      typed: shownNow.split("later 0 keymap-f5-ok").length - 1,
+      output: [...shownNow.matchAll(/(?<!later 0 )keymap-f5-ok/g)].length,
+    };
+  };
+  await pressKey(evaluate, "F5", "F5");
+  await until(
+    "the mapped string's output",
+    async () => (await mapSends()).output >= 1,
+  );
+  await sleep(1500);
+  const mapped = await mapSends();
+  if (mapped.typed !== 1 || mapped.output !== 1) {
+    fail(`F5 sent its string ${JSON.stringify(mapped)}`);
+  }
+  step("F5 mapped to a line sent it once to the connected session");
+
+  // Send the next key as it is: Ctrl+V is 0x16 (the keys command shows each
+  // chunk the device receives in hex).
+  await type("keys\r");
+  await until("the keys command running", async () =>
+    /keys\s*$/.test((await screen()).trimEnd()),
+  );
+  const keyLines = async () => (await screen()).match(/key [0-9a-f]+/g) ?? [];
+  const keysBefore = (await keyLines()).length;
+  await pressKey(evaluate, "Q", "KeyQ", CTRL | SHIFT);
+  await until("the hint that the next key goes as it is", () =>
+    exists("[data-next-key-hint]"),
+  );
+  await pressKey(evaluate, "V", "KeyV", CTRL);
+  await until("Ctrl+V reached the device as 0x16", async () => {
+    const lines = await keyLines();
+    return lines.length > keysBefore && lines.at(-1) === "key 16";
+  });
+  await until(
+    "the hint gone after the key",
+    async () => !(await exists("[data-next-key-hint]")),
+  );
+  await type("q");
+  await until("the prompt after keys", async () =>
+    /q\s*test-ssh\$/.test(await screen()),
+  );
+  step("send the next key as it is sent Ctrl+V to the device as 0x16");
+
+  await openPreferences(evaluate);
+  if (!(await exists(`${bindings}[open]`)))
+    await mouseClick(evaluate, `${bindings} summary`);
+  await mouseClickElement(
+    evaluate,
+    `document.querySelector(${JSON.stringify(`${bindings} [data-keymap-row="F5"] button`)})`,
+    "the F5 mapping's Remove",
+  );
+  await until(
+    "the F5 mapping removed",
+    async () => !(await exists(`${bindings} [data-keymap-row="F5"]`)),
+  );
+  await closePreferences(evaluate);
+
   // Everything back as it was, for the parts after this one.
   await openPreferences(evaluate);
   await chooseScheme("default");
@@ -16989,8 +19969,11 @@ async function screensOf080({
   await removeHost(autoHost);
 
   // ---- The system's ssh client (#26) for a device that offers only
-  // algorithms the app lacks: the stand-in sends its offer and nothing
-  // more, so the client never logs in; the tab and its marker are checked.
+  // algorithms the app lacks: the stand-in sends its offer, and to the
+  // system's client an RSA host key with nothing valid after it, so the
+  // client never logs in. The tab, its marker and the host-key card the
+  // app shows before the client may connect (#129) are checked; Cancel
+  // keeps the client from connecting, and the tab says why.
   const ancient = join(workspace, "Lab", "ancient-sw.yaml");
   writeFileSync(
     ancient,
@@ -17015,7 +19998,9 @@ async function screensOf080({
   await screenshot("system-ssh-offer");
   if (systemSshOnPath()) {
     await mouseClick(evaluate, `${card} [data-system-ssh]`);
-    // The client is asked what it supports first (`ssh -Q`, up to 10 s each).
+    // The tab opens at once: its session asks the client what it supports
+    // (`ssh -Q`, up to 30 s each the first time in a run, #408) and says so
+    // meanwhile (#413), so the tab no longer waits for the answer.
     await until(
       "the system ssh tab",
       async () =>
@@ -17025,7 +20010,7 @@ async function screensOf080({
             `the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
           ),
         ),
-      45_000,
+      10_000,
     );
     await until(
       "the Insecure marker",
@@ -17037,10 +20022,69 @@ async function screensOf080({
         "the system ssh opened beside the failed tab instead of in its place",
       );
     }
-    await screenshot("system-ssh");
-    step(
-      "Open with the system ssh (insecure) replaced the failed tab with a local one marked Insecure",
-    );
+    // The app has no key for the stand-in: the client fetched it, and the
+    // card asks about it over the tab. Only with a client that runs: the
+    // one lent to Windows Sandbox exits at once with 0xC0000135, a DLL not
+    // found (#265), so it fetches no key and the tab ends with the client's
+    // exit status.
+    if (systemSshRuns()) {
+      const systemCard = shown("[data-host-key=first-use]");
+      // The client is asked what it supports first (up to 30 s a query the
+      // first time in a run, #408), then fetches the key (up to 15 s).
+      await until(
+        "the stand-in's host key asked about in the system ssh tab",
+        async () =>
+          (await exists(
+            `${systemCard} [data-decision=cancel]:not(:disabled)`,
+          )) ||
+          Promise.reject(
+            new Error(
+              `the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
+            ),
+          ),
+        75_000,
+      );
+      // The wait for the client's answer is over: the tab no longer says
+      // it is asking (#413).
+      if (await exists(shown("[data-session-waiting]"))) {
+        fail(
+          `the system ssh tab still says ${JSON.stringify(await status())} while it asks about the key`,
+        );
+      }
+      const asked = await text(systemCard);
+      if (!asked.includes("ssh-rsa") || !asked.includes("SHA256:")) {
+        fail(
+          `the system ssh host-key card lacks the type or fingerprint: ${asked}`,
+        );
+      }
+      await screenshot("system-ssh");
+      await mouseClick(evaluate, `${systemCard} [data-decision=cancel]`);
+      await until(
+        "the refused key said in the system ssh tab",
+        async () =>
+          `${await status()} ${await text(".centre")}`.includes(
+            "host key was not trusted",
+          ) ||
+          Promise.reject(
+            new Error(`the status says ${JSON.stringify(await status())}`),
+          ),
+      );
+      if (await exists("[data-host-key]")) {
+        fail("the host-key card stayed after Cancel");
+      }
+      await screenshot("system-ssh-not-trusted");
+      step(
+        "Open with the system ssh (insecure) replaced the failed tab with a local one marked Insecure, asked about the device's key first, and Cancel kept the client from connecting",
+      );
+    } else {
+      await screenshot("system-ssh");
+      step(
+        "Open with the system ssh (insecure) replaced the failed tab with a local one marked Insecure",
+      );
+      console.log(
+        "SKIPPED: the ssh client on the PATH does not run here (ssh -V fails), so its host-key card is not checked",
+      );
+    }
     await leaveShown();
   } else {
     console.log(
@@ -17055,6 +20099,119 @@ async function screensOf080({
     "ancient-sw gone from the tree",
     async () => !(await exists(ancientRow)),
   );
+
+  // ---- The same stand-in behind a jump host (#129): no longer refused.
+  // The app connects the jump host (the test server, with the agent
+  // profile) itself and tunnels the client to the device through it; the
+  // stand-in's key is asked about through the tunnel, and Cancel keeps the
+  // client from connecting.
+  const ancientBastion = await labHost("ancient-bastion");
+  const behind = join(workspace, "Lab", "ancient-behind.yaml");
+  writeFileSync(
+    behind,
+    `name: ancient-behind\naddress: 127.0.0.1\nport: ${UNSUPPORTED_PORT}\ncredential_profile: agent-login\njump_host: Lab/ancient-bastion.yaml\n`,
+  );
+  const behindRow = 'nav [data-host="Lab/ancient-behind.yaml"]';
+  await until("ancient-behind in the tree", () => exists(behindRow));
+  await doubleClick(behindRow);
+  await until(
+    "the unsupported failure behind the jump host",
+    async () =>
+      (await exists(`${card} [data-system-ssh]`)) ||
+      Promise.reject(
+        new Error(
+          `the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
+        ),
+      ),
+    30_000,
+  );
+  if (systemSshOnPath()) {
+    await mouseClick(evaluate, `${card} [data-system-ssh]`);
+    await until(
+      "the system ssh tab behind the jump host",
+      async () =>
+        (await exists(shown("[data-session-protocol=local]"))) ||
+        Promise.reject(
+          new Error(
+            `the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
+          ),
+        ),
+      45_000,
+    );
+    await until(
+      "the Insecure marker behind the jump host",
+      async () => (await text(shown("[data-insecure]"))).trim() === "Insecure",
+    );
+    // The header names the jump host once the host's settings are read
+    // (as for an SSH tab); it needs no working client.
+    await until(
+      "the system ssh tab saying it goes through ancient-bastion",
+      () =>
+        exists(shown('[data-session-jump-host="Lab/ancient-bastion.yaml"]')),
+    ).catch(async (error) =>
+      fail(
+        `${error.message}: the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
+      ),
+    );
+    if (systemSshRuns()) {
+      const behindCard = shown("[data-host-key=first-use]");
+      await until(
+        "the stand-in's host key asked about through the jump host",
+        async () =>
+          (await exists(
+            `${behindCard} [data-decision=cancel]:not(:disabled)`,
+          )) ||
+          Promise.reject(
+            new Error(
+              `the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
+            ),
+          ),
+        30_000,
+      );
+      const asked = await text(behindCard);
+      if (!asked.includes("ssh-rsa") || !asked.includes("SHA256:")) {
+        fail(
+          `the host-key card behind the jump host lacks the type or fingerprint: ${asked}`,
+        );
+      }
+      await screenshot("system-ssh-jump-host");
+      await mouseClick(evaluate, `${behindCard} [data-decision=cancel]`);
+      await until(
+        "the refused key said in the system ssh tab behind the jump host",
+        async () =>
+          `${await status()} ${await text(".centre")}`.includes(
+            "host key was not trusted",
+          ) ||
+          Promise.reject(
+            new Error(`the status says ${JSON.stringify(await status())}`),
+          ),
+      );
+      step(
+        "a host behind a jump host opened with the system ssh: the app went through the jump host, the tab said so and was marked Insecure, the device's key was asked about through the tunnel, and Cancel kept the client from connecting",
+      );
+    } else {
+      await screenshot("system-ssh-jump-host");
+      step(
+        "a host behind a jump host opened with the system ssh, marked Insecure and saying it goes through the jump host",
+      );
+      console.log(
+        "SKIPPED: the ssh client on the PATH does not run here (ssh -V fails), so the key fetched through the jump host is not checked",
+      );
+    }
+    await leaveShown();
+  } else {
+    console.log(
+      "SKIPPED: no ssh client on the PATH, so the system ssh is not opened through a jump host",
+    );
+    await clickButton(evaluate, "New connection", card);
+    await until("the connect view", () => exists(".slot.connect"));
+  }
+  rmSync(behind);
+  await until(
+    "ancient-behind gone from the tree",
+    async () => !(await exists(behindRow)),
+  );
+  await removeHost(ancientBastion);
 
   // ---- A group exchange whose group is too small (#83): the card names
   // the size the device sent, and offers the system's ssh client.
@@ -17103,6 +20260,18 @@ function systemSshOnPath() {
   return spawnSync(finder, ["ssh"], { stdio: "ignore" }).status === 0;
 }
 
+/** Whether the ssh client on the PATH runs at all (`ssh -V`): the one lent
+ * to Windows Sandbox is there but exits at once (#265). */
+function systemSshRuns() {
+  const run = spawnSync("ssh", ["-V"], { stdio: "ignore", timeout: 10_000 });
+  if (run.status !== 0) {
+    console.log(
+      `ssh -V: exit status ${run.status}${run.error ? ` (${run.error.message})` : ""}`,
+    );
+  }
+  return run.status === 0;
+}
+
 /** A host whose protocol is telnet opens a telnet session on double-click,
  * logging in in the terminal, marked unencrypted; the side panel offers
  * telnet for an SSH host, and SSH for a telnet one. */
@@ -17143,10 +20312,41 @@ async function telnet({
 
   await sessionAction(evaluate, "disconnect", SHOWN_SESSION, 0).catch(() => {});
   await click("New connection").catch(() => {});
+  // Local echo on (#357): the header says so, and the password typed at
+  // the device's password question is not echoed.
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\nlocal_echo: on\n`,
+  );
+  await until("the telnet host in the tree", () => exists(hostRow));
+  await doubleClick(hostRow);
+  await loginPrompt();
+  await until("the local echo marker", () =>
+    exists(`${SHOWN_SESSION} [data-local-echo]`),
+  );
+  await type(`${USERNAME}\r`);
+  await until("the password prompt", async () =>
+    (await screen()).includes("Password:"),
+  );
+  await type(`${PASSWORD}\r`);
+  await until("the telnet device's prompt", async () =>
+    (await screen()).includes("test-telnet>"),
+  );
+  if ((await screen()).includes(PASSWORD)) {
+    fail("local echo showed the password typed at the password question");
+  }
+  step(
+    "local echo on says so in the header and does not echo a password typed at the device's password question",
+  );
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+
   writeFileSync(
     hostFile,
     `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\n`,
   );
+  // The live reload takes the file in (a burst waits at most 1.5 s).
+  await sleep(2000);
   await until("the telnet host in the tree", () => exists(hostRow));
 
   // Double-click: no credentials prompt; the device asks in the terminal.
@@ -17225,10 +20425,617 @@ async function telnet({
   await sessionAction(evaluate, "disconnect");
   await newConnection();
 
+  // A raw TCP session (#133), end to end against the telnet device's port:
+  // the bytes come as they are (its negotiation too, never answered), what
+  // is typed goes out as typed (Enter is a CR, which the terminal sends and
+  // the host's `enter_sends` makes CR LF), the device answers it.
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: raw\nenter_sends: crlf\n`,
+  );
+  // The raw host offers SSH as another way (an SSH host does not).
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await until("the SSH button for the raw host", () =>
+    exists(sidePanelButton("ssh")),
+  );
+  await doubleClick(hostRow);
+  await loginPrompt();
+  if (!(await exists(`${SHOWN_SESSION} [data-session-protocol=raw]`))) {
+    fail("the raw session's header does not say raw");
+  }
+  if ((await text(marker)).trim() !== "Unencrypted") {
+    fail(`the raw session is not marked unencrypted: "${await text(marker)}"`);
+  }
+  await type(`${USERNAME}\r`);
+  await until("the raw device's password prompt", async () =>
+    (await screen()).includes("Password:"),
+  );
+  step(
+    "a raw TCP session carried the device's bytes and what was typed, marked unencrypted",
+  );
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+
+  // Telnet over TLS (#133), against the test device's self-signed
+  // certificate: the card shows it as a certificate with its SHA-256
+  // fingerprint; trusted and remembered, the session connects, encrypted,
+  // the fingerprint is kept in the data folder's own file, and the next
+  // connection asks nothing.
+  const certificates = join(appData, "known_certificates");
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_TLS_PORT}\nprotocol: telnet\ntelnet_tls: true\n`,
+  );
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  // The file was read again: the host editor shows the switch on.
+  await openHostEditor(evaluate);
+  await until("the telnet_tls setting in the host editor", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-telnet_tls]`)})?.value === "on"`,
+    ),
+  );
+  await closeHostEditor(evaluate);
+  await doubleClick(hostRow);
+  const certificateCard = `${SHOWN_SESSION} [data-tls-certificate]`;
+  await until("the TLS certificate card", () => exists(certificateCard));
+  const fingerprint = (
+    await text(`${certificateCard} [data-fingerprint=presented]`)
+  ).trim();
+  if (!/^SHA256:([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(fingerprint)) {
+    fail(`the certificate card shows the fingerprint "${fingerprint}"`);
+  }
+  if (
+    !(await text(`${certificateCard} [data-tls-reason]`)).includes(
+      "self-signed",
+    )
+  ) {
+    fail(
+      "the certificate card does not say why the certificate is not trusted",
+    );
+  }
+  await screenshot("telnet-tls-certificate");
+  await mouseClick(
+    evaluate,
+    `${certificateCard} [data-decision=trustAndRemember]`,
+  );
+  await loginPrompt();
+  if (await exists(marker)) {
+    fail("the telnet session over TLS is marked unencrypted");
+  }
+  const remembered = await until("the remembered certificate", () =>
+    existsSync(certificates) ? readFileSync(certificates, "utf8") : null,
+  );
+  if (!remembered.includes(`[127.0.0.1]:${TELNET_TLS_PORT} ${fingerprint}`)) {
+    fail(`the certificates file holds "${remembered}"`);
+  }
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  await doubleClick(hostRow);
+  await loginPrompt();
+  if (await exists(certificateCard)) {
+    fail("a remembered certificate was asked about again");
+  }
+  step(
+    "a telnet session over TLS showed the self-signed certificate, trusted it once asked, and connected encrypted",
+  );
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+
+  // A workspace's CA file (#133) is asked about before its first use, with
+  // its path, the hash of its contents and its authority, Cancel focused;
+  // Cancel does not connect, Approve and remember does, and the approval
+  // holds until the file's contents change.
+  const caFile = join(workspace, "Lab", "lab-ca.pem");
+  const caPem = await until("the test server's CA file", () =>
+    existsSync(labCaFile) ? readFileSync(labCaFile, "utf8") : null,
+  );
+  writeFileSync(caFile, caPem);
+  const contentsHash = (text) =>
+    `SHA256:${createHash("sha256")
+      .update(text)
+      .digest("hex")
+      .toUpperCase()
+      .match(/../g)
+      .join(":")}`;
+  const caFingerprint = `SHA256:${new X509Certificate(caPem).fingerprint256}`;
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_TLS_CA_PORT}\nprotocol: telnet\ntelnet_tls: true\ntls_ca_file: Lab/lab-ca.pem\n`,
+  );
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await openHostEditor(evaluate);
+  await until("the tls_ca_file setting in the host editor", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-tls_ca_file]`)})?.value === "Lab/lab-ca.pem"`,
+    ),
+  );
+  await closeHostEditor(evaluate);
+  const caCard = `${SHOWN_SESSION} [data-ca-file]`;
+  const askedAbout = async (contents) => {
+    await doubleClick(hostRow);
+    await until("the CA file card, its buttons ready", () =>
+      exists(`${caCard} [data-decision=cancel]:not(:disabled)`),
+    );
+    const shownPath = (await text(`${caCard} [data-ca-file-path]`)).trim();
+    if (!shownPath.endsWith("lab-ca.pem") || !shownPath.includes("Lab")) {
+      fail(`the CA file card shows the path "${shownPath}"`);
+    }
+    const shownHash = (
+      await text(`${caCard} [data-fingerprint=presented]`)
+    ).trim();
+    if (shownHash !== contentsHash(contents)) {
+      fail(
+        `the CA file card shows the hash "${shownHash}", not ${contentsHash(contents)}`,
+      );
+    }
+    const authority = await text(`${caCard} [data-ca-file-authority]`);
+    if (
+      !authority.includes("CN=enodix smoke lab CA") ||
+      !authority.includes(caFingerprint)
+    ) {
+      fail(`the CA file card shows the authority "${authority}"`);
+    }
+    await until("Cancel focused on the CA file card", () =>
+      evaluate(
+        `document.activeElement?.matches(${JSON.stringify(`${caCard} [data-decision=cancel]`)}) === true`,
+      ),
+    );
+  };
+  await askedAbout(caPem);
+  await screenshot("telnet-tls-ca-file");
+  await mouseClick(evaluate, `${caCard} [data-decision=cancel]`);
+  await until("the session refused for the unapproved CA file", async () =>
+    (await text(`${SHOWN_SESSION} [data-session-ended]`)).includes(
+      "CA file was not approved",
+    ),
+  );
+  await newConnection();
+  await askedAbout(caPem);
+  await mouseClick(evaluate, `${caCard} [data-decision=trustAndRemember]`);
+  await loginPrompt();
+  if (await exists(marker)) {
+    fail("the telnet session over TLS with a CA file is marked unencrypted");
+  }
+  const approvals = readFileSync(join(appData, "approvals.json"), "utf8");
+  if (!approvals.includes(contentsHash(caPem))) {
+    fail(`the CA file's approval is not kept: ${approvals}`);
+  }
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  await doubleClick(hostRow);
+  await loginPrompt();
+  if (await exists(caCard)) fail("an approved CA file was asked about again");
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  // Changed contents (a `git pull`): asked again.
+  const changedPem = `${caPem}${caPem}`;
+  writeFileSync(caFile, changedPem);
+  await askedAbout(changedPem);
+  await mouseClick(evaluate, `${caCard} [data-decision=cancel]`);
+  await until("the session refused for the changed CA file", async () =>
+    (await text(`${SHOWN_SESSION} [data-session-ended]`)).includes(
+      "CA file was not approved",
+    ),
+  );
+  await newConnection();
+  rmSync(caFile, { force: true });
+  step(
+    "a workspace's CA file was asked about with its path, hash and authority, refused on Cancel, approved and remembered, and asked about again once changed",
+  );
+
+  // A workspace's anti-idle text (#340) is asked about before a session
+  // first types it, written out, Do not send focused, the production mark
+  // shown; Always send keeps it by its hash, and the next session to the
+  // host is not asked again.
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\nenvironment: production\nanti_idle: 600\nanti_idle_send: "smoke idle"\n`,
+  );
+  // Once the workspace has read the change.
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await openHostEditor(evaluate);
+  await until("the anti_idle_send setting in the host editor", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-anti_idle_send]`)})?.value === "smoke idle"`,
+    ),
+  );
+  await closeHostEditor(evaluate);
+  const antiIdleCard = `${SHOWN_SESSION} [data-anti-idle=production]`;
+  await doubleClick(hostRow);
+  await until("the anti-idle card, its buttons ready", () =>
+    exists(`${antiIdleCard} [data-decision=cancel]:not(:disabled)`),
+  );
+  const shownText = (
+    await text(`${antiIdleCard} [data-anti-idle-text]`)
+  ).trim();
+  if (shownText !== "smoke␠idle") {
+    fail(`the anti-idle card shows the text "${shownText}"`);
+  }
+  if (!(await exists(`${antiIdleCard} [data-anti-idle-production]`))) {
+    fail("the anti-idle card does not say the host is production");
+  }
+  await until("Do not send focused on the anti-idle card", () =>
+    evaluate(
+      `document.activeElement?.matches(${JSON.stringify(`${antiIdleCard} [data-decision=cancel]`)}) === true`,
+    ),
+  );
+  await screenshot("anti-idle-text");
+  await mouseClick(
+    evaluate,
+    `${antiIdleCard} [data-decision=trustAndRemember]`,
+  );
+  await loginPrompt();
+  const antiIdleHash = createHash("sha256").update("smoke idle").digest("hex");
+  const keptAntiIdle = readFileSync(join(appData, "approvals.json"), "utf8");
+  if (!keptAntiIdle.includes(antiIdleHash)) {
+    fail(`the anti-idle text's approval is not kept: ${keptAntiIdle}`);
+  }
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  await doubleClick(hostRow);
+  await loginPrompt();
+  if (await exists(`${SHOWN_SESSION} [data-anti-idle]`)) {
+    fail("an approved anti-idle text was asked about again");
+  }
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  step(
+    "a workspace's anti-idle text was asked about, written out and marked production, before it was typed, and approved once for good",
+  );
+
+  // Through a proxy (#127): a SOCKS5 proxy here carries the telnet
+  // connection, and is sent the device's name to resolve (nothing else
+  // resolves it). The host's details, the host editor and the session's
+  // header say the proxy.
+  const proxiedName = "console-sw.proxy.smoke";
+  const proxied = [];
+  const socksProxy = createTcpServer((client) => {
+    client.on("error", () => {});
+    client.once("data", (hello) => {
+      if (hello[0] !== 5) return client.destroy();
+      client.write(Buffer.from([5, 0]));
+      client.once("data", (request) => {
+        // CONNECT to a name: version, command, reserved, type 3, length,
+        // the name, the port.
+        if (request[1] !== 1 || request[3] !== 3) return client.destroy();
+        const length = request[4];
+        const name = request.subarray(5, 5 + length).toString();
+        const port = request.readUInt16BE(5 + length);
+        proxied.push(`${name}:${port}`);
+        if (name !== proxiedName) {
+          client.end(Buffer.from([5, 4, 0, 1, 0, 0, 0, 0, 0, 0]));
+          return;
+        }
+        const upstream = tcpConnect(port, "127.0.0.1", () => {
+          client.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]));
+          client.pipe(upstream);
+          upstream.pipe(client);
+        });
+        upstream.on("error", () => client.destroy());
+        client.on("close", () => upstream.destroy());
+      });
+    });
+  });
+  await new Promise((resolve) => socksProxy.listen(0, "127.0.0.1", resolve));
+  const socksUrl = `socks5://127.0.0.1:${socksProxy.address().port}`;
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: ${proxiedName}\nport: ${TELNET_PORT}\nprotocol: telnet\nproxy: ${socksUrl}\n`,
+  );
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await until("the proxy in the host's details", async () =>
+    (await text(".side [data-details-proxy]")).includes(socksUrl),
+  );
+  await openHostEditor(evaluate);
+  await until("the proxy setting in the host editor", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-proxy]`)})?.value === ${JSON.stringify(socksUrl)}`,
+    ),
+  );
+  await closeHostEditor(evaluate);
+  await doubleClick(hostRow);
+  await loginPrompt();
+  await until("via proxy in the session's header", async () =>
+    (await text(`${SHOWN_SESSION} [data-session-proxy]`)).includes(
+      `via proxy ${socksUrl}`,
+    ),
+  );
+  if (!proxied.includes(`${proxiedName}:${TELNET_PORT}`)) {
+    fail(`the proxy was asked for ${JSON.stringify(proxied)}`);
+  }
+  await screenshot("proxy-session");
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  socksProxy.close();
+  step(
+    "a telnet session went through a SOCKS5 proxy that resolved the device's name, and the details, the host editor and the header said so",
+  );
+
+  // Through a proxy command (#127): a relay run by this Node, asked about
+  // first with its exact program and arguments, Cancel focused. Cancel
+  // runs nothing; Always run carries the session and is kept; a changed
+  // command asks again. The relay is given its folder, not its log: a
+  // file an argument names is part of the approval, and the log changes
+  // with each run.
+  const relayFolder = mkdtempSync(join(osTmpdir(), "enodix-smoke-relay-"));
+  const relayScript = join(relayFolder, "relay.mjs");
+  const relayLog = join(relayFolder, "started.log");
+  writeFileSync(
+    relayScript,
+    [
+      'import { connect } from "node:net";',
+      'import { appendFileSync } from "node:fs";',
+      'import { join } from "node:path";',
+      "const [folder, host, port] = process.argv.slice(2);",
+      'appendFileSync(join(folder, "started.log"), `${process.pid} ${host}:${port}\\n`);',
+      "const socket = connect(Number(port), host, () => {",
+      "  process.stdin.pipe(socket);",
+      "  socket.pipe(process.stdout);",
+      "});",
+      'socket.on("error", (error) => {',
+      "  process.stderr.write(`relay: ${error.message}\\n`);",
+      "  process.exit(1);",
+      "});",
+      'socket.on("close", () => process.exit(0));',
+      "",
+    ].join("\n"),
+  );
+  const relayCommand = (extra) =>
+    `"${process.execPath}" "${relayScript}" "${relayFolder}"${extra} %h %p`;
+  const relayHost = (extra) =>
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\nproxy_command: '${relayCommand(extra)}'\n`;
+  const relayStarts = () =>
+    existsSync(relayLog)
+      ? readFileSync(relayLog, "utf8").split("\n").filter(Boolean)
+      : [];
+  const commandCard = `${SHOWN_SESSION} [data-proxy-command]`;
+  // Asked about before anything runs: a relay start while waiting for the
+  // card is a command run without asking.
+  const askedToRun = async () => {
+    const startedBefore = relayStarts().length;
+    await doubleClick(hostRow);
+    await until(
+      "the proxy command card, its buttons ready",
+      async () =>
+        relayStarts().length !== startedBefore ||
+        exists(`${commandCard} [data-decision=cancel]:not(:disabled)`),
+    );
+    if (relayStarts().length !== startedBefore) {
+      fail(
+        `the proxy command ran without asking: ${relayStarts().slice(startedBefore)}`,
+      );
+    }
+    const program = (
+      await text(`${commandCard} [data-proxy-command-program]`)
+    ).trim();
+    if (program !== process.execPath) {
+      fail(`the proxy command card shows the program "${program}"`);
+    }
+    const args = await evaluate(
+      `[...document.querySelectorAll(${JSON.stringify(`${commandCard} [data-proxy-command-arg]`)})].map((arg) => arg.textContent)`,
+    );
+    const expected = [
+      relayScript,
+      relayFolder,
+      "127.0.0.1",
+      String(TELNET_PORT),
+    ];
+    if (
+      JSON.stringify(args.filter((arg) => arg !== "--again")) !==
+      JSON.stringify(expected)
+    ) {
+      fail(
+        `the proxy command card shows the arguments ${JSON.stringify(args)}`,
+      );
+    }
+    await until("Cancel focused on the proxy command card", () =>
+      evaluate(
+        `document.activeElement?.matches(${JSON.stringify(`${commandCard} [data-decision=cancel]`)}) === true`,
+      ),
+    );
+  };
+  writeFileSync(hostFile, relayHost(""));
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await until("the proxy command in the host's details", async () =>
+    (await text(".side [data-details-proxy]")).includes("command "),
+  );
+  await openHostEditor(evaluate);
+  await until("the proxy_command setting in the host editor", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-proxy_command]`)})?.value === ${JSON.stringify(relayCommand(""))}`,
+    ),
+  );
+  await closeHostEditor(evaluate);
+  await askedToRun();
+  await screenshot("proxy-command-card");
+  await mouseClick(evaluate, `${commandCard} [data-decision=cancel]`);
+  await until("the session refused for the proxy command not run", async () =>
+    (await text(`${SHOWN_SESSION} [data-session-ended]`)).includes(
+      "was not run",
+    ),
+  );
+  if (relayStarts().length !== 0) {
+    fail(`the proxy command ran although refused: ${relayStarts()}`);
+  }
+  await newConnection();
+  await askedToRun();
+  await mouseClick(evaluate, `${commandCard} [data-decision=trustAndRemember]`);
+  await loginPrompt();
+  if (relayStarts().length !== 1) {
+    fail(`the proxy command started ${relayStarts().length} times`);
+  }
+  const keptCommands =
+    JSON.parse(readFileSync(join(appData, "approvals.json"), "utf8"))
+      .proxyCommands ?? [];
+  if (!keptCommands.some((kept) => kept.program === process.execPath)) {
+    fail(
+      `the proxy command's approval is not kept: ${JSON.stringify(keptCommands)}`,
+    );
+  }
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  await doubleClick(hostRow);
+  await loginPrompt();
+  if (await exists(commandCard)) {
+    fail("an approved proxy command was asked about again");
+  }
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  // Changed (another argument): asked again, and Cancel runs nothing.
+  const startedBefore = relayStarts().length;
+  writeFileSync(hostFile, relayHost(" --again"));
+  // Opened only once live reload has read the changed file: before that,
+  // the host is still the approved command, which rightly runs.
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await until("the changed proxy command in the host's details", async () =>
+    (await text(".side [data-details-proxy]")).includes("--again"),
+  );
+  await askedToRun();
+  const changedArgs = await evaluate(
+    `[...document.querySelectorAll(${JSON.stringify(`${commandCard} [data-proxy-command-arg]`)})].map((arg) => arg.textContent)`,
+  );
+  if (!changedArgs.includes("--again")) {
+    fail(
+      `the card for the changed command shows ${JSON.stringify(changedArgs)}`,
+    );
+  }
+  await mouseClick(evaluate, `${commandCard} [data-decision=cancel]`);
+  await until("the session refused for the changed proxy command", async () =>
+    (await text(`${SHOWN_SESSION} [data-session-ended]`)).includes(
+      "was not run",
+    ),
+  );
+  if (relayStarts().length !== startedBefore) {
+    fail("the changed proxy command ran although refused");
+  }
+  await newConnection();
+  rmSync(relayFolder, { recursive: true, force: true });
+  step(
+    "a proxy command was asked about with its program and arguments, ran nothing on Cancel, carried a telnet session once always run, and was asked about again once changed",
+  );
+
+  // Answered from the credential profile (#131): with `answer_login` on,
+  // the session answers the device's username and password questions once
+  // each, and the header says so, never with the secret.
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\ncredential_profile: lab-login\nanswer_login: true\nenter_enable: true\n`,
+  );
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  // The file was read again: its profile is in the sheet. The settings
+  // themselves are in the host editor.
+  await until("the host's profile in its details", async () =>
+    (await text(".side")).includes("lab-login"),
+  );
+  await openHostEditor(evaluate);
+  await until("the answer_login setting in the host editor", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-answer_login]`)})?.value === "on"`,
+    ),
+  );
+  // Enable mode after the login (#131) has its own row. This host has no
+  // platform, so no privilege command: only the login is answered.
+  await until("the enter_enable setting in the host editor", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-enter_enable]`)})?.value === "on"`,
+    ),
+  );
+  await closeHostEditor(evaluate);
+  step("the host editor shows answer_login and enter_enable on");
+  await doubleClick(hostRow);
+  const answered = `${SHOWN_SESSION} [data-login-answered=password]`;
+  // The file was written outside the app: a stored password that last went
+  // another way (over SSH), or with another profile, is asked about before
+  // it is answered over telnet (#343). Confirmed, it goes.
+  const wayCheck = ".slot.connect [data-address-check]";
+  await until(
+    "the login answered, or asked about first",
+    async () => (await exists(wayCheck)) || (await exists(answered)),
+  );
+  if (await exists(wayCheck)) {
+    // The bottom card of waiting logins lists it too: Not now, so it covers
+    // nothing of the small window's question.
+    if (await exists("[data-logins-waiting]")) {
+      await mouseClick(evaluate, "[data-logins-waiting-action=dismiss]");
+      await until(
+        "the bottom notice of waiting logins dismissed",
+        async () => !(await exists("[data-logins-waiting]")),
+      );
+    }
+    await mouseClick(evaluate, `${wayCheck} [data-address-check=go]`);
+  }
+  await until("the Login answered marker", () => exists(answered));
+  // The profile's username may be another than the device's by now (the
+  // credential profile steps change it): either the device's prompt, or
+  // its refusal and a username question left to the user.
+  const outcome = await until(
+    "the device's prompt or its refusal",
+    async () => {
+      const shown = await screen();
+      if (shown.includes("test-telnet>")) return "logged in";
+      if (/Login invalid[\s\S]*Username:\s*$/.test(shown)) return "refused";
+      return null;
+    },
+  );
+  if ((await screen()).includes(PASSWORD)) fail("the password was shown");
+  if (!(await text(answered)).includes("Login answered"))
+    fail(`the marker says "${await text(answered)}"`);
+  if (outcome === "refused") {
+    // Asked again: not answered a second time.
+    const before = await screen();
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    if ((await screen()) !== before)
+      fail("a login question asked again was answered again");
+  }
+  await screenshot("telnet-login-answered");
+  step(
+    `a telnet login was answered from the credential profile (${outcome}), the header saying so`,
+  );
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+
   rmSync(hostFile);
   await until(
     "the telnet host gone from the tree",
     async () => !(await exists(hostRow)),
+  );
+}
+
+/** ZMODEM (#135): a device's `sz` (the test server's shell runs it as a
+ * device of `support::zmodem`) is offered under the terminal, and nothing
+ * starts by itself; Refuse tells the program to stop and its prompt
+ * returns. One offer only: after a refusal none follows for half a minute,
+ * whichever way (the interface tests cover the bar for `rz`). Taking an
+ * offer up opens a native folder or file dialog, which the smoke test
+ * cannot drive: the core's tests cover the transfers themselves. */
+async function zmodemOffers({ type, evaluate, screen, screenshot, step }) {
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
+  // The screen ends at a prompt: the device's program is gone.
+  const atPrompt = async () => (await screen()).trimEnd().endsWith("test-ssh$");
+  await type("sz\r");
+  const offer = `${SHOWN_SESSION} [data-zmodem-offer=receive]`;
+  await until("the offer for sz", () => exists(offer));
+  if (await exists(`${SHOWN_SESSION} [data-transfer]`)) {
+    fail("sz started a transfer by itself");
+  }
+  if (await exists("[data-modem-form]")) {
+    fail("sz opened the transfer form by itself");
+  }
+  await screenshot("zmodem-offer");
+  await mouseClick(evaluate, `${offer} [data-zmodem-refuse]`);
+  await until("the offer for sz gone", async () => !(await exists(offer)));
+  await until("the prompt after refusing sz", atPrompt);
+  step(
+    "a device's sz is offered under the terminal, starts nothing, and Refuse stops it",
   );
 }
 
@@ -17416,7 +21223,7 @@ async function editInventory({
   );
   if (
     JSON.stringify(additions) !==
-    '["host","folder","csv","nornir","ssh-config","securecrt","mobaxterm","putty"]'
+    '["host","folder","csv","nornir","ssh-config","securecrt","mobaxterm","putty","export"]'
   ) {
     fail(`the add control offers ${JSON.stringify(additions)}`);
   }
@@ -18015,6 +21822,47 @@ async function editInventory({
     "eos listed as built in again",
     async () => (await platformSource("eos")) === "builtIn",
   );
+
+  // Guarded commands (#120): a built-in definition starts with none of
+  // its own (the app's are not in it); what the form adds is written as
+  // the difference, and reset takes it away again.
+  await clickOn(`${platformRow("eos")} [data-platform-action=edit]`);
+  await until("the eos form", formOpen);
+  const guardedField = await evaluate(
+    `document.querySelector(${JSON.stringify(`${platformForm} [name=platform-guarded-commands]`)})?.value ?? null`,
+  );
+  if (guardedField !== "")
+    fail(`eos's guarded commands field shows ${JSON.stringify(guardedField)}`);
+  await fillForm({ "platform-guarded-commands": "kill all" }, platformForm);
+  await until("the added guarded command in the platforms file", () =>
+    contents(platformsFile)?.endsWith("eos:\n  guarded_commands: kill all\n"),
+  );
+  await clickOn(`${platformRow("eos")} [data-platform-action=reset]`);
+  await until(
+    "the guarded command gone with the reset",
+    () => !contents(platformsFile)?.includes("eos:"),
+  );
+  step("a platform definition added a guarded command, and reset removed it");
+
+  // Secret patterns (#346): what the form adds to the masking is written
+  // as the difference, and reset takes it away again.
+  await clickOn(`${platformRow("eos")} [data-platform-action=edit]`);
+  await until("the eos form", formOpen);
+  await fillForm(
+    { "platform-secret-patterns": "auth-token (\\S+)" },
+    platformForm,
+  );
+  await until("the secret pattern in the platforms file", () =>
+    /eos:\n {2}secret_patterns: .*auth-token \(\\S\+\)/.test(
+      contents(platformsFile) ?? "",
+    ),
+  );
+  await clickOn(`${platformRow("eos")} [data-platform-action=reset]`);
+  await until(
+    "the secret pattern gone with the reset",
+    () => !contents(platformsFile)?.includes("eos:"),
+  );
+  step("a platform definition added a secret pattern, and reset removed it");
 
   // A pattern that cannot be used is refused, and the file stays.
   const before = contents(platformsFile);

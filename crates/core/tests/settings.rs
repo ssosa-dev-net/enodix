@@ -619,7 +619,7 @@ fn malformed_settings_are_reported_for_that_file() {
         problems,
         [
             "Site/_folder.yaml: `port` must be a number from 1 to 65535",
-            "a.yaml: `protocol` must be one of ssh, telnet, serial",
+            "a.yaml: `protocol` must be one of ssh, telnet, raw, serial",
             "b.yaml: `legacy_crypto` must be true or false",
             "c.yaml: `environment` must be one of production, staging, lab",
             "d.yaml: `web_links` must map link names to URLs",

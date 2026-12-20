@@ -85,8 +85,14 @@ commit.
   not, stay as they are. Your own git configuration applies: your name and
   email for the commit, your hooks and signing.
 - The app never pushes, pulls or changes branches; pushing is your own git
-  business. The folder must already be a repository (`git init`), and `git`
-  must be installed (version 2.26 or later).
+  business. The folder must already be a repository (`git init`), named by
+  its full path and at its top: a subfolder of another repository is
+  refused, so that nothing is committed into, say, a dotfiles repository by
+  mistake. `git` must be installed (version 2.26 or later).
+- Nothing is written through a link. If a host's file, or one of its
+  folders, is a symbolic link, a junction or a file with other hard links
+  (something a collaborator could commit), that host's file is not written
+  and the run's result says why; the other hosts are committed as usual.
 - Each git call may take 60 seconds: a hook that hangs or a signing prompt
   that waits for you is stopped and reported, and the next backup goes on.
 - If the repository cannot be used (no git, not a repository, a hook that
@@ -119,25 +125,55 @@ like the real one: `enable secret 5 <masked>`,
   configurations saved or copied from the history**, cleared as it starts,
   because there you usually ask for the real thing).
 
-Both are in **Preferences**, for this computer. The versions the app keeps are
+Both are in **Preferences**, for this computer, and both are a best effort
+(see below; the boxes say so when you point at them). The versions the app keeps are
 never changed, and the history window shows and compares the real text, so a
 changed password still shows as a change there. In a masked file or
 repository a changed password alone is no change: it makes no new commit.
 
-What is masked, on Cisco IOS, IOS XE and NX-OS, Arista EOS and Junos: the
-value after `password` and `secret` (types 0, 5, 7, 8, 9 and `sha512`),
-`enable`, `username` and line passwords, BGP and OSPF passwords and keys,
-`key-string`, `authentication-key`, `message-digest-key`, SNMP community
-strings and SNMPv3 keys, TACACS+ and RADIUS `key`, pre-shared keys (`crypto
-isakmp key`, `pre-shared-key`), Junos `encrypted-password`, `ascii-text` and
-any `$1$`, `$5$`, `$6$`, `$8$`, `$9$` hash. Description, remark and comment
-lines are left alone.
+Masking is a best effort: a list of known commands and forms, checked
+after the fact, not a guarantee. It covers every built-in platform (Cisco
+IOS and IOS XE, NX-OS, Arista EOS, Junos in `set` and braces form, Nokia
+SR Linux and FRR), whatever the host's platform says, plus the private keys
+of WireGuard and VyOS. What is masked:
 
-The rules are a list of known commands, not a guarantee. A secret in a
-command they do not know, in a banner, or in free text stays, and so does
-the Junos `community public {` of the braces form. Read a masked file before
-you share it. Export of a job run's output is not a configuration and is not
-masked.
+- the value after `password` and `secret` and their types (`0`, `5`, `7`,
+  `8`, `8a`, `9`, `sha512`): `enable`, `username` and line passwords, BGP
+  and OSPF passwords; after type `0` (clear text) and in a bare `enable
+  password` or `password` line, the rest of the line, so a password with
+  spaces goes whole;
+- `key-string`, `key-octet-string`, `authentication-key`,
+  `message-digest-key`, HSRP `standby <n> authentication`, VRRP
+  `authentication text`, SNMP community strings (an SNMP host in a `vrf`
+  too) and SNMPv3 keys, TACACS+ and RADIUS `key` (a `key` line alone in a
+  server block too), pre-shared keys (`crypto isakmp key`,
+  `pre-shared-key`, MACsec `cak`), `private-key`, `secret-key`,
+  `preshared-key`, WireGuard's `PrivateKey`, Junos `encrypted-password` and
+  `ascii-text`, any `<word>-password` or `-secret`, and a password in a URL
+  (`ftp://user:<masked>@host/`);
+- any hash: `$1$`, `$5$`, `$6$`, `$8$`, `$9$`, `$y$`, `$2b$`, SR Linux
+  `$aes1$`;
+- blocks of several lines: everything between a `-----BEGIN ...-----` line
+  and its `-----END ...-----` line (private keys, certificates, static keys)
+  and an IOS certificate or key in hexadecimal (up to its `quit`) become one
+  `<masked>` line. A block with no end is masked to the end of the file.
+  These are the only lines a masked file does not keep one for one;
+- whatever a host's platform adds with `secret_patterns` (see
+  [`_platforms.yaml`](inventory.md#_platformsyaml)).
+
+Description, remark and comment lines are left alone.
+
+After the rules, a check reads every line again. A hash form, a type
+followed by a long cipher (`7 0822455D0A16...`), or a `password`, `secret`,
+`key` (or on an SNMP line, `community`) word still followed by an unmasked
+value is masked as well, and for the git store the run's result says which
+lines of which files **may hold a secret**: the rules may be missing a
+command there, worth a look and, if it is one, a `secret_patterns` entry.
+
+A secret in a command none of this knows, in a banner, or in free text
+stays, and so does the Junos `community public {` of the braces form. Read a
+masked file before you share it. Export of a job run's output is not a
+configuration and is not masked.
 
 ## Keep fewer versions
 
@@ -156,6 +192,27 @@ however old. A host can set 0 to keep everything under a folder that limits.
 Only the version files are touched: other files in a history folder stay.
 If a version cannot be deleted, the backup still succeeds and the version
 stays.
+
+These settings live in the workspace, so whoever can change its files (a
+colleague, a `git pull`) could set them. A value deletes nothing on your
+computer until you allow it for that host: the host's settings show "This
+workspace asks to keep only N versions ...; M versions kept on this computer
+would be deleted now" under the setting, with **Allow for this host**. The
+approval is for that host of that workspace and that value (or a larger one,
+which keeps more). Another host asks for itself, even when a folder later gives
+it the same value, and a smaller value asks again. Until you allow it, backups
+keep every version, and the backup's line in the job tab says why nothing was
+deleted.
+
+Deleting by days also stops by itself, and the job tab says why, when one pass
+would delete more than half of a host's versions (and more than one), or when
+the newest version is older than the days kept: a computer clock set ahead
+would otherwise delete every version but one. The number of versions kept
+still applies. The host's settings then ask once more, with the exact number
+("Keeping 30 days now would delete 37 versions ..."), and **Delete these 37**
+deletes exactly those. If the history changed in the meantime, nothing is
+deleted and the question shows the new number. Until you answer, nothing is
+deleted by age.
 
 ## Unchanged devices keep no new version
 
@@ -253,7 +310,13 @@ secrets masked (see [Mask secrets](#mask-secrets)).
 - The git store is written after a run, not as each host finishes, and a
   commit that waits for a signing passphrase or a slow hook delays the end of
   the run's report.
-- Backups run over SSH only. Hosts reached over telnet or serial are skipped.
+- Backups run over SSH, and over telnet or on a serial console for a host
+  that answers its login from its credential profile (see
+  [Jobs](jobs.md#telnet-hosts) and [Serial consoles](jobs.md#serial-consoles));
+  a backup over telnet fetches the configuration in the clear. The history
+  does not record how a version was fetched. On a serial console, one
+  backup at a time per port, and the job logs out at the end when the
+  platform has a logout command.
 - A backup cannot be saved as a job (see [Jobs](jobs.md#saved-jobs)).
 - Masking stops at a `{` in an unquoted secret (the rest of it stays), and an
   all-digit `key 123456` alone on a line in a TACACS+ block is not masked: a

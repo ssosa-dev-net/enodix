@@ -58,11 +58,18 @@ pub fn close_workspace_sessions(
         .filter(|&(_, session)| of_workspace(records, session, workspace))
         .collect();
     let sessions: Vec<SessionId> = closing.iter().map(|&(_, session)| session).collect();
-    let closed = windows.close_sessions(&sessions);
+    // The Files tabs of the session windows belong to the workspace left
+    // too (#167): closed first, so that a window holding nothing else closes.
+    let (mut closed, files_changed) = windows.close_session_window_files();
+    closed.extend(windows.close_sessions(&sessions));
     let mut changed: Vec<WindowId> = Vec::new();
-    for (member, _) in &closing {
-        if !closed.contains(&member.window) && !changed.contains(&member.window) {
-            changed.push(member.window);
+    let touched = closing
+        .iter()
+        .map(|(member, _)| member.window)
+        .chain(files_changed);
+    for window in touched {
+        if !closed.contains(&window) && !changed.contains(&window) {
+            changed.push(window);
         }
     }
     for session in sessions {

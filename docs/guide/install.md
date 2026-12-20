@@ -129,7 +129,8 @@ page. That deletes:
 
 - `%APPDATA%\dev.enodix.enodix`: settings, the vault, known host keys, the
   list of workspaces and the Python choice;
-- `%LOCALAPPDATA%\dev.enodix.enodix`: session logs, config backups, kept job
+- `%LOCALAPPDATA%\dev.enodix.enodix`: session logs (unless you chose another
+  log folder in Preferences, which is never deleted), config backups, kept job
   results, the Python environment and the window's web view data;
 - the saved logins (credential profiles and named secrets) in Windows
   Credential Manager, the entries whose names start with `dev.enodix.enodix`;

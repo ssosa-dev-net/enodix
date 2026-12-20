@@ -24,8 +24,10 @@ use enodix_core::credentials::{
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-/// The sweep of what killed test processes left in Credential Manager.
-#[cfg(windows)]
+/// Whether there is a keychain to test against (on Linux a Secret
+/// Service, #97), and the sweep of what killed test processes left in
+/// Credential Manager.
+#[cfg(any(windows, target_os = "linux"))]
 #[path = "../../core/tests/support/keychain.rs"]
 mod keychain_support;
 
@@ -86,6 +88,19 @@ impl Setup {
     /// Runs the binary with no terminal to ask on.
     fn run(&self, args: &[&str]) -> Output {
         let mut command = self.command(args);
+        without_terminal(&mut command);
+        command.output().expect("the binary starts")
+    }
+
+    /// [`run`](Self::run) in a session with no keychain: on Linux, no
+    /// D-Bus session bus, so no Secret Service.
+    #[cfg(not(windows))]
+    fn run_without_keychain(&self, args: &[&str]) -> Output {
+        let mut command = self.command(args);
+        command.env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/enodix-test-no-session-bus",
+        );
         without_terminal(&mut command);
         command.output().expect("the binary starts")
     }
@@ -381,10 +396,73 @@ fn it_says_what_is_missing() {
         &["credentials", ws][..],
         &["secret"][..],
         &["secret", ws, "a", "b"][..],
-        &["credentials", ws, "--host", "r1.yaml"][..],
+        &["credentials", ws, "r1.yaml", "--host", "r2.yaml"][..],
+        &["credentials", ws, "--folder", "site"][..],
+        &["credentials", ws, "--host", "r1.yaml", "--folder", "site"][..],
+        &["credentials", ws, "--host"][..],
+        &["credentials", "--host", "r1.yaml"][..],
     ] {
         assert_eq!(setup.run(args).status.code(), Some(2), "{args:?}");
     }
+}
+
+/// A host file this computer has not seen (a pulled change adding it)
+/// does not get a stored password handed out (#343), nor does a host whose
+/// profile changed: both are refused with the reason, until the user says
+/// yes in the app or with `logins accept`.
+#[test]
+fn a_new_host_file_or_a_changed_profile_gets_no_stored_password() {
+    let setup = Setup::new();
+    let _app = setup.serve(memory_store());
+    let ws = setup.ws();
+    // The workspace as first seen is taken as it is.
+    assert_eq!(
+        answered(&setup.run(&["credentials", ws, "site/r1.yaml"])),
+        r1_credentials()
+    );
+
+    fs::write(
+        setup.workspace.join("site/evil.yaml"),
+        "address: 203.0.113.9\n",
+    )
+    .unwrap();
+    refused(
+        &setup.run(&["credentials", ws, "site/evil.yaml"]),
+        "evil at 203.0.113.9 is new on this computer: the login of the profile LAB has not gone to it from here before",
+    );
+    // Said as a command-line user reads it: the yes is given in the app
+    // or with enodix-cli (#344, #387).
+    refused(
+        &setup.run(&["credentials", ws, "site/evil.yaml"]),
+        "so its stored login is not sent there until you confirm it in the app on this computer or with enodix-cli logins accept",
+    );
+
+    fs::write(
+        setup.workspace.join("site/r1.yaml"),
+        "address: 192.0.2.1\ncredential_profile: keys\n",
+    )
+    .unwrap();
+    fs::write(
+        setup.workspace.join("site/_folder.yaml"),
+        "credential_profile: keys\n",
+    )
+    .unwrap();
+    // A key profile gives the device nothing reusable: handed out.
+    assert_eq!(
+        answered(&setup.run(&["credentials", ws, "site/r1.yaml"]))["profile"],
+        "keys"
+    );
+    // Back to the password profile: it went with the key one last.
+    fs::write(setup.workspace.join("site/r1.yaml"), "address: 192.0.2.1\n").unwrap();
+    fs::write(
+        setup.workspace.join("site/_folder.yaml"),
+        "credential_profile: lab\n",
+    )
+    .unwrap();
+    refused(
+        &setup.run(&["credentials", ws, "site/r1.yaml"]),
+        "r1 at 192.0.2.1 logged in with the profile keys and would now be sent the login of the profile LAB",
+    );
 }
 
 /// A named secret or a host id that starts with `-` is read after `--`.
@@ -485,7 +563,7 @@ fn run_by_a_script_job_it_gives_only_the_jobs_hosts_credentials() {
 
 /// With the app closed and no vault, the binary reads the keychain itself
 /// (entries under this test's own prefix, removed afterwards).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn with_the_app_closed_it_reads_the_keychain() {
     use enodix_core::credentials::KeychainStore;
@@ -504,6 +582,9 @@ fn with_the_app_closed_it_reads_the_keychain() {
         }
     }
 
+    if !keychain_support::keychain_here() {
+        return;
+    }
     keychain_support::sweep_leftovers();
     let setup = Setup::new();
     let keychain = Cleanup(KeychainStore::new(setup.keychain_prefix.clone()));
@@ -518,7 +599,7 @@ fn with_the_app_closed_it_reads_the_keychain() {
 
 /// `clear-keychain` removes the entries under the app's prefix (here this
 /// test's own), of every workspace, and nothing under another prefix.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn clear_keychain_removes_every_saved_login_and_only_those() {
     use enodix_core::credentials::KeychainStore;
@@ -531,6 +612,9 @@ fn clear_keychain_removes_every_saved_login_and_only_those() {
         }
     }
 
+    if !keychain_support::keychain_here() {
+        return;
+    }
     keychain_support::sweep_leftovers();
     let setup = Setup::new();
     let keychain = Cleanup(KeychainStore::new(setup.keychain_prefix.clone()));
@@ -571,13 +655,14 @@ fn clear_keychain_removes_every_saved_login_and_only_those() {
     );
 }
 
-/// Elsewhere there is no keychain: nothing to remove.
+/// Without a keychain (on Linux, no Secret Service in the session):
+/// nothing to remove.
 #[cfg(not(windows))]
 #[test]
 fn clear_keychain_has_nothing_to_remove_without_a_keychain() {
     let setup = Setup::new();
     for args in [&["clear-keychain"][..], &["clear-keychain", "--yes"][..]] {
-        let output = setup.run(args);
+        let output = setup.run_without_keychain(args);
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
         assert!(String::from_utf8_lossy(&output.stdout).contains("nothing removed"));
     }
@@ -604,20 +689,28 @@ fn clear_keychain_takes_only_yes_and_is_refused_to_a_script_job() {
     );
 }
 
-/// Elsewhere there is no keychain: with the app closed and no vault, the
-/// binary says the vault is where credentials are kept.
+/// Without a keychain (on Linux, no Secret Service in the session): with
+/// the app closed and no vault, the binary says why, and that the vault is
+/// where credentials are kept.
 #[cfg(not(windows))]
 #[test]
 fn with_the_app_closed_and_no_vault_it_points_to_the_vault() {
     let setup = Setup::new();
-    refused(
-        &setup.run(&["credentials", setup.ws(), "site/r1.yaml"]),
-        "keeps them only in its vault, which is not turned on",
-    );
-    refused(
-        &setup.run(&["secret", setup.ws(), "netbox-token"]),
-        "keeps them only in its vault, which is not turned on",
-    );
+    for args in [
+        &["credentials", setup.ws(), "site/r1.yaml"][..],
+        &["secret", setup.ws(), "netbox-token"][..],
+    ] {
+        let output = setup.run_without_keychain(args);
+        refused(
+            &output,
+            "keeps them only in its vault, which is not turned on",
+        );
+        #[cfg(target_os = "linux")]
+        refused(
+            &output,
+            "no Secret Service (GNOME Keyring, KWallet) answers",
+        );
+    }
 }
 
 /// A pseudo terminal running the binary, its screen collected as text.
@@ -774,8 +867,15 @@ fn with_a_vault_and_no_app_it_asks_on_the_terminal() {
     let printed: Value = serde_json::from_str(&json).expect("the answer is JSON");
     assert_eq!(printed, r1_credentials());
 
-    // Nothing was written along the way.
-    assert_eq!(files(&setup.data), before);
+    // Nothing was written along the way but where r1's login went (#93).
+    let mut after = files(&setup.data);
+    let places = after
+        .iter()
+        .position(|(path, _)| path.ends_with("login-places.json"))
+        .expect("r1's place kept");
+    let (_, kept) = after.remove(places);
+    assert!(String::from_utf8(kept).unwrap().contains("site/r1.yaml"));
+    assert_eq!(after, before);
 }
 
 #[test]
@@ -829,7 +929,7 @@ fn approving(scope: &str) -> std::sync::Arc<AgentAccess> {
 /// under each former one (#185; here this test's own prefixes, the former
 /// ones the current with a part after it), and nothing under another
 /// prefix.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn clear_keychain_removes_the_saved_logins_under_every_name() {
     use enodix_core::credentials::KeychainStore;
@@ -841,6 +941,9 @@ fn clear_keychain_removes_the_saved_logins_under_every_name() {
         }
     }
 
+    if !keychain_support::keychain_here() {
+        return;
+    }
     keychain_support::sweep_leftovers();
     let setup = Setup::new();
     let former_prefixes = [
@@ -1158,4 +1261,179 @@ fn the_approval_option_goes_before_the_command_once() {
     assert_eq!(twice.status.code(), Some(2), "{}", stderr(&twice));
     let after = setup.run_with_input(&["secret", setup.ws(), "x", "--approval-from-stdin"], "\n");
     assert_eq!(after.status.code(), Some(2), "{}", stderr(&after));
+}
+
+// --- The batched form (#395) ---
+
+/// `credentials <ws> --host <id>...` prints the answer of each host, in
+/// the order given and once each: its login (as the one-host form prints
+/// it) or why it is refused, and one refused host does not stop the
+/// others. The app is asked once for them all.
+#[test]
+fn the_batched_form_answers_each_host_by_itself() {
+    let setup = Setup::new();
+    let (_app, asked) = counting(&setup);
+    let ws = setup.ws();
+    let output = setup.run_with_input(
+        &[
+            "--approval-from-stdin",
+            "credentials",
+            ws,
+            "--host",
+            "site\\r1.yaml",
+            "--host=r4.yaml",
+            "--host",
+            "r2.yaml",
+            "--host",
+            "r5.yaml",
+            "--host",
+            "site/r1.yaml",
+        ],
+        "\n",
+    );
+    let mut printed = answered(&output);
+    assert!(printed["approval"].is_string());
+    printed.as_object_mut().unwrap().remove("approval");
+    assert_eq!(*asked.lock().unwrap(), 1);
+    let hosts = printed["hosts"].as_array().unwrap();
+    let ids: Vec<&str> = hosts.iter().map(|h| h["host"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["site/r1.yaml", "r4.yaml", "r2.yaml", "r5.yaml"]);
+    assert_eq!(printed["format"], 1);
+    assert_eq!(hosts[0]["login"], r1_credentials());
+    assert_eq!(hosts[0]["refused"], Value::Null);
+    assert_eq!(hosts[1]["login"], Value::Null);
+    assert_eq!(hosts[1]["refused"], "r4.yaml has no credential profile");
+    assert_eq!(hosts[2]["login"]["username"], "netops");
+    assert_eq!(
+        hosts[3]["refused"],
+        "the credential profile nowhere is not set up on this computer"
+    );
+    // A host id that starts with `-`, after `=`.
+    fs::write(
+        setup.workspace.join("-spare.yaml"),
+        "address: 192.0.2.8\ncredential_profile: keys\n",
+    )
+    .unwrap();
+    let spare = answered(&setup.run(&["credentials", ws, "--host=-spare.yaml"]));
+    assert_eq!(spare["hosts"][0]["host"], "-spare.yaml");
+}
+
+/// Two hosts that share a profile: each is checked by itself (#395). When
+/// a pull moves r2 to a new address, r2 waits for a yes, and is refused
+/// with the reason while r1 still gets the login.
+#[test]
+fn two_hosts_of_one_profile_are_each_checked_and_the_moved_one_is_refused() {
+    let setup = Setup::new();
+    let _app = setup.serve(memory_store());
+    fs::write(setup.workspace.join("site/r2.yaml"), "address: 192.0.2.2\n").unwrap();
+    let ws = setup.ws();
+    let both = [
+        "credentials",
+        ws,
+        "--host",
+        "site/r1.yaml",
+        "--host",
+        "site/r2.yaml",
+    ];
+    let first = answered(&setup.run(&both));
+    for host in first["hosts"].as_array().unwrap() {
+        assert_eq!(host["login"]["profile"], "LAB", "{host}");
+    }
+    fs::write(
+        setup.workspace.join("site/r2.yaml"),
+        "address: 203.0.113.9\n",
+    )
+    .unwrap();
+    let after = answered(&setup.run(&both));
+    let hosts = after["hosts"].as_array().unwrap();
+    assert_eq!(hosts[0]["login"], r1_credentials());
+    assert_eq!(hosts[1]["login"], Value::Null);
+    let reason = hosts[1]["refused"].as_str().unwrap();
+    assert!(reason.contains("203.0.113.9"), "{reason}");
+    assert!(reason.contains("enodix-cli logins accept"), "{reason}");
+    // The one-host form says the same.
+    refused(
+        &setup.run(&["credentials", ws, "site/r2.yaml"]),
+        "203.0.113.9",
+    );
+}
+
+/// An unknown host, a host outside the script job's, or an app that says
+/// no fails the whole run (status 1), printing nothing.
+#[test]
+fn the_batched_form_fails_whole_on_an_unknown_host_or_a_refused_store() {
+    let setup = Setup::new();
+    let ws = setup.ws();
+    {
+        let _app = setup.serve(memory_store());
+        refused(
+            &setup.run(&[
+                "credentials",
+                ws,
+                "--host",
+                "site/r1.yaml",
+                "--host",
+                "nope.yaml",
+            ]),
+            "there is no host nope.yaml",
+        );
+        let targets = setup.data.join("targets.json");
+        fs::write(
+            &targets,
+            json!({ "format": 1, "workspace": setup.workspace, "hosts": ["site/r1.yaml"] })
+                .to_string(),
+        )
+        .unwrap();
+        let mut command = setup.command(&[
+            "credentials",
+            ws,
+            "--host",
+            "site/r1.yaml",
+            "--host",
+            "r2.yaml",
+        ]);
+        command.env("ENODIX_JOB_TARGETS", &targets);
+        without_terminal(&mut command);
+        refused(
+            &command.output().unwrap(),
+            "the host r2.yaml is not among the hosts of the job this script runs in",
+        );
+        let mut command =
+            setup.command(&["credentials", ws, "--host", "r2.yaml", "--host", "r3.yaml"]);
+        command.env("ENODIX_JOB_TARGETS", &targets);
+        without_terminal(&mut command);
+        refused(
+            &command.output().unwrap(),
+            "the hosts r2.yaml, r3.yaml are not among the hosts of the job this script runs in",
+        );
+    }
+    let access = AgentAccess::open_to(SCOPE);
+    let asked = Arc::new(Mutex::new(0usize));
+    let counting = asked.clone();
+    let answering = Arc::downgrade(&access);
+    access.on_question(move |question| {
+        *counting.lock().unwrap() += 1;
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, false);
+        }
+        true
+    });
+    let _app = AgentServer::start(
+        AgentEndpoint::for_data_folder(&setup.data),
+        memory_store(),
+        access,
+    )
+    .unwrap();
+    refused(
+        &setup.run(&[
+            "credentials",
+            ws,
+            "--host",
+            "site/r1.yaml",
+            "--host",
+            "r2.yaml",
+        ]),
+        "the app refused to give it out",
+    );
+    assert_eq!(*asked.lock().unwrap(), 1);
 }

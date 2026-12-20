@@ -131,6 +131,82 @@ environment before it builds anything, and gives them to one program only,
 `tauri signer sign`, run on the finished installer: the build (every crate's
 build script, the npm tools) never sees them.
 
+### If the updater key is lost or leaks
+
+What happens to the copies people have installed, by what went wrong:
+
+- **Lost** (the key file or its password, with every backup). Nothing
+  breaks on their computers: installed copies keep working and keep asking
+  for `latest.json`. But the public key built into them accepts only
+  installers signed by the lost key, so no new release can ever be
+  installed by their updater. A new key's release would be refused by every
+  installed copy ("the signature does not match"), and the notice's
+  **Install and restart** would fail. Every user has to download the new
+  installer from the release page and run it by hand once; that installer
+  carries the new public key, and from then on updates work again. Installed
+  copies cannot be told by the app itself, so say it where people look: the
+  README, the release notes and the release page. The repository's secrets
+  `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` are
+  not a backup: GitHub never shows a secret again.
+- **Leaked.** Anyone with the key can sign an installer, and anyone who can
+  also serve a manifest to users (the GitHub release address, a hijacked
+  account, a network position) can push it to every installed copy. Treat it
+  as lost: change the secrets, make a new key, ship a new public key by
+  hand-installed release as above.
+- **Public key changed on purpose** (rotation): the same as lost, so rotate
+  only with the step above planned.
+
+Where the key and its backups are: the private key file's location and the
+repository secrets are step 6 of "Once, before the first release" above. The
+backup is recorded there as the maintainer's password manager only.
+
+> **OWNER TODO:** step 3 asks for the key and password in **two** places that
+> are not the daily computer, but only the password manager is recorded. Add
+> the second place here (not the password), and confirm that a backup was
+> opened once after it was made. The agent that wrote this section did not
+> look for the key or its backup and invented no location.
+
+## Checking the update path
+
+The installer check in Windows Sandbox also checks the update path (#88),
+with a throwaway key made for the run, never the real one:
+
+```
+npm run test:update:build
+npm run test:installer:sandbox -- --old <folder>\enodix_<previous>_x64-setup.exe --update target\update-path
+```
+
+`test:update:build` builds two signed installers with
+`scripts/release.mjs`: an old one (version 0.0.1) and a new one (the current
+version), both with a test public key and `https://localhost:8443/latest.json`
+built in, which is how a release is built too (the address and key are build
+settings; no run-time setting changes the key). It
+replaces `target/release/enodix.exe`. In the sandbox, which trusts a
+certificate it makes for localhost, a server offers (a) the **old** signed
+installer under version 99.0.0: the notice shows, Install and restart fails
+and the installed copy stays as it is; and (b) the new installer: the
+installed old copy installs it by itself and the new version starts. It takes
+about five minutes more than the plain installer check. Paste its output into
+the release's ticket.
+
+What it cannot show, which is yours to do on a release (**owner steps**), since
+only you hold the real key:
+
+1. Before the first signed release, and after any change to the updater key,
+   the endpoint or the release workflow: publish the pre-release, then on a
+   computer with the previous signed release **installed from its setup.exe**
+   (a copy of a pre-release has no updater), set
+   `ENODIX_UPDATE_ENDPOINT` to the pre-release's `latest.json` (the app reads this variable when it runs and it
+   then asks that address instead of the built-in one; only the manifest's
+   source changes, since the public key built into the app still checks
+   every signature),
+   start the app, and see the notice and **Install and restart** work. It
+   is step 6 of "Each release" with the real key; the script's own check of
+   the installer's signature against `src-tauri/updater-key.pub` (see "What a
+   release contains") already stops a wrong-key release before upload.
+2. After promoting the pre-release, step 6 of "Each release": an installed
+   copy of the previous version offers the update and installs it.
+
 ## Releasing with GitHub Actions (the usual way)
 
 `.github/workflows/release.yml` builds the Windows files and the Linux
@@ -146,9 +222,10 @@ building anything, one that fails the gate's automatic checks.
 
 1. On a branch, set the version and the changelog (step 1 of "Each release"
    below), open a pull request and merge it once CI passes.
-2. On your computer, from the merged `main`: the checks CI cannot run, the containerlab
-   suite (`npm run test:lab`) and the installer check in Windows Sandbox with
-   the previous release (step 4 below, built with `npm run release -- --unsigned`).
+2. On a computer of the maintainer's, from the merged `main`: the checks CI
+   cannot run, the containerlab suite (`npm run test:lab`, when the lab is
+   reachable) and the installer check in Windows Sandbox with the previous
+   release (step 4 below, built with `npm run release -- --unsigned`).
 3. If the workflow changed since the last release, try it first: Actions,
    Release, Run workflow, on `main`. It builds and signs every file and
    keeps them as the run's artifacts; it never publishes (only a tag does).
@@ -156,7 +233,8 @@ building anything, one that fails the gate's automatic checks.
    meant to give, under their names, and publishes nothing if one is
    missing or anything else is there.
 4. Make sure the gate's conditions hold ("The release gate" below), then tag
-   the merged commit and push the tag; the workflow publishes a pre-release:
+   the merged commit and push the tag; the workflow publishes a pre-release.
+   The tag is signed, with the key git is configured to sign with:
 
    ```
    git tag -s v<version> -m "<product> <version>"
@@ -170,44 +248,47 @@ building anything, one that fails the gate's automatic checks.
    that its run is green, and follow the winget pull request it opens until
    Microsoft's moderators merge it.
 
+Tagging, promoting and running Distribute are the maintainer's to do, or an
+agent's acting on the maintainer's instruction for that release. Either way
+the tag is signed (`git tag -s`), and the gate below holds first.
+
 The steps below are the same release built and published from your own
 computer, for when GitHub's runners are not available.
 
 ## The release gate
 
 Decided on 2026-11-28 (ticket #76) after 0.8.0 shipped two regressions that
-a smoke run would have caught. Nothing is tagged until all of this holds:
+a smoke run would have caught, and changed on 2026-12-14: there is no longer
+a wait between the last merge and the tag, and the lab run is needed only
+when the lab is reachable. Nothing is tagged until all of this holds:
 
 1. **Evidence on record.** On the release's ticket, attached or pasted: the
    green CI run on the commit to be tagged (the smoke test is part of it: the
-   "Smoke test (Windows)" job) and the output of `npm run test:lab`. A local
-   `npm run app:build && npm run smoke:hidden` is only needed when that job
-   cannot run or a step needs repeating. A pull request that adds or changes a
-   screen adds its smoke steps (`scripts/smoke.mjs`) in the same pull request;
-   the release gate counts on the smoke job having something to check. The
-   installer checks of step 4 of "Each release" go there too.
-2. **48 hours** between the last feature merge and the tag. A feature merge
-   is any commit since the previous release that changes more than
-   documentation, the changelog (`CHANGELOG.md` and `changelog.d/`) and the version lines of the manifests
-   (`Cargo.toml`, `Cargo.lock`, `package.json`, `package-lock.json`,
-   `tauri.conf.json`), and the issue templates, pull request template and
-   `CODEOWNERS` under `.github/`. A dependency bump, a lock file change and
-   any change to a workflow or action under `.github/` are feature merges.
-   So the release's own version bump (which changes the issue template's
-   version too) does not restart the wait, and can be tagged 48 hours after
-   the last real change. Fixes found
-   by the smoke or lab run are feature merges: they restart the wait.
-3. **Pre-release first.** The workflow publishes every release as a
+   "Smoke test (Windows)" job) and, when the lab is reachable, the output of
+   `npm run test:lab`. When it is not, the ticket says so and names what the
+   lab would have covered (the platforms and areas of the suite); that does
+   not stop the tag. A local `npm run app:build && npm run smoke:hidden` is
+   only needed when that job cannot run or a step needs repeating. A pull
+   request that adds or changes a screen adds its smoke steps
+   (`scripts/smoke.mjs`) in the same pull request; the release gate counts on
+   the smoke job having something to check. The installer checks of step 4 of
+   "Each release" go there too.
+2. **Pre-release first.** The workflow publishes every release as a
    pre-release (`--prerelease`, never `--latest`), so the updater and
    `releases/latest` do not see it. Promote it (edit the release, untick
-   "pre-release", tick "latest") only after the evidence is attached and you
-   have installed from its files. Then run Distribute.
-4. **No tag mid-wave.** Tag only when the wave of tickets is finished and
-   one full smoke run and one lab run have passed on that very commit. Any
-   later merge, a fix included, means both are run again.
-5. **Two settings of the repository**, which a workflow cannot make for you
-   (see the ticket): a required reviewer on the `release` environment, and a
-   tag ruleset on `v*` so that only the maintainer can create those tags.
+   "pre-release", tick "latest") only after the evidence is attached and the
+   release has been installed from its files. Then run Distribute.
+3. **No tag mid-wave.** Tag only when the wave of tickets is finished and
+   CI, smoke job included, has passed on that very commit (and one lab run,
+   when the lab is reachable). Any later merge, a fix included, means they
+   are run again.
+4. **Two settings of the repository are not set today**: a required reviewer
+   on the `release` environment, and a tag ruleset on `v*` so that only the
+   maintainer can create those tags. They are optional hardening, not a
+   condition of a release; a workflow cannot make them (see the ticket).
+
+The maintainer, or an agent acting on the maintainer's instruction, checks
+these, tags, promotes and runs Distribute.
 
 What `.github/workflows/release.yml` enforces by itself, in its `gate` job
 (`scripts/release-gate.sh`, which you can also run in a clone:
@@ -215,16 +296,15 @@ What `.github/workflows/release.yml` enforces by itself, in its `gate` job
 `npm run test:release-gate`), before the Windows and Linux builds
 start and so before the `release` environment's secrets are used: CI
 finished green on the tagged commit (`ci.yml` only: the Dependencies
-workflow stays a manual check, step 2 of "Each release"), and 48 hours have
-passed since the last feature merge, as defined above (computed from the
-commit history, against the time the job runs, so a gate that failed
-because the tag came too early passes on a re-run after the wait). It
-refuses a shallow clone and a commit it cannot find. CI cancels a run on
-`main` when a newer merge lands: a commit overtaken that way has no green
-run, and the gate refuses it until CI is re-run on that commit. It also publishes only pre-releases, and no longer starts
-Distribute. A run by hand (not a tag) prints the gate's failures as warnings
-and goes on, since it publishes nothing. It cannot tell whether the smoke
-and lab output exist, or whether the wave is over: those are yours.
+workflow stays a manual check, step 2 of "Each release"), and no changelog
+fragment is left in `changelog.d/`. It refuses a shallow clone and a commit
+it cannot find. CI cancels a run on `main` when a newer merge lands: a
+commit overtaken that way has no green run, and the gate refuses it until
+CI is re-run on that commit. It also publishes only pre-releases, and does
+not start Distribute. A run by hand (not a tag) prints the gate's failures
+as warnings and goes on, since it publishes nothing. It cannot tell whether
+the smoke and lab output exist, or whether the wave is over: those are for
+whoever cuts the release.
 
 ### Review of every pull request before it merges
 
@@ -238,7 +318,7 @@ comment on the pull request.
   own that tries to break the fix, and says what happened.
 - **Mechanical checks from a clean clone**, after `rustup update stable`:
   `npm run format:check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace`, `npm run lint`, and `npm run test:python` when
+  `cargo nextest run --workspace`, `npm run lint`, and `npm run test:python` when
   `python/` or `crates/cli/` changed. CI must be green on Ubuntu and Windows.
 - **For a bug**, revert the fix and see the new test fail; then restore it.
 - **The device checks the change calls for**: the smoke test
@@ -277,8 +357,13 @@ is open.
 Until the package is in winget (its first version accepted, see below) the
 winget job looks for `manifests/s/ssosa-dev-net/enodix/` in
 `microsoft/winget-pkgs`, finds nothing and ends green with a notice (and the
-same text in the run's summary), without Komac. Any other answer from GitHub
-fails it. Once the first version is accepted, run Distribute again for each
+same text in the run's summary), without Komac. It takes that 404 as "not
+there yet" only after the same path rule finds
+`manifests/m/Microsoft/WindowsTerminal/`: if the rule or the repository
+changed, or GitHub refuses that check (a 403 or a rate limit), the job
+fails instead of staying green for ever. Any other answer from GitHub fails
+it too, and so does no answer: each request waits at most 30 seconds and is
+tried three times in all, with a short pause between tries. Once the first version is accepted, run Distribute again for each
 version that was missed (winget only). Nothing the user reads (README,
 `docs/guide/install.md`) may tell people to install with winget before that.
 
@@ -340,8 +425,8 @@ not on PyPI.
    $env:TAURI_SIGNING_PRIVATE_KEY = "$env:USERPROFILE\.enodix-release\enodix-updater.key"
    $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "<from the password manager>"
    $env:ENODIX_UPDATE_ENDPOINT = "https://<host>/<owner>/enodix/releases/latest/download/latest.json"
-   $env:ENODIX_RELEASE_URL = "https://<host>/<owner>/enodix/releases/download/v0.2.0/"
-   $env:ENODIX_RELEASE_PAGE = "https://<host>/<owner>/enodix/releases/tag/v0.2.0"   # optional
+   $env:ENODIX_RELEASE_URL = "https://<host>/<owner>/enodix/releases/download/v<version>/"
+   $env:ENODIX_RELEASE_PAGE = "https://<host>/<owner>/enodix/releases/tag/v<version>"   # optional
    $env:ENODIX_RELEASE_NOTES = "Serial break works on FTDI adapters."                 # optional
    npm run release
    ```
@@ -433,7 +518,7 @@ not on PyPI.
    - in `target/dist/`, keep only the folder of the release just
      published (the next release's installer check needs its
      `setup.exe` as the previous version) and remove the older ones
-     and the `stage-*` folders;
+     and the `stage` folder (the portable zip's staging);
    - remove `target/debug`, `target/release` and `target/sandbox`;
    - in WSL, remove `~/enodix-linux-check/target` and the packages
      the Linux build left there.

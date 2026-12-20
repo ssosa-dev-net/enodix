@@ -20,10 +20,10 @@ use std::time::{Duration, Instant};
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::KeychainStore;
 use enodix_core::data_folders::{
-    name_in_use, remove_left_environment, settle, settle_with, stub_text, take_over, DataFolders,
-    Former, NameFolders, NameInUse, NameStep, NoticeKind, SettleOptions, Step, TakenOver, Takeover,
-    CONFIGS, FOLDERS, FORMER_IDENTIFIERS, JOBS, MARKER, MOVED, MOVING_LOCK, PYTHON, RUNNING_LOCK,
-    WEBVIEW_FOLDER,
+    located, name_in_use, remove_left_environment, settle, settle_with, stub_text, take_over,
+    DataFolders, Former, NameFolders, NameInUse, NameStep, NoticeKind, SettleOptions, Step,
+    TakenOver, Takeover, CONFIGS, FOLDERS, FORMER_IDENTIFIERS, JOBS, MARKER, MOVED, MOVING_LOCK,
+    PYTHON, RUNNING_LOCK, WEBVIEW_FOLDER,
 };
 use enodix_core::job::results::RunStore;
 use enodix_core::python::{environment_interpreter, PythonChoice, Setup};
@@ -213,8 +213,23 @@ impl Folders {
         if let Some(go) = go {
             command.env(GO_VARIABLE, go);
         }
-        command.spawn().unwrap()
+        spawn(&mut command)
     }
+}
+
+/// Held while a helper is spawned, and by a test that lends a socket to the
+/// process: a child between `fork` and `exec` holds a copy of every open
+/// descriptor, so a listener dropped in that moment would go on answering
+/// until the child has executed.
+static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn spawning() -> std::sync::MutexGuard<'static, ()> {
+    SPAWNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn spawn(command: &mut std::process::Command) -> Child {
+    let _spawning = spawning();
+    command.spawn().unwrap()
 }
 
 /// Every file under `root` (relative `/` path → bytes), the lock files and
@@ -1057,7 +1072,7 @@ impl Names {
                 .env(FORMER_PREFIX_VARIABLE, former)
                 .env(CURRENT_PREFIX_VARIABLE, current);
         }
-        command.spawn().unwrap()
+        spawn(&mut command)
     }
 
     /// The move is complete: everything the former folders held is in the
@@ -2005,6 +2020,8 @@ fn the_vault_is_private_at_every_step() {
 fn an_older_copy_s_agent_answering_keeps_the_data_where_it_is() {
     use enodix_core::credentials::AGENT_SOCKET;
     use std::os::unix::net::UnixListener;
+    // No helper is spawned while the socket is open or being closed.
+    let _spawning = spawning();
     let names = Names::in_one().with_former_data();
     let expected = expected_after(&names);
     let socket = names.former.settings.join(AGENT_SOCKET);
@@ -2444,5 +2461,39 @@ fn the_vault_s_record_moves_with_the_local_folder() {
     assert_eq!(
         fs::read_to_string(names.current.local.join(VAULT_RECORD_FILE)).unwrap(),
         record
+    );
+}
+
+/// Where the headless binary finds the data (#159): looking only, it
+/// names the folders the app would use, before and after the move, and
+/// changes nothing on the way (no lock file, no move).
+#[test]
+fn located_names_where_the_data_is_and_moves_nothing() {
+    let folders = Folders::new().with_old_data(2);
+    let before = (tree(&folders.settings), tree(&folders.local));
+    let found = located(&folders.settings, &folders.local);
+    assert_eq!(found.configs, folders.settings.join(CONFIGS));
+    assert_eq!(found.jobs, folders.settings.join(JOBS));
+    assert_eq!(found.settings, folders.settings);
+    assert_eq!((tree(&folders.settings), tree(&folders.local)), before);
+    assert!(!folders.local.join(MOVING_LOCK).exists());
+    assert!(!folders.local.join(RUNNING_LOCK).exists());
+
+    // Once the app has moved it: the local folder.
+    drop(folders.settle(false));
+    let found = located(&folders.settings, &folders.local);
+    assert!(moved_to_local(&found, &folders.local));
+    check_stores_read(&found);
+
+    // Nothing anywhere yet: the local folder, where the app would make it.
+    let fresh = Folders::new();
+    let found = located(&fresh.settings, &fresh.local);
+    assert!(moved_to_local(&found, &fresh.local));
+    assert!(!fresh.local.join(CONFIGS).exists());
+
+    // One folder for both (ENODIX_DATA_DIR, Linux).
+    assert_eq!(
+        located(&fresh.settings, &fresh.settings),
+        DataFolders::in_one(&fresh.settings)
     );
 }

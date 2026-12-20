@@ -13,18 +13,25 @@
     type Item,
   } from "./inventory.svelte";
   import { tick } from "svelte";
-  import { profileNames } from "./profiles.svelte";
+  import { profileNames, profiles } from "./profiles.svelte";
+  import { proxyCommandProblem, proxyProblem } from "./proxy";
   import { openView } from "./views";
   import { serialPorts, type SerialPortInfo } from "./session";
   import {
     MAX_BACKUP_KEEP_DAYS,
+    MAX_LOG_KEEP_DAYS,
+    MAX_LOG_MAX_SIZE_MIB,
     MAX_ANTI_IDLE_SEND_BYTES,
     MAX_BACKUP_KEEP_VERSIONS,
     MAX_INTERVAL_SECONDS,
     MAX_KEEPALIVE_MAX,
     MAX_PASTE_LINE_DELAY_MS,
     MAX_PASTE_WAIT_PROMPT_SECS,
+    approveRetention,
+    deleteHeldRetention,
+    retentionAsks,
     type Effective,
+    type RetentionAsk,
     type Interval,
     type EffectiveSettings,
     type Folder,
@@ -194,6 +201,7 @@
         options: [
           ["ssh", "SSH"],
           ["telnet", "Telnet"],
+          ["raw", "Raw TCP (set the port)"],
           ["serial", "Serial"],
         ],
       },
@@ -236,6 +244,57 @@
         "as the list offers).",
     },
     {
+      key: "proxy",
+      label: "Proxy",
+      input: { kind: "text" },
+      own: (s) => s.proxy ?? "",
+      set: (s, v) => ({ ...s, proxy: toText(v) }),
+      effective: (e) => e.proxy,
+      unset: "none (direct)",
+      validate: proxyProblem,
+      note:
+        "A SOCKS5 or HTTP proxy this computer connects through: " +
+        "socks5://host:port or http://host:port, or off to connect directly " +
+        "whatever a folder says. It carries the first connection only: to the " +
+        "host, or to its first jump host. The device's name is looked up by " +
+        "the proxy. SSH, telnet, files, jobs and script tunnels all use it; " +
+        "the system's ssh client only behind a jump host.",
+    },
+    {
+      key: "proxy_command",
+      label: "Proxy command",
+      input: { kind: "text" },
+      own: (s) => s.proxy_command ?? "",
+      set: (s, v) => ({ ...s, proxy_command: toText(v) }),
+      effective: (e) => e.proxy_command,
+      unset: "none",
+      validate: proxyCommandProblem,
+      note:
+        "Instead of a proxy: a program on this computer that carries the " +
+        "first connection over its input and output, as ssh -W %h:%p bastion " +
+        "or nc %h %p does. %h, %p and %r are the host, port and user. It " +
+        "never runs in a shell, and runs only once you approve this exact " +
+        "program and arguments on this computer; a change asks again. A " +
+        "quick connection never runs one, and the system's ssh client only " +
+        "behind a jump host.",
+    },
+    {
+      key: "proxy_login",
+      label: "Proxy login",
+      input: { kind: "text", list: "secret-names" },
+      own: (s) => s.proxy_login ?? "",
+      set: (s, v) => ({ ...s, proxy_login: toText(v) }),
+      effective: (e) => e.proxy_login,
+      unset: "none",
+      note:
+        "The name of a secret in the Credentials view holding the proxy's " +
+        "login as username:password; the login itself is never written in " +
+        "the workspace. Both SOCKS5 and HTTP proxies are sent it " +
+        "unencrypted: anyone on the network between this computer and the " +
+        "proxy can read it (the SSH session itself stays encrypted). Use a " +
+        "login that is only for the proxy.",
+    },
+    {
       key: "legacy_crypto",
       label: "Legacy crypto",
       input: { kind: "choice", options: ON_OFF },
@@ -257,6 +316,37 @@
         "host: the workspace alone never turns it on. Anyone with " +
         "administrator rights on the device can use the keys while the " +
         "session is open.",
+    },
+    {
+      key: "answer_login",
+      label: "Answer the login (telnet, serial)",
+      input: { kind: "choice", options: ON_OFF },
+      own: (s) => flag(s.answer_login),
+      set: (s, v) => ({ ...s, answer_login: toFlag(v) }),
+      effective: (e) => e.answer_login,
+      note:
+        "Telnet and serial sessions answer the device's own username and " +
+        "password questions from the credential profile: once each, only " +
+        "while the device's first output asks them as a whole line, never " +
+        "after its prompt or once you type. A password goes to a changed " +
+        "address or serial port only after you confirm it.",
+    },
+    {
+      key: "enter_enable",
+      label: "Enter enable mode (telnet, serial)",
+      input: { kind: "choice", options: ON_OFF },
+      own: (s) => flag(s.enter_enable),
+      set: (s, v) => ({ ...s, enter_enable: toFlag(v) }),
+      effective: (e) => e.enter_enable,
+      note:
+        "After a login it answered, the session sends the platform's " +
+        "privilege command (enable) at the device's first user-mode " +
+        "prompt and answers its password question with the profile's " +
+        "enable secret, once. Needs a platform with a privilege command " +
+        "and its password question, an enable secret in the profile, and " +
+        "the login answered; stops as soon as you type. The first > prompt " +
+        "is taken to be the device's: leave it off where the login hops " +
+        "on to another device.",
     },
     {
       key: "connect_timeout",
@@ -445,6 +535,68 @@
         "Never a password or key. Has no effect while logging is off.",
     },
     {
+      key: "log_rotate_daily",
+      label: "Log: new file at midnight",
+      input: { kind: "choice", options: ON_OFF },
+      own: (s) => flag(s.log_rotate_daily),
+      set: (s, v) => ({ ...s, log_rotate_daily: toFlag(v) }),
+      effective: (e) => e.log_rotate_daily,
+      note:
+        "A session that runs past midnight goes on in a new log file, named by the " +
+        "log file name template with _part002 after it (on by default). The day is " +
+        "the one of the Log time zone. Has no effect while logging is off.",
+    },
+    {
+      key: "log_max_size",
+      label: "Log: new file at size (MiB)",
+      input: { kind: "number", min: 0, max: MAX_LOG_MAX_SIZE_MIB },
+      own: (s) => s.log_max_size?.toString() ?? "",
+      set: (s, v) => ({ ...s, log_max_size: toNumber(v) }),
+      effective: (e) => e.log_max_size,
+      note:
+        "A log file that reaches this size goes on in a new one, never cut inside a " +
+        "line. 100 unless set; 0 never starts one for its size.",
+    },
+    {
+      key: "log_keep_days",
+      label: "Keep logs (days)",
+      input: { kind: "number", min: 0, max: MAX_LOG_KEEP_DAYS },
+      own: (s) => s.log_keep_days?.toString() ?? "",
+      set: (s, v) => ({ ...s, log_keep_days: toNumber(v) }),
+      effective: (e) => e.log_keep_days,
+      note:
+        "When a session log starts, files in the host's log folder last written " +
+        "longer ago than this are deleted, but only files the log file name " +
+        "template (or the default name) can have made, text and raw logs alike. " +
+        "0 keeps all (the default). " +
+        "A value deletes nothing until you allow it on this computer.",
+    },
+    {
+      key: "log_raw",
+      label: "Raw log",
+      input: { kind: "choice", options: ON_OFF },
+      own: (s) => flag(s.log_raw),
+      set: (s, v) => ({ ...s, log_raw: toFlag(v) }),
+      effective: (e) => e.log_raw,
+      note:
+        "Also writes everything the device sent, byte for byte, control sequences " +
+        "included, to a .raw file beside the text log. It rotates and is deleted " +
+        "with it, and holds anything the device shows, passwords included if it " +
+        "echoes them. Off by default.",
+    },
+    {
+      key: "log_actions",
+      label: "Log what the app did",
+      input: { kind: "choice", options: ON_OFF },
+      own: (s) => flag(s.log_actions),
+      set: (s, v) => ({ ...s, log_actions: toFlag(v) }),
+      effective: (e) => e.log_actions,
+      note:
+        "Writes a line into the session log when snippet steps run in the session " +
+        "and when a paste you confirmed goes out, for example " +
+        "'§ --- paste of 12 lines confirmed ---'. Has no effect while logging is off.",
+    },
+    {
       key: "backup_on_login",
       label: "Back up on login",
       input: { kind: "choice", options: ON_OFF },
@@ -470,7 +622,8 @@
       note:
         "The most versions of the host's configuration its config history keeps; " +
         "older ones are deleted after each backup, never the newest. 0 keeps all " +
-        "(the default).",
+        "(the default). " +
+        "A value deletes nothing until you allow it on this computer.",
     },
     {
       key: "backup_keep_days",
@@ -482,7 +635,10 @@
       note:
         "Versions saved longer ago than this are deleted after each backup, " +
         "never the newest. 0 keeps all (the default). With both settings, a " +
-        "version goes when either says so.",
+        "version goes when either says so. Deleting by age stops, and says " +
+        "why, when it would delete more than half the versions at once or the " +
+        "newest is older than the days kept. " +
+        "A value deletes nothing until you allow it on this computer.",
     },
     {
       key: "environment",
@@ -565,6 +721,80 @@
       }),
       effective: (e) => e.delete_key,
       note: "What the Delete key sends. Applies to the next connection.",
+    },
+    {
+      key: "enter_sends",
+      label: "Enter sends",
+      input: {
+        kind: "choice",
+        options: [
+          ["crlf", "CR LF (telnet's end of line)"],
+          ["cr", "CR only"],
+        ],
+      },
+      own: (s) => s.enter_sends ?? "",
+      set: (s, v) => ({
+        ...s,
+        enter_sends: (v || null) as Settings["enter_sends"],
+      }),
+      effective: (e) => e.enter_sends,
+      note:
+        "What the Enter key sends over telnet and raw TCP. Unset: CR LF over " +
+        "telnet, CR only over raw (what most raw console ports want). " +
+        "Applies to the next connection.",
+    },
+    {
+      key: "local_echo",
+      label: "Local echo",
+      input: {
+        kind: "choice",
+        options: [
+          ["auto", "Automatic"],
+          ["on", "On"],
+          ["off", "Off"],
+        ],
+      },
+      own: (s) => s.local_echo ?? "",
+      set: (s, v) => ({
+        ...s,
+        local_echo: (v || null) as Settings["local_echo"],
+      }),
+      effective: (e) => e.local_echo,
+      note:
+        "Whether the session shows what you type itself, over telnet and raw " +
+        "TCP. Automatic: telnet does until the device offers to echo, raw " +
+        "never does (the device echoes). Turn it on for a raw port that " +
+        "does not echo, off for one that echoes while telnet shows it twice. " +
+        "Applies to the next connection.",
+    },
+    {
+      key: "telnet_tls",
+      label: "Telnet over TLS",
+      input: { kind: "choice", options: ON_OFF },
+      own: (s) => flag(s.telnet_tls),
+      set: (s, v) => ({ ...s, telnet_tls: toFlag(v) }),
+      effective: (e) => e.telnet_tls,
+      note:
+        "Telnet inside TLS 1.2 or newer, as console servers offer it (port " +
+        "992 unless the Port setting says). The device's certificate must " +
+        "be for its address and signed by an authority this computer " +
+        "trusts, or by the CA file's; a self-signed one is shown with its " +
+        "fingerprint for you to trust, and a trusted one that changes is " +
+        "refused. Applies to the next connection.",
+    },
+    {
+      key: "tls_ca_file",
+      label: "TLS CA file",
+      input: { kind: "text" },
+      own: (s) => s.tls_ca_file ?? "",
+      set: (s, v) => ({ ...s, tls_ca_file: toText(v) }),
+      effective: (e) => e.tls_ca_file,
+      unset: "the system's authorities",
+      note:
+        "A PEM file of the certificate authorities that sign the devices' " +
+        "certificates, for telnet over TLS: then only they are trusted, " +
+        "instead of this computer's. A path relative to the workspace " +
+        "folder, or a full one.",
     },
     {
       key: "terminal_type",
@@ -669,6 +899,52 @@
   $effect(() => {
     if (part === "connection") void refreshPorts();
   });
+
+  // What the host's retention asks that is not approved on this computer
+  // (#357): asked under its setting until allowed; nothing is deleted
+  // meanwhile. Fetched again when what applies changes.
+  let asks = $state<RetentionAsk[]>([]);
+  let askError = $state<string | null>(null);
+  const retentionKey = $derived(
+    item.kind === "host" && effective
+      ? [
+          item.id,
+          effective.backup_keep_versions?.value,
+          effective.backup_keep_days?.value,
+          effective.log_keep_days?.value,
+        ].join("|")
+      : null,
+  );
+  async function refreshAsks(host: string) {
+    try {
+      asks = (await retentionAsks(host)) ?? [];
+      askError = null;
+    } catch (error) {
+      asks = [];
+      askError = String(error);
+    }
+  }
+  $effect(() => {
+    if (retentionKey === null || item.kind !== "host") {
+      asks = [];
+      return;
+    }
+    void refreshAsks(item.id);
+  });
+  async function allow(ask: RetentionAsk) {
+    if (item.kind !== "host") return;
+    try {
+      if (ask.held) {
+        await deleteHeldRetention(item.id, ask.value, ask.wouldDelete);
+      } else {
+        await approveRetention(item.id, ask.kind, ask.value);
+      }
+    } catch (error) {
+      askError = String(error);
+      return;
+    }
+    await refreshAsks(item.id);
+  }
 
   /** The serial line matters when it is the protocol or a port is set. */
   const serialUsed = $derived(
@@ -946,6 +1222,36 @@
         {row.note}
       </p>
     {/if}
+    {#each asks.filter((ask) => ask.setting === row.key) as ask (`${ask.kind}-${ask.held}`)}
+      <div
+        class="note warn ask"
+        role="alert"
+        data-retention-ask={ask.setting}
+        data-retention-held={ask.held || undefined}
+        data-would-delete={ask.wouldDelete}
+      >
+        <p>{ask.question}</p>
+        {#if askError}
+          <p class="error" data-retention-error>{askError}</p>
+        {/if}
+        {#if ask.held}
+          <Button
+            size="compact"
+            data-retention-delete={ask.setting}
+            onclick={() => allow(ask)}
+            >Delete {ask.wouldDelete === 1
+              ? "it"
+              : `these ${ask.wouldDelete}`}</Button
+          >
+        {:else}
+          <Button
+            size="compact"
+            data-retention-allow={ask.setting}
+            onclick={() => allow(ask)}>Allow for this host</Button
+          >
+        {/if}
+      </div>
+    {/each}
   </div>
 {/snippet}
 
@@ -954,8 +1260,10 @@
   inherits is behind a button.
 -->
 {#snippet rowsOf(rows: Row[], group: string, fold: boolean)}
+  <!-- A retention question (#357) is never folded away. -->
   {@const isSet = (row: Row) =>
     row.own(settings) !== "" ||
+    asks.some((ask) => ask.setting === row.key) ||
     (saved !== undefined && row.own(saved) !== row.own(settings))}
   {@const mine = fold ? rows.filter(isSet) : rows}
   {@const inherited = fold ? rows.filter((row) => !isSet(row)) : []}
@@ -1027,6 +1335,11 @@
   </datalist>
   <datalist id="credential-profiles">
     {#each profileNames() as name (name)}
+      <option value={name}></option>
+    {/each}
+  </datalist>
+  <datalist id="secret-names">
+    {#each profiles.view.secrets as name (name)}
       <option value={name}></option>
     {/each}
   </datalist>
@@ -1335,6 +1648,16 @@
   .note.warn {
     border-left-color: var(--warning);
     color: var(--text);
+  }
+
+  .note.ask {
+    display: grid;
+    gap: var(--space-1);
+    justify-items: start;
+  }
+
+  .note.ask p {
+    margin: 0;
   }
 
   .platform-match {

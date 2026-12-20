@@ -45,6 +45,7 @@ Windows Registry Editor Version 5.00
 [HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\raw%20box]
 "HostName"="192.0.2.52"
 "Protocol"="raw"
+"PortNumber"=dword:00001b59
 
 [HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\SshHostKeys]
 "rsa2@22:192.0.2.11"="0x10001,0xMADE-UP-SECRET-HOSTKEY"

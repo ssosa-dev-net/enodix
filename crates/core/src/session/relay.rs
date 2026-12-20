@@ -95,22 +95,36 @@ pub struct Reported {
     pub log_failure: Option<LogFailure>,
     /// How its backup on login ended.
     pub backup: Option<LoginBackupOutcome>,
+    /// The login questions answered from the credential profile (#131).
+    pub login_answered: Option<super::LoginAnswered>,
+    /// What the connecting session waits for (#413), until the next state.
+    pub waiting: Option<String>,
 }
 
 impl Reported {
     /// Keeps what `event` reports, once delivered.
     fn note(&mut self, event: &SessionEvent) {
         match event {
-            SessionEvent::State(state) => self.state = Some(state.clone()),
+            SessionEvent::State(state) => {
+                self.state = Some(state.clone());
+                self.waiting = None;
+            }
+            SessionEvent::Waiting(what) => self.waiting = what.clone(),
             SessionEvent::Algorithms(algorithms) => self.algorithms = Some(algorithms.clone()),
             SessionEvent::LogFailed(failure) => self.log_failure = Some(failure.clone()),
             SessionEvent::Backup(outcome) => self.backup = Some(outcome.clone()),
+            SessionEvent::LoginAnswered(answered) => {
+                self.login_answered = Some(answered.clone());
+            }
             SessionEvent::Output(_)
             | SessionEvent::Prompt(_)
             | SessionEvent::HostKey(_)
             | SessionEvent::AgentForwarding(_)
+            | SessionEvent::RemoteForward(_)
             | SessionEvent::Forwards(_)
-            | SessionEvent::Transfer(_) => {}
+            | SessionEvent::Transfer(_)
+            | SessionEvent::ZmodemOffer(_)
+            | SessionEvent::ZmodemOfferClosed => {}
         }
     }
 }

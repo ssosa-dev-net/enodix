@@ -15,13 +15,15 @@
   let name = $state(fixed ?? "");
   // Kept only until saved: the form goes away then.
   let value = $state("");
+  // A new secret is a proxy login only if the user says so (#344).
+  let proxyLogin = $state(false);
   let error = $state<string | null>(null);
   let busy = $state(false);
 
   async function submit(event: SubmitEvent) {
     event.preventDefault();
     busy = true;
-    error = await saveSecret(fixed ?? name, value, fixed !== null);
+    error = await saveSecret(fixed ?? name, value, fixed !== null, proxyLogin);
     busy = false;
     if (error === null) {
       value = "";
@@ -63,6 +65,22 @@
     Kept for this workspace on this computer (in its keychain, or in the vault).
     The value is not shown again after saving.
   </p>
+  {#if fixed === null}
+    <label class="check">
+      <input
+        type="checkbox"
+        name="secret-proxy-login"
+        bind:checked={proxyLogin}
+      />
+      <span>
+        A proxy login (username:password)
+        <small
+          >Only a secret marked so is sent to the proxy a host's settings name.
+          Leave it off for tokens and keys kept for scripts.</small
+        >
+      </span>
+    </label>
+  {/if}
 
   {#if error}
     <p class="error" role="alert" data-secret-error>{error}</p>
@@ -88,6 +106,19 @@
     gap: var(--space-1);
     font-size: var(--text-sm);
     font-weight: var(--weight-medium);
+    color: var(--muted);
+  }
+
+  .check {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    color: var(--text);
+  }
+
+  .check small {
+    display: block;
+    font-size: var(--text-xs);
     color: var(--muted);
   }
 

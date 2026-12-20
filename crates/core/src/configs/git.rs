@@ -8,6 +8,13 @@
 //! working tree or the index stays as it was) and nothing is ever pushed.
 //! A failure here never fails a backup: it comes back as
 //! [`GitOutcome::Failed`] for the caller to report.
+//!
+//! The repository may be shared, so what is in it is not trusted (#358):
+//! the folder named must be the top of its own work tree (never a subfolder
+//! of another repository's), and each host's file is written without
+//! following a link, junction or hard link on the way
+//! ([`crate::serve::names`]); one in the way fails that host's file, with
+//! the reason, and the others are committed.
 
 use std::collections::HashSet;
 use std::fs;
@@ -21,7 +28,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::{version_entries, version_path, ConfigStore};
+use super::{mask_config, version_entries, version_path, ConfigStore, MaskRules};
+use crate::serve::names::{self, NameRefusal};
 use crate::workspace::HostId;
 
 /// The extension of a host's file in the repository.
@@ -40,12 +48,45 @@ pub enum GitOutcome {
         commit: String,
         hosts: usize,
         files: Vec<String>,
+        /// Lines of the changed files that the masking check found a
+        /// value on that the rules had left (#346): masked as well, but a
+        /// rule may be missing. Empty when masking is off.
+        #[serde(rename = "mayHoldSecret", skip_serializing_if = "Vec::is_empty")]
+        may_hold_secret: Vec<MayHoldSecret>,
+        /// The hosts' files that could not be written, and why (#358).
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        refused: Vec<RefusedFile>,
     },
-    /// Every one of the `hosts` hosts' files is in the repository as it is:
-    /// nothing was committed.
-    Unchanged { hosts: usize },
+    /// Every one of the `hosts` hosts' files that could be written is in
+    /// the repository as it is: nothing was committed.
+    Unchanged {
+        hosts: usize,
+        /// The hosts' files that could not be written, and why (#358).
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        refused: Vec<RefusedFile>,
+    },
     /// The repository could not be used, for `reason`.
     Failed { reason: String },
+}
+
+/// A host's file the git store did not write (#358): a link, junction or
+/// hard link in its way, say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefusedFile {
+    /// The file's path in the repository.
+    pub file: String,
+    /// Why, for the user.
+    pub reason: String,
+}
+
+/// The lines of one file in the git store that may hold a secret the
+/// masking rules missed (#346).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MayHoldSecret {
+    /// The file's path in the repository.
+    pub file: String,
+    /// Its lines, counted from 1.
+    pub lines: Vec<usize>,
 }
 
 impl GitOutcome {
@@ -56,15 +97,28 @@ impl GitOutcome {
                 commit,
                 hosts,
                 files,
-            } => format!(
-                "Committed {commit} to the git store: {} of {hosts} host{} changed.",
-                files.len(),
-                if *hosts == 1 { "" } else { "s" },
-            ),
-            Self::Unchanged { hosts } => format!(
-                "Nothing to commit to the git store: {hosts} host{} unchanged.",
-                if *hosts == 1 { "" } else { "s" },
-            ),
+                may_hold_secret,
+                refused,
+            } => {
+                let mut text = format!(
+                    "Committed {commit} to the git store: {} of {hosts} host{} changed.",
+                    files.len(),
+                    if *hosts == 1 { "" } else { "s" },
+                );
+                if !may_hold_secret.is_empty() {
+                    text.push_str(&format!(
+                        " May hold a secret (masked by the check, worth a look): {}.",
+                        may_hold_secret_text(may_hold_secret)
+                    ));
+                }
+                text + &refused_text(refused)
+            }
+            Self::Unchanged { hosts, refused } => {
+                format!(
+                    "Nothing to commit to the git store: {hosts} host{} unchanged.",
+                    if *hosts == 1 { "" } else { "s" },
+                ) + &refused_text(refused)
+            }
             Self::Failed { reason } => format!("The git store was not updated: {reason}"),
         }
     }
@@ -113,6 +167,21 @@ impl ConfigStore {
     /// named after `label` and the time; `None` when no repository is set.
     /// Blocks while `git` runs: call it from a blocking thread.
     pub fn commit_run(&self, workspace: &str, hosts: &[HostId], label: &str) -> Option<GitOutcome> {
+        let hosts: Vec<(HostId, MaskRules)> = hosts
+            .iter()
+            .map(|host| (host.clone(), MaskRules::default()))
+            .collect();
+        self.commit_run_masking(workspace, &hosts, label)
+    }
+
+    /// [`ConfigStore::commit_run`] with each host's own masking rules (its
+    /// platform's, [`MaskRules::of`]), used when masking is on.
+    pub fn commit_run_masking(
+        &self,
+        workspace: &str,
+        hosts: &[(HostId, MaskRules)],
+        label: &str,
+    ) -> Option<GitOutcome> {
         let repository = self.git_repository()?;
         Some(
             self.commit_run_in(&repository, workspace, hosts, label)
@@ -124,7 +193,7 @@ impl ConfigStore {
         &self,
         repository: &Path,
         workspace: &str,
-        hosts: &[HostId],
+        hosts: &[(HostId, MaskRules)],
         label: &str,
     ) -> Result<GitOutcome, String> {
         let git = Git {
@@ -134,7 +203,7 @@ impl ConfigStore {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         };
-        check_repository(&git)?;
+        let root = check_repository(&git)?;
         // One run at a time in a repository: git itself would refuse the
         // second one's index lock.
         let _git = self
@@ -144,9 +213,11 @@ impl ConfigStore {
 
         let masked = self.git_masking();
         let mut paths = Vec::new();
+        let mut flagged = Vec::new();
+        let mut refused = Vec::new();
         {
             let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
-            for host in hosts {
+            for (host, rules) in hosts {
                 let folder = self
                     .host_folder(workspace, host)
                     .map_err(|e| e.to_string())?;
@@ -160,23 +231,57 @@ impl ConfigStore {
                 let path = version_path(&folder, &newest);
                 let text = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 let relative = self.repository_path(workspace, host, &folder)?;
-                let text = if masked {
-                    super::mask_secrets(&String::from_utf8_lossy(&text)).into_bytes()
+                let (text, lines) = if masked {
+                    let masked = mask_config(&String::from_utf8_lossy(&text), rules);
+                    (masked.text.into_bytes(), masked.may_hold_secret)
                 } else {
-                    text
+                    (text, Vec::new())
                 };
-                write_if_changed(repository, &relative, &text)?;
+                if let Err(reason) = write_if_changed(&root, &relative, &text) {
+                    refused.push(RefusedFile {
+                        file: relative,
+                        reason,
+                    });
+                    continue;
+                }
+                if !lines.is_empty() {
+                    flagged.push(MayHoldSecret {
+                        file: relative.clone(),
+                        lines,
+                    });
+                }
                 paths.push(relative);
             }
         }
-        let count = paths.len();
-        if count == 0 {
-            return Ok(GitOutcome::Unchanged { hosts: 0 });
+        let hosts = paths.len() + refused.len();
+        if paths.is_empty() {
+            if !refused.is_empty() {
+                return Err(format!(
+                    "no host's file could be written:{}",
+                    refused_list(&refused)
+                ));
+            }
+            return Ok(GitOutcome::Unchanged { hosts: 0, refused });
         }
         let own = nul_separated(&paths);
         git.run(&["add", FROM_STDIN, NUL], Some(&own))?;
-        match self.commit_added(&git, &paths, &own, label) {
-            Ok(outcome) => Ok(outcome),
+        match self.commit_added(&git, &paths, hosts, &own, label) {
+            Ok(Some((commit, files))) => {
+                // Only what this commit changed: the rest was reported
+                // when it was committed.
+                flagged.retain(|flag| files.contains(&flag.file));
+                Ok(GitOutcome::Committed {
+                    commit,
+                    hosts,
+                    files,
+                    may_hold_secret: flagged,
+                    refused,
+                })
+            }
+            Ok(None) => Ok(GitOutcome::Unchanged {
+                hosts: paths.len(),
+                refused,
+            }),
             Err(error) => {
                 // Nothing of ours is left staged in the user's index.
                 let _ = git.run(&["reset", "-q", FROM_STDIN, NUL], Some(&own));
@@ -185,15 +290,16 @@ impl ConfigStore {
         }
     }
 
-    /// Commits what `git add` staged of `paths`.
+    /// Commits what `git add` staged of `paths`, for a run of `count`
+    /// hosts: the commit and the files it changed, or `None` when none did.
     fn commit_added(
         &self,
         git: &Git,
         paths: &[String],
+        count: usize,
         own: &[u8],
         label: &str,
-    ) -> Result<GitOutcome, String> {
-        let count = paths.len();
+    ) -> Result<Option<(String, Vec<String>)>, String> {
         // Every staged file, the user's too: ours are picked out here, so
         // that no path rides on the command line.
         let ours: HashSet<&str> = paths.iter().map(String::as_str).collect();
@@ -207,7 +313,7 @@ impl ConfigStore {
             .map(str::to_string)
             .collect();
         if changed.is_empty() {
-            return Ok(GitOutcome::Unchanged { hosts: count });
+            return Ok(None);
         }
         let stamp = chrono::DateTime::format(&(self.clock.0)(), "%Y-%m-%d %H:%M:%SZ");
         let subject = format!(
@@ -232,11 +338,7 @@ impl ConfigStore {
             .run(&["rev-parse", "--short", "HEAD"], None)?
             .trim()
             .to_string();
-        Ok(GitOutcome::Committed {
-            commit: id,
-            hosts: count,
-            files: changed,
-        })
+        Ok(Some((id, changed)))
     }
 
     /// `<tree path>/<host folder>.cfg`, with `/` whatever the system.
@@ -261,46 +363,132 @@ impl ConfigStore {
     }
 }
 
-/// Writes `text` to `relative` in `repository` unless it is there already.
-fn write_if_changed(repository: &Path, relative: &str, text: &[u8]) -> Result<(), String> {
-    let path = relative
-        .split('/')
-        .fold(repository.to_path_buf(), |path, part| path.join(part));
-    match fs::read(&path) {
-        Ok(kept) if kept == text => return Ok(()),
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("{}: {error}", path.display())),
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
-    fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+/// `r1.cfg line 4, r2.cfg lines 2, 9`.
+fn may_hold_secret_text(flags: &[MayHoldSecret]) -> String {
+    flags
+        .iter()
+        .map(|flag| {
+            let lines: Vec<String> = flag.lines.iter().map(usize::to_string).collect();
+            format!(
+                "{} line{} {}",
+                flag.file,
+                if flag.lines.len() == 1 { "" } else { "s" },
+                lines.join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
-/// Why `repository` cannot be committed to, if it cannot.
-fn check_repository(git: &Git) -> Result<(), String> {
+/// ` Not written: Site/r1.cfg (a link or junction is in its way).`, or
+/// nothing.
+fn refused_text(refused: &[RefusedFile]) -> String {
+    if refused.is_empty() {
+        return String::new();
+    }
+    format!(" Not written:{}.", refused_list(refused))
+}
+
+/// ` Site/r1.cfg (why); Site/r2.cfg (why)`.
+fn refused_list(refused: &[RefusedFile]) -> String {
+    let list = refused
+        .iter()
+        .map(|refused| format!("{} ({})", refused.file, refused.reason))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(" {list}")
+}
+
+/// Writes `text` to `relative` (`/` separated) in the repository whose
+/// canonical folder is `root`, unless it is there already. Nothing on the
+/// way is followed: a link, junction or hard link in the way, a part that
+/// names git's own folder, is refused with the reason.
+fn write_if_changed(root: &Path, relative: &str, text: &[u8]) -> Result<(), String> {
+    let parts: Vec<&str> = relative.split('/').collect();
+    let (name, folders) = parts.split_last().ok_or("an empty path")?;
+    for part in &parts {
+        if part.is_empty() || *part == "." || *part == ".." {
+            return Err("a path that leaves the repository".into());
+        }
+        // `.git`, `.GIT` and, on Windows, `.git.` or `.git ` are all git's
+        // own folder.
+        if part
+            .trim_end_matches(['.', ' '])
+            .eq_ignore_ascii_case(".git")
+        {
+            return Err("a path inside git's own folder".into());
+        }
+    }
+    let folder = names::open_folder_creating(root, folders).map_err(refusal_text)?;
+    if names::read_plain_file(root, &folder, name)
+        .map_err(refusal_text)?
+        .is_some_and(|kept| kept == text)
+    {
+        return Ok(());
+    }
+    names::replace_file(root, &folder, name, text).map_err(refusal_text)
+}
+
+/// Why a host's file was not written, for the user.
+fn refusal_text(refusal: NameRefusal) -> String {
+    match refusal {
+        NameRefusal::Link => "a link or junction is in its way".into(),
+        NameRefusal::Outside => "it would be written outside the repository".into(),
+        NameRefusal::HardLinked => "the file there has other hard links".into(),
+        NameRefusal::NotAFile => "a folder is in the way of the file".into(),
+        NameRefusal::NotFound => "a file is in the way of a folder".into(),
+        other => other.reason(),
+    }
+}
+
+/// Why `repository` cannot be committed to, if it cannot; else its
+/// canonical folder, where the hosts' files are written.
+fn check_repository(git: &Git) -> Result<PathBuf, String> {
     let repository = git.repository;
+    if !repository.is_absolute() {
+        return Err(format!(
+            "{} is not a full path: name the repository's folder from its drive or /",
+            repository.display()
+        ));
+    }
     if !repository.is_dir() {
         return Err(format!("{} is not a folder", repository.display()));
     }
+    let installed = |error: &str| {
+        error.starts_with("git is not installed") || error.starts_with("git did not finish")
+    };
     match git.run(&["rev-parse", "--is-inside-work-tree"], None) {
-        Ok(answer) if answer.trim() == "true" => Ok(()),
-        Ok(_) => Err(format!(
-            "{} is not a git repository with a working tree",
-            repository.display()
-        )),
-        Err(error)
-            if error.starts_with("git is not installed")
-                || error.starts_with("git did not finish") =>
-        {
-            Err(error)
+        Ok(answer) if answer.trim() == "true" => {}
+        Ok(_) => {
+            return Err(format!(
+                "{} is not a git repository with a working tree",
+                repository.display()
+            ))
         }
-        Err(_) => Err(format!(
-            "{} is not a git repository (run git init there first)",
-            repository.display()
-        )),
+        Err(error) if installed(&error) => return Err(error),
+        Err(_) => {
+            return Err(format!(
+                "{} is not a git repository (run git init there first)",
+                repository.display()
+            ))
+        }
     }
+    let top = git.run(&["rev-parse", "--show-toplevel"], None)?;
+    let top = top.trim_end_matches(['\r', '\n']);
+    let canonical = |path: &Path| {
+        fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))
+    };
+    let root = canonical(repository)?;
+    // Only the top of a work tree: a subfolder of some other repository
+    // (a home folder's dotfiles, say) would commit into that one.
+    if canonical(Path::new(top))? != root {
+        return Err(format!(
+            "{} is inside the git repository {top}, not the top of one: name that \
+             repository's folder, or run git init in this one for a repository of its own",
+            repository.display()
+        ));
+    }
+    Ok(root)
 }
 
 /// How many changed files a commit message lists.

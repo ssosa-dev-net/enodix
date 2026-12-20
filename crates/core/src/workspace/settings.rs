@@ -28,6 +28,8 @@ pub(super) const CREDENTIAL_PROFILE: &str = "credential_profile";
 pub(super) const JUMP_HOST: &str = "jump_host";
 pub(super) const LEGACY_CRYPTO: &str = "legacy_crypto";
 pub(super) const AGENT_FORWARDING: &str = "agent_forwarding";
+pub(super) const ANSWER_LOGIN: &str = "answer_login";
+pub(super) const ENTER_ENABLE: &str = "enter_enable";
 pub(super) const CONNECT_TIMEOUT: &str = "connect_timeout";
 pub(super) const KEEPALIVE: &str = "keepalive";
 pub(super) const KEEPALIVE_MAX: &str = "keepalive_max";
@@ -39,6 +41,11 @@ pub(super) const AUTO_RECONNECT: &str = "auto_reconnect";
 pub(super) const LOG_TIMESTAMPS: &str = "log_timestamps";
 pub(super) const LOG_TIME_ZONE: &str = "log_time_zone";
 pub(super) const LOG_HEADER: &str = "log_header";
+pub(super) const LOG_ROTATE_DAILY: &str = "log_rotate_daily";
+pub(super) const LOG_MAX_SIZE: &str = "log_max_size";
+pub(super) const LOG_KEEP_DAYS: &str = "log_keep_days";
+pub(super) const LOG_RAW: &str = "log_raw";
+pub(super) const LOG_ACTIONS: &str = "log_actions";
 pub(super) const BACKUP_ON_LOGIN: &str = "backup_on_login";
 pub(super) const BACKUP_KEEP_VERSIONS: &str = "backup_keep_versions";
 pub(super) const BACKUP_KEEP_DAYS: &str = "backup_keep_days";
@@ -49,6 +56,13 @@ pub(super) const TERMINAL_TYPE: &str = "terminal_type";
 pub(super) const ENCODING: &str = "encoding";
 pub(super) const BACKSPACE: &str = "backspace";
 pub(super) const DELETE_KEY: &str = "delete_key";
+pub(super) const ENTER_SENDS: &str = "enter_sends";
+pub(super) const LOCAL_ECHO: &str = "local_echo";
+pub(super) const TELNET_TLS: &str = "telnet_tls";
+pub(super) const TLS_CA_FILE: &str = "tls_ca_file";
+pub(super) const PROXY: &str = "proxy";
+pub(super) const PROXY_LOGIN: &str = "proxy_login";
+pub(super) const PROXY_COMMAND: &str = "proxy_command";
 pub(super) const PLATFORM: &str = "platform";
 pub(super) const SERIAL: &str = "serial";
 pub(super) const WEB_LINKS: &str = "web_links";
@@ -139,6 +153,11 @@ impl<'de> Deserialize<'de> for Interval {
 pub const MAX_BACKUP_KEEP_VERSIONS: u32 = 100_000;
 pub const MAX_BACKUP_KEEP_DAYS: u32 = 36_500;
 
+/// The most days session logs can be kept, and the largest size, in MiB,
+/// a session log file can be given before a new one starts (#152).
+pub const MAX_LOG_KEEP_DAYS: u32 = 36_500;
+pub const MAX_LOG_MAX_SIZE_MIB: u32 = 10_240;
+
 /// The settings one host file or folder settings file sets itself. `None`
 /// (or an empty list) means it does not set it, so it inherits.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +175,14 @@ pub struct Settings {
     /// Forward the SSH agent to the host (off unless set): see
     /// [`crate::session::SshTarget::agent_forwarding`].
     pub agent_forwarding: Option<bool>,
+    /// Whether a telnet or serial session answers the device's own login
+    /// questions from the credential profile (off unless set, #131): see
+    /// `crate::session::LoginAnswers`.
+    pub answer_login: Option<bool>,
+    /// Whether a telnet or serial session whose login it answered goes on
+    /// to enter privileged mode with the profile's enable secret (off
+    /// unless set, #131).
+    pub enter_enable: Option<bool>,
     /// How long, in seconds, opening a session may wait on the device (1
     /// to [`MAX_CONNECT_TIMEOUT_SECONDS`]).
     pub connect_timeout: Option<u32>,
@@ -187,6 +214,21 @@ pub struct Settings {
     /// Whether a session log starts with who, where and when, and ends
     /// with when and why (#150); on unless set.
     pub log_header: Option<bool>,
+    /// Whether a session log starts a new file at midnight (#152); on
+    /// unless set.
+    pub log_rotate_daily: Option<bool>,
+    /// The size, in MiB, at which a session log starts a new file (#152);
+    /// 0 never does; 100 unless set.
+    pub log_max_size: Option<u32>,
+    /// How many days a session log's files are kept (#152); 0, or nothing,
+    /// keeps them all.
+    pub log_keep_days: Option<u32>,
+    /// Whether a session also writes what the device sent, byte for byte,
+    /// to a raw log beside the text log (#152); off unless set.
+    pub log_raw: Option<bool>,
+    /// Whether a session log gets a line for each snippet steps run and
+    /// confirmed paste in the session (#153); on unless set.
+    pub log_actions: Option<bool>,
     /// Whether every SSH session to the host saves its configuration in
     /// the config history once connected (see [`crate::job::LoginBackup`]).
     pub backup_on_login: Option<bool>,
@@ -212,6 +254,31 @@ pub struct Settings {
     pub backspace: Option<BackspaceKey>,
     /// What the Delete key sends (#100).
     pub delete_key: Option<DeleteKey>,
+    /// What Enter sends over telnet and raw TCP (#133); unset, `crlf` for
+    /// telnet and `cr` for raw.
+    pub enter_sends: Option<EnterSends>,
+    /// Whether telnet and raw sessions echo typed input themselves (#133).
+    pub local_echo: Option<LocalEcho>,
+    /// Whether telnet runs over TLS (#133); off unless set. Its default
+    /// port is then 992.
+    pub telnet_tls: Option<bool>,
+    /// A file of the certificate authorities a telnet session over TLS
+    /// checks the device's certificate against, instead of the system's
+    /// (#133): a path, relative to the workspace folder unless absolute.
+    pub tls_ca_file: Option<String>,
+    /// The SOCKS5 or HTTP proxy this computer reaches the host (or its
+    /// first jump host) through, as written: `socks5://host:port`,
+    /// `http://host:port`, or `off` to connect directly whatever a folder
+    /// says (#127; checked by [`crate::session::ProxySetting::parse`]).
+    pub proxy: Option<String>,
+    /// The name of the secret holding the proxy's login
+    /// (`username:password`); never the login itself (#127).
+    pub proxy_login: Option<String>,
+    /// A local program that carries the connection to the host (or its
+    /// first jump host) on its standard input and output, as written
+    /// (#127; checked by [`crate::session::ProxyCommandSpec::parse`]).
+    /// Never set in the same file as `proxy`; the nearer of the two counts.
+    pub proxy_command: Option<String>,
     /// The kind of device (`eos`, `srlinux`, ...), as written; any text.
     pub platform: Option<String>,
     /// Links set here, in file order; names are unique.
@@ -266,9 +333,9 @@ impl WebLink {
 }
 
 /// A named port forward, as written in a settings file (see
-/// [`PortForward::parse`]): `L [address:]port:host:port` or
-/// `D [address:]port`, or [`FORWARD_OFF`] to drop a forward of that name
-/// set further up.
+/// [`PortForward::parse`]): `L [address:]port:host:port`,
+/// `D [address:]port` or `R [address:]port:[host:]port` (#126), or
+/// [`FORWARD_OFF`] to drop a forward of that name set further up.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForwardSetting {
     pub name: String,
@@ -291,14 +358,16 @@ impl ForwardSetting {
         self.forward.trim().eq_ignore_ascii_case(FORWARD_OFF)
     }
 
-    /// The forward it sets; `None` when it is off. A forward from the
-    /// workspace listens on a loopback address only (127.0.0.1, `localhost`,
-    /// ::1 or none): a shared workspace must not open this computer's ports
-    /// to the network (#21 review); any other address is refused.
+    /// The forward it sets; `None` when it is off. A local or dynamic
+    /// forward from the workspace listens on a loopback address only
+    /// (127.0.0.1, `localhost`, ::1 or none): a shared workspace must not
+    /// open this computer's ports to the network (#21 review); any other
+    /// address is refused. A remote one listens on the device, on whatever
+    /// address it names: the user sees it before it is opened (#126).
     pub fn port_forward(&self) -> Option<Result<PortForward, String>> {
         (!self.is_off()).then(|| {
             let forward = PortForward::parse(&self.name, &self.forward)?;
-            if !forward.bind.is_loopback() {
+            if !forward.is_remote() && !forward.bind.is_loopback() {
                 return Err(format!(
                     "`{}` would listen on {}, reachable from the network; a forward \
                      in the workspace listens on 127.0.0.1 or ::1 only, so leave the \
@@ -375,6 +444,7 @@ choice!(
     Protocol {
         Ssh = "ssh",
         Telnet = "telnet",
+        Raw = "raw",
         Serial = "serial",
     }
 );
@@ -483,6 +553,44 @@ impl Default for DeleteKey {
     }
 }
 
+choice!(
+    /// What Enter sends over telnet and raw TCP (#133): CR LF, the telnet
+    /// end of line and what the session always sent, or a bare CR (what
+    /// most raw console ports want).
+    EnterSends {
+        Crlf = "crlf",
+        Cr = "cr",
+    }
+);
+
+// The `choice!` macro defines the enum, so the default is written out.
+#[allow(clippy::derivable_impls)]
+impl Default for EnterSends {
+    fn default() -> Self {
+        Self::Crlf
+    }
+}
+
+choice!(
+    /// Whether telnet and raw sessions echo typed input on the terminal
+    /// themselves (#133): `auto` while the device has not offered to echo
+    /// (telnet's rule; a raw port does not negotiate and its device
+    /// echoes, so raw does not echo), `on` always, `off` never.
+    LocalEcho {
+        Auto = "auto",
+        On = "on",
+        Off = "off",
+    }
+);
+
+// The `choice!` macro defines the enum, so the default is written out.
+#[allow(clippy::derivable_impls)]
+impl Default for LocalEcho {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
 choice!(Parity {
     None = "none",
     Odd = "odd",
@@ -527,6 +635,10 @@ pub struct EffectiveSettings {
     pub jump_host: Option<Effective<String>>,
     pub legacy_crypto: Effective<bool>,
     pub agent_forwarding: Effective<bool>,
+    /// Off by default (#131).
+    pub answer_login: Effective<bool>,
+    /// Off by default (#131).
+    pub enter_enable: Effective<bool>,
     /// In seconds.
     pub connect_timeout: Effective<u32>,
     /// `None`: one per connect timeout.
@@ -548,6 +660,15 @@ pub struct EffectiveSettings {
     pub log_time_zone: Effective<LogTimeZone>,
     /// On by default.
     pub log_header: Effective<bool>,
+    /// On by default.
+    pub log_rotate_daily: Effective<bool>,
+    /// In MiB; 100 by default, 0 for no limit.
+    pub log_max_size: Effective<u32>,
+    /// 0 (keep every file) by default.
+    pub log_keep_days: Effective<u32>,
+    /// Off by default.
+    pub log_raw: Effective<bool>,
+    pub log_actions: Effective<bool>,
     /// Off by default.
     pub backup_on_login: Effective<bool>,
     /// 0 (keep every version) by default.
@@ -567,6 +688,21 @@ pub struct EffectiveSettings {
     pub backspace: Effective<BackspaceKey>,
     /// The `ESC [ 3 ~` sequence by default.
     pub delete_key: Effective<DeleteKey>,
+    /// CR LF by default.
+    pub enter_sends: Effective<EnterSends>,
+    /// `auto` by default.
+    pub local_echo: Effective<LocalEcho>,
+    /// Off by default.
+    pub telnet_tls: Effective<bool>,
+    /// `None`: the system's certificate authorities.
+    pub tls_ca_file: Option<Effective<String>>,
+    /// `None`: connected directly (as `off`).
+    pub proxy: Option<Effective<String>>,
+    /// `None`: the proxy is sent no login.
+    pub proxy_login: Option<Effective<String>>,
+    /// `None`: no proxy command; also when a nearer `proxy` is set (and
+    /// then `proxy` is `None` when a nearer `proxy_command` is).
+    pub proxy_command: Option<Effective<String>>,
     pub platform: Option<Effective<String>>,
     /// Merged by name: the order a name first appears, from the root down.
     pub web_links: Vec<Effective<WebLink>>,
@@ -675,6 +811,8 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         jump_host: nearest(levels, |s| s.jump_host.clone()),
         legacy_crypto: or_default(nearest(levels, |s| s.legacy_crypto), false),
         agent_forwarding: or_default(nearest(levels, |s| s.agent_forwarding), false),
+        answer_login: or_default(nearest(levels, |s| s.answer_login), false),
+        enter_enable: or_default(nearest(levels, |s| s.enter_enable), false),
         connect_timeout: or_default(
             nearest(levels, |s| s.connect_timeout),
             DEFAULT_CONNECT_TIMEOUT_SECONDS,
@@ -692,6 +830,14 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         log_timestamps: or_default(nearest(levels, |s| s.log_timestamps), false),
         log_time_zone: or_default(nearest(levels, |s| s.log_time_zone), LogTimeZone::default()),
         log_header: or_default(nearest(levels, |s| s.log_header), true),
+        log_rotate_daily: or_default(nearest(levels, |s| s.log_rotate_daily), true),
+        log_max_size: or_default(
+            nearest(levels, |s| s.log_max_size),
+            crate::logging::DEFAULT_LOG_MAX_SIZE_MIB,
+        ),
+        log_keep_days: or_default(nearest(levels, |s| s.log_keep_days), 0),
+        log_raw: or_default(nearest(levels, |s| s.log_raw), false),
+        log_actions: or_default(nearest(levels, |s| s.log_actions), true),
         backup_on_login: or_default(nearest(levels, |s| s.backup_on_login), false),
         backup_keep_versions: or_default(nearest(levels, |s| s.backup_keep_versions), 0),
         backup_keep_days: or_default(nearest(levels, |s| s.backup_keep_days), 0),
@@ -705,6 +851,36 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         encoding: or_default(nearest(levels, |s| s.encoding), Encoding::default()),
         backspace: or_default(nearest(levels, |s| s.backspace), BackspaceKey::default()),
         delete_key: or_default(nearest(levels, |s| s.delete_key), DeleteKey::default()),
+        enter_sends: or_default(nearest(levels, |s| s.enter_sends), EnterSends::default()),
+        local_echo: or_default(nearest(levels, |s| s.local_echo), LocalEcho::default()),
+        telnet_tls: or_default(nearest(levels, |s| s.telnet_tls), false),
+        tls_ca_file: nearest(levels, |s| s.tls_ca_file.clone()),
+        // The nearer of `proxy` and `proxy_command` counts (#127).
+        proxy: nearest(levels, |s| {
+            s.proxy
+                .clone()
+                .map(Some)
+                .or_else(|| s.proxy_command.as_ref().map(|_| None))
+        })
+        .and_then(|found| {
+            found.value.map(|value| Effective {
+                value,
+                origin: found.origin,
+            })
+        }),
+        proxy_login: nearest(levels, |s| s.proxy_login.clone()),
+        proxy_command: nearest(levels, |s| {
+            s.proxy_command
+                .clone()
+                .map(Some)
+                .or_else(|| s.proxy.as_ref().map(|_| None))
+        })
+        .and_then(|found| {
+            found.value.map(|value| Effective {
+                value,
+                origin: found.origin,
+            })
+        }),
         platform: nearest(levels, |s| s.platform.clone()),
         web_links,
         forwards,
@@ -733,6 +909,11 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
         Some(Value::Mapping(serial)) => serial_from_mapping(serial)?,
         Some(_) => return Err(format!("`{SERIAL}` must map serial parameters to values")),
     };
+    let proxy = read_proxy(document)?;
+    let proxy_command = read_proxy_command(document)?;
+    if proxy.is_some() && proxy_command.is_some() {
+        return Err(both_proxies());
+    }
     Ok(Settings {
         protocol: read_choice(document, PROTOCOL, Protocol::parse, Protocol::expected)?,
         port: read_port(document)?,
@@ -740,6 +921,8 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
         jump_host: optional_text(document, JUMP_HOST)?,
         legacy_crypto: read_flag(document, LEGACY_CRYPTO)?,
         agent_forwarding: read_flag(document, AGENT_FORWARDING)?,
+        answer_login: read_flag(document, ANSWER_LOGIN)?,
+        enter_enable: read_flag(document, ENTER_ENABLE)?,
         connect_timeout: read_connect_timeout(document)?,
         keepalive: read_interval(document, KEEPALIVE)?,
         keepalive_max: read_keepalive_max(document)?,
@@ -756,6 +939,11 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
             LogTimeZone::expected,
         )?,
         log_header: read_flag(document, LOG_HEADER)?,
+        log_rotate_daily: read_flag(document, LOG_ROTATE_DAILY)?,
+        log_max_size: read_log_max_size(document)?,
+        log_keep_days: read_keep(document, LOG_KEEP_DAYS, MAX_LOG_KEEP_DAYS, "days")?,
+        log_raw: read_flag(document, LOG_RAW)?,
+        log_actions: read_flag(document, LOG_ACTIONS)?,
         backup_on_login: read_flag(document, BACKUP_ON_LOGIN)?,
         backup_keep_versions: read_keep(
             document,
@@ -786,13 +974,72 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
             BackspaceKey::expected,
         )?,
         delete_key: read_choice(document, DELETE_KEY, DeleteKey::parse, DeleteKey::expected)?,
+        enter_sends: read_choice(
+            document,
+            ENTER_SENDS,
+            EnterSends::parse,
+            EnterSends::expected,
+        )?,
+        local_echo: read_choice(document, LOCAL_ECHO, LocalEcho::parse, LocalEcho::expected)?,
         // Read as host files always did: a number is its text, blank unset.
+        telnet_tls: read_flag(document, TELNET_TLS)?,
+        tls_ca_file: detail_text(document, TLS_CA_FILE)?,
+        proxy,
+        proxy_login: read_proxy_login(document)?,
+        proxy_command,
         platform: detail_text(document, PLATFORM)?,
         web_links: read_web_links(document)?,
         forwards: read_forwards(document)?,
         buttons: read_buttons(document)?,
         serial,
     })
+}
+
+/// A `proxy` setting (#127), checked; `off` (or `false`, as some YAML
+/// readers turn an unquoted off) kept as `off`.
+fn read_proxy(document: &Mapping) -> Result<Option<String>, String> {
+    let text = match document.get(PROXY) {
+        Some(Value::Bool(false)) => Some("off".to_owned()),
+        _ => detail_text(document, PROXY)?,
+    };
+    text.map(|text| checked_proxy(&text).map_err(|problem| format!("`{PROXY}`: {problem}")))
+        .transpose()
+}
+
+/// A proxy setting as it is kept: `off`, or the proxy as written (its
+/// scheme in lower case); else why it cannot be one.
+fn checked_proxy(text: &str) -> Result<String, String> {
+    Ok(match crate::session::ProxySetting::parse(text)? {
+        crate::session::ProxySetting::Off => "off".to_owned(),
+        crate::session::ProxySetting::Through(address) => address.to_string(),
+    })
+}
+
+/// A `proxy_command` setting (#127), checked, kept as written (trimmed).
+fn read_proxy_command(document: &Mapping) -> Result<Option<String>, String> {
+    let text = detail_text(document, PROXY_COMMAND)?;
+    if let Some(text) = &text {
+        crate::session::ProxyCommandSpec::parse(text)
+            .map_err(|problem| format!("`{PROXY_COMMAND}`: {problem}"))?;
+    }
+    Ok(text.map(|text| text.trim().to_owned()))
+}
+
+/// Why `proxy` and `proxy_command` are not set together.
+fn both_proxies() -> String {
+    format!(
+        "`{PROXY}` and `{PROXY_COMMAND}` are not set together: the first hop goes through one or the other"
+    )
+}
+
+/// A `proxy_login` setting (#127): the name of a secret.
+fn read_proxy_login(document: &Mapping) -> Result<Option<String>, String> {
+    let name = optional_text(document, PROXY_LOGIN)?;
+    if let Some(name) = &name {
+        crate::credentials::validate_secret_name(name)
+            .map_err(|problem| format!("`{PROXY_LOGIN}` names no secret: {problem}"))?;
+    }
+    Ok(name)
 }
 
 pub(super) fn read_port(document: &Mapping) -> Result<Option<u16>, String> {
@@ -891,6 +1138,23 @@ fn read_keep(document: &Mapping, key: &str, max: u32, unit: &str) -> Result<Opti
             .as_u64()
             .filter(|count| *count <= u64::from(max))
             .map(|count| Some(count as u32))
+            .ok_or_else(error),
+        Some(_) => Err(error()),
+    }
+}
+
+fn log_max_size_error(what: &str) -> String {
+    format!("{what} must be a number of MiB from 0 (no limit) to {MAX_LOG_MAX_SIZE_MIB}")
+}
+
+fn read_log_max_size(document: &Mapping) -> Result<Option<u32>, String> {
+    let error = || log_max_size_error(&format!("`{LOG_MAX_SIZE}`"));
+    match document.get(LOG_MAX_SIZE) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .filter(|mib| *mib <= u64::from(MAX_LOG_MAX_SIZE_MIB))
+            .map(|mib| Some(mib as u32))
             .ok_or_else(error),
         Some(_) => Err(error()),
     }
@@ -1154,10 +1418,42 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
             "days",
             "the number of days to keep backup versions",
         ),
+        (
+            edit.log_keep_days,
+            MAX_LOG_KEEP_DAYS,
+            "days",
+            "the number of days to keep session logs",
+        ),
     ] {
         if value.is_some_and(|count| count > max) {
             return Err(EditError::Invalid(keep_error(what, max, unit)));
         }
+    }
+    if edit
+        .log_max_size
+        .is_some_and(|mib| mib > MAX_LOG_MAX_SIZE_MIB)
+    {
+        return Err(EditError::Invalid(log_max_size_error(
+            "the size at which a session log starts a new file",
+        )));
+    }
+    let proxy = normalize(edit.proxy.as_deref())
+        .map(|text| checked_proxy(&text))
+        .transpose()
+        .map_err(|problem| EditError::Invalid(format!("the proxy: {problem}")))?;
+    let proxy_login = normalize(edit.proxy_login.as_deref());
+    if let Some(name) = &proxy_login {
+        crate::credentials::validate_secret_name(name).map_err(|problem| {
+            EditError::Invalid(format!("the proxy login names no secret: {problem}"))
+        })?;
+    }
+    let proxy_command = normalize(edit.proxy_command.as_deref());
+    if let Some(text) = &proxy_command {
+        crate::session::ProxyCommandSpec::parse(text)
+            .map_err(|problem| EditError::Invalid(format!("the proxy command: {problem}")))?;
+    }
+    if proxy.is_some() && proxy_command.is_some() {
+        return Err(EditError::Invalid(both_proxies()));
     }
     let serial = &edit.serial;
     if serial.baud_rate == Some(0) {
@@ -1229,6 +1525,10 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
         credential_profile: normalize(edit.credential_profile.as_deref()),
         jump_host: normalize(edit.jump_host.as_deref()),
         platform: normalize(edit.platform.as_deref()),
+        tls_ca_file: normalize(edit.tls_ca_file.as_deref()),
+        proxy,
+        proxy_login,
+        proxy_command,
         anti_idle_send: edit.anti_idle_send.clone().filter(|text| !text.is_empty()),
         web_links,
         forwards,
@@ -1311,6 +1611,10 @@ pub(super) fn apply_settings(
         ),
         (JUMP_HOST, &current.jump_host, &edit.jump_host),
         (PLATFORM, &current.platform, &edit.platform),
+        (TLS_CA_FILE, &current.tls_ca_file, &edit.tls_ca_file),
+        (PROXY, &current.proxy, &edit.proxy),
+        (PROXY_LOGIN, &current.proxy_login, &edit.proxy_login),
+        (PROXY_COMMAND, &current.proxy_command, &edit.proxy_command),
     ] {
         update(
             key,
@@ -1320,16 +1624,26 @@ pub(super) fn apply_settings(
     }
     for (key, old, new) in [
         (LEGACY_CRYPTO, current.legacy_crypto, edit.legacy_crypto),
+        (TELNET_TLS, current.telnet_tls, edit.telnet_tls),
         (
             AGENT_FORWARDING,
             current.agent_forwarding,
             edit.agent_forwarding,
         ),
+        (ANSWER_LOGIN, current.answer_login, edit.answer_login),
+        (ENTER_ENABLE, current.enter_enable, edit.enter_enable),
         (LOGGING, current.logging, edit.logging),
         (VERIFY_UPLOADS, current.verify_uploads, edit.verify_uploads),
         (AUTO_RECONNECT, current.auto_reconnect, edit.auto_reconnect),
         (LOG_TIMESTAMPS, current.log_timestamps, edit.log_timestamps),
         (LOG_HEADER, current.log_header, edit.log_header),
+        (LOG_ACTIONS, current.log_actions, edit.log_actions),
+        (
+            LOG_ROTATE_DAILY,
+            current.log_rotate_daily,
+            edit.log_rotate_daily,
+        ),
+        (LOG_RAW, current.log_raw, edit.log_raw),
         (
             BACKUP_ON_LOGIN,
             current.backup_on_login,
@@ -1347,6 +1661,16 @@ pub(super) fn apply_settings(
         BACKUP_KEEP_DAYS,
         current.backup_keep_days.map(Value::from),
         edit.backup_keep_days.map(Value::from),
+    );
+    update(
+        LOG_MAX_SIZE,
+        current.log_max_size.map(Value::from),
+        edit.log_max_size.map(Value::from),
+    );
+    update(
+        LOG_KEEP_DAYS,
+        current.log_keep_days.map(Value::from),
+        edit.log_keep_days.map(Value::from),
     );
     update(
         ENVIRONMENT,
@@ -1372,6 +1696,16 @@ pub(super) fn apply_settings(
         DELETE_KEY,
         text(current.delete_key.map(DeleteKey::as_str)),
         text(edit.delete_key.map(DeleteKey::as_str)),
+    );
+    update(
+        ENTER_SENDS,
+        text(current.enter_sends.map(EnterSends::as_str)),
+        text(edit.enter_sends.map(EnterSends::as_str)),
+    );
+    update(
+        LOCAL_ECHO,
+        text(current.local_echo.map(LocalEcho::as_str)),
+        text(edit.local_echo.map(LocalEcho::as_str)),
     );
     update(
         TERMINAL_TYPE,

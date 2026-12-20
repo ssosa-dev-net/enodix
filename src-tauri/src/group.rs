@@ -29,7 +29,7 @@
 use std::sync::atomic::Ordering;
 
 use enodix_core::layout::{GroupOverview, Link, MemberState, TabId, WindowId};
-use enodix_core::paste::{PasteSafety, PasteToken};
+use enodix_core::paste::{PasteGate, PasteSafety, PasteToken};
 use enodix_core::session::{
     SessionId, SessionManager, SessionRecords, SessionRelays, SessionState, GROUP_LINE_PAUSE,
 };
@@ -160,6 +160,10 @@ pub(super) struct GroupPasteLines {
     line_delay_ms: u32,
     /// The plan's token, which the member's lines go out with (#116).
     token: PasteToken,
+    /// The plan is a mapped key's (#374): the lines go out without the
+    /// bracketed-paste markers. The core's word, not the pasting window's.
+    #[serde(default)]
+    mapped_key: bool,
 }
 
 /// One member's part of a group paste, as the pasting window planned it.
@@ -177,15 +181,18 @@ pub(super) struct MemberLines {
 /// pastes them through that member's terminal. Refused whole, nothing
 /// sent, if the tab is no longer a member or the group changed since.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn group_paste_send(
     app: AppHandle,
     window: WebviewWindow,
     tabs: State<'_, Tabs>,
+    gate: State<'_, PasteGate>,
     tab: TabId,
     revision: u64,
     members: Vec<MemberLines>,
     token: PasteToken,
 ) -> Result<(), String> {
+    let mapped_key = gate.is_mapped_key(&token);
     let window = calling_window(&window)?;
     let sessions: Vec<SessionId> = members
         .iter()
@@ -205,6 +212,7 @@ pub(super) fn group_paste_send(
                 lines: member.lines,
                 line_delay_ms: member.line_delay_ms,
                 token: token.clone(),
+                mapped_key,
             },
         )
         .map_err(|error| error.to_string())?;

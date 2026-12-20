@@ -3,6 +3,8 @@
 // shell, which forwards to the core.
 
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { AddressChange, AddressChanges } from "./credentials";
 import type { GitOutcome } from "./jobs";
 import type { TabId } from "./layout";
 import type { InputOrigin } from "./terminalInput";
@@ -76,7 +78,7 @@ export function serialPorts(): Promise<SerialPortInfo[]> {
 }
 
 /** A shell on this computer is the one session that is not a device. */
-export type Transport = "ssh" | "telnet" | "serial" | "local";
+export type Transport = "ssh" | "telnet" | "raw" | "serial" | "local";
 
 /** A shell this computer can open as a local session. */
 export interface LocalShell {
@@ -107,6 +109,8 @@ export type ConnectTarget =
     }
   /** A host of the open workspace by telnet, whatever its protocol. */
   | { kind: "telnet"; id: string }
+  /** A host of the open workspace over raw TCP, whatever its protocol. */
+  | { kind: "raw"; id: string }
   /** A host of the open workspace on its serial console. */
   | { kind: "serial"; id: string }
   /** Any serial port, without an inventory host. */
@@ -125,7 +129,14 @@ export interface TerminalSize {
 }
 
 export type SessionState =
-  | { state: "connecting" }
+  | {
+      state: "connecting";
+      /** Left out of a change of state. Otherwise what it now waits for,
+       * in plain words (#413: the system ssh tab asking its client which
+       * algorithms it supports), or null once that wait is over: the
+       * state itself is not new then. */
+      waiting?: string | null;
+    }
   | {
       state: "connected";
       /** Whether this connection forwards the SSH agent (settled before it
@@ -203,6 +214,23 @@ export interface LoginPrompt {
    * are then the passphrase and what to keep of it (`""`, `"session"` or
    * `"profile"`). */
   passphrase?: PassphraseAsk | null;
+  /** Who wrote these questions, when a server did (#345): `name`,
+   * `instructions` and the question texts are then its words, shown quoted
+   * under a line the app writes. `null` only for the app's own questions;
+   * a prompt that does not say is shown as a server's. */
+  device?: AskingDevice | null;
+  /** Where the answers go when they leave this computer (#345): the
+   * server, for its own questions and the login the app asks for it;
+   * `null` for a key's passphrase. */
+  sentTo?: AskingDevice | null;
+}
+
+/** The server that wrote a login question, as the app names it (#345). */
+export interface AskingDevice {
+  /** The host connected to, as the target names it. */
+  host: string;
+  /** The jump host's name, when a jump host on the way asks. */
+  jumpHost?: string | null;
 }
 
 /** An encrypted private key's passphrase being asked for. */
@@ -238,6 +266,68 @@ export interface HostKeyQuestion {
   /** Why the host certificate the server presented was not accepted, if
    * it presented one: the question is then about the key inside it. */
   certificate: string | null;
+  /** The host was at another address when its stored profile last logged
+   * in on this computer (#93): "r1 was 10.0.0.1 and is now 203.0.113.9". */
+  moved?: string | null;
+  /** The host is trusted only through certificate authorities, and the
+   * device presented a plain key, or a certificate none of them vouches
+   * for (the system ssh tab, #129). */
+  unvouched?: boolean;
+  /** Why the key cannot be remembered for this host name, if it cannot:
+   * only "Trust once" is offered (#129). */
+  cannotRemember?: string | null;
+  /** The question is about a telnet session's TLS certificate (#133), not
+   * an SSH host key: why no trusted authority vouches for it. The key is
+   * then the certificate and its SHA-256 fingerprint. */
+  tls?: string | null;
+  /** The question is about the CA file a workspace names for telnet over
+   * TLS (#133), before it is used: its path and the authorities in it. The
+   * key is then the file and the SHA-256 of its contents; "trustAndRemember"
+   * approves it with these contents. */
+  caFile?: CaFileQuestion | null;
+  /** The question is about the proxy command a host's settings name
+   * (#127), before it runs: the program and its arguments. The key is then
+   * the program; "trustOnce" runs it for this tab, "trustAndRemember"
+   * approves it on this computer, "cancel" runs nothing for this tab. */
+  proxyCommand?: ProxyCommandQuestion | null;
+  /** The question is about the anti-idle text a host's settings name
+   * (#340), before a session first types it. The key is then the text and
+   * its SHA-256; "trustAndRemember" approves it on this computer,
+   * "trustOnce" sends it in this tab, "cancel" connects without it. */
+  antiIdle?: AntiIdleQuestion | null;
+}
+
+/** An anti-idle text, as the user is asked about it before it is typed. */
+export interface AntiIdleQuestion {
+  /** The text, control characters written out (`\r`, `\n`, ...). */
+  shown: string;
+  /** Its length in bytes. */
+  bytes: number;
+  /** How often it would be typed, in seconds. */
+  everySecs: number;
+  /** The host is production. */
+  production: boolean;
+}
+
+/** A proxy command, as the user is asked about it before it first runs. */
+export interface ProxyCommandQuestion {
+  /** The setting as written. */
+  command: string;
+  /** The program that would run: its full path. */
+  program: string;
+  /** `SHA256:` and the hash of the program's bytes (an approval covers
+   * them with the path). */
+  sha256: string;
+  /** Its arguments as written (what an approval covers). */
+  args: string[];
+  /** Its arguments as they would run now (`%h`, `%p`, `%r` replaced). */
+  argv: string[];
+}
+
+/** A workspace's CA file for telnet over TLS, as the user is asked about it. */
+export interface CaFileQuestion {
+  path: string;
+  authorities: { subject: string; fingerprint: string }[];
 }
 
 export type HostKeyDecision = "trustAndRemember" | "trustOnce" | "cancel";
@@ -247,6 +337,8 @@ export type HostKeyDecision = "trustAndRemember" | "trustOnce" | "cancel";
  * user has not approved it for: nothing reaches the device until answered.
  */
 export interface AgentForwardingQuestion {
+  /** Which question this is: the answer names it (#350). */
+  id: number;
   /** The host's name in the workspace. */
   name: string;
   /** The address and port connected to. */
@@ -261,6 +353,45 @@ export interface AgentForwardingQuestion {
  */
 export type AgentForwardingDecision =
   "withoutForwarding" | "forwardThisSession" | "alwaysForward";
+
+/**
+ * A remote port forward (`R`, #126) of a workspace host that the user has not
+ * approved: the device would listen and reach a service on this computer's
+ * side. Nothing reaches the device until answered.
+ */
+export interface RemoteForwardQuestion {
+  /** Which question this is: the answer names it, and `spec` (#350). */
+  id: number;
+  /** The host's name in the workspace. */
+  name: string;
+  /** The address and port connected to. */
+  host: string;
+  port: number;
+  /** The forward's name in the workspace, and as written. */
+  forward: string;
+  spec: string;
+  /** Where the device listens (`*`: every address; port 0: one it picks). */
+  listenAddress: string;
+  listenPort: number;
+  /** Whether the device listens on its loopback address only. */
+  listenLoopback: boolean;
+  /** The service the device reaches through this computer: its host as
+   * written, the addresses it resolved to (the only ones connected to), and
+   * its port. */
+  toHost: string;
+  toAddresses: string[];
+  toPort: number;
+  /** Whether every one of those addresses is this computer itself. */
+  toLoopback: boolean;
+}
+
+/**
+ * The answer: connect without it (the default, and what closing the question
+ * means), open it for this tab until it is closed, or always open it for this
+ * host (kept on this computer).
+ */
+export type RemoteForwardDecision =
+  "doNotOpen" | "openThisSession" | "alwaysOpen";
 
 /** A new id for one paste: every line of it carries the id, so the core can
  * refuse the rest of a paste whose first line stopped a snippet's steps. */
@@ -284,14 +415,16 @@ export interface Session {
    * typed, the shell sends it to every member of the multi-send group if
    * this session's tab is in it; a group paste's line only to this session
    * and only while its tab is a member; anything else to this session
-   * only.
+   * only. Resolves once the shell has answered it (#353): a pasted line
+   * once the connection took it (handed on), or at once when its paste is
+   * stopped or the session is being closed (it is on its way).
    */
   input(
     data: Uint8Array,
     origin: SessionInputOrigin,
     paste?: number,
     token?: string,
-  ): void;
+  ): Promise<LineAnswer>;
   /** Input for this session alone (the terminal's replies, mouse reports). */
   write(data: Uint8Array): void;
   /** Sends a break on the line (serial sessions only). */
@@ -302,17 +435,27 @@ export interface Session {
   /** Decides the host-key question `question` (its `id`); dropped if
    * another question waits by then. */
   decideHostKey(question: number, decision: HostKeyDecision): void;
-  /** Answers `onAgentForwarding`'s question. */
-  decideAgentForwarding(decision: AgentForwardingDecision): void;
+  /** Answers `onAgentForwarding`'s question `question` (its `id`);
+   * dropped if another question waits by then (#350). */
+  decideAgentForwarding(
+    question: number,
+    decision: AgentForwardingDecision,
+  ): void;
+  /** Answers `onRemoteForward`'s question as it was shown (its `id` and
+   * `spec`); dropped if another question waits by then (#350). */
+  decideRemoteForward(
+    question: Pick<RemoteForwardQuestion, "id" | "spec">,
+    decision: RemoteForwardDecision,
+  ): void;
   /** Answers the backup on login's question (`asking`). */
   decideLoginBackup(decision: LoginBackupDecision): void;
   resize(size: TerminalSize): void;
   /**
    * Closes the session once the input queued before it has gone. A paste
    * to a device that takes input slowly, or not at all, does not hold it
-   * back (#98): resolves to how many pasted lines were not sent.
+   * back (#98): its line waiting is answered as not sent.
    */
-  close(): Promise<number>;
+  close(): Promise<void>;
   /**
    * Opens the session again once it has closed. A session to a workspace
    * host connects as the host's settings and credential profile are now
@@ -322,7 +465,14 @@ export interface Session {
    * with a `ReconnectFailure` when the host is gone or can no longer be
    * reached that way, or the session is still open.
    */
-  reconnect(size: TerminalSize): Promise<string | null>;
+  /** `automatic`: the automatic reconnect, which follows no change of
+   * the host's address (#93). `confirmed`: the address changes the user
+   * just said yes to (a `ReconnectFailure`'s `confirm`). */
+  reconnect(
+    size: TerminalSize,
+    automatic?: boolean,
+    confirmed?: AddressChange[],
+  ): Promise<string | null>;
   /** Forgets the session (closing it if open), when its terminal goes. */
   discard(): void;
   /**
@@ -359,6 +509,36 @@ export interface Reported {
   /** Why its log could not be written. */
   logFailure: string | null;
   backup: LoginBackupOutcome | null;
+  /** The login questions it answered from the credential profile (#131). */
+  loginAnswered: LoginAnswered | null;
+}
+
+/**
+ * A telnet or serial session answered its device's login questions from
+ * the host's credential profile (#131): which ones, never the secret.
+ */
+export interface LoginAnswered {
+  /** The profile the answers came from. */
+  profile: string;
+  username: boolean;
+  password: boolean;
+  /** The enable password question was answered with the profile's enable
+   * secret, after the privilege command the session sent. */
+  enable: boolean;
+}
+
+/** Calls `handler` each time the session `id` answers a login question
+ * of its device from the credential profile (#131). */
+export function followLoginAnswers(
+  id: number,
+  handler: (answered: LoginAnswered) => void,
+): Promise<UnlistenFn> {
+  return listen<{ id: number; answered: LoginAnswered }>(
+    "session-login-answered",
+    (event) => {
+      if (event.payload.id === id) handler(event.payload.answered);
+    },
+  );
 }
 
 /**
@@ -371,6 +551,9 @@ export interface SessionRecord {
   title: string;
   address: string | null;
   jumpHost: string | null;
+  /** The proxy its first hop goes through (#127), as its setting writes
+   * it; null: none. */
+  proxy?: string | null;
   host: string | null;
   workspace: string | null;
   safety: PasteSafety;
@@ -379,6 +562,9 @@ export interface SessionRecord {
    * outdated algorithms rather than an SSH session of the app; null
    * otherwise. */
   insecure: string | null;
+  /** The host's `local_echo` is on for a telnet or raw session (#357): the
+   * session itself shows what is typed. */
+  localEcho?: boolean;
 }
 
 /** Why a reconnect did not start (`Session.reconnect` rejects with it):
@@ -386,18 +572,30 @@ export interface SessionRecord {
 export interface ReconnectFailure {
   reason: string;
   advice: string | null;
+  /** A stored password would go to a new address (#93): asked first. */
+  confirm?: AddressChanges | null;
+  /** The login is stored and the vault is locked (#96): the master
+   * password is asked first. */
+  locked?: boolean;
 }
 
 /** A reconnect's failure as the closed state shows it. */
 export function reconnectFailure(error: unknown): {
   reason: string;
   advice: string | null;
+  confirm: AddressChanges | null;
+  locked: boolean;
 } {
   if (typeof error === "object" && error !== null && "reason" in error) {
     const failure = error as ReconnectFailure;
-    return { reason: String(failure.reason), advice: failure.advice ?? null };
+    return {
+      reason: String(failure.reason),
+      advice: failure.advice ?? null,
+      confirm: failure.confirm ?? null,
+      locked: failure.locked ?? false,
+    };
   }
-  return { reason: String(error), advice: null };
+  return { reason: String(error), advice: null, confirm: null, locked: false };
 }
 
 /** What the interface does with a session's events. */
@@ -424,6 +622,12 @@ export interface SessionHandlers {
    * asked before connecting; nothing reaches the device meanwhile.
    */
   onAgentForwarding: (question: AgentForwardingQuestion) => void;
+  /**
+   * Whether to open a remote forward (`Session.decideRemoteForward`), asked
+   * before connecting, once per forward; nothing reaches the device
+   * meanwhile.
+   */
+  onRemoteForward: (question: RemoteForwardQuestion) => void;
   /**
    * What each connection agreed on (jump hosts first), just before the
    * session is connected.
@@ -547,6 +751,9 @@ function channels(handlers: SessionHandlers) {
     onAgentForwarding: new Channel<AgentForwardingQuestion>(
       handlers.onAgentForwarding,
     ),
+    onRemoteForward: new Channel<RemoteForwardQuestion>(
+      handlers.onRemoteForward,
+    ),
     onAlgorithms: new Channel<NegotiatedAlgorithms[]>(handlers.onAlgorithms),
     onLogFailure: new Channel<string>(handlers.onLogFailure),
     onBackup: new Channel<LoginBackupOutcome>(handlers.onBackup),
@@ -574,13 +781,15 @@ function channels(handlers: SessionHandlers) {
 /** The channels alone, as a command takes them. */
 function eventsOf(current: ReturnType<typeof channels>) {
   const { onOutput, onState, onPrompt, onHostKey, onAlgorithms } = current;
-  const { onAgentForwarding, onLogFailure, onBackup } = current;
+  const { onAgentForwarding, onRemoteForward, onLogFailure, onBackup } =
+    current;
   return {
     onOutput,
     onState,
     onPrompt,
     onHostKey,
     onAgentForwarding,
+    onRemoteForward,
     onAlgorithms,
     onLogFailure,
     onBackup,
@@ -629,14 +838,27 @@ const connections = new Map<number, number>();
 /** Pasted lines dropped for a connection that ended, by session id. */
 const droppedPasted = new Map<number, number>();
 
-/**
- * Pasted lines the shell answered as not sent because the session was
- * being closed (#98), by session id: counted from `stopSession` on.
- */
-const notSentPasted = new Map<number, number>();
-
 const isPasted = (args: Record<string, unknown>) =>
   args.origin === "pasted" || args.origin === "group-paste";
+
+/**
+ * How a line of input went, as the shell answers it (#353): sent; not
+ * sent because its paste was stopped or the session is being closed; or
+ * refused by the core, and why.
+ */
+export type LineAnswer =
+  { kind: "sent" } | { kind: "stopped" } | { kind: "refused"; reason: string };
+
+const SENT: LineAnswer = { kind: "sent" };
+
+/** The shell's answer as a `LineAnswer` (anything else: it was sent). */
+function lineAnswer(answer: unknown): LineAnswer {
+  const kind = (answer as { kind?: unknown } | null)?.kind;
+  if (kind === "stopped") return { kind };
+  if (kind === "refused")
+    return { kind, reason: String((answer as { reason?: unknown }).reason) };
+  return SENT;
+}
 
 /**
  * Sends input to the session `id` (`session_input`, `session_write`) one
@@ -645,41 +867,44 @@ const isPasted = (args: Record<string, unknown>) =>
  * out of the order they were made in, and on a device that is `l0i0n0es`
  * for `lines`. The calls of one session keep the order they were made in,
  * whatever their origin, so the multi-send group's members too get a typed
- * line in order.
+ * line in order. Resolves to how the shell answered it (#353); other
+ * input than a pasted line resolves as sent once answered.
  */
 function sendInOrder(
   id: number,
   command: string,
   args: Record<string, unknown>,
-) {
+): Promise<LineAnswer> {
   const connection = connections.get(id) ?? 0;
   const pasted = isPasted(args);
-  const start = () => {
+  const start = (): Promise<LineAnswer> => {
     // Queued for a connection that has ended: never sent to the next.
     if ((connections.get(id) ?? 0) !== connection) return dropped();
-    if (!pasted) return invoke(command, { id, ...args });
-    // The shell answers `false` for a pasted line it did not send because
-    // the session is being closed and the device had no room (#98).
-    return invoke<boolean | null>(command, { id, ...args }).then((sent) => {
-      if (sent === false && notSentPasted.has(id))
-        notSentPasted.set(id, (notSentPasted.get(id) ?? 0) + 1);
-    });
+    if (!pasted) return invoke(command, { id, ...args }).then(() => SENT);
+    return invoke<unknown>(command, { id, ...args }).then(lineAnswer);
   };
-  const dropped = () => {
+  const dropped = (): Promise<LineAnswer> => {
     if (pasted) droppedPasted.set(id, (droppedPasted.get(id) ?? 0) + 1);
-    return Promise.resolve();
+    return Promise.resolve({
+      kind: "refused",
+      reason: "the connection it was for ended",
+    });
   };
   // Nothing in flight: the call goes at once.
   const previous = writing.get(id);
-  const call = (previous ? previous.then(start) : start())
-    .then(
-      () => {},
-      () => {},
-    )
+  const answered = previous ? previous.then(start) : start();
+  // A call that failed did not send its input.
+  const result = answered.catch((error: unknown): LineAnswer => ({
+    kind: "refused",
+    reason: String(error),
+  }));
+  const call = result
+    .then(() => {})
     .finally(() => {
       if (writing.get(id) === call) writing.delete(id);
     });
   writing.set(id, call);
+  return result;
 }
 
 /**
@@ -689,19 +914,23 @@ function sendInOrder(
  * for it, so it is told at once (`session_paste_stop`, not queued) that
  * the session is being closed. From then on it sends a pasted line only
  * if there is room for it, and answers the others as not sent, so the
- * queue drains at once. Resolves to how many pasted lines were not sent.
+ * queue drains at once; the paste that sent it then says how far it got.
+ * The close goes only once the stop is answered: two requests can be
+ * handled out of order, and a stop handled after the close would outlive
+ * it, refusing every pasted line once the session reconnects.
  */
-function stopSession(id: number, command: string): Promise<number> {
-  notSentPasted.set(id, 0);
-  send(id, "session_paste_stop", {});
-  const stop = () => {
-    const count = notSentPasted.get(id) ?? 0;
-    notSentPasted.delete(id);
-    send(id, command, {});
-    return count;
-  };
-  const queued = writing.get(id);
-  return queued ? queued.then(stop) : Promise.resolve(stop());
+function stopSession(id: number, command: string): Promise<void> {
+  const told = invoke("session_paste_stop", { id }).catch(() => {});
+  const stop = () => send(id, command, {});
+  return Promise.all([told, writing.get(id)]).then(stop);
+}
+
+/**
+ * Whether a session to `target` is logged to a file named with a
+ * `{ticket}` (#151): the window asks for one before it opens the session.
+ */
+export function logTicketNeeded(target: ConnectTarget): Promise<boolean> {
+  return invoke<boolean>("log_ticket_needed", { target });
 }
 
 /** A session just opened, as the shell returns it. */
@@ -724,6 +953,9 @@ export async function openSession(
   tab: TabId,
   size: TerminalSize,
   handlers: SessionHandlers,
+  /** What the user answered when asked for the log file name's ticket
+   * (#151); null: not asked, or no ticket. */
+  ticket: string | null = null,
 ): Promise<Session> {
   let current: ReturnType<typeof channels>;
   let id: number;
@@ -737,8 +969,15 @@ export async function openSession(
     current = attached.current;
     ({ encrypted, agentForwarded, transport } = attached.attached);
     id = source.id;
-    const { state, algorithms, logFailure, backup } = attached.attached;
-    taken = { state, algorithms, logFailure, backup };
+    const { state, algorithms, logFailure, backup, loginAnswered } =
+      attached.attached;
+    taken = {
+      state,
+      algorithms,
+      logFailure,
+      backup,
+      loginAnswered: loginAnswered ?? null,
+    };
     record = (await sessionRecord(id)) ?? NO_RECORD;
   } else {
     current = channels(handlers);
@@ -750,6 +989,7 @@ export async function openSession(
             name: source.name,
             title: source.title,
             size,
+            ticket,
             ...eventsOf(current),
           })
         : await invoke<Opened>("session_duplicate", {
@@ -800,13 +1040,19 @@ export async function openSession(
       send(id, "session_answer", { question, answers }),
     decideHostKey: (question, decision) =>
       send(id, "session_decide_host_key", { question, decision }),
-    decideAgentForwarding: (decision) =>
-      send(id, "session_decide_agent_forwarding", { decision }),
+    decideAgentForwarding: (question, decision) =>
+      send(id, "session_decide_agent_forwarding", { question, decision }),
+    decideRemoteForward: (question, decision) =>
+      send(id, "session_decide_remote_forward", {
+        question: question.id,
+        spec: question.spec,
+        decision,
+      }),
     decideLoginBackup: (decision) =>
       send(id, "session_decide_login_backup", { decision }),
     resize: (size) => send(id, "session_resize", { size }),
     close: () => stopSession(id, "session_close"),
-    async reconnect(size) {
+    async reconnect(size, automatic = false, confirmed = []) {
       // What waits for the old connection is dropped; what is on its way
       // has been answered before the new one starts (#220).
       connections.set(id, (connections.get(id) ?? 0) + 1);
@@ -821,6 +1067,8 @@ export async function openSession(
       }>("session_reconnect", {
         id,
         size,
+        automatic,
+        confirmed,
         ...eventsOf(current),
       });
       current.ready(id, reconnected.consumer);

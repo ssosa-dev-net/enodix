@@ -26,6 +26,10 @@ pub const WORKSPACE_FILE: &str = "_workspace.yaml";
 /// The key of the identifier in [`WORKSPACE_FILE`].
 const ID: &str = "id";
 
+/// The key of the log folder the workspace suggests in [`WORKSPACE_FILE`]
+/// (#151).
+const LOG_FOLDER: &str = "log_folder";
+
 /// The longest identifier accepted, in characters.
 const MAX_ID: usize = 64;
 
@@ -147,6 +151,20 @@ impl Workspace {
                 "{WORKSPACE_FILE} was written but cannot be read back"
             ))
         })
+    }
+
+    /// The folder the workspace suggests its session logs go to (`log_folder`
+    /// in [`WORKSPACE_FILE`]), as written; `None` if it suggests none. Only
+    /// a suggestion: logs go there when the user has said yes on this
+    /// computer (`crate::approvals::LogFolderKey`) and has not chosen a
+    /// folder of their own. Read from the file each time, so a change is
+    /// seen at once.
+    pub fn suggested_log_folder(&self) -> Option<String> {
+        let document = read_mapping(&self.root.join(WORKSPACE_FILE)).ok()?;
+        match document.get(LOG_FOLDER) {
+            Some(Value::String(path)) if !path.trim().is_empty() => Some(path.trim().to_owned()),
+            _ => None,
+        }
     }
 
     /// What a credential store kept this workspace's profiles under before

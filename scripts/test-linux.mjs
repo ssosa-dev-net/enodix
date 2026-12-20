@@ -21,9 +21,27 @@ import { spawnSync } from "node:child_process";
 import { ROOT, syncIntoWsl, wsl, WSL_FOLDER } from "./wsl.mjs";
 
 const CRATES = ["-p", "enodix-core", "-p", "enodix-cli"];
+// The keychain tests need a Secret Service (#97): with gnome-keyring-daemon
+// installed (ENODIX_GNOME_KEYRING names another one), the tests run in a
+// session bus of their own with a keyring of their own, unlocked with a
+// throwaway password, and must find it (the locked keyring test locks it
+// and unlocks it again with that password); without it they say they were
+// skipped.
+// The locked keyring test (keychain_locked) locks the keyring the others
+// share, and nextest runs test binaries side by side, so it runs alone, last.
+const TESTS =
+  `cargo nextest run ${CRATES.join(" ")} -E "not binary(keychain_locked)" && ` +
+  `cargo nextest run -p enodix-core --test keychain_locked`;
+const KEYRING = '"${ENODIX_GNOME_KEYRING:-gnome-keyring-daemon}"';
+const WITH_KEYRING =
+  `if command -v ${KEYRING} >/dev/null && command -v dbus-run-session >/dev/null; then ` +
+  `XDG_DATA_HOME="$(mktemp -d)" ENODIX_REQUIRE_KEYCHAIN=1 ENODIX_TEST_KEYRING_PASSWORD=throwaway ` +
+  `dbus-run-session -- sh -c ` +
+  `'echo -n throwaway | ${KEYRING} --unlock --components=secrets >/dev/null && ${TESTS}'; ` +
+  `else echo "test:linux: no gnome-keyring-daemon: the keychain tests are skipped"; ${TESTS}; fi`;
 const CHECKS = [
   `cargo clippy ${CRATES.join(" ")} --all-targets -- -D warnings`,
-  `cargo test ${CRATES.join(" ")}`,
+  WITH_KEYRING,
   "node scripts/test-python.mjs",
 ];
 

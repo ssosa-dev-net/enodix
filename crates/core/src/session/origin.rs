@@ -15,7 +15,8 @@
 //!   not have when the login was typed (a new or another profile, or the
 //!   one set up meanwhile). Then the profile logs in, and the note says so;
 //!   the typed login is dropped.
-//! - **Telnet or serial**: the host's telnet or serial target of now.
+//! - **Telnet or serial**: the host's telnet or serial target of now, and
+//!   the login answers its settings and profile give now (#131).
 //!
 //! In every case: a host gone from the workspace (deleted, moved outside
 //! the app, its file unreadable), with no address, or whose protocol setting
@@ -29,10 +30,23 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use super::{SessionTarget, SshAuth, Transport};
-use crate::credentials::{ProfileError, Profiles};
+use super::{
+    LoginAnswers, SessionTarget, SshAuth, Transport, DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT,
+};
+use crate::credentials::{
+    AddressChange, AddressChanges, LoginPlace, LoginWay, ProfileError, Profiles,
+};
 use crate::job::SessionLogin;
 use crate::workspace::{HostId, HostMove, Protocol, ResolvedHost};
+
+/// Where one host on the way was reached: the host, or a jump host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reached {
+    host: HostId,
+    name: String,
+    place: LoginPlace,
+    jump_host: bool,
+}
 
 /// A username and password the user typed for a session. `Debug` leaves
 /// the password out.
@@ -40,6 +54,14 @@ use crate::workspace::{HostId, HostMove, Protocol, ResolvedHost};
 pub struct TypedLogin {
     pub username: String,
     pub password: String,
+}
+
+impl Drop for TypedLogin {
+    /// The password is overwritten in memory, not only let go (#96).
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+    }
 }
 
 impl fmt::Debug for TypedLogin {
@@ -60,6 +82,8 @@ pub enum HostWay {
     Ssh { typed: Option<TypedLogin> },
     /// By telnet, whatever the host's protocol setting.
     Telnet,
+    /// Over raw TCP (#133), whatever the host's protocol setting.
+    Raw,
     /// On the host's serial console, whatever its protocol setting.
     Serial,
 }
@@ -83,6 +107,18 @@ pub struct HostOrigin {
     /// setting does not change.
     protocol: Protocol,
     login: OriginLogin,
+    /// Where the host and its jump hosts were when the session was worked
+    /// out: an automatic reconnect stops if one has moved since (#93).
+    reached: Vec<Reached>,
+    /// The hosts on the way whose address differs from the one their
+    /// stored profile last logged in at (#93): the host-key card says so.
+    moves: Vec<AddressChange>,
+    /// What a telnet or serial session answers the device's login
+    /// questions with (#131): `None` unless the host's `answer_login`
+    /// setting is on and its profile is usable here. The password and the
+    /// enable secret both live in it, so dropping it (or setting it to
+    /// `None`) wipes both (`LoginAnswers`' `Drop`).
+    login_answers: Option<LoginAnswers>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +134,7 @@ enum OriginLogin {
         beside: Option<String>,
     },
     Telnet,
+    Raw,
     Serial,
 }
 
@@ -115,6 +152,18 @@ impl HostOrigin {
         &self.name
     }
 
+    /// The hosts on the way that were at another address than their stored
+    /// profile last logged in at, when the session was worked out (#93).
+    pub fn address_moves(&self) -> &[AddressChange] {
+        &self.moves
+    }
+
+    /// What the session answers a telnet or serial device's login
+    /// questions with, if anything (#131).
+    pub fn login_answers(&self) -> Option<&LoginAnswers> {
+        self.login_answers.as_ref()
+    }
+
     /// The workspace's identity, as an approval to forward the agent is
     /// kept under: its id, else `path:` and its root.
     pub(super) fn workspace_identity(&self) -> String {
@@ -124,11 +173,37 @@ impl HostOrigin {
         }
     }
 
+    /// The password of a typed login wiped and dropped (#96: the vault was
+    /// locked): a reconnect asks for it again. Whether there was one.
+    pub(super) fn forget_typed_password(&mut self) -> bool {
+        use zeroize::Zeroize;
+        match &mut self.login {
+            OriginLogin::Typed { login, .. } if !login.password.is_empty() => {
+                login.password.zeroize();
+                login.password.clear();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The telnet or serial login answers dropped (#96: the vault was
+    /// locked; `LoginAnswers` wipes its password and enable secret when
+    /// dropped): a reconnect
+    /// as made answers nothing, one worked out again reads the profile.
+    /// Whether they held a password.
+    pub(crate) fn forget_login_answers(&mut self) -> bool {
+        self.login_answers
+            .take()
+            .is_some_and(|answers| answers.has_password() || answers.has_enable_secret())
+    }
+
     /// The transport the session uses.
     pub fn transport(&self) -> Transport {
         match self.login {
             OriginLogin::Profile { .. } | OriginLogin::Typed { .. } => Transport::Ssh,
             OriginLogin::Telnet => Transport::Telnet,
+            OriginLogin::Raw => Transport::Raw,
             OriginLogin::Serial => Transport::Serial,
         }
     }
@@ -195,12 +270,27 @@ pub enum ReconnectRefused {
     /// no serial port, the profiles cannot be read, ...).
     #[error("{name} cannot be connected to now: {reason}")]
     Unusable { name: String, reason: ProfileError },
+    /// An automatic reconnect, and the host or a jump host on the way has
+    /// another address than when the session was opened (#93): it is not
+    /// followed without the user.
+    #[error("{changes}: it does not reconnect by itself to a new address")]
+    AddressChanged { name: String, changes: String },
+    /// A stored password would go to a new address (#93): the user
+    /// confirms it first ([`Profiles::accept_address`]), then reconnects.
+    #[error("{0}")]
+    AddressToConfirm(AddressChanges),
+    /// The login comes from a credential profile (the host's, or a jump
+    /// host's), and the vault is locked (#96): the user unlocks it first,
+    /// then reconnects.
+    #[error("{name} logs in with a stored credential profile, and the vault is locked")]
+    VaultLocked { name: String },
 }
 
 fn transport_name(transport: &Transport) -> &'static str {
     match transport {
         Transport::Ssh => "an SSH",
         Transport::Telnet => "a telnet",
+        Transport::Raw => "a raw TCP",
         Transport::Serial => "a serial",
         Transport::Local => "a local",
     }
@@ -216,18 +306,95 @@ impl ReconnectRefused {
                 .into(),
             Self::NoAddress { .. } => "Set its address in its details, then press Enter.".into(),
             Self::ProtocolChanged { .. } => "Connect to it again from the Hosts view.".into(),
+            Self::AddressChanged { .. } => "Press Enter to connect to the new address: a stored \
+                password is sent there only once you confirm it."
+                .into(),
+            Self::AddressToConfirm(_) => "Confirm the new address to send the stored password \
+                there, or connect from the Hosts view with a typed login."
+                .into(),
+            Self::VaultLocked { .. } => {
+                "Type the master password to unlock the vault, then it reconnects.".into()
+            }
             Self::Unusable { .. } => return None,
         })
     }
 }
 
 impl Reconnection {
+    /// [`Self::work_out`] for the automatic reconnect (#24): refused with
+    /// [`ReconnectRefused::AddressChanged`] when the host or a jump host on
+    /// the way has another address or port now than when the session was
+    /// worked out (#93), whatever its login: the user reconnects by hand.
+    pub fn work_out_automatically(
+        origin: &HostOrigin,
+        open: Option<&Profiles<'_>>,
+    ) -> Result<Self, ReconnectRefused> {
+        let open_here = open.filter(|profiles| profiles.workspace().root() == origin.workspace);
+        let found = open_here.and_then(|profiles| {
+            let host = profiles.workspace().resolve_host(&origin.host)?;
+            Some((profiles, host))
+        });
+        if let Some((profiles, host)) = found {
+            let transport_now = origin.transport();
+            let now = profiles.reached(&host, transport_now);
+            let changes: Vec<String> = origin
+                .reached
+                .iter()
+                .filter_map(|was| {
+                    let now = now.iter().find(|now| now.host == was.host)?;
+                    (!was.place.same(&now.place)).then(|| {
+                        AddressChange {
+                            host: now.host.clone(),
+                            name: now.name.clone(),
+                            profile: String::new(),
+                            was: Some(was.place.clone()),
+                            now: now.place.clone(),
+                            sends_secret: false,
+                            jump_host: now.jump_host,
+                            way: if now.jump_host {
+                                LoginWay::Ssh
+                            } else {
+                                way_of(transport_now)
+                            },
+                            was_way: None,
+                            profile_changed: false,
+                            was_profile: None,
+                            was_sighted: false,
+                        }
+                        .to_string()
+                    })
+                })
+                .collect();
+            if !changes.is_empty() {
+                return Err(ReconnectRefused::AddressChanged {
+                    name: host.host.name.clone(),
+                    changes: changes.join("; "),
+                });
+            }
+        }
+        Self::work_out(origin, open)
+    }
+
     /// What reconnecting the session that `origin` opened does, with the
     /// profiles of the workspace open now (`None`: none is). See the module
     /// documentation for the rule.
     pub fn work_out(
         origin: &HostOrigin,
         open: Option<&Profiles<'_>>,
+    ) -> Result<Self, ReconnectRefused> {
+        Self::work_out_confirmed(origin, open, &[])
+    }
+
+    /// [`Self::work_out`] once the user confirmed the changes `confirmed`
+    /// ([`ReconnectRefused::AddressToConfirm`]). A session with a typed
+    /// login whose host has another address than when the login was typed
+    /// is refused with [`ReconnectRefused::AddressToConfirm`] until its new
+    /// place is among `confirmed` (#93): the kept password never follows
+    /// a change by itself.
+    pub fn work_out_confirmed(
+        origin: &HostOrigin,
+        open: Option<&Profiles<'_>>,
+        confirmed: &[AddressChange],
     ) -> Result<Self, ReconnectRefused> {
         let Some(profiles) =
             open.filter(|profiles| profiles.workspace().root() == origin.workspace)
@@ -258,15 +425,23 @@ impl Reconnection {
         if transport != Transport::Serial && host.host.address.trim().is_empty() {
             return Err(ReconnectRefused::NoAddress { name });
         }
-        let unusable = |reason| ReconnectRefused::Unusable {
-            name: name.clone(),
-            reason,
+        let unusable = |reason| match reason {
+            ProfileError::AddressChanged(changes) => ReconnectRefused::AddressToConfirm(changes),
+            // A profile that could not be read because the vault is locked.
+            ProfileError::Store(_) if profiles.vault_locked() => {
+                ReconnectRefused::VaultLocked { name: name.clone() }
+            }
+            reason => ReconnectRefused::Unusable {
+                name: name.clone(),
+                reason,
+            },
         };
         let id = &origin.host;
         let session = match &origin.login {
             OriginLogin::Telnet => profiles
                 .host_session(id, HostWay::Telnet)
                 .map_err(unusable)?,
+            OriginLogin::Raw => profiles.host_session(id, HostWay::Raw).map_err(unusable)?,
             OriginLogin::Serial => profiles
                 .host_session(id, HostWay::Serial)
                 .map_err(unusable)?,
@@ -318,6 +493,46 @@ impl Reconnection {
                         session
                     }
                     None => {
+                        // The kept password goes to a new address only once the
+                        // user said yes to it.
+                        let moved: Vec<AddressChange> = profiles
+                            .reached(&host, transport)
+                            .into_iter()
+                            .filter(|now| !now.jump_host)
+                            .filter_map(|now| {
+                                let was = origin.reached.iter().find(|was| was.host == now.host)?;
+                                (!was.place.same(&now.place)).then(|| AddressChange {
+                                    host: now.host.clone(),
+                                    name: now.name.clone(),
+                                    profile: String::new(),
+                                    was: Some(was.place.clone()),
+                                    now: now.place.clone(),
+                                    sends_secret: true,
+                                    jump_host: false,
+                                    way: LoginWay::Ssh,
+                                    was_way: None,
+                                    profile_changed: false,
+                                    was_profile: None,
+                                    was_sighted: false,
+                                })
+                            })
+                            .filter(|change| {
+                                !confirmed
+                                    .iter()
+                                    .any(|yes| yes.host == change.host && yes.now.same(&change.now))
+                            })
+                            .collect();
+                        if !moved.is_empty() {
+                            // With the jump hosts' stored passwords that
+                            // wait too: one yes for all of them.
+                            let mut changes = moved;
+                            changes.extend(profiles.jump_hosts_waiting(&host).map_err(unusable)?);
+                            return Err(ReconnectRefused::AddressToConfirm(AddressChanges {
+                                command_line: false,
+                                host: id.clone(),
+                                changes,
+                            }));
+                        }
                         let mut session = profiles
                             .host_session(
                                 id,
@@ -328,6 +543,17 @@ impl Reconnection {
                             .map_err(unusable)?;
                         // What it was typed beside stays what decides.
                         session.origin.login = origin.login.clone();
+                        if login.password.is_empty() {
+                            // Dropped when the vault was locked (#96).
+                            if let SessionTarget::Ssh(target) = &mut session.target {
+                                target.auth = SshAuth::Prompt;
+                            }
+                            session.note = Some(
+                                "The password typed for this session was dropped when the \
+                                 vault was locked: type it again."
+                                    .into(),
+                            );
+                        }
                         session
                     }
                 }
@@ -337,12 +563,23 @@ impl Reconnection {
     }
 }
 
+/// The way a login over `transport` goes, for saying a change of place.
+fn way_of(transport: Transport) -> LoginWay {
+    match transport {
+        // Raw sends no stored password; this only names the place.
+        Transport::Telnet | Transport::Raw => LoginWay::Telnet,
+        Transport::Serial => LoginWay::Serial,
+        Transport::Ssh | Transport::Local => LoginWay::Ssh,
+    }
+}
+
 /// Whether a host set to `protocol` is reached over `transport`.
 fn carries(protocol: Protocol, transport: Transport) -> bool {
     matches!(
         (protocol, transport),
         (Protocol::Ssh, Transport::Ssh)
             | (Protocol::Telnet, Transport::Telnet)
+            | (Protocol::Raw, Transport::Raw)
             | (Protocol::Serial, Transport::Serial)
     )
 }
@@ -362,6 +599,13 @@ impl Profiles<'_> {
             .workspace()
             .resolve_host(id)
             .ok_or_else(|| ProfileError::NotFound(id.to_string()))?;
+        // Worked out before the target, which keeps the new addresses of
+        // key and agent logins (#93): the host-key card says them.
+        let moves = match way {
+            HostWay::Serial => Vec::new(),
+            HostWay::Ssh { .. } | HostWay::Telnet | HostWay::Raw => self.address_changes(id)?,
+        };
+        let mut login_answers = None;
         let (target, login, session_login) = match way {
             HostWay::Ssh { typed: None } => {
                 let target = self.profile_target(id)?;
@@ -385,23 +629,64 @@ impl Profiles<'_> {
                     SessionLogin::Typed,
                 )
             }
-            HostWay::Telnet => (
-                SessionTarget::Telnet(self.telnet_target(id)?),
-                OriginLogin::Telnet,
-                SessionLogin::Typed,
-            ),
-            HostWay::Serial => (
-                SessionTarget::Serial(self.serial_target(id)?),
-                OriginLogin::Serial,
-                SessionLogin::Typed,
-            ),
+            HostWay::Telnet => {
+                let target = self.telnet_target(id)?;
+                login_answers = self.login_answers(&host, LoginWay::Telnet)?;
+                (
+                    SessionTarget::Telnet(target),
+                    OriginLogin::Telnet,
+                    SessionLogin::Typed,
+                )
+            }
+            HostWay::Raw => {
+                // No login answers: raw TCP has no login of its own, and
+                // the device's prompts are the user's to answer.
+                let target = self.raw_target(id)?;
+                (
+                    SessionTarget::Raw(target),
+                    OriginLogin::Raw,
+                    SessionLogin::Typed,
+                )
+            }
+            HostWay::Serial => {
+                let target = self.serial_target(id)?;
+                login_answers = self.login_answers(&host, LoginWay::Serial)?;
+                (
+                    SessionTarget::Serial(target),
+                    OriginLogin::Serial,
+                    SessionLogin::Typed,
+                )
+            }
         };
+        let mut origin = self.origin(&host, login);
+        origin.moves = moves;
+        origin.login_answers = login_answers;
         Ok(HostSession {
             target,
-            origin: self.origin(&host, login),
+            origin,
             login: session_login,
             note: None,
         })
+    }
+
+    /// A telnet or serial session to the host `id` for a job (#134): as
+    /// [`Self::host_session`] reaches it `way` (telnet through its jump
+    /// hosts; serial on its port), with the login answers of its settings
+    /// and profile, except that the session never enters enable mode
+    /// itself: the job does, as over SSH, so that the command is never sent
+    /// twice.
+    pub(crate) fn job_console_session(
+        &self,
+        id: &HostId,
+        way: HostWay,
+    ) -> Result<HostSession, ProfileError> {
+        let mut session = self.host_session(id, way)?;
+        session.origin.login_answers = session
+            .origin
+            .login_answers
+            .take()
+            .map(LoginAnswers::without_enable);
+        Ok(session)
     }
 
     /// An SSH session to `host` that asks for the username and password
@@ -410,6 +695,7 @@ impl Profiles<'_> {
         let id = &host.host.id;
         let mut target = host.ssh_target_with(String::new(), SshAuth::Prompt);
         target.jump_hosts = self.jump_hosts(id)?;
+        target.proxy = self.proxy_of(host)?;
         Ok(HostSession {
             target: SessionTarget::Ssh(target),
             // Replaced by the caller.
@@ -430,17 +716,57 @@ impl Profiles<'_> {
         let Some(named) = host.settings.credential_profile.as_ref() else {
             return Ok(None);
         };
-        Ok(self.profile(&named.value)?.map(|profile| profile.name))
+        Ok(self
+            .profile_summary(&named.value)?
+            .map(|profile| profile.name))
     }
 
     fn origin(&self, host: &ResolvedHost, login: OriginLogin) -> HostOrigin {
-        HostOrigin {
+        let mut origin = HostOrigin {
             workspace: self.workspace().root().to_path_buf(),
             workspace_id: self.workspace().id().map(str::to_owned),
             host: host.host.id.clone(),
             name: host.host.name.clone(),
             protocol: host.settings.protocol.value,
             login,
+            reached: Vec::new(),
+            moves: Vec::new(),
+            login_answers: None,
+        };
+        origin.reached = self.reached(host, origin.transport());
+        origin
+    }
+
+    /// Where `host` (over `transport`) and its jump hosts are now. A serial
+    /// console has no address; a jump chain that cannot be worked out adds
+    /// no jump hosts (connecting says why).
+    fn reached(&self, host: &ResolvedHost, transport: Transport) -> Vec<Reached> {
+        let port = match transport {
+            Transport::Serial | Transport::Local => return Vec::new(),
+            Transport::Telnet if host.settings.telnet_tls.value => {
+                crate::session::DEFAULT_TELNET_TLS_PORT
+            }
+            Transport::Telnet | Transport::Raw => DEFAULT_TELNET_PORT,
+            Transport::Ssh => DEFAULT_SSH_PORT,
+        };
+        // The first hop is reached through its proxy (#127).
+        let first = self.workspace().first_hop(host);
+        let via = first.proxy_route().map(|proxy| proxy.to_string());
+        // Telnet over TLS turned off is another place (#343): the
+        // automatic reconnect never goes on in clear.
+        let tls = transport == Transport::Telnet && host.settings.telnet_tls.value;
+        let one = |host: &ResolvedHost, port: u16, jump_host: bool| Reached {
+            host: host.host.id.clone(),
+            name: host.host.name.clone(),
+            place: LoginPlace::new(host.host.address.trim(), host.port_or(port))
+                .through(via.clone().filter(|_| host.host.id == first.host.id))
+                .with_tls(tls && !jump_host),
+            jump_host,
+        };
+        let mut reached = vec![one(host, port, false)];
+        if let Ok(chain) = self.workspace().jump_chain(host) {
+            reached.extend(chain.iter().map(|jump| one(jump, DEFAULT_SSH_PORT, true)));
         }
+        reached
     }
 }

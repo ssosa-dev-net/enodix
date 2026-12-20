@@ -7,7 +7,7 @@
 
 <p align="center">
   <strong>A terminal for network engineers.</strong><br>
-  SSH, telnet and serial sessions to the devices in an inventory you keep as
+  SSH, telnet, serial and raw TCP sessions to the devices in an inventory you keep as
   plain YAML, with jobs, config backups and file transfers built in.
 </p>
 
@@ -32,12 +32,15 @@
 
 - **Your inventory is a folder of YAML files.** One file per device, folders
   for sites, settings inherited down the tree. Keep it in git, review changes
-  in pull requests, edit it in the app or in any editor.
+  in pull requests, edit it in the app or in any editor. Bring hosts in from
+  CSV, Nornir, Ansible, SSH config, SecureCRT, PuTTY, KiTTY or MobaXterm, or
+  sync them from NetBox or Nautobot with `enodix-cli`.
 - **Built for production networks.** Production devices are marked
   everywhere, ask before a paste or a multi-send reaches them, and a job lists
   every host it will skip, and why, before it starts.
 - **Passwords never land in your files.** Logins live in Windows Credential
-  Manager or the app's own encrypted vault. Workspace files only name a
+  Manager (on Linux, your desktop's keychain) or the app's own encrypted
+  vault. Workspace files only name a
   credential profile.
 - **Local, private and free.** No account, no cloud, no telemetry. GPL-3.0,
   with no paid tier. [Where every login is kept and every connection the app
@@ -97,9 +100,11 @@ kept as a version, and any two can be compared.
 
 ### Files over SFTP and SCP
 
-A device's files in a tab: upload, download, rename and delete, through its
-jump hosts, with checksums of what you sent. One file can go to a whole folder
-of devices as a job. [Files guide](docs/guide/files.md)
+A device's files in a tab: upload and download files or whole folders,
+synchronise a local folder, resume a cut transfer, edit a text file in place,
+rename, delete and set permissions, through its jump hosts, with uploads
+checked on the device. One file can go to, or come from, a whole folder of
+devices as a job. [Files guide](docs/guide/files.md)
 
 <img alt="The Files tab on a router" src="docs/images/files.png" width="800">
 

@@ -4,7 +4,9 @@
   import { onMount } from "svelte";
   import Button from "./Button.svelte";
   import {
+    connectionsText,
     forwardAddress,
+    forwardTarget,
     forwards,
     forwardsOf,
     followForwards,
@@ -41,9 +43,15 @@
   function describe(status: ForwardStatus): string {
     if (status.state === "listening") {
       const where = forwardAddress(status);
+      const target = forwardTarget(status.spec);
+      const to = target ? `${target.host} port ${target.port}` : "";
+      const connections = connectionsText(status);
       const kind = status.spec.startsWith("D")
         ? `SOCKS5 proxy on ${where}`
-        : `${where} reaches ${status.spec.split(":").slice(-2).join(" port ")}`;
+        : status.spec.startsWith("R")
+          ? `The device's ${where} reaches ${to} from this computer` +
+            (connections ? ` (${connections})` : "")
+          : `${where} reaches ${to}`;
       return status.lastFailure
         ? `${kind}. Last failure: ${status.lastFailure}`
         : kind;
@@ -54,7 +62,10 @@
 
   let markerTitle = $derived(
     own.map((f) => `${f.name} (${f.spec}): ${describe(f)}`).join("\n") +
-      "\nAny program on this computer can use a forwarded port while it is open.",
+      "\nAny program on this computer can use a forwarded port while it is open." +
+      (own.some((f) => f.spec.startsWith("R"))
+        ? "\nA remote forward (R) lets the device reach a service through this computer."
+        : ""),
   );
 
   async function stop(id: number, name: string) {
@@ -110,8 +121,9 @@
         <h3>Port forwards</h3>
         <p class="note">
           Any program on this computer can use a forwarded port while it is
-          open. Forwards are set per host in the workspace (<code>forwards</code
-          >).
+          open; a remote forward (<code>R</code>) lets the device reach a
+          service through this computer. Forwards are set per host in the
+          workspace (<code>forwards</code>).
         </p>
         {#each sessions as session (session.id)}
           <section>
@@ -125,6 +137,7 @@
                 <li
                   data-forward-row={forward.name}
                   data-forward-state={forward.state}
+                  data-forward-connections={forward.connections}
                 >
                   <span class="name">{forward.name}</span>
                   <code class="spec">{forward.spec}</code>

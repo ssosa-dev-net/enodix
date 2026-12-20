@@ -37,7 +37,17 @@ portable-pty = "0.9.0"
 russh = { workspace = true }
 # SFTP on a file connection, and its server half in the tests' SSH server.
 russh-sftp = { workspace = true }
+# The app's own SFTP listing requests (#349), in russh-sftp's packet types;
+# already in the tree through russh-sftp.
+bytes = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Telnet over TLS (#133): the handshake over a TCP socket or a jump host's
+# channel, the system's trusted certificate authorities, and the issuer of a
+# device's certificate read to tell a self-signed one from one a trusted
+# authority signed. All three already in the tree (reqwest, rustls).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-native-certs = "0.8"
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
 # Comparing the running version with the latest release's.
 semver = "1"
 # The desktop's openers, in its order (`opener`); already in the tree
@@ -53,8 +63,9 @@ serialport = "4"
 # socket (`all` has the count); already in the tree through tokio.
 socket2 = { version = "0.6.5", features = ["all"] }
 thiserror = "2"
-# `fs`: the transfer engine reads and writes local files.
-tokio = { workspace = true, features = ["fs"] }
+# `fs`: the transfer engine reads and writes local files. `process`: a
+# proxy command's pipes, read and written without blocking (#127).
+tokio = { workspace = true, features = ["fs", "process"] }
 # Host, folder and profile names compared in one Unicode form (NFC): `café`
 # written with one character for the é and with a combining accent is one
 # name (#132).
@@ -67,13 +78,28 @@ getrandom = "0.3"
 uuid = { version = "1", features = ["v4"] }
 
 # The Windows keychain (Credential Manager) for credential profiles; the
+# system ssh tunnel's exclusive port (WinSock); the machine's addresses for
+# a TFTP server (IpHelper, #137); the account and computer a log and a
+# run record name (Security, SystemInformation, #363); the
 # job object that holds a Python process with the processes it starts.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 # Ending a Python process with the processes it started (its process group).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# The Linux keychain (#97): the Secret Service (GNOME Keyring, KWallet) over
+# D-Bus, through `secret-service`, the library the keyring project's Secret
+# Service store is built on, used directly: the store unlocks locked items
+# with a prompt that has no timeout and holds a lock meanwhile, which the
+# app must never do. Pure Rust (zbus 5, in the tree already through
+# tauri-plugin-opener, and the RustCrypto ciphers of its session): nothing
+# of the desktop is needed to build it. zbus for a connection whose calls
+# time out.
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
 
 [features]
 # Builds the credential agent's escape tests (`tests/credential_agent_escapes.rs`),
@@ -86,6 +112,16 @@ escape-tests = []
 name = "credential_agent_escapes"
 required-features = ["escape-tests"]
 
+# The stand-in proxy command of `tests/proxy_command.rs` (#127): relays its
+# standard input and output to a TCP address. Only the tests run it
+# (`CARGO_BIN_EXE_enodix-test-relay`); the app never ships it.
+[[bin]]
+name = "enodix-test-relay"
+path = "tests/support/relay_command.rs"
+test = false
+bench = false
+doc = false
+
 [dev-dependencies]
 # Streams of connections for the in-process SSH agent (tests/support).
 futures = "0.3"
@@ -96,6 +132,14 @@ tempfile = "3"
 # chosen hash. Both are already in the tree through russh.
 curve25519-dalek = "5"
 signature = "3"
+# The certificates of the in-process TLS telnet device (#133), made at run
+# time: a test authority, device certificates it signs, self-signed ones.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+
+# Items written by another program, or before the app's attribute, in the
+# keychain tests (#97): the same crate the store uses.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
 
 # The in-process stand-in for Pageant needs Pageant's pipe name; the
 # transfer memory test reads the process's working set; the TCP keepalive

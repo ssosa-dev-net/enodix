@@ -45,6 +45,7 @@
 //! | `retype <ms> ...`     | redraws the prompt and the line as typed, no line break, then quiet for `<ms>`, then the line break and the prompt |
 //! | `splitmore <n> <ms>`  | like `lines <n>`, the pager line in two reads `<ms>` apart |
 //! | `terminal length <n>` | pages of `n` lines; `0` turns paging off        |
+//! | `ask <text>`          | shows `<text> `[`CONFIRM`] and takes a line (echoed); prints [`CONFIRMED`] and the line, then the prompt |
 //! | `enable`              | asks [`ENABLE_QUESTION`] (input not echoed); [`ENABLE_SECRET`] gives the `#` prompt, a wrong one asks again, three wrong print [`BAD_SECRETS`] |
 //! | `disable`             | back to the unprivileged prompt                 |
 //! | `hang`                | never answers (Ctrl+C gives the prompt back)    |
@@ -100,22 +101,29 @@
 pub mod agent;
 pub mod algorithms;
 pub mod checksum;
+pub mod console;
 pub mod credentials;
 pub mod http;
 pub mod jobs;
 pub mod keychain;
+pub mod line;
 pub mod memory;
 pub mod modem;
 pub mod processes;
+pub mod proxies;
 pub mod proxy;
 pub mod python;
 pub mod raw;
 pub mod scp;
 pub mod serial;
 pub mod sftp;
+pub mod ssh_client;
 pub mod tcp;
 pub mod telnet;
+pub mod tftp;
+pub mod tls;
 pub mod workspaces;
+pub mod zmodem;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -232,6 +240,15 @@ pub fn device_prompt(hostname: &str) -> Vec<u8> {
 pub fn unprivileged_prompt(hostname: &str) -> Vec<u8> {
     format!("{hostname}> ").into_bytes()
 }
+
+/// What a device-mode shell's `ask <text>` shows after the text, then
+/// waits for a line.
+pub const CONFIRM: &str = "[confirm]";
+/// What a device-mode shell prints, before the line, once `ask` is answered.
+pub const CONFIRMED: &str = "confirmed: ";
+/// The continuation prompt of a device-mode shell's `multiline`, shown for
+/// each line until one that is `.`.
+pub const CONTINUE: &[u8] = b"> ";
 
 /// The secret `enable` takes on a device-mode shell.
 pub const ENABLE_SECRET: &str = "enable sesame";
@@ -393,6 +410,8 @@ pub struct TestSshServer {
     /// How many agent forwards (`auth-agent-req@openssh.com`) its clients
     /// asked for.
     agent_requests: Arc<AtomicUsize>,
+    /// The remote forwards (`tcpip-forward`) its clients asked for.
+    remote_forwards: Arc<RemoteForwards>,
     /// How many connections it has now, logged in or not.
     alive: Arc<AtomicUsize>,
     /// How it misbehaves on purpose.
@@ -431,6 +450,8 @@ pub enum EchoStyle {
     Normal,
     /// Nothing at all: a device that does not echo.
     Off,
+    /// A `*` for every byte, as a device masking a password does.
+    Stars,
     /// A line break after every `n` bytes typed: a terminal width.
     WrapAt(usize),
     /// Blanks are echoed only when something else follows them: a line
@@ -463,11 +484,18 @@ pub struct ServerQuirks {
     keys_tried: Mutex<Vec<String>>,
     /// [`ASKED_USERNAME`]'s question, and every answer given to it.
     first_question: Mutex<Option<(String, bool)>>,
+    /// The name and instructions of that question ([`Self::ask_first_titled`]).
+    first_title: Mutex<Option<(String, String)>>,
+    /// How many times that question is asked in its one round
+    /// ([`Self::ask_first_times`]); 0 is once.
+    first_times: AtomicUsize,
     interactive_answers: Mutex<Vec<String>>,
     /// The group-exchange group sent whatever the client asks (none:
     /// russh's own choice), and the sizes the last client asked for.
     group: Mutex<Option<DhGroup>>,
     asked_group_sizes: Mutex<Option<GroupSizes>>,
+    /// What the shell's `sz` and `rz` devices saw, in order (#135).
+    zmodem_seen: Mutex<Vec<zmodem::ZSeen>>,
 }
 
 /// The group sizes a client asks for in a Diffie-Hellman group exchange,
@@ -480,6 +508,11 @@ pub struct GroupSizes {
 }
 
 impl ServerQuirks {
+    /// What each `sz` or `rz` run in a shell saw, once it ended (#135).
+    pub fn zmodem_seen(&self) -> Vec<zmodem::ZSeen> {
+        self.zmodem_seen.lock().unwrap().clone()
+    }
+
     /// From now on, a device-mode shell wipes its [`MORE`] as IOS does:
     /// backspaces, blanks, backspaces.
     pub fn erase_like_ios(&self) {
@@ -505,6 +538,20 @@ impl ServerQuirks {
     /// `question` alone, hidden unless `echo`.
     pub fn ask_first(&self, question: &str, echo: bool) {
         *self.first_question.lock().unwrap() = Some((question.to_owned(), echo));
+    }
+
+    /// From now on, [`ASKED_USERNAME`]'s keyboard-interactive login asks
+    /// `question` alone, titled `name` with `instructions`: a device's
+    /// words, whatever they say (#345).
+    pub fn ask_first_titled(&self, name: &str, instructions: &str, question: &str, echo: bool) {
+        self.ask_first(question, echo);
+        *self.first_title.lock().unwrap() = Some((name.to_owned(), instructions.to_owned()));
+    }
+
+    /// From now on, [`ASKED_USERNAME`]'s one round asks its question
+    /// `times` times over, as a device asking too much at once (#345).
+    pub fn ask_first_times(&self, times: usize) {
+        self.first_times.store(times, Ordering::SeqCst);
     }
 
     /// The answers [`ASKED_USERNAME`]'s question got, oldest first; taken.
@@ -845,6 +892,7 @@ impl TestSshServer {
         let execs = scp::Execs::default();
         let shells = Arc::<AtomicUsize>::default();
         let agent_requests = Arc::<AtomicUsize>::default();
+        let remote_forwards = Arc::<RemoteForwards>::default();
         let alive = Arc::<AtomicUsize>::default();
         let mut server = ScriptedServer {
             authorized_keys,
@@ -861,6 +909,7 @@ impl TestSshServer {
             execs: execs.clone(),
             shells: shells.clone(),
             agent_requests: agent_requests.clone(),
+            remote_forwards: remote_forwards.clone(),
             alive: alive.clone(),
             quirks: quirks.clone(),
         };
@@ -919,6 +968,7 @@ impl TestSshServer {
             execs,
             shells,
             agent_requests,
+            remote_forwards,
             alive,
             quirks,
         }
@@ -945,6 +995,8 @@ impl TestSshServer {
         mode.root = Some(folder.to_path_buf());
         mode.quirks = Vec::new();
         mode.header_name = None;
+        mode.fetch_preamble = None;
+        mode.stderr_flood = None;
     }
 
     /// From now on, an exec request that is not `scp` is answered as a
@@ -961,6 +1013,19 @@ impl TestSshServer {
     /// is called (a device naming it as it likes).
     pub fn scp_header_name(&self, name: &str) {
         self.scp.lock().unwrap().header_name = Some(name.to_owned());
+    }
+
+    /// From now on, a fetch sends `bytes` before the file's header instead
+    /// of its time line (a hostile device, #347); `None` goes back to the
+    /// time line.
+    pub fn scp_fetch_preamble(&self, bytes: Option<Vec<u8>>) {
+        self.scp.lock().unwrap().fetch_preamble = bytes;
+    }
+
+    /// From now on, every SCP command is answered with `bytes` bytes on
+    /// stderr and nothing else (`None`: as before).
+    pub fn scp_stderr_flood(&self, bytes: Option<usize>) {
+        self.scp.lock().unwrap().stderr_flood = bytes;
     }
 
     /// Every exec request's command line its clients sent, byte for byte,
@@ -994,6 +1059,41 @@ impl TestSshServer {
     pub fn close_sftp_and_hang_up(&self) {
         *self.sftp.lock().unwrap() = sftp::SftpMode::CloseAndHangUp;
     }
+    /// The remote forwards its clients have asked for and not cancelled,
+    /// as address and port (the port it gave, for 0), on any connection.
+    #[allow(dead_code)]
+    pub fn remote_forwards(&self) -> Vec<(String, u32)> {
+        self.remote_forwards.active.lock().unwrap().clone()
+    }
+
+    /// How many remote forwards its clients have asked for, ever.
+    #[allow(dead_code)]
+    pub fn remote_forward_requests(&self) -> usize {
+        self.remote_forwards.asked.load(Ordering::SeqCst)
+    }
+
+    /// Opens a `forwarded-tcpip` channel to the client of its latest
+    /// connection, as a device does for a connection it took on `address`
+    /// port `port` for a remote forward: whether or not the client asked
+    /// for one there.
+    #[allow(dead_code)]
+    pub async fn open_forwarded(
+        &self,
+        address: &str,
+        port: u32,
+    ) -> Result<Channel<russh::server::Msg>, russh::Error> {
+        let handle = self
+            .serving
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("a client is connected");
+        handle
+            .channel_open_forwarded_tcpip(address, port, "198.51.100.7", 40123)
+            .await
+    }
+
     /// How many shells its clients have asked for.
     pub fn shell_requests(&self) -> usize {
         self.shells.load(Ordering::SeqCst)
@@ -1330,6 +1430,7 @@ pub fn target_at(host: &str, port: u16) -> SshTarget {
         keepalive_max: DEFAULT_KEEPALIVE_MAX,
         anti_idle: None,
         terminal_type: TerminalType::default(),
+        proxy: None,
     }
 }
 
@@ -1348,6 +1449,7 @@ struct ScriptedServer {
     execs: scp::Execs,
     shells: Arc<AtomicUsize>,
     agent_requests: Arc<AtomicUsize>,
+    remote_forwards: Arc<RemoteForwards>,
     alive: Arc<AtomicUsize>,
     quirks: Arc<ServerQuirks>,
 }
@@ -1356,6 +1458,57 @@ struct ScriptedServer {
 /// shell's `show sftp` counts them and `cut sftp` cuts them, so the smoke
 /// test can see a Files tab's connection go and cut it.
 type SftpServing = Arc<Mutex<HashMap<usize, russh::server::Handle>>>;
+
+/// The remote forwards a server's clients asked for.
+#[derive(Default)]
+struct RemoteForwards {
+    /// Asked for and not cancelled: address and port.
+    active: Mutex<Vec<(String, u32)>>,
+    /// How many were asked for, ever.
+    asked: AtomicUsize,
+}
+
+/// What the shell's `remote` command prints: a forwarded-tcpip channel for
+/// `address` port `port` opened, `text` sent, and two lines read back.
+async fn remote_answer(
+    handle: &russh::server::Handle,
+    address: &str,
+    port: u32,
+    text: &str,
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Ok(channel) = handle
+        .channel_open_forwarded_tcpip(address, port, "198.51.100.7", 40123)
+        .await
+    else {
+        return "remote: refused\r\n".into();
+    };
+    let mut stream = channel.into_stream();
+    if stream
+        .write_all(format!("{text}\n").as_bytes())
+        .await
+        .is_err()
+    {
+        return "remote: failed\r\n".into();
+    }
+    let mut back = Vec::new();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(10), async {
+        while back.iter().filter(|b| **b == b'\n').count() < 2 {
+            match stream.read(&mut byte).await {
+                Ok(1) => back.push(byte[0]),
+                _ => break,
+            }
+        }
+    })
+    .await;
+    if read.is_err() {
+        return "remote: no answer\r\n".into();
+    }
+    let lines = String::from_utf8_lossy(&back);
+    let lines: Vec<&str> = lines.lines().collect();
+    format!("remote: {}\r\n", lines.join(" "))
+}
 
 impl Server for ScriptedServer {
     type Handler = ScriptedShell;
@@ -1388,6 +1541,7 @@ impl Server for ScriptedServer {
             },
             shells: self.shells.clone(),
             agent_requests: self.agent_requests.clone(),
+            remote_forwards: self.remote_forwards.clone(),
             alive: self.alive.clone(),
             quirks: self.quirks.clone(),
             three_asked: 0,
@@ -1472,6 +1626,7 @@ struct ScriptedShell {
     execs: scp::Execs,
     shells: Arc<AtomicUsize>,
     agent_requests: Arc<AtomicUsize>,
+    remote_forwards: Arc<RemoteForwards>,
     alive: Arc<AtomicUsize>,
     quirks: Arc<ServerQuirks>,
     /// How many of [`THREE_QUESTIONS`] this login has asked.
@@ -1620,6 +1775,9 @@ struct ShellState {
     line: Vec<u8>,
     /// Set while a flood is running; setting the flag stops it.
     flood: Option<Arc<AtomicBool>>,
+    /// Set by `keys` (#109): each chunk received is shown in hex, one line
+    /// per chunk, until a lone `q`.
+    keys: bool,
     /// In device mode: at the privileged prompt.
     privileged: bool,
     /// In device mode: lines per page of `lines` output (0: no paging).
@@ -1631,6 +1789,9 @@ struct ShellState {
     /// In device mode: the name its prompt shows instead of the device's
     /// hostname (`prompt <name>`: a prompt that changes, as in config mode).
     prompt_name: Option<String>,
+    /// While `sz` or `rz` runs (#135): where typed input goes (the device
+    /// speaking ZMODEM), and whether it has ended.
+    zmodem: Option<(std::net::TcpStream, Arc<AtomicBool>)>,
 }
 
 impl Default for ShellState {
@@ -1641,11 +1802,13 @@ impl Default for ShellState {
             rows: 0,
             line: Vec::new(),
             flood: None,
+            keys: false,
             privileged: true,
             page_length: PAGE_LENGTH,
             waiting: Waiting::Line,
             after_cr: false,
             prompt_name: None,
+            zmodem: None,
         }
     }
 }
@@ -1659,6 +1822,10 @@ enum Waiting {
     Secret { typed: Vec<u8>, tries: u32 },
     /// The answer to [`LOGIN_QUESTION`] (not echoed).
     Login { typed: Vec<u8> },
+    /// The answer to `ask`'s question (echoed).
+    Confirm { typed: Vec<u8> },
+    /// A line of `multiline`'s text at [`CONTINUE`] (echoed); `.` ends it.
+    Continue { typed: Vec<u8> },
     /// A key at [`MORE`]: `lines` output goes on with line `next`, up to
     /// line `last`.
     More { next: u32, last: u32 },
@@ -1762,6 +1929,50 @@ impl ScriptedShell {
                 } else {
                     session.data(channel, &b"agent: not forwarded\r\n"[..])?;
                 }
+            }
+            // A connection to the remote forward on PORT, as the device
+            // takes one (#126): `remote PORT TEXT` opens a forwarded-tcpip
+            // channel for it, sends TEXT and a newline, and prints the
+            // first two lines that come back (an echo service's banner and
+            // the echo) as `remote: <banner> <echo>`, or `remote: refused`;
+            // `remote: not forwarded` if the client asked for none there.
+            // `remote unasked PORT` opens one anyway, as a hostile device
+            // would.
+            Some("remote") => {
+                let mut next = words.next();
+                let unasked = next == Some("unasked");
+                if unasked {
+                    next = words.next();
+                }
+                let port: u32 = next.and_then(|p| p.parse().ok()).unwrap_or(0);
+                let text = words.collect::<Vec<_>>().join(" ");
+                let address = self
+                    .remote_forwards
+                    .active
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, p)| *p == port)
+                    .map(|(a, _)| a.clone())
+                    .or_else(|| unasked.then(|| "localhost".to_owned()));
+                match address {
+                    Some(address) => {
+                        let handle = session.handle();
+                        tokio::spawn(async move {
+                            let answer = remote_answer(&handle, &address, port, &text).await;
+                            let _ = handle.data(channel, answer.into_bytes()).await;
+                        });
+                    }
+                    None => session.data(channel, &b"remote: not forwarded\r\n"[..])?,
+                }
+            }
+            // What the keys send: each chunk typed, in hex, as `key <hex>`;
+            // `q` ends it (the smoke test, #109). Like a menu program, it
+            // turns application keypad mode on (`ESC =`), and off at the end.
+            Some("keys") => {
+                state.keys = true;
+                session.data(channel, &[0x1b, b'='][..])?;
+                return Ok(());
             }
             Some("colors") => session.data(channel, COLOR_OUTPUT)?,
             Some("fullscreen") => session.data(channel, FULLSCREEN_OUTPUT)?,
@@ -1868,6 +2079,66 @@ impl ScriptedShell {
                 });
             }
             Some("drop") => return Err(russh::Error::Disconnect),
+            // ZMODEM (#135): `sz [<name> [<bytes>]]` sends a file of that
+            // many bytes, `rz` receives, `rzflood <pairs>` is a hostile
+            // `rz` (`ZRole::Flood`), each a device of `support::zmodem`
+            // the channel is relayed to until it ends.
+            Some(program @ ("sz" | "rz" | "rzflood")) => {
+                let role = if program == "sz" {
+                    let name = words.next().unwrap_or("notes.txt").to_string();
+                    let length: usize = words.next().and_then(|n| n.parse().ok()).unwrap_or(3000);
+                    let data = (0..length).map(|index| (index * 13 % 256) as u8).collect();
+                    zmodem::ZRole::Send(vec![(name, data)])
+                } else if program == "rzflood" {
+                    zmodem::ZRole::Flood(words.next().and_then(|n| n.parse().ok()).unwrap_or(1000))
+                } else {
+                    zmodem::ZRole::Receive
+                };
+                let prompt = self.prompt(channel);
+                let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+                let device_end = std::net::TcpStream::connect(listener.local_addr()?)?;
+                let (shell_end, _) = listener.accept()?;
+                let done = Arc::new(AtomicBool::new(false));
+                let state = self.channels.entry(channel).or_default();
+                state.zmodem = Some((shell_end.try_clone()?, done.clone()));
+                let quirks = self.quirks.clone();
+                // The device's end stays open until what it saw is recorded:
+                // the prompt (below) follows its closing, and a test reads
+                // `zmodem_seen` as soon as it has the prompt (#382).
+                let held_open = device_end.try_clone()?;
+                std::thread::spawn(move || {
+                    let device =
+                        zmodem::ZmodemDevice::spawn(device_end, role, zmodem::ZFaults::default());
+                    if let Ok(seen) = device.join() {
+                        quirks.zmodem_seen.lock().unwrap().push(seen);
+                    }
+                    drop(held_open);
+                });
+                // What the device says goes to the channel; once it is done,
+                // the prompt.
+                shell_end.set_nonblocking(true)?;
+                let mut from_device = TcpStream::from_std(shell_end)?;
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut buffer = vec![0u8; 8192];
+                    while let Ok(count) = from_device.read(&mut buffer).await {
+                        if count == 0
+                            || handle
+                                .data(channel, buffer[..count].to_vec())
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    done.store(true, Ordering::SeqCst);
+                    let _ = handle
+                        .data(channel, [&[13u8, 10][..], &prompt].concat())
+                        .await;
+                });
+                return Ok(());
+            }
             // Each argument a data message of its own: a character split
             // across reads, bytes that are not UTF-8.
             Some("raw") => {
@@ -2076,6 +2347,20 @@ impl ScriptedShell {
                 return Ok(());
             }
             Some("enable") if device => {}
+            // A question as IOS asks it (`Proceed with reload? [confirm]`),
+            // answered by a line (echoed).
+            Some("ask") if device => {
+                let text = line.trim_start().strip_prefix("ask").unwrap_or("").trim();
+                state.waiting = Waiting::Confirm { typed: Vec::new() };
+                session.data(channel, format!("{text} {CONFIRM}").into_bytes())?;
+                return Ok(());
+            }
+            // Takes lines at [`CONTINUE`] until one that is `.`.
+            Some("multiline") if device => {
+                state.waiting = Waiting::Continue { typed: Vec::new() };
+                session.data(channel, CONTINUE.to_vec())?;
+                return Ok(());
+            }
             Some("disable") if device => state.privileged = false,
             Some("hang") if device => {
                 state.waiting = Waiting::Nothing;
@@ -2233,6 +2518,30 @@ impl ScriptedShell {
                 }
             }
             Waiting::Login { typed } => typed.push(byte),
+            Waiting::Confirm { typed } if byte == b'\r' => {
+                let answer = String::from_utf8_lossy(typed).into_owned();
+                session.data(channel, format!("\r\n{CONFIRMED}{answer}\r\n").into_bytes())?;
+                state.waiting = Waiting::Line;
+                session.data(channel, prompt_for(&self.device, state.privileged))?;
+            }
+            Waiting::Confirm { typed } => {
+                typed.push(byte);
+                session.data(channel, vec![byte])?;
+            }
+            Waiting::Continue { typed } if byte == b'\r' => {
+                session.data(channel, b"\r\n".to_vec())?;
+                if typed.as_slice() == b"." {
+                    state.waiting = Waiting::Line;
+                    session.data(channel, prompt_for(&self.device, state.privileged))?;
+                } else {
+                    typed.clear();
+                    session.data(channel, CONTINUE.to_vec())?;
+                }
+            }
+            Waiting::Continue { typed } => {
+                typed.push(byte);
+                session.data(channel, vec![byte])?;
+            }
             Waiting::More { next, last } => {
                 let (next, last) = (*next, *last);
                 if self.quirks.ios_erase.load(Ordering::SeqCst) {
@@ -2392,10 +2701,18 @@ impl Handler for ScriptedShell {
                     .unwrap()
                     .clone()
                     .unwrap_or((PASSWORD_QUESTION.into(), false));
+                let (name, instructions) = self
+                    .quirks
+                    .first_title
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_default();
+                let times = self.quirks.first_times.load(Ordering::SeqCst).max(1);
                 return Ok(Auth::Partial {
-                    name: String::new().into(),
-                    instructions: String::new().into(),
-                    prompts: vec![(question.into(), echo)].into(),
+                    name: name.into(),
+                    instructions: instructions.into(),
+                    prompts: vec![(question.into(), echo); times].into(),
                 });
             };
             let answers: Vec<String> = answers
@@ -2579,6 +2896,39 @@ impl Handler for ScriptedShell {
         Ok(())
     }
 
+    /// A remote forward: granted, and kept (port 0 is given one of its
+    /// own), so that the shell's `remote` command and the tests can open
+    /// channels for it. Nothing listens for real.
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let asked = self.remote_forwards.asked.fetch_add(1, Ordering::SeqCst);
+        if *port == 0 {
+            *port = 41000 + u32::try_from(asked).unwrap_or(0);
+        }
+        self.remote_forwards
+            .active
+            .lock()
+            .unwrap()
+            .push((address.to_owned(), *port));
+        Ok(true)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        address: &str,
+        port: u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let mut active = self.remote_forwards.active.lock().unwrap();
+        let before = active.len();
+        active.retain(|(a, p)| !(a == address && *p == port));
+        Ok(active.len() != before)
+    }
+
     async fn agent_request(
         &mut self,
         channel: ChannelId,
@@ -2699,7 +3049,8 @@ impl Handler for ScriptedShell {
                     .unwrap()
                     .insert(self.connection, session.handle());
                 let server = sftp::FolderServer::new(root, self.sftp_quirks.clone());
-                russh_sftp::server::run(claimed.into_stream(), server).await;
+                let stream = sftp::Mangling::new(claimed.into_stream(), self.sftp_quirks.clone());
+                russh_sftp::server::run(stream, server).await;
             }
             ("sftp", sftp::SftpMode::CloseAtOnce, _) => {
                 self.channels.remove(&channel);
@@ -2730,9 +3081,10 @@ impl Handler for ScriptedShell {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.execs.lock().unwrap().push(data.to_vec());
-        let mode = self.scp.lock().unwrap().clone();
+        let mut mode = self.scp.lock().unwrap().clone();
         let offered = mode.root.is_some() || !mode.quirks.is_empty();
         let command = String::from_utf8_lossy(data).into_owned();
+        mode.preserve = scp::preserves(&command);
         match (
             scp::parse(&command),
             offered,
@@ -2782,6 +3134,28 @@ impl Handler for ScriptedShell {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        if let Some(state) = self.channels.get_mut(&channel) {
+            if let Some((device, done)) = &state.zmodem {
+                if done.load(Ordering::SeqCst) {
+                    state.zmodem = None;
+                } else {
+                    use std::io::Write;
+                    let _ = (&*device).write_all(data);
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(state) = self.channels.get_mut(&channel).filter(|s| s.keys) {
+            if data == b"q" {
+                state.keys = false;
+                let prompt = self.prompt(channel);
+                session.data(channel, [&b"\x1b>q\r\n"[..], &prompt].concat())?;
+            } else {
+                let hex: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
+                session.data(channel, format!("key {hex}\r\n").into_bytes())?;
+            }
+            return Ok(());
+        }
         for &byte in data {
             // Enter is CR, LF or CR LF, as a tty's line discipline takes
             // it (scripts such as Netmiko's send LF).
@@ -2827,6 +3201,7 @@ impl Handler for ScriptedShell {
                 match style {
                     EchoStyle::Normal => session.data(channel, vec![byte])?,
                     EchoStyle::Off => {}
+                    EchoStyle::Stars => session.data(channel, b"*".to_vec())?,
                     EchoStyle::WrapAt(width) => {
                         session.data(channel, vec![byte])?;
                         if width > 0 && (typed + 1).is_multiple_of(width) {
@@ -2891,6 +3266,9 @@ pub async fn next_state(events: &mut SessionEvents) -> SessionState {
                         "expected a state change, got the agent forwarding question {question:?}"
                     )
                 }
+                Some(SessionEvent::RemoteForward(question)) => {
+                    panic!("expected a state change, got the remote forward question {question:?}")
+                }
                 // Announced just before `Connected`; tests about it read it
                 // with `next_algorithms`.
                 Some(SessionEvent::Algorithms(_)) => {}
@@ -2899,6 +3277,13 @@ pub async fn next_state(events: &mut SessionEvents) -> SessionState {
                 Some(SessionEvent::Forwards(_)) => {}
                 // Transfer progress: `serial_transfer.rs` reads it.
                 Some(SessionEvent::Transfer(_)) => {}
+                // ZMODEM offers: `zmodem_transfer.rs` reads them.
+                Some(SessionEvent::ZmodemOffer(_) | SessionEvent::ZmodemOfferClosed) => {}
+                // Login answers: `login_answers.rs` reads them.
+                Some(SessionEvent::LoginAnswered(_)) => {}
+                // What a connecting session waits for (#413):
+                // `system_ssh_query.rs` reads it.
+                Some(SessionEvent::Waiting(_)) => {}
                 Some(SessionEvent::LogFailed(failure)) => {
                     panic!("expected a state change, got the log failure {failure:?}")
                 }
@@ -2981,6 +3366,9 @@ pub async fn output_batches_ending_with(
                     received.extend_from_slice(&bytes);
                     batches.push(bytes);
                 }
+                // A forward's count of connections changes as the device
+                // opens and ends them, between any two outputs (#349).
+                Some(SessionEvent::Forwards(_)) => {}
                 other => panic!("expected output, got {other:?}"),
             }
         }
@@ -3032,7 +3420,9 @@ pub async fn output_until_closed(
                     received.extend_from_slice(&bytes);
                 }
                 Some(SessionEvent::State(SessionState::Closed(reason))) => return reason,
-                Some(SessionEvent::State(_) | SessionEvent::Algorithms(_)) => {}
+                Some(
+                    SessionEvent::State(_) | SessionEvent::Algorithms(_) | SessionEvent::Waiting(_),
+                ) => {}
                 other => panic!("expected output or the end, got {other:?}"),
             }
         }

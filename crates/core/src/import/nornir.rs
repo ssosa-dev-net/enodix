@@ -54,7 +54,10 @@ impl NornirFile {
         match self {
             Self::Hosts | Self::Groups => "a mapping of names to entries",
             Self::Defaults => "a mapping of settings",
-            Self::Ansible => "a mapping of groups or an INI inventory",
+            Self::Ansible => {
+                "a mapping of groups (`all:` with its `hosts:` and `children:`) or an INI \
+                 inventory; a list of hosts is neither"
+            }
         }
     }
 }
@@ -512,7 +515,25 @@ impl<'a> Resolver<'a> {
                 .filter(|text| !text.is_empty())
                 .ok_or_else(|| format!("hostname {} is not an address", yaml_text(value)))?,
         };
-        let protocol = transport_protocol(&chain);
+        let (protocol, disagree) = transport_protocol(&chain);
+        if let Some(protocol) = protocol.filter(|_| !disagree.is_empty()) {
+            let named = disagree
+                .iter()
+                .map(|(plugin, said)| format!("{plugin}: {}", protocol_name(*said)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let reason = format!(
+                "the connection plugins disagree on the transport ({named}); {} is imported, \
+                 the first named: check the host's protocol",
+                protocol_name(protocol)
+            );
+            self.skipped.push(ReportEntry {
+                line: entry.line,
+                name: format!("host {}: {CONNECTION_OPTIONS}", entry.name),
+                host: None,
+                reason: Some(super::cap_reason(&reason)),
+            });
+        }
         // Level by level: a level's own `port`, else the port of one of its
         // SSH connection plugins; the nearest level wins.
         let mut found: Option<u16> = None;
@@ -603,6 +624,8 @@ impl<'a> Resolver<'a> {
             },
             tags: groups,
             custom,
+            sync: None,
+            rename: false,
         })
     }
 
@@ -773,20 +796,65 @@ fn plugin_port(level: &Level) -> Option<u16> {
 /// The protocol the connection options of a host name (the first along its
 /// levels): a Telnet or SSH transport (`extras.device_type` ending in
 /// `_telnet`, or `extras.transport`, as Netmiko, Scrapli and NAPALM name it).
-fn transport_protocol(chain: &[&Level]) -> Option<Protocol> {
+/// With it, when the plugins of that level do not all agree, what each one
+/// says (a Netmiko `device_type` such as `cisco_ios` says SSH), for a note:
+/// the first named still wins.
+fn transport_protocol(chain: &[&Level]) -> (Option<Protocol>, Vec<(String, Protocol)>) {
     for level in chain {
         let Some(Value::Mapping(plugins)) = level.get(CONNECTION_OPTIONS) else {
             continue;
         };
-        if let Some(protocol) = plugins
+        let Some(protocol) = plugins
             .iter()
             .filter_map(|(_, options)| options.as_mapping())
             .find_map(protocol_of)
-        {
-            return Some(protocol);
-        }
+        else {
+            continue;
+        };
+        let said: Vec<(String, Protocol)> = plugins
+            .iter()
+            .filter_map(|(name, options)| {
+                let name = scalar_text(name)?;
+                let options = options.as_mapping()?;
+                let protocol = protocol_of(options).or_else(|| implied_protocol(&name, options))?;
+                Some((name, protocol))
+            })
+            .collect();
+        let disagree = said.iter().any(|(_, said)| *said != protocol);
+        return (Some(protocol), if disagree { said } else { Vec::new() });
     }
-    None
+    (None, Vec::new())
+}
+
+/// The protocol a plugin uses without naming it: Netmiko's `device_type`
+/// is SSH unless it ends in `_telnet` or `_serial` (or is its
+/// `terminal_server`). Only used to notice plugins that disagree.
+fn implied_protocol(plugin: &str, options: &Mapping) -> Option<Protocol> {
+    if !plugin.eq_ignore_ascii_case("netmiko") {
+        return None;
+    }
+    let device = options
+        .get("extras")?
+        .as_mapping()?
+        .get("device_type")
+        .and_then(scalar_text)?
+        .trim()
+        .to_lowercase();
+    let other = device.is_empty()
+        || device.ends_with("_telnet")
+        || device.ends_with("_serial")
+        || device == "terminal_server";
+    (!other).then_some(Protocol::Ssh)
+}
+
+/// How a transport is named in a note.
+fn protocol_name(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Ssh => "SSH",
+        Protocol::Telnet => "Telnet",
+        Protocol::Serial => "Serial",
+        Protocol::Raw => "Raw",
+    }
 }
 
 /// The protocol one plugin's options name, if they do.

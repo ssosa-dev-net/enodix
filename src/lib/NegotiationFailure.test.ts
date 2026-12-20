@@ -85,10 +85,15 @@ describe("a refused key-exchange group", () => {
       "The jump host jump01 sent a 1024-bit key-exchange group",
     );
     expect(advice()).toContain("Legacy crypto would not help");
+    // The system ssh goes through the app's own connection to the jump
+    // host (#129), which would fail the same way: not offered.
+    expect(systemSsh()).toBeNull();
   });
 
   test("leaves other failures as they were", () => {
     show({ kind: "mac", unsupported: "mac" });
+    // The device's own failure offers it, behind jump hosts or not (#129).
+    expect(systemSsh()).not.toBeNull();
     expect(heading()).toBe("No MAC algorithm in common with the device");
     expect(advice()).toContain(
       "none of the MAC algorithms it offers is supported",

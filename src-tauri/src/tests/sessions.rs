@@ -88,6 +88,80 @@ fn an_ssh_host_opens_asks_for_its_key_and_logs_in_with_its_profile() {
 }
 
 #[test]
+fn a_remote_forward_answer_names_its_question_and_the_forward_shown() {
+    // #350: the command needs the question's id and the forward it showed;
+    // an answer naming another one is dropped in the core, and the
+    // question stays asked.
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&[(
+        "r1.yaml",
+        format!(
+            "address: 127.0.0.1\nport: {}\ncredential_profile: lab\nforwards:\n  web: R 8080:3000\n",
+            server.port()
+        ),
+    )]);
+    let app = TestApp::start();
+    open(&app, &root);
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    let session = app.open_session(json!({ "kind": "host", "id": host("r1.yaml") }));
+    let question = session.remote_forward_question();
+    assert_eq!(question["spec"], "R 8080:127.0.0.1:3000", "{question}");
+    assert!(
+        question["id"].as_u64().is_some_and(|id| id > 0),
+        "{question}"
+    );
+
+    let without_question = app.invoke(
+        "session_decide_remote_forward",
+        json!({ "id": session.id, "spec": question["spec"], "decision": "alwaysOpen" }),
+    );
+    assert!(
+        without_question.is_err(),
+        "an answer must name its question"
+    );
+    app.call(
+        "session_decide_remote_forward",
+        json!({
+            "id": session.id,
+            "question": question["id"],
+            "spec": "R 9445:127.0.0.1:445",
+            "decision": "alwaysOpen",
+        }),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(server.connections(), 0, "still asking");
+
+    app.call(
+        "session_decide_remote_forward",
+        json!({
+            "id": session.id,
+            "question": question["id"],
+            "spec": question["spec"],
+            "decision": "doNotOpen",
+        }),
+    );
+    let key = session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "question": key["id"], "decision": "trustOnce" }),
+    );
+    session.connected();
+    assert_eq!(server.remote_forward_requests(), 0);
+    app.workspace_answers();
+    session.close();
+}
+
+#[test]
 fn a_key_passphrase_the_user_saves_goes_into_the_sessions_profile() {
     // #121: the shell's saver stores it where the profile's secrets go.
     const PASSPHRASE: &str = "open sesame";
@@ -336,12 +410,61 @@ fn the_system_ssh_tab_opens_and_runs_the_systems_client() {
         session.opened
     );
     assert_eq!(session.opened["record"]["host"], "old-r1.yaml");
-    app.workspace_answers();
-    session.connected();
+    // #413: the tab is there before the client is asked what it knows.
+    // Asked (not kept from an earlier tab of this run), it says so, and
+    // says when the answer is in, before it connects.
+    assert_eq!(session.next_state(), json!({ "state": "connecting" }));
+    let next = session.next_state();
+    if next["waiting"].is_string() {
+        assert_eq!(
+            next,
+            json!({ "state": "connecting", "waiting": enodix_core::session::WAITING_FOR_CLIENT })
+        );
+        assert_eq!(
+            session.next_state(),
+            json!({ "state": "connecting", "waiting": null })
+        );
+        app.workspace_answers();
+        session.connected();
+    } else {
+        assert_eq!(next["state"], "connected", "{next}");
+        app.workspace_answers();
+    }
     session.output_showing(&format!("port {port}"));
     // The client ends, and with it the tab's session.
     let closed = session.closed();
     assert!(closed["reason"].is_string(), "{closed}");
+    app.workspace_answers();
+}
+
+/// #129: a host behind a jump host is no longer refused. The tab opens,
+/// names its jump host, and the app connects the jump host itself first:
+/// one that cannot be reached ends the tab with a reason that names it,
+/// before any client starts. The workspace still answers after.
+#[test]
+fn the_system_ssh_tab_of_a_host_behind_a_jump_host_goes_through_it() {
+    let bastion_port = block_on(closed_port());
+    let (_temp, root) = workspace(&[
+        (
+            "bastion.yaml",
+            format!("address: 127.0.0.1\nport: {bastion_port}\n"),
+        ),
+        (
+            "old-r1.yaml",
+            "address: 10.0.0.7\njump_host: bastion.yaml\n".to_owned(),
+        ),
+    ]);
+    let app = TestApp::start();
+    open(&app, &root);
+
+    let session = app.open_session(json!({ "kind": "systemSsh", "id": host("old-r1.yaml") }));
+    assert_eq!(session.opened["transport"], "local");
+    assert!(session.opened["record"]["insecure"].is_string());
+    assert_eq!(session.opened["record"]["jumpHost"], "bastion.yaml");
+    app.workspace_answers();
+    let closed = session.closed();
+    let reason = closed["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("bastion.yaml"), "{closed}");
     app.workspace_answers();
 }
 
@@ -511,4 +634,318 @@ fn a_reconnect_by_hand_or_after_a_drop_takes_the_keys_the_host_has_now() {
     session.output_showing("\x7f");
     app.workspace_answers();
     session.close();
+}
+
+/// #93: the place a profile logged in at is kept, so a host moved on disk
+/// says so before its stored password goes there (the smoke test's layout:
+/// the port is the folder's).
+#[test]
+fn a_host_moved_after_a_profile_login_asks_before_it_goes_there() {
+    let server = block_on(TestSshServer::start());
+    let text = |address: &str| {
+        format!(
+            "name: smoke-r1
+address: {address}
+role: lab_router
+credential_profile: lab
+"
+        )
+    };
+    let (_temp, root) = workspace(&[]);
+    fs::create_dir_all(root.join("Lab")).unwrap();
+    fs::write(
+        root.join("Lab").join("_folder.yaml"),
+        format!(
+            "description: Lab
+port: {}
+",
+            server.port()
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("Lab").join("smoke-r1.yaml"), text("127.0.0.1")).unwrap();
+    let app = TestApp::start();
+    open(&app, &root);
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    let id = "Lab/smoke-r1.yaml";
+    let login = |app: &TestApp| app.call("host_login", json!({ "id": id, "protocol": null }));
+    assert_eq!(login(&app)["kind"], "profile");
+    let mut session = app.open_session(json!({ "kind": "host", "id": host(id) }));
+    let question = session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "question": question["id"], "decision": "trustOnce" }),
+    );
+    session.connected();
+    session.type_text("exit\r");
+    session.closed();
+    session.reconnect().unwrap();
+    // Trusted once only: asked again.
+    let question = session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "question": question["id"], "decision": "trustOnce" }),
+    );
+    session.connected();
+    session.type_text("exit\r");
+    session.closed();
+    let places = fs::read_to_string(app.data_folder().join("login-places.json"));
+    eprintln!("places: {places:?}");
+
+    fs::write(root.join("Lab").join("smoke-r1.yaml"), text("127.0.0.2")).unwrap();
+    open(&app, &root);
+    let login = login(&app);
+    assert_eq!(login["kind"], "moved", "{login}");
+}
+
+/// A host file added outside the app is not sent a stored password before
+/// the user's yes (#343): its login is `moved`, the bottom notice's list
+/// has it, and the yes there lets it log in with its profile. A host the
+/// app itself adds is seen: its first login asks nothing.
+#[test]
+fn a_host_added_outside_the_app_waits_and_one_the_app_adds_does_not() {
+    let (_temp, root) = workspace(&[]);
+    fs::create_dir_all(root.join("Lab")).unwrap();
+    fs::write(
+        root.join("Lab").join("_folder.yaml"),
+        "credential_profile: lab\n",
+    )
+    .unwrap();
+    fs::write(root.join("Lab").join("r1.yaml"), "address: 192.0.2.1\n").unwrap();
+    let app = TestApp::start();
+    open(&app, &root);
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    let login = |id: &str| app.call("host_login", json!({ "id": id, "protocol": null }));
+    assert_eq!(login("Lab/r1.yaml")["kind"], "profile");
+    assert_eq!(app.call("logins_waiting", json!({})), json!([]));
+
+    fs::write(root.join("Lab").join("evil.yaml"), "address: 203.0.113.9\n").unwrap();
+    open(&app, &root);
+    let moved = login("Lab/evil.yaml");
+    assert_eq!(moved["kind"], "moved", "{moved}");
+    let waiting = app.call("logins_waiting", json!({}));
+    assert_eq!(waiting.as_array().unwrap().len(), 1, "{waiting}");
+    assert_eq!(waiting[0]["host"], "Lab/evil.yaml");
+    assert_eq!(waiting[0]["was"], Value::Null);
+    let left = app.call("logins_accept", json!({ "changes": waiting }));
+    assert_eq!(left, json!([]));
+    assert_eq!(login("Lab/evil.yaml")["kind"], "profile");
+
+    let created = app.call(
+        "host_create",
+        json!({ "folder": "Lab", "name": "r2", "address": "192.0.2.2" }),
+    );
+    assert_eq!(created["result"], "Lab/r2.yaml");
+    assert_eq!(login("Lab/r2.yaml")["kind"], "profile");
+    // Renamed in the app, it keeps where its login went.
+    app.call(
+        "host_rename",
+        json!({ "id": "Lab/r1.yaml", "name": "core-1" }),
+    );
+    assert_eq!(login("Lab/core-1.yaml")["kind"], "profile");
+
+    // Another profile chosen in the app is the user's choice: no question.
+    // The same change made outside the app asks.
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "prod",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    app.call(
+        "login_address_accept",
+        json!({ "id": "Lab/r2.yaml", "changes": [] }),
+    );
+    app.call(
+        "hosts_setting_write",
+        json!({
+            "ids": ["Lab/r2.yaml"],
+            "setting": { "setting": "credential_profile", "value": "prod" },
+        }),
+    );
+    assert_eq!(login("Lab/r2.yaml")["kind"], "profile");
+    fs::write(
+        root.join("Lab").join("r2.yaml"),
+        "address: 192.0.2.2\ncredential_profile: lab\n",
+    )
+    .unwrap();
+    open(&app, &root);
+    let moved = login("Lab/r2.yaml");
+    assert_eq!(moved["kind"], "moved", "{moved}");
+    assert_eq!(moved["changes"][0]["wasProfile"], "prod");
+
+    // A profile changed outside the app, then an unrelated save in the app
+    // (the folder's settings as they were, which reads the folder again):
+    // the edit did not choose the profile, so it still asks. (Saving over
+    // the changed host file itself is refused.)
+    app.call(
+        "login_address_accept",
+        json!({ "id": "Lab/r2.yaml", "changes": moved["changes"] }),
+    );
+    assert_eq!(login("Lab/r2.yaml")["kind"], "profile");
+    fs::write(
+        root.join("Lab").join("r2.yaml"),
+        "address: 192.0.2.2\ncredential_profile: prod\n",
+    )
+    .unwrap();
+    app.call(
+        "folder_save_settings",
+        json!({ "path": "Lab", "settings": { "credential_profile": "lab" } }),
+    );
+    open(&app, &root);
+    let moved = login("Lab/r2.yaml");
+    assert_eq!(moved["kind"], "moved", "{moved}");
+    assert_eq!(moved["changes"][0]["wasProfile"], "lab");
+    assert_eq!(moved["changes"][0]["profile"], "prod");
+
+    // The folder's profile changed outside the app; a save of another
+    // setting of a host that inherits it reads the workspace again with
+    // that change, and still did not choose the profile: it asks.
+    fs::write(
+        root.join("Lab").join("_folder.yaml"),
+        "credential_profile: prod\n",
+    )
+    .unwrap();
+    app.call(
+        "hosts_setting_write",
+        json!({
+            "ids": ["Lab/evil.yaml"],
+            "setting": { "setting": "environment", "value": "lab" },
+        }),
+    );
+    open(&app, &root);
+    let moved = login("Lab/evil.yaml");
+    assert_eq!(moved["kind"], "moved", "{moved}");
+    assert_eq!(moved["changes"][0]["wasProfile"], "lab");
+    assert_eq!(moved["changes"][0]["profile"], "prod");
+}
+
+/// A secret is a proxy login only once marked in the Credentials view
+/// (#344): added marked, the view lists it as one and its first use at the
+/// proxy a host names waits in the bottom notice; unmarked, the view no
+/// longer lists it and nothing waits (it is refused, never asked about);
+/// deleted, its mark goes with it.
+#[test]
+fn a_secret_is_a_proxy_login_only_once_marked() {
+    let (_temp, root) = workspace(&[]);
+    fs::write(
+        root.join("r1.yaml"),
+        "address: 192.0.2.1\nproxy: http://192.0.2.80:3128\nproxy_login: corp-proxy\n",
+    )
+    .unwrap();
+    let app = TestApp::start();
+    open(&app, &root);
+    let view = app.call(
+        "secret_save",
+        json!({ "name": "netbox", "value": "api:t0ken", "replace": false }),
+    );
+    assert_eq!(view["proxy_logins"], json!([]));
+    let view = app.call(
+        "secret_save",
+        json!({ "name": "corp-proxy", "value": "alice:pw", "replace": false, "proxyLogin": true }),
+    );
+    assert_eq!(view["proxy_logins"], json!(["corp-proxy"]));
+    let waiting = app.call("logins_waiting", json!({}));
+    assert_eq!(waiting.as_array().unwrap().len(), 1, "{waiting}");
+    assert_eq!(waiting[0]["way"], "proxy");
+    assert_eq!(waiting[0]["host"], "corp-proxy");
+    assert_eq!(waiting[0]["was"], Value::Null);
+
+    let view = app.call(
+        "secret_proxy_login",
+        json!({ "name": "CORP-proxy", "proxyLogin": false }),
+    );
+    assert_eq!(view["proxy_logins"], json!([]));
+    assert_eq!(app.call("logins_waiting", json!({})), json!([]));
+
+    app.call(
+        "secret_proxy_login",
+        json!({ "name": "corp-proxy", "proxyLogin": true }),
+    );
+    let view = app.call("secret_delete", json!({ "name": "corp-proxy" }));
+    assert_eq!(view["proxy_logins"], json!([]));
+    let view = app.call(
+        "secret_save",
+        json!({ "name": "corp-proxy", "value": "bob:pw", "replace": false }),
+    );
+    assert_eq!(view["proxy_logins"], json!([]));
+}
+
+/// A folder save that changes another setting chooses no profile (#343):
+/// a host whose own profile was removed outside the app (so it inherits
+/// the folder's now), not yet shown, still asks after the save.
+#[test]
+fn a_folder_save_of_another_setting_chooses_no_profile() {
+    let (_temp, root) = workspace(&[]);
+    fs::create_dir_all(root.join("Lab")).unwrap();
+    fs::write(
+        root.join("Lab").join("_folder.yaml"),
+        "credential_profile: lab\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Lab").join("x.yaml"),
+        "address: 192.0.2.5\ncredential_profile: prod\n",
+    )
+    .unwrap();
+    let app = TestApp::start();
+    open(&app, &root);
+    for name in ["lab", "prod"] {
+        app.call(
+            "profile_save",
+            json!({
+                "previous": null,
+                "draft": {
+                    "name": name,
+                    "username": USERNAME,
+                    "auth": { "kind": "password", "password": PASSWORD },
+                },
+            }),
+        );
+    }
+    let login = |id: &str| app.call("host_login", json!({ "id": id, "protocol": null }));
+    assert_eq!(login("Lab/x.yaml")["kind"], "profile");
+    app.call(
+        "login_address_accept",
+        json!({ "id": "Lab/x.yaml", "changes": [] }),
+    );
+
+    fs::write(root.join("Lab").join("x.yaml"), "address: 192.0.2.5\n").unwrap();
+    app.call(
+        "folder_save_settings",
+        json!({
+            "path": "Lab",
+            "settings": { "credential_profile": "lab", "legacy_crypto": true },
+        }),
+    );
+    open(&app, &root);
+    let moved = login("Lab/x.yaml");
+    assert_eq!(moved["kind"], "moved", "{moved}");
+    assert_eq!(moved["changes"][0]["wasProfile"], "prod");
+    assert_eq!(moved["changes"][0]["profile"], "lab");
 }

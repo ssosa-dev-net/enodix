@@ -143,13 +143,21 @@ pub enum NoticeKind {
     /// (another drive) and is not copied: it goes on working where it is
     /// until it is set up again.
     SetUpAgain,
+    /// A data folder is a link to a folder others can open (Unix): it is
+    /// left as it is, and the user told (#356). Its `what` is
+    /// [`DATA_FOLDER`].
+    NotPrivate,
 }
+
+/// The `what` of a [`Notice`] about a data folder itself rather than one
+/// of [`MOVED`].
+pub const DATA_FOLDER: &str = "data";
 
 /// Something about where the data is that the user should be told.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Notice {
-    /// Which of [`MOVED`].
+    /// Which of [`MOVED`], or [`DATA_FOLDER`].
     pub what: &'static str,
     pub kind: NoticeKind,
     /// The words to show.
@@ -307,6 +315,26 @@ pub fn settle_with(settings: &Path, local: &Path, options: SettleOptions<'_>) ->
         notices,
         _running: running,
     }
+}
+
+/// Where the data is now, looking only: what [`settle`] would use without
+/// moving anything, taking no lock and writing nothing (#159: the headless
+/// binary keeps job runs and config backups where the app keeps them, and
+/// leaves moving them to the app). Each of [`MOVED`] is in the local folder
+/// unless only the settings folder holds it, or a copy to the local one is
+/// under way and not committed. The same folder twice is
+/// [`DataFolders::in_one`].
+pub fn located(settings: &Path, local: &Path) -> DataFolders {
+    if settings == local {
+        return DataFolders::in_one(settings);
+    }
+    let mut places = [local, local, local];
+    for (index, what) in MOVED.into_iter().enumerate() {
+        if Item::new(settings, local, what).where_it_is() == Place::Settings {
+            places[index] = settings;
+        }
+    }
+    DataFolders::placed(settings, places)
 }
 
 /// How long a start waits for the running lock before it takes another

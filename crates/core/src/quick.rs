@@ -60,18 +60,27 @@ pub struct QuickTelnet {
 }
 
 /// The jump hosts for `jump_host`, which needs the open workspace's
-/// profiles.
+/// profiles, with the proxy the first of them is reached through: the
+/// one `jump_host` is reached through when connected to itself (#127).
 fn jumps(
     profiles: Option<&Profiles<'_>>,
     jump_host: Option<&HostId>,
-) -> Result<Vec<crate::session::JumpHost>, ProfileError> {
+) -> Result<(Vec<crate::session::JumpHost>, Option<crate::session::Proxy>), ProfileError> {
     let Some(id) = jump_host else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
     let profiles = profiles.ok_or_else(|| {
         ProfileError::Invalid("a jump host needs an open workspace to take it from".into())
     })?;
-    profiles.jump_hosts_through(id)
+    let proxy = profiles.proxy(id)?;
+    // A quick connection never runs a program the workspace names (#127).
+    if let Some(command) = proxy.as_ref().and_then(|proxy| proxy.as_command()) {
+        return Err(ProfileError::Invalid(format!(
+            "the jump host {id} is reached through the proxy command {}, which a quick connection never runs: open a host of the workspace behind it instead",
+            command.spec
+        )));
+    }
+    Ok((profiles.jump_hosts_through(id)?, proxy))
 }
 
 /// The SSH target for `quick`, with the other settings a host has at their
@@ -81,7 +90,7 @@ pub fn quick_ssh_target(
     profiles: Option<&Profiles<'_>>,
     quick: QuickSsh,
 ) -> Result<SshTarget, ProfileError> {
-    let jump_hosts = jumps(profiles, quick.jump_host.as_ref())?;
+    let (jump_hosts, proxy) = jumps(profiles, quick.jump_host.as_ref())?;
     let auth = match quick.login {
         QuickLogin::Password(password) => SshAuth::Password(password),
         QuickLogin::KeyFile(key_file) => SshAuth::PrivateKey {
@@ -105,6 +114,7 @@ pub fn quick_ssh_target(
         keepalive_max: DEFAULT_KEEPALIVE_MAX,
         anti_idle: None,
         terminal_type: quick.terminal_type,
+        proxy,
     })
 }
 
@@ -113,13 +123,17 @@ pub fn quick_telnet_target(
     profiles: Option<&Profiles<'_>>,
     quick: QuickTelnet,
 ) -> Result<TelnetTarget, ProfileError> {
+    let (jump_hosts, proxy) = jumps(profiles, quick.jump_host.as_ref())?;
     Ok(TelnetTarget {
+        line: Default::default(),
         host: quick.host,
         port: quick.port,
         connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         anti_idle: None,
-        jump_hosts: jumps(profiles, quick.jump_host.as_ref())?,
+        jump_hosts,
         terminal_type: quick.terminal_type,
+        tls: None,
+        proxy,
     })
 }
 
@@ -138,9 +152,11 @@ impl Workspace {
     /// Creates the host `name` in the folder at `folder` from a quick
     /// connection: its address, protocol, port (when not the protocol's
     /// own), jump host, legacy-crypto switch and terminal type (each only
-    /// when it differs from what the host inherits from its folders). No username, password or key: the host logs in through
-    /// a credential profile, chosen as for any host. Returns its id; the
-    /// host is not left half made when a setting is refused.
+    /// when it differs from what the host inherits from its folders). No
+    /// username, password or key: the host logs in through a credential
+    /// profile, chosen as for any host. Returns its id. The host file is
+    /// written once, whole: no reader sees it without its settings, and
+    /// nothing is left when a setting is refused or the write fails.
     pub fn save_quick_host(
         &mut self,
         folder: &str,
@@ -166,42 +182,26 @@ impl Workspace {
             }
             None => None,
         };
-        let id = self.create_host(folder, name, &quick.address)?;
-        match self.quick_settings(&id, folder, quick, jump) {
-            Ok(host) => {
-                if let Err(error) = self.write_host(&host) {
-                    let _ = self.delete_host(&id);
-                    return Err(error);
-                }
-                Ok(id)
-            }
-            Err(error) => {
-                let _ = self.delete_host(&id);
-                Err(error)
-            }
-        }
+        let settings = self.quick_settings(folder, quick, jump)?;
+        // One write of the whole file (#409): nothing reads the host with
+        // its address alone, and a failed write leaves no host.
+        self.create_host_with(folder, name, &quick.address, &settings)
     }
 
-    /// The new host `id` with the settings that make it connect as `quick`
-    /// did: each one is written when what the host inherits from its
-    /// folders differs, and left to be inherited when it is the same. A
-    /// jump host the folders set cannot be switched off, so a quick
-    /// connection without one is refused there.
+    /// The settings that make a new host in the folder at `folder` connect
+    /// as `quick` did: each one is set when what the host would inherit
+    /// from its folders differs, and left to be inherited when it is the
+    /// same. A jump host the folders set cannot be switched off, so a
+    /// quick connection without one is refused there.
     fn quick_settings(
         &self,
-        id: &HostId,
         folder: &str,
         quick: &QuickHost,
         jump: Option<HostId>,
-    ) -> Result<crate::workspace::Host, EditError> {
-        let mut host = self
-            .host(id)
-            .cloned()
-            .ok_or_else(|| EditError::Invalid(format!("{id} was not created")))?;
+    ) -> Result<Settings, EditError> {
         let inherited = self
-            .resolve_host(id)
-            .ok_or_else(|| EditError::Invalid(format!("{id} was not created")))?
-            .settings;
+            .resolve_folder(folder)
+            .ok_or_else(|| EditError::NotFound(folder.to_string()))?;
         let inherited_jump = inherited
             .jump_host
             .as_ref()
@@ -221,7 +221,7 @@ impl Workspace {
             .port
             .as_ref()
             .map_or(default_port, |port| port.value);
-        host.settings = Settings {
+        Ok(Settings {
             protocol: (inherited.protocol.value != quick.protocol).then_some(quick.protocol),
             port: (inherited_port != quick.port).then_some(quick.port),
             jump_host: jump
@@ -232,8 +232,7 @@ impl Workspace {
                 .then_some(quick.legacy_crypto),
             terminal_type: (inherited.terminal_type.value != quick.terminal_type)
                 .then_some(quick.terminal_type),
-            ..host.settings
-        };
-        Ok(host)
+            ..Settings::default()
+        })
     }
 }

@@ -236,7 +236,7 @@ class FillIn(BridgeTest):
         agent = {"username": "u", "auth": {"kind": "agent"}, "enable_secret": None}
         junos = enrich.driver_arguments(host, agent, "junos")
         self.assertEqual(junos["timeout"], 15)
-        self.assertEqual(junos["optional_args"], {"port": 22, "use_keys": True, "allow_agent": True})
+        self.assertEqual(junos["optional_args"], {"port": 22, "allow_agent": True})
         ios = enrich.driver_arguments(host, agent, "ios")
         self.assertEqual(ios["optional_args"]["port"], 22)
 

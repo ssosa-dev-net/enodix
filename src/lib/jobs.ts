@@ -4,6 +4,7 @@
 // only shows the pre-flight list and the progress.
 
 import { invoke } from "@tauri-apps/api/core";
+import { guardedLines, type GuardHit, type GuardedLine } from "./paste";
 import type { Environment, PlatformInUse } from "./workspace";
 
 /** Which hosts a job runs on. */
@@ -45,7 +46,13 @@ export type JobStep =
    * allowed), keeping its name. Without `overwrite`, a file of that name
    * and size is "already there" and another size fails.
    */
-  | { kind: "sendFile"; file: string; destination: string; overwrite: boolean };
+  | { kind: "sendFile"; file: string; destination: string; overwrite: boolean }
+  /**
+   * Fetches the file at `path` on each host (host variables allowed) into
+   * `<folder>/<host>/`, keeping its name. A file already there is never
+   * replaced: the new one gets a numbered name, unless `overwrite`.
+   */
+  | { kind: "fetchFile"; path: string; folder: string; overwrite: boolean };
 
 /**
  * The host id a script job's one output (and state) goes under: no host
@@ -66,6 +73,7 @@ export function stepTitle(step: JobStep): string {
   if (step.kind === "script") return `Script ${step.path}`;
   if (step.kind === "enrich") return "Fill in from devices";
   if (step.kind === "sendFile") return `Send ${fileName(step.file)}`;
+  if (step.kind === "fetchFile") return `Fetch ${fileName(step.path)}`;
   return "Config backup";
 }
 
@@ -113,6 +121,23 @@ export interface PlannedHost {
   id: string;
   name: string;
   address: string;
+  /**
+   * How it is reached, as its settings say (#134): pre-flight marks a host
+   * reached over telnet, whose login and commands go unencrypted.
+   */
+  protocol?: "ssh" | "telnet" | "raw" | "serial";
+  /** Telnet runs over TLS for it (#133): encrypted, not marked. */
+  tls?: boolean;
+  /**
+   * For a host on a serial console: its port (#134). One job's host at a
+   * time runs on a port, and a port open in a terminal fails the host.
+   */
+  serialPort?: string;
+  /**
+   * For a host on a serial console: the line the job logs out with at the
+   * end (#134); none: the console stays logged in.
+   */
+  logout?: string;
   environment: Environment | null;
   /**
    * The platform definition that drives it (a script job: the platform as
@@ -121,6 +146,10 @@ export interface PlannedHost {
   platform: string;
   /** For sending a file: the path it gets on the host. */
   destination?: string;
+  /** For fetching a file: the path it is fetched from on the host. */
+  fetchFrom?: string;
+  /** For fetching a file: the folder on this computer it goes into. */
+  fetchInto?: string;
   /**
    * For a job that sends the definition's commands (a snippet, a config
    * backup) or a file into its file folder: the definition, and whether it
@@ -156,11 +185,39 @@ export interface PlannedHost {
   lines?: PlannedLine[];
   /** Whether those lines differ from what most hosts get. */
   differs?: boolean;
+  /**
+   * Which of `lines` run a command that can take a device down (#120),
+   * numbered as those lines from 1; the start needs them confirmed where
+   * the guard asks (`guardAsks`).
+   */
+  guarded?: GuardHit[];
 }
 
-/** What a line of a host's pre-flight is for. */
+/** Whether a job's start needs the user's yes to its guarded lines
+ * (#120): a production host's always, another host's when the user's
+ * preference says so. The shell holds a start to the same rule. */
+export function guardAsks(plan: JobPlan, outsideProduction: boolean): boolean {
+  return plan.hosts.some(
+    (host) =>
+      (host.guarded ?? []).length > 0 &&
+      (host.environment === "production" || outsideProduction),
+  );
+}
+
+/** Every host's guarded lines, each line once with the hosts it goes to. */
+export function jobGuardedLines(plan: JobPlan): GuardedLine[] {
+  return guardedLines(
+    plan.hosts.map((host) => ({
+      name: host.name,
+      guarded: host.guarded ?? [],
+    })),
+  );
+}
+
+/** What a line of a host's pre-flight is for: "step" is a line of the
+ * preview of a snippet with steps (#162), an answer, a stop or one step. */
 export type LineKind =
-  "privilege" | "enableSecret" | "paging" | "line" | "show";
+  "privilege" | "enableSecret" | "paging" | "line" | "show" | "step";
 
 /** One thing a host will be sent, as pre-flight shows it. */
 export interface PlannedLine {
@@ -283,6 +340,8 @@ export interface JobPlan {
 
 export type HostState =
   | { kind: "waiting" }
+  /** A host on a serial console waiting for its port (#134). */
+  | { kind: "waitingForPort"; port: string }
   | { kind: "connecting" }
   | { kind: "running" }
   | { kind: "done" }
@@ -290,6 +349,16 @@ export type HostState =
   | { kind: "alreadyThere" }
   | { kind: "failed"; reason: string }
   | { kind: "cancelled" };
+
+/** A host's state for the user, `labels` naming each kind. */
+export function stateText(
+  state: HostState,
+  labels: Record<HostState["kind"], string>,
+): string {
+  return state.kind === "waitingForPort"
+    ? `Waiting for ${state.port}`
+    : labels[state.kind];
+}
 
 /** Whether a host has finished, one way or another. */
 export function isFinal(state: HostState): boolean {
@@ -314,28 +383,79 @@ export interface HostResult {
   exit_status: number | null;
   /** For a file job: the bytes sent, once the file went through. */
   bytes: number | null;
+  /** For a fetch job: what was fetched. */
+  fetched?: FetchedFile | null;
+}
+
+/** The file a fetch job brought from a host. */
+export interface FetchedFile {
+  /** Where it was saved. */
+  path: string;
+  size: number;
+  hashes?: { md5: string; sha256: string };
 }
 
 /** What writing a backup run to the git store did (#163). */
 export type GitOutcome =
-  | { kind: "committed"; commit: string; hosts: number; files: string[] }
-  | { kind: "unchanged"; hosts: number }
+  | {
+      kind: "committed";
+      commit: string;
+      hosts: number;
+      files: string[];
+      /** Lines the masking check found a value on that the rules had
+       * left (#346): masked too, but worth a look. */
+      mayHoldSecret?: { file: string; lines: number[] }[];
+      refused?: RefusedFile[];
+    }
+  | { kind: "unchanged"; hosts: number; refused?: RefusedFile[] }
   | { kind: "failed"; reason: string };
+
+/** A host's file the git store did not write, and why (#358): a link,
+ * junction or hard link in its way, say. */
+export interface RefusedFile {
+  file: string;
+  reason: string;
+}
+
+/** ` Not written: Site/r1.cfg (why).`, or nothing. */
+function refusedText(refused: RefusedFile[] | undefined): string {
+  if (!refused?.length) return "";
+  const list = refused
+    .map(({ file, reason }) => `${file} (${reason})`)
+    .join("; ");
+  return ` Not written: ${list}.`;
+}
 
 /** One line for the user about a git store outcome. */
 export function gitOutcomeText(outcome: GitOutcome): string {
   if (outcome.kind === "failed")
     return `The git store was not updated: ${outcome.reason}`;
   const hosts = `${outcome.hosts} host${outcome.hosts === 1 ? "" : "s"}`;
-  return outcome.kind === "committed"
-    ? `Committed ${outcome.commit} to the git store: ${outcome.files.length} of ${hosts} changed.`
-    : `Nothing to commit to the git store: ${hosts} unchanged.`;
+  if (outcome.kind !== "committed")
+    return `Nothing to commit to the git store: ${hosts} unchanged.${refusedText(outcome.refused)}`;
+  const text = `Committed ${outcome.commit} to the git store: ${outcome.files.length} of ${hosts} changed.`;
+  const refused = refusedText(outcome.refused);
+  const flagged = outcome.mayHoldSecret ?? [];
+  if (flagged.length === 0) return text + refused;
+  const where = flagged
+    .map(
+      ({ file, lines }) =>
+        `${file} line${lines.length === 1 ? "" : "s"} ${lines.join(", ")}`,
+    )
+    .join("; ");
+  return `${text} May hold a secret (masked by the check, worth a look): ${where}.${refused}`;
 }
 
 export type JobEvent =
   | { kind: "state"; host: string; state: HostState }
   | { kind: "output"; host: string; text: string }
-  | { kind: "backup"; host: string; outcome: SaveOutcome }
+  | {
+      kind: "backup";
+      host: string;
+      outcome: SaveOutcome;
+      /** Why it did not delete all the host's retention asks (#357). */
+      retention?: string;
+    }
   | { kind: "gitStore"; outcome: GitOutcome }
   | { kind: "progress"; host: string; done: number; total: number | null }
   | { kind: "finished"; hosts: HostResult[]; file?: SentFile };
@@ -396,11 +516,13 @@ export function startJob(
   parallel: number,
   label: string,
   previewed: string,
+  confirmedGuarded = false,
 ) {
   return invoke<StartedJob>("job_start", {
     plan,
     previewed,
     confirmedProduction,
+    confirmedGuarded,
     parallel,
     label,
   });
@@ -422,6 +544,8 @@ export interface RunHost {
   destination?: string;
   /** For a file job: the bytes sent, once the file went through. */
   bytes?: number;
+  /** For a fetch job: what was fetched, where, with its checksums. */
+  fetched?: FetchedFile;
 }
 
 /** A kept run, as its description says. */
@@ -655,6 +779,9 @@ export function unsaveable(step: JobStep, target: JobTarget): string | null {
   }
   if (step.kind === "sendFile") {
     return "Sending a file cannot be saved as a job: it names a file on this computer.";
+  }
+  if (step.kind === "fetchFile") {
+    return "Fetching a file cannot be saved as a job: it names a folder on this computer.";
   }
   if (target.kind === "hosts" && target.ids.length !== 1) {
     return "Only a job on a folder, a saved filter or one host can be saved.";

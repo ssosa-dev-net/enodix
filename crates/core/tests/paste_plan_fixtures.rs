@@ -11,7 +11,11 @@
 use std::fs;
 use std::path::PathBuf;
 
-use enodix_core::paste::{plan_paste, PasteRules, PasteSafety};
+use enodix_core::guard::CommandGuard;
+use enodix_core::keymap::KeyAction;
+use enodix_core::paste::{plan_paste, PasteGate, PasteRules, PasteSafety, SessionNow};
+use enodix_core::preferences::Preferences;
+use enodix_core::session::SessionId;
 use enodix_core::workspace::{Encoding, Environment};
 use serde_json::{json, Value};
 
@@ -26,6 +30,13 @@ const CASES: &[(&str, Option<Environment>, Encoding)] = &[
     ),
     ("show version\nshow clock\n", None, Encoding::Utf8),
     ("conf t\nend\n", None, Encoding::Utf8),
+    // A keymap text with two lines (#101).
+    ("conf t\nreload\n", None, Encoding::Utf8),
+    (
+        "conf t\nreload\n",
+        Some(Environment::Production),
+        Encoding::Utf8,
+    ),
     ("show run\n", None, Encoding::Utf8),
     ("reload\n", None, Encoding::Utf8),
     ("reload\n", Some(Environment::Production), Encoding::Utf8),
@@ -47,6 +58,17 @@ const CASES: &[(&str, Option<Environment>, Encoding)] = &[
     ),
 ];
 
+/// The keys the interface tests press (#374, #375): a mapping's text as
+/// the user writes it in Preferences, and the host's environment. Planned
+/// as the shell plans a mapped key (`PasteGate::plan_mapped`); the entry's
+/// `text` is the text the mapping pastes, `key` is true.
+const KEYS: &[(&str, Option<Environment>)] = &[
+    ("show version\\r", None),
+    ("^Ushow ip int br\\r", None),
+    ("^Ushow ip int br\\r", Some(Environment::Production)),
+    ("^Ureload\\r", None),
+];
+
 fn path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../src/test/paste-plans.json")
 }
@@ -64,11 +86,43 @@ fn planned() -> Value {
                 };
                 json!({
                     "text": text,
+                    "key": false,
                     "environment": environment,
                     "encoding": encoding,
                     "plan": plan_paste(text, &safety, PasteRules::default()),
                 })
             })
+            .chain(KEYS.iter().map(|&(written, environment)| {
+                let preferences = Preferences {
+                    keymap: [(
+                        "F5".to_string(),
+                        KeyAction::Send {
+                            text: written.into(),
+                        },
+                    )]
+                    .into(),
+                    ..Preferences::default()
+                }
+                .normalized();
+                let mapped = preferences.mapped_paste("F5").expect("a mapped paste");
+                let now = SessionNow {
+                    safety: PasteSafety {
+                        environment,
+                        ..PasteSafety::default()
+                    },
+                    guard: CommandGuard::everywhere(),
+                    connection: Some(1),
+                };
+                let planned =
+                    PasteGate::new().plan_mapped(SessionId(1), &mapped, now, PasteRules::default());
+                json!({
+                    "text": mapped.text(),
+                    "key": true,
+                    "environment": environment,
+                    "encoding": Encoding::Utf8,
+                    "plan": planned.plan,
+                })
+            }))
             .collect(),
     )
 }

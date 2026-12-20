@@ -42,9 +42,18 @@ A profile has a name, a username and one way to log in:
   agent does not hold it, the login fails at once, without reaching the
   device. A failed login says how many keys were tried.
 
-  Scripts and the Python bridge (Nornir, Netmiko) do not follow the key you
-  pick: their library tries every key the agent holds, so **Only this key**
-  does not hold there.
+  The key you pick holds outside the app's own SSH too. A host opened with
+  the system's ssh client is given the key's public half (`-i`, with
+  `IdentitiesOnly=yes` for **Only this key**), so OpenSSH asks the agent
+  for that key alone, or first. Scripts and the Python bridge (Nornir,
+  Netmiko, NAPALM's Netmiko-based drivers, host enrichment) give paramiko
+  that key alone, or first; scrapli gets it alone with **Only this key**.
+  With **Only this key** and a key the agent does not hold, those hosts get
+  no login, as in the app, and so do the libraries that cannot be held to
+  one key (NAPALM drivers that do not go through Netmiko, such as Junos).
+  Scripts are given the key itself, never a certificate the agent holds
+  for it, and a key named by a certificate's comment alone is not found
+  there.
 
 Any profile can also have an **Enable secret**, for devices that ask for a
 second password when you go into privileged mode. Jobs use it to answer that
@@ -89,6 +98,24 @@ what to do with a passphrase that opens the key:
 
 With neither box ticked the passphrase is used once. A remembered passphrase
 that stops opening the key (you changed it) is asked for again.
+
+The app's own questions are marked **This app asks** and have an accented
+frame: the key's passphrase (it opens the key on this computer and is never
+sent anywhere), the vault's master password when a terminal or the window
+asks for it (it stays on this computer), and the login the app asks for
+when a host has no stored one (the card says "Your answer is sent to
+<host>", and its button reads **Send to <host>**).
+
+A question the device (or a jump host) asks during its login never has that
+mark or frame. Its card starts with a line naming the host, such as
+"10.0.0.1 asks; your answer is sent to it.", which stays in view as the card
+scrolls; the device's own words are quoted below it, labels included, and
+the button reads **Send to 10.0.0.1**. Whatever the quoted words say, the
+answer goes to that host: a device can call its question "Key passphrase" or
+say the vault is locked, so never type a passphrase or the vault's password
+into a card that names a host as the one asking. The app shows at most a few
+lines of a device's instructions, and a device that asks more than 16
+questions in one round fails the login.
 
 Jobs cannot ask. A host whose key is encrypted with no stored passphrase is
 **skipped** in the pre-flight list with that reason, unless you gave the
@@ -135,6 +162,99 @@ The first time you reach a device you will also be asked about its host key:
 **Trust once**, or **Trust and remember**. Check the fingerprint with the
 device before you trust it.
 
+## When a host's address changes
+
+The host file says where a host is, so a pulled change (or an edit by
+anyone who can write the workspace) can point a stored login at another
+machine. The app remembers, on this computer, where each host's stored
+login last went and with what: the address and port, the proxy, whether
+over TLS, the way (SSH, or a telnet or serial login answered from the
+profile) and the profile. A change in any of them is asked about as a
+changed address is:
+
+- **A profile with a password** (or an enable secret) asks before it is
+  sent to the new address, in the pane: "r1 was 10.0.0.1 and is now
+  203.0.113.9". **Stop** sends nothing; **Send it there** connects and
+  remembers the new address, so it is not asked again. A jump host's
+  profile is checked the same way.
+- **A profile with a private key or the SSH agent** connects without asking
+  (the device gets nothing it can use again), and the host-key card says
+  where the host was when it asks about the new address's key.
+- **The automatic reconnect** stops when the address changed while it
+  waited, and says why; press Enter to connect, and be asked as above.
+- **A password you typed** for a session is asked about the same way when
+  you reconnect by hand after the host's address changed.
+- **A job** skips such a host, with the reason: connect to it once from the
+  Hosts view, or confirm it in the card at the bottom of the window.
+- **A telnet or serial login answered from the profile** (the host's
+  **Answer the login** setting) is checked the same way, by its own place:
+  the telnet address and port, or the serial port ("sw1 was the serial port
+  COM3 and is now the serial port COM4"). Its place is kept apart from the
+  host's SSH one, so reaching a host both ways is no move. The checked
+  place is where the session connects: through a console server with a
+  login of its own, the stored username and password go to the console
+  server, and the device behind it asks its own questions, which are left
+  to you. A password question that does not follow the username the
+  session answered (a console left at `enable`) is never answered. With
+  **Enter enable mode** on as well, the profile's enable secret counts as
+  a stored secret too: a changed place asks first even for a profile that
+  logs in with a key or the agent. A
+  banner line that is only `Password:`, followed by a pause of more than
+  a quarter of a second, looks like a question (see
+  [sessions.md](sessions.md)).
+
+- **Another profile** on the same host asks before its password goes: "r1
+  at 10.0.0.1 logged in with the profile lab and would now be sent the
+  login of the profile prod". A profile you choose in the app (the host
+  editor, a folder's settings, a setting written to several hosts) is your
+  choice and asks nothing; the same change in a pulled file asks.
+- **Another way**: a host that only ever logged in over SSH asks before its
+  password is answered over telnet, at the same address or another ("r1 was
+  over SSH at 10.0.0.1 port 22 and is now over telnet at 10.0.0.1 port 23").
+- **TLS turned off** asks whatever the port ("r1 was 10.0.0.1 port 992 over
+  TLS and is now 10.0.0.1 port 992 in clear"), and the automatic reconnect
+  never goes on in clear. TLS turned on asks nothing.
+- **A host this computer has not seen** (a host file a pull added, or one
+  renamed outside the app) asks before its first stored password: "evil at
+  203.0.113.9 is new on this computer: the login of the profile prod has not
+  gone to it from here before". The first time a workspace is opened here,
+  its hosts are taken as they are: the app remembers what each one is then
+  (its address and port, the way, TLS, the profile it names), and the same
+  for each host you add in the app (a new host, an import, a quick
+  connection saved); the ones you rename or move in it keep theirs. A host
+  edited outside the app before its first login asks too ("r2 was 10.0.0.2
+  when this computer first saw it and is now 203.0.113.9; it named the
+  profile lab then and would now be sent the login of the profile prod"),
+  and so does one removed and added again outside the app.
+
+A card at the bottom of the window says how many stored logins wait;
+**Review** lists them, grouped by profile, each saying what changed. Open
+a profile's list to see its hosts; **Send it to N hosts** then confirms
+the list as you opened it (and only that: a host added or changed since
+still waits); **Not now** leaves them asking. A pull that adds a hundred
+hosts is so answered in one click per profile, rather than one connection at
+a time. Until then a job leaves such hosts out with the reason, and
+`enodix-cli credentials` refuses them.
+
+Places remembered by versions before this check (which did not record the
+profile) ask once, in the same card, saying the profile was not recorded.
+The hosts of such a workspace that never logged in here are taken as they
+are on the first open after the update, and ask nothing. A host whose
+login with a private key or the SSH agent has nothing to compare with
+logs in without a question, as it gives the device nothing to keep.
+
+## A copy of a workspace
+
+A workspace's profiles are kept under the id in its `_workspace.yaml`. A
+copy of the folder, or another workspace that writes the same id, would
+reach them. The first folder an id is opened from may use its profiles;
+the same id opened from another folder shows a card at the bottom of the
+window: **Use them here** lets that folder use them from now on, **Not
+now** leaves its hosts asking for the login as if no profile were set up,
+and its named secrets cannot be read or changed from there.
+To make a copy a workspace of its own instead, delete its
+`_workspace.yaml`.
+
 ## Named secrets
 
 A **named secret** is a name and a text value, such as an API token for your
@@ -145,18 +265,31 @@ Under **Secrets** in the Credentials view, click the plus, give it a **Secret
 name** and a **Value**, and **Save**. Only the names are shown afterwards; the
 pencil replaces a value and the trash can deletes the secret.
 
+A secret that logs in to a proxy (`username:password`, named by a host's
+**Proxy login** setting) must be marked as one: tick **A proxy login** when
+adding it, or the **Proxy** box beside it in the list. Only a marked secret
+is ever sent to a proxy; leave tokens and keys kept for scripts unmarked, so
+a workspace that names one as a proxy login (a pulled change, say) gets a
+refusal rather than your token. The mark is kept on this computer, and
+deleting the secret removes it. The first time a proxy login would go to a
+proxy, the app asks first, naming the proxy.
+
 ## Where they are kept
 
 By default profiles and secrets go into **Windows Credential Manager**, for
-your account on this computer. Nothing to set up.
+your account on this computer; on **Linux**, into your desktop's **Secret
+Service** (GNOME Keyring or KWallet, normally the login keyring). Nothing to
+set up.
 
 If you prefer, the **vault** keeps them in one encrypted file behind a master
 password you choose. The line at the top of the Credentials view says which
 store is in use: kept in the keychain, kept in the vault (unlocked or
 locked).
 
-**Linux** has no keychain support, so the vault is the only store and must be
-on before a profile can be saved. The first time you save one, the app
+On **Linux** without a Secret Service (a headless or SSH session, WSL, a
+desktop without a keyring), the Credentials view says "No keychain is
+available here" and why, and the vault is the only store: it must be on
+before a profile can be saved. The first time you save one, the app
 explains this and offers **Turn on the vault…**; what you typed is kept
 meanwhile.
 
@@ -176,10 +309,42 @@ back to Credential Manager).
 ### Locking and unlocking
 
 With the vault on, the app asks for the master password when it starts, on an
-unlock screen before anything else. It stays unlocked until you close the
-app; it does not lock itself while you are away. If you cannot remember the
-password, **Start over** on the unlock screen deletes the vault and every
-profile and secret in it, after asking. Your workspaces are not touched.
+unlock screen before anything else. If you cannot remember the password,
+**Start over** on the unlock screen deletes the vault and every profile and
+secret in it, after asking. Your workspaces are not touched.
+
+To lock it again while the app runs, click **Lock** beside "Vault unlocked" in
+the status line, or choose **Lock the vault** in the palette (Ctrl+K). To have
+it lock itself, set **Lock the vault after … minutes without input** under
+Preferences, Security (0, as it starts, is never; time the computer spends
+asleep counts). **Lock when the computer locks or sleeps**, beside it and on as
+it starts, locks the vault when you lock the computer (Windows+L) or it goes
+to sleep or hibernates, on Windows and on Linux (through logind, which GNOME,
+KDE and most desktops tell when they lock; on a system without it the app
+cannot tell). It locks when the computer locks, not when a screen saver
+starts. On macOS it does not lock with the computer yet. When the app cannot
+hear the computer lock (macOS, a Linux system without logind, Windows
+refusing its notifications just after you log in), a note beside the option
+says so and offers **Lock after 15 minutes** without input instead. Locking wipes the master key and the profiles and secrets read
+from the vault from the app's memory, and drops the passwords it keeps to log
+in again later: for session reconnects (telnet and serial login answers and
+the backup on login too; a reconnect made after the lock backs up nothing), for
+the job pre-flights on screen
+(plan the job again), and for Files tabs on devices with SCP only (the tab
+offers **Unlock**). Scripts are told the vault is locked. Your open sessions
+stay connected. A session waiting for you when the vault locks (its host-key
+card or key passphrase) ends if it would send a stored login afterwards, and
+a key passphrase given after a lock is not remembered. When a session ends, its reconnect asks for the master
+password first if its login is a stored profile, and asks for the password
+again if you typed it. **Unlock** in the status line (or **Unlock the vault**
+in the palette) types the master password again.
+
+What a lock does not reach: an open connection keeps the login it logged in
+with until it ends; a job already running finishes the hosts it has
+connected to (the hosts still waiting their turn lose their logins and fail,
+saying the vault was locked: run the job again after unlocking); an `enodix-cli tunnel` chain runs in its own process and
+keeps what it read until it ends. A computer that loses power, or sleeps
+without telling the app, does not lock the vault first.
 
 ## How scripts get logins
 
@@ -222,6 +387,9 @@ system keychain itself.
 
 - Profiles and secrets belong to this computer. They do not travel with the
   workspace, so each person on a team sets up their own.
+- A new host that names an existing profile is not asked about: its first
+  login is to whatever address its file gives. Read a pulled change that
+  adds hosts as you would any other.
 - A forgotten master password cannot be recovered.
 - A vault that is not unlocked in the running app cannot be used by an
   unattended script run with no terminal; it is refused with a message
@@ -232,4 +400,7 @@ system keychain itself.
   another key, is passed over without a word (as by `ssh`); the key then
   logs in on its own. An expired certificate is offered, and the server
   refuses it.
-- On Linux the vault is the only store.
+- On Linux without a Secret Service in the session, the vault is the only
+  store. A keyring that starts after the app is found without a restart:
+  the app looks again when the Credentials view opens and when a login is
+  next needed, at most every half minute.
