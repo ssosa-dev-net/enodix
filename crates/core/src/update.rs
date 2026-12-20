@@ -120,14 +120,15 @@ impl UpdateSource {
         Ok(Self { url })
     }
 
-    /// The release server to ask: `override_address` when given (it wins,
-    /// and a bad one means no check, never a fall-back to another server),
-    /// else `built_in` (a release build's), else none.
+    /// The release server to ask: `override_address` when it is one the
+    /// release server may have (https, or plain http to this computer),
+    /// else `built_in` (a release build's), else none. A bad override is
+    /// ignored (#98): it never silences the check of a release build, and
+    /// [`crate::launch::Launch`] says so in the app's log.
     pub fn choose(override_address: Option<&str>, built_in: Option<&str>) -> Option<Self> {
-        match override_address {
-            Some(text) => Self::new(text).ok(),
-            None => Self::new(built_in?).ok(),
-        }
+        override_address
+            .and_then(|text| Self::new(text).ok())
+            .or_else(|| Self::new(built_in?).ok())
     }
 
     pub fn url(&self) -> &str {

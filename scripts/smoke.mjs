@@ -1967,7 +1967,9 @@ function startApp(env = {}) {
   netLogs.copies += 1;
   const browserArguments = `--remote-debugging-port=${DEVTOOLS_PORT} ${netLogArguments(netLogs.file)}`;
   if (process.env.SMOKE_WEBVIEW2_POLICY) webviewPolicy(browserArguments);
-  const app = spawn(join(APP_FOLDER, "enodix.exe"), [], {
+  // --smoke: only a test run honours the credential store and web links
+  // variables below, and its windows say so in a banner (#98).
+  const app = spawn(join(APP_FOLDER, "enodix.exe"), ["--smoke"], {
     stdio: "inherit",
     env: {
       ...process.env,
@@ -1989,6 +1991,33 @@ function startApp(env = {}) {
   children.push(app);
   apps.push(app);
   return app;
+}
+
+/**
+ * The test run's banner (#98): the app is started with `--smoke` (only
+ * then does it honour ENODIX_CREDENTIAL_STORE and ENODIX_WEB_LINKS_TO), and
+ * the window says so for the whole run, in a banner that takes no click.
+ */
+async function smokeRunBanner({ evaluate, step }) {
+  await until("the test run's banner", () =>
+    evaluate(`!!document.querySelector("[data-smoke-banner]")`),
+  );
+  const banner = await evaluate(`(() => {
+    const banner = document.querySelector("[data-smoke-banner]");
+    const box = banner.getBoundingClientRect();
+    return {
+      text: banner.textContent.trim(),
+      pointerEvents: getComputedStyle(banner).pointerEvents,
+      shown: box.width > 0 && box.height > 0,
+    };
+  })()`);
+  if (
+    !/Test run \(--smoke\)/.test(banner.text) ||
+    banner.pointerEvents !== "none" ||
+    !banner.shown
+  )
+    fail(`the test run's banner: ${JSON.stringify(banner)}`);
+  step("started with --smoke, the window shows the test run's banner");
 }
 
 /** Keeps what the network log of the copies so far shows. */
@@ -3155,6 +3184,9 @@ async function main() {
     );
   }
   step("the interface typeface and icons are bundled: no request left the app");
+
+  // Started with --smoke, the window says it is a test run (#98).
+  await smokeRunBanner({ evaluate, step });
 
   // The app draws its own frame (#80).
   await windowFrame({ evaluate, mouse, step });
