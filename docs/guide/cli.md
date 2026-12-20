@@ -105,7 +105,10 @@ has `synced`: `true` when its host carries the device's id, so
 the same name (never touched) and for every device that is not `exists`.
 A device renamed in the system has `rename` (`from`, `to`, and `refused`
 when another host of its folder already has the new name): its host keeps
-its name unless you apply with `--update --rename`. A `synced` host also
+its name unless you apply with `--update --rename`. Renames are never
+followed by themselves: standard error lists each such host as `r1 would be
+renamed r1-new (apply --update --rename follows it)`, and the summary counts
+them. A `synced` host also
 has `clearsOnUpdate` (`fields`, `tags`, `custom`) when `apply --update` would
 clear something on it; it is shown whether or not you will pass `--update`,
 and standard error says it in words. The preview ends with a `digest` of
@@ -145,7 +148,12 @@ wrote are kept. A host written by an earlier version has no record yet: its
 first update records one and clears nothing; the tags it has that the
 system gives are taken as the sync's. With `--rename` an update also gives a renamed device's host
 its new name (`name:` in the file; the file keeps its name and the host its
-id), unless another host of its folder has that name.
+id), unless another host of its folder has that name. An apply without
+`--rename` lists the hosts it left with their old name, on standard error
+(`r1 would be renamed r1-new (run with --rename)`, or `(run with --update
+--rename)` without `--update`, and a count in its summary when there are
+any) and in its JSON as `would_rename`, each entry with only `from` and
+`to`; a rename a host cannot take is not among them: the preview says why.
 
 To apply exactly what you reviewed, as a scheduled run should, pass the
 preview's digest: `apply --update --expect-digest <digest>` writes nothing
