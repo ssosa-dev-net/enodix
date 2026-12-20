@@ -156,7 +156,7 @@
     pasteWaitEnd,
     pasteWaitLine,
     planPaste,
-    type ControlLine,
+    type ShownControlLine,
     type GuardedLine,
     type PastePlan,
   } from "./paste";
@@ -490,7 +490,7 @@
     environment: Environment | null;
     lineDelayMs: number;
     controls: boolean;
-    controlLines: ControlLine[];
+    controlLines: ShownControlLine[];
     controlLineCount: number;
     markerRemoved: boolean;
     guarded: GuardedLine[];

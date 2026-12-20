@@ -550,7 +550,10 @@ is put in at once: it runs nothing until you press Enter.
   text it names the first three lines that hold them, each with its
   characters (`Line 390: ^[ (U+001B)`), and how many more lines do, so a
   long paste cannot hide them below what the card shows: only the text
-  scrolls, never the line count, these warnings or the buttons. Text copied
+  scrolls, never the line count, these warnings or the buttons. In a paste
+  to several sessions where a snippet is filled differently for some, a
+  line of such a session's own text says whose it is (`Line 2 of the text
+  for r3`), counted in that text. Text copied
   from a web page can hide a command this way. The
   bracketed-paste end marker (`ESC [ 201 ~`) is never sent: it would end the
   terminal's paste early, so the paste is cleaned of it and the card says so.

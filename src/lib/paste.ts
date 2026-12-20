@@ -58,28 +58,54 @@ export interface ControlLine {
   characters: string[];
 }
 
-/** The lines that hold control characters in a paste to several sessions
- * (each member's own plan): each line once, with every character any
- * member's text has on it, in line order; and how many lines hold them
- * (the most of any member). */
+/** A line with control characters as a question names it. */
+export interface ShownControlLine extends ControlLine {
+  /** In a paste to several sessions, the members whose own text it is
+   * in, when the question shows that text apart (a snippet filled for
+   * each member); its number then counts that text's lines. Empty for a
+   * line of the text the question shows first. */
+  sessions: string[];
+}
+
+/** The lines that hold control characters in a paste, from each member's
+ * own plan (one for a paste into one session), and how many lines hold
+ * them. `text` is what the question shows apart for that member, null or
+ * absent for the text it shows first (the first member's). Members with
+ * the same text count once; the lines of a text shown apart name its
+ * members. In line order, a line of the first text before the others of
+ * its number. */
 export function controlLinesOf(
-  plans: { controlLines?: ControlLine[]; controlLineCount?: number }[],
-): { controlLines: ControlLine[]; controlLineCount: number } {
-  const lines: ControlLine[] = [];
-  let count = 0;
+  plans: {
+    name?: string;
+    text?: string | null;
+    controlLines?: ControlLine[];
+    controlLineCount?: number;
+  }[],
+): { controlLines: ShownControlLine[]; controlLineCount: number } {
+  // Each text once: the members it goes to (those with a text of their
+  // own) and the first of their plans, which are alike.
+  const texts = new Map<
+    string | null,
+    { plan: (typeof plans)[number]; sessions: string[] }
+  >();
   for (const plan of plans) {
-    count = Math.max(count, plan.controlLineCount ?? 0);
-    for (const line of plan.controlLines ?? []) {
-      const same = lines.find((each) => each.number === line.number);
-      if (!same) lines.push({ ...line, characters: [...line.characters] });
-      else
-        for (const character of line.characters)
-          if (!same.characters.includes(character))
-            same.characters.push(character);
-    }
+    const text = plan.text ?? null;
+    const own = text !== null && plan.name !== undefined ? [plan.name] : [];
+    const same = texts.get(text);
+    if (same) same.sessions.push(...own);
+    else texts.set(text, { plan, sessions: own });
+  }
+  const lines: ShownControlLine[] = [];
+  let count = 0;
+  for (const { plan, sessions } of texts.values()) {
+    count += plan.controlLineCount ?? plan.controlLines?.length ?? 0;
+    for (const line of plan.controlLines ?? [])
+      lines.push({ ...line, characters: [...line.characters], sessions });
   }
   return {
-    controlLines: lines.sort((a, b) => a.number - b.number),
+    controlLines: lines.sort(
+      (a, b) => a.number - b.number || a.sessions.length - b.sessions.length,
+    ),
     controlLineCount: count,
   };
 }

@@ -56,7 +56,7 @@
   import {
     joinConfirmations,
     NO_SAFETY,
-    type ControlLine,
+    type ShownControlLine,
     type GuardedLine,
   } from "./lib/paste";
   import {
@@ -195,7 +195,7 @@
     environment: Environment | null;
     members: PasteMember[];
     controls: boolean;
-    controlLines: ControlLine[];
+    controlLines: ShownControlLine[];
     controlLineCount: number;
     markerRemoved: boolean;
     guarded: GuardedLine[];

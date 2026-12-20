@@ -26,7 +26,7 @@ import {
   guardedLines,
   planGroupPaste,
   planSessionsPaste,
-  type ControlLine,
+  type ShownControlLine,
   type GuardedLine,
 } from "./paste";
 import type { PasteMember } from "./PasteConfirm.svelte";
@@ -110,7 +110,7 @@ export interface GroupPasteQuestion {
   /** Any member's text holds control characters (shown as marks). */
   controls: boolean;
   /** The lines that hold them, named (#255), and how many do. */
-  controlLines: ControlLine[];
+  controlLines: ShownControlLine[];
   controlLineCount: number;
   markerRemoved: boolean;
   /** The lines that run a command that can take a device down (#120),
@@ -406,13 +406,30 @@ export class GroupPaste {
       let send = false;
       try {
         if (!asking.changed) {
+          const asked = members.map((member, index) => {
+            const text = plan.members[index].shown;
+            return {
+              name: member.name,
+              environment: member.safety.environment,
+              lineDelayMs: plan.members[index].lineDelayMs,
+              text: text === shown ? null : text,
+            };
+          });
           send = await this.hooks.ask(from, {
             text: shown,
             lineCount: plan.members[0].lines.length,
             scope: "group",
             environment: plan.environment,
             controls: plan.members.some((each) => each.controls),
-            ...controlLinesOf(plan.members),
+            // A member's own text names it, its lines counted there.
+            ...controlLinesOf(
+              asked.map((member, index) => ({
+                name: member.name,
+                text: member.text,
+                controlLines: plan.members[index].controlLines,
+                controlLineCount: plan.members[index].controlLineCount,
+              })),
+            ),
             markerRemoved: plan.members.some((each) => each.markerRemoved),
             guarded: guardedLines(
               members.map((member, index) => ({
@@ -420,15 +437,7 @@ export class GroupPaste {
                 guarded: plan.members[index].guarded,
               })),
             ),
-            members: members.map((member, index) => {
-              const text = plan.members[index].shown;
-              return {
-                name: member.name,
-                environment: member.safety.environment,
-                lineDelayMs: plan.members[index].lineDelayMs,
-                text: text === shown ? null : text,
-              };
-            }),
+            members: asked,
           });
         }
       } finally {

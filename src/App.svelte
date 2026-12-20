@@ -173,7 +173,7 @@
   import {
     joinConfirmations,
     NO_SAFETY,
-    type ControlLine,
+    type ShownControlLine,
     type GuardedLine,
   } from "./lib/paste";
   import {
@@ -411,7 +411,7 @@
     /** The group's members, or the sessions shown (#119). */
     scope: "group" | "shown";
     controls: boolean;
-    controlLines: ControlLine[];
+    controlLines: ShownControlLine[];
     controlLineCount: number;
     markerRemoved: boolean;
     guarded: GuardedLine[];

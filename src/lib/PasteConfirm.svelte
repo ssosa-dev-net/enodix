@@ -3,7 +3,7 @@
   import GuardedLines from "./GuardedLines.svelte";
   import {
     ENVIRONMENT_NAMES,
-    type ControlLine,
+    type ShownControlLine,
     type GuardedLine,
   } from "./paste";
   import type { Environment } from "./workspace";
@@ -40,7 +40,7 @@
     /** The lines that hold them, each with them named (#255): the card
      * names the first few above the text, so a long paste cannot hide
      * them where the text would have to be scrolled to. */
-    controlLines?: ControlLine[];
+    controlLines?: ShownControlLine[];
     /** How many lines hold them, however many. */
     controlLineCount?: number;
     /** The bracketed-paste end marker was taken out of it. */
@@ -143,9 +143,15 @@
         </p>
         {#if named.length > 0}
           <ul class="control-lines">
-            {#each named as line (line.number)}
-              <li data-paste-control-line={line.number}>
-                Line {line.number}: {line.characters.join(", ")}
+            {#each named as line, index (index)}
+              <li
+                data-paste-control-line={line.number}
+                data-paste-control-sessions={line.sessions.join(", ") ||
+                  undefined}
+              >
+                Line {line.number}{line.sessions.length > 0
+                  ? ` of the text for ${line.sessions.join(", ")}`
+                  : ""}: {line.characters.join(", ")}
               </li>
             {/each}
             {#if unnamed > 0}
