@@ -21,7 +21,7 @@ Changed
   its login questions before each answer, also on a console that was silent
   until then [211].
 - When another copy of the app hangs while it saves an approval, this one
-  waits 2 seconds, not 30, before it says that the approval could not be
+  waits a few seconds, not 30, before it says that the approval could not be
   saved [211].
 
 Fixed

@@ -1535,7 +1535,7 @@ whose date an older version of the app dropped when it rewrote the file.
   folder it writes to until it ends. Close the tab to end them now; one
   forward can be stopped in the session's header.
 - **Another copy of the app that hangs while it saves an approval** holds
-  this one up for 2 seconds at most: what you were approving or taking back
+  this one up for a few seconds at most: what you were approving or taking back
   then fails, and the app says it could not get the lock.
 - **A file that cannot be read is never overwritten.** The list names it and
   says why. Nothing in it counts as approved until it can be read.
