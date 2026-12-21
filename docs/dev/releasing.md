@@ -37,16 +37,27 @@ two commands above, and there is no `latest.json` to publish.
 | `enodix_<version>_x64-setup.exe`    | NSIS installer, per user (no administrator rights); installs `enodix-cli.exe`, `LICENSE` and `THIRD-PARTY-NOTICES.txt` beside the app and the Python wheel in `python\` (see "The installer" below). |
 | `enodix_<version>_x64-setup.exe.sig`| The updater signature of the installer (made with the release key).              |
 | `enodix_<version>_x64-portable.zip` | `enodix.exe`, `enodix-cli.exe`, `python\enodix-<version>-py3-none-any.whl` (the Python bridge), `portable.txt` (makes the copy portable: it only notifies), README, `LICENSE`, `THIRD-PARTY-NOTICES.txt`.|
-| `latest.json`                        | The update manifest the app checks (Tauri updater format, plus `page`).          |
+| `enodix_<version>_arm64-setup.exe`, `.sig`, `enodix_<version>_arm64-portable.zip` | The same for Windows on ARM (ARM64, #172). |
+| `latest.json`                        | The update manifest the app checks (Tauri updater format, plus `page`): `windows-x86_64` and `windows-aarch64`. |
 | `enodix_<version>_amd64.deb`        | Debian/Ubuntu package: `/usr/bin/enodix`, `/usr/bin/enodix-cli`, the wheel in `/usr/lib/enodix/python/`. |
 | `enodix-<version>-1.x86_64.rpm`     | Fedora/RHEL/openSUSE package, the same files.                                    |
 | `enodix_<version>_amd64.AppImage`   | One file that runs without installing; `enodix-cli` and the wheel are inside it. |
+| `enodix_<version>_arm64.deb`, `enodix-<version>-1.aarch64.rpm`, `enodix_<version>_aarch64.AppImage` | The same for Linux on ARM64 (#172). |
 | `SHA256SUMS.txt`                     | SHA-256 of every other file, in `sha256sum` format.                              |
 | `enodix_<version>_sbom-*.cdx.json`  | CycloneDX bills of materials, written by the release workflow only (below).      |
 
-Each platform's build replaces only its own files in the folder, and
-`SHA256SUMS.txt` is rewritten to list everything there, so the order of the
-two builds does not matter. The Linux packages are neither signed for the
+`npm run release` builds for the architecture of the computer it runs on
+(x64 or ARM64, #172): no cross-compiling. Each platform's build for its
+architecture replaces only its own files in the folder; a Windows build adds
+its platform to `latest.json` and keeps the other architecture's entry of
+the same version (`scripts/release-files.mjs`); `SHA256SUMS.txt` is
+rewritten to list everything there, so the order of the builds does not
+matter. From your own computer you build your architecture's files; the
+release workflow builds all four on GitHub's x64 and ARM64 runners, and
+its `collect` job puts the two Windows builds' `latest.json` together,
+refusing the result unless it holds exactly `windows-x86_64` and
+`windows-aarch64`, each with a non-empty signature and the url of its own
+architecture's installer (`npm run test:release-files`). The Linux packages are neither signed for the
 updater nor listed in `latest.json`: on Linux the app only announces a new
 version (see below), and people update with their package manager or a new
 AppImage.
@@ -265,8 +276,11 @@ only you hold the real key:
 ## Releasing with GitHub Actions (the usual way)
 
 `.github/workflows/release.yml` builds the Windows files and the Linux
-packages on GitHub's runners with `npm run release`, signs the installer
-for the updater with the secrets above, and publishes a GitHub Release with
+packages on GitHub's runners with `npm run release`, each for x64 and for
+ARM64 on a runner of that architecture (`windows-latest`, `windows-11-arm`,
+`ubuntu-22.04`, `ubuntu-22.04-arm`; #172), signs the installers for the
+updater with the secrets above, puts the two Windows builds' `latest.json`
+together into one, and publishes a GitHub Release with
 every file, `latest.json` included, the version's section of
 `CHANGELOG.md` and `SHA256SUMS.txt` as its notes. The release is always
 published as a **pre-release**: GitHub's "latest" skips pre-releases, so
@@ -476,7 +490,9 @@ against the other and takes the wheel out of the zip, so PyPI gets the same
 bytes as the app ships. For winget, Komac (pinned, with its SHA-256) writes
 the new version's manifest from the previous one; the job checks that the
 manifest names the installer's SHA-256 from `SHA256SUMS.txt` and only then
-opens the pull request on `microsoft/winget-pkgs`.
+opens the pull request on `microsoft/winget-pkgs`. Komac is given every
+installer the release has (x64 and, from the first release built for it,
+ARM64) and the job checks the manifest names each one's SHA-256.
 
 To run it (after promoting, a failed run, or a release made from your
 computer):
@@ -631,6 +647,11 @@ not on PyPI.
    log is printed and kept in `target/sandbox/installer-<time>/out/`. Its
    window is on a desktop of its own; it takes about two minutes. Paste its
    output into the release's ticket too.
+
+   Both checks run the x64 installer only. The ARM64 installer is built and
+   signed the same way, but no check installs it: on a Windows on ARM
+   computer, install it once by hand before promoting, and say on the
+   ticket whether that was done.
 
 5. Publish by hand: create the release (tag `v<version>`) **as a
    pre-release**, promoted only as "The release gate" says, upload every file

@@ -6,7 +6,8 @@
 //! per-user preference kept in the data folder ([`PythonChoice`]):
 //!
 //! - **The app's own environment** ([`Setup::Managed`]): [`SetupOffer::find`]
-//!   looks for a Python 3.10 or newer on the system ([`system_candidates`]),
+//!   looks for a Python 3.10 or newer on the system ([`system_candidates`];
+//!   3.11 or newer for a Windows ARM64 Python, [`setup_minimum`]),
 //!   the user ticks the libraries wanted ([`Library`]), and
 //!   [`SetupOffer::plan`] lists everything that will be installed
 //!   ([`SetupPlan::installs`]): the app's own package from the wheel shipped
@@ -65,7 +66,9 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBE: &str = r#"import sys
 sys.path[:] = [p for p in sys.path if p not in ("", ".")]
 import json
-info = {"probe": 1, "version": list(sys.version_info[:3]), "executable": sys.executable}
+import sysconfig
+info = {"probe": 1, "version": list(sys.version_info[:3]), "executable": sys.executable,
+        "platform": sysconfig.get_platform()}
 try:
     import enodix
     info["package"] = str(getattr(enodix, "__version__", ""))
@@ -141,6 +144,28 @@ impl PythonChoice {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         }
+    }
+}
+
+/// The platform (`sysconfig.get_platform()`) of a Windows ARM64 Python.
+pub const WINDOWS_ARM64: &str = "win-arm64";
+
+/// The oldest Python the app's own environment can be made from, for an
+/// interpreter of `platform` (`sysconfig.get_platform()`, `None` when the
+/// check did not say): [`MIN_VERSION`], except 3.11 for a Windows ARM64
+/// Python. The setup installs only wheels, and the cryptography wheels for
+/// Windows ARM64 (the version `python/constraints.txt` pins, which
+/// Netmiko and NAPALM need) start at CPython 3.11 (#172); with 3.10, pip
+/// would fail late with a resolver error.
+pub fn setup_minimum(platform: Option<&str>) -> PythonVersion {
+    if platform == Some(WINDOWS_ARM64) {
+        PythonVersion {
+            major: 3,
+            minor: 11,
+            patch: 0,
+        }
+    } else {
+        MIN_VERSION
     }
 }
 
@@ -249,6 +274,20 @@ pub struct Interpreter {
     /// Why the package could not be imported, as Python said it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package_error: Option<String>,
+    /// The interpreter's platform, as `sysconfig.get_platform()` says it
+    /// (`win-amd64`, `win-arm64`, `linux-x86_64`, ...): what pip picks
+    /// wheels for, so an x64 Python on a Windows ARM64 computer says
+    /// `win-amd64`. `None` when the check did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+}
+
+impl Interpreter {
+    /// The oldest version the app's own environment can be made from with
+    /// an interpreter of this platform ([`setup_minimum`]).
+    pub fn setup_minimum(&self) -> PythonVersion {
+        setup_minimum(self.platform.as_deref())
+    }
 }
 
 /// Why a program could not be checked as a Python.
@@ -280,6 +319,8 @@ struct ProbeAnswer {
     package: Option<String>,
     #[serde(default)]
     package_error: Option<String>,
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 /// Runs the check inside `candidate`: its version, its own program and
@@ -343,6 +384,7 @@ pub fn probe(candidate: &Candidate) -> Result<Interpreter, ProbeError> {
         },
         package: answer.package,
         package_error: answer.package_error,
+        platform: answer.platform.filter(|platform| !platform.is_empty()),
     })
 }
 
@@ -367,40 +409,72 @@ pub enum FindError {
          (python.org), then try again, or use an interpreter of your own."
     )]
     NoPython { looked: String },
+    /// Every Python found is older than the setup needs. `needed` says
+    /// what is ("3.10 or newer is needed", with the Windows ARM64 rule of
+    /// [`setup_minimum`] when a Windows ARM64 Python was too old for it).
     #[error(
-        "Only Python {found} was found; {MIN_VERSION_SHORT} or newer is needed. Install a newer \
-         Python (python.org), then try again, or use an interpreter of your own."
+        "Only Python {found} was found; {needed}. Install a newer Python (python.org), then try \
+         again, or use an interpreter of your own."
     )]
-    TooOld { found: String },
+    TooOld { found: String, needed: String },
 }
 
 const MIN_VERSION_SHORT: &str = "3.10";
 
-/// The first candidate that is a Python 3.10 or newer.
+/// Why a Windows ARM64 Python needs 3.11, in the setup's messages.
+const WINDOWS_ARM64_REASON: &str = "the cryptography package that Netmiko and NAPALM need has \
+     Windows ARM64 builds only for Python 3.11 and newer";
+
+/// The first candidate that is new enough for the app's own environment:
+/// Python 3.10 or newer, 3.11 or newer for a Windows ARM64 Python
+/// ([`setup_minimum`]).
 pub fn find_python(candidates: &[Candidate]) -> Result<Interpreter, FindError> {
     let mut too_old: Vec<String> = Vec::new();
+    let mut arm_too_old = false;
+    let mut other_too_old = false;
     for candidate in candidates {
         let Ok(interpreter) = probe(candidate) else {
             continue;
         };
-        if interpreter.version.supported() {
+        let minimum = interpreter.setup_minimum();
+        if interpreter.version >= minimum {
             return Ok(interpreter);
         }
-        let found = format!("{} ({candidate})", interpreter.version);
+        let arm = minimum > MIN_VERSION;
+        let found = if arm {
+            arm_too_old = true;
+            format!("{} ({candidate}, Windows ARM64)", interpreter.version)
+        } else {
+            other_too_old = true;
+            format!("{} ({candidate})", interpreter.version)
+        };
         if !too_old.contains(&found) {
             too_old.push(found);
         }
     }
     if too_old.is_empty() {
         let looked: Vec<String> = candidates.iter().map(ToString::to_string).collect();
-        Err(FindError::NoPython {
+        return Err(FindError::NoPython {
             looked: looked.join(", "),
-        })
-    } else {
-        Err(FindError::TooOld {
-            found: too_old.join(", "),
-        })
+        });
     }
+    let arm_minimum = setup_minimum(Some(WINDOWS_ARM64));
+    let arm_short = format!("{}.{}", arm_minimum.major, arm_minimum.minor);
+    let needed = match (arm_too_old, other_too_old) {
+        (false, _) => format!("{MIN_VERSION_SHORT} or newer is needed"),
+        (true, false) => format!(
+            "a Windows ARM64 Python must be {arm_short} or newer for the app's environment \
+             ({WINDOWS_ARM64_REASON})"
+        ),
+        (true, true) => format!(
+            "{MIN_VERSION_SHORT} or newer is needed, and {arm_short} or newer for a Windows \
+             ARM64 Python ({WINDOWS_ARM64_REASON})"
+        ),
+    };
+    Err(FindError::TooOld {
+        found: too_old.join(", "),
+        needed,
+    })
 }
 
 /// What is wrong with the chosen interpreter.
@@ -712,7 +786,8 @@ pub struct SetupOffer {
 }
 
 impl SetupOffer {
-    /// Finds a Python 3.10 or newer among `candidates` and the wheel of
+    /// Finds a Python new enough for the environment among `candidates`
+    /// ([`find_python`]: 3.10 or newer, 3.11 for Windows ARM64) and the wheel of
     /// `app_version` in `wheel_folder`, for an environment in the folder
     /// `environment` (the app's: `DataFolders::python_environment`, since
     /// #128 in the local data folder). Installs nothing.

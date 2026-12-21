@@ -17,6 +17,11 @@
 // replaces only its own files, so both sets can sit side by side, and
 // `SHA256SUMS.txt` lists every file there.
 //
+// It builds for the architecture of the computer it runs on (x64 or ARM64,
+// #172): the file names say which, and on Windows each architecture adds
+// its own platform to `latest.json`, keeping the other's. The release
+// workflow builds each architecture on a runner of its own.
+//
 // See docs/dev/releasing.md. It reads (on Linux only the endpoint):
 //
 //   TAURI_SIGNING_PRIVATE_KEY           the updater's private key: the path
@@ -53,7 +58,12 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { wheelName } from "./build-wheel.mjs";
-import { writeChecksums } from "./release-files.mjs";
+import {
+  addToLatest,
+  ARCHITECTURES,
+  dropFromLatest,
+  writeChecksums,
+} from "./release-files.mjs";
 import {
   NOTICES_FILE,
   writeThirdPartyNotices,
@@ -65,15 +75,23 @@ const PUBLIC_KEY_FILE = join(ROOT, "src-tauri", "updater-key.pub");
 const PORTABLE_MARKER = "portable.txt";
 /** Marks the Linux packages' copies (`enodix_core::update::PACKAGE_MARKER`). */
 const PACKAGE_MARKER = "package.txt";
-/** The updater's name for 64-bit Windows in `latest.json`. */
-const PLATFORM = "windows-x86_64";
+/** The names of this computer's architecture (`ARCHITECTURES`). */
+const ARCH = ARCHITECTURES[process.arch];
+/** The updater's name for this Windows in `latest.json`. */
+const PLATFORM = ARCH?.updater;
 /** The headless binary, shipped beside the app (`crates/cli`). */
 const CLI_EXE = "enodix-cli.exe";
 /** The Linux build of it, installed in /usr/bin (on the PATH). */
 const CLI_LINUX = "enodix-cli";
-/** What each platform's build leaves in the release folder. */
-const WINDOWS_FILES = /(-setup\.exe(\.sig)?|-portable\.zip|^latest\.json)$/;
-const LINUX_FILES = /\.(deb|rpm|AppImage)$/;
+/** What each platform's build for this architecture leaves in the release
+ * folder (`latest.json` aside: it holds every Windows architecture). */
+const WINDOWS_FILES =
+  ARCH && new RegExp(`_${ARCH.windows}-(setup\\.exe(\\.sig)?|portable\\.zip)$`);
+const LINUX_FILES =
+  ARCH &&
+  new RegExp(
+    `(_${ARCH.deb}\\.deb|\\.${ARCH.rpm}\\.rpm|_${ARCH.appimage}\\.AppImage)$`,
+  );
 
 function fail(message) {
   console.error(`release: ${message}`);
@@ -445,14 +463,16 @@ function windows() {
 
   // Earlier output goes first, so that a failed build leaves nothing to upload.
   clearOwnFiles(WINDOWS_FILES);
+  dropFromLatest(dist, PLATFORM);
   const bundleFolder = join(ROOT, "target", "release", "bundle", "nsis");
   rmSync(bundleFolder, { recursive: true, force: true });
   run(process.execPath, [tauriCli, "build", "--config", configFile]);
 
-  const installerName = readdirSync(bundleFolder).find(
-    (name) => name.endsWith("-setup.exe") && name.includes(`_${version}_`),
+  const installerName = readdirSync(bundleFolder).find((name) =>
+    name.endsWith(`_${version}_${ARCH.windows}-setup.exe`),
   );
-  if (!installerName) fail(`no installer for ${version} in ${bundleFolder}`);
+  if (!installerName)
+    fail(`no ${ARCH.windows} installer for ${version} in ${bundleFolder}`);
   const installer = join(bundleFolder, installerName);
   mkdirSync(dist, { recursive: true });
   copyFileSync(installer, join(dist, installerName));
@@ -481,7 +501,7 @@ function windows() {
   // wheel, the marker that makes it portable (it only announces updates), the
   // README, the licence and the third-party notices.
   const exeName = `${tauriConfig.mainBinaryName ?? "enodix"}.exe`;
-  const portableName = `${productName}_${version}_x64-portable`;
+  const portableName = `${productName}_${version}_${ARCH.windows}-portable`;
   const stage = join(ROOT, "target", "dist", "stage", portableName);
   rmSync(dirname(stage), { recursive: true, force: true });
   mkdirSync(stage, { recursive: true });
@@ -531,10 +551,9 @@ function windows() {
       },
     },
   };
-  writeFileSync(
-    join(dist, "latest.json"),
-    `${JSON.stringify(manifest, null, 2)}\n`,
-  );
+  // Beside the other Windows architecture's entry, if its build of this
+  // version is already in the folder.
+  addToLatest(dist, manifest);
 }
 
 function linux() {
@@ -753,6 +772,7 @@ function checkLinuxPackage(format, file) {
   console.log(`release: ${relative(ROOT, file)} holds ${expected.join(", ")}`);
 }
 
+if (!ARCH) fail(`releases are not built on ${process.arch}`);
 if (process.platform === "win32") windows();
 else if (process.platform === "linux") linux();
 else fail(`releases are not built on ${process.platform}`);

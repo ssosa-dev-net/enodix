@@ -4,9 +4,9 @@
 //
 // Copies the working tree into WSL (scripts/wsl.mjs), installs the
 // JavaScript dependencies there, runs `npm run release` on Linux (the
-// .deb, .rpm and .AppImage), and copies those packages into this
-// checkout's `target/dist/<version>/`, beside the Windows release, whose
-// SHA256SUMS.txt then lists both. It reads only ENODIX_UPDATE_ENDPOINT
+// .deb, .rpm and .AppImage, for WSL's architecture), and copies those
+// packages into this checkout's `target/dist/<version>/`, beside the
+// Windows release, whose SHA256SUMS.txt then lists both. It reads only ENODIX_UPDATE_ENDPOINT
 // (required: the update check's address, the same as the Windows build's),
 // unless given `--unsigned` (`npm run release:linux -- --unsigned`): a
 // pre-release with no update check, in `target/dist/<version>-unsigned/`.
@@ -47,7 +47,8 @@ wsl(
     (unsigned
       ? "node scripts/release.mjs --unsigned; "
       : `env ENODIX_UPDATE_ENDPOINT=${quoted(endpoint)} node scripts/release.mjs; `) +
-    `rm -f ${quoted(into)}/*.deb ${quoted(into)}/*.rpm ${quoted(into)}/*.AppImage; ` +
+    // The packages of WSL's architecture replace theirs of an earlier build
+    // (the same names); another architecture's, built elsewhere, stay (#172).
     `cp target/dist/${quoted(folder)}/*.deb target/dist/${quoted(folder)}/*.rpm ` +
     `target/dist/${quoted(folder)}/*.AppImage ${quoted(into)}/`,
   fail,

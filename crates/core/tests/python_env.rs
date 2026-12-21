@@ -247,6 +247,84 @@ fn finding_no_python_or_only_old_ones_says_which() {
     assert!(message.contains("3.10 or newer is needed"), "{message}");
 }
 
+/// On Windows ARM64 the setup needs Python 3.11 (#172): the cryptography
+/// wheels for that platform start there, and the setup installs only
+/// wheels. The rule follows the interpreter's own platform: an x64 Python
+/// on the same computer installs x64 wheels and keeps 3.10.
+#[test]
+fn a_windows_arm64_python_needs_3_11_for_the_apps_environment() {
+    let folder = TempDir::new().unwrap();
+    let arm_310 =
+        FakePython::answering_on(folder.path(), "arm310", "3.10.11", None, Some("win-arm64"));
+    let error = find_python(&[arm_310.candidate()]).unwrap_err();
+    assert!(matches!(error, FindError::TooOld { .. }), "{error:?}");
+    let message = error.to_string();
+    assert!(message.contains("Only Python 3.10.11"), "{message}");
+    assert!(message.contains("Windows ARM64"), "{message}");
+    assert!(message.contains("3.11 or newer"), "{message}");
+    assert!(message.contains("cryptography"), "{message}");
+    assert!(!message.contains("3.10 or newer"), "{message}");
+
+    // Reached through the offer too, before the wheel is looked for.
+    let error = SetupOffer::find(
+        &[arm_310.candidate()],
+        &folder.path().join("env"),
+        &folder.path().join("no-wheel-here"),
+        EXPECTED,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, OfferError::Find(FindError::TooOld { .. })),
+        "{error:?}"
+    );
+
+    // An x64 Python 3.10 (on any computer) is still enough, and so is an
+    // ARM64 3.11, and the first new enough one is taken.
+    let x64_310 =
+        FakePython::answering_on(folder.path(), "x64310", "3.10.11", None, Some("win-amd64"));
+    let found = find_python(&[arm_310.candidate(), x64_310.candidate()]).unwrap();
+    assert_eq!(found.executable, x64_310.path);
+    assert_eq!(found.platform.as_deref(), Some("win-amd64"));
+    let arm_311 =
+        FakePython::answering_on(folder.path(), "arm311", "3.11.9", None, Some("win-arm64"));
+    let found = find_python(&[arm_310.candidate(), arm_311.candidate()]).unwrap();
+    assert_eq!(found.executable, arm_311.path);
+    assert_eq!(found.platform.as_deref(), Some("win-arm64"));
+    // Linux on ARM64 keeps 3.10.
+    let linux_arm = FakePython::answering_on(
+        folder.path(),
+        "linuxarm",
+        "3.10.12",
+        None,
+        Some("linux-aarch64"),
+    );
+    assert!(find_python(&[linux_arm.candidate()]).is_ok());
+
+    // With an old x64 Python as well, the message gives both rules.
+    let old = FakePython::answering(folder.path(), "old", "3.9.1", None);
+    let message = find_python(&[old.candidate(), arm_310.candidate()])
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("3.9.1"), "{message}");
+    assert!(message.contains("3.10.11"), "{message}");
+    assert!(message.contains("3.10 or newer is needed"), "{message}");
+    assert!(
+        message.contains("3.11 or newer for a Windows ARM64"),
+        "{message}"
+    );
+
+    // An interpreter of the user's own is the user's to fill: a Windows
+    // ARM64 Python 3.10 with the package is ready.
+    let own_arm = FakePython::answering_on(
+        folder.path(),
+        "ownarm",
+        "3.10.11",
+        Some(EXPECTED),
+        Some("win-arm64"),
+    );
+    assert!(status(Some(&own(&own_arm.path)), EXPECTED, None).ready());
+}
+
 #[test]
 fn the_offer_needs_the_wheel_shipped_with_the_app() {
     let folder = TempDir::new().unwrap();
@@ -508,7 +586,16 @@ fn a_real_python_answers_the_check() {
         return;
     };
     assert!(found.version.supported());
+    assert!(found.version >= found.setup_minimum());
     assert!(found.executable.is_file(), "{}", found.executable.display());
+    // It says its platform, as pip sees it.
+    let platform = found.platform.clone().unwrap_or_default();
+    assert!(
+        platform.starts_with("win-")
+            || platform.starts_with("linux-")
+            || platform.starts_with("macosx-"),
+        "{platform:?}"
+    );
     let checked = status(Some(&own(&found.executable)), EXPECTED, None);
     // The machine's own Python normally lacks the package; either way it
     // is not too old and is Python.

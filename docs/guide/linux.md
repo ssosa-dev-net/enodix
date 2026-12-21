@@ -9,7 +9,9 @@ For installing, see [Install, update and uninstall](install.md).
 
 Every pull request runs the full check (`npm run check`: format, clippy,
 svelte-check and every Rust test) and the Python bridge tests on
-`ubuntu-24.04`, beside Windows. Beyond that:
+`ubuntu-24.04` and on `ubuntu-24.04-arm` (ARM64), beside Windows. The
+ARM64 packages are built by the release workflow on `ubuntu-22.04-arm`;
+the desktop app itself has been run on x86_64 only. Beyond that:
 
 - **WSL**: `npm run test:linux`; the desktop check (`npm run test:linux-desktop`)
   in XFCE and GNOME sessions; the .rpm in a Fedora container.
@@ -24,6 +26,9 @@ svelte-check and every Rust test) and the Python bridge tests on
 - **Fedora, RHEL and openSUSE**: install the .rpm with your package
   manager, for example `sudo dnf install ./enodix-<version>-1.x86_64.rpm`.
 - **AppImage**: `chmod +x` the file, then run it. Nothing is installed.
+
+On an ARM64 Linux system, take the ARM64 files instead: `enodix_<version>_arm64.deb`,
+`enodix-<version>-1.aarch64.rpm` or `enodix_<version>_aarch64.AppImage`.
 
 The app appears in the application menu with its icon.
 

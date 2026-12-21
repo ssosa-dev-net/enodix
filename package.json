@@ -21,6 +21,7 @@
     "test:python": "node scripts/test-python.mjs",
     "python:pins": "uv pip compile python/constraints.in --universal --python-version 3.10 --only-binary :all: --no-binary pyeapi --no-annotate --quiet -o python/constraints.txt",
     "test:release-gate": "bash scripts/test-release-gate.sh",
+    "test:release-files": "node --test scripts/release-files.test.mjs",
     "test:linux": "node scripts/test-linux.mjs",
     "test:linux-desktop": "node scripts/linux-desktop-check.mjs",
     "test:linux-fedora": "node scripts/linux-fedora-check.mjs",
