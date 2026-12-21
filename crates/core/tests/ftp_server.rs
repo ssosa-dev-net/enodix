@@ -410,6 +410,36 @@ async fn an_active_data_connection_goes_only_to_the_devices_own_address() {
     assert!(reached.is_err(), "the server connected to another host");
 }
 
+/// Commands refused do not hide the attempts at another host after them,
+/// and the log says where it stops.
+#[tokio::test]
+async fn an_attempt_at_another_host_is_logged_after_any_number_of_refusals() {
+    let folder = folder();
+    let server = start(options(&folder, Peers::Any)).await;
+    let mut device = device(&server).await;
+    for number in 0..40 {
+        assert_eq!(device.say(&format!("XJUNK {number}")).await.code, 502);
+    }
+    for port in 0..40 {
+        let bounce = format!("PORT 192,0,2,1,200,{port}");
+        assert_eq!(device.say(&bounce).await.code, 504);
+    }
+    let log = server.status().log;
+    let of = |verb: &str| -> Vec<String> {
+        log.iter()
+            .filter(|line| line.file.starts_with(verb))
+            .map(refused)
+            .collect()
+    };
+    for (verb, logged) in [("XJUNK", 32), ("PORT", 8)] {
+        let lines = of(verb);
+        assert_eq!(lines.len(), logged, "{verb}");
+        let (last, before) = lines.split_last().unwrap();
+        assert!(last.contains("not logged"), "{last}");
+        assert!(!before.iter().any(|line| line.contains("not logged")));
+    }
+}
+
 #[tokio::test]
 async fn a_passive_port_takes_only_the_device_it_was_opened_for() {
     let folder = folder();
@@ -766,6 +796,59 @@ async fn an_upload_the_device_leaves_half_way_is_removed() {
     assert_eq!(server.status().uploaded_files, 0);
 }
 
+/// The end of an upload's data says nothing by itself: ABOR, or the end of
+/// the device's own connection, comes over another one, a little before or
+/// after it.
+#[tokio::test]
+async fn an_upload_given_up_as_its_data_ends_is_never_saved() {
+    let folder = folder();
+    let server = start(taking_uploads(&folder)).await;
+    let begin = async |device: &mut FtpDevice, size: usize| {
+        let upload = device.data(Way::Pasv).await;
+        assert_eq!(device.say("STOR half.bin").await.code, 150);
+        let mut upload = upload.socket().await;
+        upload.write_all(&vec![1u8; size]).await.unwrap();
+        upload
+    };
+
+    let mut aborting = device(&server).await;
+    for round in 0..30 {
+        let upload = begin(&mut aborting, [5_000, 200_000][round % 2]).await;
+        if round % 3 == 0 {
+            drop(upload);
+            aborting.send(b"ABOR\r\n").await;
+        } else {
+            aborting.send(b"ABOR\r\n").await;
+            drop(upload);
+        }
+        for code in [426, 226] {
+            assert_eq!(aborting.reply().await.unwrap().code, code, "round {round}");
+        }
+        assert!(names_in(&folder.served).is_empty(), "round {round}");
+        let line = last_line(&server.status(), FtpOperation::Upload, "/half.bin");
+        assert!(failed(&line).contains("gave it up"));
+    }
+    // The device's client died: both of its connections close.
+    for round in 0..12 {
+        let mut dying = device(&server).await;
+        let upload = begin(&mut dying, [5_000, 200_000][round % 2]).await;
+        if round % 3 == 0 {
+            drop(upload);
+            drop(dying);
+        } else {
+            drop(dying);
+            drop(upload);
+        }
+        until(&server, "ended", |status| status.connections == 1).await;
+        assert!(names_in(&folder.served).is_empty(), "round {round}");
+    }
+    assert_eq!(server.status().uploaded_files, 0);
+    // One sent whole still is.
+    let whole = aborting.put(Way::Pasv, "whole.bin", &[1u8; 5000]).await;
+    assert_eq!(whole.code, 226, "{whole:?}");
+    assert_eq!(names_in(&folder.served), ["whole.bin"]);
+}
+
 #[tokio::test]
 async fn an_address_not_allowed_is_closed_unanswered() {
     let folder = folder();
@@ -834,6 +917,54 @@ async fn limited_to_the_open_sessions_it_answers_their_devices_only() {
         FtpDevice::connect(server.address()).await,
         Err(Unreached::Closed)
     ));
+}
+
+/// A device that logged in while its session was open gets nothing more
+/// once it closed, but the file being carried.
+#[tokio::test]
+async fn a_device_whose_session_closed_only_finishes_the_file_under_way() {
+    let folder = folder();
+    fs::write(folder.served.join("big.bin"), vec![5u8; 40_000_000]).unwrap();
+    let manager = support::manager();
+    let server = start(options(
+        &folder,
+        Peers::OpenSessions {
+            sessions: manager.clone(),
+            also: Vec::new(),
+        },
+    ))
+    .await;
+    let telnet = TestTelnetServer::start().await;
+    let (id, _events) = connected(&manager, SessionTarget::Telnet(telnet.target())).await;
+    let mut fetching = device(&server).await;
+    let data = fetching.data(Way::Pasv).await;
+    assert_eq!(fetching.say("RETR big.bin").await.code, 150);
+    let mut asking = device(&server).await;
+    let port = asking.passive_port(Way::Pasv).await;
+
+    manager.close(id).unwrap();
+    until(&server, "closed to it", |status| {
+        status.peers == Some(vec![])
+    })
+    .await;
+
+    // At its next command, or by itself within a second or so.
+    asking.send(b"RETR big.bin\r\n").await;
+    let last = asking.closed_within(Duration::from_secs(10)).await;
+    let last = last.expect("still served").expect("not told");
+    assert_eq!(last.code, 421, "{last:?}");
+    let passive = SocketAddr::new(server.address().ip(), port);
+    assert!(TcpStream::connect(passive).await.is_err());
+
+    assert_eq!(server.status().connections, 1);
+    assert_eq!(data.read().await.len(), 40_000_000);
+    assert_eq!(fetching.reply().await.unwrap().code, 226);
+    let last = fetching.closed_within(Duration::from_secs(10)).await;
+    assert_eq!(last.expect("still served").expect("not told").code, 421);
+
+    until(&server, "ended", |status| status.connections == 0).await;
+    let line = last_line(&server.status(), FtpOperation::Other, "");
+    assert!(refused(&line).contains("no longer"), "{line:?}");
 }
 
 /// The time limit closes the connections, a transfer and a passive port,

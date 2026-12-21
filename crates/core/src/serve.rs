@@ -88,7 +88,8 @@ pub enum Peers {
     /// proxy adds nothing by itself: what its device sends from is not
     /// known here. No name is looked up. A session that opens while the
     /// server runs is answered as soon as it has connected; one that
-    /// closes, no longer.
+    /// closes, no longer: a device connected to a server it logs in to
+    /// finishes the file under way, gets nothing else and is closed.
     OpenSessions {
         sessions: SessionManager,
         also: Vec<IpAddr>,

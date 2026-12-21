@@ -675,6 +675,11 @@ While it listens, the status line shows **SFTP address:port · n min** with
 login, fetch, upload, listing and refused request, with the address it
 came from and what came of it. Stop closes every connection at once.
 
+When a device's session closes, and you did not type its address or tick
+**Answer any address**, the device may finish a file it has open; then its
+connection is closed too. Keep the session open until the device has all it
+needs.
+
 What a device cannot do:
 
 - Anything but SFTP: a shell, a command (so `scp`), a terminal, an
@@ -722,8 +727,10 @@ nothing ever renamed, removed or changed.
 
 While it listens, the status line shows **FTP address:port · n min** with
 **Stop**, in every window, and the panel's log shows every connection
-refused, login, fetch, upload, listing and refused command. Stop closes
-every connection at once.
+refused, login, fetch, upload, listing and refused command (but those sent
+before the login, and past the first 32 of a connection). Stop closes
+every connection at once. As with SFTP, a device whose session closes
+finishes the file under way, and its connection is then closed.
 
 ### Binary and ASCII
 
@@ -772,8 +779,9 @@ What a device cannot do:
   and an address that fails 10 times is refused until the server stops.
 - Make the server connect elsewhere, or take another's file: a data
   connection goes only to the device's own address, and only a port above
-  1023, and a passive port takes only a connection from that address. What
-  was refused is logged.
+  1023, and a passive port takes only a connection from that address. The
+  log shows the first 8 such attempts of a connection, and the first
+  connection to a passive port from another address in each 10 seconds.
 - Leave the folder: `/` is the folder, and `..` above it, a drive, a
   network path, a stream, a link or junction or a device name is refused,
   as with TFTP. A listing shows plain files and folders only, 5000 at most

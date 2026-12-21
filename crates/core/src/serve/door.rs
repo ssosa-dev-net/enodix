@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 
 use super::life::{Clock, Life};
 use super::rates::{Rate, Rates};
-use super::{AllowedPeers, ServerEnd};
+use super::{AllowedPeers, ServerEnd, PEERS_REFRESH};
 
 /// Connections at once, from all addresses.
 pub const MAX_CONNECTIONS: usize = 8;
@@ -62,6 +62,10 @@ pub(super) const LOGIN_REJECTION_TIME: Duration = Duration::from_secs(1);
 /// The refusals of one connection logged (a shell asked, a forward, a
 /// command not served...); the rest are only refused.
 pub(super) const MAX_REFUSALS_LOGGED: u32 = 8;
+
+/// What the log says of a device closed because its session did.
+pub(super) const NO_LONGER_ANSWERED: &str =
+    "no longer an address the server answers (its session closed): its connection is closed";
 
 /// How long a stop waits for the connections to end before ending them.
 pub(super) const STOP_WAIT: Duration = Duration::from_secs(5);
@@ -126,6 +130,25 @@ impl Door {
 
     pub(super) fn peers(&self) -> &Arc<AllowedPeers> {
         &self.peers
+    }
+
+    /// Whether a device taken earlier is still one the server answers: its
+    /// session may have closed since. Asked before anything new is started
+    /// for it.
+    pub(super) fn answers(&self, address: IpAddr) -> bool {
+        self.peers.allows(address)
+    }
+
+    /// Waits until the server no longer answers `address`, looked at every
+    /// [`PEERS_REFRESH`]. Safe to cancel.
+    pub(super) async fn answers_no_longer(&self, address: IpAddr) {
+        if !self.peers.follows_sessions() {
+            // Whom it answers never changes.
+            std::future::pending::<()>().await;
+        }
+        while self.answers(address) {
+            tokio::time::sleep(PEERS_REFRESH).await;
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

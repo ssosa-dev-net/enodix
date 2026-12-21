@@ -1250,7 +1250,9 @@ line, in every window, and quitting the app stop it; it answers only the
 devices of open sessions reached straight and the addresses you type,
 unless you tick **Answer any address**. A connection from any other
 address is closed before the server sends a byte (counted, and the first
-of each 10 seconds logged). Then:
+of each 10 seconds logged). A device that logged in while its session was
+open gets nothing new once that session closes: it may finish a file it
+has open, and its connection is then closed, within a few seconds. Then:
 
 - **Login.** Each start makes a user name (8 characters) and a password
   (16 characters, about 79 bits), from letters and digits that cannot be
@@ -1329,7 +1331,10 @@ on both clocks, stopping if the computer sleeps; **Stop** in the status
 line, in every window, and quitting the app stop it; it answers only the
 devices of open sessions reached straight and the addresses you type,
 unless you tick **Answer any address**, and closes any other connection
-before it sends a byte. Then:
+before it sends a byte. Whether a device that logged in is still one it
+answers is looked at again for each command, and every second between them:
+once its session closes, the file or listing under way is finished, nothing
+else is served and its connection is closed. Then:
 
 - **Login.** Made for each start and never stored, as the SFTP server's
   (8 and 16 characters), with the same limits: a wrong login is answered
@@ -1342,19 +1347,24 @@ before it sends a byte. Then:
   logged-in device asks for it, among 28021 to 28036, on the address the
   device is connected to (bound exclusively on Windows). It takes one
   connection, only from the address the device is connected from; any
-  other is closed at once, counted and logged. The port is closed as soon
+  other is closed at once and counted, and the first of each 10 seconds
+  logged. The port is closed as soon
   as it has that connection, or after 20 seconds. For an active one the
   server connects, only when a file or listing was asked for, to the
   address the device is connected from and to a port above 1023. A device
-  that names any other address or port is refused and logged, so the
-  server cannot be made to reach another machine (the FTP bounce attack).
+  that names any other address or port is refused, so the
+  server cannot be made to reach another machine (the FTP bounce attack);
+  the first 8 of these on a connection are logged, whatever else it was
+  refused, and the last of them says that more are not.
   Two devices behind one address (address translation), or two programs of
   one computer, cannot be told apart by it.
 - **Only files.** `USER`, `PASS`, `TYPE` (A and I), `PASV`, `EPSV`, `PORT`,
   `EPRT`, `RETR`, `STOR`, `SIZE`, `NLST`, `LIST`, `CWD`, `PWD`, `NOOP`,
   `SYST`, `FEAT`, `ABOR` and `QUIT` are the only commands served. Every
-  other one (`DELE`, `RNFR`, `MKD`, `SITE`, `REST`, `APPE`...) is refused
-  and logged.
+  other one (`DELE`, `RNFR`, `MKD`, `SITE`, `REST`, `APPE`...) is refused.
+  The log shows the first 32 refusals of a connection (commands, names and
+  uploads together), and the last of them says that more are not logged. A
+  command sent before the login is refused and not logged.
 - **Files unchanged.** A file is sent and saved byte for byte, in ASCII
   mode (`TYPE A`) too: the server never changes line ends, which would
   damage an image. The device may on its side, so for a file carried in
@@ -1363,9 +1373,12 @@ before it sends a byte. Then:
   device may only create a file, by the SFTP server's rules above (never
   replacing one, at most 64 MB each and 1 GB and 200 files in all, only
   with room on the disk, partial files removed on failure, stop and quit).
+  An upload the device gives up (`ABOR`), or whose device leaves, is
+  removed, also when that comes up to a quarter of a second after the end
+  of the data. But
   FTP marks the end of a file only by the end of its connection, so an
-  upload that a device or a middlebox cuts short cleanly cannot be told
-  from a whole one: compare the size the log shows.
+  upload that a device or a middlebox otherwise cuts short cleanly cannot
+  be told from a whole one: compare the size the log shows.
 - **The folder.** `/` is the folder served, every path goes through the
   TFTP server's check, and a listing shows only plain files and folders,
   5000 at most, as for SFTP.

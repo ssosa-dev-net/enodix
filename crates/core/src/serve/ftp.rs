@@ -13,6 +13,9 @@
 //!   this start ([`FtpStatus::username`], [`FtpStatus::password`]), never
 //!   stored; there is no anonymous login. Failed logins and connections
 //!   not logged in are limited (`door`);
+//! - whether a device is still answered is looked at again for each
+//!   command: once its session closed, its connection is closed too, after
+//!   the file or listing under way;
 //! - a path names a plain file or folder inside the folder or is refused
 //!   (`names`), and an upload only ever creates a file.
 //!

@@ -571,6 +571,52 @@ async fn limited_to_the_open_sessions_it_answers_their_devices_only() {
     ));
 }
 
+/// A device that logged in while its session was open gets nothing more
+/// once it closed, but the file it has open.
+#[tokio::test]
+async fn a_device_whose_session_closed_only_finishes_the_file_it_has_open() {
+    let folder = folder();
+    fs::write(folder.served.join("image.bin"), vec![5u8; 300_000]).unwrap();
+    let manager = support::manager();
+    let server = start(options(
+        &folder,
+        Peers::OpenSessions {
+            sessions: manager.clone(),
+            also: Vec::new(),
+        },
+    ))
+    .await;
+    let telnet = TestTelnetServer::start().await;
+    let (id, _events) = connected(&manager, SessionTarget::Telnet(telnet.target())).await;
+    let fetching = device(&server).await;
+    let sftp = fetching.sftp().await.unwrap();
+    let mut file = sftp.open("/image.bin").await.unwrap();
+    let mut start = vec![0u8; 1000];
+    file.read_exact(&mut start).await.unwrap();
+    let idle = device(&server).await;
+
+    manager.close(id).unwrap();
+
+    assert!(
+        idle.closed_within(Duration::from_secs(10)).await,
+        "still served"
+    );
+    // The file goes on, and nothing else is given.
+    assert!(sftp.open("/image.bin").await.is_err());
+    assert!(sftp.read_dir("/").await.is_err());
+    assert!(sftp.metadata("/image.bin").await.is_err());
+    let mut rest = Vec::new();
+    file.read_to_end(&mut rest).await.unwrap();
+    assert_eq!(rest.len(), 299_000);
+    file.shutdown().await.unwrap();
+    assert!(
+        fetching.closed_within(Duration::from_secs(10)).await,
+        "still served"
+    );
+    let line = last_for(&server.status(), SftpOperation::Other, "");
+    assert!(refused(&line).contains("no longer"), "{line:?}");
+}
+
 #[tokio::test]
 async fn the_time_limit_stops_it_and_closes_its_connections() {
     let folder = folder();

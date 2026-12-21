@@ -17,6 +17,7 @@ use russh_sftp::protocol::{
 };
 use russh_sftp::server::StatusReply;
 
+use super::super::door::NO_LONGER_ANSWERED;
 use super::super::names::{self, inside, read_up_to, real_path, Look, NameRefusal, Upload};
 use super::super::quota::Share;
 use super::super::{FREE_SPACE_MARGIN, MAX_LISTED};
@@ -43,6 +44,10 @@ pub(super) struct Limits {
 }
 
 impl Limits {
+    pub(super) fn nothing_open(&self) -> bool {
+        self.handles.load(Ordering::Acquire) == 0
+    }
+
     fn take(counter: &AtomicUsize, most: usize) -> bool {
         let mut held = counter.load(Ordering::Acquire);
         while held < most {
@@ -149,6 +154,16 @@ impl Files {
             .add(self.peer, operation, path, SftpOutcome::Refused { reason });
     }
 
+    /// Refuses what a device asks for once its address is no longer
+    /// answered; what it has open it may finish.
+    fn still_answered(&mut self, operation: SftpOperation, path: &str) -> Result<(), StatusReply> {
+        if self.shared.door.answers(self.peer.ip()) {
+            return Ok(());
+        }
+        self.refused(operation, path, NO_LONGER_ANSWERED.into());
+        Err(StatusCode::PermissionDenied.with_message("this address is no longer answered"))
+    }
+
     /// Refuses a change to the folder: nothing is ever removed, renamed
     /// or changed.
     fn no_change(&mut self, what: &str, path: &str) -> StatusReply {
@@ -162,6 +177,7 @@ impl Files {
     }
 
     async fn open_for_reading(&mut self, id: u32, path: String) -> Result<Handle, StatusReply> {
+        self.still_answered(SftpOperation::Fetch, &path)?;
         let name = match inside(&path) {
             Ok(Some(name)) => name,
             Ok(None) => return Err(StatusCode::Failure.with_message("a folder, not a file")),
@@ -200,6 +216,7 @@ impl Files {
         path: String,
         flags: OpenFlags,
     ) -> Result<Handle, StatusReply> {
+        self.still_answered(SftpOperation::Upload, &path)?;
         if !self.shared.allow_write {
             let reason = "this server takes no uploads".to_string();
             self.refused(SftpOperation::Upload, &path, reason.clone());
@@ -295,6 +312,7 @@ impl Files {
     /// What `path` is, for STAT and LSTAT (which are the same: no link is
     /// ever followed or shown).
     async fn look(&mut self, id: u32, path: String) -> Result<Attrs, StatusReply> {
+        self.still_answered(SftpOperation::Other, &path)?;
         let name =
             inside(&path).map_err(|refusal| self.refusal(SftpOperation::Other, &path, refusal))?;
         let root = self.shared.root.clone();
@@ -372,14 +390,17 @@ impl russh_sftp::server::Handler for Files {
         let Some(open) = self.open.remove(&handle) else {
             return Err(StatusCode::Failure.with_message("no such handle"));
         };
-        Limits::give_back(&self.limits.handles);
         match open {
             Open::Read { sent, log, .. } => {
+                Limits::give_back(&self.limits.handles);
                 self.shared
                     .log
                     .update(log, SftpOutcome::Sent { bytes: sent });
             }
-            Open::Folder { .. } => Limits::give_back(&self.limits.listings),
+            Open::Folder { .. } => {
+                Limits::give_back(&self.limits.handles);
+                Limits::give_back(&self.limits.listings);
+            }
             Open::Write {
                 upload,
                 mut share,
@@ -387,12 +408,16 @@ impl russh_sftp::server::Handler for Files {
                 log,
             } => {
                 let Some(upload) = upload else {
+                    Limits::give_back(&self.limits.handles);
                     return Err(StatusCode::Failure.with_message("the upload failed"));
                 };
                 let root = self.shared.root.clone();
                 let finished = tokio::task::spawn_blocking(move || upload.finish(&root))
                     .await
                     .unwrap_or_else(|_| Err(NameRefusal::Io("the file could not be named".into())));
+                // Open until it has its name: a connection with nothing
+                // open may be closed (`no_longer_answered`).
+                Limits::give_back(&self.limits.handles);
                 match finished {
                     Ok(saved_as) => {
                         share.keep();
@@ -555,6 +580,7 @@ impl russh_sftp::server::Handler for Files {
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        self.still_answered(SftpOperation::List, &path)?;
         let name =
             inside(&path).map_err(|refusal| self.refusal(SftpOperation::List, &path, refusal))?;
         if !Limits::take(&self.limits.listings, MAX_LISTINGS) {

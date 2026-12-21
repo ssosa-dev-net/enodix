@@ -20,7 +20,7 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::super::door::{Place, LOGIN_REJECTION_TIME, MAX_LOGIN_ATTEMPTS};
+use super::super::door::{Place, LOGIN_REJECTION_TIME, MAX_LOGIN_ATTEMPTS, NO_LONGER_ANSWERED};
 use super::super::names::{self, inside, read_up_to, real_path, Look, NameRefusal, Upload};
 use super::super::quota::Share;
 use super::super::{FREE_SPACE_MARGIN, MAX_LISTED};
@@ -39,8 +39,18 @@ const BLOCK: usize = 64 * 1024;
 /// The commands kept that came during a transfer, answered after it.
 const MAX_QUEUED: usize = 32;
 
-/// Refusals of one connection logged; the rest are only refused.
+/// Refusals of one connection logged; the last says that the rest are not.
 const MAX_REFUSALS_LOGGED: u32 = 32;
+
+/// `PORT` and `EPRT` commands naming another address, or a port not
+/// connected to, logged of one connection: counted apart, so that other
+/// refusals cannot hide them.
+const MAX_BOUNCES_LOGGED: u32 = 8;
+
+/// How long the end of an upload's data waits for an `ABOR` or for the end
+/// of the device's connection, which come over another connection than the
+/// data and may be behind it.
+const GIVEN_UP_WAIT: Duration = Duration::from_millis(250);
 
 /// Files and folders whose time is within this are listed with it, older
 /// ones with their year, as `ls -l` does.
@@ -61,6 +71,8 @@ enum Halt {
     NoLogin,
     /// It said nothing for too long.
     Idle,
+    /// The server no longer answers its address: its session closed.
+    NotAnswered,
     /// A command line past [`MAX_COMMAND_LINE`].
     TooLong,
     /// More than [`MAX_QUEUED`] commands during a transfer.
@@ -188,6 +200,7 @@ pub(super) async fn connection(
         login_until,
         attempts: 0,
         refusals_logged: 0,
+        bounces_logged: 0,
         ascii: true,
         folder: "/".into(),
         extended_only: false,
@@ -214,6 +227,7 @@ struct Conversation {
     login_until: Instant,
     attempts: usize,
     refusals_logged: u32,
+    bounces_logged: u32,
     /// The type files are asked for in: ASCII until the device says `TYPE
     /// I`, as FTP has it. It changes nothing but what is said of it.
     ascii: bool,
@@ -253,6 +267,14 @@ impl Conversation {
                 Some("421 no login in time\r\n".to_string())
             }
             Halt::Idle => Some("421 no command for too long\r\n".to_string()),
+            Halt::NotAnswered => {
+                let reason = NO_LONGER_ANSWERED.into();
+                let outcome = FtpOutcome::Refused { reason };
+                self.shared
+                    .log
+                    .add(self.peer, FtpOperation::Other, "", outcome);
+                Some("421 this address is no longer answered\r\n".to_string())
+            }
             Halt::TooLong => Some("500 command line too long\r\n".to_string()),
             Halt::TooMany => Some("421 too many commands during a transfer\r\n".to_string()),
         };
@@ -289,8 +311,18 @@ impl Conversation {
         }
     }
 
-    /// The device's next command. Meanwhile its passive port is kept.
+    /// The device's next command, if its address is still answered.
     async fn next_line(&mut self) -> Step<Vec<u8>> {
+        let line = self.wait_for_line().await?;
+        if !self.shared.door.answers(self.ends.device.ip()) {
+            return Err(Halt::NotAnswered);
+        }
+        Ok(line)
+    }
+
+    /// The next line. Meanwhile the device's passive port is kept, and its
+    /// address looked at.
+    async fn wait_for_line(&mut self) -> Step<Vec<u8>> {
         if let Some(line) = self.queued.pop_front() {
             return Ok(line);
         }
@@ -303,6 +335,9 @@ impl Conversation {
             line = self.lines.next() => line,
             halt = closing(&mut self.closing) => Err(halt),
             _ = tokio::time::sleep_until(until) => Err(late),
+            _ = self.shared.door.answers_no_longer(self.ends.device.ip()) => {
+                Err(Halt::NotAnswered)
+            }
             never = self.data.keep(&self.shared, &self.ends) => match never {},
         }
     }
@@ -362,10 +397,20 @@ impl Conversation {
 
     /// Logs a refusal, the first [`MAX_REFUSALS_LOGGED`] of the connection.
     fn refused(&mut self, operation: FtpOperation, what: &str, reason: String) {
-        if self.refusals_logged < MAX_REFUSALS_LOGGED {
-            self.refusals_logged += 1;
+        if let Some(reason) = up_to(&mut self.refusals_logged, MAX_REFUSALS_LOGGED, reason) {
             let outcome = FtpOutcome::Refused { reason };
             self.shared.log.add(self.peer, operation, what, outcome);
+        }
+    }
+
+    /// Logs a data connection asked for elsewhere than to the device
+    /// itself, the first [`MAX_BOUNCES_LOGGED`] of the connection.
+    fn refused_elsewhere(&mut self, what: &str, reason: &str) {
+        if let Some(reason) = up_to(&mut self.bounces_logged, MAX_BOUNCES_LOGGED, reason.into()) {
+            let outcome = FtpOutcome::Refused { reason };
+            self.shared
+                .log
+                .add(self.peer, FtpOperation::Other, what, outcome);
         }
     }
 
@@ -498,7 +543,7 @@ impl Conversation {
                 // Not a mistake of the text: the FTP bounce attack, or a
                 // device behind address translation.
                 let what = format!("{verb} {argument}");
-                self.refused(FtpOperation::Other, &what, refused.1.into());
+                self.refused_elsewhere(&what, refused.1);
             }),
             Err(refused) => Err(refused),
         };
@@ -636,9 +681,15 @@ impl Conversation {
         }
     }
 
-    /// Reads what the device sends next into `buffer`; 0: it is done.
+    /// Reads what the device sends next into `buffer`; 0: it is done, and
+    /// did not give it up.
     async fn receive(&mut self, data: &mut TcpStream, buffer: &mut [u8]) -> Result<usize, Broken> {
-        tokio::select! {
+        let received = tokio::select! {
+            // First: when the device gave it up, the data's end is there too.
+            biased;
+            broken = interrupted(&mut self.lines, &mut self.queued, &mut self.closing) => {
+                Err(broken)
+            }
             received = tokio::time::timeout(DATA_STALL, data.read(buffer)) => match received {
                 Ok(Ok(received)) => Ok(received),
                 Ok(Err(error)) => Err(Broken::Failed(
@@ -647,10 +698,14 @@ impl Conversation {
                 )),
                 Err(_) => Err(Broken::Failed(426, "the device stopped sending".into())),
             },
-            broken = interrupted(&mut self.lines, &mut self.queued, &mut self.closing) => {
-                Err(broken)
+        }?;
+        if received == 0 {
+            let given_up = interrupted(&mut self.lines, &mut self.queued, &mut self.closing);
+            if let Ok(broken) = tokio::time::timeout(GIVEN_UP_WAIT, given_up).await {
+                return Err(broken);
             }
         }
+        Ok(received)
     }
 
     /// Tells the device a transfer did not complete; the log line `log`
@@ -957,6 +1012,20 @@ impl Conversation {
             }
         }
     }
+}
+
+/// `reason` as the log says it, for one more of what is logged `most`
+/// times, `logged` so far; `None` past them. The last says so.
+fn up_to(logged: &mut u32, most: u32, reason: String) -> Option<String> {
+    if *logged >= most {
+        return None;
+    }
+    *logged += 1;
+    Some(if *logged == most {
+        format!("{reason}; more of these from this connection are not logged")
+    } else {
+        reason
+    })
 }
 
 /// Runs what touches the folder off the network's threads.

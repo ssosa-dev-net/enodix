@@ -6,7 +6,9 @@
 //! most) and stops by itself then. The device side is hostile, so:
 //!
 //! - only the addresses of [`Peers`] are answered: a connection from any
-//!   other is closed before a byte is sent, and counted;
+//!   other is closed before a byte is sent, and counted. A device whose
+//!   session closed since gets nothing new, and its connection is closed
+//!   once no file is open;
 //! - a device logs in with the one-time user name and password made for
 //!   this start ([`SftpStatus::username`], [`SftpStatus::password`]),
 //!   shown in the panel and never stored, compared in constant time; no
@@ -57,14 +59,14 @@ use tokio::task::JoinSet;
 
 use super::door::{
     end_connections, listen, take_connections, Door, Place, LOGIN_REJECTION_TIME,
-    MAX_LOGIN_ATTEMPTS, MAX_REFUSALS_LOGGED, STOP_WAIT,
+    MAX_LOGIN_ATTEMPTS, MAX_REFUSALS_LOGGED, NO_LONGER_ANSWERED, STOP_WAIT,
 };
 use super::life::Life;
 use super::log::Log;
 use super::login::Login;
 use super::names;
 use super::quota::Quota;
-use super::{AllowedPeers, Peers, ServerEnd, ServerWatch};
+use super::{AllowedPeers, Peers, ServerEnd, ServerWatch, PEERS_REFRESH};
 
 pub use super::door::{
     CONNECTIONS_PER_ADDRESS, IDLE_TIMEOUT, LOGIN_WAIT, MAX_CONNECTIONS,
@@ -237,7 +239,7 @@ pub(super) struct Shared {
     host_keys: Vec<SftpHostKey>,
     pub(super) life: Arc<Life>,
     pub(super) log: Log,
-    door: Arc<Door>,
+    pub(super) door: Arc<Door>,
     login_wait: Duration,
     /// Handed to each connection's session and SFTP sessions, which run
     /// in tasks of their own ([`Task`]); taken when the server ends.
@@ -603,6 +605,7 @@ async fn connection(
         return;
     };
     let logged_in = Arc::new(AtomicBool::new(false));
+    let limits = Arc::new(files::Limits::default());
     let device = Device {
         shared: shared.clone(),
         number,
@@ -611,7 +614,7 @@ async fn connection(
         logged_in: logged_in.clone(),
         channels: HashMap::new(),
         open: std::collections::HashSet::new(),
-        limits: Arc::new(files::Limits::default()),
+        limits: limits.clone(),
         refusals_logged: 0,
     };
     let no_login = || {
@@ -642,15 +645,47 @@ async fn connection(
     if let Some(connection) = shared.connections().get_mut(&number) {
         connection.handle = Some(session.handle());
     }
+    let log_in = async {
+        tokio::time::sleep_until(deadline).await;
+        if !logged_in.load(Ordering::Acquire) {
+            no_login();
+            shared.close(number, "no login in time").await;
+        }
+        std::future::pending::<()>().await
+    };
+    let stay_answered = async {
+        no_longer_answered(&shared, peer.ip(), &limits).await;
+        let reason = NO_LONGER_ANSWERED.into();
+        let outcome = SftpOutcome::Refused { reason };
+        shared.log.add(peer, SftpOperation::Other, "", outcome);
+        shared
+            .close(number, "this address is no longer answered")
+            .await;
+        std::future::pending::<()>().await
+    };
+    // Both only close it: its session then ends.
     tokio::select! {
-        _ = &mut session => return,
-        _ = tokio::time::sleep_until(deadline) => {}
+        _ = &mut session => {}
+        _ = log_in => {}
+        _ = stay_answered => {}
     }
-    if !logged_in.load(Ordering::Acquire) {
-        no_login();
-        shared.close(number, "no login in time").await;
+}
+
+/// Waits until the device at `address` is no longer answered (its session
+/// closed) and has nothing open: two looks in a row, so that the answer to
+/// its last request reaches it. Meanwhile it can open nothing new
+/// (`files`).
+async fn no_longer_answered(shared: &Shared, address: IpAddr, limits: &files::Limits) {
+    let mut at_rest = false;
+    loop {
+        shared.door.answers_no_longer(address).await;
+        let nothing_open = limits.nothing_open();
+        if at_rest && nothing_open {
+            return;
+        }
+        at_rest = nothing_open;
+        tokio::time::sleep(PEERS_REFRESH).await;
     }
-    let _ = (&mut session).await;
 }
 
 /// A login refused: a password may still be tried (russh would otherwise
