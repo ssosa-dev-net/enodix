@@ -12,7 +12,11 @@
 //! command", os error 8). [`sweep_leftovers`] removes them at the start of
 //! the next run.
 //!
-//! The headless binary's tests use this file too (`#[path]`).
+//! The headless binary's tests use this file too (`#[path]`). A test binary
+//! that opens the real keychain, itself or through the headless binary,
+//! goes in the `secret-service` group of `.config/nextest.toml`: on Linux
+//! they take turns, as gnome-keyring-daemon can abort when several
+//! programs connect at once.
 //!
 //! Only names starting with [`TEST_PREFIX`] are looked at; nothing else in
 //! the user's Credential Manager is read, changed or removed.

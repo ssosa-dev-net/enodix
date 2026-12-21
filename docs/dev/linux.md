@@ -22,10 +22,16 @@ runs, on Linux:
    (`ENODIX_REQUIRE_KEYCHAIN`); without it they say they were skipped.
    `ENODIX_GNOME_KEYRING` names another program to start (from Windows,
    pass it into WSL with `WSLENV=ENODIX_GNOME_KEYRING/u`).
+   The tests that open the keyring take turns (`.config/nextest.toml`):
+   with several programs connecting at once, `gnome-keyring-daemon` 46.1
+   can abort, and D-Bus then starts another, locked one. A new test
+   binary that opens the real keychain goes in that file's filter.
 3. `npm run test:python` (`node scripts/test-python.mjs`)
 
 CI (`ci.yml`, Linux) installs `gnome-keyring` and runs the whole
-`cargo nextest run --workspace` the same way.
+`cargo nextest run --workspace` the same way. If the keyring daemon goes away
+during the tests, the step says so: the keychain tests after that fail with
+"the keyring is locked".
 
 On Linux it runs in the checkout. On Windows it runs in WSL: the working
 tree is copied with rsync (following `.gitignore`, so no `target/`, no
