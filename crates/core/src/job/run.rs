@@ -836,6 +836,10 @@ pub(super) async fn back_up_on_login(
     // A second connection (a device that refuses a second channel) is
     // refused after a lock since the session connected (#96).
     runner.logins_as_of = Some(logins_as_of);
+    let mut host = host;
+    if let Err(failure) = host.work.read_secrets().await {
+        return runner.finish(host, None, failed(failure.to_string())).await;
+    }
     let mut session = None;
     let state = runner
         .drive(&host, &mut session, Open::Channel { of })
@@ -932,6 +936,12 @@ impl HostRunner {
                 match logins.take(index) {
                     Some(work) => host.work = work,
                     None => return failed(HOST_VAULT_LOCKED.into()),
+                }
+                if host.work.has_secrets_to_read() {
+                    self.state(HostState::Connecting);
+                    if let Err(failure) = host.work.read_secrets().await {
+                        return failed(failure.to_string());
+                    }
                 }
                 self.drive(&host, &mut session, Open::Connect).await
             } => state,
@@ -1112,7 +1122,7 @@ impl HostRunner {
                 .and_then(|console| console.origin.login_answers())
                 .and_then(|answers| answers.password())
                 .filter(|password| !password.trim().is_empty())
-                .map(|password| EnableSecret(password.to_string()));
+                .map(|password| EnableSecret::Known(password.to_string()));
         }
         self.state(HostState::Connecting);
         if let Err(reason) = self.open(host, session, open).await {
@@ -1522,18 +1532,24 @@ impl HostRunner {
                 ),
             });
         };
+        let typed = match secret.known() {
+            Ok(typed) => typed,
+            Err(why) => {
+                return Err(format!("{command:?} asked for a password, and {why}"));
+            }
+        };
         let refused = || match &work.profile {
             Some(profile) => {
                 format!("the device refused the enable secret of the credential profile {profile}")
             }
             None => "the device refused the enable secret".to_string(),
         };
-        if !secret.0.trim().is_empty() {
+        if !typed.trim().is_empty() {
             self.typed_secret = Some(secret.clone());
         }
         let shown = if self
             .manager
-            .write(id, format!("{}\r", secret.0).into_bytes())
+            .write(id, format!("{typed}\r").into_bytes())
             .is_err()
         {
             Err(NoPrompt::NotSent)
@@ -1914,9 +1930,10 @@ impl HostRunner {
         for secret in [&self.typed_secret, &self.login_secret]
             .into_iter()
             .flatten()
+            .filter_map(|secret| secret.known().ok())
         {
-            if text.contains(&secret.0) {
-                text = text.replace(&secret.0, HIDDEN_SECRET);
+            if text.contains(secret) {
+                text = text.replace(secret, HIDDEN_SECRET);
             }
         }
         text = self.hide_step_secrets(text);

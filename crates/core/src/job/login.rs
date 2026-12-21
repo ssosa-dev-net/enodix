@@ -286,10 +286,7 @@ impl LoginBackup {
         };
         let enable_secret = profile
             .as_deref()
-            .and_then(|profile| profiles.profile(profile).ok().flatten())
-            .and_then(|stored| stored.enable_secret.clone())
-            .filter(|secret| !secret.is_empty())
-            .map(EnableSecret);
+            .and_then(|profile| EnableSecret::of(profiles, profile).ok().flatten());
         // A second connection asks nothing: none if any hop would ask.
         let target = match login {
             SessionLogin::Profile => profiles

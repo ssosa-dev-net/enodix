@@ -118,6 +118,7 @@ pub mod python;
 pub mod raw;
 pub mod schedule;
 pub mod scp;
+pub mod secret_managers;
 pub mod serial;
 pub mod sftp;
 pub mod sftp_device;

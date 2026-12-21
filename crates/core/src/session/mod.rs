@@ -50,6 +50,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 
+use crate::credentials::{ManagedSecret, SecretFailure};
 use crate::known_hosts::{HostKey, KnownHosts};
 use crate::logging::{LogDetails, LogFailure, LogNotes, LogReporter, Logger, SessionLog};
 pub use crate::workspace::{Encoding, EnterSends, LocalEcho, TerminalType};
@@ -105,6 +106,7 @@ pub(crate) use proxy::open_unattended as open_first_hop_unattended;
 pub use proxy::{
     Proxy, ProxyAddress, ProxyFailure, ProxyKind, ProxyLogin, ProxyRoute, ProxySetting, PROXY_RULE,
 };
+pub(crate) use proxy_command::{is_program, refuse_program, refuse_program_text, working_folder};
 pub use proxy_command::{
     resolve_program, ProxyCommand, ProxyCommandKey, ProxyCommandQuestion, ProxyCommandSpec,
     MAX_STDERR as PROXY_COMMAND_MAX_STDERR, PROXY_COMMAND_ALGORITHM, PROXY_COMMAND_RULE,
@@ -228,16 +230,7 @@ impl SessionTarget {
     fn holds_secret(&mut self) -> bool {
         self.proxy_login()
             .is_some_and(|login| login.holds_password())
-            || self.logins().into_iter().any(|auth| {
-                matches!(
-                    auth,
-                    SshAuth::Password(_)
-                        | SshAuth::PrivateKey {
-                            passphrase: Some(_),
-                            ..
-                        }
-                )
-            })
+            || self.logins().into_iter().any(|auth| auth.holds_secret())
     }
 
     /// The proxy its first hop goes through (#127), as it connects: what
@@ -314,15 +307,7 @@ impl SshTarget {
     /// [`SessionTarget::holds_stored_login`] of this target (#355).
     pub(crate) fn holds_stored_login(&self) -> bool {
         let stored = |auth: &SshAuth| {
-            matches!(
-                auth,
-                SshAuth::Password(_)
-                    | SshAuth::PrivateKey {
-                        passphrase: Some(_),
-                        ..
-                    }
-                    | SshAuth::PrivateKey { owner: Some(_), .. }
-            )
+            auth.holds_secret() || matches!(auth, SshAuth::PrivateKey { owner: Some(_), .. })
         };
         stored(&self.auth)
             || self.jump_hosts.iter().any(|jump| stored(&jump.auth))
@@ -331,6 +316,16 @@ impl SshTarget {
                 .as_ref()
                 .and_then(Proxy::login)
                 .is_some_and(ProxyLogin::holds_password)
+    }
+
+    /// The secrets its logins read from a secret manager, the jump hosts'
+    /// too (#177).
+    pub(crate) fn managed_mut(&mut self) -> Vec<&mut ManagedSecret> {
+        let jumps = self.jump_hosts.iter_mut().map(|jump| &mut jump.auth);
+        std::iter::once(&mut self.auth)
+            .chain(jumps)
+            .filter_map(SshAuth::managed_mut)
+            .collect()
     }
 
     /// Its passwords and key passphrases (the jump hosts' too) overwritten
@@ -358,6 +353,15 @@ impl TelnetTarget {
         }
     }
 
+    /// The secrets its jump hosts' logins read from a secret manager
+    /// (#177).
+    pub(crate) fn managed_mut(&mut self) -> Vec<&mut ManagedSecret> {
+        self.jump_hosts
+            .iter_mut()
+            .filter_map(|jump| jump.auth.managed_mut())
+            .collect()
+    }
+
     /// Whether a jump host holds a password or a key passphrase, or the
     /// proxy a password.
     pub(crate) fn holds_secret(&self) -> bool {
@@ -366,17 +370,7 @@ impl TelnetTarget {
             .as_ref()
             .and_then(Proxy::login)
             .is_some_and(ProxyLogin::holds_password);
-        proxy
-            || self.jump_hosts.iter().any(|jump| {
-                matches!(
-                    jump.auth,
-                    SshAuth::Password(_)
-                        | SshAuth::PrivateKey {
-                            passphrase: Some(_),
-                            ..
-                        }
-                )
-            })
+        proxy || self.jump_hosts.iter().any(|jump| jump.auth.holds_secret())
     }
 }
 
@@ -389,6 +383,20 @@ impl Drop for SshAuth {
 }
 
 impl SshAuth {
+    /// Whether it holds a password or a key passphrase, or can read one
+    /// from a secret manager (#177).
+    pub(crate) fn holds_secret(&self) -> bool {
+        matches!(
+            self,
+            Self::Password(_)
+                | Self::PrivateKey {
+                    passphrase: Some(_),
+                    ..
+                }
+                | Self::Managed(_)
+        )
+    }
+
     /// Its secret overwritten in memory, where it is.
     fn wipe(&mut self) {
         use zeroize::Zeroize;
@@ -402,11 +410,29 @@ impl SshAuth {
         }
     }
 
+    /// Its secret, if a secret manager keeps it (#177).
+    fn managed_mut(&mut self) -> Option<&mut ManagedSecret> {
+        match self {
+            Self::Managed(managed) => Some(&mut managed.secret),
+            _ => None,
+        }
+    }
+
     /// Its secret wiped and dropped: a password becomes asking for it, a
-    /// passphrase none.
+    /// passphrase none, and a secret manager is not asked again.
     fn forget_secret(&mut self) {
         self.wipe();
         match self {
+            Self::Managed(managed) => {
+                *self = match managed.key_file.take() {
+                    Some(key_file) => Self::PrivateKey {
+                        key_file,
+                        passphrase: None,
+                        owner: None,
+                    },
+                    None => Self::Prompt,
+                }
+            }
             Self::Password(_) => *self = Self::Prompt,
             Self::PrivateKey { passphrase, .. } => *passphrase = None,
             _ => {}
@@ -586,6 +612,40 @@ pub enum SshAuth {
     /// is trusted (a [`SessionEvent::Prompt`]), and for the username too if
     /// the target's is empty. Used for jump hosts without a usable profile.
     Prompt,
+    /// The password, or the passphrase of a private key, is read from the
+    /// team's secret manager when the login needs it (#177), before
+    /// anything goes to the device.
+    Managed(Box<ManagedAuth>),
+}
+
+/// A login whose secret is in a secret manager (#177).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedAuth {
+    /// The password; the passphrase of `key_file` if there is one.
+    pub secret: ManagedSecret,
+    pub key_file: Option<PathBuf>,
+}
+
+impl ManagedAuth {
+    /// The login with its secret, asked for now; `prompter` says who is
+    /// asked, and the connect timeout waits meanwhile.
+    async fn resolve(&self, prompter: &Prompter) -> Result<SshAuth, OpenError> {
+        prompter.notice(&self.secret.asking());
+        let read = async { Some(self.secret.get().await) };
+        let secret = match prompter.user.during(read).await {
+            Some(read) => read.map_err(OpenError::SecretManager)?,
+            // The session ends as `VaultLocked` ([`LockGate::was_hit`]).
+            None => return Err(OpenError::VaultLocked),
+        };
+        Ok(match &self.key_file {
+            None => SshAuth::Password(secret.expose().to_owned()),
+            Some(key_file) => SshAuth::PrivateKey {
+                key_file: key_file.clone(),
+                passphrase: Some(secret.expose().to_owned()),
+                owner: None,
+            },
+        })
+    }
 }
 
 /// The credential profile a login's private key comes from (#121), and the
@@ -644,6 +704,7 @@ impl fmt::Debug for SshAuth {
                 .field(choice)
                 .finish(),
             Self::Prompt => f.write_str("Prompt"),
+            Self::Managed(managed) => f.debug_tuple("Managed").field(managed).finish(),
         }
     }
 }
@@ -1250,6 +1311,10 @@ pub enum OpenError {
     /// to send afterwards (#355): it ends instead, and sends nothing.
     #[error("the vault was locked while the login waited for you: unlock it and connect again")]
     VaultLocked,
+    /// The secret manager a credential profile names did not give the
+    /// login's secret (#177): nothing was sent to the device.
+    #[error("{0}")]
+    SecretManager(SecretFailure),
 }
 
 /// The step of opening a session at which the device (or the jump host
@@ -2792,7 +2857,15 @@ impl SessionManager {
             };
             link.state(SessionState::Connecting);
             let raw = matches!(target, SessionTarget::Raw(_));
+            // What the session answers the device's questions with, if a
+            // secret manager keeps it (#177): before connecting.
+            let answers = if held_by_job {
+                None
+            } else {
+                link.resolve_login_answers().await
+            };
             let reason = match target {
+                _ if answers.is_some() => answers.unwrap_or(CloseReason::ClosedLocally),
                 SessionTarget::Ssh(_) if channel => {
                     ssh::run_channel(parent, channel_agent, &mut link).await
                 }
@@ -3742,6 +3815,33 @@ impl Link {
     /// read: its login watch answers nothing more (#355).
     fn login_locked(&self) -> bool {
         self.lock_gate.as_ref().is_some_and(LockGate::locked)
+    }
+
+    /// Reads the login answers' secrets that a secret manager keeps
+    /// (#177); why the session ends, if it does.
+    async fn resolve_login_answers(&mut self) -> Option<CloseReason> {
+        let mut answers = self.login_answers.take()?;
+        let asking = answers.asking();
+        if asking.is_empty() {
+            self.login_answers = Some(answers);
+            return None;
+        }
+        let (prompter, _asker, replies) = self.askers();
+        for asking in asking {
+            prompter.notice(&asking);
+        }
+        let read = tokio::select! {
+            read = prompter.user.during(async { Some(answers.resolve().await) }) => read,
+            () = self.close_requested(&replies) => return Some(CloseReason::ClosedLocally),
+        };
+        match read {
+            Some(Ok(())) => {
+                self.login_answers = Some(answers);
+                None
+            }
+            Some(Err(failure)) => Some(CloseReason::Failed(OpenError::SecretManager(failure))),
+            None => Some(CloseReason::Failed(OpenError::VaultLocked)),
+        }
     }
 
     fn login_watch(&mut self) -> Option<login_answer::LoginWatch> {

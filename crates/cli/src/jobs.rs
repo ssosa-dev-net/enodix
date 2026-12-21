@@ -522,7 +522,8 @@ fn unattended(
         .with_places(LoginPlaces::in_data_folder(&settings))
         // A proxy command runs only if this user approved it in the app
         // (#127): never asked here.
-        .with_approvals(Approvals::in_data_folder(&settings));
+        .with_approvals(Approvals::in_data_folder(&settings))
+        .with_secret_lookups(&store.secret_lookups(switches.scheduled.is_some())?);
     let allowed = Unattended {
         production: switches.production,
         guarded: switches.guarded,

@@ -14,24 +14,27 @@
 //! Python package keeps it in memory and gives it to the next run. Without
 //! it (by hand), every run is asked again.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use enodix_core::app_state::resolved_path;
 use enodix_core::credentials::{
     vault_file, vault_missing, vault_record_file, AgentApproval, AgentEndpoint, AgentStore,
     CredentialStore, HostCredentials, KeychainStore, LoginPlaces, NamedSecret, ProfileError,
-    Profiles, RemovedEntries, Secrets, StoreError, Vault, VaultError, VaultStatus,
+    Profiles, RemovedEntries, SecretLookups, SecretPrograms, Secrets, StoreError, Vault,
+    VaultError, VaultStatus,
 };
 use enodix_core::data_folders::{name_in_use, NameFolders, NameInUse, FORMER_IDENTIFIERS};
 use enodix_core::inventory::Limit;
 use enodix_core::job::script::ScriptTargets;
+use enodix_core::preferences::Preferences;
 use enodix_core::workspace::{HostId, Workspace};
 use zeroize::Zeroize;
 
-use crate::{print, unknown_option, Failure, END_OF_OPTIONS};
+use crate::{print, unknown_option, Failure, END_OF_OPTIONS, NAME};
 
 /// The option, before the command, that reads the approval from standard
 /// input and prints the one handed out (see the module).
@@ -83,6 +86,40 @@ impl Opened {
             Self::Agent(agent) => agent,
             Self::Here(store) => store.as_ref(),
         }
+    }
+
+    /// Who asks a secret manager for what a profile keeps there (#177):
+    /// the running app, which shows who is asked, else the managers' own
+    /// clients started here, said on stderr. What they give is held until
+    /// this command is done with it. `unattended`: nobody is there to
+    /// answer a manager that asks something.
+    pub(crate) fn secret_lookups(&self, unattended: bool) -> Result<SecretLookups, Failure> {
+        let lookups = match self {
+            Self::Agent(agent) => agent.secret_lookups(),
+            Self::Here(_) => {
+                let set = Preferences::load(&data_folder()?).secret_programs();
+                let programs = SecretPrograms::of_this_computer().with_set(set);
+                let lookups = SecretLookups::new(programs);
+                let said = Mutex::new(BTreeSet::new());
+                lookups.on_change(move |waiting| {
+                    let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
+                    for lookup in waiting.iter().filter(|lookup| lookup.started) {
+                        if said.insert(lookup.id) {
+                            eprintln!(
+                                "{NAME}: asking {} for {} of the profile {}",
+                                lookup.title, lookup.what, lookup.profile
+                            );
+                        }
+                    }
+                });
+                if unattended {
+                    lookups.unattended()
+                } else {
+                    lookups
+                }
+            }
+        };
+        Ok(lookups.for_job())
     }
 }
 
@@ -136,6 +173,7 @@ pub fn host(args: &[String]) -> Result<(), Failure> {
     let profile = Profiles::new(store.store(), &workspace)
         .for_command_line()
         .with_places(places)
+        .with_secret_lookups(&store.secret_lookups(false)?)
         .host_profile(&id)
         .map_err(|error| Failure::Error(error.to_string()))?;
     print_secret(
@@ -225,7 +263,8 @@ fn hosts(args: &[String]) -> Result<(), Failure> {
     let places = LoginPlaces::in_data_folder(&data_folder()?);
     let profiles = Profiles::new(store.store(), &workspace)
         .for_command_line()
-        .with_places(places);
+        .with_places(places)
+        .with_secret_lookups(&store.secret_lookups(false)?);
     let mut answers = HostAnswers {
         format: 1,
         hosts: Vec::with_capacity(ids.len()),

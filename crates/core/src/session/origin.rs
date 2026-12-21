@@ -168,6 +168,11 @@ impl HostOrigin {
         self.login_answers.as_ref()
     }
 
+    /// The same, for a job that reads their secrets itself (#177).
+    pub(crate) fn login_answers_mut(&mut self) -> Option<&mut LoginAnswers> {
+        self.login_answers.as_mut()
+    }
+
     /// How an SSH session to the host was reached when the session was
     /// worked out, beside its address and port (#126).
     pub(super) fn route(&self) -> &str {

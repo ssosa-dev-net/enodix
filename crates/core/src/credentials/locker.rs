@@ -16,6 +16,11 @@
 //! [`crate::session::ReconnectRefused::VaultLocked`] until the vault is
 //! unlocked.
 //!
+//! The secrets read from a secret manager are held for a short while
+//! ([`super::SecretLookups`], #177): a lock wipes them, a running job's
+//! too, and stops the clients still running. With the vault off, those held
+//! for sessions go when the computer locks.
+//!
 //! What a lock does not reach (#355): the copies of profiles, secrets and
 //! logins made elsewhere are not tracked here; each wipes itself as it is
 //! dropped ([`super::CredentialProfile`], [`super::SecretValue`],
@@ -43,7 +48,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use super::{ActiveStore, VaultError, VaultStatus};
+use super::{ActiveStore, SecretLookups, VaultError, VaultStatus};
 use crate::session::{
     forget_key_passphrases, hold_remembering, remembers_key_passphrases, SessionManager,
 };
@@ -89,6 +94,8 @@ pub struct VaultLocker {
     with_computer: AtomicBool,
     last_input: Mutex<Moment>,
     hooks: Mutex<Vec<Hook>>,
+    /// Who holds what was read from the secret managers (#177).
+    lookups: Mutex<Option<SecretLookups>>,
 }
 
 impl VaultLocker {
@@ -109,6 +116,28 @@ impl VaultLocker {
             with_computer: AtomicBool::new(false),
             last_input: Mutex::new(Moment::now()),
             hooks: Mutex::new(Vec::new()),
+            lookups: Mutex::new(None),
+        }
+    }
+
+    /// Drops what `lookups` hold at every lock, and stops them (#177).
+    pub fn watch_secret_lookups(&self, lookups: &SecretLookups) {
+        *self.lookups.lock().unwrap_or_else(PoisonError::into_inner) = Some(lookups.clone());
+    }
+
+    fn lookups(&self) -> Option<SecretLookups> {
+        self.lookups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// What goes whether or not there is a vault to lock: the remembered
+    /// key passphrases, and the managers' secrets held for sessions.
+    fn forget_remembered(&self) {
+        forget_key_passphrases();
+        if let Some(lookups) = self.lookups() {
+            lookups.forget_recent();
         }
     }
 
@@ -130,12 +159,15 @@ impl VaultLocker {
         // The store holds remembering first (until its next unlock, #355);
         // then what was remembered goes, with the vault off too.
         let locked = self.store.lock();
-        forget_key_passphrases();
+        self.forget_remembered();
         let locked = locked?;
         // Dropped even when it was locked already: an unlock elsewhere
         // never refills them, so this costs nothing.
         self.sessions.forget_logins();
         forget_key_passphrases();
+        if let Some(lookups) = self.lookups() {
+            lookups.forget();
+        }
         for forget in self
             .hooks
             .lock()
@@ -180,7 +212,7 @@ impl VaultLocker {
         }
         if self.store.status() != VaultStatus::Unlocked {
             // With no vault to lock, what the app remembers still goes.
-            forget_key_passphrases();
+            self.forget_remembered();
             return false;
         }
         self.lock().unwrap_or(false)

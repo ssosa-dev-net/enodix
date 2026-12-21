@@ -40,8 +40,8 @@ use super::access::{
     REFUSAL_DELAY,
 };
 use super::{
-    CredentialProfile, CredentialStore, ProfileAuth, SecretValue, StoreContents, StoreError,
-    VaultError, VaultStatus,
+    CredentialProfile, CredentialStore, FailureReason, ProfileAuth, SecretLookups, SecretPurpose,
+    SecretValue, StoreContents, StoreError, VaultError, VaultStatus,
 };
 use crate::script_sessions::{
     GrantedSession, ScriptError, ScriptSessions, Sent, Shown, MAX_SEND_BYTES,
@@ -174,6 +174,18 @@ enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approval: Option<String>,
     },
+    /// A secret of a profile that a secret manager keeps (#177): the app
+    /// reads the reference from its own store and asks the manager. Allowed
+    /// as the profile is.
+    Fetch {
+        scope: String,
+        name: String,
+        what: SecretPurpose,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<String>,
+    },
     /// A script's live sessions (#161): always with the run's token.
     Session {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,6 +236,10 @@ enum Answer {
         value: Option<SecretValue>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approval: Option<String>,
+    },
+    /// A secret manager did not give the secret (#177).
+    NotFetched {
+        reason: FailureReason,
     },
     /// The store is a vault that is not unlocked.
     Locked {
@@ -299,6 +315,7 @@ fn answer(
     asker: &Asker,
     request: Request,
 ) -> Answer {
+    let mut fetch = None;
     let (kind, scope, name, token, approval) = match request {
         Request::Status => {
             return Answer::Status {
@@ -317,6 +334,16 @@ fn answer(
             token,
             approval,
         } => (AgentRequestKind::Secret, scope, name, token, approval),
+        Request::Fetch {
+            scope,
+            name,
+            what,
+            token,
+            approval,
+        } => {
+            fetch = Some(what);
+            (AgentRequestKind::Profile, scope, name, token, approval)
+        }
         Request::Session { .. } => {
             return Answer::Failed {
                 message: "a session request is answered apart".into(),
@@ -345,6 +372,16 @@ fn answer(
     } else {
         let failed = |error: StoreError| Answer::Failed { message: error.0 };
         match kind {
+            AgentRequestKind::Profile if fetch.is_some() => match store.get(&scope, &name) {
+                Ok(profile) => fetched(
+                    profile.as_ref(),
+                    fetch,
+                    &scope,
+                    &access.lookups_for(token.as_ref(), verdict.of_job()),
+                    given,
+                ),
+                Err(error) => failed(error),
+            },
             AgentRequestKind::Profile => match store.get(&scope, &name) {
                 Ok(profile) => Answer::Profile {
                     profile,
@@ -363,6 +400,33 @@ fn answer(
     };
     access.answered(asker, kind, &scope, &name, &verdict, answer.hands_out());
     answer
+}
+
+/// The secret `what` of `profile`, asked of its secret manager now (#177).
+fn fetched(
+    profile: Option<&CredentialProfile>,
+    what: Option<SecretPurpose>,
+    scope: &str,
+    lookups: &SecretLookups,
+    approval: Option<String>,
+) -> Answer {
+    let wanted = profile.and_then(|profile| match what {
+        Some(SecretPurpose::EnableSecret) => profile.wanted_enable(scope),
+        _ => profile.wanted_login(scope),
+    });
+    match wanted.map(|wanted| lookups.fetch_blocking(&wanted)) {
+        Some(Ok(value)) => Answer::Secret {
+            value: Some(value),
+            approval,
+        },
+        Some(Err(failure)) => Answer::NotFetched {
+            reason: failure.reason,
+        },
+        None => Answer::Secret {
+            value: None,
+            approval,
+        },
+    }
 }
 
 /// What the agent answers a script's `call` for its live sessions (#161),
@@ -1120,7 +1184,7 @@ pub struct AgentStore {
     token: Option<AgentToken>,
     /// The approval of the user's yes it asks with: the one it was given
     /// ([`Self::with_approval`]), until the agent hands out another.
-    approval: Mutex<Option<AgentApproval>>,
+    approval: Arc<Mutex<Option<AgentApproval>>>,
     /// Whether the agent handed out the one it holds now.
     received: Mutex<bool>,
     connection: Mutex<Connection>,
@@ -1150,7 +1214,7 @@ impl AgentStore {
         Ok(Connection::open(endpoint)?.map(|connection| Self {
             endpoint: endpoint.clone(),
             token,
-            approval: Mutex::new(None),
+            approval: Arc::default(),
             received: Mutex::new(false),
             connection: Mutex::new(connection),
         }))
@@ -1186,6 +1250,49 @@ impl AgentStore {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|approval| approval.as_str().to_string())
+    }
+
+    /// Lookups that ask this app for the secrets a secret manager keeps
+    /// (#177): it runs the manager's client, shows who is asked, and reads
+    /// the reference from its own store. Each lookup has a connection of its
+    /// own, as it can take as long as the user does.
+    pub fn secret_lookups(&self) -> SecretLookups {
+        let endpoint = self.endpoint.clone();
+        let token = self.token();
+        let approval = self.approval.clone();
+        SecretLookups::elsewhere(move |wanted| {
+            let refused = |why: String| FailureReason::AppRefused { why };
+            let connection =
+                Connection::open(&endpoint).map_err(|error| refused(error.to_string()))?;
+            let mut connection =
+                connection.ok_or_else(|| refused("it is no longer running".into()))?;
+            let request = Request::Fetch {
+                scope: wanted.scope.clone(),
+                name: wanted.profile.clone(),
+                what: wanted.what,
+                token: token.clone(),
+                approval: approval
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .map(|approval| approval.as_str().to_string()),
+            };
+            match connection.ask(&request) {
+                Ok(Answer::Secret {
+                    value: Some(value), ..
+                }) => Ok(value),
+                Ok(Answer::Secret { value: None, .. }) => Err(refused(
+                    "the profile no longer takes that secret from a secret manager".into(),
+                )),
+                Ok(Answer::NotFetched { reason }) => Err(reason),
+                Ok(Answer::Locked { .. }) => Err(FailureReason::VaultLocked),
+                Ok(Answer::Refused { message } | Answer::Failed { message }) => {
+                    Err(refused(message))
+                }
+                Ok(other) => Err(refused(unexpected(&other).to_string())),
+                Err(error) => Err(refused(error.to_string())),
+            }
+        })
     }
 
     /// Whether the store the agent serves is a vault, and whether it is
@@ -1357,6 +1464,7 @@ fn unexpected(answer: &Answer) -> AgentError {
         Answer::Status { .. } => "status",
         Answer::Profile { .. } => "profile",
         Answer::Secret { .. } => "secret",
+        Answer::NotFetched { .. } => "not fetched",
         Answer::Locked { .. } => "locked",
         Answer::Refused { .. } => "refused",
         Answer::Failed { .. } => "failed",

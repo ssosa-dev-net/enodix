@@ -15,17 +15,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
-    AgentAccess, AgentApproval, AgentEndpoint, AgentServer, AgentStore, AgentToken,
-    CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles, SecretValue,
-    AGENT_TOKEN_VARIABLE, REFUSED,
+    AgentAccess, AgentApproval, AgentEndpoint, AgentServer, AgentStore, AgentToken, AuthDraft,
+    CredentialProfile, CredentialStore, ManagedDraft, MemoryStore, ProfileAuth, ProfileDraft,
+    Profiles, SecretManager, SecretValue, AGENT_TOKEN_VARIABLE, REFUSED,
 };
 use enodix_core::job::{
     self, HostState, Job, JobEvent, JobOptions, JobPlan, JobReport, JobStep, JobTarget,
     ScriptOptions,
 };
-use enodix_core::workspace::Workspace;
+use enodix_core::workspace::{HostId, Workspace};
 use support::processes::{self, PIDS_VARIABLE, ROLE_VARIABLE};
 use support::python::FakePython;
+use support::secret_managers::{one_password, SecretManagers};
 use tempfile::TempDir;
 
 const SCOPE: &str = "jobs-agent-test";
@@ -35,7 +36,9 @@ const OTHER_SCOPE: &str = "another-workspace";
 const ASKER: &str = "agent asker";
 /// The data folder whose agent the helper asks.
 const DATA_VARIABLE: &str = "ENODIX_TEST_DATA";
-/// What to ask: `<profile|secret> <scope> <name>` items, `;` apart.
+/// What to ask: `<profile|secret> <scope> <name>` items, `;` apart, or
+/// `login <host> <workspace folder>`: the password of a host's login, read
+/// as `enodix-cli` reads it (#177).
 const ASK_VARIABLE: &str = "ENODIX_TEST_ASK";
 /// A file the helper waits for before it asks.
 const WAIT_VARIABLE: &str = "ENODIX_TEST_WAIT_FOR";
@@ -96,6 +99,16 @@ fn ask() -> ! {
                 parts.next().unwrap(),
             );
             let got = match kind {
+                "login" => {
+                    let workspace = Workspace::open(Path::new(name)).unwrap();
+                    let read = Profiles::new(&store, &workspace)
+                        .with_secret_lookups(&store.secret_lookups())
+                        .host_profile(&HostId::new(scope));
+                    return match read.as_ref().map(|profile| &profile.auth) {
+                        Ok(ProfileAuth::Password { password }) => format!("given {password}"),
+                        other => format!("refused {other:?}"),
+                    };
+                }
                 "profile" => store
                     .get(scope, name)
                     .map(|profile| profile.map(|profile| profile.username.clone())),
@@ -694,4 +707,41 @@ async fn a_jobs_process_showing_an_approval_gets_only_its_jobs_logins() {
     assert_eq!(got[1], "given lab-user");
     assert_eq!(read_when_there(&out.join("received.txt")), "no");
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A script job whose hosts' password 1Password keeps (#177): the app asks
+/// the manager once for the whole job, whatever number of its processes
+/// ask, and again for the next job.
+#[tokio::test]
+async fn a_jobs_processes_share_one_question_to_the_secret_manager() {
+    let managers = SecretManagers::new(env!("CARGO_BIN_EXE_enodix-test-secret-manager"));
+    managers.gives(SecretManager::OnePassword, "from-the-manager");
+    let lab = Lab::new();
+    let lookups = managers.lookups().with_hold(Duration::ZERO);
+    lab.access.set_secret_lookups(&lookups);
+    let draft = ProfileDraft {
+        name: "lab".into(),
+        username: "lab-user".into(),
+        auth: AuthDraft::Password { password: None },
+        enable_secret: None,
+    };
+    let managed = ManagedDraft {
+        secret: Some(one_password("op://lab/core/password")),
+        enable_secret: None,
+    };
+    Profiles::new(lab.store.as_ref(), &lab.workspace)
+        .save_managed(Some("lab"), &draft, &managed)
+        .unwrap();
+    let login = format!("login Site/r1.yaml {}", lab.workspace.root().display());
+    // Not one of the job's hosts: no client runs for it.
+    let asks = format!("{login};{login};profile {SCOPE} other");
+    for run in 1..=2 {
+        let out = lab.temp.path().join(format!("out{run}"));
+        let mut job = lab.start("Site", &out, &asks, &[]);
+        assert_done(&finish(&mut job).await);
+        let answers = answers(&out);
+        assert_eq!(answers[..2], ["given from-the-manager"; 2], "{answers:?}");
+        refused(&answers[2], REFUSED);
+        assert_eq!(managers.calls(SecretManager::OnePassword).len(), run);
+    }
 }

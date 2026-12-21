@@ -12,12 +12,13 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
+use crate::credentials::SecretManager;
 use crate::keymap::{self, KeyAction, ResolvedKey};
 
 /// The preferences file's name inside the data folder.
@@ -326,6 +327,12 @@ pub struct Preferences {
     /// none, as it starts. A preference, not a workspace setting: a shared
     /// workspace must not choose a folder on someone's disk.
     pub config_git_repository: String,
+    /// The command line client run for each secret manager (#177), a full
+    /// path on this computer, by [`SecretManager::key`]. One that is not
+    /// here is looked for on the `PATH`. A preference, never a workspace
+    /// setting: a workspace must not choose a program.
+    #[serde(default)]
+    pub secret_manager_programs: BTreeMap<String, String>,
     /// Where session logs are written (#151), a full path on this computer.
     /// Empty: the app's own folder, as it starts. A preference of this
     /// computer: a workspace may only suggest a folder, which counts after
@@ -390,6 +397,7 @@ impl Default for Preferences {
             button_bar_hidden: false,
             local_shell: String::new(),
             config_git_repository: String::new(),
+            secret_manager_programs: BTreeMap::new(),
             log_folder: String::new(),
             log_file_name: String::new(),
             config_git_mask_secrets: true,
@@ -457,6 +465,7 @@ impl Preferences {
             local_shell: read(&mapping, "local_shell").unwrap_or(defaults.local_shell),
             config_git_repository: read(&mapping, "config_git_repository")
                 .unwrap_or(defaults.config_git_repository),
+            secret_manager_programs: read_strings(&mapping, "secret_manager_programs"),
             log_folder: read(&mapping, "log_folder").unwrap_or(defaults.log_folder),
             log_file_name: read(&mapping, "log_file_name").unwrap_or(defaults.log_file_name),
             config_git_mask_secrets: read(&mapping, "config_git_mask_secrets")
@@ -479,6 +488,17 @@ impl Preferences {
             keymap_resolved: BTreeMap::new(),
         }
         .normalized()
+    }
+
+    /// The programs the user set for the secret managers (#177).
+    pub fn secret_programs(&self) -> BTreeMap<SecretManager, PathBuf> {
+        SecretManager::ALL
+            .into_iter()
+            .filter_map(|manager| {
+                let path = self.secret_manager_programs.get(manager.key())?;
+                Some((manager, PathBuf::from(path)))
+            })
+            .collect()
     }
 
     /// Writes the preferences (normalised) to `data_folder`, creating the
@@ -560,6 +580,10 @@ impl Preferences {
         for (key, map) in [
             ("shortcuts", preferences.shortcuts),
             ("snippet_keys", preferences.snippet_keys),
+            (
+                "secret_manager_programs",
+                preferences.secret_manager_programs,
+            ),
         ] {
             if !map.is_empty() {
                 put(key, serde_norway::to_value(map).map_err(io::Error::other)?);
@@ -598,6 +622,16 @@ impl Preferences {
         };
         self.local_shell = self.local_shell.trim().to_string();
         self.config_git_repository = self.config_git_repository.trim().to_string();
+        self.secret_manager_programs = std::mem::take(&mut self.secret_manager_programs)
+            .into_iter()
+            .map(|(manager, path)| (manager, path.trim().to_string()))
+            .filter(|(manager, path)| {
+                !path.is_empty()
+                    && SecretManager::ALL
+                        .iter()
+                        .any(|known| known.key() == manager)
+            })
+            .collect();
         self.log_folder = self.log_folder.trim().to_string();
         // A template that does not parse is not kept (the Settings panel
         // says why before it is saved).

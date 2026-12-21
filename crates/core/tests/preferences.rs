@@ -443,6 +443,7 @@ right_panel_hidden: true
             side_view: SideView::Hosts,
             local_shell: String::new(),
             config_git_repository: String::new(),
+            secret_manager_programs: BTreeMap::new(),
             log_folder: String::new(),
             log_file_name: String::new(),
             config_git_mask_secrets: true,

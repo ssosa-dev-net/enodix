@@ -1,0 +1,805 @@
+//! Logging in with a profile whose secrets a secret manager keeps (#177),
+//! wherever a profile is used: terminal sessions and their jump hosts,
+//! telnet logins answered from the profile, file connections, jobs, tunnels
+//! and the credential agent. Who is asked is said, one client serves every
+//! login that waits for the same thing, nothing is sent to a device without
+//! the secret, and the lock of the vault, the end of a job and a closed
+//! session drop what was read. The clients are stand-ins of the test's own.
+
+mod support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use enodix_core::credentials::{
+    vault_file, ActiveStore, AgentAccess, AgentEndpoint, AgentServer, AgentStore, AuthDraft,
+    LoginPlaces, ManagedDraft, MemoryStore, ProfileAuth, ProfileDraft, Profiles, SecretLookups,
+    SecretManager, SecretReference, VaultLocker,
+};
+use enodix_core::files::{ConnectError, FileConnection};
+use enodix_core::job::{self, HostState, JobEvent, JobPlan, JobStep, JobTarget};
+use enodix_core::session::{
+    CloseReason, HostWay, OpenError, OpenOptions, SessionEvent, SessionEvents, SessionId,
+    SessionManager, SessionState, TerminalSize,
+};
+use enodix_core::tunnel::{self, TunnelOptions, TunnelState, Tunnels};
+use enodix_core::workspace::HostId;
+use serde_json::json;
+use support::jobs::{approved, folder, follow, host, host_at, run, snippet, Lab};
+use support::secret_managers::{one_password, SecretManagers};
+use support::telnet::{TestTelnetServer, TELNET_PRIVILEGED_PROMPT};
+use support::{
+    known_hosts, manager, TestSshServer, ENABLE_SECRET, PASSWORD, PROMPT, USERNAME, WAIT,
+};
+
+const STAND_IN: &str = env!("CARGO_BIN_EXE_enodix-test-secret-manager");
+const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
+const SSH: HostWay = HostWay::Ssh { typed: None };
+const OP: SecretManager = SecretManager::OnePassword;
+const LOGIN: &str = "op://lab/core/password";
+const ENABLE: &str = "op://lab/core/enable";
+const NOT_SIGNED_IN: &str = "[ERROR] You are not currently signed in.";
+
+/// A job lab whose profiles name what 1Password keeps, and its stand-in.
+struct Managed {
+    lab: Lab,
+    managers: SecretManagers,
+    lookups: SecretLookups,
+    places: LoginPlaces,
+}
+
+impl Managed {
+    fn new(files: &[(&str, String)]) -> Self {
+        let managers = SecretManagers::new(STAND_IN);
+        managers.gives(OP, PASSWORD);
+        let managed = Self {
+            lab: Lab::new(files),
+            lookups: managers.lookups(),
+            managers,
+            places: LoginPlaces::in_memory(),
+        };
+        managed.password_at("lab", LOGIN);
+        managed
+    }
+
+    fn profiles(&self) -> Profiles<'_> {
+        Profiles::new(&self.lab.store, &self.lab.workspace)
+            .with_places(self.places.clone())
+            .with_secret_lookups(&self.lookups)
+    }
+
+    fn password_at(&self, name: &str, reference: &str) {
+        let auth = AuthDraft::Password { password: None };
+        self.save(name, auth, Some(one_password(reference)), None);
+    }
+
+    fn save(
+        &self,
+        name: &str,
+        auth: AuthDraft,
+        secret: Option<SecretReference>,
+        enable_secret: Option<SecretReference>,
+    ) {
+        save(&self.profiles(), name, auth, secret, enable_secret);
+    }
+
+    fn open(&self, manager: &SessionManager, id: &str, way: HostWay) -> (SessionId, SessionEvents) {
+        let session = self.profiles().host_session(&HostId::new(id), way).unwrap();
+        manager.open_host(session, SIZE, OpenOptions::default())
+    }
+
+    fn plan(&self, target: &JobTarget, step: &JobStep) -> JobPlan {
+        let plan = job::plan(&self.lab.workspace, &self.profiles(), target, step).unwrap();
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+        plan
+    }
+
+    fn calls(&self) -> usize {
+        self.managers.calls(OP).len()
+    }
+}
+
+fn save(
+    profiles: &Profiles<'_>,
+    name: &str,
+    auth: AuthDraft,
+    secret: Option<SecretReference>,
+    enable_secret: Option<SecretReference>,
+) {
+    let previous = profiles.profile(name).unwrap().map(|_| name);
+    let draft = ProfileDraft {
+        name: name.into(),
+        username: USERNAME.into(),
+        auth,
+        enable_secret: None,
+    };
+    let managed = ManagedDraft {
+        secret,
+        enable_secret,
+    };
+    profiles.save_managed(previous, &draft, &managed).unwrap();
+}
+
+/// What a session shows until it ends with `expected`, and the states it
+/// went through.
+async fn shown_until(events: &mut SessionEvents, expected: &[u8]) -> (String, Vec<SessionState>) {
+    let mut shown = Vec::new();
+    let mut states = Vec::new();
+    let waited = tokio::time::timeout(WAIT, async {
+        while !shown.ends_with(expected) {
+            match events.next().await.expect("the session goes on") {
+                SessionEvent::Output(bytes) => {
+                    events.acknowledge(bytes.len());
+                    shown.extend_from_slice(&bytes);
+                }
+                SessionEvent::State(state) => {
+                    assert!(!matches!(state, SessionState::Closed(_)), "{state:?}");
+                    states.push(state);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    let shown = String::from_utf8_lossy(&shown).into_owned();
+    waited.unwrap_or_else(|_| panic!("only {shown:?} came"));
+    (shown, states)
+}
+
+/// Why a session ended.
+async fn closed(events: &mut SessionEvents) -> CloseReason {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match events.next().await.expect("the session says why") {
+                SessionEvent::State(SessionState::Closed(reason)) => return reason,
+                SessionEvent::Output(bytes) => events.acknowledge(bytes.len()),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the session ended")
+}
+
+fn secret_manager_failure(reason: CloseReason) -> String {
+    match reason {
+        CloseReason::Failed(OpenError::SecretManager(failure)) => failure.to_string(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_session_asks_the_manager_and_says_who_is_asked() {
+    let server = TestSshServer::start().await;
+    let managed = Managed::new(&[("r1.yaml", host(&server, "frr", ""))]);
+    let manager = manager();
+
+    let (_id, mut events) = managed.open(&manager, "r1.yaml", SSH);
+    let (shown, _) = shown_until(&mut events, PROMPT).await;
+
+    assert!(
+        shown.contains("asking 1Password for the password of the profile lab"),
+        "{shown}"
+    );
+    assert!(!shown.contains(PASSWORD), "{shown}");
+    assert_eq!(server.logins(), 1);
+    assert_eq!(managed.calls(), 1);
+
+    // A second tab a moment later does not ask again.
+    let (_id, mut again) = managed.open(&manager, "r1.yaml", SSH);
+    shown_until(&mut again, PROMPT).await;
+    assert_eq!(managed.calls(), 1);
+}
+
+#[tokio::test]
+async fn what_was_read_is_held_for_a_short_while_only() {
+    let server = TestSshServer::start().await;
+    let mut managed = Managed::new(&[("r1.yaml", host(&server, "frr", ""))]);
+    managed.lookups = managed.managers.lookups().with_hold(Duration::ZERO);
+    let manager = manager();
+    for calls in 1..=2 {
+        let (_id, mut events) = managed.open(&manager, "r1.yaml", SSH);
+        shown_until(&mut events, PROMPT).await;
+        assert_eq!(managed.calls(), calls);
+    }
+}
+
+#[tokio::test]
+async fn a_key_is_opened_with_the_managers_passphrase() {
+    let server = TestSshServer::start().await;
+    let managed = Managed::new(&[("r1.yaml", host(&server, "frr", ""))]);
+    let key = managed.lab.folder("keys").join("id");
+    server.write_client_key(&key, Some("open sesame"));
+    let auth = || AuthDraft::PrivateKey {
+        key_file: key.clone(),
+        passphrase: None,
+    };
+    managed.save(
+        "lab",
+        auth(),
+        Some(one_password("op://lab/key/passphrase")),
+        None,
+    );
+    managed.managers.gives(OP, "open sesame");
+    let manager = manager();
+
+    let (_id, mut events) = managed.open(&manager, "r1.yaml", SSH);
+    let (shown, _) = shown_until(&mut events, PROMPT).await;
+    assert!(
+        shown.contains("asking 1Password for the key passphrase of the profile lab"),
+        "{shown}"
+    );
+
+    // One that does not open the key is an error: nobody is asked for
+    // another, as the profile says where the passphrase is.
+    managed.save(
+        "lab",
+        auth(),
+        Some(one_password("op://lab/key/other")),
+        None,
+    );
+    managed.managers.gives(OP, "not this one");
+    let (_id, mut events) = managed.open(&manager, "r1.yaml", SSH);
+    let reason = closed(&mut events).await;
+    assert!(matches!(reason, CloseReason::Failed(_)), "{reason:?}");
+    assert_eq!(server.logins(), 1);
+}
+
+#[tokio::test]
+async fn a_jump_host_and_the_device_behind_it_share_one_question() {
+    let jump = TestSshServer::start().await;
+    let device = TestSshServer::start().await;
+    let managed = Managed::new(&[
+        ("bastion.yaml", host(&jump, "frr", "")),
+        ("r1.yaml", host(&device, "frr", "jump_host: bastion.yaml\n")),
+    ]);
+    let manager = manager();
+    let (_id, mut events) = managed.open(&manager, "r1.yaml", SSH);
+    shown_until(&mut events, PROMPT).await;
+    assert_eq!((jump.logins(), device.logins()), (1, 1));
+    assert_eq!(managed.calls(), 1);
+}
+
+#[tokio::test]
+async fn a_manager_that_gives_nothing_ends_the_session_before_a_login() {
+    let server = TestSshServer::start().await;
+    let managed = Managed::new(&[("r1.yaml", host(&server, "frr", ""))]);
+    managed
+        .managers
+        .fails(OP, &format!("{NOT_SIGNED_IN} {PASSWORD}"));
+    let manager = manager();
+    let (_id, mut events) = managed.open(&manager, "r1.yaml", SSH);
+    let told = secret_manager_failure(closed(&mut events).await);
+    assert!(
+        told.starts_with("1Password did not give the password of the profile lab: "),
+        "{told}"
+    );
+    assert!(told.contains("not signed in"), "{told}");
+    assert!(!told.contains(PASSWORD), "{told}");
+    assert_eq!(server.logins(), 0);
+    assert_eq!(server.quirks().password_attempts(), 0);
+
+    // Signed in since: the next try asks again.
+    managed.managers.gives(OP, PASSWORD);
+    let (_id, mut events) = managed.open(&manager, "r1.yaml", SSH);
+    shown_until(&mut events, PROMPT).await;
+}
+
+#[tokio::test]
+async fn closing_the_session_or_stopping_the_lookup_ends_the_client() {
+    let server = TestSshServer::start().await;
+    let managed = Managed::new(&[("r1.yaml", host(&server, "frr", ""))]);
+    managed.managers.script(OP, json!({ "until": "never" }));
+    let manager = manager();
+
+    let (id, mut events) = managed.open(&manager, "r1.yaml", SSH);
+    managed.managers.called(OP, 1).await;
+    manager.close(id).unwrap();
+    assert_eq!(closed(&mut events).await, CloseReason::ClosedLocally);
+
+    // The interface shows who is asked, and can stop it.
+    let (_id, mut events) = managed.open(&manager, "r1.yaml", SSH);
+    managed.managers.called(OP, 2).await;
+    let waiting = managed.lookups.waiting();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    let shown = serde_json::to_value(&waiting[0]).unwrap();
+    assert_eq!(shown["title"], "1Password");
+    assert_eq!(shown["what"], "password");
+    assert_eq!(shown["profile"], "lab");
+    assert_eq!(shown["started"], true);
+    assert!(managed.lookups.stop(waiting[0].id));
+    let told = secret_manager_failure(closed(&mut events).await);
+    assert!(told.contains("stopped"), "{told}");
+    assert!(!managed.lookups.stop(waiting[0].id), "it is over");
+    assert!(managed.lookups.waiting().is_empty());
+
+    let pids: Vec<u32> = managed
+        .managers
+        .calls(OP)
+        .iter()
+        .map(|call| call["pid"].as_u64().unwrap() as u32)
+        .collect();
+    let left = tokio::task::spawn_blocking(move || support::processes::wait_gone(&pids, WAIT))
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "{left:?} still run");
+    assert_eq!(server.logins(), 0);
+}
+
+/// 1Password and others ask the user something: one question at a time, and
+/// one for all the tabs that want the same.
+#[tokio::test]
+async fn tabs_opened_together_share_one_client_and_clients_take_turns() {
+    let server = TestSshServer::start().await;
+    let managed = Managed::new(&[
+        ("r1.yaml", host(&server, "frr", "")),
+        (
+            "r2.yaml",
+            host(&server, "frr", "credential_profile: other\n"),
+        ),
+    ]);
+    managed.password_at("other", "op://lab/other/password");
+    managed
+        .managers
+        .script(OP, json!({ "stdout": PASSWORD, "until": "go" }));
+    let manager = manager();
+    let mut tabs: Vec<_> = ["r1.yaml", "r1.yaml", "r1.yaml", "r2.yaml"]
+        .into_iter()
+        .map(|id| managed.open(&manager, id, SSH).1)
+        .collect();
+    managed.managers.called(OP, 1).await;
+    tokio::time::timeout(WAIT, async {
+        while managed.lookups.waiting().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(managed.calls(), 1, "the other one waits for its turn");
+    let started: Vec<bool> = managed
+        .lookups
+        .waiting()
+        .iter()
+        .map(|w| w.started)
+        .collect();
+    assert_eq!(started.iter().filter(|started| **started).count(), 1);
+
+    managed.managers.go("go");
+    for events in &mut tabs {
+        shown_until(events, PROMPT).await;
+    }
+    assert_eq!(managed.calls(), 2);
+}
+
+#[tokio::test]
+async fn a_telnet_login_and_its_enable_are_answered_from_the_manager() {
+    let server = TestTelnetServer::start().await;
+    let extra = "protocol: telnet\nanswer_login: true\nenter_enable: true\n";
+    let managed = Managed::new(&[("t1.yaml", host_at(server.port(), "ios", extra))]);
+    managed.save(
+        "lab",
+        AuthDraft::Password { password: None },
+        Some(one_password(LOGIN)),
+        Some(one_password(ENABLE)),
+    );
+    managed.managers.script(
+        OP,
+        json!({ "answers": [
+            { "for": LOGIN, "stdout": PASSWORD },
+            { "for": ENABLE, "stdout": support::telnet::ENABLE_SECRET },
+        ]}),
+    );
+    let manager = manager();
+    let (_id, mut events) = managed.open(&manager, "t1.yaml", HostWay::Telnet);
+    let (shown, _) = shown_until(&mut events, TELNET_PRIVILEGED_PROMPT).await;
+    assert!(
+        shown.contains("asking 1Password for the password"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("asking 1Password for the enable secret"),
+        "{shown}"
+    );
+    let logins = server.logins();
+    assert_eq!(logins, [(USERNAME.to_owned(), PASSWORD.to_owned())]);
+    assert_eq!(server.enables(), [support::telnet::ENABLE_SECRET]);
+    for secret in [PASSWORD, support::telnet::ENABLE_SECRET] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+}
+
+#[tokio::test]
+async fn a_telnet_login_the_manager_does_not_give_never_connects() {
+    let server = TestTelnetServer::start().await;
+    let extra = "protocol: telnet\nanswer_login: true\n";
+    let managed = Managed::new(&[("t1.yaml", host_at(server.port(), "ios", extra))]);
+    managed.managers.fails(OP, NOT_SIGNED_IN);
+    let manager = manager();
+    let (_id, mut events) = managed.open(&manager, "t1.yaml", HostWay::Telnet);
+    let told = secret_manager_failure(closed(&mut events).await);
+    assert!(told.contains("not signed in"), "{told}");
+    assert!(server.logins().is_empty());
+}
+
+#[tokio::test]
+async fn a_file_connection_logs_in_with_a_managed_password() {
+    let server = TestSshServer::start().await;
+    let managed = Managed::new(&[("r1.yaml", host(&server, "frr", ""))]);
+    let folder = managed.lab.folder("device");
+    server.serve_sftp(&folder);
+    let target = || {
+        managed
+            .profiles()
+            .profile_target(&HostId::new("r1.yaml"))
+            .unwrap()
+    };
+    let connection = FileConnection::open_unattended(target(), known_hosts())
+        .await
+        .unwrap();
+    connection.start_sftp().await.unwrap().home().await.unwrap();
+    assert_eq!(managed.calls(), 1);
+
+    managed.lookups.forget_recent();
+    managed.managers.fails(OP, "[ERROR] \"core\" isn't an item");
+    match FileConnection::open_unattended(target(), known_hosts()).await {
+        Err(ConnectError::Failed(OpenError::SecretManager(failure))) => {
+            assert!(failure.to_string().contains(LOGIN), "{failure}");
+        }
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("it logged in"),
+    }
+    assert_eq!(server.logins(), 1);
+}
+
+/// Five hosts, one of them behind another as its jump host.
+async fn site(count: usize) -> (TestSshServer, Vec<(String, String)>) {
+    let server = TestSshServer::start_device("r1").await;
+    let hosts = (1..=count)
+        .map(|n| (format!("Site/r{n}.yaml"), host(&server, "frr", "")))
+        .collect();
+    (server, hosts)
+}
+
+fn files(hosts: &[(String, String)]) -> Vec<(&str, String)> {
+    let mut files: Vec<(&str, String)> = hosts
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.clone()))
+        .collect();
+    files.push(("_snippets.yaml", "Show: show hostname\n".into()));
+    files
+}
+
+#[tokio::test]
+async fn a_job_over_many_hosts_asks_once_and_the_next_job_asks_again() {
+    let (server, hosts) = site(12).await;
+    let mut managed = Managed::new(&files(&hosts));
+    // A job holds what it read whatever the hold for sessions is.
+    managed.lookups = managed.managers.lookups().with_hold(Duration::ZERO);
+    let manager = manager();
+    for calls in 1..=2 {
+        let plan = managed.plan(&folder("Site"), &snippet("Show"));
+        assert_eq!(managed.calls(), calls - 1, "a plan asks nobody");
+        assert!(!format!("{plan:?}").contains(PASSWORD));
+        let options = approved(&plan);
+        let ran = run(&manager, plan, options, WAIT).await;
+        for host in &ran.report.hosts {
+            assert_eq!(host.state, HostState::Done, "{}: {}", host.id, host.output);
+        }
+        assert_eq!(managed.calls(), calls);
+    }
+    assert_eq!(server.logins(), 24);
+}
+
+#[tokio::test]
+async fn a_job_the_manager_gives_nothing_asks_once_and_every_host_says_why() {
+    let (server, mut hosts) = site(6).await;
+    // Another item of the same manager: it is as signed out for that one.
+    hosts[5].1 = host(&server, "frr", "credential_profile: other\n");
+    let managed = Managed::new(&files(&hosts));
+    managed.password_at("other", "op://lab/other/password");
+    managed.managers.fails(OP, NOT_SIGNED_IN);
+    let plan = managed.plan(&folder("Site"), &snippet("Show"));
+    let options = approved(&plan);
+    let ran = run(&manager(), plan, options, WAIT).await;
+    for n in 1..=6 {
+        let told = ran.failure(&format!("Site/r{n}.yaml"));
+        assert!(told.contains("not signed in"), "{told}");
+    }
+    assert!(ran.failure("Site/r6.yaml").contains("the profile other"));
+    assert_eq!(managed.calls(), 1);
+    assert_eq!(server.logins(), 0);
+}
+
+#[tokio::test]
+async fn a_job_uses_a_managed_enable_secret_and_misses_it_only_when_asked() {
+    let guarded = TestSshServer::start_unprivileged_device("r1").await;
+    let open = TestSshServer::start_device("r2").await;
+    let managed = Managed::new(&[
+        ("Site/r1.yaml", host(&guarded, "ios", "")),
+        ("Site/r2.yaml", host(&open, "ios", "")),
+    ]);
+    managed.save(
+        "lab",
+        AuthDraft::Password { password: None },
+        Some(one_password(LOGIN)),
+        Some(one_password(ENABLE)),
+    );
+    let answer = |enable: serde_json::Value| {
+        let login = json!({ "for": LOGIN, "stdout": PASSWORD });
+        managed
+            .managers
+            .script(OP, json!({ "answers": [login, enable] }));
+    };
+    let configs = managed.lab.folder("configs");
+    let manager = manager();
+    let back_up = || async {
+        let plan = managed.plan(&folder("Site"), &JobStep::ConfigBackup);
+        let mut options = approved(&plan);
+        options.configs = Some(enodix_core::configs::ConfigStore::new(configs.clone()));
+        run(&manager, plan, options, WAIT * 2).await
+    };
+
+    answer(json!({ "for": ENABLE, "stdout": ENABLE_SECRET }));
+    let ran = back_up().await;
+    for id in ["Site/r1.yaml", "Site/r2.yaml"] {
+        assert_eq!(ran.state(id), &HostState::Done, "{}", ran.result(id).output);
+        assert!(!ran.result(id).output.contains(ENABLE_SECRET));
+    }
+    assert_eq!(managed.calls(), 2, "one for each secret");
+
+    answer(json!({ "for": ENABLE, "stderr": "[ERROR] \"enable\" isn't a field", "code": 1 }));
+    let ran = back_up().await;
+    let told = ran.failure("Site/r1.yaml");
+    assert!(
+        told.contains("1Password did not give the enable secret of the profile lab"),
+        "{told}"
+    );
+    assert_eq!(ran.state("Site/r2.yaml"), &HostState::Done);
+}
+
+/// With nobody there a client that waits for a person ends, and the run
+/// says what happened.
+#[tokio::test]
+async fn an_unattended_job_says_that_nobody_was_there() {
+    let (server, hosts) = site(3).await;
+    let mut managed = Managed::new(&files(&hosts));
+    managed.lookups = managed
+        .managers
+        .lookups()
+        .unattended()
+        .with_time_limit(Duration::from_millis(500));
+    managed.managers.script(OP, json!({ "until": "never" }));
+    let plan = managed.plan(&folder("Site"), &snippet("Show"));
+    let options = approved(&plan);
+    let ran = run(&manager(), plan, options, WAIT).await;
+    for host in &ran.report.hosts {
+        let told = ran.failure(host.id.as_str());
+        assert!(told.contains("nobody is there"), "{told}");
+    }
+    assert_eq!(managed.calls(), 1);
+    assert_eq!(server.logins(), 0);
+}
+
+#[tokio::test]
+async fn cancelling_a_job_ends_the_client_it_waits_for() {
+    let (server, hosts) = site(4).await;
+    let managed = Managed::new(&files(&hosts));
+    managed.managers.script(OP, json!({ "until": "never" }));
+    let plan = managed.plan(&folder("Site"), &snippet("Show"));
+    let options = approved(&plan);
+    let job = job::start(&manager(), plan, options).unwrap();
+    let cancel = job.canceller();
+    let cancelling = async {
+        managed.managers.called(OP, 1).await;
+        cancel.cancel();
+    };
+    let (ran, ()) = tokio::join!(follow(job, WAIT, |_, _: &JobEvent| {}), cancelling);
+    for host in &ran.report.hosts {
+        assert_eq!(host.state, HostState::Cancelled, "{}", host.id);
+    }
+    assert!(managed.lookups.waiting().is_empty());
+    let pid = managed.managers.calls(OP)[0]["pid"].as_u64().unwrap() as u32;
+    let left = tokio::task::spawn_blocking(move || support::processes::wait_gone(&[pid], WAIT))
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "the client still runs");
+    assert_eq!(server.logins(), 0);
+}
+
+#[tokio::test]
+async fn locking_the_vault_drops_what_was_read_and_stops_what_is_asked() {
+    const MASTER: &str = "correct horse battery staple";
+    let server = TestSshServer::start().await;
+    let managed = Managed::new(&[("r1.yaml", host(&server, "frr", ""))]);
+    let data = managed.lab.folder("data");
+    let store = Arc::new(ActiveStore::new(
+        Box::new(MemoryStore::new()),
+        vault_file(&data),
+    ));
+    store.turn_on(MASTER, MASTER).unwrap();
+    let manager = manager();
+    let locker = VaultLocker::new(store.clone(), manager.clone());
+    locker.watch_secret_lookups(&managed.lookups);
+    let profiles =
+        || Profiles::new(&*store, &managed.lab.workspace).with_secret_lookups(&managed.lookups);
+    save(
+        &profiles(),
+        "lab",
+        AuthDraft::Password { password: None },
+        Some(one_password(LOGIN)),
+        None,
+    );
+    let open = || {
+        let session = profiles()
+            .host_session(&HostId::new("r1.yaml"), SSH)
+            .unwrap();
+        manager.open_host(session, SIZE, OpenOptions::default())
+    };
+
+    let (_id, mut connected) = open();
+    shown_until(&mut connected, PROMPT).await;
+    assert!(locker.lock().unwrap());
+    store.unlock(MASTER).unwrap();
+    let (_id, mut events) = open();
+    shown_until(&mut events, PROMPT).await;
+    assert_eq!(managed.calls(), 2, "the lock dropped the first answer");
+
+    // One that is being asked for when the vault locks.
+    managed.lookups.forget_recent();
+    managed.managers.script(OP, json!({ "until": "never" }));
+    let (_id, mut waiting) = open();
+    managed.managers.called(OP, 3).await;
+    assert!(locker.lock().unwrap());
+    let reason = closed(&mut waiting).await;
+    assert!(
+        matches!(
+            reason,
+            CloseReason::Failed(OpenError::VaultLocked | OpenError::SecretManager(_))
+        ),
+        "{reason:?}"
+    );
+    assert_eq!(server.logins(), 2);
+}
+
+/// The rules of a stored password (#93) hold before any client is run.
+#[tokio::test]
+async fn a_moved_host_is_refused_before_the_manager_is_asked() {
+    let old = TestSshServer::start().await;
+    let new = TestSshServer::start().await;
+    let mut managed = Managed::new(&[("r1.yaml", host(&old, "frr", ""))]);
+    let manager = manager();
+    let (id, mut events) = managed.open(&manager, "r1.yaml", SSH);
+    shown_until(&mut events, PROMPT).await;
+    manager.close(id).unwrap();
+    managed.lookups.forget_recent();
+
+    let file = managed.lab.root().join("r1.yaml");
+    std::fs::write(file, host(&new, "frr", "")).unwrap();
+    managed.lab.reload();
+    let id = HostId::new("r1.yaml");
+    let refused = managed.profiles().host_session(&id, SSH).unwrap_err();
+    assert!(refused.to_string().contains("and is now"), "{refused}");
+    assert!(managed.profiles().profile_target(&id).is_err());
+    assert!(managed.profiles().host_profile(&id).is_err());
+    assert_eq!(managed.calls(), 1);
+    assert_eq!(new.connections(), 0);
+
+    // The user's yes, as for any other profile.
+    let shown = managed.profiles().address_changes(&id).unwrap();
+    managed.profiles().accept_address(&id, &shown).unwrap();
+    let (_id, mut events) = managed.open(&manager, "r1.yaml", SSH);
+    shown_until(&mut events, PROMPT).await;
+    assert_eq!(managed.calls(), 2);
+}
+
+#[tokio::test]
+async fn a_tunnel_logs_in_to_its_jump_host_with_a_managed_password() {
+    let jump = TestSshServer::start().await;
+    let device = TestSshServer::start().await;
+    let managed = Managed::new(&[
+        ("bastion.yaml", host(&jump, "frr", "")),
+        ("r1.yaml", host(&device, "frr", "jump_host: bastion.yaml\n")),
+        ("r2.yaml", host(&device, "frr", "jump_host: bastion.yaml\n")),
+    ]);
+    let known = known_hosts();
+    let trusted = managed
+        .profiles()
+        .profile_target(&HostId::new("bastion.yaml"))
+        .unwrap();
+    FileConnection::open_unattended(trusted, known.clone())
+        .await
+        .unwrap();
+    managed.lookups.forget_recent();
+    let ids = [HostId::new("r1.yaml"), HostId::new("r2.yaml")];
+    let plan = tunnel::plan(
+        &managed.lab.workspace,
+        &managed.profiles(),
+        &known,
+        &ids,
+        &[],
+    );
+    let tunnels = Tunnels::open(plan, known, TunnelOptions::default(), |_| {})
+        .await
+        .unwrap();
+    for status in tunnels.status() {
+        let TunnelState::Listening { port, .. } = &status.state else {
+            panic!("{:?}", status.state);
+        };
+        use tokio::io::AsyncReadExt;
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", *port))
+            .await
+            .unwrap();
+        let mut banner = [0; 4];
+        tokio::time::timeout(WAIT, socket.read_exact(&mut banner))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&banner, b"SSH-");
+    }
+    assert_eq!(managed.calls(), 2);
+}
+
+/// A program the user runs beside the app (`enodix-cli`) gets the secret
+/// through it: the app asks the manager itself, with the reference of its
+/// own store, for whoever may read the profile. The jobs' side is in
+/// `credential_agent_jobs.rs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_credential_agent_asks_the_manager_for_the_headless_binary() {
+    let managed = Managed::new(&[("r1.yaml", host_at(22, "frr", ""))]);
+    let scope = managed.lab.workspace.credential_scope();
+    let store = Arc::new(MemoryStore::new());
+    save(
+        &Profiles::new(&*store, &managed.lab.workspace),
+        "lab",
+        AuthDraft::Password { password: None },
+        Some(one_password(LOGIN)),
+        None,
+    );
+    let access = AgentAccess::open_to(&scope);
+    access.set_secret_lookups(&managed.lookups);
+    let answering = Arc::downgrade(&access);
+    access.on_question(move |question| {
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, true);
+        }
+        true
+    });
+    let endpoint = AgentEndpoint::for_data_folder(&managed.lab.folder("data"));
+    let _agent = AgentServer::start(endpoint.clone(), store, access.clone()).unwrap();
+    let read = |agent: &AgentStore| -> Result<String, String> {
+        let lookups = agent.secret_lookups();
+        tokio::task::block_in_place(|| {
+            let profile = Profiles::new(agent, &managed.lab.workspace)
+                .with_secret_lookups(&lookups)
+                .host_profile(&HostId::new("r1.yaml"))
+                .map_err(|error| error.to_string())?;
+            match &profile.auth {
+                ProfileAuth::Password { password } => Ok(password.clone()),
+                other => panic!("{other:?}"),
+            }
+        })
+    };
+    let connect = || AgentStore::connect(&endpoint).unwrap().unwrap();
+
+    assert_eq!(read(&connect()).unwrap(), PASSWORD);
+    assert_eq!(managed.calls(), 1);
+
+    managed.lookups.forget_recent();
+    managed
+        .managers
+        .fails(OP, &format!("{NOT_SIGNED_IN} {PASSWORD}"));
+    let told = read(&connect()).unwrap_err();
+    assert!(
+        told.starts_with("1Password did not give the password of the profile lab: "),
+        "{told}"
+    );
+    assert!(told.contains("not signed in"), "{told}");
+    assert!(!told.contains(PASSWORD), "{told}");
+
+    // The workspace is not open any more: the app refuses, and no client
+    // runs for one that asks.
+    access.set_open_scopes([]);
+    assert!(read(&connect()).is_err());
+    assert_eq!(managed.calls(), 2);
+}

@@ -348,6 +348,11 @@ impl JobPlan {
                 .as_ref()
                 .map(|target| target.username.as_str());
             field(username.unwrap_or("\0none"));
+            if let Some(super::EnableSecret::Managed(managed)) = &host.work.enable_secret {
+                field("\0managed enable secret");
+                field(managed.reference().manager().program());
+                field(&managed.reference().to_string());
+            }
             for place in &host.work.keys {
                 field("\0place");
                 field(place.jump_host.as_deref().unwrap_or("\0device"));
@@ -454,6 +459,11 @@ fn console_fields(console: &Console, field: &mut impl FnMut(&str)) {
             field("\0answers");
             field(&answers.profile);
             field(&answers.username);
+            for managed in answers.managed() {
+                field("\0managed");
+                field(managed.reference().manager().program());
+                field(&managed.reference().to_string());
+            }
             let patterns = &answers.patterns;
             field(&patterns.username);
             field(&patterns.password);
@@ -505,6 +515,14 @@ fn auth_fields(auth: &SshAuth, field: &mut impl FnMut(&str)) {
             field(bool_text(choice.only));
         }
         SshAuth::Prompt => field("prompt"),
+        SshAuth::Managed(managed) => {
+            field("managed");
+            if let Some(key_file) = &managed.key_file {
+                field(&key_file.to_string_lossy());
+            }
+            field(managed.secret.reference().manager().program());
+            field(&managed.secret.reference().to_string());
+        }
     }
 }
 

@@ -49,7 +49,8 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
             &Profiles::new(store.store(), &workspace)
                 .for_command_line()
                 .with_places(LoginPlaces::in_data_folder(&settings))
-                .with_approvals(Approvals::in_data_folder(&settings)),
+                .with_approvals(Approvals::in_data_folder(&settings))
+                .with_secret_lookups(&store.secret_lookups(false)?),
             &known_hosts,
             &behind,
             &ports,

@@ -97,7 +97,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::approvals::Approvals;
 use crate::configs::Retention;
-use crate::credentials::{HostLogin, ProfileError, Profiles};
+use crate::credentials::{HostLogin, ManagedSecret, ProfileError, Profiles, SecretFailure};
 use crate::files::{Algorithm, UploadCheck};
 
 use crate::guard::{CommandGuard, GuardHit};
@@ -678,7 +678,7 @@ impl PlannedHost {
                 out.push((
                     LineKind::EnableSecret,
                     HIDDEN_SECRET.to_string(),
-                    secret.0.clone(),
+                    secret.known().unwrap_or(HIDDEN_SECRET).to_string(),
                 ));
             }
         }
@@ -1200,7 +1200,36 @@ struct BackupWork {
 
 /// An enable secret, kept out of `Debug` and wiped when dropped.
 #[derive(Clone, PartialEq, Eq)]
-struct EnableSecret(String);
+enum EnableSecret {
+    Known(String),
+    /// In a secret manager, read just before the host connects (#177).
+    Managed(Box<ManagedSecret>),
+    /// The manager did not give it: why. Said only if the device asks.
+    Failed(String),
+}
+
+impl EnableSecret {
+    /// The enable secret of the profile called `profile`, if it has one.
+    fn of(profiles: &Profiles<'_>, profile: &str) -> Result<Option<Self>, ProfileError> {
+        let Some(stored) = profiles.profile(profile)? else {
+            return Ok(None);
+        };
+        if let Some(managed) = profiles.managed_enable_secret(&stored) {
+            return Ok(Some(Self::Managed(Box::new(managed))));
+        }
+        let secret = stored.enable_secret.clone();
+        Ok(secret.filter(|secret| !secret.is_empty()).map(Self::Known))
+    }
+
+    /// The secret itself, or why there is none.
+    fn known(&self) -> Result<&str, &str> {
+        match self {
+            Self::Known(secret) => Ok(secret),
+            Self::Managed(_) => Err("the enable secret was not read"),
+            Self::Failed(why) => Err(why),
+        }
+    }
+}
 
 impl std::fmt::Debug for EnableSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1243,6 +1272,59 @@ impl HostWork {
         }
     }
 
+    /// The secrets it reads from a secret manager (#177).
+    fn managed_mut(&mut self) -> Vec<&mut ManagedSecret> {
+        let mut found: Vec<&mut ManagedSecret> = Vec::new();
+        if let Some(target) = &mut self.target {
+            found.extend(target.managed_mut());
+        }
+        if let Some(EnableSecret::Managed(managed)) = &mut self.enable_secret {
+            found.push(managed);
+        }
+        if let Some(console) = &mut self.console {
+            if let ConsoleTarget::Telnet(telnet) = &mut console.target {
+                found.extend(telnet.managed_mut());
+            }
+            if let Some(answers) = console.origin.login_answers_mut() {
+                found.extend(answers.managed_mut());
+            }
+        }
+        found
+    }
+
+    /// Whether [`Self::read_secrets`] has something to ask for.
+    fn has_secrets_to_read(&self) -> bool {
+        let enable = matches!(self.enable_secret, Some(EnableSecret::Managed(_)));
+        let answers = self
+            .console
+            .as_ref()
+            .and_then(|console| console.origin.login_answers())
+            .is_some_and(|answers| !answers.managed().is_empty());
+        (enable && self.privilege_command.is_some()) || answers
+    }
+
+    /// Reads what a secret manager keeps (#177), just before the host
+    /// connects: a console's login answers, whose failure is the host's,
+    /// and the enable secret, whose failure is said if the device asks for
+    /// it. An SSH login reads its own as it connects.
+    async fn read_secrets(&mut self) -> Result<(), SecretFailure> {
+        let console = self.console.as_mut();
+        if let Some(answers) = console.and_then(|console| console.origin.login_answers_mut()) {
+            answers.resolve().await?;
+        }
+        if self.privilege_command.is_none() {
+            return Ok(());
+        }
+        if let Some(EnableSecret::Managed(managed)) = &self.enable_secret {
+            let read = match managed.get().await {
+                Ok(secret) => EnableSecret::Known(secret.expose().to_owned()),
+                Err(failure) => EnableSecret::Failed(failure.to_string()),
+            };
+            self.enable_secret = Some(read);
+        }
+        Ok(())
+    }
+
     /// Whether it still holds a login: see [`JobPlan::holds_logins`].
     fn holds_logins(&self) -> bool {
         self.target.is_some()
@@ -1264,7 +1346,9 @@ impl Drop for HostWork {
 impl Drop for EnableSecret {
     fn drop(&mut self) {
         use zeroize::Zeroize;
-        self.0.zeroize();
+        if let Self::Known(secret) = self {
+            secret.zeroize();
+        }
     }
 }
 
@@ -1977,12 +2061,7 @@ fn runnable(
             return Err(SkipReason::NoProfile)
         }
     };
-    let enable_secret = profiles
-        .profile(&profile)
-        .map_err(SkipReason::from)?
-        .and_then(|stored| stored.enable_secret.clone())
-        .filter(|secret| !secret.is_empty())
-        .map(EnableSecret);
+    let enable_secret = EnableSecret::of(profiles, &profile).map_err(SkipReason::from)?;
     // A serial console has no jump hosts, whatever its folder says.
     let jump_hosts = match protocol {
         Protocol::Serial => Vec::new(),

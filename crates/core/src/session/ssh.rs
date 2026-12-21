@@ -1212,7 +1212,8 @@ enum Login<'a> {
 async fn login(auth: &SshAuth) -> Result<Login<'_>, OpenError> {
     match auth {
         SshAuth::Password(password) => Ok(Login::Password(password)),
-        SshAuth::Prompt => Ok(Login::Ask),
+        // Resolved by the caller; without its secret it is as a prompt.
+        SshAuth::Prompt | SshAuth::Managed(_) => Ok(Login::Ask),
         SshAuth::Agent(which) => {
             let (agents, missing) = agent::open(which, None).await.map_err(OpenError::Agent)?;
             Ok(Login::Agent(agents, missing))
@@ -2398,7 +2399,16 @@ async fn connect_and_log_in(
     prompter: &mut Prompter,
     progress: &Progress,
 ) -> Result<Reached, OpenError> {
-    let login = login(hop.auth).await?;
+    // A secret kept in a secret manager is asked for first (#177).
+    let managed;
+    let auth = match hop.auth {
+        SshAuth::Managed(from) => {
+            managed = from.resolve(prompter).await?;
+            &managed
+        }
+        auth => auth,
+    };
+    let login = login(auth).await?;
     let unreadable = |error: KnownHostsError| OpenError::KnownHosts(error.to_string());
     let authorities = known_hosts
         .certificate_authorities(hop.host, hop.port)

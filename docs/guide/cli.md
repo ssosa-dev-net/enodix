@@ -49,6 +49,17 @@ session: none in an SSH session or WSL, and it says so), or from the vault
 after asking its master password on the terminal. A password is never taken from the command line or the
 environment, and nothing is written to disk.
 
+A profile whose password, key passphrase or enable secret is kept in your
+team's secret manager (1Password, Bitwarden, HashiCorp Vault or `pass`) is
+read there: by the running app, which shows who is asked, otherwise by
+`enodix-cli` itself, which runs the manager's own command line client and
+says so on stderr (`enodix-cli: asking 1Password for the password of the
+profile lab`). The client is the one set in the app's preferences, else the
+one on the `PATH`. One run asks once for each secret, whatever number of
+hosts use it, and forgets it when it ends. A manager that gives nothing
+(it is locked, you are not signed in) is the reason that host is refused or
+fails.
+
 For many hosts at once, name each with `--host`:
 
 ```powershell
@@ -367,6 +378,13 @@ skipped night shows where you look for the backups. That is when:
   or the folder, filter or host of `--folder`, `--filter` or `--host`);
 - it cannot start: no host can run (the reason lists the hosts left out and
   why), a variable has no value, or the saved job now runs a Python script.
+
+A login kept in a secret manager is asked for when the run connects, with
+nobody there to unlock the manager or touch a key: its client has 30
+seconds, and a host whose login it does not give fails, saying why. Use a
+manager that answers on its own (a 1Password service account, a Vault token
+the task has), or keep the login in the keychain. A profile that names
+another item of the manager is another plan, to be reviewed again.
 
 A few cases cannot be kept with the app's runs, and exit with 1 and the
 reason on stderr only: the saved job itself is gone (there is nothing to

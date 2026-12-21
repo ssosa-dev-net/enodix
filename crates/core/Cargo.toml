@@ -125,6 +125,15 @@ test = false
 bench = false
 doc = false
 
+# The stand-in for the secret managers' command line clients (#177), for the
+# tests only as well.
+[[bin]]
+name = "enodix-test-secret-manager"
+path = "tests/support/secret_manager_command.rs"
+test = false
+bench = false
+doc = false
+
 [dev-dependencies]
 # Streams of connections for the in-process SSH agent (tests/support).
 futures = "0.3"

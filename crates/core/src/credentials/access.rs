@@ -50,6 +50,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use super::SecretLookups;
 use crate::names;
 use crate::script_sessions::ScriptRun;
 
@@ -368,6 +369,9 @@ struct Grant {
     /// The profiles it may have, folded ([`names::folded`]).
     profiles: BTreeSet<String>,
     held: Held,
+    /// What its script's requests ask the secret managers through: held
+    /// until the grant ends (#177).
+    lookups: Option<SecretLookups>,
 }
 
 impl Grant {
@@ -510,6 +514,9 @@ pub struct AgentAccess {
     closer: Mutex<Option<Closer>>,
     /// Told the id of each grant that ends (#161).
     ended: Mutex<Option<Closer>>,
+    /// Who asks the secret managers for the profiles that take a secret
+    /// from one (#177).
+    lookups: Mutex<Option<SecretLookups>>,
 }
 
 impl fmt::Debug for AgentAccess {
@@ -518,10 +525,44 @@ impl fmt::Debug for AgentAccess {
     }
 }
 
+impl Verdict {
+    /// Whether the asker is one of a job's processes.
+    pub(crate) fn of_job(&self) -> bool {
+        self.job.is_some()
+    }
+}
+
 impl AgentAccess {
     /// Answers nothing until a workspace is open or a job is granted.
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Asks the secret managers through `lookups` for the profiles whose
+    /// secrets they keep (#177); until then such a request fails.
+    pub fn set_secret_lookups(&self, lookups: &SecretLookups) {
+        *self.lookups.lock().unwrap_or_else(PoisonError::into_inner) = Some(lookups.clone());
+    }
+
+    fn secret_lookups(&self) -> Option<SecretLookups> {
+        self.lookups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// What a request answered for the job of `token` (if `of_job`), or for
+    /// the open workspace, asks the secret managers through.
+    pub(crate) fn lookups_for(&self, token: Option<&AgentToken>, of_job: bool) -> SecretLookups {
+        let job = token.filter(|_| of_job).and_then(|token| {
+            let state = self.lock();
+            state
+                .grants
+                .get(token)
+                .and_then(|grant| grant.lookups.clone())
+        });
+        job.or_else(|| self.secret_lookups())
+            .unwrap_or_else(SecretLookups::unavailable)
     }
 
     /// Answers programs without a token for `scope` (a workspace's
@@ -682,6 +723,7 @@ impl AgentAccess {
         profiles: impl IntoIterator<Item = String>,
     ) -> JobGrant {
         let token = AgentToken::new();
+        let lookups = self.secret_lookups().map(|lookups| lookups.for_job());
         let mut state = self.lock();
         let id = state.next_grant;
         state.next_grant += 1;
@@ -700,6 +742,7 @@ impl AgentAccess {
                     .map(|name| names::folded(name.trim()))
                     .collect(),
                 held: Held::NotStarted,
+                lookups,
             },
         );
         drop(state);
@@ -1129,7 +1172,10 @@ impl JobGrant {
 
 impl Drop for JobGrant {
     fn drop(&mut self) {
-        self.access.lock().grants.remove(&self.token);
+        let grant = self.access.lock().grants.remove(&self.token);
+        if let Some(lookups) = grant.and_then(|grant| grant.lookups) {
+            lookups.end();
+        }
         if let Some(ended) = self
             .access
             .ended

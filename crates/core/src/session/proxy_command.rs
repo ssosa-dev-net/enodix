@@ -389,7 +389,7 @@ impl ProxyCommand {
 /// which Windows runs through `cmd.exe`, a shell), or a program in one of
 /// `refused` (the workspace's folders). Both compared after symbolic links
 /// are followed.
-fn refuse_program(program: &Path, refused: &[PathBuf]) -> Result<(), String> {
+pub(crate) fn refuse_program(program: &Path, refused: &[PathBuf]) -> Result<(), String> {
     let batch = |path: &Path| {
         path.extension()
             .and_then(|extension| extension.to_str())
@@ -421,7 +421,7 @@ fn refuse_program(program: &Path, refused: &[PathBuf]) -> Result<(), String> {
 /// whatever the workspace holds). One inside the workspace's folders is
 /// passed over; on Unix the shared `/tmp` never stands in, so a home
 /// inside the workspace refuses the command.
-fn working_folder(refused: &[PathBuf]) -> Result<PathBuf, String> {
+pub(crate) fn working_folder(refused: &[PathBuf]) -> Result<PathBuf, String> {
     let home =
         std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     let fallback = cfg!(windows).then(std::env::temp_dir);
@@ -539,7 +539,7 @@ pub(crate) fn device_name(text: &str) -> Option<&str> {
 
 /// Why the program as written (`program`) is refused before anything is
 /// looked at: a network or device path, or a Windows device name.
-fn refuse_program_text(program: &str) -> Result<(), String> {
+pub(crate) fn refuse_program_text(program: &str) -> Result<(), String> {
     if is_network_path(program) {
         return Err(format!(
             "the program {program} is on a network share or a device path, which is never opened: install it on this computer"
@@ -911,7 +911,7 @@ pub fn resolve_program(program: &str) -> Result<PathBuf, String> {
 }
 
 /// Whether `path` is a file this computer may run.
-fn is_program(path: &Path) -> bool {
+pub(crate) fn is_program(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
