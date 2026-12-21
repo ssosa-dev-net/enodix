@@ -497,6 +497,9 @@ pub struct ServerQuirks {
     /// ([`Self::ask_first_times`]); 0 is once.
     first_times: AtomicUsize,
     interactive_answers: Mutex<Vec<String>>,
+    /// What the code round asks instead of [`CODE_QUESTION`]
+    /// ([`Self::ask_code_as`]).
+    code_question: Mutex<Option<String>>,
     /// The group-exchange group sent whatever the client asks (none:
     /// russh's own choice), and the sizes the last client asked for.
     group: Mutex<Option<DhGroup>>,
@@ -559,6 +562,12 @@ impl ServerQuirks {
     /// `times` times over, as a device asking too much at once (#345).
     pub fn ask_first_times(&self, times: usize) {
         self.first_times.store(times, Ordering::SeqCst);
+    }
+
+    /// From now on, the round after an accepted password asks `question`,
+    /// hidden, with no title; [`ONE_TIME_CODE`] still answers it.
+    pub fn ask_code_as(&self, question: &str) {
+        *self.code_question.lock().unwrap() = Some(question.to_owned());
     }
 
     /// The answers [`ASKED_USERNAME`]'s question got, oldest first; taken.
@@ -2790,6 +2799,14 @@ impl Handler for ScriptedShell {
             .and_then(|mut answers| answers.next())
             .map(|answer| String::from_utf8_lossy(&answer).into_owned());
         let expired = user == EXPIRED_USERNAME;
+        let ask_code = || match self.quirks.code_question.lock().unwrap().clone() {
+            Some(question) => Auth::Partial {
+                name: "".into(),
+                instructions: "".into(),
+                prompts: vec![(question.into(), false)].into(),
+            },
+            None => ask_code(),
+        };
         let (next, auth) = match (self.interactive, answer.as_deref()) {
             (Interactive::Start, None) => (
                 Interactive::AskedPassword,

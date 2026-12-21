@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 
 use super::forward::Forwards;
 pub(crate) use super::ssh::SubsystemRefusal;
-use super::ssh::{self, Connected, DeviceConnection};
+use super::ssh::{self, Connected, DeviceConnection, OwnPassword};
 use super::{
     HostKeyAsker, HostKeyDecision, HostKeyQuestion, LockGate, LoginPrompt, NegotiatedAlgorithms,
     OpenError, Prompter, QuestionId, QuestionIds, Reply, SessionEvent, SshTarget, UserWait,
@@ -316,6 +316,13 @@ impl FileConnection {
     /// any number, beside the one channel it carries.
     pub(super) fn device(&self) -> DeviceConnection {
         self.connected.device()
+    }
+
+    /// Whether the password it logged in with may be sent again: not once
+    /// the device refused it and took another answer (a passcode, a new
+    /// password).
+    pub(crate) fn password_stands(&self) -> bool {
+        self.connected.own_password == OwnPassword::Stands
     }
 
     /// Drops the login it was opened with, wiped: it connects no more.

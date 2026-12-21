@@ -29,8 +29,9 @@ export type ForwardConnectionEvent =
   | { kind: "connected"; kept: boolean }
   /** `kept`: as above; false once a device may have refused it. */
   | { kind: "failed"; reason: string; kept: boolean }
-  /** The connection ended; none of its forwards listens any more. */
-  | { kind: "lost"; reason: string; forwards: ForwardStatus[] };
+  /** The connection ended; none of its forwards listens any more. `kept`:
+   * as above, also when it never said it was connected. */
+  | { kind: "lost"; reason: string; forwards: ForwardStatus[]; kept: boolean };
 
 /** The forwards a connection to `host` would open, none open yet: the
  * workspace's and the user's own. Empty when it has none. */

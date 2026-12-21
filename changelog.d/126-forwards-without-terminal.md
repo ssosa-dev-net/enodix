@@ -13,3 +13,6 @@ Fixed
 - A terminal that reconnects with a password you typed asks before it sends
   it to a changed address also when the host was renamed or moved in the
   app since: it was sent there without asking [126].
+- The question about a changed address goes through for a password you typed
+  on a host that has a credential profile too: **Send it there** was refused
+  every time. The yes keeps only what the question showed [126].

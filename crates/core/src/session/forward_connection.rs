@@ -35,7 +35,8 @@
 //! reconnect by hand is ([`Reconnection::work_out_confirmed`]), so it goes
 //! to another address only once the user says yes
 //! ([`ForwardConnections::again`]). It is dropped, and asked for again, once
-//! a device may have refused it.
+//! a device may have refused it: also when that device then took another
+//! answer (a passcode, a new password for an expired one).
 //!
 //! Locking the vault does to it what it does to a Files tab: one waiting
 //! for the user with a stored login ends, one logging in does not go on,
@@ -103,10 +104,12 @@ pub enum ForwardConnectionEvent {
     /// otherwise it is dropped, as another try could lock the account.
     Failed { reason: String, kept: bool },
     /// The connection ended: why, and the forwards, none of which listens
-    /// any more.
+    /// any more. `kept`: as for `Connected`, which may not have come: a
+    /// connection can end while its forwards open.
     Lost {
         reason: String,
         forwards: Vec<ForwardStatus>,
+        kept: bool,
     },
 }
 
@@ -380,6 +383,7 @@ impl ForwardConnections {
                 Some(Ended::Lost(lost)) => ForwardConnectionEvent::Lost {
                     reason: lost.to_string(),
                     forwards: listed.into_iter().map(not_listening).collect(),
+                    kept: kept(&login).is_some(),
                 },
             };
             let _ = events_tx.send(event);
@@ -720,6 +724,9 @@ impl Run {
         if self.locks.locked() {
             connection.close().await;
             return Err(Ended::failed(LOCKED_MEANWHILE));
+        }
+        if !connection.password_stands() {
+            kept(&self.typed).take();
         }
         connection.forget_login();
         Ok(connection)

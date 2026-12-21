@@ -244,6 +244,7 @@
         phase = { kind: "failed", reason: event.reason };
         break;
       case "lost":
+        kept = event.kept;
         noQuestions();
         forwards = event.forwards;
         phase = { kind: "lost", reason: event.reason };

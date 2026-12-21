@@ -1158,7 +1158,8 @@ device, the same kept approvals (an "always" said in either counts in both),
 the same host-key check, login and limits. A login you typed in the tab is
 kept in memory while the tab is open, for **Connect again**: it goes to a new
 address only once you confirm that, as in a terminal, and it is dropped once
-a device may have refused it. The tab never forwards your SSH
+a device may have refused it, also when that device then let you in with
+another answer (a passcode, a new password). The tab never forwards your SSH
 agent. Only you open it: no port opens because the app started or a layout
 was brought back, and a lost connection closes every port and is not made
 again until you ask. The ports close with the tab, when you switch
@@ -1687,7 +1688,8 @@ check imports nothing before it has taken that folder off Python's path.
   goes where you typed it; reconnecting by hand later with the same typed
   password asks first when the address changed. Confirming keeps only the
   address you were shown: if the workspace changes again before you
-  click, nothing is kept. `enodix-cli` hands a script no password whose
+  click, nothing is kept. A yes for a typed password is none for the
+  host's profile, which goes on waiting for its own. `enodix-cli` hands a script no password whose
   host moved, and its tunnels refuse such a jump host. A workspace that
   writes the id of another workspace you use reaches that workspace's
   profiles only once you approve its folder (see "Where logins are kept").

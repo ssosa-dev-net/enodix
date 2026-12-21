@@ -134,8 +134,8 @@ async function click(selector: string) {
   flushSync();
 }
 
-const lost = () =>
-  send({ kind: "lost", reason: "no answer", forwards: [web, socks] });
+const lost = (kept = true) =>
+  send({ kind: "lost", reason: "no answer", forwards: [web, socks], kept });
 const reconnect = "[data-forwards-action=reconnect]";
 /** The logins the shell was asked to connect with. */
 const credentials = () =>
@@ -213,6 +213,7 @@ test("a lost connection says why and connects again only when asked", async () =
     kind: "lost",
     reason: "the device closed the connection",
     forwards: [web, socks],
+    kept: false,
   });
   expect(find("[data-forwards-lost]")!.textContent).toContain(
     "The connection was lost, and every forward with it: the device closed the connection.",
@@ -286,7 +287,7 @@ test("a lock offers Unlock and drops the login typed in the tab", async () => {
   await settle();
   // An open one stays open.
   expect(state().forwardsState).toBe("connected");
-  await send({ kind: "lost", reason: "no answer", forwards: [web, socks] });
+  await lost(false);
   expect(find("[data-forwards-vault-locked]")).not.toBeNull();
   find("[data-forwards-action=reconnect]")!.click();
   await settle();
@@ -329,6 +330,19 @@ test("a device not reached leaves the typed login for the next try", async () =>
     { username: "admin", password: "typed secret" },
     null,
   ]);
+});
+
+test("a connection lost while its forwards open keeps the typed login too", async () => {
+  shell.answer("host_login", () => ({ kind: "prompt" }));
+  await show();
+  await logIn();
+  await send({ kind: "forwards", forwards: [listening(web, 8443), socks] });
+  // It never said it was connected.
+  await lost();
+  await click(reconnect);
+  expect(find("[data-forwards-login]")).toBeNull();
+  expect(credentials()).toHaveLength(2);
+  expect(credentials()[1]).toBeNull();
 });
 
 test("the typed login goes to a new address only after the card's yes", async () => {

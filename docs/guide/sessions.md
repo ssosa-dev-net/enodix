@@ -1150,8 +1150,9 @@ The connection sends keepalives even when the host's settings turn them
 off, since you type nothing that would show a dead link. When it is lost,
 every forward closes, and the tab says why and offers **Connect again**; it
 never connects again by itself. A login you typed in the tab is used again
-then, but not once the device refused it (or the connection broke off during
-the login) or the vault was locked: the tab asks for it. If the host's
+then, but not once the device refused it (also if a passcode or a new
+password then got you in), the connection broke off during the login or the
+vault was locked: the tab asks for it. If the host's
 address changed since you typed it, the tab asks before it sends the password
 there. Closing the tab, switching workspace or
 closing the app closes the connection and every port. A saved layout does

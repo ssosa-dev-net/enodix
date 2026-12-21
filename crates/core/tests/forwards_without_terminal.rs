@@ -27,8 +27,8 @@ use support::jobs::{host, host_at, Lab};
 use support::proxy::LinkProxy;
 use support::tcp::TcpService;
 use support::{
-    Misbehaviour, Stage, TestSshServer, CODE_QUESTION, ONE_TIME_CODE, OTP_USERNAME, PASSWORD,
-    USERNAME, WAIT,
+    Misbehaviour, Stage, TestSshServer, ASKED_USERNAME, CODE_QUESTION, EXPIRED_USERNAME,
+    NEW_PASSWORD, NEW_PASSWORD_QUESTION, ONE_TIME_CODE, OTP_USERNAME, PASSWORD, USERNAME, WAIT,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -195,9 +195,19 @@ async fn until(
 
 /// Why it was lost, and its forwards then, passing over what they did.
 async fn lost(events: &mut Events) -> (String, Vec<ForwardStatus>) {
+    let (reason, forwards, _) = lost_keeping(events).await;
+    (reason, forwards)
+}
+
+/// [`lost`], and whether a typed login is kept.
+async fn lost_keeping(events: &mut Events) -> (String, Vec<ForwardStatus>, bool) {
     loop {
         match next(events).await {
-            ForwardConnectionEvent::Lost { reason, forwards } => return (reason, forwards),
+            ForwardConnectionEvent::Lost {
+                reason,
+                forwards,
+                kept,
+            } => return (reason, forwards, kept),
             ForwardConnectionEvent::Forwards { .. } => {}
             other => panic!("expected the connection to be lost, got {other:?}"),
         }
@@ -217,8 +227,12 @@ async fn failed_keeping(events: &mut Events) -> (String, bool) {
 }
 
 fn typed(password: &str) -> Option<TypedLogin> {
+    typed_as(USERNAME, password)
+}
+
+fn typed_as(username: &str, password: &str) -> Option<TypedLogin> {
     Some(TypedLogin {
-        username: USERNAME.into(),
+        username: username.into(),
         password: password.into(),
     })
 }
@@ -669,7 +683,7 @@ async fn each_forward_is_listed_as_it_opens_and_kept_when_the_link_drops_meanwhi
     let port = free_port().await;
     let lab = lab_with(&server, &format!("  proxy: D {port}\n  web: R 8080:80\n"));
     let tab = Tab::new(&support::manager(), &lab);
-    let (id, mut events) = tab.open();
+    let (id, mut events) = tab.open_with(tab.session(typed(PASSWORD)), None);
     for _ in 0..2 {
         let asked = question(&mut events).await;
         tab.decide(id, &asked, RemoteForwardDecision::OpenThisSession);
@@ -688,7 +702,9 @@ async fn each_forward_is_listed_as_it_opens_and_kept_when_the_link_drops_meanwhi
     .expect("the device was asked for the remote forward");
 
     server.sever_connections();
-    let (_, forwards) = lost(&mut events).await;
+    let (_, forwards, kept) = lost_keeping(&mut events).await;
+    // It never said it was connected: the tab hears of the login now.
+    assert!(kept && tab.again(id).is_some());
     let names: Vec<&str> = forwards.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["proxy", "web"], "every forward is still listed");
     assert!(forwards.iter().all(|f| f.state == ForwardState::Stopped));
@@ -893,6 +909,62 @@ async fn a_typed_login_is_kept_only_while_no_device_refused_it() {
     })
     .await
     .expect("the typed login outlived the lock");
+}
+
+/// Logs in to `server` with the typed `password` as `username`, answering
+/// the device's question `asked` with `answer`: whether the login is kept.
+async fn kept_after(
+    server: &TestSshServer,
+    (username, password): (&str, &str),
+    (asked, answer): (&str, &str),
+) -> bool {
+    let lab = lab_with(server, "  proxy: D 0\n");
+    let tab = Tab::new(&support::manager(), &lab);
+    let (id, mut events) = tab.open_with(tab.session(typed_as(username, password)), None);
+    let question = question(&mut events).await;
+    tab.decide(id, &question, RemoteForwardDecision::OpenThisSession);
+    let kept = loop {
+        match next(&mut events).await {
+            ForwardConnectionEvent::Prompt { prompt } => {
+                assert_eq!(prompt.questions[0].text, asked);
+                tab.tabs.answer_prompt(id, prompt.id, vec![answer.into()]);
+            }
+            ForwardConnectionEvent::Connected { kept } => break kept,
+            ForwardConnectionEvent::Forwards { .. } => {}
+            other => panic!("expected it to connect, got {other:?}"),
+        }
+    };
+    assert_eq!(tab.again(id).is_some(), kept);
+    kept
+}
+
+#[tokio::test]
+async fn a_typed_password_the_device_refused_is_let_go_though_another_answer_got_in() {
+    let server = TestSshServer::start().await;
+    // Refused, then a passcode of the device's own.
+    server.quirks().ask_first("Passcode: ", false);
+    let asked = (ASKED_USERNAME, "refused");
+    assert!(!kept_after(&server, asked, ("Passcode: ", PASSWORD)).await);
+    // Expired: the new one is the password now.
+    let expired = (EXPIRED_USERNAME, PASSWORD);
+    assert!(!kept_after(&server, expired, (NEW_PASSWORD_QUESTION, NEW_PASSWORD)).await);
+    // Accepted, then a code: it is good for the next login.
+    let accepted = (OTP_USERNAME, PASSWORD);
+    assert!(kept_after(&server, accepted, (CODE_QUESTION, ONE_TIME_CODE)).await);
+}
+
+#[tokio::test]
+async fn a_new_password_set_after_the_typed_one_was_accepted_lets_it_go_too() {
+    // The password method accepts the expired one as a first step, and
+    // keyboard-interactive asks for the new one.
+    let server = TestSshServer::start().await;
+    server.quirks().ask_code_as(NEW_PASSWORD_QUESTION);
+    let expired = (OTP_USERNAME, PASSWORD);
+    assert!(!kept_after(&server, expired, (NEW_PASSWORD_QUESTION, ONE_TIME_CODE)).await);
+    // A one-time password is a code, by another name.
+    server.quirks().ask_code_as("One-time password: ");
+    let accepted = (OTP_USERNAME, PASSWORD);
+    assert!(kept_after(&server, accepted, ("One-time password: ", ONE_TIME_CODE)).await);
 }
 
 #[tokio::test]
