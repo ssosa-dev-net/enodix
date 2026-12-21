@@ -19,15 +19,15 @@ use enodix_core::job::{self, HostState, JobEvent, JobOptions, JobStep, JobTarget
 use enodix_core::layout::{WindowId, Windows};
 use enodix_core::paste::PasteSafety;
 use enodix_core::session::{
-    AntiIdle, AntiIdleText, CloseReason, HostKeyDecision, HostKeyQuestion, Keepalive, SessionEvent,
-    SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshTarget, TelnetTarget,
-    TerminalSize, ANTI_IDLE_TEXT_ALGORITHM, DEFAULT_KEEPALIVE_MAX,
+    AntiIdle, AntiIdleText, CloseReason, HostKeyDecision, HostKeyQuestion, Keepalive, OpenOptions,
+    SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshTarget,
+    TelnetTarget, TerminalSize, ANTI_IDLE_TEXT_ALGORITHM, DEFAULT_KEEPALIVE_MAX,
 };
 use enodix_core::steps::{Permission, RunEnd, RunEvent, Step, StepRuns, Steps};
 use enodix_core::template::Variables;
 use enodix_core::workspace::{
-    EditError, Effective, HostId, Interval, Origin, Settings, Workspace, MAX_ANTI_IDLE_SEND_BYTES,
-    MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
+    EditError, Effective, Encoding, HostId, Interval, Origin, Settings, Workspace,
+    MAX_ANTI_IDLE_SEND_BYTES, MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
 };
 use support::proxy::LinkProxy;
 use support::raw::RawDevice;
@@ -835,6 +835,67 @@ async fn a_guarded_command_hidden_by_control_characters_is_never_typed_even_appr
             !String::from_utf8_lossy(&output).contains("reload"),
             "{text:?}: {output:?}"
         );
+    }
+}
+
+// A character the host's encoding lacks goes out as `?`, IOS's help key
+// (#446): `rel€oad` on a Latin-1 host is `rel?oad` on the wire, and runs
+// `reload`. Such a text is refused, as a paste is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_the_host_s_encoding_cannot_hold_is_never_typed_nor_asked_about() {
+    let server = TestSshServer::start().await;
+    let host = format!(
+        "address: 127.0.0.1\nport: {}\nencoding: iso-8859-1\nanti_idle: 1\n\
+         anti_idle_send: \"rel€oad\\r\"\n",
+        server.port()
+    );
+    let (_temp, workspace) = workspace_of(&[("r1.yaml", host.as_str())]);
+    let id = HostId::new("r1.yaml");
+    let store = MemoryStore::new();
+    let target = Profiles::new(&store, &workspace)
+        .prompted_target(&id, USERNAME.into(), PASSWORD.into())
+        .unwrap();
+    let options = OpenOptions {
+        encoding: workspace.resolve_host(&id).unwrap().paste_safety().encoding,
+        ..OpenOptions::default()
+    };
+    assert_eq!(options.encoding, Encoding::Iso8859_1);
+    let manager = support::manager();
+    let (_id, mut events) = manager.open_with(SessionTarget::Ssh(target), SIZE, options);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    // With no question, which would come here.
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, PROMPT).await;
+    let output = output_for(&mut events, Duration::from_millis(2500)).await;
+    assert_eq!(String::from_utf8_lossy(&output), "");
+
+    // Even approved, and with nothing guarded in it. What the encoding
+    // holds is typed in it, and UTF-8 holds everything.
+    for (text, encoding, sent) in [
+        ("€", Encoding::Iso8859_1, None),
+        ("é", Encoding::Iso8859_1, Some(&b"\xe9"[..])),
+        ("€", Encoding::Windows1252, Some(b"\x80")),
+        ("€", Encoding::Utf8, Some("€".as_bytes())),
+    ] {
+        let device = RawDevice::sending(Vec::new()).await;
+        let target = TelnetTarget {
+            anti_idle: typed(text, Duration::from_millis(200)),
+            ..device.telnet_target()
+        };
+        let options = OpenOptions {
+            encoding,
+            ..OpenOptions::default()
+        };
+        let (manager, _) = approving(&[text]);
+        let (_id, mut events) = manager.open_with(SessionTarget::Raw(target), SIZE, options);
+        assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+        assert_eq!(next_state(&mut events).await, SessionState::Connected);
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let received = device.received();
+        match sent {
+            None => assert_eq!(received, b"", "{text} in {encoding:?}"),
+            Some(sent) => assert!(received.starts_with(sent), "{text}: {received:?}"),
+        }
     }
 }
 

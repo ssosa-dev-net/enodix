@@ -49,7 +49,10 @@
 //! at a `?` as it comes and leaves the line as it was before it, so
 //! `reload?` and Enter, or `rel?oad`, run `reload`. This holds on every
 //! host, whatever its platform: one question too many does no harm, and a
-//! list of the platforms that do so could miss one.
+//! list of the platforms that do so could miss one. The help of an empty
+//! line lists every command, more than a screen holds, so the device stops
+//! at `--More--`: a line that begins with a `?` is also read without the
+//! key that ends the list (`?qreload` runs `reload`).
 //!
 //! Some lines that begin as one of the app's guarded commands are left
 //! alone: `reload cancel` (it stops a scheduled reload), a `clear` with the
@@ -72,11 +75,14 @@
 //! host with no platform. A line edited with keys that move
 //! the cursor and then text typed in the middle (a line with control
 //! characters is otherwise read as the device may run it, #375).
-//! Keys that a pager takes: when the help a `?` shows is longer than the
-//! screen, the device stops at `--More--` and the next keys (an Enter among
-//! them) answer it instead of going into the line, so `?qreload` can run
-//! `reload`. How many keys it takes depends on the length of the help and
-//! of the screen, which the guard does not know. Aliases (`alias exec r reload`), macros, EEM applets,
+//! Keys that a pager takes anywhere else: when the help a `?` shows is
+//! longer than the screen, the device stops at `--More--` and the next keys
+//! (an Enter among them) answer it instead of going into the line, so
+//! `write ?qerase` can run `write erase`, and so can a line `qreload` after
+//! a line `?` run `reload`. Whether it stops, and how many
+//! keys it takes, depends on the length of the help and of the screen,
+//! which the guard does not know; only a `?` that begins the line is read
+//! so, with blanks and one key. Aliases (`alias exec r reload`), macros, EEM applets,
 //! scripts on the device, and commands written inside quotes or another
 //! shell's syntax (`bash -c "reboot"`, `'reboot'`, `r\eboot`). A command split over
 //! two lines. A configuration change that cuts the device off (an ACL, `shutdown` on
@@ -413,8 +419,9 @@ impl CommandGuard {
     /// order given. A line with control characters in it is read as the
     /// device may run it ([`readings`], #375): `^U` (or `^C`) then
     /// `reload` runs `reload`. So is one with a `?` (#446): `reload?` runs
-    /// `reload`. The hit then names the line as read, with no control
-    /// character in it.
+    /// `reload`. The hit then names the line as the first reading that
+    /// matches has it, those without the `?` before the line as written,
+    /// with no control character in it.
     pub fn check<'a>(&self, lines: impl IntoIterator<Item = &'a str>) -> Vec<GuardHit> {
         lines
             .into_iter()
@@ -445,18 +452,42 @@ impl CommandGuard {
 /// help at a `?` and keeps it out of the line. It is removed both from the
 /// line before it is read and from what is read, as devices may differ in
 /// whether a control character acts on the `?`: `reloadx?` and a
-/// backspace runs `reload` where the `?` never was in the line.
+/// backspace runs `reload` where the `?` never was in the line. These come
+/// first, so that a hit names the line as run. Last, what is left once a
+/// pager took its key ([`past_pager`]).
+///
+/// A reading that is left alone (`reload cancel`) does not take back a hit
+/// of another: `reload ?cancel` asks, as a pager may take its `c`.
 fn readings(line: &str) -> Vec<String> {
-    let mut readings = control_readings(line);
-    if line.contains('?') {
-        let without = |line: &str| line.replace('?', "");
-        let removed: Vec<String> = readings.iter().map(|read| without(read)).collect();
-        readings.extend(removed);
-        readings.extend(control_readings(&without(line)));
+    let as_written = control_readings(line);
+    if !line.contains('?') {
+        return as_written;
     }
+    let without = |line: &str| line.replace('?', "");
+    let mut readings: Vec<String> = as_written.iter().map(|read| without(read)).collect();
+    readings.extend(control_readings(&without(line)));
+    let paged: Vec<String> = as_written
+        .iter()
+        .map(|read| without(past_pager(read)))
+        .collect();
+    readings.extend(as_written);
+    readings.extend(paged);
     let mut seen = std::collections::HashSet::new();
     readings.retain(|reading| seen.insert(reading.clone()));
     readings
+}
+
+/// What is left of `line` after each `?` that begins it, with the keys the
+/// pager of its help takes: blanks (the next screens) and the one after
+/// them, which ends it.
+fn past_pager(line: &str) -> &str {
+    let mut rest = line.trim_start();
+    while let Some(after) = rest.strip_prefix('?') {
+        let mut keys = after.trim_start().chars();
+        keys.next();
+        rest = keys.as_str().trim_start();
+    }
+    rest
 }
 
 /// The ways a device may take the control characters in `line` (#375). A

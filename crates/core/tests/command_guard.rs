@@ -1216,6 +1216,53 @@ fn a_help_question_mark_does_not_hide_a_guarded_command() {
     }
 }
 
+// A `?` on an empty line lists every command, more than a screen holds:
+// the device stops at `--More--`, where blanks show the next screens and
+// the next key ends the list, and what follows is a new line (#446).
+#[test]
+fn a_key_that_ends_the_help_of_an_empty_line_does_not_hide_a_guarded_command() {
+    let guard = CommandGuard::everywhere();
+    for (line, run) in [
+        ("?qreload", "reload"),
+        ("? qreload", "reload"),
+        (" ?  qreload in 5", "reload in 5"),
+        ("?Qwrite erase", "write erase"),
+        ("?qrel?oad", "reload"),
+        ("?q?qreload", "reload"),
+        ("show ver\x15?qreload", "reload"),
+        ("?q\x15reload", "reload"),
+    ] {
+        let Some((_, named)) = asked_about(&guard, line) else {
+            panic!("{line:?} passed");
+        };
+        assert_eq!(named, run, "{line:?}");
+    }
+    // The line keeps what stands before its `?`: this one is
+    // `show reload`. And a pager's key alone is no command.
+    for line in ["show ?qreload", "?q", "? ", "?qshow reload", "?"] {
+        assert_eq!(asked_about(&guard, line), None, "{line:?}");
+    }
+}
+
+// The question names the line as the device runs it, also when the line
+// matches as written.
+#[test]
+fn a_line_that_matches_with_its_question_mark_is_named_without_it() {
+    let guard = CommandGuard::everywhere();
+    for (line, named) in [
+        ("reload i?n 5", "reload in 5"),
+        ("reload in 5?", "reload in 5"),
+        ("write erase ?", "write erase"),
+        // `reload cancel` is left alone, so this is the line as written.
+        // It still asks: a device whose help stops at `--More--` takes
+        // the `c` as its answer and runs `reload ancel`.
+        ("reload ?cancel", "reload ?cancel"),
+    ] {
+        let (_, read) = asked_about(&guard, line).unwrap();
+        assert_eq!(read, named, "{line:?}");
+    }
+}
+
 // Every shipped command, from its shortest form, with the question mark
 // after it, before it, after each of its words and inside its first.
 #[test]
