@@ -169,3 +169,33 @@ fn a_new_definition_saved_in_the_editor_is_listed_as_approved() {
     // The new one and the edit to it.
     assert_eq!(listed(&app).0, ["platform", "platform"]);
 }
+
+/// Another copy of the app hangs while it saves an approval: the platform
+/// editor's save, which holds the workspace, stands, and says soon that the
+/// approval could not be kept.
+#[test]
+fn an_editor_save_ends_soon_when_another_copy_hangs() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("campus");
+    fs::create_dir_all(&root).unwrap();
+    let app = TestApp::start();
+    app.open_workspace(&root);
+    let hung = fs::File::create(app.data_folder().join("approvals.json.lock")).unwrap();
+    hung.lock().unwrap();
+
+    let started = Instant::now();
+    let definition = json!({ "name": "mine", "otherNames": [], "prompt": "[>#]" });
+    let saved = app.call(
+        "platform_save",
+        json!({ "opened": null, "definition": definition }),
+    );
+    app.workspace_answers();
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(10), "waited {waited:?}");
+    assert_eq!(saved["result"]["approval"], "notApproved", "{saved}");
+    let reason = saved["result"]["reason"].as_str().unwrap();
+    assert!(reason.contains("could not get the lock"), "{reason}");
+    let text = fs::read_to_string(root.join("_platforms.yaml")).unwrap();
+    assert!(text.contains("mine"), "{text}");
+    hung.unlock().unwrap();
+}
