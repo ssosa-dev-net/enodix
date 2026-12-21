@@ -27,18 +27,34 @@ impl FakePython {
     /// A Python `version` (`"3.9.1"`) that imports the package in version
     /// `package` (`None`: it cannot import it).
     pub fn answering(folder: &Path, name: &str, version: &str, package: Option<&str>) -> Self {
+        Self::answering_on(folder, name, version, package, None)
+    }
+
+    /// As [`FakePython::answering`], from a Python whose platform
+    /// (`sysconfig.get_platform()`, `"win-arm64"`) is `platform`; `None`
+    /// leaves it out of the answer, as an older check's would.
+    pub fn answering_on(
+        folder: &Path,
+        name: &str,
+        version: &str,
+        package: Option<&str>,
+        platform: Option<&str>,
+    ) -> Self {
         let path = script_path(folder, name);
         let parts: Vec<u32> = version
             .split('.')
             .map(|part| part.parse().unwrap())
             .collect();
-        let answer = serde_json::json!({
+        let mut answer = serde_json::json!({
             "probe": 1,
             "version": parts,
             "executable": path,
             "package": package,
             "package_error": package.is_none().then_some("ModuleNotFoundError: No module named enodix"),
         });
+        if let Some(platform) = platform {
+            answer["platform"] = platform.into();
+        }
         write_script(
             &path,
             &format!("echo {answer}"),

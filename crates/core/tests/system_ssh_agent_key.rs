@@ -122,6 +122,30 @@ fn find_client() -> Option<String> {
     on_path.then(|| SYSTEM_SSH_PROGRAM.into())
 }
 
+/// Whether `program` is the Windows on ARM64 build of OpenSSH for Windows
+/// 9.5, which can stall on entering raw mode until something is typed: its
+/// `ConEnterRawMode` peeks one console input record without checking that
+/// one was read, and when the uninitialised record says
+/// `WINDOW_BUFFER_SIZE_EVENT` it calls `ReadConsoleInputW` on an empty
+/// buffer, which waits for input. The channel open it has queued is not
+/// sent meanwhile, so no shell starts. Seen on GitHub's windows-11-arm
+/// runner (System32 `OpenSSH_for_Windows_9.5p2`, ARM64 build) in about one
+/// run in thirteen, stack `ssh!enter_raw_mode` -> `ReadConsoleInputW`; never
+/// on the x64 build. Upstream removed that code (PowerShell/openssh-portable
+/// #806). Any other client, or a later version there, runs the test.
+fn stalls_entering_raw_mode(program: &str) -> bool {
+    if !cfg!(all(windows, target_arch = "aarch64")) {
+        return false;
+    }
+    std::process::Command::new(program)
+        .arg("-V")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|output| {
+            String::from_utf8_lossy(&output.stderr).starts_with("OpenSSH_for_Windows_9.5")
+        })
+}
+
 fn decoy() -> PrivateKey {
     PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
 }
@@ -211,6 +235,10 @@ async fn the_installed_client_offers_only_the_named_agent_key() {
         eprintln!("skipped: no ssh client on the PATH");
         return;
     };
+    if stalls_entering_raw_mode(&program) {
+        eprintln!("skipped: this client can stall entering raw mode (stalls_entering_raw_mode)");
+        return;
+    }
     let server = TestSshServer::start().await;
     let decoy = decoy();
     let agent = TestAgent::start(&[decoy.clone(), server.client_key().clone()]).await;
