@@ -4013,9 +4013,10 @@ impl Link {
         let Some(plan) = anti_idle.as_mut().filter(|plan| plan.send.is_some()) else {
             return true;
         };
+        let encoding = self.encoding;
         let (_prompter, mut asker, replies) = self.askers();
         let send = tokio::select! {
-            send = anti_idle::settle(plan, host, port, &mut asker) => send,
+            send = anti_idle::settle(plan, host, port, encoding, &mut asker) => send,
             () = self.close_requested(&replies) => return false,
         };
         if !send {

@@ -35,6 +35,7 @@ use super::{HostKeyAsker, HostKeyDecision, HostKeyQuestion, QuestionId, SessionI
 use crate::approvals::Approvals;
 use crate::guard::CommandGuard;
 use crate::known_hosts::HostKey;
+use crate::workspace::Encoding;
 
 /// How many keepalives may go unanswered when nothing sets it.
 pub const DEFAULT_KEEPALIVE_MAX: u32 = 2;
@@ -102,7 +103,9 @@ pub(crate) struct TabAnswer {
 /// until the user agreed to this very text on this computer: always
 /// (`approvals.json`, by [digest](Self::digest), so a changed text asks
 /// again) or for the tab. A text that runs a guarded command
-/// ([`Self::guarded`]) is never sent and never asked about. A text with a
+/// ([`Self::guarded`]) is never sent and never asked about, nor is one
+/// with a character the session's encoding lacks: it would go out as `?`,
+/// the help key, which the guard did not see (#446). A text with a
 /// line break or another control character (NUL included), or with a character
 /// that shows as nothing ([`Self::why_asked_every_time`]), is never
 /// remembered: it is asked about in each tab that would send it. Until
@@ -269,17 +272,19 @@ pub struct AntiIdleQuestion {
 
 /// Whether the session may type `plan`'s text (#340): approved on this
 /// computer, or answered for this tab, else asked through `asker`. A
-/// guarded text is refused without asking; nobody answering is a no.
+/// guarded text, and one that `encoding` (what the session writes in)
+/// cannot hold, are refused without asking; nobody answering is a no.
 pub(super) async fn settle(
     plan: &AntiIdle,
     host: &str,
     port: u16,
+    encoding: Encoding,
     asker: &mut HostKeyAsker,
 ) -> bool {
     let Some(text) = &plan.send else {
         return true;
     };
-    if text.guarded.is_some() {
+    if text.guarded.is_some() || !encoding.unencodable(&text.text).is_empty() {
         return false;
     }
     let digest = text.digest();
