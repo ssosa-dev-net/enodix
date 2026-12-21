@@ -2637,6 +2637,11 @@ impl SessionManager {
             text.approvals = approvals.clone();
             text.answers = entry.anti_idle_answers.clone();
         }
+        // Where it logs is worked out for this connection when its log
+        // starts, not for a session it was duplicated from (#211).
+        if let Some(log) = &mut entry.options.log {
+            log.unshare_suggested();
+        }
         let log = entry.options.log.clone();
         let log_details = log
             .as_ref()
@@ -3746,7 +3751,11 @@ impl Link {
     }
 
     fn login_watch(&mut self) -> Option<login_answer::LoginWatch> {
-        self.login_answers.take().map(login_answer::LoginWatch::new)
+        // By the definition's patterns only while it is approved (#211).
+        self.login_answers
+            .take()
+            .map(LoginAnswers::if_still_approved)
+            .map(login_answer::LoginWatch::new)
     }
 
     /// `answer` as input in the device's encoding, counted against no

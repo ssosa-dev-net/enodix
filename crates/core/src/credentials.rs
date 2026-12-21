@@ -1958,12 +1958,14 @@ impl Profiles<'_> {
             ProfileAuth::Password { password } => Some(password.clone()),
             ProfileAuth::PrivateKey { .. } | ProfileAuth::Agent { .. } => None,
         };
+        let (patterns, approval) = self.login_patterns(host);
         let mut answers = crate::session::LoginAnswers::new(
             profile.name.clone(),
             profile.username.clone(),
             password,
-            self.login_patterns(host),
-        );
+            patterns,
+        )
+        .approved_by(approval);
         if host.settings.enter_enable.value {
             answers = answers.entering_enable(profile.enable_secret.clone());
         }
@@ -1972,19 +1974,33 @@ impl Profiles<'_> {
     }
 
     /// The patterns `host`'s login questions and prompt are known by: its
-    /// platform's, if built in or approved; else the defaults.
-    fn login_patterns(&self, host: &ResolvedHost) -> crate::session::LoginPatterns {
+    /// platform's, if built in or approved (with that approval, to be
+    /// looked up again at each connection, #211); else the defaults.
+    fn login_patterns(
+        &self,
+        host: &ResolvedHost,
+    ) -> (
+        crate::session::LoginPatterns,
+        Option<crate::approvals::PlatformApproval>,
+    ) {
         let mut patterns = crate::session::LoginPatterns::default();
         let Some(listed) = self.workspace.host_platform_listed(&host.host.id) else {
-            return patterns;
+            return (patterns, None);
         };
-        let trusted = listed.source == crate::platform::PlatformSource::BuiltIn
-            || self.approvals.as_ref().is_some_and(|approvals| {
-                approvals.trusts(&crate::platform::PlatformInUse::from(listed))
+        let approval = if listed.source == crate::platform::PlatformSource::BuiltIn {
+            None
+        } else {
+            let approval = self.approvals.as_ref().map(|approvals| {
+                crate::approvals::PlatformApproval::new(listed.into(), approvals.clone())
             });
-        if !trusted {
-            return patterns;
-        }
+            if !approval
+                .as_ref()
+                .is_some_and(crate::approvals::PlatformApproval::still_given)
+            {
+                return (patterns, None);
+            }
+            approval
+        };
         let definition = &listed.definition;
         patterns.prompt = definition.prompt.clone();
         if let Some(username) = &definition.username_prompt {
@@ -2010,7 +2026,7 @@ impl Profiles<'_> {
             patterns.privilege_command = Some(command);
             patterns.privilege_prompt = Some(question);
         }
-        patterns
+        (patterns, approval)
     }
 }
 

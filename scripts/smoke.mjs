@@ -20256,6 +20256,29 @@ async function screensOf080({
     fail(`the approval is listed as ${JSON.stringify(listed)}`);
   }
   await screenshot("approvals");
+  // Changed while the list was out of sight (another window, a question
+  // answered in a terminal): it is read again when shown.
+  const sessionTab = `[data-tab-bar] [data-tab="${await evaluate(
+    "window.smokeBeforePreferences",
+  )}"]`;
+  const keptAgents = readFileSync(agentFile, "utf8");
+  for (const [what, change, expected] of [
+    ["gone", () => rmSync(agentFile), false],
+    ["back", () => writeFileSync(agentFile, keptAgents), true],
+  ]) {
+    await mouseClick(evaluate, sessionTab);
+    await until("the Preferences tab out of sight", () =>
+      evaluate(
+        `!!document.querySelector(${JSON.stringify(PREFERENCES)})?.closest("[hidden]")`,
+      ),
+    );
+    change();
+    await openPreferences(evaluate);
+    await until(
+      `the approval ${what} once the list is shown again`,
+      async () => (await exists(approvalRow)) === expected,
+    );
+  }
   await mouseClick(evaluate, `${PREFERENCES} [data-approvals-take-all]`);
   await until("the question before taking all back", async () =>
     (await text("[role=dialog] #dialog-title")).includes(

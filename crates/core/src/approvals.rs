@@ -344,7 +344,8 @@ impl Approvals {
     /// `check` as it may run: its command is a platform definition's,
     /// sent out of sight after an upload (#166), so one from the workspace
     /// that the user has not approved is not run (the check is then
-    /// unavailable, with why), as for every command a definition sends.
+    /// unavailable, with why), as for every command a definition sends. One
+    /// that may run is looked up again right before each run (#211).
     pub fn gate_check(
         &self,
         check: crate::files::UploadCheck,
@@ -354,17 +355,10 @@ impl Approvals {
             return check;
         };
         let platform = PlatformInUse::from(listed);
-        if !matches!(check, crate::files::UploadCheck::Command(_)) || self.trusts(&platform) {
-            return check;
+        if self.trusts(&platform) {
+            return check.approved_by(PlatformApproval::new(platform, self.clone()));
         }
-        let whose = match platform.source {
-            PlatformSource::Changed => "is a built-in one the workspace changes",
-            _ => "comes from the workspace",
-        };
-        check.unavailable_for(&format!(
-            "the platform definition {} {whose} and is not approved on this computer, so its checksum command was not run",
-            platform.definition.name
-        ))
+        check.unavailable_for(&check_refusal(&platform))
     }
 
     /// Whether the definition whose digest is `digest` is approved.
@@ -628,6 +622,64 @@ impl Approvals {
             document.add(LOGIN_BACKUPS, &key)
         })
     }
+}
+
+/// A definition of a workspace's that is used because the user approved it,
+/// for whoever keeps it beyond one use (a tab between its connections, a
+/// Files tab between its uploads): the approval may be taken back meanwhile
+/// (#211), so it is looked up again ([`Self::still_given`]) right before
+/// each use. Equal when the definition is.
+#[derive(Clone)]
+pub struct PlatformApproval {
+    platform: std::sync::Arc<PlatformInUse>,
+    approvals: Approvals,
+}
+
+impl PlatformApproval {
+    pub(crate) fn new(platform: PlatformInUse, approvals: Approvals) -> Self {
+        Self {
+            platform: platform.into(),
+            approvals,
+        }
+    }
+
+    /// Whether the definition may still be used.
+    pub fn still_given(&self) -> bool {
+        self.approvals.trusts(&self.platform)
+    }
+
+    /// Why its checksum command is not run, once it may not be.
+    pub(crate) fn check_refusal(&self) -> String {
+        check_refusal(&self.platform)
+    }
+}
+
+impl std::fmt::Debug for PlatformApproval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PlatformApproval")
+            .field(&self.platform.definition.name)
+            .finish()
+    }
+}
+
+impl PartialEq for PlatformApproval {
+    fn eq(&self, other: &Self) -> bool {
+        self.platform == other.platform
+    }
+}
+
+impl Eq for PlatformApproval {}
+
+/// Why the checksum command of `platform`, not approved, is not run.
+fn check_refusal(platform: &PlatformInUse) -> String {
+    let whose = match platform.source {
+        PlatformSource::Changed => "is a built-in one the workspace changes",
+        _ => "comes from the workspace",
+    };
+    format!(
+        "the platform definition {} {whose} and is not approved on this computer, so its checksum command was not run",
+        platform.definition.name
+    )
 }
 
 fn trusted(source: PlatformSource, definition: &PlatformDefinition, kept: &Kept) -> bool {

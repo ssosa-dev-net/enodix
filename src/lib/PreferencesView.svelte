@@ -35,6 +35,10 @@
   import VaultSection from "./VaultSection.svelte";
   import PythonSection from "./PythonSection.svelte";
 
+  /** Whether the view is on screen, and its pane the one in use. */
+  let { shown = true, active = shown }: { shown?: boolean; active?: boolean } =
+    $props();
+
   const current = $derived(preferences.current);
 
   async function browseGitStore() {
@@ -836,7 +840,7 @@
 
     <PythonSection />
 
-    <ApprovalsSection />
+    <ApprovalsSection {shown} {active} />
 
     <dl>
       {#each SHORTCUTS as [what, keys] (what)}

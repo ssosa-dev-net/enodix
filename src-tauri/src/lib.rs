@@ -342,11 +342,10 @@ impl Shell {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let root = choose_root(self.logs.root(), &folder, workspace, &self.approvals);
         let template = LogNameTemplate::parse(&name).unwrap_or_default();
         self.logs
             .clone()
-            .with_root(root.folder)
+            .with_chosen_root(&folder, workspace, &self.approvals)
             .with_name_template(template)
             // A workspace's log retention deletes only once approved (#357).
             .with_approvals(self.approvals.clone())

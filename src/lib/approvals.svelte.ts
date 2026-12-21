@@ -56,8 +56,9 @@ export interface NotTakenBack {
   message: string;
 }
 
-/** Bumped when an approval is given or taken back in this window, so that
- * whatever shows one reads it again. */
+/** Bumped when an approval is taken back in this window, or given outside a
+ * session's own questions (those the core keeps by itself once answered),
+ * so that whatever shows one reads it again. */
 export const approvalChanges = $state({ count: 0 });
 
 export function approvalsChanged() {

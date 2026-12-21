@@ -176,6 +176,16 @@ fn every_kind_is_listed_with_what_it_covers_and_when_it_was_given() {
         values(platform, "Definition (SHA-256)"),
         [definition("mine").digest()]
     );
+    // All that the definition decides once approved, not only for jobs.
+    for part in [
+        "Jobs and backups on login",
+        "telnet and serial",
+        "username, password and enable secret",
+        "checks an upload",
+        "file jobs",
+    ] {
+        assert!(platform.allows.contains(part), "{}", platform.allows);
+    }
     let backup = one(&list, ApprovalKind::LoginBackup);
     assert_eq!(values(backup, "Host"), ["r1.yaml"]);
     assert_eq!(values(backup, "Address"), ["10.0.0.1 port 2222"]);
@@ -296,6 +306,44 @@ fn workspaces_are_named_and_a_definition_says_if_the_open_workspace_has_it() {
     assert_eq!(open(saved.digest()), "has this very definition now");
     assert!(open(older.digest()).contains("another definition of this name"));
     assert_eq!(open(definition("gone").digest()), "");
+}
+
+/// An approval of a workspace on the list whose folder is not there now (an
+/// unplugged drive) or whose id cannot be read is not said to be of none.
+#[test]
+fn an_approval_of_a_workspace_that_cannot_be_read_now_is_not_said_to_be_unknown() {
+    let temp = TempDir::new().unwrap();
+    let data = temp.path().join("data");
+    let state_with = |roots: &[&str]| {
+        let mut state = AppState::load(&data);
+        for root in roots {
+            state.remember(&temp.path().join(root));
+        }
+        state.known_workspaces(None)
+    };
+    Workspace::create(temp.path().join("here"))
+        .unwrap()
+        .ensure_id()
+        .unwrap();
+    Approvals::in_data_folder(&data)
+        .approve_login_backup(backup_of("r1.yaml"))
+        .unwrap();
+    let named = |known: &[KnownWorkspace]| {
+        let list = KeptApprovals::in_data_folder(&data).list(&ApprovalNames::of_workspaces(known));
+        values(one(&list, ApprovalKind::LoginBackup), "Workspace")[0].to_owned()
+    };
+    // Every one on the list was read, and it is none of them.
+    let text = named(&state_with(&["here"]));
+    assert!(text.contains("not in this computer's list"), "{text}");
+
+    let bare = temp.path().join("damaged");
+    fs::create_dir_all(&bare).unwrap();
+    fs::write(bare.join("_workspace.yaml"), "id: [\n").unwrap();
+    let text = named(&state_with(&["here", "unplugged", "damaged"]));
+    assert!(!text.contains("not in this computer's list"), "{text}");
+    assert!(text.contains("id w1"), "{text}");
+    assert!(text.contains("unplugged (") && text.contains("damaged ("));
+    assert!(!text.contains("here ("), "{text}");
 }
 
 /// The files as earlier versions wrote them: no dates, and keys that have

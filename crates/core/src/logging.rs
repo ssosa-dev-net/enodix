@@ -87,6 +87,8 @@ pub struct LogFolder {
     approvals: Option<crate::approvals::Approvals>,
     /// Where a log that could not be closed is listed (#363).
     activity: Option<ActivityLog>,
+    /// Set when `root` is what a workspace suggests.
+    suggested: Option<SuggestedRoot>,
 }
 
 impl LogFolder {
@@ -97,6 +99,7 @@ impl LogFolder {
             template: LogNameTemplate::default(),
             approvals: None,
             activity: None,
+            suggested: None,
         }
     }
 
@@ -149,7 +152,41 @@ impl LogFolder {
     #[must_use]
     pub fn with_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.root = root.into();
+        self.suggested = None;
         self
+    }
+
+    /// The same folder, logging where [`choose_root`] says: the user's
+    /// `preference`, else what `workspace` suggests once approved, else
+    /// here (this folder is then the app's own). A suggestion's approval is
+    /// looked up again when each connection's log starts: once taken back
+    /// (#211), the log goes below this folder instead.
+    #[must_use]
+    pub fn with_chosen_root(
+        self,
+        preference: &str,
+        workspace: Option<&Workspace>,
+        approvals: &crate::approvals::Approvals,
+    ) -> Self {
+        let own = self.root.clone();
+        let chosen = choose_root(&own, preference, workspace, approvals);
+        let suggested = workspace
+            .filter(|_| chosen.source == LogRootSource::Workspace)
+            .and_then(|workspace| {
+                Some(SuggestedRoot {
+                    key: crate::approvals::LogFolderKey {
+                        workspace: workspace.id()?.to_owned(),
+                        path: chosen.suggestion.as_ref()?.path.clone(),
+                    },
+                    approvals: approvals.clone(),
+                    root: chosen.folder.clone(),
+                    own,
+                    left: Arc::new(AtomicBool::new(false)),
+                })
+            });
+        let mut folder = self.with_root(chosen.folder);
+        folder.suggested = suggested;
+        folder
     }
 
     /// The same folder, naming each log file by `template` (#151).
@@ -246,7 +283,9 @@ impl LogFolder {
                     0 => None,
                     mib => Some(u64::from(mib) << 20),
                 })
-                // Only a retention approved on this computer deletes (#357).
+                // Only a retention approved on this computer deletes (#357),
+                // looked up again before each clean-up (#211).
+                .deleting_while_approved(self.approvals.as_ref(), workspace, id)
                 .with_keep_days(
                     Some(resolved.settings.log_keep_days.value)
                         .filter(|days| self.log_retention_approved(workspace, id, *days)),
@@ -268,8 +307,32 @@ impl LogFolder {
         let mut log = SessionLog::new(folder);
         log.app.clone_from(&self.app);
         log.activity.clone_from(&self.activity);
+        log.suggested.clone_from(&self.suggested);
+        log.unshare_suggested();
         log
     }
+}
+
+/// A log folder a workspace suggests, used because the user approved it
+/// (#151): what is looked up again when a connection's log starts (#211).
+#[derive(Debug, Clone)]
+struct SuggestedRoot {
+    key: crate::approvals::LogFolderKey,
+    approvals: crate::approvals::Approvals,
+    /// The suggested folder.
+    root: PathBuf,
+    /// The app's own, used once the approval is taken back.
+    own: PathBuf,
+    /// The log went back to the app's own folder already.
+    left: Arc<AtomicBool>,
+}
+
+/// The approval a log's keep-for-days deletes under (#357).
+#[derive(Debug, Clone)]
+struct RetentionApproval {
+    approvals: crate::approvals::Approvals,
+    workspace: String,
+    host: String,
 }
 
 /// Where one session is logged: a folder that gets a file per connection.
@@ -310,6 +373,11 @@ pub struct SessionLog {
     /// Delete this log folder's files that many days after their last
     /// write, when a log starts (#152). `None`: never.
     keep_days: Option<u32>,
+    /// What `keep_days` still needs when it is about to delete; `None`:
+    /// nothing.
+    retention: Option<RetentionApproval>,
+    /// Set when `folder` is below a folder a workspace suggests.
+    suggested: Option<SuggestedRoot>,
     /// Write what the device sent, byte for byte, to a file beside the log.
     raw: bool,
     /// What tells the time, if not the computer's clock (tests).
@@ -437,6 +505,8 @@ impl SessionLog {
             rotate_daily: true,
             max_size: Some(u64::from(DEFAULT_LOG_MAX_SIZE_MIB) << 20),
             keep_days: None,
+            retention: None,
+            suggested: None,
             raw: false,
             clock: None,
             actions: true,
@@ -475,6 +545,73 @@ impl SessionLog {
     pub fn with_keep_days(mut self, days: Option<u32>) -> Self {
         self.keep_days = days.filter(|days| *days > 0);
         self
+    }
+
+    /// The same log, deleting by [`Self::with_keep_days`] only while
+    /// `approvals` hold that for `workspace`'s host `id`: an open tab keeps
+    /// its log for its later connections, and the approval may be taken
+    /// back meanwhile (#211).
+    #[must_use]
+    fn deleting_while_approved(
+        mut self,
+        approvals: Option<&crate::approvals::Approvals>,
+        workspace: &Workspace,
+        id: &HostId,
+    ) -> Self {
+        self.retention =
+            approvals
+                .zip(workspace.id())
+                .map(|(approvals, workspace)| RetentionApproval {
+                    approvals: approvals.clone(),
+                    workspace: workspace.to_owned(),
+                    host: id.as_str().to_owned(),
+                });
+        self
+    }
+
+    /// The days the files are kept when they are about to be deleted:
+    /// `None` once the approval that takes is gone.
+    fn days_to_delete_by(&self) -> Option<u32> {
+        self.keep_days.filter(|days| {
+            self.retention.as_ref().is_none_or(|kept| {
+                kept.approvals.retention_approved(
+                    Some(&kept.workspace),
+                    &kept.host,
+                    crate::approvals::RetentionKind::LogDays,
+                    *days,
+                )
+            })
+        })
+    }
+
+    /// Makes the folder this log's own if a workspace suggested it: a
+    /// connection that goes back to the app's own folder
+    /// ([`Self::settle_folder`]) must not take along the open log of the
+    /// session it was duplicated from.
+    pub(crate) fn unshare_suggested(&mut self) {
+        if let Some(suggested) = &mut self.suggested {
+            let left = suggested.left.load(Ordering::Acquire);
+            suggested.left = Arc::new(AtomicBool::new(left));
+            self.folder = Arc::new(Mutex::new(self.folder()));
+        }
+    }
+
+    /// Goes back to the app's own folder if the suggested one is no longer
+    /// approved (#211).
+    fn settle_folder(&self) {
+        let Some(suggested) = &self.suggested else {
+            return;
+        };
+        if suggested.left.load(Ordering::Acquire)
+            || suggested.approvals.log_folder_approved(&suggested.key)
+        {
+            return;
+        }
+        let mut folder = self.folder.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Ok(below) = folder.strip_prefix(&suggested.root) {
+            *folder = suggested.own.join(below);
+        }
+        suggested.left.store(true, Ordering::Release);
     }
 
     /// The same log, also writing what the device sent, byte for byte, to
@@ -1049,6 +1186,7 @@ impl Logger {
         reporter: Arc<LogReporter>,
         details: LogDetails,
     ) -> Result<Self, LogFailure> {
+        log.settle_folder();
         let started = log.now();
         let Opened { text, raw, name } = open_part(log, &details, started, 1)?;
         let path = log.folder().join(&name);
@@ -1356,7 +1494,7 @@ impl Writer {
     /// Deletes what the log's keep-for-days setting says to, never a file
     /// being written. Best effort: a file that stays is not a failure.
     fn clean_up(&self) {
-        let Some(days) = self.log.keep_days else {
+        let Some(days) = self.log.days_to_delete_by() else {
             return;
         };
         let folder = self.log.folder();
