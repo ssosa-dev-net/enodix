@@ -16,6 +16,7 @@ mod agent;
 mod app;
 mod layouts;
 mod paste;
+mod python;
 mod retention;
 mod schedules;
 mod scripts;

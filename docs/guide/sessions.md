@@ -648,7 +648,8 @@ more for a platform with `guarded_commands` in its platform definitions
 
 A host's anti-idle text (`anti_idle_send`) that runs one of these commands
 is never typed, and never asked about: the session sends only a keepalive
-the device does not show. Any other anti-idle text is typed only once you
+the device does not show. So is a text with a character the host's
+`encoding` cannot hold: it would reach the device as `?`, the help key. Any other anti-idle text is typed only once you
 approve it on this computer (see [Inventory](inventory.md)).
 
 Short forms count down to the shortest the app knows. On every host:
@@ -678,8 +679,12 @@ sends, each line whole. A line with control characters in it is read the
 ways the device may take them: as it is, each one as a blank, `^U` or
 `^C` clearing what came before, backspace or `^?` rubbing out a
 character, `^W` a word, each one dropped. Such a line is checked even
-without an Enter at its end, since some control keys run the line. It
-does not see:
+without an Enter at its end, since some control keys run the line. A line
+with a `?` in it is also read without it, on every host: Cisco IOS shows
+help at a `?` and keeps it out of the line, so `reload?` or `rel?oad` and
+Enter run `reload`. A line that begins with a `?` is also read without the
+key after it, which ends the long list of commands the device then shows
+(`?qreload`). It does not see:
 
 - what you type: keys are yours, and only a paste is checked;
 - a line pasted with no line break: it runs nothing until you press
@@ -687,6 +692,9 @@ does not see:
 - a command split over two pastes, or over two lines;
 - a line edited with keys that move the cursor (`^A`, an Escape and a
   letter) and then text typed in the middle;
+- any other key taken by a `--More--`, where the device stops when the help
+  of a `?` is longer than the screen: `write ?qerase` can run `write erase`,
+  and `qreload` on the line after a `?` can run `reload`;
 - a form shorter than the app's: each platform's shortest forms were
   checked on one release (cEOS 4.36.0.1F, FRR 10.2.1, cJunos Evolved
   25.4R1.13, SR Linux 24.10.1) or, for IOS and NX-OS, come from the

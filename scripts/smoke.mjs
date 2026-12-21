@@ -6421,9 +6421,26 @@ async function pythonSetup({ evaluate, fillForm, screenshot, step }) {
   await clickOn("[data-python=turn-off]");
   await untilStatus("Python off again", "notSet");
 
-  // The app's own environment: nothing is installed before "Install".
+  // The app's own environment: nothing is installed before "Install". What
+  // the tab says while it looks for a Python is gone in a moment, so it is
+  // noted as it shows.
+  await evaluate(`(() => {
+    window.smokeLookingFor = null;
+    window.smokeLooking = new MutationObserver(() => {
+      const said = document.querySelector("[data-view=python-setup][data-step=finding] p");
+      if (said) window.smokeLookingFor = said.textContent.trim();
+    });
+    window.smokeLooking.observe(document.body, { childList: true, subtree: true });
+  })()`);
   await clickOn("[data-python=set-up]");
   await until("the setup offer", async () => (await dialogStep()) === "offer");
+  const lookedFor = await evaluate(`(() => {
+    window.smokeLooking.disconnect();
+    return window.smokeLookingFor;
+  })()`);
+  // The oldest Python the core takes: 3.11 in the app for Windows on ARM.
+  if (!/^Looking for Python 3\.1[01] or newer…$/.test(lookedFor ?? ""))
+    fail(`what the setup says it looks for: ${json(lookedFor)}`);
   // A tab (#73): Preferences stays open beside it, and asking again shows
   // the same tab where it was.
   if (await evaluate(`!!document.querySelector("[data-dialog=python-setup]")`))

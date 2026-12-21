@@ -9,9 +9,9 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 use enodix_core::python::{
-    self, create_environment, environment_folder, find_python, package_version, status, wheel_name,
-    Candidate, FindError, InstallSource, Library, OfferError, PythonChoice, PythonProblem,
-    PythonStatus, Setup, SetupCanceller, SetupError, SetupOffer, SetupProgress,
+    self, create_environment, environment_folder, find_python, package_version, setup_minimum_here,
+    status, wheel_name, Candidate, FindError, InstallSource, Library, OfferError, PythonChoice,
+    PythonProblem, PythonStatus, Setup, SetupCanceller, SetupError, SetupOffer, SetupProgress,
 };
 use support::processes;
 use support::python::{build_wheel, real_python, too_old, FakePython};
@@ -245,6 +245,27 @@ fn finding_no_python_or_only_old_ones_says_which() {
     let message = error.to_string();
     assert!(message.contains("Only Python 3.8.10"), "{message}");
     assert!(message.contains("3.10 or newer is needed"), "{message}");
+}
+
+/// What the setup screen says it looks for, and what it asks to install
+/// when it finds none: the oldest Python the setup takes from one built for
+/// this computer.
+#[test]
+fn the_setup_names_the_oldest_python_it_takes_on_this_computer() {
+    let expected = if cfg!(all(windows, target_arch = "aarch64")) {
+        "3.11"
+    } else {
+        "3.10"
+    };
+    let minimum = setup_minimum_here();
+    assert_eq!(format!("{}.{}", minimum.major, minimum.minor), expected);
+    let message = find_python(&[Candidate::new("no-such-python-here")])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains(&format!("Install Python {expected} or newer")),
+        "{message}"
+    );
 }
 
 /// On Windows ARM64 the setup needs Python 3.11 (#172): the cryptography
