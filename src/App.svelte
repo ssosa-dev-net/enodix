@@ -117,6 +117,7 @@
   import BottomNotices from "./lib/BottomNotices.svelte";
   import JobNotice from "./lib/JobNotice.svelte";
   import AgentRequestNotice from "./lib/AgentRequestNotice.svelte";
+  import SecretLookupsNotice from "./lib/SecretLookupsNotice.svelte";
   import AgentQuestionCard from "./lib/AgentQuestionCard.svelte";
   import ScriptSessionCards from "./lib/ScriptSessionCards.svelte";
   import { startUpdates } from "./lib/updates.svelte";
@@ -3388,6 +3389,7 @@
       >
     </JobNotice>
   {/if}
+  <SecretLookupsNotice />
   <UpdateNotice live={liveSessions} />
   <AgentRequestNotice />
   <FolderApprovalNotice

@@ -59,6 +59,10 @@ Any profile can also have an **Enable secret**, for devices that ask for a
 second password when you go into privileged mode. Jobs use it to answer that
 question, and scripts get it with the rest of the login (see below).
 
+A password, a key's passphrase and an enable secret can each stay in your
+team's secret manager instead of on this computer; see
+[Secrets kept in a secret manager](#secrets-kept-in-a-secret-manager).
+
 Profile names are matched ignoring case, and each workspace has its own set:
 `core-login` in one workspace is unrelated to `core-login` in another.
 
@@ -121,6 +125,70 @@ Jobs cannot ask. A host whose key is encrypted with no stored passphrase is
 **skipped** in the pre-flight list with that reason, unless you gave the
 passphrase in this run of the app (connect to the host once in a terminal
 and tick **Remember until the app closes**).
+
+## Secrets kept in a secret manager
+
+If your team keeps its device passwords in 1Password, Bitwarden, HashiCorp
+Vault or `pass`, a profile can say where the secret is instead of holding a
+copy. When a login needs it, the app runs the manager's own command line
+client on this computer, reads the secret from it, logs in and wipes it.
+Change the password in the manager, and the next login uses the new one.
+
+1. Install the manager's client and sign in to it as its makers describe
+   (the table below). The app does neither for you.
+2. In **Preferences**, **Secret managers**, check that the client was found:
+   the section shows the full path of the program that will run. If it is
+   not on your `PATH`, or you want another one, type its full path or click
+   **Browse…**. **Check again** looks once more after you install one.
+3. In the profile's form, set **Password kept in** (or **Passphrase kept
+   in**, **Enable secret kept in**) to the manager, say where the secret is,
+   and save. The list then says, for example, "password in 1Password".
+
+| Manager             | Client   | What you write in the profile                                                                                                          | Signing in                                                                                                                                                                      |
+| ------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1Password**       | `op`     | The secret reference, `op://vault/item/field` (**Copy Secret Reference** in 1Password), and the account if you use more than one        | In the 1Password app: Settings, Developer, the integration with 1Password CLI. It then asks you to approve in its own window                                                       |
+| **Bitwarden**       | `bw`     | The item's id, or a name only one item has, and the field: `password`, `notes` or the name of a custom field                             | `bw login` and `bw unlock`, and the session key it prints set as `BW_SESSION` for your user before the app starts. Whoever can read that variable can read your Bitwarden vault |
+| **HashiCorp Vault** | `vault`  | The path with its mount (`secret/network/core`) and the field                                                                          | `VAULT_ADDR` set for your user, and `vault login`                                                                                                                                 |
+| **pass**            | `pass`   | The entry (`network/core`); its first line is the secret                                                                               | Its key unlocked by `gpg`, which must be able to ask in a window of its own. Linux and macOS only                                                                             |
+
+These were written from each manager's documentation. They have not been
+tried against the real clients yet.
+
+**While it asks.** A manager may want you to unlock it, approve the request
+or touch a key. If it takes more than a moment, a card at the bottom right
+says which manager is asked, for what and for which profile, and the
+terminal says so too. **Stop** ends the client; the logins that wait for it
+fail and say so. A client that has not answered after 60 seconds is ended.
+
+**How often it is asked.** Logins that need the same secret at the same time
+share one question. A job asks once for each secret, however many hosts use
+it, and forgets it when the job ends. Outside a job the secret is held in
+memory for 30 seconds after it is read, so that opening several hosts in a
+row, or a jump host and the device behind it, asks once. Locking the app's
+vault and closing the app drop it at once. It is written nowhere.
+
+**Where it works.** Sessions, jump hosts, Files tabs, jobs, tunnels, scripts
+and `enodix-cli`, as with any other profile. Three cases to know:
+
+- A run with nobody there (a scheduled task, `enodix-cli run`) gives the
+  client 30 seconds. If it was waiting for a person, the host fails and the
+  reason says that. Use a manager that answers by itself there: a 1Password
+  service account, or a Vault token the task has.
+- A session that drops and reconnects asks the manager again, which may
+  show you its prompt. If the manager gives nothing, the session stays
+  closed until you reconnect it.
+- A device with SCP only logs in again for each transfer, so its manager
+  may ask again when transfers are more than 30 seconds apart.
+
+**When it fails**, the session, the job's host or the Files tab says what to
+do: install the client, sign in, unlock it, check the reference. What the
+client printed is never shown, as it may hold a secret; if the reason is not
+enough, run the client yourself.
+
+Your choice of manager, program and reference stays on this computer, with
+the profile. A workspace cannot set or change any of them, and a secret from
+a manager waits for the same yes as a stored password when a host is new or
+[its address changes](#when-a-hosts-address-changes).
 
 ## Use a profile on a host
 
@@ -281,6 +349,9 @@ your account on this computer; on **Linux**, into your desktop's **Secret
 Service** (GNOME Keyring or KWallet, normally the login keyring). Nothing to
 set up.
 
+A profile whose secret is in a secret manager is kept there too, with the
+reference in place of the secret.
+
 If you prefer, the **vault** keeps them in one encrypted file behind a master
 password you choose. The line at the top of the Credentials view says which
 store is in use: kept in the keychain, kept in the vault (unlocked or
@@ -385,6 +456,16 @@ system keychain itself.
 
 ## Limits
 
+- A version of the app from before secret managers cannot read a profile
+  that uses one. With the vault off, that profile is missing there and its
+  hosts ask for the login. With the vault on, the older version cannot open
+  the vault at all and calls its contents damaged; nothing is lost, and the
+  newer version opens it. Before going back to an older version with the
+  vault on, delete those profiles.
+- On Windows only an `.exe` client is run. Bitwarden's client installed with
+  npm is a `.cmd` file and is refused: install the native program.
+- A custom Bitwarden field named `password` or `notes` cannot be reached:
+  those names mean the item's own.
 - Profiles and secrets belong to this computer. They do not travel with the
   workspace, so each person on a team sets up their own.
 - A new host that names an existing profile is not asked about: its first

@@ -338,6 +338,13 @@ it, and the terminals in tabs and split panes.
   them asking, and the card comes back only for another one. It blocks
   nothing
   ([credentials.md](credentials.md)).
+- **Secret manager card** (bottom right, among the bottom notices): a login
+  waits for a secret manager (1Password, Bitwarden, HashiCorp Vault or
+  `pass`). It says which one is asked, for what and for which profile, with
+  **Stop**. It comes only when the manager takes more than a moment, and
+  goes by itself. The profile's form says where each secret is kept, and
+  Preferences, **Secret managers** shows the program run for each manager
+  ([credentials.md](credentials.md#secrets-kept-in-a-secret-manager)).
 - **Palette** (Ctrl+K): hosts, snippets (`>`), and every action that has
   no button of its own any more: each side view, fold the side view, new
   host or folder, a new local shell, the imports (CSV, Nornir, SSH config,

@@ -48,6 +48,10 @@ These need hardware, devices or setups the project does not have.
   (its platform definition is a handful of values you can correct in the
   app), the flash names of physical Catalyst switches, transfer speeds on real
   hardware.
+- **Secret managers** ([#177](https://github.com/ssosa-dev-net/enodix/issues/177)).
+  Reading a profile's secret from 1Password, Bitwarden, HashiCorp Vault and
+  `pass` is tested with a stand-in program. How each real client is run, and
+  what its errors mean, comes from its documentation.
 - **The vault locking with the computer** ([#96](https://github.com/ssosa-dev-net/enodix/issues/96)).
   The tests give the app the lock and sleep events themselves; a real
   Windows lock screen, suspend or hibernation, and logind's signals on a

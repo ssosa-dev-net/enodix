@@ -18,8 +18,9 @@ use enodix_core::configs::{
 use enodix_core::credentials::{
     prepare_workspace, vault_file, vault_record_file, ActiveStore, AddressChange, AddressChanges,
     AgentAccess, AgentDecision, AgentQuestion, AgentRequest, AgentServer, FolderAccess, HostLogin,
-    KeychainStore, LoginPlaces, MemoryStore, Moment, OlderVaultFile, ProfileDraft, ProfileError,
-    ProfileSummary, Profiles, Secrets, VaultError, VaultLocker, VaultStatus,
+    KeychainStore, LoginPlaces, ManagedDraft, MemoryStore, Moment, OlderVaultFile, ProfileDraft,
+    ProfileError, ProfileSummary, Profiles, SecretLookups, SecretPrograms, Secrets, VaultError,
+    VaultLocker, VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -112,6 +113,7 @@ mod python;
 mod recording;
 mod schedules;
 mod scripts;
+mod secret_managers;
 mod serve;
 mod session_windows;
 mod sftp;
@@ -297,6 +299,9 @@ struct Shell {
     /// The keychain, or the vault once its file exists (locked until the
     /// interface's unlock screen unlocks it).
     credentials: Arc<ActiveStore>,
+    /// Who is asked for the secrets a profile keeps in a secret manager
+    /// (#177).
+    secret_lookups: SecretLookups,
     workspace: Mutex<Option<Workspace>>,
     /// Reports changes to the open workspace's files; replaced with it.
     watcher: Mutex<Option<WorkspaceWatcher>>,
@@ -310,6 +315,7 @@ impl Shell {
         Profiles::new(&*self.credentials, workspace)
             .with_places(self.places.clone())
             .with_approvals(self.approvals.clone())
+            .with_secret_lookups(&self.secret_lookups)
     }
 
     /// The open workspace, held until the guard is dropped. Never call
@@ -1751,15 +1757,21 @@ async fn profiles_list(app: AppHandle) -> Result<ProfilesView, String> {
 }
 
 /// Creates a profile (no `previous`) or changes the one called `previous`.
+/// `managed`: where its secrets are, for those a secret manager keeps
+/// (#177).
 #[tauri::command]
 async fn profile_save(
     app: AppHandle,
     previous: Option<String>,
     draft: ProfileDraft,
+    managed: Option<ManagedDraft>,
 ) -> Result<ProfilesView, String> {
+    let managed = managed.unwrap_or_default();
     off_main(app, move |shell| {
         with_profiles(shell, |profiles, _| {
-            profiles.save(previous.as_deref(), &draft).map(drop)
+            profiles
+                .save_managed(previous.as_deref(), &draft, &managed)
+                .map(drop)
         })
     })
     .await?
@@ -6026,6 +6038,9 @@ fn adopt_preferences(
     if let Some(lock) = app.try_state::<VaultLock>() {
         lock.0.set_lock_with_computer(next.vault_lock_with_computer);
     }
+    if next.secret_manager_programs != current.secret_manager_programs {
+        app.state::<secret_managers::ManagerClients>().adopt(&next);
+    }
     // Saved: from here on these are the preferences, whatever the frame does.
     *shell
         .log_preferences
@@ -6586,8 +6601,17 @@ pub fn run() {
     for warning in &launch.warnings {
         eprintln!("{warning}");
     }
+    // The only place the app looks for the secret managers' clients on the
+    // user's own `PATH`: the tests say where theirs are, and a test run
+    // (`--smoke`) uses only those its preferences name.
+    let secret_programs = if launch.smoke {
+        SecretPrograms::default()
+    } else {
+        SecretPrograms::of_this_computer()
+    };
     let start = Start {
         launch,
+        secret_programs,
         serial_ports: None,
         updater_config,
         updater_plugin,
@@ -6631,6 +6655,9 @@ struct Start {
     /// folder (else the system's per-user one), the credential store
     /// (`memory`, `none`, else the keychain), whether it is a test run.
     launch: Launch,
+    /// Where the secret managers' clients are looked for (#177), those the
+    /// preferences name aside.
+    secret_programs: SecretPrograms,
     /// The serial ports sessions open, else the system's.
     serial_ports: Option<Arc<dyn SerialPorts>>,
     /// The updater's configuration (a release build's only).
@@ -6647,6 +6674,7 @@ struct Start {
 fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Runtime> {
     let Start {
         launch,
+        secret_programs,
         serial_ports: ports,
         updater_config,
         updater_plugin,
@@ -7012,6 +7040,16 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             );
             locker.set_idle_minutes(preferences.vault_lock_minutes);
             locker.set_lock_with_computer(preferences.vault_lock_with_computer);
+            // Scripts ask the same lookups, and a lock drops what they hold.
+            let clients = secret_managers::ManagerClients::new(
+                app.handle(),
+                secret_programs.clone(),
+                &preferences,
+            );
+            let secret_lookups = clients.lookups().clone();
+            access.set_secret_lookups(&secret_lookups);
+            locker.watch_secret_lookups(&secret_lookups);
+            app.manage(clients);
             app.manage(UserPreferences(Mutex::new(preferences)));
             app.manage(VaultLock(locker.clone()));
             // The computer locking or going to sleep (#96): the core locks
@@ -7095,6 +7133,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     )
                     .with_activity(activity.clone()),
                 credentials,
+                secret_lookups,
                 workspace: Mutex::new(None),
                 watcher: Mutex::new(None),
             });
@@ -7337,6 +7376,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_import_run,
             profiles_list,
             profile_save,
+            secret_managers::secret_managers_list,
+            secret_managers::secret_lookups_waiting,
+            secret_managers::secret_lookup_stop,
             profile_delete,
             agent_keys,
             secret_save,
@@ -7463,6 +7505,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
 fn end_with_the_app(app: &AppHandle) {
     tftp::stop_on_exit(app);
     sftp::stop_on_exit(app);
+    // A client that waits for the user is ended (#177).
+    app.state::<secret_managers::ManagerClients>()
+        .lookups()
+        .forget();
     let until = std::time::Instant::now() + job::APP_CLOSE_WAIT;
     let setup = app.state::<Arc<python::PythonSetup>>().cancel_running();
     let left = app

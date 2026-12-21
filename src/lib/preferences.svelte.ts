@@ -66,6 +66,9 @@ export interface Preferences {
   /** A local git repository each config backup run is committed to (#163);
    * empty: none. */
   configGitRepository: string;
+  /** The client run for a secret manager (#177), by its key (`one_password`),
+   * a full path; one not here is looked for on the PATH. */
+  secretManagerPrograms: Record<string, string>;
   /** The folder session logs go to (#151), a full path; empty: the app's
    * own. */
   logFolder: string;
@@ -141,6 +144,7 @@ export const preferences = $state({
     buttonBarHidden: false,
     localShell: "",
     configGitRepository: "",
+    secretManagerPrograms: {},
     logFolder: "",
     logFileName: "",
     configGitMaskSecrets: true,

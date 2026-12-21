@@ -111,7 +111,9 @@ devices as a job. [Files guide](docs/guide/files.md)
 ### Credentials
 
 Credential profiles (password, private key or SSH agent, with an optional enable
-secret) and named secrets such as API tokens, kept out of your workspace.
+secret) and named secrets such as API tokens, kept out of your workspace. A
+profile can also read its secret from 1Password, Bitwarden, HashiCorp Vault or
+`pass` when a login needs it.
 [Credentials guide](docs/guide/credentials.md)
 
 ### Python and Nornir

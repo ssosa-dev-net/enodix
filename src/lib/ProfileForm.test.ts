@@ -124,3 +124,142 @@ test("clearing the key forces only this key off", async () => {
     only_this_key: false,
   });
 });
+
+// --- Secrets the team's secret manager keeps (#177) ---
+
+const field = <T extends HTMLElement = HTMLInputElement>(name: string) =>
+  target.querySelector<T>(`[name=${name}]`);
+
+async function pick(name: string, value: string) {
+  const element = field<HTMLSelectElement>(name)!;
+  element.value = value;
+  element.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+}
+
+async function type(name: string, value: string) {
+  const element = field(name)!;
+  element.value = value;
+  element.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+}
+
+const saved = () => shell.called("profile_save").at(-1)!.args;
+
+test("a password can be kept in a secret manager, by reference", async () => {
+  shell.answer("secret_managers_list", () => [
+    {
+      manager: "one_password",
+      title: "1Password",
+      program: "op",
+      chosen: false,
+      path: "C:\\Tools\\op.exe",
+      problem: null,
+    },
+    {
+      manager: "vault",
+      title: "HashiCorp Vault",
+      program: "vault",
+      chosen: false,
+      path: null,
+      problem: "it was not found on the PATH",
+    },
+  ]);
+  await open({
+    name: "lab",
+    username: "eng",
+    auth: { kind: "password" },
+    has_enable_secret: false,
+  });
+  // Typed before the choice, and not sent with it.
+  await type("profile-password", "typed");
+  await pick("profile-secret-manager", "one_password");
+  expect(field("profile-password")).toBeNull();
+  expect(
+    target
+      .querySelector("[data-secret-client=found]")!
+      .textContent!.replace(/\s+/g, " ")
+      .trim(),
+  ).toBe("Read when a login needs it by C:\\Tools\\op.exe, and kept nowhere.");
+  await type("profile-secret-reference", " op://lab/core/password ");
+  await pick("profile-enable-secret-manager", "vault");
+  expect(
+    target.querySelector("[data-secret-client=problem]")!.textContent,
+  ).toContain("not found on the PATH");
+  await type("profile-enable-secret-path", "secret/network/core");
+  await type("profile-enable-secret-field", "enable");
+  await save();
+  expect(saved()).toEqual({
+    previous: "lab",
+    draft: {
+      name: "lab",
+      username: "eng",
+      auth: { kind: "password", password: null },
+      enable_secret: null,
+    },
+    managed: {
+      secret: {
+        manager: "one_password",
+        reference: "op://lab/core/password",
+        account: null,
+      },
+      enable_secret: {
+        manager: "vault",
+        path: "secret/network/core",
+        field: "enable",
+      },
+    },
+  });
+});
+
+test("a reference is shown to be changed, and going back asks for the password", async () => {
+  await open({
+    name: "lab",
+    username: "eng",
+    auth: { kind: "password" },
+    has_enable_secret: true,
+    managed: {
+      secret: { manager: "bitwarden", item: "core", field: "password" },
+      enable_secret: { manager: "pass", entry: "network/enable" },
+    },
+  });
+  expect(field("profile-secret-item")!.value).toBe("core");
+  expect(field("profile-enable-secret-entry")!.value).toBe("network/enable");
+
+  await pick("profile-secret-manager", "");
+  await pick("profile-enable-secret-manager", "");
+  // Nothing is stored here to keep.
+  expect(field("profile-password")!.required).toBe(true);
+  expect(field("profile-password")!.placeholder).toBe("");
+  expect(field("profile-enable")!.placeholder).toBe("");
+  await type("profile-password", "typed");
+  await save();
+  expect(saved().draft).toMatchObject({
+    auth: { kind: "password", password: "typed" },
+    enable_secret: null,
+  });
+  expect(saved().managed).toEqual({ secret: null, enable_secret: null });
+});
+
+test("a key's passphrase can be kept there, and an agent has none", async () => {
+  await open({
+    name: "lab",
+    username: "eng",
+    auth: { kind: "private_key", key_file: "C:\\k", has_passphrase: true },
+    has_enable_secret: false,
+  });
+  await pick("profile-secret-manager", "pass");
+  await type("profile-secret-entry", "keys/lab");
+  await save();
+  expect(saved()).toMatchObject({
+    draft: {
+      auth: { kind: "private_key", key_file: "C:\\k", passphrase: null },
+    },
+    managed: { secret: { manager: "pass", entry: "keys/lab" } },
+  });
+
+  await pick("profile-auth", "agent");
+  expect(field("profile-secret-manager")).toBeNull();
+  await save();
+  expect(saved().managed).toEqual({ secret: null, enable_secret: null });
+});

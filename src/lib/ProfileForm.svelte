@@ -8,6 +8,8 @@
     type ProfileSummary,
   } from "./credentials";
   import { profiles, refreshProfiles, saveProfile } from "./profiles.svelte";
+  import SecretPlace from "./SecretPlace.svelte";
+  import { placeDraft, placeReference } from "./secretManagers";
   import TurnOnVaultForm from "./TurnOnVaultForm.svelte";
 
   interface Props {
@@ -49,34 +51,53 @@
   let removePassphrase = $state(false);
   let enableSecret = $state("");
   let removeEnableSecret = $state(false);
+  /** Where the password or passphrase is, and the enable secret (#177). */
+  let secretPlace = $state(placeDraft(initial?.managed?.secret));
+  let enablePlace = $state(placeDraft(initial?.managed?.enable_secret));
   let error = $state<string | null>(null);
   let busy = $state(false);
   /** Saving where only the vault can keep a profile (no keychain, vault
    * off): why it must be turned on, then the form that does it. */
   let needsVault = $state<"explain" | "turn-on" | null>(null);
 
-  // Secrets left blank keep what is stored, if anything is.
-  const hasPassword = initial?.auth.kind === "password";
+  // Secrets left blank keep what is stored, if anything is: a secret a
+  // manager keeps is not stored here.
+  const storedHere = !initial?.managed?.secret;
+  const hasPassword = initial?.auth.kind === "password" && storedHere;
   const hasPassphrase =
-    initial?.auth.kind === "private_key" && initial.auth.has_passphrase;
-  const hasEnableSecret = initial?.has_enable_secret ?? false;
+    initial?.auth.kind === "private_key" &&
+    initial.auth.has_passphrase &&
+    storedHere;
+  const hasEnableSecret =
+    (initial?.has_enable_secret ?? false) && !initial?.managed?.enable_secret;
+
+  /** A manager keeps the login's secret (an agent has none). */
+  const secretElsewhere = $derived(
+    kind !== "agent" && secretPlace.manager !== "",
+  );
+  const enableElsewhere = $derived(enablePlace.manager !== "");
 
   function auth(): ProfileDraft["auth"] {
     switch (kind) {
       case "password":
         return {
           kind,
-          password: password === "" && hasPassword ? null : password,
+          password:
+            secretElsewhere || (password === "" && hasPassword)
+              ? null
+              : password,
         };
       case "private_key":
         return {
           kind,
           key_file: keyFile.trim(),
-          passphrase: removePassphrase
-            ? ""
-            : passphrase === ""
-              ? null
-              : passphrase,
+          passphrase: secretElsewhere
+            ? null
+            : removePassphrase
+              ? ""
+              : passphrase === ""
+                ? null
+                : passphrase,
         };
       case "agent": {
         const key = agentKey.trim();
@@ -163,13 +184,20 @@
       name,
       username,
       auth: auth(),
-      enable_secret: removeEnableSecret
-        ? ""
-        : enableSecret === ""
-          ? null
-          : enableSecret,
+      enable_secret: enableElsewhere
+        ? null
+        : removeEnableSecret
+          ? ""
+          : enableSecret === ""
+            ? null
+            : enableSecret,
     };
   }
+
+  const managed = () => ({
+    secret: secretElsewhere ? placeReference(secretPlace) : null,
+    enable_secret: placeReference(enablePlace),
+  });
 
   async function browse() {
     const file = await pickKeyFile();
@@ -184,7 +212,7 @@
 
   async function save() {
     busy = true;
-    error = await saveProfile(initial?.name ?? null, draft());
+    error = await saveProfile(initial?.name ?? null, draft(), managed());
     busy = false;
     if (error === null) onsaved(name.trim());
   }
@@ -277,17 +305,23 @@
       </select>
     </label>
     {#if kind === "password"}
-      <label>
-        Password
-        <input
-          name="profile-password"
-          type="password"
-          bind:value={password}
-          required={!hasPassword}
-          placeholder={keep(hasPassword)}
-          autocomplete="off"
-        />
-      </label>
+      <SecretPlace
+        label="Password"
+        name="profile-secret"
+        bind:place={secretPlace}
+      >
+        <label>
+          Password
+          <input
+            name="profile-password"
+            type="password"
+            bind:value={password}
+            required={!hasPassword}
+            placeholder={keep(hasPassword)}
+            autocomplete="off"
+          />
+        </label>
+      </SecretPlace>
     {:else if kind === "agent"}
       <p class="note" data-agent-note>
         Uses the keys of the SSH agent running on this computer: the one
@@ -349,45 +383,58 @@
           <button type="button" onclick={browse}>Browse…</button>
         </span>
       </label>
+      <SecretPlace
+        label="Passphrase"
+        name="profile-secret"
+        bind:place={secretPlace}
+      >
+        <label>
+          Passphrase (if the key has one)
+          <input
+            name="profile-passphrase"
+            type="password"
+            bind:value={passphrase}
+            placeholder={keep(hasPassphrase)}
+            disabled={removePassphrase}
+            autocomplete="off"
+          />
+        </label>
+        {#if hasPassphrase}
+          <label class="check">
+            <input type="checkbox" bind:checked={removePassphrase} />
+            The key has no passphrase any more
+          </label>
+        {/if}
+      </SecretPlace>
+    {/if}
+    <SecretPlace
+      label="Enable secret"
+      name="profile-enable-secret"
+      bind:place={enablePlace}
+    >
       <label>
-        Passphrase (if the key has one)
+        Enable secret (optional)
         <input
-          name="profile-passphrase"
+          name="profile-enable"
           type="password"
-          bind:value={passphrase}
-          placeholder={keep(hasPassphrase)}
-          disabled={removePassphrase}
+          bind:value={enableSecret}
+          placeholder={keep(hasEnableSecret)}
+          disabled={removeEnableSecret}
           autocomplete="off"
         />
       </label>
-      {#if hasPassphrase}
+      {#if hasEnableSecret}
         <label class="check">
-          <input type="checkbox" bind:checked={removePassphrase} />
-          The key has no passphrase any more
+          <input type="checkbox" bind:checked={removeEnableSecret} />
+          Remove the enable secret
         </label>
       {/if}
-    {/if}
-    <label>
-      Enable secret (optional)
-      <input
-        name="profile-enable"
-        type="password"
-        bind:value={enableSecret}
-        placeholder={keep(hasEnableSecret)}
-        disabled={removeEnableSecret}
-        autocomplete="off"
-      />
-    </label>
-    {#if hasEnableSecret}
-      <label class="check">
-        <input type="checkbox" bind:checked={removeEnableSecret} />
-        Remove the enable secret
-      </label>
-    {/if}
+    </SecretPlace>
 
     <p class="note">
       Secrets are kept on this computer (in its keychain, or in the vault when
-      it is on), never in the workspace.
+      it is on), never in the workspace. One kept in a secret manager is not
+      copied here: only where it is.
     </p>
 
     {#if error}
