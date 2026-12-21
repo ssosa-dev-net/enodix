@@ -182,6 +182,9 @@
   let browser = $state<number | null>(null);
   /** Counts browsers opened, so a closed one's late events are dropped. */
   let generation = 0;
+  /** What the browser `from` says while the shell is asked for the next one:
+   * shown if it stays, as when a new address must be confirmed first. */
+  let held: { from: number; events: BrowserEvent[] } | null = null;
   /** The core keeps the login typed for the last browser, to connect
    * again without asking. */
   let kept = false;
@@ -415,7 +418,9 @@
     confirmed: AddressChange[] = [],
   ) {
     const before = browser;
-    const was = phase;
+    const was = { generation, phase, hostKey, prompt, notice };
+    const meanwhile: BrowserEvent[] = [];
+    held = { from: generation, events: meanwhile };
     browser = null;
     generation += 1;
     const mine = generation;
@@ -439,23 +444,27 @@
         confirmed,
         (event) => {
           if (mine === generation) onevent(event);
+          else if (mine === held?.from) held.events.push(event);
         },
       );
       if (mine === generation) {
+        held = null;
         browser = id;
         if (!keepTimes) void setKeepTimes(id, false);
         if (keepTimesScp) void setKeepTimesScp(id, true);
       } else void closeFiles(id);
     } catch (error) {
       if (mine !== generation) return;
-      // The last browser was not replaced.
+      // The last browser was not replaced: over SCP its transfers still
+      // ask through the tab.
+      held = null;
       browser = before;
+      ({ generation, phase, hostKey, prompt, notice } = was);
       const { reason, confirm } = reconnectFailure(error);
-      if (confirm) {
-        // Asked over the tab as it was, the file being edited included.
-        moved = confirm;
-        phase = was;
-      } else {
+      // Asked over the tab as it was, the file being edited included.
+      moved = confirm;
+      for (const event of meanwhile) onevent(event);
+      if (!confirm) {
         kept = false;
         phase = { kind: "failed", reason };
       }
@@ -531,6 +540,8 @@
         break;
       case "lost":
         kept = event.kept;
+        // Nothing is left to send to a new address.
+        if (!kept) moved = null;
         naming = null;
         confirming = null;
         transferQuestion = null;
@@ -2132,7 +2143,7 @@
       onstop={() => (moved = null)}
     />
   {/if}
-  {#if hostKey}
+  {#if hostKey && !moved}
     {#key hostKey.key}
       <HostKeyCheck
         question={hostKey.question}
@@ -2141,7 +2152,7 @@
       />
     {/key}
   {/if}
-  {#if prompt}
+  {#if prompt && !moved}
     {#key prompt.key}
       <LoginQuestions
         prompt={prompt.prompt}

@@ -68,14 +68,17 @@ afterEach(() => {
   profiles.vault = null;
 });
 
-/** From now on the shell asks about `changes` before a kept login goes. */
-function hostMoved(changes: unknown[]) {
+/** From now on the shell asks about `changes` before a kept login goes;
+ * `meanwhile` happens before its answer. */
+function hostMoved(changes: unknown[], meanwhile?: () => void) {
   shell.answer("files_open", (args) => {
-    if (args.credentials === null && !(args.confirmed as unknown[]).length)
+    if (args.credentials === null && !(args.confirmed as unknown[]).length) {
+      meanwhile?.();
       throw {
         reason: "r1 was 10.0.0.7 and is now 203.0.113.9",
         confirm: { host: "r1", changes },
       };
+    }
     events.push(args.onEvent as Channel<BrowserEvent>);
     return events.length;
   });
@@ -253,4 +256,94 @@ test("a device not reached leaves the typed login for the next try", async () =>
   expect(find("[data-files-login]")).toBeNull();
   expect(calls()).toHaveLength(2);
   expect(calls()[1]!.credentials).toBeNull();
+});
+
+/** The one-time code a transfer's login asks over SCP. */
+const codeAsked = (id: number): BrowserEvent => ({
+  kind: "prompt",
+  prompt: {
+    id,
+    name: "",
+    instructions: "",
+    questions: [{ text: `Code ${id}: `, echo: false }],
+  },
+});
+
+/** An SCP tab opened with a typed login while the vault was locked. */
+async function scpBesideALockedVault() {
+  profiles.vault = "locked";
+  shown = mount(FilesTab, { target, props: { host: "r1" } });
+  await settle();
+  flushSync();
+  await logIn();
+  await send({
+    kind: "transferOnly",
+    reason: "no SFTP",
+    hint: null,
+    folder: null,
+    kept: true,
+  });
+}
+
+/** Unlock on the tab's banner, answered: it connects again. */
+async function unlock() {
+  await click("[data-files-action=unlock]");
+  const card = find<HTMLElement>("[data-vault-unlock-card]")!;
+  const password = card.querySelector<HTMLInputElement>(
+    "[name=vault-unlock-card-password]",
+  )!;
+  password.value = "the master";
+  password.dispatchEvent(new Event("input"));
+  card.querySelector("form")!.requestSubmit();
+  await settle();
+  flushSync();
+}
+
+const question = () => find("[data-login-prompt]")?.textContent;
+
+test("Stop leaves an SCP tab hearing its transfers", async () => {
+  await scpBesideALockedVault();
+  hostMoved([change]);
+  await unlock();
+  await click("[data-address-check=stop]");
+  expect(state()).toBe("transfer-only");
+
+  await send(codeAsked(1));
+  expect(question()).toContain("Code 1:");
+  await click("[data-login-prompt] button[type=submit]");
+  expect(shell.called("files_answer")[0]!.args).toMatchObject({
+    id: 1,
+    question: 1,
+  });
+  await send({ kind: "lost", reason: "type it again", kept: false });
+  expect(state()).toBe("lost");
+  expect(find("[data-files-reason]")!.textContent).toContain("type it again");
+});
+
+test("a transfer's question outlives the address card and Stop", async () => {
+  await scpBesideALockedVault();
+  await send(codeAsked(1));
+  hostMoved([change]);
+  await unlock();
+  // One question at a time.
+  expect(find("[data-address-check]")).not.toBeNull();
+  expect(find("[data-login-prompt]")).toBeNull();
+  await click("[data-address-check=stop]");
+  expect(question()).toContain("Code 1:");
+});
+
+test("what an SCP tab hears while it is asked for a new address is shown", async () => {
+  await scpBesideALockedVault();
+  hostMoved([change], () => events[0]!.onmessage(codeAsked(2)));
+  await unlock();
+  await click("[data-address-check=stop]");
+  expect(question()).toContain("Code 2:");
+
+  // The login is gone meanwhile: nothing is left to send there.
+  hostMoved([change], () =>
+    events[0]!.onmessage({ kind: "lost", reason: "refused", kept: false }),
+  );
+  await unlock();
+  expect(find("[data-address-check]")).toBeNull();
+  expect(state()).toBe("lost");
 });
