@@ -596,7 +596,9 @@ impl FileBrowsers {
     /// [`Self::locks`] was `as_of`), as [`Self::open_checking_as_of`] does.
     /// A login the user typed is kept beside it to connect again. `before`:
     /// the tab's browser until now, which this one replaces: it is closed
-    /// first, and its host's waiting transfers go on through this one.
+    /// first. The waiting transfers added under the session's host go on
+    /// through this one; those of a host that was renamed since stay under
+    /// its old id, and wait.
     pub fn open_session(
         &self,
         session: HostSession,
@@ -1497,6 +1499,9 @@ struct Run {
 const REFUSED_LOGIN: &str =
     "the login typed for this tab did not get in for a transfer: type it again";
 
+/// Why nothing connects any more with the login typed in a tab that closed.
+const CLOSED_LOGIN: &str = "the tab its login was typed in was closed";
+
 /// Why a browser that was logging in when the vault was locked (#96) did
 /// not go on: the login it made had been read from the vault.
 pub const VAULT_LOCKED_WHILE_LOGGING_IN: &str =
@@ -1602,6 +1607,7 @@ async fn run(
                 events: events.clone(),
                 commands: tokio::sync::Mutex::new(commands),
                 asking,
+                sends_typed: AtomicBool::new(typed.is_kept()),
                 typed: typed.clone(),
                 refused: AtomicBool::new(false),
             });
@@ -1684,7 +1690,8 @@ async fn run(
 /// ([`BrowserEvent::Lost`]): the transfers waiting go on through the next
 /// browser, whose login is typed again. Refused while another answer may
 /// still get in, its password alone is dropped, and each transfer asks for
-/// it from then on.
+/// it from then on. Once the browser is closed, no transfer starts to log in
+/// with it: those waiting go on over another browser open on the host.
 struct Asking {
     scp: Scp,
     events: mpsc::UnboundedSender<BrowserEvent>,
@@ -1693,6 +1700,9 @@ struct Asking {
     asking: Arc<AtomicBool>,
     /// The browser's typed login.
     typed: KeptLogin,
+    /// The transfers still log in with it. Not asked of `typed`, which is
+    /// let go as the browser closes while a transfer may go on.
+    sends_typed: AtomicBool,
     /// It was dropped because a device refused it to a transfer.
     refused: AtomicBool,
 }
@@ -1763,7 +1773,7 @@ impl Asking {
     /// The device does not take the typed password, though the login goes
     /// on: it is not sent again.
     fn password_refused(&self) {
-        if self.typed.is_kept() {
+        if self.sends_typed.swap(false, Ordering::SeqCst) {
             self.typed.let_go();
             self.scp.ask_password();
         }
@@ -1772,6 +1782,7 @@ impl Asking {
     /// The device refused the typed login, saying `reason`: no other
     /// transfer sends it, and the tab asks for it again.
     fn login_refused(&self, reason: &str) {
+        self.sends_typed.store(false, Ordering::SeqCst);
         self.typed.let_go();
         self.refused.store(true, Ordering::SeqCst);
         self.scp.forget_login();
@@ -1796,7 +1807,14 @@ impl Asking {
             match commands.try_recv() {
                 Ok(_) => continue,
                 Err(mpsc::error::TryRecvError::Empty) => break,
-                // The browser is closed: nobody is there to ask.
+                // The browser is closed, and the login typed in it goes no
+                // further: another tab's connects, if one is open.
+                Err(mpsc::error::TryRecvError::Disconnected)
+                    if self.sends_typed.load(Ordering::SeqCst) =>
+                {
+                    return Err(ConnectFailure::NoLogin(CLOSED_LOGIN.into()));
+                }
+                // Nobody is there to ask.
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     return self.scp.connect_unattended().await.map_err(failed);
                 }
@@ -1847,7 +1865,9 @@ impl Asking {
                     }
                     Some(OpeningEvent::Failed(error)) => {
                         let reason = error.to_string();
-                        if !declined && !error.allows_auto_reconnect() && self.typed.is_kept() {
+                        let sent = self.sends_typed.load(Ordering::SeqCst)
+                            && !self.scp.login_forgotten();
+                        if sent && !declined && !error.allows_auto_reconnect() {
                             self.login_refused(&reason);
                         }
                         let no_more = matches!(error, crate::session::OpenError::ClosedBeforeLogin);

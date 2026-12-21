@@ -17,8 +17,11 @@ use enodix_core::files::{
     TransferWatch, VAULT_LOCKED_LOGIN,
 };
 use enodix_core::known_hosts::KnownHosts;
-use enodix_core::session::{HostKeyDecision, HostSession, HostWay, ReconnectRefused, TypedLogin};
+use enodix_core::session::{
+    HostKeyDecision, HostSession, HostWay, ReconnectRefused, SshAuth, SshTarget, TypedLogin,
+};
 use enodix_core::workspace::HostId;
+use russh::MethodKind;
 use support::jobs::Lab;
 use support::{
     Misbehaviour, Stage, TestSshServer, ASKED_USERNAME, CODE_QUESTION, EXPIRED_USERNAME,
@@ -210,7 +213,10 @@ async fn sftp_server() -> (TestSshServer, TempDir) {
 
 /// A device with SCP only, serving an empty folder.
 async fn scp_server() -> (TestSshServer, TempDir) {
-    let server = TestSshServer::start().await;
+    serving_scp(TestSshServer::start().await)
+}
+
+fn serving_scp(server: TestSshServer) -> (TestSshServer, TempDir) {
     let remote = TempDir::new().unwrap();
     server.serve_scp(remote.path());
     (server, remote)
@@ -543,6 +549,157 @@ async fn over_scp_a_password_refused_beside_another_answer_is_asked_for_each_tim
     let said = asked(&mut events).await;
     assert!(said.starts_with("Password"), "{said}");
     assert_eq!(server.quirks().password_attempts(), tried);
+}
+
+/// Two windows' tabs on one device with SCP only, where the password stops
+/// working once both are logged in: one that logs in with a key, then one
+/// with a typed login, whose connections the host's transfers use as it is
+/// the newest.
+async fn a_key_and_a_typed_login(
+    tab: &Tab,
+    server: &TestSshServer,
+) -> ((BrowserId, Events), (BrowserId, Events)) {
+    let key_file = tab.local.path().join("id_key");
+    server.write_client_key(&key_file, None);
+    let target = SshTarget {
+        auth: SshAuth::PrivateKey {
+            key_file,
+            passphrase: None,
+            owner: None,
+        },
+        ..server.target()
+    };
+    let (key, mut key_events) =
+        tab.browsers
+            .open("r1.yaml", target, tab.known_hosts.clone(), None, None);
+    let open = tab.logged_in(key, &mut key_events, &[]).await;
+    assert!(
+        matches!(open, BrowserEvent::TransferOnly { .. }),
+        "{open:?}"
+    );
+    let (typed, mut events) = tab.typed(USERNAME, PASSWORD);
+    assert!(kept(&tab.logged_in(typed, &mut events, &[]).await));
+    server.quirks().refuse_password_method();
+    ((key, key_events), (typed, events))
+}
+
+#[tokio::test]
+async fn over_scp_a_login_whose_tab_closed_is_sent_by_no_other_transfer() {
+    let (server, remote) = scp_server().await;
+    let tab = Tab::new(server.port());
+    let ((key, _key_events), (typed, _events)) = a_key_and_a_typed_login(&tab, &server).await;
+    tab.browsers.set_parallel(key, 3);
+    let tried = server.quirks().password_attempts();
+    let connections = server.connections();
+
+    // Three connect together: one logs in, two wait for it. The tab closes.
+    server
+        .quirks()
+        .pause_at(Stage::Login, Duration::from_millis(500));
+    let mut sent: Vec<(&str, TransferWatch)> = ["a.cfg", "b.cfg", "c.cfg"]
+        .map(|name| (name, tab.send(key, name)))
+        .into();
+    tokio::time::timeout(WAIT, async {
+        while server.connections() == connections {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("one connects");
+    tab.browsers.close(typed);
+
+    // Only that one fails; the others go over the tab still open.
+    let mut failed = 0;
+    for (name, watch) in sent.drain(..) {
+        match ended(watch).await {
+            TransferState::Failed { reason, .. } => {
+                assert!(reason.contains("authentication failed"), "{reason}");
+                failed += 1;
+            }
+            state => {
+                assert!(is_done(&state), "{name}: {state:?}");
+                assert!(remote.path().join(name).exists());
+            }
+        }
+    }
+    assert_eq!(failed, 1);
+    assert_eq!(server.quirks().password_attempts(), tried + 1);
+}
+
+#[tokio::test]
+async fn over_scp_transfers_left_by_a_refused_login_go_over_another_tab_once_it_closes() {
+    let (server, remote) = scp_server().await;
+    let tab = Tab::new(server.port());
+    let ((key, _key_events), (typed, mut events)) = a_key_and_a_typed_login(&tab, &server).await;
+    tab.browsers.set_parallel(key, 1);
+    let first = tab.send(key, "a.cfg");
+    let second = tab.send(key, "b.cfg");
+    assert!(!kept(&next(&mut events).await));
+    assert!(!is_done(&ended(first).await));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        TransferState::from(&second.status()),
+        TransferState::Waiting
+    );
+
+    tab.browsers.close(typed);
+    assert!(is_done(&ended(second).await));
+    assert!(remote.path().join("b.cfg").exists());
+}
+
+#[tokio::test]
+async fn over_scp_a_typed_password_that_was_not_refused_is_not_asked_for() {
+    // The device's own question names a password, but is none of the shapes
+    // the login's own answers: it was sent nothing.
+    let offered = [MethodKind::KeyboardInteractive];
+    let (server, _remote) = serving_scp(TestSshServer::start_offering(&offered).await);
+    let own = "Enter TACACS+ password: ";
+    server.quirks().ask_first(own, false);
+    only_the_device_asks(&server, ASKED_USERNAME, (own, PASSWORD)).await;
+
+    // Accepted as a first step, then a second factor by such a name.
+    let (server, _remote) = scp_server().await;
+    let token = "Token password: ";
+    server.quirks().ask_code_as(token);
+    only_the_device_asks(&server, OTP_USERNAME, (token, ONE_TIME_CODE)).await;
+}
+
+/// A typed login of `username` stays, and each transfer asks the device's
+/// one question alone.
+async fn only_the_device_asks(server: &TestSshServer, username: &str, asked_for: (&str, &str)) {
+    let tab = Tab::new(server.port());
+    let (id, mut events) = tab.typed(username, PASSWORD);
+    let open = tab.logged_in(id, &mut events, &[asked_for]).await;
+    assert!(
+        matches!(open, BrowserEvent::TransferOnly { kept: true, .. }),
+        "{open:?}"
+    );
+    for name in ["a.cfg", "b.cfg"] {
+        let sent = tab.send(id, name);
+        assert_eq!(asked(&mut events).await, asked_for.0);
+        tab.browsers.answer(id, vec![asked_for.1.into()]);
+        assert!(is_done(&ended(sent).await), "{name}");
+    }
+    assert!(tab.keeps(id));
+}
+
+#[tokio::test]
+async fn over_scp_a_password_that_may_have_been_refused_is_asked_for() {
+    // Answered with the typed one, the device asks for one more over the
+    // same method: maybe a second factor, maybe that password again.
+    let offered = [MethodKind::KeyboardInteractive];
+    let (server, _remote) = serving_scp(TestSshServer::start_offering(&offered).await);
+    let token = "Token password: ";
+    server.quirks().ask_code_as(token);
+    let tab = Tab::new(server.port());
+    let (id, mut events) = tab.typed(OTP_USERNAME, PASSWORD);
+    let open = tab
+        .logged_in(id, &mut events, &[(token, ONE_TIME_CODE)])
+        .await;
+    assert!(!kept(&open), "{open:?}");
+    let _sent = tab.send(id, "a.cfg");
+    let said = asked(&mut events).await;
+    assert!(said.starts_with("Password"), "{said}");
 }
 
 #[tokio::test]

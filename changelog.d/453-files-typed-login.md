@@ -10,3 +10,10 @@ Security
   sent it again, a failed attempt each time that could lock the account.
   The interface no longer keeps the password; the core does, until the tab
   closes or the vault locks [453].
+
+Fixed
+
+- Two windows with a Files tab on the same device with SCP only: transfers
+  left waiting when a connection failed go on over the other window's tab
+  once one of the two closes. They waited until another file was added
+  [453].

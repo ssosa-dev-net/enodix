@@ -1170,7 +1170,8 @@ A login you typed in a **Files** tab is kept the same way: in memory while
 the tab is open, for **Reconnect** and, on a device with SCP only, for each
 transfer. It goes to a new address only once you confirm that, and it is
 dropped once a device may have refused it, at the first connection or at a
-transfer.
+transfer. Closing the tab drops it too: a transfer that was logging in with
+it may finish, and no other starts to.
 
 ### The TFTP server
 

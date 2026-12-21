@@ -4234,8 +4234,8 @@ struct Prompter {
     notices: Option<mpsc::UnboundedSender<String>>,
     /// Gives each prompt its id; shared with the session's host-key asker.
     ids: QuestionIds,
-    /// Set once the device (no jump host) refused the login's own password
-    /// or asks the user for one, while its login goes on.
+    /// Set once the device (no jump host) refused the login's own password,
+    /// or may have, while its login goes on (`ssh::OwnPassword::NotAgain`).
     password_refused: Arc<AtomicBool>,
 }
 

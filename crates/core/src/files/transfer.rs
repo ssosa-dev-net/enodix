@@ -1432,8 +1432,9 @@ impl Transfers {
     }
 
     /// The browser whose link is `gone` (if it had one) closed (#348): if
-    /// `host`'s link is that one (or one known to be lost), the host takes the first of
-    /// `others` (the links of the tabs still open on it) that is not lost,
+    /// `host`'s link is that one, or one known to be lost, or was dropped
+    /// (an SCP login that failed), the host takes the first of `others`
+    /// (the links of the tabs still open on it) that is not lost,
     /// and its waiting transfers start over it; with none, they wait for
     /// the next browser. A running one keeps its own link, and with it the
     /// connection, until it ends.
@@ -1443,10 +1444,10 @@ impl Transfers {
             let Some(entry) = state.hosts.get_mut(host) else {
                 return;
             };
-            if !entry
+            if entry
                 .link
                 .as_ref()
-                .is_some_and(|held| gone.is_some_and(|gone| held.is(gone)) || held.lost())
+                .is_some_and(|held| !gone.is_some_and(|gone| held.is(gone)) && !held.lost())
             {
                 return;
             }
