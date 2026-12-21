@@ -4,7 +4,8 @@
 //! builds on it, `tests/` checks it); see `usage`.
 //!
 //! Exit status: 0 done, 1 refused or failed (the reason on stderr), 2 a
-//! command line it does not understand.
+//! command line it does not understand; `run` and `backup` add 3 to 5,
+//! `session expect` 6 (see `usage`).
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -22,6 +23,7 @@ mod credentials;
 mod jobs;
 mod netbox;
 mod schedules;
+mod sessions;
 mod tunnel;
 
 use credentials::PRODUCT;
@@ -55,6 +57,11 @@ Usage:
   {NAME} proxy-login list <workspace folder> [--json]
   {NAME} proxy-login mark <workspace folder> <secret> [--yes]
   {NAME} proxy-login unmark <workspace folder> <secret>
+  {NAME} session list
+  {NAME} session ask [<host>...]
+  {NAME} session send <session> [--no-enter] [<text> | -]
+  {NAME} session read <session>
+  {NAME} session expect <session> <pattern> [--timeout <seconds>]
   {NAME} clear-keychain --yes
   {NAME} unregister-schedules --yes
   {NAME} [--test-run] [--approval-from-stdin] <command> <arguments>
@@ -176,6 +183,29 @@ proxy-login lists the workspace's named secrets and which are proxy logins
             logins and proxy-login are only for a workspace folder approved
             on this computer, never in a script job, and are refused while
             {PRODUCT} runs here (give these approvals in it).
+session     drives the sessions open in {PRODUCT} that the user lets a
+            script drive, for a script {PRODUCT} runs as a job only
+            (with the job's token, {AGENT_TOKEN_VARIABLE}); anything else is
+            refused. ask asks the user, in {PRODUCT}, to let this run drive
+            the open sessions of the hosts named (none named: any of the
+            workspace's), and waits for the answer; list lists what this run
+            was granted, an ended grant with why (the user typed into the
+            session, took it back, the session closed). Both print JSON
+            {{\"format\": 1, \"sessions\": [...]}}, each with \"session\" (the
+            number the other calls take), \"name\", \"host\", \"environment\"
+            and \"ended\". send types the text into the session, each line
+            followed by Enter (the last too, unless --no-enter), as a paste
+            of it would go: the command guard, the production question (the
+            lines shown and confirmed in {PRODUCT} first) and the paste
+            preferences apply; control characters are refused; a session in
+            the multi-send group takes nothing. Without a text, or with -,
+            the text is read from standard input (keep a password off the
+            command line). read prints what the session showed since the
+            last read; expect waits until the pattern (text, or a regular
+            expression between slashes) shows, at most --timeout seconds
+            (30 unless given), and prints what showed up to it, as
+            {{\"format\": 1, \"text\": ..., \"dropped\": ...}} (dropped: older
+            output was lost unread). Exit status 6: expect timed out.
 clear-keychain
             removes every credential profile and named secret {PRODUCT}
             keeps in the system keychain, of every workspace, and says how
@@ -240,7 +270,8 @@ pub(crate) enum Failure {
     Error(String),
     /// `run` or `backup` (#362): every host that ran finished, but hosts
     /// were left out ([`jobs::SKIPPED_STATUS`]) or the run is not kept
-    /// whole ([`jobs::NOT_KEPT_STATUS`]); the summary was printed.
+    /// whole ([`jobs::NOT_KEPT_STATUS`]); the summary was printed. Or
+    /// `session expect` waited in vain ([`sessions::TIMED_OUT_STATUS`]).
     Incomplete { status: u8, message: String },
 }
 
@@ -312,6 +343,7 @@ fn command(args: &[String], test_run: bool) -> Result<(), Failure> {
         Some("unregister-schedules") => schedules::unregister(&args[1..], test_run),
         Some("logins") => approvals::logins(&args[1..]),
         Some("proxy-login") => approvals::proxy_login(&args[1..]),
+        Some("session") => sessions::run(&args[1..]),
         Some(other) => Err(Failure::Usage(format!("unknown command {other:?}"))),
     }
 }

@@ -3,7 +3,8 @@
 `enodix-cli.exe` is a command-line companion to the app, for scripts and
 automation. It has no window and does not need the app running. It prints
 your inventory as JSON, hands out stored logins, opens tunnels through
-jump hosts, and runs saved jobs and config backups. It is installed beside `enodix.exe` (and is in the portable
+jump hosts, runs saved jobs and config backups, and lets a script job
+drive the sessions you grant it. It is installed beside `enodix.exe` (and is in the portable
 zip); on Linux the packages put `enodix-cli` on the `PATH`.
 
 ## Export the inventory
@@ -425,6 +426,57 @@ systemd user timer, with the digest of the plan you reviewed there and
 `--scheduled`. A schedule you register by hand, as above, is yours to keep
 up: the app neither lists nor removes it.
 
+## Drive an open session from a script
+
+A Python script that enodix runs as a [script job](jobs.md) can type into
+the sessions open in the app and read what they show, once you let it.
+`enodix-cli session` does this for any script; the Python package wraps it
+as `enodix.session("r1")`.
+
+```sh
+enodix-cli session ask r1                 # you are asked in the app
+enodix-cli session send 3 "show version"
+enodix-cli session expect 3 "/r1[>#]/" --timeout 20
+echo "$NEW_PASSWORD" | enodix-cli session send 3   # the text from standard input
+enodix-cli session read 3
+enodix-cli session list
+```
+
+- `ask <host>...` asks you, in the app, to let this run of the script drive
+  the open sessions of those hosts (none named: any of the workspace's), and
+  waits for your answer. Only sessions of the workspace the job runs in are
+  offered. Say no, and the run can ask no more. `list` shows what this run
+  holds. Both print `{"format": 1, "sessions": [...]}`, each with
+  `session` (the number the other calls take), `name`, `host`,
+  `environment` and `ended` (why the grant ended, or `null`).
+- `send <session> [<text> | -]` types the text, each line followed by Enter
+  (the last too, unless `--no-enter`). It goes through what a paste of it
+  goes through: the [command guard](sessions.md#commands-that-take-a-device-down), the production question
+  (the lines are shown in the app, and nothing goes until you confirm),
+  and your paste settings. A line with a control character is refused, and
+  so is a session in the [multi-send group](multi-send.md) or running a
+  snippet's steps. Without a text, or with `-`, the text is read from
+  standard input, so a password never sits on a command line. It prints
+  `{"format": 1, "lines": <n>}`.
+- `read <session>` prints what the session showed since the last `read` or
+  `expect`; `expect <session> <pattern>` waits until the pattern shows
+  (text, or a regular expression between slashes), for at most `--timeout`
+  seconds (30 unless given, an hour at most), and prints what showed up to
+  and including it. Both print `{"format": 1, "text": ..., "dropped": ...}`;
+  `dropped` is `true` when more than 1 MiB came unread and the oldest of it
+  was let go. A script that never reads never holds the session back.
+
+The grant lasts until the run ends, the session closes or reconnects, or
+you take it back in the app. Typing, pasting or clicking in the session
+takes it back too: the script is told ("you typed into it") on its next
+call, and a send under way stops. Everything a script sends is in the
+session log and the activity record.
+
+It exits with 1 (and says why) when it is refused: outside a script job,
+when the app is not running, for a session not granted, or for a line a
+gate stops. It exits with 6 when `expect` timed out, and with 2 for a
+command line it does not understand.
+
 ## Confirm waiting logins and mark proxy logins
 
 Some approvals keep a stored login from going where a workspace edit sends
@@ -583,7 +635,8 @@ package ([enodix on Linux](linux.md#remove-it)).
   local shells and scripts it starts, so that `enodix-cli` finds it.
 - `ENODIX_JOB_TARGETS` and `ENODIX_AGENT_TOKEN`: set by the app for a
   script job. The first limits every command to the job's hosts; the
-  second is the job's token, which the app checks.
+  second is the job's token, which the app checks (for logins and for the
+  sessions you grant the run).
 - `ENODIX_KEYCHAIN_PREFIX` and `ENODIX_FORMER_KEYCHAIN_PREFIXES`: keychain
   entries under another name than enodix's, for enodix's own tests. They
   are honoured only when the command line starts with `--test-run`
