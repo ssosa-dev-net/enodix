@@ -14,7 +14,7 @@ use std::time::Duration;
 use enodix_core::credentials::{
     vault_file, ActiveStore, AgentAccess, AgentEndpoint, AgentServer, AgentStore, AuthDraft,
     LoginPlaces, ManagedDraft, MemoryStore, ProfileAuth, ProfileDraft, Profiles, SecretLookups,
-    SecretManager, SecretReference, VaultLocker,
+    SecretManager, SecretPrograms, SecretReference, VaultLocker,
 };
 use enodix_core::files::{ConnectError, FileConnection};
 use enodix_core::job::{self, HostState, JobEvent, JobPlan, JobStep, JobTarget};
@@ -202,6 +202,42 @@ async fn what_was_read_is_held_for_a_short_while_only() {
         shown_until(&mut events, PROMPT).await;
         assert_eq!(managed.calls(), calls);
     }
+}
+
+/// The password was changed on the device, then in the manager: the next
+/// login asks again rather than send the old one a second time.
+#[tokio::test]
+async fn a_password_the_device_refused_is_not_held() {
+    let server = TestSshServer::start().await;
+    let managed = Managed::new(&[("r1.yaml", host(&server, "frr", ""))]);
+    managed.managers.gives(OP, "the-old-one");
+    let manager = manager();
+    let (_id, mut events) = managed.open(&manager, "r1.yaml", SSH);
+    let reason = closed(&mut events).await;
+    assert!(
+        matches!(reason, CloseReason::Failed(OpenError::AuthenticationFailed)),
+        "{reason:?}"
+    );
+    let tried = server.quirks().password_attempts();
+
+    managed.managers.gives(OP, PASSWORD);
+    let (_id, mut events) = managed.open(&manager, "r1.yaml", SSH);
+    shown_until(&mut events, PROMPT).await;
+    assert_eq!(managed.calls(), 2);
+    assert_eq!(server.quirks().password_attempts(), tried + 1);
+}
+
+/// A job is not a person trying again: it asks once, refused or not.
+#[tokio::test]
+async fn a_job_whose_password_is_refused_asks_once_all_the_same() {
+    let (_server, hosts) = site(3).await;
+    let managed = Managed::new(&files(&hosts));
+    managed.managers.gives(OP, "the-old-one");
+    let ran = one_by_one(&managed).await;
+    for host in &ran.report.hosts {
+        ran.failure(host.id.as_str());
+    }
+    assert_eq!(managed.calls(), 1);
 }
 
 #[tokio::test]
@@ -511,6 +547,78 @@ async fn a_job_the_manager_gives_nothing_asks_once_and_every_host_says_why() {
     assert_eq!(server.logins(), 0);
 }
 
+/// A job of one host at a time, in order: `r1`'s lookup is the first, and
+/// what it ends with is known when the others come.
+async fn one_by_one(managed: &Managed) -> support::jobs::Ran {
+    let plan = managed.plan(&folder("Site"), &snippet("Show"));
+    let mut options = approved(&plan);
+    options.parallel = 1;
+    run(&manager(), plan, options, WAIT).await
+}
+
+/// The profile of `r1` names an account that is signed out: the hosts of
+/// the other account log in all the same, and the signed-out one is asked
+/// once.
+#[tokio::test]
+async fn an_account_that_is_signed_out_fails_its_own_hosts_only() {
+    let (server, mut hosts) = site(4).await;
+    for host_file in &mut hosts[..2] {
+        host_file.1 = host(&server, "frr", "credential_profile: away\n");
+    }
+    let managed = Managed::new(&files(&hosts));
+    let at = |account: &str| SecretReference::OnePassword {
+        reference: LOGIN.into(),
+        account: Some(account.into()),
+    };
+    let password = || AuthDraft::Password { password: None };
+    managed.save("away", password(), Some(at("away.example")), None);
+    managed.save("lab", password(), Some(at("home.example")), None);
+    managed.managers.script(
+        OP,
+        json!({ "answers": [
+            { "for": "--account=away.example", "stderr": "[ERROR] no account found", "code": 1 },
+            { "for": "--account=home.example", "stdout": PASSWORD },
+        ] }),
+    );
+    let ran = one_by_one(&managed).await;
+    for id in ["Site/r1.yaml", "Site/r2.yaml"] {
+        let told = ran.failure(id);
+        assert!(told.contains("the profile away"), "{told}");
+    }
+    for id in ["Site/r3.yaml", "Site/r4.yaml"] {
+        assert_eq!(ran.state(id), &HostState::Done, "{}", ran.result(id).output);
+    }
+    assert_eq!(managed.calls(), 2, "each account once");
+    assert_eq!(server.logins(), 2);
+}
+
+/// An entry of `pass` encrypted to someone else's key says nothing of the
+/// others.
+#[tokio::test]
+async fn an_entry_this_user_cannot_decrypt_fails_its_own_hosts_only() {
+    let (server, mut hosts) = site(2).await;
+    hosts[0].1 = host(&server, "frr", "credential_profile: theirs\n");
+    let managed = Managed::new(&files(&hosts));
+    let entry = |entry: &str| SecretReference::Pass {
+        entry: entry.into(),
+    };
+    let password = || AuthDraft::Password { password: None };
+    managed.save("theirs", password(), Some(entry("theirs/core")), None);
+    managed.save("lab", password(), Some(entry("ours/core")), None);
+    managed.managers.script(
+        SecretManager::Pass,
+        json!({ "answers": [
+            { "for": "theirs/core", "stderr": "gpg: decryption failed: No secret key", "code": 2 },
+            { "for": "ours/core", "stdout": PASSWORD },
+        ] }),
+    );
+    let ran = one_by_one(&managed).await;
+    let told = ran.failure("Site/r1.yaml");
+    assert!(told.contains("theirs/core"), "{told}");
+    let id = "Site/r2.yaml";
+    assert_eq!(ran.state(id), &HostState::Done, "{}", ran.result(id).output);
+}
+
 #[tokio::test]
 async fn a_job_uses_a_managed_enable_secret_and_misses_it_only_when_asked() {
     let guarded = TestSshServer::start_unprivileged_device("r1").await;
@@ -747,7 +855,6 @@ async fn a_tunnel_logs_in_to_its_jump_host_with_a_managed_password() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_credential_agent_asks_the_manager_for_the_headless_binary() {
     let managed = Managed::new(&[("r1.yaml", host_at(22, "frr", ""))]);
-    let scope = managed.lab.workspace.credential_scope();
     let store = Arc::new(MemoryStore::new());
     save(
         &Profiles::new(&*store, &managed.lab.workspace),
@@ -756,7 +863,8 @@ async fn the_credential_agent_asks_the_manager_for_the_headless_binary() {
         Some(one_password(LOGIN)),
         None,
     );
-    let access = AgentAccess::open_to(&scope);
+    let access = AgentAccess::new();
+    access.set_open_workspaces([&managed.lab.workspace]);
     access.set_secret_lookups(&managed.lookups);
     let answering = Arc::downgrade(&access);
     access.on_question(move |question| {
@@ -797,9 +905,32 @@ async fn the_credential_agent_asks_the_manager_for_the_headless_binary() {
     assert!(told.contains("not signed in"), "{told}");
     assert!(!told.contains(PASSWORD), "{told}");
 
+    // Which folders the workspace controls is not known: nobody is asked.
+    access.set_open_scopes([managed.lab.workspace.credential_scope()]);
+    let told = read(&connect()).unwrap_err();
+    assert!(told.contains("cannot be asked here"), "{told}");
+
+    // A client in the workspace's folder, which the app found on its PATH.
+    let tools = managed.lab.root().join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::copy(
+        STAND_IN,
+        tools.join(format!("op{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .unwrap();
+    access.set_secret_lookups(&SecretLookups::new(SecretPrograms::in_path(&tools)));
+    access.set_open_workspaces([&managed.lab.workspace]);
+    let told = read(&connect()).unwrap_err();
+    assert!(
+        told.contains("inside a folder the workspace holds"),
+        "{told}"
+    );
+    assert!(!tools.join("op.calls").exists(), "the client ran");
+
     // The workspace is not open any more: the app refuses, and no client
     // runs for one that asks.
-    access.set_open_scopes([]);
+    access.set_secret_lookups(&managed.lookups);
+    access.set_open_workspaces([]);
     assert!(read(&connect()).is_err());
     assert_eq!(managed.calls(), 2);
 }

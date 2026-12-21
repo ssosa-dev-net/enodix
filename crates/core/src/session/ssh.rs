@@ -2399,15 +2399,29 @@ async fn connect_and_log_in(
     prompter: &mut Prompter,
     progress: &Progress,
 ) -> Result<Reached, OpenError> {
-    // A secret kept in a secret manager is asked for first (#177).
-    let managed;
-    let auth = match hop.auth {
-        SshAuth::Managed(from) => {
-            managed = from.resolve(prompter).await?;
-            &managed
-        }
-        auth => auth,
+    let SshAuth::Managed(from) = hop.auth else {
+        return log_in_with(hop.auth, hop, via, known_hosts, asker, prompter, progress).await;
     };
+    // A secret kept in a secret manager is asked for first (#177).
+    let auth = from.resolve(prompter).await?;
+    let reached = log_in_with(&auth, hop, via, known_hosts, asker, prompter, progress).await;
+    if let Err(error) = &reached {
+        from.failed(&auth, error);
+    }
+    reached
+}
+
+/// [`connect_and_log_in`] with `auth`, the hop's own or what its secret
+/// manager gave for it.
+async fn log_in_with(
+    auth: &SshAuth,
+    hop: Hop<'_>,
+    via: Option<Via<'_>>,
+    known_hosts: &KnownHosts,
+    asker: &SharedAsker,
+    prompter: &mut Prompter,
+    progress: &Progress,
+) -> Result<Reached, OpenError> {
     let login = login(auth).await?;
     let unreadable = |error: KnownHostsError| OpenError::KnownHosts(error.to_string());
     let authorities = known_hosts

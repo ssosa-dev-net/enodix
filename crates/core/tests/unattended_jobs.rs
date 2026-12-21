@@ -7,7 +7,8 @@
 use std::fs;
 
 use enodix_core::credentials::{
-    CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
+    CredentialProfile, CredentialStore, ManagedLogin, MemoryStore, ProfileAuth, Profiles,
+    SecretReference,
 };
 use enodix_core::inventory::{ExportError, Limit};
 use enodix_core::job::{
@@ -673,5 +674,56 @@ fn every_way_a_host_is_reached_changes_the_digest() {
         if let Some(other) = seen.insert(first, name) {
             panic!("{name} has the same digest as {other}");
         }
+    }
+}
+
+/// The same reference in another account is another login (#177): of the
+/// password and of the enable secret, over SSH and in a console's answers.
+#[test]
+fn another_account_of_a_secret_manager_changes_the_digest() {
+    let lab = Lab::new();
+    let r1 = lab.workspace.root().join("Site/r1.yaml");
+    let digest = |host: &str, password: &str, enable: &str| {
+        fs::write(&r1, host).unwrap();
+        let workspace = Workspace::open(lab.workspace.root()).unwrap();
+        let at = |account: &str| SecretReference::OnePassword {
+            reference: "op://lab/core/password".into(),
+            account: Some(account.into()),
+        };
+        let profile = CredentialProfile {
+            name: "lab".into(),
+            username: "noc".into(),
+            auth: ProfileAuth::Managed(Box::new(ManagedLogin {
+                auth: ProfileAuth::Password {
+                    password: String::new(),
+                },
+                secret: Some(at(password)),
+                enable_secret: Some(at(enable)),
+            })),
+            enable_secret: None,
+        };
+        lab.store
+            .put(&workspace.credential_scope(), &profile)
+            .unwrap();
+        let plan = job::plan_unattended(
+            &workspace,
+            &Profiles::new(&lab.store, &workspace),
+            &JobTarget::Hosts {
+                ids: vec![HostId::new("Site/r1.yaml")],
+            },
+            &JobStep::ConfigBackup,
+            None,
+            &Unattended::default(),
+        )
+        .unwrap();
+        assert_eq!(ids(&plan), ["Site/r1.yaml"], "{:?}", plan.skipped);
+        plan.review_digest()
+    };
+    let telnet = format!("{HOST}protocol: telnet\nanswer_login: true\n");
+    for host in [HOST, telnet.as_str()] {
+        let reviewed = digest(host, "a.example", "a.example");
+        assert_eq!(reviewed, digest(host, "a.example", "a.example"));
+        assert_ne!(reviewed, digest(host, "b.example", "a.example"), "{host}");
+        assert_ne!(reviewed, digest(host, "a.example", "b.example"), "{host}");
     }
 }

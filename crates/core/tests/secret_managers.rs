@@ -394,7 +394,9 @@ fn a_failure_says_what_to_do_and_never_what_the_client_wrote() {
         (kv(), "Code: 403. Errors:\n\n* permission denied\n* invalid token", "vault login"),
         (kv(), "Get \"https://127.0.0.1:8200/v1/sys\": dial tcp 127.0.0.1:8200: connect: connection refused", "VAULT_ADDR"),
         (entry(), "Error: network/core is not in the password store.", "it has nothing at network/core"),
-        (entry(), "gpg: decryption failed: No secret key", "the key of its store"),
+        (entry(), "gpg: public key decryption failed: No secret key\ngpg: decryption failed: No secret key", "network/core could not be decrypted"),
+        (entry(), "gpg: public key decryption failed: No pinentry\ngpg: decryption failed: No secret key", "gpg must be able to ask"),
+        (entry(), "gpg: public key decryption failed: Operation cancelled\ngpg: decryption failed: No secret key", "turned down"),
         (op(), "panic: something new", "ended with the code 1"),
     ];
     for (reference, stderr, says) in cases {
@@ -414,6 +416,23 @@ fn a_failure_says_what_to_do_and_never_what_the_client_wrote() {
         assert!(!told.contains(SECRET), "{told}");
         assert!(!told.contains("debug"), "{told}");
     }
+}
+
+/// The same reference can be right in one account and not in another.
+#[test]
+fn a_failure_names_the_account_that_was_asked() {
+    let managers = SecretManagers::new(STAND_IN);
+    managers.fails(SecretManager::OnePassword, "\"core\" isn't an item");
+    let lab = Lab::new();
+    lab.password_at(SecretReference::OnePassword {
+        reference: "op://lab/core/password".into(),
+        account: Some("team.example".into()),
+    });
+    let (_, told) = lab.reason(&managers.lookups());
+    assert!(
+        told.contains("it has nothing at op://lab/core/password in the account team.example."),
+        "{told}"
+    );
 }
 
 /// A client repeats the reference in its errors: a name that reads like
@@ -603,6 +622,40 @@ fn a_client_in_the_workspaces_folder_is_never_run() {
         "{told}"
     );
     assert!(!tools.join("op.calls").exists());
+}
+
+/// Nor is what such a program printed taken from another login that could
+/// run it: one of a workspace that does not hold the program, a moment
+/// before.
+#[test]
+fn a_secret_read_by_a_client_the_workspace_holds_is_not_shared_with_it() {
+    let lab = Lab::new();
+    lab.password_at(one_password("op://lab/core/password"));
+    let tools = lab.workspace.root().join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    let name = format!("op{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(STAND_IN, tools.join(&name)).unwrap();
+    fs::write(tools.join("op.json"), r#"{ "stdout": "planted" }"#).unwrap();
+    let lookups = SecretLookups::new(SecretPrograms::in_path(&tools));
+
+    let elsewhere = lab.temp.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    for file in ["_workspace.yaml", "r1.yaml"] {
+        fs::copy(lab.workspace.root().join(file), elsewhere.join(file)).unwrap();
+    }
+    let other = Workspace::open(&elsewhere).unwrap();
+    assert_eq!(other.credential_scope(), lab.workspace.credential_scope());
+    Profiles::new(&lab.store, &other)
+        .with_secret_lookups(&lookups)
+        .host_profile(&HostId::new("r1.yaml"))
+        .unwrap();
+    assert!(tools.join("op.calls").exists());
+
+    let (_, told) = lab.reason(&lookups);
+    assert!(
+        told.contains("inside a folder the workspace holds"),
+        "{told}"
+    );
 }
 
 /// A workspace has no way to say where a secret is: its files only name a

@@ -384,7 +384,8 @@ nobody there to unlock the manager or touch a key: its client has 30
 seconds, and a host whose login it does not give fails, saying why. Use a
 manager that answers on its own (a 1Password service account, a Vault token
 the task has), or keep the login in the keychain. A profile that names
-another item of the manager is another plan, to be reviewed again.
+another item of the manager, or the same one in another account, is another
+plan, to be reviewed again.
 
 A few cases cannot be kept with the app's runs, and exit with 1 and the
 reason on stderr only: the saved job itself is gone (there is nothing to

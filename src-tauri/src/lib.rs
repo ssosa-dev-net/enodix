@@ -265,9 +265,9 @@ const AGENT_QUESTION_CLOSED_EVENT: &str = "credential-agent-question-closed";
 fn answer_for(app: &AppHandle, workspace: &Workspace, places: &LoginPlaces) {
     if let Some(requests) = app.try_state::<AgentRequests>() {
         if places.folder_access(workspace).approved() {
-            requests.0.set_open_scopes([workspace.credential_scope()]);
+            requests.0.set_open_workspaces([workspace]);
         } else {
-            requests.0.set_open_scopes(std::iter::empty::<String>());
+            requests.0.set_open_workspaces([]);
         }
     }
 }

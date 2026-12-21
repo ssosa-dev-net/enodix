@@ -377,7 +377,7 @@ fn answer(
                     profile.as_ref(),
                     fetch,
                     &scope,
-                    &access.lookups_for(token.as_ref(), verdict.of_job()),
+                    &access.lookups_for(asker, &scope, &verdict),
                     given,
                 ),
                 Err(error) => failed(error),

@@ -154,7 +154,8 @@ fn with_the_app_running_the_app_asks_the_manager() {
     let setup = Setup::new();
     let store = MemoryStore::new();
     setup.fill(&store);
-    let access = AgentAccess::open_to(SCOPE);
+    let access = AgentAccess::new();
+    access.set_open_workspaces([&Workspace::open(&setup.workspace).unwrap()]);
     let answering = Arc::downgrade(&access);
     access.on_question(move |question| {
         if let Some(access) = answering.upgrade() {

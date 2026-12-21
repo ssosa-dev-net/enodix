@@ -179,6 +179,14 @@ impl SecretReference {
         }
     }
 
+    /// The account it names, of a manager whose client can know several.
+    pub fn account(&self) -> Option<&str> {
+        match self {
+            Self::OnePassword { account, .. } => account.as_deref(),
+            _ => None,
+        }
+    }
+
     /// The parts the user wrote: what a client may repeat in an error.
     fn parts(&self) -> Vec<&str> {
         match self {
@@ -198,7 +206,13 @@ impl SecretReference {
 impl fmt::Display for SecretReference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::OnePassword { reference, .. } => f.write_str(reference),
+            Self::OnePassword { reference, account } => {
+                f.write_str(reference)?;
+                match account {
+                    Some(account) => write!(f, " in the account {account}"),
+                    None => Ok(()),
+                }
+            }
             Self::Bitwarden { item, field } => write!(f, "{field} of {item}"),
             Self::Vault { path, field } => write!(f, "{field} of {path}"),
             Self::Pass { entry } => f.write_str(entry),
@@ -340,6 +354,10 @@ pub enum FailureReason {
     SeveralItems {
         reference: String,
     },
+    /// No key here opens it, or its passphrase was wrong.
+    NotDecrypted {
+        reference: String,
+    },
     /// The account or token may not read it.
     Forbidden {
         reference: String,
@@ -372,24 +390,40 @@ pub enum FailureReason {
     },
 }
 
+/// Which other references a failure answers too: a job does not ask the
+/// manager for those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// The one that was asked for.
+    Reference,
+    /// Every one of the same account ([`SecretReference::account`]).
+    Account,
+    /// Every one of the manager.
+    Manager,
+}
+
 impl FailureReason {
-    /// Whether it says something of the manager rather than of the item: a
-    /// job then does not ask it for the next one.
-    pub(crate) fn of_the_manager(&self) -> bool {
-        matches!(
-            self,
+    fn reach(&self) -> Reach {
+        match self {
             Self::NotInstalled
-                | Self::ProgramRefused { .. }
-                | Self::NotStarted { .. }
-                | Self::NotSignedIn
-                | Self::Locked
-                | Self::Declined
-                | Self::Unreachable
-                | Self::TimedOut { .. }
-                | Self::Stopped
-                | Self::VaultLocked
-                | Self::Unavailable
-        )
+            | Self::ProgramRefused { .. }
+            | Self::NotStarted { .. }
+            | Self::Unreachable
+            | Self::TimedOut { .. }
+            | Self::Stopped
+            | Self::VaultLocked
+            | Self::Unavailable => Reach::Manager,
+            Self::NotSignedIn | Self::Locked | Self::Declined => Reach::Account,
+            Self::NoSuchItem { .. }
+            | Self::SeveralItems { .. }
+            | Self::NotDecrypted { .. }
+            | Self::Forbidden { .. }
+            | Self::Empty
+            | Self::NotOneLine
+            | Self::TooLong
+            | Self::Ended { .. }
+            | Self::AppRefused { .. } => Reach::Reference,
+        }
     }
 
     /// What happened, and what to do about it.
@@ -422,6 +456,9 @@ impl FailureReason {
             }
             Self::SeveralItems { reference } => format!(
                 "more than one item fits {reference}. Use the item's id in the profile"
+            ),
+            Self::NotDecrypted { reference } => format!(
+                "{reference} could not be decrypted: no key it is encrypted to is here, or the passphrase was wrong"
             ),
             Self::Forbidden { reference } => {
                 format!("this account may not read {reference}")

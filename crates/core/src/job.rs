@@ -292,6 +292,8 @@ pub const DEFAULT_FILE_PARALLEL: usize = 3;
 struct PlannedScript {
     /// The workspace folder: the script's working folder.
     root: PathBuf,
+    /// The folders the workspace controls ([`Workspace::folders_it_controls`]).
+    folders: Vec<PathBuf>,
     /// What the interpreter runs.
     run: ScriptRun,
     /// The workspace's credential scope: what the job's token is for (#95).
@@ -1627,12 +1629,14 @@ fn plan_hosts(
     let script = match step {
         JobStep::Script { path } => Some(PlannedScript {
             root: workspace.root().to_path_buf(),
+            folders: workspace.folders_it_controls(),
             run: ScriptRun::File(workspace.script_file(path)?),
             scope: workspace.credential_scope(),
             profiles: Vec::new(),
         }),
         JobStep::Enrich => Some(PlannedScript {
             root: workspace.root().to_path_buf(),
+            folders: workspace.folders_it_controls(),
             run: ScriptRun::Module(crate::enrich::ENRICH_MODULE),
             scope: workspace.credential_scope(),
             profiles: Vec::new(),
