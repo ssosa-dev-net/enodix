@@ -169,6 +169,14 @@ pub fn setup_minimum(platform: Option<&str>) -> PythonVersion {
     }
 }
 
+/// [`setup_minimum`] for a Python built for the same platform as this app:
+/// what the setup screen says it looks for, and what to install when there
+/// is none. The rule itself follows each Python found: an x64 one on a
+/// Windows ARM64 computer keeps [`MIN_VERSION`].
+pub fn setup_minimum_here() -> PythonVersion {
+    setup_minimum(cfg!(all(windows, target_arch = "aarch64")).then_some(WINDOWS_ARM64))
+}
+
 /// The package version the app ships, from the app's (semver) version, as
 /// Python writes it (PEP 440): `1.2.3`, `1.2.3-beta.1` → `1.2.3b1`,
 /// `-alpha.N` → `aN`, `-rc.N` → `rcN`; build metadata is dropped. The same
@@ -405,8 +413,10 @@ fn last_lines(lines: &[String], count: usize) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FindError {
     #[error(
-        "No Python was found (looked for {looked}). Install Python {MIN_VERSION_SHORT} or newer \
-         (python.org), then try again, or use an interpreter of your own."
+        "No Python was found (looked for {looked}). Install Python {}.{} or newer \
+         (python.org), then try again, or use an interpreter of your own.",
+        setup_minimum_here().major,
+        setup_minimum_here().minor
     )]
     NoPython { looked: String },
     /// Every Python found is older than the setup needs. `needed` says
