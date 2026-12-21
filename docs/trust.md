@@ -453,8 +453,9 @@ were tested with a stand-in program, not with the real clients.
 - **Which program.** The one whose full path you set in Preferences, Secret
   managers, else the first of that name in the folders of your `PATH`. The
   section shows the full path. The current folder, a folder relative to it,
-  a network folder and the workspace's own folder are never used, and on
-  Windows only an `.exe` is. The program is not checked further: one that
+  a network folder and the workspace's own folder are never used, for a
+  script's or `enodix-cli`'s request to the app either, and on Windows only
+  an `.exe` is. The program is not checked further: one that
   another program of yours put in your `PATH` is run as you.
 - **What it is given.** Your environment (the clients find your sign-in
   there), your home folder as its current folder, and no input. What you
@@ -465,12 +466,13 @@ were tested with a stand-in program, not with the real clients.
   tab, a job's host when it connects, a script or a program that was given
   the login, a tunnel. Never at start, when a profile is saved or listed, or
   before you have confirmed a new or changed address.
-- **How long.** 60 seconds, or 30 with nobody there; then the client and
+- **How long.** 60 seconds, or 30 in a scheduled run; then the client and
   everything it started are ended, as when you click **Stop**. One client
   of a manager runs at a time.
 
 **What the app then holds.** The secret, in memory: for a job until it ends;
-otherwise for 30 seconds after it was read. Locking the app's vault drops it
+otherwise for 30 seconds after it was read, or until a device refuses it
+over SSH. Locking the app's vault drops it
 and ends the clients that are running, and so does closing the app. It is
 never written to the disk or the keychain, and it is wiped from memory when
 dropped, like a stored one. An open connection keeps the login it used until

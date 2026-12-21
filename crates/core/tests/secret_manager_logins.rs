@@ -17,7 +17,10 @@ use enodix_core::credentials::{
     SecretManager, SecretPrograms, SecretReference, VaultLocker,
 };
 use enodix_core::files::{ConnectError, FileConnection};
-use enodix_core::job::{self, HostState, JobEvent, JobPlan, JobStep, JobTarget};
+use enodix_core::job::results::RunStore;
+use enodix_core::job::{
+    self, HostState, JobEvent, JobPlan, JobStep, JobTarget, RunningJobs, APP_CLOSED,
+};
 use enodix_core::session::{
     CloseReason, HostWay, OpenError, OpenOptions, SessionEvent, SessionEvents, SessionId,
     SessionManager, SessionState, TerminalSize,
@@ -712,6 +715,50 @@ async fn cancelling_a_job_ends_the_client_it_waits_for() {
         .await
         .unwrap();
     assert!(left.is_empty(), "the client still runs");
+    assert_eq!(server.logins(), 0);
+}
+
+/// The app closes while a job and a session wait for the manager: the kept
+/// run says the app was closed, not that a vault was locked, and no client
+/// is left.
+#[tokio::test]
+async fn closing_the_app_cancels_a_job_that_waits_for_the_manager() {
+    let (server, hosts) = site(3).await;
+    let managed = Managed::new(&files(&hosts));
+    managed.managers.script(OP, json!({ "until": "never" }));
+    let manager = manager();
+    let plan = managed.plan(&folder("Site"), &snippet("Show"));
+    let runs = RunStore::new(managed.lab.folder("data/jobs"));
+    let recorder = runs
+        .begin(&managed.lab.id(), &folder("Site"), &plan)
+        .unwrap();
+    let run = recorder.id().to_string();
+    let jobs = RunningJobs::new();
+    let options = approved(&plan);
+    let job = job::start(&manager, plan, options).unwrap();
+    let mut followed = jobs.follow(job.canceller(), recorder);
+    let following = async {
+        follow(job, WAIT, |_, event| followed.record(event).unwrap()).await;
+        drop(followed);
+    };
+    let (_id, mut events) = managed.open(&manager, "Site/r1.yaml", SSH);
+    let closing = async {
+        managed.managers.called(OP, 1).await;
+        let (jobs, lookups) = (jobs.clone(), managed.lookups.clone());
+        tokio::task::spawn_blocking(move || jobs.end_with_the_app(&lookups))
+            .await
+            .unwrap()
+    };
+    let ((), left) = tokio::join!(following, closing);
+    assert_eq!(left, 0);
+    let kept = runs.run(&managed.lab.id(), &run).unwrap();
+    assert_eq!(kept.cancel_reason.as_deref(), Some(APP_CLOSED));
+    assert_eq!(kept.hosts.len(), 3);
+    for host in &kept.hosts {
+        assert_eq!(host.state, HostState::Cancelled, "{}", host.id);
+    }
+    closed(&mut events).await;
+    assert!(managed.lookups.waiting().is_empty());
     assert_eq!(server.logins(), 0);
 }
 

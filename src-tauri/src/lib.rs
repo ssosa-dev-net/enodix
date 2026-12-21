@@ -7499,21 +7499,18 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
 
 /// The app is closing (#124): every running job is cancelled as Cancel
 /// does and a Python setup under way is stopped, waiting a bounded time
-/// for them to end and their runs to be kept. (A crash or a kill runs
+/// for them to end and their runs to be kept; a secret manager's client
+/// that a session waits for is ended (#177). (A crash or a kill runs
 /// nothing: a script's processes end with the app all the same, see
 /// `enodix_core::job`.)
 fn end_with_the_app(app: &AppHandle) {
     tftp::stop_on_exit(app);
     sftp::stop_on_exit(app);
-    // A client that waits for the user is ended (#177).
-    app.state::<secret_managers::ManagerClients>()
-        .lookups()
-        .forget();
     let until = std::time::Instant::now() + job::APP_CLOSE_WAIT;
     let setup = app.state::<Arc<python::PythonSetup>>().cancel_running();
     let left = app
         .state::<RunningJobs>()
-        .end_all(job::APP_CLOSED, job::APP_CLOSE_WAIT);
+        .end_with_the_app(app.state::<secret_managers::ManagerClients>().lookups());
     if left > 0 {
         eprintln!("{left} job(s) had not ended when the app closed");
     }

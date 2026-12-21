@@ -132,7 +132,8 @@ If your team keeps its device passwords in 1Password, Bitwarden, HashiCorp
 Vault or `pass`, a profile can say where the secret is instead of holding a
 copy. When a login needs it, the app runs the manager's own command line
 client on this computer, reads the secret from it, logs in and wipes it.
-Change the password in the manager, and the next login uses the new one.
+Change the password in the manager, and logins use the new one, at the
+latest 30 seconds later.
 
 1. Install the manager's client and sign in to it as its makers describe
    (the table below). The app does neither for you.
@@ -164,19 +165,26 @@ fail and say so. A client that has not answered after 60 seconds is ended.
 share one question. A job asks once for each secret, however many hosts use
 it, and forgets it when the job ends. Outside a job the secret is held in
 memory for 30 seconds after it is read, so that opening several hosts in a
-row, or a jump host and the device behind it, asks once. Locking the app's
-vault and closing the app drop it at once. It is written nowhere.
+row, or a jump host and the device behind it, asks once. A password you
+change in the manager within those 30 seconds is not seen until they are
+over, unless an SSH login with the old one is refused: then the next one
+asks again. Locking the app's vault and closing the app drop it at once. It
+is written nowhere.
 
 **Where it works.** Sessions, jump hosts, Files tabs, jobs, tunnels, scripts
 and `enodix-cli`, as with any other profile. Three cases to know:
 
-- A run with nobody there (a scheduled task, `enodix-cli run`) gives the
-  client 30 seconds. If it was waiting for a person, the host fails and the
-  reason says that. Use a manager that answers by itself there: a 1Password
-  service account, or a Vault token the task has.
+- A scheduled run (`enodix-cli` with `--scheduled`) gives the client 30
+  seconds. If it was waiting for a person, the host fails and the reason
+  says that. Use a manager that answers by itself there: a 1Password service
+  account, or a Vault token the task has. Without `--scheduled`, a run
+  counts as you being there: the client has 60 seconds, and while the app is
+  open the app asks, with its card.
 - A session that drops and reconnects asks the manager again, which may
-  show you its prompt. If the manager gives nothing, the session stays
-  closed until you reconnect it.
+  show you its prompt. It asks before it tries the device, so with
+  **Reconnect automatically** a device that is still down can bring up
+  several prompts. If the manager gives nothing, the session stays closed
+  until you reconnect it.
 - A device with SCP only logs in again for each transfer, so its manager
   may ask again when transfers are more than 30 seconds apart.
 

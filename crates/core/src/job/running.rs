@@ -4,7 +4,7 @@
 //! A started job is followed with [`RunningJobs::follow`]: its events go
 //! through the returned [`FollowedRun`] to its kept run, and it counts as
 //! running until that is dropped (its last event recorded). Closing the app
-//! calls [`RunningJobs::end_all`]: every running job is cancelled as Cancel
+//! calls [`RunningJobs::end_with_the_app`]: every running job is cancelled as Cancel
 //! does (a script's processes end, so do the tunnels it holds), and its kept
 //! run says why ([`APP_CLOSED`]), within a bounded wait. What a crash or a
 //! kill leaves is covered elsewhere: a script's processes end with this
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use super::results::{ResultsError, RunRecorder};
 use super::{JobCanceller, JobEvent};
+use crate::credentials::SecretLookups;
 
 /// Why a run was cancelled when the app was closed while it ran: kept as
 /// its [`super::results::StoredRun::cancel_reason`].
@@ -93,6 +94,17 @@ impl RunningJobs {
             }
             None => false,
         }
+    }
+
+    /// The app closes: [`Self::end_all`] for [`APP_CLOSED`], within
+    /// [`APP_CLOSE_WAIT`], and what `lookups` ask for and hold for sessions
+    /// goes (#177).
+    pub fn end_with_the_app(&self, lookups: &SecretLookups) -> usize {
+        // The jobs first: a host that waits for its manager is cancelled
+        // with its job, rather than told that the vault was locked.
+        let left = self.end_all(APP_CLOSED, APP_CLOSE_WAIT);
+        lookups.forget();
+        left
     }
 
     /// Cancels every running job as Cancel does, its kept run keeping
