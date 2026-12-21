@@ -1184,6 +1184,16 @@ fn a_local_shell_of_the_users_own_is_kept_listed_and_opened() {
     session.output_showing("own-shell");
     session.close();
 
+    // One whose program goes missing stays in the list and says why.
+    let problem = |name: &str| app.call("own_shell_problem", json!({ "name": name }));
+    assert_eq!(problem("My own"), Value::Null);
+    let mut kept = app.call("preferences_get", json!({}));
+    kept["ownShells"][0]["program"] = json!("no-such-program-210");
+    app.call("preferences_save", json!({ "preferences": kept }));
+    assert!(ids(&app).contains(&"own:My own".to_owned()));
+    let reason = problem("My own");
+    assert!(reason.as_str().unwrap().contains("PATH"), "{reason}");
+
     let left = app.call("own_shell_remove", json!({ "name": "My own" }));
     assert_eq!(left["ownShells"], json!([]));
     // A tab that still names it opens nothing in its place.

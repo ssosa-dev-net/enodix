@@ -341,8 +341,7 @@ fn the_users_own_shells_come_after_the_computers() {
         panic!("{listed:?}");
     };
     assert_eq!((mine.id.as_str(), mine.name.as_str()), ("own:Mine", "Mine"));
-    let runs = mine.own.as_ref().unwrap();
-    assert_eq!(runs.arguments, "-c \"echo hi\"");
-    assert_eq!(runs.problem, None);
-    assert!(gone.own.as_ref().unwrap().problem.is_some());
+    assert_eq!(mine.own.as_ref().unwrap().arguments, "-c \"echo hi\"");
+    // One that is not there is listed too, with its reason asked for apart.
+    assert_eq!(gone.own.as_ref().unwrap().program, "/no/such/shell");
 }

@@ -1172,10 +1172,11 @@ choose **Add your own…** and fill in:
 - **Name**: what the lists show. Left empty, the program's.
 
 For example, for a Python prompt of a virtual environment: program
-`C:\work\venv\Scripts\python.exe`, arguments `-i -c "import netaddr"`.
+`C:\work\venv\Scripts\python.exe`, arguments `-I -i -c "import netaddr"`. The
+`-I` matters: see the workspace folder below.
 
-**Save** refuses a program that does not exist or that you may not run, and
-says why. After that the shell is listed after the computer's own ones in the
+**Save** refuses a program that does not exist, that you may not run or, on
+Windows, that is no program (a `.ps1` or a `.txt`), and says why. After that the shell is listed after the computer's own ones in the
 **Local shell** preference (choose it there to make it the default), in quick
 connect and in the palette. **Edit** and **Remove** are beside it. If its
 program goes missing later, Preferences says so, and a tab that opens it closes
@@ -1183,10 +1184,20 @@ with the reason.
 
 - **Kept on this computer only**, in `preferences.yaml` (`own_shells`). A
   workspace cannot add one or say what one runs.
+- **It starts in the workspace folder**, like every local shell, and some
+  programs load files from the folder they start in by themselves, before you
+  type anything. If the workspace came from someone else, that is their code
+  running as you. Python is one: without `-I` (or `-P`, from Python 3.11 on) it
+  imports modules from that folder first, so a `netaddr.py` or a `readline.py`
+  there runs when the prompt opens. Check this for the program you add.
 - **Batch files** (`.bat`, `.cmd`) run through Windows' `cmd.exe`, which reads
   their arguments again. One of `" % & | < > ^ !` or `/?` in an argument is
-  therefore refused, and `,` `;` and `=` outside quotes still part `%1` from
-  `%2` in the batch file, as they always do.
+  therefore refused, and so is one of those characters in the file's path;
+  `,` `;` and `=` outside quotes still part `%1` from `%2` in the batch file, as
+  they always do. A command given by name alone, in the batch file or in a
+  Command Prompt it leaves open, is not looked up in the current folder
+  (`NoDefaultCurrentDirectoryInExePath` is set): write `.\tool.cmd` for one that
+  is there.
 - **A script** that Windows does not run by itself (`.ps1`, `.py`) goes in the
   arguments of the program that reads it: `pwsh`, with `-NoExit -File
   "C:\my scripts\lab.ps1"`.
@@ -1194,6 +1205,8 @@ with the reason.
   remove it, the tab says that the preferences no longer have it.
 - **An older version** of the app does not know these shells: it opens its first
   one instead, and forgets yours when it saves its preferences.
+- **An entry written by hand** in `preferences.yaml` that the app cannot read as
+  a shell is not listed. It stays in the file for you to put right.
 
 ## Files over the console line
 

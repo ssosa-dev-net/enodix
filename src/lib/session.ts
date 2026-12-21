@@ -88,13 +88,19 @@ export interface LocalShell {
   name: string;
   /** For one of the user's own (#210), what it runs; null for a shell the
    * computer has by itself. `arguments` is as they would be typed. */
-  own: { program: string; arguments: string; problem: string | null } | null;
+  own: { program: string; arguments: string } | null;
 }
 
 /** The shells this computer has; the first is what an unset preference
  * opens, the user's own come last. Shown from `localShells.svelte.ts`. */
 export function localShells(): Promise<LocalShell[]> {
   return invoke<LocalShell[]>("local_shell_list");
+}
+
+/** Why the user's own shell `name` cannot be opened now; null when it can.
+ * Slow for a program on a network that does not answer. */
+export function ownShellProblem(name: string): Promise<string | null> {
+  return invoke<string | null>("own_shell_problem", { name });
 }
 
 /** What a session connects to. */

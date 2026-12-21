@@ -9,11 +9,15 @@
 //! sentence ([`split_arguments`]); no shell ever splits it again.
 
 use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use portable_pty::CommandBuilder;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_norway::Value;
 
+use super::NOT_A_PROGRAM;
 use crate::session::system_ssh::is_program;
 
 /// What the id of an own shell starts with, before its name.
@@ -27,8 +31,52 @@ pub struct OwnShell {
     pub name: String,
     /// A full path, or a bare name looked up on the `PATH` when it opens.
     pub program: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "written_arguments")]
     pub args: Vec<String>,
+}
+
+/// An argument as a hand-written file may have it: `22` and `true` without
+/// quotes are what they say. A number with a decimal point is not taken: its
+/// text is lost by then (`1.10` would be passed on as `1.1`).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WrittenArgument {
+    Text(String),
+    Whole(i64),
+    Switch(bool),
+}
+
+fn written_arguments<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let args = Vec::<WrittenArgument>::deserialize(deserializer)?;
+    Ok(args
+        .into_iter()
+        .map(|arg| match arg {
+            WrittenArgument::Text(text) => text,
+            WrittenArgument::Whole(number) => number.to_string(),
+            WrittenArgument::Switch(on) => on.to_string(),
+        })
+        .collect())
+}
+
+/// The own shells in what the preferences file has under their key, and the
+/// entries that cannot be read as one, as they are. A slip in one costs only
+/// that one, but costs it whole: without an argument it would do something
+/// else.
+pub(crate) fn read_own_shells(written: Option<&Value>) -> (Vec<OwnShell>, Vec<Value>) {
+    let entries = match written {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Sequence(entries)) => entries.clone(),
+        Some(other) => vec![other.clone()],
+    };
+    let mut shells = Vec::new();
+    let mut unread = Vec::new();
+    for entry in entries {
+        match serde_norway::from_value::<OwnShell>(entry.clone()).map(OwnShell::normalized) {
+            Ok(shell) if !shell.program.is_empty() => shells.push(shell),
+            _ => unread.push(entry),
+        }
+    }
+    (shells, unread)
 }
 
 impl OwnShell {
@@ -184,12 +232,25 @@ fn is_run_as(extension: &str) -> bool {
         .any(|each| each.eq_ignore_ascii_case(extension))
 }
 
-/// What to start for `program` with `args`: a full path and the arguments it
-/// gets, or why it cannot be started. A bare name is looked up in the folders of the `PATH` and
-/// nowhere else: never in the current folder, where Windows would find it
-/// (and which may be a workspace). A relative path is refused for the same
-/// reason.
-pub(super) fn runnable(program: &str, args: &[String]) -> Result<(PathBuf, Vec<String>), String> {
+/// What is started for a program and its arguments.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Runnable {
+    /// A full path.
+    pub(super) program: PathBuf,
+    pub(super) args: Vec<String>,
+    /// Variables it needs on top of the session's.
+    pub(super) environment: Vec<(String, String)>,
+}
+
+/// The variable that holds a batch file's path, in quotes, for the line
+/// `cmd.exe` is given.
+const BATCH_VARIABLE: &str = "ENODIX_OWN_SHELL";
+
+/// What to start for `program` with `args`, or why it cannot be started. A
+/// bare name is looked up in the folders of the `PATH` and nowhere else:
+/// never in the current folder, where Windows would find it (and which may
+/// be a workspace). A relative path is refused for the same reason.
+pub(super) fn runnable(program: &str, args: &[String]) -> Result<Runnable, String> {
     // The `PATH` the program itself will get: on Windows portable-pty reads
     // it afresh from the registry, so it knows what was installed since the
     // app started. Then the app's own, which may hold more.
@@ -204,11 +265,7 @@ pub(super) fn runnable(program: &str, args: &[String]) -> Result<(PathBuf, Vec<S
 }
 
 /// [`runnable`] with `folders` for the `PATH`'s.
-fn runnable_in(
-    program: &str,
-    args: &[String],
-    folders: &[PathBuf],
-) -> Result<(PathBuf, Vec<String>), String> {
+fn runnable_in(program: &str, args: &[String], folders: &[PathBuf]) -> Result<Runnable, String> {
     let program = program.trim();
     if program.is_empty() {
         return Err("no program was given".into());
@@ -224,9 +281,7 @@ fn runnable_in(
             "{program} is not a full path: write the program's full path, or its name alone if it is in a folder of the PATH"
         ));
     } else {
-        find_named(program, folders).ok_or_else(|| {
-            format!("there is no program {program} in the folders of the PATH: write its full path")
-        })?
+        find_named(program, folders)?
     };
     match found.to_str() {
         Some(batch) if cfg!(windows) && is_batch(batch) => {
@@ -234,10 +289,28 @@ fn runnable_in(
             // Started by itself, `cmd.exe` would take the first and the last
             // quote of the line away, and so cut a path with a space; behind
             // `call` it leaves them. `/d`: no command of the registry's first.
-            let line = ["/d", "/c", "call", batch].map(String::from);
-            Ok((command_prompt(), [&line, args].concat()))
+            // The path comes from a variable to be in quotes always:
+            // portable-pty quotes only what holds a space, and `cmd.exe` cuts
+            // `C:\a(b)\p.cmd` at the parenthesis and would run `C:\a.cmd`.
+            let named = format!("%{BATCH_VARIABLE}%");
+            let line = ["/d", "/c", "call", &named].map(String::from);
+            Ok(Runnable {
+                program: command_prompt(),
+                args: [&line, args].concat(),
+                environment: vec![
+                    (BATCH_VARIABLE.into(), format!("\"{batch}\"")),
+                    // The tab starts in the workspace's folder, where
+                    // `cmd.exe` would look first for each command the batch
+                    // file names.
+                    ("NoDefaultCurrentDirectoryInExePath".into(), "1".into()),
+                ],
+            })
         }
-        _ => Ok((found, args.to_vec())),
+        _ => Ok(Runnable {
+            program: found,
+            args: args.to_vec(),
+            environment: Vec::new(),
+        }),
     }
 }
 
@@ -270,15 +343,17 @@ fn with_extensions(path: &Path) -> Vec<PathBuf> {
 /// The program at the full path `path`; on Windows its extension may be
 /// left out.
 fn find_at(path: &Path) -> Result<PathBuf, String> {
-    if is_program(path) {
+    if can_start(path) {
         return Ok(path.to_path_buf());
     }
-    if let Some(found) = with_extensions(path).into_iter().find(|it| is_program(it)) {
+    if let Some(found) = with_extensions(path).into_iter().find(|it| can_start(it)) {
         return Ok(found);
     }
     let shown = path.display();
     Err(if path.is_dir() {
         format!("{shown} is a folder, not a program")
+    } else if is_program(path) {
+        NOT_A_PROGRAM.into()
     } else if path.is_file() {
         format!("{shown} is not a program this user may run")
     } else {
@@ -288,12 +363,43 @@ fn find_at(path: &Path) -> Result<PathBuf, String> {
 
 /// The program `name` in the first of `folders` that has it, relative
 /// folders (which would be the current one's) left out.
-fn find_named(name: &str, folders: &[PathBuf]) -> Option<PathBuf> {
+fn find_named(name: &str, folders: &[PathBuf]) -> Result<PathBuf, String> {
     let folders = || folders.iter().filter(|folder| folder.is_absolute());
+    let mut no_program = false;
     folders()
         .flat_map(|folder| with_extensions(&folder.join(name)))
         .chain(folders().map(|folder| folder.join(name)))
-        .find(|candidate| is_program(candidate))
+        .filter(|candidate| is_program(candidate))
+        .find(|candidate| {
+            let starts = can_start(candidate);
+            no_program |= !starts;
+            starts
+        })
+        .ok_or_else(|| {
+            if no_program {
+                return NOT_A_PROGRAM.into();
+            }
+            format!("there is no program {name} in the folders of the PATH: write its full path")
+        })
+}
+
+/// Whether `path` is a file the system starts, as far as a look at it can
+/// tell. Windows has no execute bit, so there it is a batch file or one that
+/// begins as programs do (`MZ`), whatever its extension.
+fn can_start(path: &Path) -> bool {
+    is_program(path)
+        && (!cfg!(windows) || path.to_str().is_some_and(is_batch) || begins_as_program(path))
+}
+
+fn begins_as_program(path: &Path) -> bool {
+    let mut start = [0; 2];
+    match File::open(path).and_then(|mut file| file.read_exact(&mut start)) {
+        Ok(()) => &start == b"MZ",
+        // Too short to be one. Any other error leaves it to the start: an app
+        // of the Microsoft Store cannot be read, nor can a program this user
+        // may only run.
+        Err(error) => error.kind() != io::ErrorKind::UnexpectedEof,
+    }
 }
 
 /// Whether Windows takes `program` for a batch file.
@@ -319,9 +425,6 @@ fn batch_refusal(program: &str, args: &[String]) -> Option<String> {
     } else if args.iter().any(|arg| arg.contains("/?")) {
         // `call` would answer it with its own help.
         "/?".to_string()
-    } else if !program.contains(' ') && program.contains([',', ';', '=']) {
-        // They part words outside quotes, and only a space brings quotes.
-        ", ; or =".to_string()
     } else {
         return None;
     };
@@ -343,6 +446,7 @@ mod tests {
             .suffix(".exe")
             .tempfile_in(&here)
             .unwrap();
+        std::fs::write(file.path(), "MZ").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -358,8 +462,62 @@ mod tests {
         }
         assert_eq!(
             runnable_in(name, &[], std::slice::from_ref(&here)).unwrap(),
-            (here.join(name), Vec::new())
+            Runnable {
+                program: here.join(name),
+                args: Vec::new(),
+                environment: Vec::new(),
+            }
         );
+    }
+
+    /// Windows itself says of the file only that it is there.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_on_the_path_is_the_first_file_that_is_a_program() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let folders = ["one", "two"].map(|name| temp.path().join(name));
+        for folder in &folders {
+            std::fs::create_dir(folder).unwrap();
+        }
+        // As `npm` leaves them: a script for a Unix shell beside the batch
+        // file.
+        std::fs::write(folders[0].join("tool"), "#!/bin/sh\n").unwrap();
+        let refused = runnable_in("tool", &[], &folders).unwrap_err();
+        assert_eq!(refused, NOT_A_PROGRAM);
+        std::fs::write(folders[1].join("tool"), "MZ").unwrap();
+        let found = runnable_in("tool", &[], &folders).unwrap();
+        assert_eq!(found.program, folders[1].join("tool"));
+        std::fs::write(folders[1].join("tool.cmd"), "@exit\r\n").unwrap();
+        for program in ["tool", folders[1].join("tool.cmd").to_str().unwrap()] {
+            let found = runnable_in(program, &[], &folders).unwrap();
+            assert_eq!(found.program, command_prompt());
+        }
+        // Beside a script of the same name, by its full path.
+        std::fs::write(folders[0].join("tool.cmd"), "@exit\r\n").unwrap();
+        let full = folders[0].join("tool");
+        let found = runnable_in(full.to_str().unwrap(), &[], &[]).unwrap();
+        assert_eq!(found.program, command_prompt());
+    }
+
+    /// An app of the Microsoft Store (`python`, `winget`) can be started but
+    /// not read.
+    #[cfg(windows)]
+    #[test]
+    fn an_app_of_the_microsoft_store_is_a_program() {
+        let apps = std::env::var_os("LOCALAPPDATA")
+            .map(|folder| Path::new(&folder).join(r"Microsoft\WindowsApps"));
+        let app = apps
+            .and_then(|folder| std::fs::read_dir(folder).ok())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|it| it == "exe"));
+        let Some(app) = app else {
+            eprintln!("skipped: this user has no app of the Microsoft Store");
+            return;
+        };
+        assert_eq!(find_at(&app), Ok(app));
     }
 
     #[test]
@@ -381,6 +539,7 @@ mod tests {
             assert!(refused(r"C:\x\a.cmd", &[bad]), "{bad}");
         }
         assert!(refused(r"C:\a&b\a.cmd", &[]));
-        assert!(refused(r"C:\a,b\a.cmd", &[]));
+        // The path is always in quotes.
+        assert!(!refused(r"C:\a,b;c=(d)\a.cmd", &[]));
     }
 }

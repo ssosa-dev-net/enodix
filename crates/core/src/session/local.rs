@@ -30,8 +30,8 @@ use super::{CloseReason, Command, Link, OpenError, SessionState, TerminalSize, T
 mod git_bash;
 mod own;
 
-pub(crate) use own::own_name;
 pub use own::{join_arguments, split_arguments, OwnShell};
+pub(crate) use own::{own_name, read_own_shells};
 
 /// How much is read from the pty at a time.
 const READ_SIZE: usize = 4096;
@@ -128,8 +128,6 @@ pub struct OwnShellRuns {
     pub program: String,
     /// The arguments as the user would type them ([`join_arguments`]).
     pub arguments: String,
-    /// Why it cannot be opened now ([`OwnShell::problem`]), if it cannot.
-    pub problem: Option<String>,
 }
 
 impl LocalShell {
@@ -143,15 +141,13 @@ impl LocalShell {
         }
     }
 
-    /// One of the user's own; `problem` is what the list says of it.
-    fn own(shell: &OwnShell, problem: Option<String>) -> Self {
+    fn own(shell: &OwnShell) -> Self {
         Self {
             id: shell.id(),
             name: shell.name.clone(),
             own: Some(OwnShellRuns {
                 program: shell.program.clone(),
                 arguments: shell.arguments(),
-                problem,
             }),
             program: shell.program.clone(),
             args: shell.args.clone(),
@@ -178,13 +174,12 @@ impl LocalShell {
 /// PowerShell), cmd, Git Bash if Git for Windows is installed and each
 /// installed WSL distribution; elsewhere the user's login shell (`$SHELL`)
 /// and the others `/etc/shells` lists. The user's own (`own`, from the
-/// preferences) come after them, so the first stays the computer's.
+/// preferences) come after them, so the first stays the computer's. They are
+/// not looked for: one on a network that does not answer would keep the whole
+/// list waiting ([`OwnShell::problem`] is asked for each on its own).
 pub fn local_shells(own: &[OwnShell]) -> Vec<LocalShell> {
     let mut shells = computer_shells();
-    shells.extend(
-        own.iter()
-            .map(|shell| LocalShell::own(shell, shell.problem())),
-    );
+    shells.extend(own.iter().map(LocalShell::own));
     shells
 }
 
@@ -216,7 +211,7 @@ pub fn local_shell_for(chosen: Option<&str>, own: &[OwnShell]) -> Result<LocalSh
         return own
             .iter()
             .find(|shell| shell.is_named(name))
-            .map(|shell| LocalShell::own(shell, None))
+            .map(LocalShell::own)
             .ok_or_else(|| format!("the preferences no longer have a local shell named {name}"));
     }
     computer_shell_for(chosen).ok_or_else(|| "this computer has no shell to open".into())
@@ -474,19 +469,20 @@ pub(super) async fn run_shell(target: LocalTarget, link: &mut Link) -> CloseReas
     let program = target.program.trim().to_string();
     let looked_for = target.clone();
     let found = tokio::task::spawn_blocking(move || {
-        let (program, args) = own::runnable(&looked_for.program, &looked_for.args)?;
-        match program.into_os_string().into_string() {
-            Ok(program) => Ok((program, args)),
+        let found = own::runnable(&looked_for.program, &looked_for.args)?;
+        match found.program.into_os_string().into_string() {
+            Ok(program) => Ok((program, found.args, found.environment)),
             Err(_) => Err("its path is not valid Unicode".to_string()),
         }
     })
     .await
     .unwrap_or_else(|error| Err(error.to_string()));
     match found {
-        Ok((program, args)) => {
+        Ok((program, args, environment)) => {
             let target = LocalTarget {
                 program,
                 args,
+                environment: [target.environment, environment].concat(),
                 ..target
             };
             run(target, link).await
@@ -693,6 +689,9 @@ fn pty_size(size: TerminalSize) -> PtySize {
     }
 }
 
+/// What is said of a file that is there but that the system does not start.
+const NOT_A_PROGRAM: &str = "it is not a program this computer can run; to run a script, name the program that reads it and give the script as an argument";
+
 /// Why a program could not be started, in words for the usual causes.
 fn open_failure(error: &io::Error) -> String {
     let text = error.to_string();
@@ -702,7 +701,7 @@ fn open_failure(error: &io::Error) -> String {
         .map_or(text.as_str(), |(_, reason)| reason);
     let is = |code: u32| reason.ends_with(&format!("(os error {code})"));
     if cfg!(windows) && (is(193) || is(216)) || cfg!(unix) && is(8) {
-        return "it is not a program this computer can run; to run a script, name the program that reads it and give the script as an argument".into();
+        return NOT_A_PROGRAM.into();
     }
     if cfg!(windows) && is(740) {
         return "it must run as administrator, which a tab cannot do unless the app does".into();

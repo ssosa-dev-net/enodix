@@ -74,12 +74,12 @@ pub use forward::{
 };
 use input::{Input, InputQueue};
 pub use input::{INPUT_ROOM, MAX_INPUT_QUEUED};
-pub(crate) use local::own_name;
 pub use local::{
     join_arguments, local_environment, local_shell_for, local_shells, local_start_folder,
     pick_local_shell, split_arguments, LocalShell, LocalTarget, OwnShell, OwnShellRuns,
     CLI_VARIABLE, WORKSPACE_VARIABLE,
 };
+pub(crate) use local::{own_name, read_own_shells};
 pub use login_answer::{
     LoginAnswered, LoginAnswers, LoginPatterns, DEFAULT_PASSWORD_PROMPT, DEFAULT_PROMPT,
     DEFAULT_USERNAME_PROMPT, MAX_OUTPUT as LOGIN_ANSWER_MAX_OUTPUT,

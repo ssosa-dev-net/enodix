@@ -3913,11 +3913,16 @@ async fn session_open(
         }
         ConnectTarget::Local { shell: which } => {
             // Never lists WSL: opening a shell starts no `wsl.exe` of its own.
-            let picked = {
+            // It looks at the disk, so not while the preferences are held:
+            // the window's own thread waits for them.
+            let (default, own) = {
                 let preferences = preferred.lock();
-                let chosen = which.unwrap_or_else(|| preferences.local_shell.clone());
-                local_shell_for(Some(&chosen), &preferences.own_shells)?
+                (
+                    preferences.local_shell.clone(),
+                    preferences.own_shells.clone(),
+                )
             };
+            let picked = local_shell_for(Some(&which.unwrap_or(default)), &own)?;
             let (folder, environment) = local_start(&shell, &python);
             let target = SessionTarget::Local(picked.target(folder, environment));
             // Not logged: it shows the user's own computer, not a device.
@@ -5978,6 +5983,23 @@ async fn local_shell_list(
         .map_err(|error| error.to_string())
 }
 
+/// Why the user's own local shell `name` (#210) cannot be opened now, if it
+/// cannot. Asked for each on its own: one on a network that does not answer
+/// holds up neither the list nor the others.
+#[tauri::command]
+async fn own_shell_problem(
+    preferred: State<'_, UserPreferences>,
+    name: String,
+) -> Result<Option<String>, String> {
+    let own = preferred.lock().own_shells.clone();
+    let Some(shell) = own.into_iter().find(|shell| shell.is_named(&name)) else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || shell.problem())
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// Keeps a local shell of the user's own (#210) as typed, in the place of
 /// the one named `replacing` if given. One that could not be opened is
 /// refused with the reason.
@@ -7441,6 +7463,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             sftp::sftp_stop,
             serial_ports,
             local_shell_list,
+            own_shell_problem,
             own_shell_save,
             own_shell_remove,
             session_reconnect,

@@ -4,6 +4,7 @@
   // reads what is typed and refuses what could not be opened.
   import { refreshShells, shellList } from "./localShells.svelte";
   import { removeOwnShell, saveOwnShell } from "./preferences.svelte";
+  import { ownShellProblem } from "./session";
   import { visible } from "./visible";
 
   const own = $derived(
@@ -11,6 +12,22 @@
       shell.own ? [{ id: shell.id, name: shell.name, ...shell.own }] : [],
     ),
   );
+
+  /** Why each cannot be opened, by id. Each says so when it has looked, so
+   * that one on a network that does not answer holds nothing up. */
+  let problems = $state<Record<string, string | null>>({});
+  let latest = 0;
+  $effect(() => {
+    const mine = ++latest;
+    for (const { id, name } of own) {
+      ownShellProblem(name).then(
+        (problem) => {
+          if (mine === latest) problems[id] = problem;
+        },
+        () => {},
+      );
+    }
+  });
 
   /** What the form holds; null while it is closed. `replacing` is the name
    * of the shell it edits, null for a new one. */
@@ -72,9 +89,9 @@
         data-own-shell-remove
         onclick={() => void remove(shell.name)}>Remove</button
       >
-      {#if shell.problem}
+      {#if problems[shell.id]}
         <p class="problem" role="status" data-own-shell-problem>
-          Cannot be opened: {visible(shell.problem)}.
+          Cannot be opened: {visible(problems[shell.id] ?? "")}.
         </p>
       {/if}
     </div>

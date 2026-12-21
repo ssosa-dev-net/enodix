@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
 use crate::keymap::{self, KeyAction, ResolvedKey};
-use crate::session::{own_name, OwnShell};
+use crate::session::{own_name, read_own_shells, OwnShell};
 
 /// The preferences file's name inside the data folder.
 const FILE_NAME: &str = "preferences.yaml";
@@ -428,10 +428,7 @@ impl Preferences {
     /// Reads the preferences kept in `data_folder`. A missing or unreadable
     /// file gives the defaults; a bad value gives that value's default.
     pub fn load(data_folder: &Path) -> Self {
-        let mapping = fs::read_to_string(data_folder.join(FILE_NAME))
-            .ok()
-            .and_then(|text| serde_norway::from_str::<Mapping>(&text).ok())
-            .unwrap_or_default();
+        let mapping = read_file(data_folder);
         let defaults = Self::default();
         Self {
             theme: read(&mapping, "theme").unwrap_or(defaults.theme),
@@ -465,13 +462,7 @@ impl Preferences {
             button_bar_hidden: read(&mapping, "button_bar_hidden")
                 .unwrap_or(defaults.button_bar_hidden),
             local_shell: read(&mapping, "local_shell").unwrap_or(defaults.local_shell),
-            // One by one: a slip in one costs only that one, but costs it
-            // whole (without an argument it would do something else).
-            own_shells: read::<Vec<Value>>(&mapping, "own_shells")
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|shell| serde_norway::from_value(shell).ok())
-                .collect(),
+            own_shells: read_own_shells(mapping.get("own_shells")).0,
             config_git_repository: read(&mapping, "config_git_repository")
                 .unwrap_or(defaults.config_git_repository),
             log_folder: read(&mapping, "log_folder").unwrap_or(defaults.log_folder),
@@ -500,6 +491,8 @@ impl Preferences {
 
     /// Writes the preferences (normalised) to `data_folder`, creating the
     /// folder if needed. The file is replaced whole, never left half written.
+    /// An own shell in it that cannot be read (a slip made by hand) is not
+    /// among these preferences, so it is carried over as it is.
     pub fn save(&self, data_folder: &Path) -> io::Result<()> {
         let preferences = self.clone().normalized();
         let mut mapping = Mapping::new();
@@ -546,11 +539,13 @@ impl Preferences {
         put("left_panel_hidden", preferences.left_panel_hidden.into());
         put("button_bar_hidden", preferences.button_bar_hidden.into());
         put("local_shell", Value::String(preferences.local_shell));
-        if !preferences.own_shells.is_empty() {
-            put(
-                "own_shells",
-                serde_norway::to_value(preferences.own_shells).map_err(io::Error::other)?,
-            );
+        let mut own_shells = Vec::new();
+        for shell in preferences.own_shells {
+            own_shells.push(serde_norway::to_value(shell).map_err(io::Error::other)?);
+        }
+        own_shells.extend(read_own_shells(read_file(data_folder).get("own_shells")).1);
+        if !own_shells.is_empty() {
+            put("own_shells", Value::Sequence(own_shells));
         }
         put(
             "config_git_repository",
@@ -841,6 +836,15 @@ fn normalized_color(color: &str) -> Option<String> {
         )),
         _ => None,
     }
+}
+
+/// The preferences file in `data_folder`; empty if it is missing or cannot be
+/// read.
+fn read_file(data_folder: &Path) -> Mapping {
+    fs::read_to_string(data_folder.join(FILE_NAME))
+        .ok()
+        .and_then(|text| serde_norway::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 /// The value under `key`, if present and of the right kind.

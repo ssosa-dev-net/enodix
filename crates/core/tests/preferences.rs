@@ -588,6 +588,74 @@ fn own_shells_leave_the_rest_of_the_file_as_older_versions_read_it() {
     );
 }
 
+/// What `own_shells` holds in the file, as it is written.
+fn own_shells_in_file(data: &TempDir) -> Vec<serde_norway::Value> {
+    let text = fs::read_to_string(data.path().join("preferences.yaml")).unwrap();
+    let file: serde_norway::Value = serde_norway::from_str(&text).unwrap();
+    file["own_shells"]
+        .as_sequence()
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+fn plain_numbers_and_switches_among_the_arguments_are_their_text() {
+    let data = TempDir::new().unwrap();
+    fs::write(
+        data.path().join("preferences.yaml"),
+        "local_shell: own:Lab
+own_shells:
+  - {name: Lab, program: ssh, args: [-p, 22, -1, true, no]}
+",
+    )
+    .unwrap();
+
+    let loaded = Preferences::load(data.path());
+
+    let args = ["-p", "22", "-1", "true", "no"];
+    assert_eq!(loaded.own_shells, [own_shell("Lab", "ssh", &args)]);
+    assert_eq!(loaded.local_shell, "own:Lab");
+}
+
+#[test]
+fn an_own_shell_that_cannot_be_read_stays_in_the_file() {
+    let data = TempDir::new().unwrap();
+    let file = data.path().join("preferences.yaml");
+    fs::write(
+        &file,
+        "own_shells:
+  - {name: Slip, program: two, args: [--rate, 1.10], note: mine}
+  - {name: One, program: one}
+  - just text
+",
+    )
+    .unwrap();
+    let written = own_shells_in_file(&data);
+
+    let mut loaded = Preferences::load(data.path());
+    assert_eq!(loaded.own_shells, [own_shell("One", "one", &[])]);
+    loaded.font_size = 18;
+    loaded.save(data.path()).unwrap();
+    loaded.remove_own_shell("One");
+    loaded.save(data.path()).unwrap();
+    // Twice: each is there once.
+    loaded.save(data.path()).unwrap();
+
+    assert_eq!(
+        own_shells_in_file(&data),
+        [written[0].clone(), written[2].clone()]
+    );
+    assert_eq!(Preferences::load(data.path()).font_size, 18);
+
+    // Put right by hand, it is a shell like any other.
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text.replace("1.1", "'1.10'")).unwrap();
+    assert_eq!(
+        Preferences::load(data.path()).own_shells,
+        [own_shell("Slip", "two", &["--rate", "1.10"])]
+    );
+}
+
 #[test]
 fn a_slip_in_one_own_shell_costs_only_that_one() {
     let data = TempDir::new().unwrap();
@@ -597,7 +665,7 @@ fn a_slip_in_one_own_shell_costs_only_that_one() {
 local_shell: own:Gone
 own_shells:
   - {name: One, program: one}
-  - {name: Bad argument, program: two, args: [-p, 22]}
+  - {name: Bad argument, program: two, args: [-p, [22]]}
   - {name: No program}
   - just text
   - {name: ' one ', program: ' \"C:\\Some where\\three.exe\" ', args: [x]}

@@ -15,12 +15,13 @@ interface Own {
   name: string;
   program: string;
   arguments: string;
-  problem: string | null;
 }
 
 let shell: FakeShell;
 let kept: Own[];
 let localShell: string;
+/** What is said of a shell when it is asked for. */
+let problem: (name: string) => string | null | Promise<string | null>;
 const components: ReturnType<typeof mount>[] = [];
 const onlocal = vi.fn();
 
@@ -39,6 +40,7 @@ beforeEach(async () => {
   shell = fakeShell();
   kept = [];
   localShell = "";
+  problem = () => null;
   shellList.shells = null;
   onlocal.mockClear();
   shell.answer("local_shell_list", () => [
@@ -46,13 +48,13 @@ beforeEach(async () => {
     { id: "git-bash", name: "Git Bash", own: null },
     ...kept.map(({ name, ...own }) => ({ id: `own:${name}`, name, own })),
   ]);
+  shell.answer("own_shell_problem", (args) => problem(String(args.name)));
   shell.answer("own_shell_save", (args) => {
     if (args.program === "nowhere") throw "there is no program nowhere";
     const own = {
       name: String(args.name || args.program),
       program: String(args.program),
       arguments: String(args.arguments),
-      problem: null,
     };
     const at = kept.findIndex((each) => each.name === args.replacing);
     if (at < 0) kept.push(own);
@@ -205,13 +207,20 @@ test("a renamed or removed one takes the default and quick connect along", async
   expect(options("local-shell")).not.toContain("Two");
 });
 
-test("one that can no longer be opened says why", async () => {
+test("one that can no longer be opened says why, one still looked for holds nothing up", async () => {
   kept = [
-    { name: "Gone", program: "D:\\x.exe", arguments: "", problem: "no file" },
+    { name: "Far", program: "\\\\server\\x.exe", arguments: "" },
+    { name: "Gone", program: "D:\\x.exe", arguments: "" },
   ];
+  problem = (name) =>
+    name === "Far" ? new Promise(() => {}) : name === "Gone" ? "no file" : null;
   click("[data-own-shell-add]");
   await save("nu", "", "");
   expect(
     find("[data-own-shell=Gone] [data-own-shell-problem]")!.textContent,
   ).toContain("no file");
+  // Its row and its buttons are there meanwhile.
+  expect(find("[data-own-shell=Far] [data-own-shell-remove]")).not.toBeNull();
+  expect(find("[data-own-shell=Far] [data-own-shell-problem]")).toBeNull();
+  expect(find("[data-own-shell=nu] [data-own-shell-problem]")).toBeNull();
 });

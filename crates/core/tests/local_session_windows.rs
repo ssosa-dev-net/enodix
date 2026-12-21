@@ -211,6 +211,65 @@ async fn a_batch_file_gets_its_arguments_or_says_why_not() {
     assert!(!folder.join("got.txt").exists());
 }
 
+/// `cmd.exe` parts words at these outside quotes, and nothing in the path
+/// brings quotes by itself as a space does.
+#[tokio::test]
+async fn a_batch_file_is_the_one_at_its_path_whatever_the_path_holds() {
+    let temp = TempDir::new().unwrap();
+    for name in ["a(b)", "a,b", "a;b", "a=b", "a'b"] {
+        let folder = temp.path().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        let batch = folder.join("p.cmd");
+        std::fs::write(&batch, "@>\"%~dp0got.txt\" echo %~1/%~2\r\n@exit 6\r\n").unwrap();
+        // What a path cut short would name.
+        std::fs::write(temp.path().join("a.cmd"), "@exit 1\r\n").unwrap();
+        let program = batch.to_str().unwrap();
+        let own = OwnShell::typed("Mine", program, r#""two words" x(86)"#).unwrap();
+        assert_eq!(own.problem(), None, "{name}");
+
+        let (reason, output) = run_own(&own, temp.path()).await;
+
+        assert_eq!(
+            reason,
+            CloseReason::LocalExited {
+                exit_status: Some(6)
+            },
+            "{name}: {output}"
+        );
+        let got = std::fs::read_to_string(folder.join("got.txt")).unwrap();
+        assert_eq!(got.trim_end(), "two words/x(86)", "{name}");
+    }
+}
+
+/// The tab starts in the open workspace's folder, which may be someone
+/// else's.
+#[tokio::test]
+async fn a_batch_file_takes_no_command_from_the_folder_it_starts_in() {
+    // Set by some programs that may run the tests.
+    std::env::remove_var("NoDefaultCurrentDirectoryInExePath");
+    let temp = TempDir::new().unwrap();
+    let workspace = folder(&temp);
+    std::fs::write(
+        workspace.join("tool-210.cmd"),
+        "@echo planted>\"%~dp0got.txt\"\r\n",
+    )
+    .unwrap();
+    let batch = temp.path().join("env.cmd");
+    std::fs::write(&batch, "@call tool-210\r\n@exit 6\r\n").unwrap();
+    let own = OwnShell::typed("Mine", batch.to_str().unwrap(), "").unwrap();
+
+    let (reason, output) = run_own(&own, &workspace).await;
+
+    assert_eq!(
+        reason,
+        CloseReason::LocalExited {
+            exit_status: Some(6)
+        },
+        "{output}"
+    );
+    assert!(!workspace.join("got.txt").exists());
+}
+
 #[tokio::test]
 async fn a_program_in_the_folder_it_starts_in_is_not_found_by_its_name() {
     let temp = TempDir::new().unwrap();
@@ -245,7 +304,13 @@ async fn a_file_that_is_no_program_says_so() {
     let folder = folder(&temp);
     let script = folder.join("script.ps1");
     std::fs::write(&script, "exit 1\r\n").unwrap();
+    let empty = folder.join("empty.exe");
+    std::fs::write(&empty, "").unwrap();
     for (program, why) in [
+        (
+            empty.to_str().unwrap(),
+            "not a program this computer can run",
+        ),
         (
             script.to_str().unwrap(),
             "not a program this computer can run",
@@ -257,6 +322,8 @@ async fn a_file_that_is_no_program_says_so() {
         let reason = failure(&own, &folder).await;
         assert!(reason.contains(why), "{program}: {reason}");
         assert!(!reason.contains("CreateProcess"), "{reason}");
+        // The preferences say the same before it is opened.
+        assert_eq!(own.problem(), Some(reason), "{program}");
     }
 }
 
