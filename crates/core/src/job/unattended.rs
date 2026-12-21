@@ -31,7 +31,7 @@ use std::collections::HashSet;
 use std::future::Future;
 
 use crate::configs::GitOutcome;
-use crate::credentials::Profiles;
+use crate::credentials::{Profiles, SecretReference};
 use crate::guard;
 use crate::inventory::{self, ExportError, Limit};
 use crate::session::{JumpHost, Keepalive, Proxy, SessionManager, SshAgent, SshAuth, SshTarget};
@@ -350,8 +350,7 @@ impl JobPlan {
             field(username.unwrap_or("\0none"));
             if let Some(super::EnableSecret::Managed(managed)) = &host.work.enable_secret {
                 field("\0managed enable secret");
-                field(managed.reference().manager().program());
-                field(&managed.reference().to_string());
+                field(&reference_text(managed.reference()));
             }
             for place in &host.work.keys {
                 field("\0place");
@@ -461,8 +460,7 @@ fn console_fields(console: &Console, field: &mut impl FnMut(&str)) {
             field(&answers.username);
             for managed in answers.managed() {
                 field("\0managed");
-                field(managed.reference().manager().program());
-                field(&managed.reference().to_string());
+                field(&reference_text(managed.reference()));
             }
             let patterns = &answers.patterns;
             field(&patterns.username);
@@ -490,8 +488,14 @@ fn jump_host_fields(jump_hosts: &[JumpHost], field: &mut impl FnMut(&str)) {
     field("\0jumps end");
 }
 
+/// All of where a secret is, the account included: another one gives
+/// another login (#177).
+fn reference_text(reference: &SecretReference) -> String {
+    serde_json::to_string(reference).expect("a reference is plain text")
+}
+
 /// The kind of login and what it names (a key file, an agent, a key in
-/// it), never a password or passphrase.
+/// it, a reference), never a password or passphrase.
 fn auth_fields(auth: &SshAuth, field: &mut impl FnMut(&str)) {
     let agent_text = |agent: &SshAgent| match agent {
         SshAgent::System => "system".to_string(),
@@ -520,8 +524,7 @@ fn auth_fields(auth: &SshAuth, field: &mut impl FnMut(&str)) {
             if let Some(key_file) = &managed.key_file {
                 field(&key_file.to_string_lossy());
             }
-            field(managed.secret.reference().manager().program());
-            field(&managed.secret.reference().to_string());
+            field(&reference_text(managed.secret.reference()));
         }
     }
 }

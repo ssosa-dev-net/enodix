@@ -536,8 +536,19 @@ fn meaning(reference: &SecretReference, error: &[u8]) -> Option<FailureReason> {
                 nothing
             } else if says(&["password store is empty"]) {
                 Some(FailureReason::NotSignedIn)
-            } else if says(&["decryption failed", "no secret key", "no pinentry"]) {
+            // gpg ends each of these with "decryption failed: No secret
+            // key", so that line alone says nothing of why.
+            } else if says(&["operation cancelled", "operation fully cancelled"]) {
+                Some(FailureReason::Declined)
+            } else if says(&[
+                "no pinentry",
+                "no agent running",
+                "inappropriate ioctl for device",
+                "decryption failed: timeout",
+            ]) {
                 Some(FailureReason::Locked)
+            } else if says(&["decryption failed", "no secret key"]) {
+                Some(FailureReason::NotDecrypted { reference: at() })
             } else {
                 None
             }

@@ -646,6 +646,24 @@ impl ManagedAuth {
             },
         })
     }
+
+    /// The login with `resolved` failed for `error`: a secret that did not
+    /// log in, or did not open the key, is not held for the next one.
+    fn failed(&self, resolved: &SshAuth, error: &OpenError) {
+        match (resolved, error) {
+            (SshAuth::Password(tried), OpenError::AuthenticationFailed) => {
+                self.secret.refused_by_device(tried);
+            }
+            (
+                SshAuth::PrivateKey {
+                    passphrase: Some(tried),
+                    ..
+                },
+                OpenError::PrivateKey { .. },
+            ) => self.secret.refused_by_device(tried),
+            _ => {}
+        }
+    }
 }
 
 /// The credential profile a login's private key comes from (#121), and the

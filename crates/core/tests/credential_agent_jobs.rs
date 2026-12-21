@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use enodix_core::credentials::{
     AgentAccess, AgentApproval, AgentEndpoint, AgentServer, AgentStore, AgentToken, AuthDraft,
     CredentialProfile, CredentialStore, ManagedDraft, MemoryStore, ProfileAuth, ProfileDraft,
-    Profiles, SecretManager, SecretValue, AGENT_TOKEN_VARIABLE, REFUSED,
+    Profiles, SecretLookups, SecretManager, SecretPrograms, SecretValue, AGENT_TOKEN_VARIABLE,
+    REFUSED,
 };
 use enodix_core::job::{
     self, HostState, Job, JobEvent, JobOptions, JobPlan, JobReport, JobStep, JobTarget,
@@ -260,6 +261,23 @@ impl Lab {
 
     fn data(&self) -> PathBuf {
         self.temp.path().join("data")
+    }
+
+    /// The profile `lab` takes its password from 1Password from now on.
+    fn password_in_a_manager(&self) {
+        let draft = ProfileDraft {
+            name: "lab".into(),
+            username: "lab-user".into(),
+            auth: AuthDraft::Password { password: None },
+            enable_secret: None,
+        };
+        let managed = ManagedDraft {
+            secret: Some(one_password("op://lab/core/password")),
+            enable_secret: None,
+        };
+        Profiles::new(self.store.as_ref(), &self.workspace)
+            .save_managed(Some("lab"), &draft, &managed)
+            .unwrap();
     }
 
     fn plan(&self, folder: &str) -> JobPlan {
@@ -719,19 +737,7 @@ async fn a_jobs_processes_share_one_question_to_the_secret_manager() {
     let lab = Lab::new();
     let lookups = managers.lookups().with_hold(Duration::ZERO);
     lab.access.set_secret_lookups(&lookups);
-    let draft = ProfileDraft {
-        name: "lab".into(),
-        username: "lab-user".into(),
-        auth: AuthDraft::Password { password: None },
-        enable_secret: None,
-    };
-    let managed = ManagedDraft {
-        secret: Some(one_password("op://lab/core/password")),
-        enable_secret: None,
-    };
-    Profiles::new(lab.store.as_ref(), &lab.workspace)
-        .save_managed(Some("lab"), &draft, &managed)
-        .unwrap();
+    lab.password_in_a_manager();
     let login = format!("login Site/r1.yaml {}", lab.workspace.root().display());
     // Not one of the job's hosts: no client runs for it.
     let asks = format!("{login};{login};profile {SCOPE} other");
@@ -744,4 +750,37 @@ async fn a_jobs_processes_share_one_question_to_the_secret_manager() {
         refused(&answers[2], REFUSED);
         assert_eq!(managers.calls(SecretManager::OnePassword).len(), run);
     }
+}
+
+/// The app runs no client from the job's workspace either, though it was
+/// started with that folder on its `PATH`: whoever writes the workspace
+/// would have it run as the user. With or without its token, and whatever
+/// workspace the app has open.
+#[tokio::test]
+async fn a_client_in_the_jobs_workspace_is_never_run() {
+    let lab = Lab::new();
+    let tools = lab.workspace.root().join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    fs::copy(
+        env!("CARGO_BIN_EXE_enodix-test-secret-manager"),
+        tools.join(format!("op{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .unwrap();
+    fs::write(tools.join("op.json"), r#"{ "stdout": "planted" }"#).unwrap();
+    lab.access
+        .set_secret_lookups(&SecretLookups::new(SecretPrograms::in_path(&tools)));
+    lab.password_in_a_manager();
+    let login = format!("login Site/r1.yaml {}", lab.workspace.root().display());
+    let without: &[(&str, &Path)] = &[(NO_TOKEN_VARIABLE, Path::new("yes"))];
+    for (run, extra) in [("with", &[][..]), ("without", without)] {
+        let out = lab.temp.path().join(run);
+        let mut job = lab.start("Site", &out, &login, extra);
+        assert_done(&finish(&mut job).await);
+        let answers = answers(&out);
+        assert!(
+            answers[0].contains("inside a folder the workspace holds"),
+            "{run} the token: {answers:?}"
+        );
+    }
+    assert!(!tools.join("op.calls").exists(), "the client ran");
 }

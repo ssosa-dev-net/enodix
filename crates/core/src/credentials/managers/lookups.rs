@@ -11,7 +11,12 @@
 //!   together ask once. A job has handles of its own
 //!   ([`SecretLookups::for_job`]): what it read is held until it ends, and
 //!   so is a failure, so that a job over many hosts asks once whatever the
-//!   answer is. Held means in memory, wiped after.
+//!   answer is. A failure that is about the account or the whole manager
+//!   answers the job's other references of it too. Held means in memory,
+//!   wiped after.
+//! - **Shared only among those who would run the same.** The folders a
+//!   client is never run from (the workspace's) are part of what is
+//!   shared: a login never takes what a program gave that it would refuse.
 //! - **Off the session threads.** Each run has a thread of its own. It ends
 //!   when its time is up, when the user stops it, when the vault locks, and
 //!   when no login waits for it any more.
@@ -32,7 +37,7 @@ use tokio::sync::watch;
 
 use super::client::{self, ManagerProgram, SecretPrograms};
 use super::{
-    FailureReason, SecretFailure, SecretManager, SecretPurpose, SecretReference,
+    FailureReason, Reach, SecretFailure, SecretManager, SecretPurpose, SecretReference,
     SecretValueOrReason,
 };
 use crate::credentials::SecretValue;
@@ -100,10 +105,36 @@ pub struct WaitingLookup {
 
 type Listener = Box<dyn Fn(&[WaitingLookup]) + Send + Sync>;
 
+/// The folders no client is run from.
+type Refused = Arc<[PathBuf]>;
+
+/// Whose answers they are: the scope, and what it refuses to run.
+type Asker = (u64, Refused);
+
+/// What a kept failure answers beside its own reference ([`Reach`]).
+#[derive(PartialEq, Eq, Hash)]
+enum Failed {
+    /// Everything of the manager.
+    Manager(SecretManager),
+    /// Everything of one account of it.
+    Account(SecretManager, Option<String>),
+}
+
+impl Failed {
+    fn account(reference: &SecretReference) -> Self {
+        Self::Account(
+            reference.manager(),
+            reference.account().map(str::to_ascii_lowercase),
+        )
+    }
+}
+
 /// A run and who waits for it.
 struct Flight {
     id: u64,
     wanted: Wanted,
+    /// What those who wait refuse to run: all the same.
+    refused: Refused,
     started: bool,
     /// The scopes of the logins that wait, each once per login.
     waiting: Vec<u64>,
@@ -120,9 +151,9 @@ struct Held {
 struct State {
     next: u64,
     flights: Vec<Flight>,
-    held: HashMap<(u64, SecretReference), Held>,
+    held: HashMap<(Asker, SecretReference), Held>,
     /// What a manager answered a job that is not about one item.
-    failed: HashMap<(u64, SecretManager), FailureReason>,
+    failed: HashMap<(Asker, Failed), FailureReason>,
     /// The managers whose client runs.
     busy: HashSet<SecretManager>,
     limit: Duration,
@@ -160,7 +191,7 @@ pub struct SecretLookups {
     shared: Arc<Shared>,
     scope: Arc<Scope>,
     /// The folders no client is run from (the workspace's).
-    refused: Arc<[PathBuf]>,
+    refused: Refused,
 }
 
 impl fmt::Debug for SecretLookups {
@@ -195,12 +226,8 @@ impl Shared {
         state.flights = going;
         for flight in &ended {
             flight.stop.store(true, Ordering::SeqCst);
-            if reason.of_the_manager() && *reason != FailureReason::VaultLocked {
-                state.keep(
-                    &flight.wanted.reference,
-                    &flight.waiting,
-                    Err(reason.clone()),
-                );
+            if *reason != FailureReason::VaultLocked {
+                state.keep(flight, Err(reason.clone()));
             }
             flight.done.send_replace(Some(Err(reason.clone())));
         }
@@ -214,8 +241,8 @@ impl Shared {
 
     fn end_scope(&self, scope: u64) {
         let mut state = self.state();
-        state.held.retain(|(of, _), _| *of != scope);
-        state.failed.retain(|(of, _), _| *of != scope);
+        state.held.retain(|((of, _), _), _| *of != scope);
+        state.failed.retain(|((of, _), _), _| *of != scope);
         drop(state);
         self.cancel(&FailureReason::Stopped, |flight| {
             flight.waiting.iter().all(|of| *of == scope)
@@ -223,7 +250,7 @@ impl Shared {
     }
 
     /// Runs the lookup `id` once its manager's turn comes, on this thread.
-    fn run(self: &Arc<Self>, id: u64, wanted: &Wanted, refused: &[PathBuf], stop: &AtomicBool) {
+    fn run(self: &Arc<Self>, id: u64, wanted: &Wanted, refused: &Refused, stop: &AtomicBool) {
         let manager = wanted.reference.manager();
         let (limit, unattended) = {
             let mut state = self.state();
@@ -258,7 +285,7 @@ impl Shared {
                     let mut known = flight
                         .waiting
                         .iter()
-                        .map(|scope| state.failed.get(&(*scope, manager)));
+                        .map(|scope| state.failure(&(*scope, refused.clone()), &wanted.reference));
                     let first = known.next().flatten()?;
                     known.all(|other| other.is_some()).then(|| first.clone())
                 })
@@ -291,7 +318,7 @@ impl Shared {
         // Gone: it was cancelled, and those who waited were told.
         if let Some(at) = at {
             let flight = state.flights.remove(at);
-            state.keep(&flight.wanted.reference, &flight.waiting, outcome.clone());
+            state.keep(&flight, outcome.clone());
             flight.done.send_replace(Some(outcome));
         }
         let hold = state.hold;
@@ -335,25 +362,42 @@ impl State {
             .retain(|_, held| held.until.is_none_or(|until| until > now));
     }
 
-    /// Holds `outcome` for the scopes in `waiting`: a job's until it ends,
-    /// others only a secret, for the hold.
-    fn keep(&mut self, reference: &SecretReference, waiting: &[u64], outcome: SecretValueOrReason) {
-        for scope in waiting.iter().copied().collect::<HashSet<u64>>() {
+    /// What a manager answered `asker` before that holds for `reference`
+    /// too.
+    fn failure(&self, asker: &Asker, reference: &SecretReference) -> Option<&FailureReason> {
+        [
+            Failed::Manager(reference.manager()),
+            Failed::account(reference),
+        ]
+        .into_iter()
+        .find_map(|failed| self.failed.get(&(asker.clone(), failed)))
+    }
+
+    /// Holds `outcome` for the scopes that wait for `flight`: a job's until
+    /// it ends, others only a secret, for the hold.
+    fn keep(&mut self, flight: &Flight, outcome: SecretValueOrReason) {
+        let reference = &flight.wanted.reference;
+        for scope in flight.waiting.iter().copied().collect::<HashSet<u64>>() {
+            let asker = (scope, flight.refused.clone());
             let job = scope % 2 == 1;
             let until = (!job).then(|| Instant::now() + self.hold);
-            match &outcome {
-                Err(reason) if job && reason.of_the_manager() => {
-                    self.failed
-                        .insert((scope, reference.manager()), reason.clone());
-                }
-                Err(_) if !job => {}
-                outcome => {
-                    let held = Held {
-                        outcome: outcome.clone(),
-                        until,
-                    };
-                    self.held.insert((scope, reference.clone()), held);
-                }
+            let failed = match &outcome {
+                Err(_) if !job => continue,
+                Err(reason) => match reason.reach() {
+                    Reach::Reference => None,
+                    Reach::Account => Some((Failed::account(reference), reason)),
+                    Reach::Manager => Some((Failed::Manager(reference.manager()), reason)),
+                },
+                Ok(_) => None,
+            };
+            if let Some((failed, reason)) = failed {
+                self.failed.insert((asker, failed), reason.clone());
+            } else {
+                let held = Held {
+                    outcome: outcome.clone(),
+                    until,
+                };
+                self.held.insert((asker, reference.clone()), held);
             }
         }
     }
@@ -511,7 +555,7 @@ impl SecretLookups {
     pub fn set_programs(&self, programs: SecretPrograms) {
         if let Source::Programs(current) = &self.shared.source {
             *current.lock().unwrap_or_else(PoisonError::into_inner) = programs;
-            self.shared.state().held.retain(|(scope, _), _| *scope != 0);
+            self.forget_recent();
         }
     }
 
@@ -566,7 +610,30 @@ impl SecretLookups {
     /// Drops the secrets held for sessions, not a running job's: the
     /// computer was locked, with no vault to lock.
     pub fn forget_recent(&self) {
-        self.shared.state().held.retain(|(scope, _), _| *scope != 0);
+        self.shared
+            .state()
+            .held
+            .retain(|((scope, _), _), _| *scope != 0);
+    }
+
+    /// The device refused `value`, read for `reference`: it is not held for
+    /// the next login, by which time the user may have corrected it in the
+    /// manager. A job keeps it, as nobody corrects anything between two of
+    /// its hosts.
+    fn refused_by_device(&self, reference: &SecretReference, value: &str) {
+        if self.scope.job {
+            return;
+        }
+        let key = (self.asker(), reference.clone());
+        let mut state = self.shared.state();
+        let same = |held: &Held| matches!(&held.outcome, Ok(held) if held.expose() == value);
+        if state.held.get(&key).is_some_and(same) {
+            state.held.remove(&key);
+        }
+    }
+
+    fn asker(&self) -> Asker {
+        (self.scope.id, self.refused.clone())
     }
 
     /// The secret `wanted`, held already or asked for now.
@@ -588,20 +655,18 @@ impl SecretLookups {
     fn join(&self, wanted: &Wanted) -> Result<SecretValueOrReason, Waiter> {
         let shared = &self.shared;
         let scope = self.scope.id;
-        let manager = wanted.reference.manager();
         let mut state = shared.state();
         state.drop_expired();
-        if let Some(held) = state.held.get(&(scope, wanted.reference.clone())) {
+        let key = (self.asker(), wanted.reference.clone());
+        if let Some(held) = state.held.get(&key) {
             return Ok(held.outcome.clone());
         }
-        if let Some(reason) = state.failed.get(&(scope, manager)) {
+        if let Some(reason) = state.failure(&key.0, &wanted.reference) {
             return Ok(Err(reason.clone()));
         }
-        if let Some(flight) = state
-            .flights
-            .iter_mut()
-            .find(|flight| flight.wanted.reference == wanted.reference)
-        {
+        if let Some(flight) = state.flights.iter_mut().find(|flight| {
+            flight.wanted.reference == wanted.reference && flight.refused == self.refused
+        }) {
             flight.waiting.push(scope);
             return Err(Waiter {
                 lookups: self.clone(),
@@ -616,6 +681,7 @@ impl SecretLookups {
         state.flights.push(Flight {
             id,
             wanted: wanted.clone(),
+            refused: self.refused.clone(),
             started: false,
             waiting: vec![scope],
             stop: stop.clone(),
@@ -661,6 +727,12 @@ impl ManagedSecret {
     /// The secret, asked for now.
     pub(crate) async fn get(&self) -> Result<SecretValue, SecretFailure> {
         self.lookups.fetch(&self.wanted).await
+    }
+
+    /// The device refused `value`, which this gave: see
+    /// [`SecretLookups::refused_by_device`].
+    pub(crate) fn refused_by_device(&self, value: &str) {
+        self.lookups.refused_by_device(self.reference(), value);
     }
 
     /// Who is asked for what, for a person to read while it takes time.

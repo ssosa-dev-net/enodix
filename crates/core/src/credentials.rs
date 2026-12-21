@@ -1100,7 +1100,8 @@ impl<'a> Profiles<'a> {
     /// the key file `key_file` from (#121): the user chose "save in the
     /// profile" when asked for it. Refused (nothing stored) if the owner is
     /// another workspace's, the profile is gone or no longer uses that key
-    /// file. A profile with a passphrase already is left as it is.
+    /// file, or its passphrase is in a secret manager (#177). A profile with
+    /// a passphrase already is left as it is.
     pub fn save_key_passphrase(
         &self,
         owner: &KeyOwner,
@@ -1115,16 +1116,28 @@ impl<'a> Profiles<'a> {
         let Some(mut profile) = self.profile(&owner.profile)? else {
             return Err(ProfileError::NotSetUp(owner.profile.clone()));
         };
+        // In a manager may be its enable secret alone, or the passphrase.
+        let (login, from) = match &mut profile.auth {
+            ProfileAuth::Managed(managed) => (&mut managed.auth, managed.secret.as_ref()),
+            login => (login, None),
+        };
         let ProfileAuth::PrivateKey {
             key_file: file,
             passphrase: stored,
-        } = &mut profile.auth
+        } = login
         else {
             return Err(ProfileError::Invalid(format!(
                 "{} no longer logs in with a private key",
                 owner.profile
             )));
         };
+        if let Some(from) = from {
+            return Err(ProfileError::Invalid(format!(
+                "the passphrase of {} is kept in {}: change it there",
+                owner.profile,
+                from.manager()
+            )));
+        }
         let same = file.as_path() == key_file
             || matches!(
                 (std::fs::canonicalize(&*file), std::fs::canonicalize(key_file)),
