@@ -3,11 +3,44 @@
 //! interface calls them.
 
 use std::fs;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use super::app::TestApp;
+
+/// Another copy of the app hangs while it saves an approval: an approval
+/// given here, which holds the workspace, fails soon and says why, and the
+/// workspace answers after it.
+#[test]
+fn a_hung_save_in_another_copy_holds_the_workspace_up_only_shortly() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("campus");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("_platforms.yaml"), "mine:\n  prompt: 'x>'\n").unwrap();
+    let app = TestApp::start();
+    app.open_workspace(&root);
+    let workspace = enodix_core::workspace::Workspace::open(&root).unwrap();
+    let digest = workspace.platform("mine").unwrap().digest();
+    let approve = json!({ "name": "mine", "digest": digest });
+
+    let hung = fs::File::create(app.data_folder().join("approvals.json.lock")).unwrap();
+    hung.lock().unwrap();
+    let started = Instant::now();
+    let error = app.invoke("platform_approve", approve.clone()).unwrap_err();
+    app.workspace_answers();
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(10), "waited {waited:?}");
+    assert!(
+        error.as_str().unwrap().contains("could not get the lock"),
+        "{error}"
+    );
+
+    hung.unlock().unwrap();
+    app.call("platform_approve", approve);
+    assert_eq!(listed(&app).0, ["platform"]);
+}
 
 /// The kinds listed, and the answer.
 fn listed(app: &TestApp) -> (Vec<String>, Value) {

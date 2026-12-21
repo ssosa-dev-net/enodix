@@ -1334,9 +1334,10 @@ connection (a reconnect in the same tab included), job or backup. A session
 that is already open keeps its forwards, the forwarded agent, its proxy
 command, its anti-idle text and its log folder until it ends: close the tab,
 or stop a forward in the session's header, to end it now. Old logs stop being
-deleted at once, and an open Files tab stops running the checksum command of
-a definition you took back. An answer you gave
-for this tab or session only is not in the list; it goes with the tab.
+deleted at once, an open Files tab stops running the checksum command of a
+definition you took back, and an open telnet or serial session gives no
+further login answer by it. An answer you gave for this tab or session only
+is not in the list; it goes with the tab.
 
 ## Raw TCP and line options
 

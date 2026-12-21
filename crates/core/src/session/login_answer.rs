@@ -24,6 +24,9 @@
 //!   pattern, or a default), at anything the user types other than Enter
 //!   (a paste, a snippet, the multi-send group's input), after [`MAX_TIME`]
 //!   from the device's first output and after [`MAX_OUTPUT`] bytes of it.
+//! - Answers by the patterns of a workspace's definition need its approval
+//!   at that moment ([`answerable`]): taken back while the session is open,
+//!   the watch stops (#211).
 //!
 //! With the host's `enter_enable` setting on as well, and a platform that
 //! has a privilege command, the watch goes on after the login it answered
@@ -157,11 +160,12 @@ impl LoginAnswers {
         self
     }
 
-    /// These answers as a connection may give them now: when the
+    /// These answers as a connection that starts may give them: when the
     /// definition their patterns come from is no longer approved (a tab
     /// keeps its answers between connections, and the approval was taken
     /// back, #211), by the default patterns and without entering enable
-    /// mode, as for a definition never approved.
+    /// mode, as for a definition never approved. While the connection is
+    /// open, [`answerable`] looks it up again before each answer.
     pub(crate) fn if_still_approved(mut self) -> Self {
         if self
             .approval
@@ -632,13 +636,26 @@ impl SecretQuestion {
     }
 }
 
-/// Resolves at `deadline` (a question's [`LoginWatch::deadline`]); never
-/// without one.
-pub(super) async fn until(deadline: Option<Instant>) {
-    match deadline {
-        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
-        None => std::future::pending().await,
-    }
+/// Resolves once the question `watch` waits on may be answered (its
+/// [`LoginWatch::deadline`]; never without one), with whether the watch may
+/// still answer: not once the approval of the definition its patterns come
+/// from was taken back (#211). A silent device can ask long after the
+/// connection started, so the approval is looked up here, right before the
+/// answer; off the session's own turn, which goes on should the file be
+/// slow to read. Dropped and called again, it looks again.
+pub(super) async fn answerable(watch: Option<&LoginWatch>) -> bool {
+    let Some((watch, deadline)) = watch.and_then(|watch| Some((watch, watch.deadline()?))) else {
+        return std::future::pending().await;
+    };
+    // Taken first: the watch is not held while waiting.
+    let approval = watch.answers.approval.clone();
+    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+    let Some(approval) = approval else {
+        return true;
+    };
+    tokio::task::spawn_blocking(move || approval.still_given())
+        .await
+        .unwrap_or(false)
 }
 
 /// `text` and Enter (a bare CR: telnet sends it as CR LF).

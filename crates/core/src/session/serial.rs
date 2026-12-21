@@ -627,9 +627,10 @@ pub(super) async fn run(
         }
         let login_due = login.as_ref().and_then(login_answer::LoginWatch::deadline);
         tokio::select! {
-            () = login_answer::until(login_due), if login_due.is_some() && transfer.is_none() => {
-                // Never an answer after a lock of the vault (#355).
-                if link.login_locked() {
+            approved = login_answer::answerable(login.as_ref()), if login_due.is_some() && transfer.is_none() => {
+                // Never an answer after a lock of the vault (#355), nor by
+                // a definition whose approval was taken back (#211).
+                if link.login_locked() || !approved {
                     login = None;
                 }
                 let due = login

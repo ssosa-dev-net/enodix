@@ -17,8 +17,12 @@ Changed
 - So are a suggested log folder and the login questions of a workspace's
   platform definition, also in a duplicated tab and in one whose workspace
   is no longer open. Whether old logs may be deleted is looked up before each
-  deletion, and a definition's checksum command before each upload's
-  check [211].
+  deletion, a definition's checksum command before each upload's check, and
+  its login questions before each answer, also on a console that was silent
+  until then [211].
+- When another copy of the app hangs while it saves an approval, this one
+  waits 2 seconds, not 30, before it says that the approval could not be
+  saved [211].
 
 Fixed
 
