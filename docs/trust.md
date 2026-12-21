@@ -40,10 +40,10 @@ name](#the-move-from-the-former-name).
   the engine with that sign-in off, and the connection has not been seen
   since; what that rests on, and what is still open, is under "The
   window" below.
-- It listens on the network only while you run its TFTP or SFTP server,
+- It listens on the network only while you run its TFTP, SFTP or FTP server,
   which you start by hand for one folder, on one address, for a limited
   time, and which answers only the devices of your open sessions unless
-  you say otherwise. Nothing in a workspace or a job can start either.
+  you say otherwise. Nothing in a workspace or a job can start one.
 - There is no telemetry, no account, no cloud service and no crash
   reporting.
 - The app cannot keep your logins from a program that runs as you: with
@@ -820,6 +820,7 @@ with other text, at most 1024 bytes at once).
 | A remote port forward (`R`)            | You, by approving it in the session's pane (for the session, or always) | The device listens; each connection it takes reaches the service the forward names, as this computer reaches it |
 | The TFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (UDP, port 69 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address** |
 | The SFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (TCP, port 22 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address**; a device logs in with the user name and password made for that start |
+| The FTP server                         | You, with **Start** in its panel                                      | Listens on the address you chose (TCP, port 21 by default) and, while a device waits to make a passive transfer, on one of ports 28021 to 28036 there, for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address**; a device logs in with the user name and password made for that start, in clear text. For an active transfer it connects to that device's own address, a port above 1023 |
 | The Python setup                       | You, after confirming its list                                        | The package index, only for libraries you ticked               |
 | A web link, a release's page           | You, with a click                                                     | Your web browser opens it, not the app                         |
 | The SSH agent                          | You, with a profile that uses it                                      | The agent on this computer (a pipe or local socket, not the network) |
@@ -1152,8 +1153,8 @@ for and refuses any other, and closes them all with the session.
 
 ### The TFTP server
 
-One of the two ports the app can open to the network (#137), with the
-SFTP server below, for devices that can
+One of the three servers the app can open to the network (#137), with the
+SFTP and FTP servers below, for devices that can
 only fetch a file over TFTP or send one with `copy running-config tftp:`
 ([Files on a device](guide/files.md#a-tftp-server-for-devices-that-fetch-files)).
 It is off until you start it with **Start** in its panel, which only the
@@ -1235,7 +1236,7 @@ the server works only on the kinds of network you allow.
 
 ### The SFTP server
 
-The other port the app can open to the network (#137), for devices that
+The second server the app can open to the network (#137), for devices that
 copy a file over SFTP (`copy sftp: flash:`; `scp` is not served)
 ([Files on a device](guide/files.md#an-sftp-server-for-devices-that-fetch-files)).
 It is started, limited and stopped as the TFTP server is: off until you
@@ -1306,6 +1307,81 @@ device (or anyone) that has the user name and password and reaches the
 server from an allowed address can still fetch every file of the folder
 while it runs: serve a folder that holds only what the devices need, and
 stop the server when they have it.
+
+### The FTP server
+
+The third server the app can open to the network (#137), for old devices
+that copy a file only over FTP (`copy ftp: flash:`)
+([Files on a device](guide/files.md#an-ftp-server-for-old-devices)).
+**FTP is not encrypted**: the user name, the password and every file cross
+the network as they are, readable by anyone on the path, and whoever reads
+the login can use it from an allowed address until the server stops. Its
+panel says so before and while it runs. Use the SFTP server where the
+device can.
+
+It is started, limited and stopped as the other two are: off until you
+click **Start** in its panel, which only the palette's **FTP server** and
+the status line open (no workspace file, job, script or `enodix-cli`
+command can start one, and no setting names it); one address you chose
+(TCP; port 21 unless you change it, bound exclusively on Windows); one
+folder; a time limit of 30 minutes unless you change it, 2 hours at most,
+on both clocks, stopping if the computer sleeps; **Stop** in the status
+line, in every window, and quitting the app stop it; it answers only the
+devices of open sessions reached straight and the addresses you type,
+unless you tick **Answer any address**, and closes any other connection
+before it sends a byte. Then:
+
+- **Login.** Made for each start and never stored, as the SFTP server's
+  (8 and 16 characters), with the same limits: a wrong login is answered
+  after a second, 3 tries for a connection, and an address that fails 10
+  times is refused until the server stops. There is no anonymous login,
+  and nothing is served before the login. The log never shows what was
+  typed as a password.
+- **Data connections.** FTP carries each file and listing over a second
+  connection. For a passive one the server opens one port, only when a
+  logged-in device asks for it, among 28021 to 28036, on the address the
+  device is connected to (bound exclusively on Windows). It takes one
+  connection, only from the address the device is connected from; any
+  other is closed at once, counted and logged. The port is closed as soon
+  as it has that connection, or after 20 seconds. For an active one the
+  server connects, only when a file or listing was asked for, to the
+  address the device is connected from and to a port above 1023. A device
+  that names any other address or port is refused and logged, so the
+  server cannot be made to reach another machine (the FTP bounce attack).
+  Two devices behind one address (address translation), or two programs of
+  one computer, cannot be told apart by it.
+- **Only files.** `USER`, `PASS`, `TYPE` (A and I), `PASV`, `EPSV`, `PORT`,
+  `EPRT`, `RETR`, `STOR`, `SIZE`, `NLST`, `LIST`, `CWD`, `PWD`, `NOOP`,
+  `SYST`, `FEAT`, `ABOR` and `QUIT` are the only commands served. Every
+  other one (`DELE`, `RNFR`, `MKD`, `SITE`, `REST`, `APPE`...) is refused
+  and logged.
+- **Files unchanged.** A file is sent and saved byte for byte, in ASCII
+  mode (`TYPE A`) too: the server never changes line ends, which would
+  damage an image. The device may on its side, so for a file carried in
+  ASCII mode the server's reply and the log warn of it.
+- **Read only** unless you tick **Let devices send new files**. Then a
+  device may only create a file, by the SFTP server's rules above (never
+  replacing one, at most 64 MB each and 1 GB and 200 files in all, only
+  with room on the disk, partial files removed on failure, stop and quit).
+  FTP marks the end of a file only by the end of its connection, so an
+  upload that a device or a middlebox cuts short cleanly cannot be told
+  from a whole one: compare the size the log shows.
+- **The folder.** `/` is the folder served, every path goes through the
+  TFTP server's check, and a listing shows only plain files and folders,
+  5000 at most, as for SFTP.
+- **Limits.** The SFTP server's on connections: 8 at once and 4 from one
+  address, 4 and 2 of them not logged in, 20 new ones a minute from one
+  address, 30 seconds to log in, 5 minutes without a command. A command
+  line of more than 1024 bytes ends the connection, one transfer runs at a
+  time on each, and one that carries nothing for a minute is given up. The
+  log keeps its last 500 lines, in memory only.
+- **Stop** tells each device, closes its connection and any transfer and
+  passive port with it, waits up to 5 seconds for them to end, removes the
+  uploads going on, and closes the port.
+
+Windows Firewall treats it as the TFTP server: allowing the app covers the
+passive ports; a rule by port must name them too
+([Firewalls](guide/files.md#firewalls)).
 
 ### The window
 
@@ -1504,13 +1580,17 @@ check imports nothing before it has taken that folder off Python's path.
 - It never uploads your inventory, your logins, session output or
   configs. Device output leaves the computer only if you copy it, or a
   script of yours sends it.
-- It opens no port reachable from the network unless you start the TFTP
-  or SFTP server, and then only that server: the TFTP server's port on the
+- It opens no port reachable from the network unless you start the TFTP,
+  SFTP or FTP server, and then only that server: the TFTP server's port on the
   address you chose and, for each transfer, a port the system picks on the
   same address that takes packets only from that transfer's device; the
-  SFTP server's one TCP port on the address you chose; until you stop it
-  or its time limit ends (see [The TFTP server](#the-tftp-server) and
-  [The SFTP server](#the-sftp-server)); nothing else can start them. The other listening sockets are the
+  SFTP server's one TCP port on the address you chose; the FTP server's TCP
+  port on the address you chose and, for each passive transfer, one of 16
+  ports on the same address that takes one connection, only from that
+  transfer's device; until you stop it
+  or its time limit ends (see [The TFTP server](#the-tftp-server),
+  [The SFTP server](#the-sftp-server) and
+  [The FTP server](#the-ftp-server)); nothing else can start them. The other listening sockets are the
   credential agent's pipe (on Linux its socket; your account only), a
   script's tunnel ports, the port forwards of open sessions and the
   one-connection port of a system ssh tab behind jump hosts (all on
@@ -1691,7 +1771,7 @@ check imports nothing before it has taken that folder off Python's path.
   rename it on the device first. So is a name with a character that shows
   as nothing or turns the text around (U+202E can make `cfg.exe` read as
   `exe.gfc`). ZMODEM and YMODEM receives skip such a file by the same rule
-  and list it, and the TFTP server refuses it.
+  and list it, and the TFTP, SFTP and FTP servers refuse it.
 - **The TFTP server while it runs.** TFTP has no login and no
   encryption. Whoever can send from an allowed address (or any address,
   if you ticked it), forged or not, can fetch every file of the served
@@ -1705,6 +1785,13 @@ check imports nothing before it has taken that folder off Python's path.
   Its host keys are new at each start, so the device's warning about a
   changed key is expected: compare the fingerprint the panel shows. A
   device that only speaks legacy SSH algorithms cannot use it.
+- **The FTP server while it runs.** FTP is not encrypted. Whoever is on the
+  network path reads its login and every file it carries, and can change
+  them on the way; with that login, from an allowed address, they can
+  fetch every file of the served folder and, if you let devices
+  send files, add files to it. Serve only what the devices need, check an
+  image on the device before it boots it, and stop the server when they
+  have it.
 - **Tunnel and forward ports.** While a script's tunnel runs, or a
   session's port forward is open, anyone on this computer can use its ports
   (see above). A system ssh tab behind jump hosts listens for one

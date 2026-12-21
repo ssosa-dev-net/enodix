@@ -14,6 +14,7 @@ mod support;
 
 mod agent;
 mod app;
+mod ftp;
 mod layouts;
 mod paste;
 mod retention;

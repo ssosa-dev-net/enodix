@@ -123,6 +123,7 @@
   import { lockVault, vaultStatus } from "./lib/vault";
   import WorkspacesDialog from "./lib/WorkspacesDialog.svelte";
   import TftpPanel from "./lib/TftpPanel.svelte";
+  import FtpPanel from "./lib/FtpPanel.svelte";
   import SftpPanel from "./lib/SftpPanel.svelte";
   import Server from "@lucide/svelte/icons/server";
   import Welcome from "./lib/Welcome.svelte";
@@ -362,6 +363,8 @@
   let tftpPanel = $state(false);
   /** Whether the SFTP panel is open (#137). */
   let sftpPanel = $state(false);
+  /** Whether the FTP panel is open (#137). */
+  let ftpPanel = $state(false);
   /**
    * "Send the next key as it is" (#101) is armed for this tab: the next key
    * that is not a modifier goes to its session as xterm.js sends it. Ends
@@ -1762,6 +1765,14 @@
       run: () => (sftpPanel = true),
     },
     {
+      id: "ftp-server",
+      label: "FTP server",
+      words: "ftp serve files folder image firmware config upload copy device",
+      detail: "Serve a folder to old devices for a while, not encrypted",
+      icon: Server,
+      run: () => (ftpPanel = true),
+    },
+    {
       id: "switch-workspace",
       label: "Switch workspace",
       words: "open create add workspaces folder",
@@ -2740,6 +2751,7 @@
       switcher ||
       tftpPanel ||
       sftpPanel ||
+      ftpPanel ||
       switching ||
       adopting ||
       quitting ||
@@ -3275,6 +3287,7 @@
     onunlock={() => (vaultAsked = true)}
     ontftp={() => (tftpPanel = true)}
     onsftp={() => (sftpPanel = true)}
+    onftp={() => (ftpPanel = true)}
   />
 </div>
 
@@ -3442,6 +3455,15 @@
   <SftpPanel
     onclose={() => {
       sftpPanel = false;
+      requestKeys();
+    }}
+  />
+{/if}
+
+{#if ftpPanel}
+  <FtpPanel
+    onclose={() => {
+      ftpPanel = false;
       requestKeys();
     }}
   />

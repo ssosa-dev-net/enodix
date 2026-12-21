@@ -693,7 +693,96 @@ What a device cannot do:
   5 minutes, is closed.
 
 A device that only speaks legacy SSH algorithms (SHA-1 key exchange, CBC
-ciphers, as old IOS releases) cannot connect: use the TFTP server for it.
+ciphers, as old IOS releases) cannot connect: use the TFTP or the FTP
+server for it.
+
+## An FTP server for old devices
+
+An old device that copies files only over FTP (`copy ftp: flash:` on IOS)
+can fetch a file from the app that way. **FTP is not encrypted**: anyone on
+the network path can read the user name, the password and every file. Use
+the SFTP server if the device can.
+
+**FTP server** in the palette (Ctrl+K) opens its panel. Its **Folder**,
+**Address**, **Minutes**, **Answer any address** and **Also answer these
+addresses** work as the TFTP server's (above); its **Port** is 21, FTP's
+own, unless you change it (on Linux choose one above 1023).
+
+Once it listens, the panel shows a **User name** and a **Password** made
+for this start, shown only here while it runs, never stored; the next start
+makes others. There is no anonymous login. It also shows the address to
+give the device, for example
+`copy ftp://user:password@192.0.2.10/c2900.bin flash:`, whom it answers and
+when it stops.
+
+**Let devices send new files** is off by default, with the SFTP server's
+rules when it is on: never replacing a file (`name (2).ext`), 64 MB each,
+1 GB and 200 files in all, written as `<name>.enodix-partial` until whole,
+nothing ever renamed, removed or changed.
+
+While it listens, the status line shows **FTP address:port · n min** with
+**Stop**, in every window, and the panel's log shows every connection
+refused, login, fetch, upload, listing and refused command. Stop closes
+every connection at once.
+
+### Binary and ASCII
+
+FTP has a binary mode and an ASCII mode, and ASCII is what a device uses
+unless it says otherwise. In ASCII mode either side may change line ends,
+which damages an image. The app never does: it sends and saves every file
+unchanged, in both modes. The device still may, on its side. So when a file
+goes in ASCII mode the server says so in its replies, and the log's line
+warns of it. For an image, set the device to binary (`TYPE I`, often the
+command `binary`) and check the file on the device afterwards
+(`verify /md5` on IOS). A text file keeps the line ends it has on disk.
+
+### Firewalls
+
+FTP sends each file and listing over a second connection:
+
+- **Passive** (`PASV`, `EPSV`; most devices): the device connects to
+  another port of this computer. The app opens one of **28021 to 28036**
+  (TCP), on the address you chose, for each transfer, and closes it once
+  the device is connected, or after 20 seconds.
+- **Active** (`PORT`, `EPRT`): this computer connects to a port of the
+  device above 1023.
+
+Windows may ask, the first time, whether to let enodix use the network.
+Allowing it, for the kind of network the device is on, covers the passive
+ports too, as the rule is the app's and not a port's. Where the firewall is
+managed by rules you or your administrator write, allow the app, or
+incoming TCP on port 21 (or the one you chose) **and** on 28021 to 28036;
+active transfers need outgoing TCP to the device, which Windows allows
+unless told otherwise. The app adds no rule of its own. If the device logs
+in and then hangs, the passive ports are blocked: the log says that the
+device made no data connection.
+
+A firewall or router between the device and this computer must let the same
+ports through. Behind address translation use passive mode, and only if
+the device can reach the address the panel shows: the server names its own
+address, and does not connect to one the device names that is not the one
+it is connected from.
+
+What a device cannot do:
+
+- Anything but log in, list, change to a folder, ask a file's size, fetch,
+  and send a new file if you allowed it: every other command is refused.
+  A transfer cannot be resumed.
+- Guess the login: a wrong one waits a second, a connection gets 3 tries,
+  and an address that fails 10 times is refused until the server stops.
+- Make the server connect elsewhere, or take another's file: a data
+  connection goes only to the device's own address, and only a port above
+  1023, and a passive port takes only a connection from that address. What
+  was refused is logged.
+- Leave the folder: `/` is the folder, and `..` above it, a drive, a
+  network path, a stream, a link or junction or a device name is refused,
+  as with TFTP. A listing shows plain files and folders only, 5000 at most
+  (`LIST` takes no pattern such as `*.bin`).
+- Keep the server busy: the SFTP server's limits on connections and logins
+  hold here too. A connection that does not log in within 30 seconds, or
+  asks for nothing for 5 minutes, is closed, and so is one whose command
+  line is longer than 1024 bytes. A transfer that stands still for a minute
+  is given up.
 
 ## Where files belong
 
@@ -718,7 +807,7 @@ Which device platforms and versions this was tried on is in the
 
 - The Files tab and file jobs listen on nothing. No file server is
   started for them; every file moves over an SSH connection the app opens
-  to the device. The TFTP and SFTP servers (above) are the one exception,
+  to the device. The TFTP, SFTP and FTP servers (above) are the one exception,
   and only while you run them.
 - Every file connection is one you started: opening a Files tab, sending
   or fetching a file in it, or starting a file job. Nothing connects in
@@ -729,7 +818,7 @@ Which device platforms and versions this was tried on is in the
   `<>:"|?*`, a character that shows as nothing or turns the text around
   (U+202E can make `cfg.exe` read as `exe.gfc`), a leading blank or a
   trailing dot or blank is refused: rename it on the device first. The
-  TFTP and SFTP servers and the ZMODEM and YMODEM receives of a terminal
+  TFTP, SFTP and FTP servers and the ZMODEM and YMODEM receives of a terminal
   ([Files over the console line](sessions.md#files-over-the-console-line)) use
   the same rule.
 - A downloaded file is a plain file where you put it, as readable as any

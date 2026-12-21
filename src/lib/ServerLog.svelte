@@ -1,12 +1,17 @@
 <script lang="ts" generics="Entry extends ServerLogLine">
-  // The log of a temporary server (#137), TFTP or SFTP, newest first, and
+  // The log of a temporary server (#137), TFTP, SFTP or FTP, newest first, and
   // what ended it. Its markers are named after the server:
   // `data-tftp-log-row`, `data-sftp-outcome`...
-  import { ENDED_TEXT, type ServerEnd, type ServerLogLine } from "./serve";
+  import {
+    ENDED_TEXT,
+    type ServerEnd,
+    type ServerLogLine,
+    type ServerMarker,
+  } from "./serve";
 
   interface Props {
-    /** The markers' prefix: `tftp` or `sftp`. */
-    marker: "tftp" | "sftp";
+    /** The markers' prefix. */
+    marker: ServerMarker;
     /** The server, running or the last one stopped. */
     last: { address: string; ended: ServerEnd | null; log: Entry[] };
     /** The "Request" column's text of a line. */

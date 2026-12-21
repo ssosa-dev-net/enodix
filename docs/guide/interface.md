@@ -317,7 +317,9 @@ it, and the terminals in tabs and split panes.
   listens (in every window; in the main window a click opens its panel, see
   [Files on a device](files.md#a-tftp-server-for-devices-that-fetch-files)),
   **SFTP address:port · n min** with **Stop** in the same way for an SFTP
-  server ([its section](files.md#an-sftp-server-for-devices-that-fetch-files))
+  server ([its section](files.md#an-sftp-server-for-devices-that-fetch-files)),
+  **FTP address:port · n min** with **Stop** for an FTP server
+  ([its section](files.md#an-ftp-server-for-old-devices))
   and the active session's size.
 - **Vault card** (bottom right, among the bottom notices): when the vault
   is on but its file is gone (**Look again**, **Turn the vault off**), or
@@ -341,7 +343,7 @@ it, and the terminals in tabs and split panes.
 - **Palette** (Ctrl+K): hosts, snippets (`>`), and every action that has
   no button of its own any more: each side view, fold the side view, new
   host or folder, a new local shell, the imports (CSV, Nornir, SSH config,
-  SecureCRT, MobaXterm, PuTTY or KiTTY), Command window, TFTP server, SFTP server, Lock
+  SecureCRT, MobaXterm, PuTTY or KiTTY), Command window, TFTP server, SFTP server, FTP server, Lock
   or Unlock the vault, Save layout as… and each saved layout's Open and
   Delete, switch workspace, Preferences, platform definitions, highlight
   rules, Python setup.

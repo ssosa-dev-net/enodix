@@ -1,16 +1,16 @@
 <script lang="ts">
-  // A temporary server in the status line (#137), TFTP or SFTP: there for
+  // A temporary server in the status line (#137), TFTP, SFTP or FTP: there for
   // as long as it listens, in every window, with its address, the time it
   // has left and a Stop button. Its markers are named after the server:
   // `data-status-tftp` and `data-tftp-stop`, `data-status-sftp` and
   // `data-sftp-stop`.
   import Server from "@lucide/svelte/icons/server";
-  import { timeLeft } from "./serve";
+  import { timeLeft, type ServerMarker } from "./serve";
 
   interface Props {
-    /** The marker's name: `tftp` or `sftp`. */
-    marker: "tftp" | "sftp";
-    /** The server's name in words: `TFTP`, `SFTP`. */
+    /** The marker's name. */
+    marker: ServerMarker;
+    /** The server's name in words: `TFTP`, `SFTP`, `FTP`. */
     name: string;
     /** The server while it listens; null: nothing shown. */
     status: {

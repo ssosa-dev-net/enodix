@@ -1,12 +1,13 @@
 <script lang="ts">
-  // The frame of a temporary server's panel (#137), TFTP or SFTP: a dialog
+  // The frame of a temporary server's panel (#137), TFTP, SFTP or FTP: a dialog
   // over the window with its title and a Close button, closed by Escape or
   // a click beside it unless something is being done.
   import type { Snippet } from "svelte";
+  import type { ServerMarker } from "./serve";
 
   interface Props {
     /** The markers' prefix: `data-dialog=<marker>`, `data-<marker>-close`. */
-    marker: "tftp" | "sftp";
+    marker: ServerMarker;
     title: string;
     busy: boolean;
     onclose: () => void;
