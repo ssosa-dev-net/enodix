@@ -14,10 +14,11 @@ mod support;
 use std::time::Duration;
 
 use enodix_core::session::{
-    CloseReason, LocalTarget, SessionEvent, SessionId, SessionManager, SessionState, SessionTarget,
-    TerminalSize,
+    local_shell_for, local_shells, CloseReason, LocalTarget, OpenError, OwnShell, SessionEvent,
+    SessionId, SessionManager, SessionState, SessionTarget, TerminalSize,
 };
 use support::known_hosts;
+use tempfile::TempDir;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 
@@ -109,4 +110,190 @@ async fn typing_exit_in_an_interactive_shell_closes_the_session() {
             exit_status: Some(5)
         }
     );
+}
+
+// ---- A shell of the user's own (#210).
+
+/// Opens `own` as the app does, through its id, in `folder`, and returns
+/// why it closed and what it printed.
+async fn run_own(own: &OwnShell, folder: &std::path::Path) -> (CloseReason, String) {
+    let shell = local_shell_for(Some(&own.id()), std::slice::from_ref(own)).unwrap();
+    let manager = SessionManager::new(known_hosts());
+    let target = SessionTarget::Local(shell.target(Some(folder.into()), Vec::new()));
+    let (id, events) = manager.open(target, SIZE);
+    until_closed(&manager, id, events, None).await
+}
+
+/// Why `own` failed to start in `folder`.
+async fn failure(own: &OwnShell, folder: &std::path::Path) -> String {
+    match run_own(own, folder).await.0 {
+        CloseReason::Failed(OpenError::LocalShell { reason, .. }) => reason,
+        other => panic!("expected {own:?} to fail to start, got {other:?}"),
+    }
+}
+
+/// A folder with a space in its name.
+fn folder(temp: &TempDir) -> std::path::PathBuf {
+    let folder = temp.path().join("my shells");
+    std::fs::create_dir(&folder).unwrap();
+    folder
+}
+
+#[tokio::test]
+async fn a_program_of_the_users_own_gets_its_arguments_as_they_were_typed() {
+    let temp = TempDir::new().unwrap();
+    let folder = folder(&temp);
+    let script = folder.join("arguments.ps1");
+    // Written to a file: the console would wrap a long line.
+    std::fs::write(
+        &script,
+        "[IO.File]::WriteAllLines(\"$PSScriptRoot\\got.txt\", [string[]]$args)\r\nexit 7\r\n",
+    )
+    .unwrap();
+    let own = OwnShell::typed(
+        "Mine",
+        "powershell",
+        &format!(
+            r#"-NoProfile -ExecutionPolicy Bypass -File "{}" "two words" 'say "hi"' %PATH% a&b "C:\end\ ""#,
+            script.display()
+        ),
+    )
+    .unwrap();
+    assert_eq!(own.problem(), None);
+
+    let (reason, output) = run_own(&own, &folder).await;
+
+    assert_eq!(
+        reason,
+        CloseReason::LocalExited {
+            exit_status: Some(7)
+        },
+        "{output}"
+    );
+    let got = std::fs::read_to_string(folder.join("got.txt")).unwrap();
+    assert_eq!(
+        got.lines().collect::<Vec<_>>(),
+        ["two words", "say \"hi\"", "%PATH%", "a&b", "C:\\end\\ "]
+    );
+}
+
+#[tokio::test]
+async fn a_batch_file_gets_its_arguments_or_says_why_not() {
+    let temp = TempDir::new().unwrap();
+    let folder = folder(&temp);
+    let batch = folder.join("my shell.cmd");
+    std::fs::write(
+        &batch,
+        "@echo off\r\n>\"%~dp0got.txt\" echo %~1/%~2/%~3/%~4\r\nexit 6\r\n",
+    )
+    .unwrap();
+    let program = batch.to_str().unwrap();
+    let own = OwnShell::typed("Mine", program, r#"-l "two words" C:\x\ "3 (x86)""#).unwrap();
+
+    let (reason, output) = run_own(&own, &folder).await;
+
+    assert_eq!(
+        reason,
+        CloseReason::LocalExited {
+            exit_status: Some(6)
+        },
+        "{output}"
+    );
+    let got = std::fs::read_to_string(folder.join("got.txt")).unwrap();
+    assert_eq!(got.trim_end(), r"-l/two words/C:\x\/3 (x86)");
+
+    // `cmd.exe` would run what follows the `&`.
+    std::fs::remove_file(folder.join("got.txt")).unwrap();
+    let own = OwnShell::typed("Mine", program, "a&calc").unwrap();
+    let reason = failure(&own, &folder).await;
+    assert!(reason.contains("batch file"), "{reason}");
+    assert_eq!(own.problem(), Some(reason));
+    assert!(!folder.join("got.txt").exists());
+}
+
+#[tokio::test]
+async fn a_program_in_the_folder_it_starts_in_is_not_found_by_its_name() {
+    let temp = TempDir::new().unwrap();
+    let folder = folder(&temp);
+    std::fs::write(folder.join("shell-210.cmd"), "@exit 4\r\n").unwrap();
+    for (program, why) in [
+        ("shell-210", "in the folders of the PATH"),
+        ("shell-210.cmd", "in the folders of the PATH"),
+        (r".\shell-210.cmd", "is not a full path"),
+        (r"\shell-210.cmd", "is not a full path"),
+        ("C:shell-210.cmd", "is not a full path"),
+    ] {
+        let own = OwnShell::typed("Mine", program, "").unwrap();
+        let reason = failure(&own, &folder).await;
+        assert!(reason.contains(why), "{program}: {reason}");
+    }
+
+    // By its full path it runs, its extension left out or not.
+    let full = folder.join("shell-210");
+    let own = OwnShell::typed("Mine", full.to_str().unwrap(), "").unwrap();
+    assert_eq!(
+        run_own(&own, &folder).await.0,
+        CloseReason::LocalExited {
+            exit_status: Some(4)
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_file_that_is_no_program_says_so() {
+    let temp = TempDir::new().unwrap();
+    let folder = folder(&temp);
+    let script = folder.join("script.ps1");
+    std::fs::write(&script, "exit 1\r\n").unwrap();
+    for (program, why) in [
+        (
+            script.to_str().unwrap(),
+            "not a program this computer can run",
+        ),
+        (folder.to_str().unwrap(), "is a folder"),
+        (r"C:\no such\shell.exe", "there is no file"),
+    ] {
+        let own = OwnShell::typed("Mine", program, "").unwrap();
+        let reason = failure(&own, &folder).await;
+        assert!(reason.contains(why), "{program}: {reason}");
+        assert!(!reason.contains("CreateProcess"), "{reason}");
+    }
+}
+
+/// Git for Windows is on this project's Windows runners and on most
+/// machines that build it; one without it has nothing to list.
+#[tokio::test]
+async fn git_bash_is_a_login_shell_in_the_folder_it_is_started_in() {
+    let Some(bash) = local_shells(&[])
+        .into_iter()
+        .find(|shell| shell.id == "git-bash")
+    else {
+        eprintln!("skipped: Git for Windows is not installed");
+        return;
+    };
+    assert_eq!(bash.name, "Git Bash");
+    assert_eq!(local_shell_for(Some("git-bash"), &[]).unwrap(), bash);
+    let temp = TempDir::new().unwrap();
+    let folder = folder(&temp);
+    let target = bash.target(Some(folder.clone()), Vec::new());
+    // Not WSL's: the file is Git's own.
+    let runs = target.program.to_lowercase();
+    assert!(runs.ends_with(r"\bin\bash.exe") && !runs.contains("windowsapps"));
+    let manager = SessionManager::new(known_hosts());
+    let (id, events) = manager.open(SessionTarget::Local(target), SIZE);
+
+    let typed: &[u8] = b"shopt -q login_shell && [[ $- == *i* ]] && [ -t 0 ] && [ -t 1 ] \
+        && command -v git > got.txt && echo \"$MSYSTEM $TERM\" >> got.txt && exit 9; exit 1\r";
+    let (reason, output) = until_closed(&manager, id, events, Some(typed)).await;
+
+    assert_eq!(
+        reason,
+        CloseReason::LocalExited {
+            exit_status: Some(9)
+        },
+        "{output}"
+    );
+    let got = std::fs::read_to_string(folder.join("got.txt")).unwrap();
+    assert!(got.contains("/git\n"), "{got}");
+    assert!(got.contains("xterm-256color"), "{got}");
 }

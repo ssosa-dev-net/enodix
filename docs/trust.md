@@ -30,6 +30,10 @@ name](#the-move-from-the-former-name).
   the app. The app gives it only the workspace folder and the headless
   binary's path (`ENODIX_WORKSPACE`, `ENODIX_CLI`) and its own data
   folder (`ENODIX_DATA_DIR`), and writes no log of it unless you ask.
+  Which program that is, and with which arguments, comes from the shells
+  the computer has or from your own preferences, never from a workspace;
+  a program given by name is looked up on the `PATH` only, not in the
+  current folder.
   The update check is the one connection it makes on its own; unsigned
   pre-releases and builds of your own have no release server and check
   nothing. One exception existed up to 0.4.1: if Windows is signed in to

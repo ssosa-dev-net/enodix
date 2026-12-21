@@ -204,6 +204,7 @@
     type SessionSource,
     type SessionState,
   } from "./lib/session";
+  import { refreshShells, shellList } from "./lib/localShells.svelte";
   import {
     connectRestored,
     deleteLayoutNamed,
@@ -1621,6 +1622,26 @@
       void changePreferences({ sideView: view, leftPanelHidden: false });
     }
   }
+
+  /** A palette entry for each local shell (#210), so that one other than
+   * the default is a few keys away too. */
+  const shellActions = $derived<PaletteAction[]>(
+    (shellList.shells ?? []).map((shell) => ({
+      id: `local-shell:${shell.id}`,
+      label: `New local shell: ${shell.name}`,
+      words: "terminal command line",
+      detail: shell.own
+        ? "Your own shell, in a new tab"
+        : "A shell on this computer, in a new tab",
+      icon: SquareTerminal,
+      run: () => localShell(shell.id),
+    })),
+  );
+  // Listed when the palette first opens, if nothing has yet.
+  $effect(() => {
+    if (inventory.palette && untrack(() => shellList.shells) === null)
+      void refreshShells();
+  });
 
   /** What the palette reaches besides hosts and snippets (#76): every
    * side view, the view tabs that need no subject, creating, importing and
@@ -3310,7 +3331,12 @@
     onconnect={prompt}
     onsnippet={(snippet) => void sendSnippetFromView(snippet)}
     target={snippetTarget}
-    actions={[...paletteActions, ...vaultActions, ...layoutActions]}
+    actions={[
+      ...paletteActions,
+      ...shellActions,
+      ...vaultActions,
+      ...layoutActions,
+    ]}
     onclose={() => (inventory.palette = false)}
   />
 {/if}

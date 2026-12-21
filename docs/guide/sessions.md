@@ -1125,11 +1125,13 @@ channel opens none of them.
 ## Local shell
 
 A local shell is a program on your computer in a terminal tab: on Windows
-PowerShell, Command Prompt (cmd) and each installed WSL distribution, on
-Linux your login shell (`$SHELL`) and the others `/etc/shells` lists. The
-**Local shell** preference picks the one a new tab opens; the quick connect
-form can pick another for one tab. It has the same search, copy and paste,
-font and scrollback as any session, and follows the pane's size.
+PowerShell, Command Prompt (cmd), Git Bash when Git for Windows is installed
+and each installed WSL distribution, on Linux your login shell (`$SHELL`) and
+the others `/etc/shells` lists. The **Local shell** preference picks the one a
+new tab opens; the quick connect form can pick another for one tab, and the
+palette has an entry for each (**New local shell: Git Bash**). It has the same
+search, copy and paste, font and scrollback as any session, and follows the
+pane's size.
 
 ![The quick connect form on its Local shell choice](../images/local-shell.png)
 
@@ -1151,6 +1153,47 @@ font and scrollback as any session, and follows the pane's size.
 - **When it ends.** Typing `exit` closes the session, which shows why and
   reconnects (Enter) by starting the shell again. Closing the tab ends the
   shell and what it started.
+
+### A shell of your own
+
+Any other program that runs in a terminal can be a local shell too: Nushell,
+an MSYS2 shell, a Python prompt. In **Preferences**, under **Local shell**,
+choose **Add your own…** and fill in:
+
+- **Program**: its full path, or its name if it is in a folder of the `PATH`.
+  A name is never looked up in the current folder, and a relative path is
+  refused. On Windows `.exe` can be left out, and quotes around a copied path
+  are fine.
+- **Arguments**: on one line, separated by spaces. An argument that holds a
+  space goes between quotes, `"…"` or `'…'`; to pass a quote on, put it between
+  quotes of the other kind. Nothing else is special: `\` stays `\`, and
+  `%PATH%`, `$HOME`, `~` and `*` reach the program as you wrote them, because no
+  shell reads the line.
+- **Name**: what the lists show. Left empty, the program's.
+
+For example, for a Python prompt of a virtual environment: program
+`C:\work\venv\Scripts\python.exe`, arguments `-i -c "import netaddr"`.
+
+**Save** refuses a program that does not exist or that you may not run, and
+says why. After that the shell is listed after the computer's own ones in the
+**Local shell** preference (choose it there to make it the default), in quick
+connect and in the palette. **Edit** and **Remove** are beside it. If its
+program goes missing later, Preferences says so, and a tab that opens it closes
+with the reason.
+
+- **Kept on this computer only**, in `preferences.yaml` (`own_shells`). A
+  workspace cannot add one or say what one runs.
+- **Batch files** (`.bat`, `.cmd`) run through Windows' `cmd.exe`, which reads
+  their arguments again. One of `" % & | < > ^ !` or `/?` in an argument is
+  therefore refused, and `,` `;` and `=` outside quotes still part `%1` from
+  `%2` in the batch file, as they always do.
+- **A script** that Windows does not run by itself (`.ps1`, `.py`) goes in the
+  arguments of the program that reads it: `pwsh`, with `-NoExit -File
+  "C:\my scripts\lab.ps1"`.
+- **A saved layout** remembers a shell of your own by its name. If you rename or
+  remove it, the tab says that the preferences no longer have it.
+- **An older version** of the app does not know these shells: it opens its first
+  one instead, and forgets yours when it saves its preferences.
 
 ## Files over the console line
 

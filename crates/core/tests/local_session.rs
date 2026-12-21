@@ -10,8 +10,9 @@ mod support;
 use std::time::Duration;
 
 use enodix_core::session::{
-    local_shells, CloseReason, LocalTarget, OpenError, OutputOptions, SessionEvent, SessionEvents,
-    SessionId, SessionManager, SessionState, SessionTarget, TerminalSize, Transport,
+    local_shell_for, local_shells, CloseReason, LocalTarget, OpenError, OutputOptions, OwnShell,
+    SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget,
+    TerminalSize, Transport,
 };
 use support::{known_hosts, next_state, unacknowledged_output};
 use tempfile::TempDir;
@@ -215,5 +216,133 @@ async fn output_waits_for_acknowledgement_like_any_session() {
 
 #[test]
 fn this_computer_has_a_shell_to_open() {
-    assert!(!local_shells().is_empty());
+    assert!(!local_shells(&[]).is_empty());
+}
+
+// ---- A shell of the user's own (#210).
+
+/// A script in `folder` that prints each argument it got in brackets, then
+/// the folder it runs in.
+fn script(folder: &std::path::Path, mode: u32) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = folder.join("my shell");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done\necho \" in $PWD\"\nread x\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    path.to_str().unwrap().into()
+}
+
+/// Opens the shell `own` as the app does, through its id, and returns why
+/// it failed to start.
+async fn failure(own: OwnShell, folder: Option<std::path::PathBuf>) -> String {
+    let shell = local_shell_for(Some(&own.id()), std::slice::from_ref(&own)).unwrap();
+    let manager = SessionManager::new(known_hosts());
+    let target = SessionTarget::Local(shell.target(folder, Vec::new()));
+    let (_, mut events) = manager.open(target, SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    match next_state(&mut events).await {
+        SessionState::Closed(CloseReason::Failed(OpenError::LocalShell { program, reason })) => {
+            assert_eq!(program, own.program);
+            // The preferences say the same before it is opened.
+            assert_eq!(own.problem().as_deref(), Some(reason.as_str()));
+            reason
+        }
+        other => panic!("expected the shell to fail to start, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_shell_of_the_users_own_gets_its_arguments_as_they_were_typed() {
+    let temp = TempDir::new().unwrap();
+    let real = std::fs::canonicalize(temp.path()).unwrap();
+    let own = OwnShell::typed(
+        "Mine",
+        &script(&real, 0o755),
+        r#"-l "two words" '$HOME "x"' * """#,
+    )
+    .unwrap();
+    assert_eq!(own.problem(), None);
+    let shell = local_shell_for(Some("own:mine"), &[own]).unwrap();
+    let manager = SessionManager::new(known_hosts());
+    let (_, mut events) = open(&manager, shell.target(Some(real.clone()), Vec::new())).await;
+
+    let expected = format!(
+        "[-l][two words][$HOME \"x\"][*][] in {}\r\n",
+        real.display()
+    );
+    output_containing(&mut events, expected.as_bytes()).await;
+}
+
+#[tokio::test]
+async fn a_shell_of_the_users_own_can_be_a_name_on_the_path() {
+    let own = OwnShell::typed("", "sh", "-c 'echo from-$0; read x' me").unwrap();
+    assert_eq!(own.name, "sh");
+    let shell = local_shell_for(Some("own:sh"), &[own]).unwrap();
+    let manager = SessionManager::new(known_hosts());
+    let (_, mut events) = open(&manager, shell.target(None, Vec::new())).await;
+    output_containing(&mut events, b"from-me\r\n").await;
+}
+
+#[tokio::test]
+async fn a_shell_of_the_users_own_that_cannot_run_says_why() {
+    let temp = TempDir::new().unwrap();
+    let not_executable = script(temp.path(), 0o644);
+    let folder = temp.path().to_str().unwrap().to_string();
+    for (program, why) in [
+        (
+            not_executable.as_str(),
+            "is not a program this user may run",
+        ),
+        (folder.as_str(), "is a folder"),
+        ("/no/such/shell", "there is no file /no/such/shell"),
+        ("no-such-shell-210", "in the folders of the PATH"),
+        ("./my shell", "is not a full path"),
+    ] {
+        let own = OwnShell::typed("Mine", program, "").unwrap();
+        let reason = failure(own, Some(temp.path().into())).await;
+        assert!(reason.contains(why), "{program}: {reason}");
+    }
+}
+
+#[tokio::test]
+async fn a_program_in_the_folder_it_starts_in_is_not_found_by_its_name() {
+    let temp = TempDir::new().unwrap();
+    script(temp.path(), 0o755);
+    let own = OwnShell::typed("Mine", "my shell", "").unwrap();
+    let reason = failure(own, Some(temp.path().into())).await;
+    assert!(reason.contains("in the folders of the PATH"), "{reason}");
+}
+
+#[test]
+fn an_id_is_looked_up_and_never_run() {
+    // What a saved tab holds: only the preferences can say what it runs.
+    let temp = TempDir::new().unwrap();
+    let path = script(temp.path(), 0o755);
+    let first = local_shells(&[]).remove(0);
+    assert_eq!(local_shell_for(Some(&path), &[]).unwrap(), first);
+    let gone = local_shell_for(Some(&format!("own:{path}")), &[]).unwrap_err();
+    assert!(gone.contains("no longer"), "{gone}");
+}
+
+#[test]
+fn the_users_own_shells_come_after_the_computers() {
+    let own = [
+        OwnShell::typed("Mine", "sh", "-c 'echo hi'").unwrap(),
+        OwnShell::typed("Gone", "/no/such/shell", "").unwrap(),
+    ];
+    let listed = local_shells(&own);
+    let computers = local_shells(&[]);
+    assert_eq!(listed[..computers.len()], computers);
+    assert!(computers.iter().all(|shell| shell.own.is_none()));
+    let [mine, gone] = &listed[computers.len()..] else {
+        panic!("{listed:?}");
+    };
+    assert_eq!((mine.id.as_str(), mine.name.as_str()), ("own:Mine", "Mine"));
+    let runs = mine.own.as_ref().unwrap();
+    assert_eq!(runs.arguments, "-c \"echo hi\"");
+    assert_eq!(runs.problem, None);
+    assert!(gone.own.as_ref().unwrap().problem.is_some());
 }

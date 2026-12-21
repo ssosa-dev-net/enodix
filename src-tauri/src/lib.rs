@@ -70,7 +70,7 @@ use enodix_core::session::{
     AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone, ConsumerKey,
     ForwardStatus, HostKeyDecision, HostKeyQuestion, HostOwnForwards, HostSession, HostWay,
     LoginAnswered, LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, OwnForwards,
-    OwnTarget, QuestionId, ReconnectRefused, Reconnection, RemoteForwardApprovals,
+    OwnShell, OwnTarget, QuestionId, ReconnectRefused, Reconnection, RemoteForwardApprovals,
     RemoteForwardDecision, RemoteForwardQuestion, SerialParameters, SerialPortInfo, SerialPorts,
     SerialTarget, SessionEvent, SessionId, SessionManager, SessionRecord, SessionRecords,
     SessionRelays, SessionState, SessionTarget, SshAgent, TerminalSize, TerminalType,
@@ -3912,10 +3912,12 @@ async fn session_open(
             )
         }
         ConnectTarget::Local { shell: which } => {
-            let chosen = which.unwrap_or_else(|| preferred.lock().local_shell.clone());
             // Never lists WSL: opening a shell starts no `wsl.exe` of its own.
-            let picked =
-                local_shell_for(Some(&chosen)).ok_or("this computer has no shell to open")?;
+            let picked = {
+                let preferences = preferred.lock();
+                let chosen = which.unwrap_or_else(|| preferences.local_shell.clone());
+                local_shell_for(Some(&chosen), &preferences.own_shells)?
+            };
             let (folder, environment) = local_start(&shell, &python);
             let target = SessionTarget::Local(picked.target(folder, environment));
             // Not logged: it shows the user's own computer, not a device.
@@ -5964,13 +5966,58 @@ async fn serial_ports(manager: State<'_, SessionManager>) -> Result<Vec<SerialPo
 }
 
 /// The shells this computer can open as a local session (#22), the first
-/// being what an unset preference opens.
+/// being what an unset preference opens, the user's own (#210) last.
 #[tauri::command]
-async fn local_shell_list() -> Result<Vec<enodix_core::session::LocalShell>, String> {
+async fn local_shell_list(
+    preferred: State<'_, UserPreferences>,
+) -> Result<Vec<enodix_core::session::LocalShell>, String> {
+    let own = preferred.lock().own_shells.clone();
     // `wsl.exe` is run on a blocking thread, not the window's.
-    tokio::task::spawn_blocking(local_shells)
+    tokio::task::spawn_blocking(move || local_shells(&own))
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Keeps a local shell of the user's own (#210) as typed, in the place of
+/// the one named `replacing` if given. One that could not be opened is
+/// refused with the reason.
+#[tauri::command]
+async fn own_shell_save(
+    app: AppHandle,
+    shell: State<'_, Shell>,
+    preferred: State<'_, UserPreferences>,
+    name: String,
+    program: String,
+    arguments: String,
+    replacing: Option<String>,
+) -> Result<Preferences, String> {
+    let own = OwnShell::typed(&name, &program, &arguments)?;
+    // The program may be on a slow network drive.
+    let looked_at = own.clone();
+    let problem = tokio::task::spawn_blocking(move || looked_at.problem())
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(problem) = problem {
+        return Err(problem);
+    }
+    let mut current = preferred.lock();
+    let mut next = current.clone();
+    next.put_own_shell(own, replacing.as_deref())?;
+    adopt_preferences(&app, &shell, &mut current, next)
+}
+
+/// Takes the user's own local shell `name` away. Its open tabs stay.
+#[tauri::command]
+fn own_shell_remove(
+    app: AppHandle,
+    shell: State<'_, Shell>,
+    preferred: State<'_, UserPreferences>,
+    name: String,
+) -> Result<Preferences, String> {
+    let mut current = preferred.lock();
+    let mut next = current.clone();
+    next.remove_own_shell(&name);
+    adopt_preferences(&app, &shell, &mut current, next)
 }
 
 /// The user's preferences, as loaded at launch or last saved.
@@ -7394,6 +7441,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             sftp::sftp_stop,
             serial_ports,
             local_shell_list,
+            own_shell_save,
+            own_shell_remove,
             session_reconnect,
             session_duplicate,
             session_discard,

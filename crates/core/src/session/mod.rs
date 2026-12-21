@@ -74,9 +74,11 @@ pub use forward::{
 };
 use input::{Input, InputQueue};
 pub use input::{INPUT_ROOM, MAX_INPUT_QUEUED};
+pub(crate) use local::own_name;
 pub use local::{
-    local_environment, local_shell_for, local_shells, local_start_folder, pick_local_shell,
-    LocalShell, LocalTarget, CLI_VARIABLE, WORKSPACE_VARIABLE,
+    join_arguments, local_environment, local_shell_for, local_shells, local_start_folder,
+    pick_local_shell, split_arguments, LocalShell, LocalTarget, OwnShell, OwnShellRuns,
+    CLI_VARIABLE, WORKSPACE_VARIABLE,
 };
 pub use login_answer::{
     LoginAnswered, LoginAnswers, LoginPatterns, DEFAULT_PASSWORD_PROMPT, DEFAULT_PROMPT,
@@ -2853,7 +2855,7 @@ impl SessionManager {
                     })
                 }
                 SessionTarget::Serial(target) => serial::run(target, serial_ports, &mut link).await,
-                SessionTarget::Local(target) => local::run(target, &mut link).await,
+                SessionTarget::Local(target) => local::run_shell(target, &mut link).await,
                 SessionTarget::SystemSsh(target) => {
                     system_ssh::run(target, known_hosts, &mut link).await
                 }

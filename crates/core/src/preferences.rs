@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
 use crate::keymap::{self, KeyAction, ResolvedKey};
+use crate::session::{own_name, OwnShell};
 
 /// The preferences file's name inside the data folder.
 const FILE_NAME: &str = "preferences.yaml";
@@ -321,6 +322,14 @@ pub struct Preferences {
     /// [`crate::session::local_shells`]. Empty: the first one (on Windows
     /// PowerShell, elsewhere the login shell).
     pub local_shell: String,
+    /// The local shells of the user's own (#210), listed beside the
+    /// computer's; `local_shell` names one by its id (`own:Name`). A
+    /// preference, never a workspace setting: a shared workspace must not
+    /// name a program for this computer to run. An older version of the app
+    /// does not know the key: it opens its first shell for such an id, and
+    /// leaves the list out when it saves.
+    #[serde(default)]
+    pub own_shells: Vec<OwnShell>,
     /// A git repository on this computer (#163) that each config backup run
     /// is committed to, one file per host and one commit per run. Empty:
     /// none, as it starts. A preference, not a workspace setting: a shared
@@ -389,6 +398,7 @@ impl Default for Preferences {
             left_panel_hidden: false,
             button_bar_hidden: false,
             local_shell: String::new(),
+            own_shells: Vec::new(),
             config_git_repository: String::new(),
             log_folder: String::new(),
             log_file_name: String::new(),
@@ -455,6 +465,13 @@ impl Preferences {
             button_bar_hidden: read(&mapping, "button_bar_hidden")
                 .unwrap_or(defaults.button_bar_hidden),
             local_shell: read(&mapping, "local_shell").unwrap_or(defaults.local_shell),
+            // One by one: a slip in one costs only that one, but costs it
+            // whole (without an argument it would do something else).
+            own_shells: read::<Vec<Value>>(&mapping, "own_shells")
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|shell| serde_norway::from_value(shell).ok())
+                .collect(),
             config_git_repository: read(&mapping, "config_git_repository")
                 .unwrap_or(defaults.config_git_repository),
             log_folder: read(&mapping, "log_folder").unwrap_or(defaults.log_folder),
@@ -529,6 +546,12 @@ impl Preferences {
         put("left_panel_hidden", preferences.left_panel_hidden.into());
         put("button_bar_hidden", preferences.button_bar_hidden.into());
         put("local_shell", Value::String(preferences.local_shell));
+        if !preferences.own_shells.is_empty() {
+            put(
+                "own_shells",
+                serde_norway::to_value(preferences.own_shells).map_err(io::Error::other)?,
+            );
+        }
         put(
             "config_git_repository",
             Value::String(preferences.config_git_repository),
@@ -597,6 +620,29 @@ impl Preferences {
             family.into()
         };
         self.local_shell = self.local_shell.trim().to_string();
+        // Own shells: each with a program and a name no other has.
+        let mut own_shells: Vec<OwnShell> = Vec::new();
+        for shell in std::mem::take(&mut self.own_shells) {
+            let mut shell = shell.normalized();
+            if shell.program.is_empty() {
+                continue;
+            }
+            let name = shell.name.clone();
+            let taken = |name: &str| own_shells.iter().any(|other| other.is_named(name));
+            let mut number = 2;
+            while taken(&shell.name) {
+                shell.name = format!("{name} ({number})");
+                number += 1;
+            }
+            own_shells.push(shell);
+        }
+        self.own_shells = own_shells;
+        // The default is never one that is gone.
+        if own_name(&self.local_shell)
+            .is_some_and(|name| !self.own_shells.iter().any(|shell| shell.is_named(name)))
+        {
+            self.local_shell = String::new();
+        }
         self.config_git_repository = self.config_git_repository.trim().to_string();
         self.log_folder = self.log_folder.trim().to_string();
         // A template that does not parse is not kept (the Settings panel
@@ -671,6 +717,48 @@ impl Preferences {
         self.keymap_resolved = keymap::resolve(&keymap, &self.shortcuts, &self.snippet_keys);
         self.keymap = keymap;
         self
+    }
+
+    /// Adds `shell` to the local shells of the user's own, or puts it in the
+    /// place of the one named `replacing` (the default follows its name).
+    /// An error if another one has its name.
+    pub fn put_own_shell(
+        &mut self,
+        shell: OwnShell,
+        replacing: Option<&str>,
+    ) -> Result<(), String> {
+        let place = replacing.and_then(|name| {
+            self.own_shells
+                .iter()
+                .position(|other| other.is_named(name))
+        });
+        let same_name =
+            |(at, other): (usize, &OwnShell)| Some(at) != place && other.is_named(&shell.name);
+        if self.own_shells.iter().enumerate().any(same_name) {
+            return Err(format!(
+                "there is a local shell named {} already: give this one another name",
+                shell.name
+            ));
+        }
+        match place {
+            Some(at) => {
+                if own_name(&self.local_shell)
+                    .is_some_and(|name| self.own_shells[at].is_named(name))
+                {
+                    self.local_shell = shell.id();
+                }
+                self.own_shells[at] = shell;
+            }
+            None => self.own_shells.push(shell),
+        }
+        Ok(())
+    }
+
+    /// Takes the local shell of the user's own named `name` away; the
+    /// computer's first shell is the default again if it was.
+    pub fn remove_own_shell(&mut self, name: &str) {
+        self.own_shells.retain(|shell| !shell.is_named(name));
+        *self = std::mem::take(self).normalized();
     }
 
     /// What the key `chord` (as written in the keymap) pastes, if it is a

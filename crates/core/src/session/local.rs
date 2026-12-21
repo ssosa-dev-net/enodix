@@ -27,6 +27,12 @@ use super::output::Flow;
 use super::serial::wait_on_thread;
 use super::{CloseReason, Command, Link, OpenError, SessionState, TerminalSize, TerminalType};
 
+mod git_bash;
+mod own;
+
+pub(crate) use own::own_name;
+pub use own::{join_arguments, split_arguments, OwnShell};
+
 /// How much is read from the pty at a time.
 const READ_SIZE: usize = 4096;
 
@@ -101,14 +107,29 @@ pub struct LocalTarget {
 #[serde(rename_all = "camelCase")]
 pub struct LocalShell {
     /// What a preference and [`LocalShell::target`] name it by: stable
-    /// (`powershell`, `cmd`, `wsl:Ubuntu`, `login`, `/bin/zsh`).
+    /// (`powershell`, `cmd`, `git-bash`, `wsl:Ubuntu`, `login`, `/bin/zsh`,
+    /// `own:Name`).
     pub id: String,
     /// What the interface shows: `PowerShell`, `Ubuntu (WSL)`.
     pub name: String,
+    /// For one of the user's own (#210), what it runs; `None` for a shell
+    /// the computer has by itself.
+    pub own: Option<OwnShellRuns>,
     #[serde(skip)]
     program: String,
     #[serde(skip)]
     args: Vec<String>,
+}
+
+/// What a shell of the user's own runs, as the preferences show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnShellRuns {
+    pub program: String,
+    /// The arguments as the user would type them ([`join_arguments`]).
+    pub arguments: String,
+    /// Why it cannot be opened now ([`OwnShell::problem`]), if it cannot.
+    pub problem: Option<String>,
 }
 
 impl LocalShell {
@@ -116,8 +137,24 @@ impl LocalShell {
         Self {
             id: id.into(),
             name: name.into(),
+            own: None,
             program: program.into(),
             args: args.iter().map(|arg| (*arg).into()).collect(),
+        }
+    }
+
+    /// One of the user's own; `problem` is what the list says of it.
+    fn own(shell: &OwnShell, problem: Option<String>) -> Self {
+        Self {
+            id: shell.id(),
+            name: shell.name.clone(),
+            own: Some(OwnShellRuns {
+                program: shell.program.clone(),
+                arguments: shell.arguments(),
+                problem,
+            }),
+            program: shell.program.clone(),
+            args: shell.args.clone(),
         }
     }
 
@@ -138,9 +175,20 @@ impl LocalShell {
 
 /// The shells this computer has, the first being what an unset preference
 /// opens: on Windows PowerShell (`pwsh` if installed, else Windows
-/// PowerShell), cmd and each installed WSL distribution; elsewhere the
-/// user's login shell (`$SHELL`) and the others `/etc/shells` lists.
-pub fn local_shells() -> Vec<LocalShell> {
+/// PowerShell), cmd, Git Bash if Git for Windows is installed and each
+/// installed WSL distribution; elsewhere the user's login shell (`$SHELL`)
+/// and the others `/etc/shells` lists. The user's own (`own`, from the
+/// preferences) come after them, so the first stays the computer's.
+pub fn local_shells(own: &[OwnShell]) -> Vec<LocalShell> {
+    let mut shells = computer_shells();
+    shells.extend(
+        own.iter()
+            .map(|shell| LocalShell::own(shell, shell.problem())),
+    );
+    shells
+}
+
+fn computer_shells() -> Vec<LocalShell> {
     if cfg!(windows) {
         windows_shells(true)
     } else {
@@ -156,9 +204,25 @@ pub fn local_shells() -> Vec<LocalShell> {
 /// [`local_shells`] it never asks WSL what is installed: a `wsl:` id is
 /// taken as it is (an unknown distribution then shows `wsl.exe`'s own
 /// message in the tab), and any other id is looked up among the shells that
-/// need no listing. An unset or unknown id gives the first shell.
-pub fn local_shell_for(chosen: Option<&str>) -> Option<LocalShell> {
+/// need no listing. An unset or unknown id gives the first shell, but the id
+/// of a shell of the user's own that `own` no longer has is an error: it
+/// named a program, and another one is no stand-in for it.
+///
+/// An id is only ever looked up. Nothing in it is run, so a saved tab cannot
+/// name a program.
+pub fn local_shell_for(chosen: Option<&str>, own: &[OwnShell]) -> Result<LocalShell, String> {
     let chosen = chosen.map(str::trim).filter(|id| !id.is_empty());
+    if let Some(name) = chosen.and_then(own_name) {
+        return own
+            .iter()
+            .find(|shell| shell.is_named(name))
+            .map(|shell| LocalShell::own(shell, None))
+            .ok_or_else(|| format!("the preferences no longer have a local shell named {name}"));
+    }
+    computer_shell_for(chosen).ok_or_else(|| "this computer has no shell to open".into())
+}
+
+fn computer_shell_for(chosen: Option<&str>) -> Option<LocalShell> {
     if cfg!(windows) {
         if let Some(distribution) = chosen.and_then(wsl_id) {
             return Some(wsl_shell(distribution));
@@ -166,7 +230,7 @@ pub fn local_shell_for(chosen: Option<&str>) -> Option<LocalShell> {
         let shells = windows_shells(false);
         return pick_local_shell(&shells, chosen).cloned();
     }
-    let shells = local_shells();
+    let shells = computer_shells();
     pick_local_shell(&shells, chosen).cloned()
 }
 
@@ -276,6 +340,15 @@ fn windows_shells(with_wsl: bool) -> Vec<LocalShell> {
         ));
     }
     shells.push(LocalShell::new("cmd", "Command Prompt", "cmd.exe", &[]));
+    if let Some(bash) = git_bash::find() {
+        // A login shell reads Git's own profile (its prompt and `PATH`).
+        shells.push(LocalShell::new(
+            "git-bash",
+            "Git Bash",
+            &bash.to_string_lossy(),
+            &["--login", "-i"],
+        ));
+    }
     if with_wsl {
         for distribution in wsl_distributions() {
             shells.push(wsl_shell(&distribution));
@@ -392,6 +465,34 @@ fn parse_wsl_list(output: &[u8]) -> Vec<String> {
 enum Job {
     /// Counted against the session's input until written (#98).
     Write(super::Input),
+}
+
+/// Runs a shell of this computer over `link` until it ends, its program
+/// found first ([`own::runnable`]): what starts is the file at a full path,
+/// never one that a bare name happens to match in the current folder.
+pub(super) async fn run_shell(target: LocalTarget, link: &mut Link) -> CloseReason {
+    let program = target.program.trim().to_string();
+    let looked_for = target.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        let (program, args) = own::runnable(&looked_for.program, &looked_for.args)?;
+        match program.into_os_string().into_string() {
+            Ok(program) => Ok((program, args)),
+            Err(_) => Err("its path is not valid Unicode".to_string()),
+        }
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()));
+    match found {
+        Ok((program, args)) => {
+            let target = LocalTarget {
+                program,
+                args,
+                ..target
+            };
+            run(target, link).await
+        }
+        Err(reason) => CloseReason::Failed(OpenError::LocalShell { program, reason }),
+    }
 }
 
 /// Runs one local session over `link` until it ends.
@@ -592,16 +693,28 @@ fn pty_size(size: TerminalSize) -> PtySize {
     }
 }
 
-/// Why a program could not be started, with a hint for the usual cause.
+/// Why a program could not be started, in words for the usual causes.
 fn open_failure(error: &io::Error) -> String {
     let text = error.to_string();
-    if text.to_lowercase().contains("no such file")
-        || text.to_lowercase().contains("cannot find")
-        || text.to_lowercase().contains("not found")
+    // On Windows portable-pty puts the whole command line before the reason.
+    let reason = text
+        .rsplit_once(" failed: ")
+        .map_or(text.as_str(), |(_, reason)| reason);
+    let is = |code: u32| reason.ends_with(&format!("(os error {code})"));
+    if cfg!(windows) && (is(193) || is(216)) || cfg!(unix) && is(8) {
+        return "it is not a program this computer can run; to run a script, name the program that reads it and give the script as an argument".into();
+    }
+    if cfg!(windows) && is(740) {
+        return "it must run as administrator, which a tab cannot do unless the app does".into();
+    }
+    let lower = reason.to_lowercase();
+    if lower.contains("no such file")
+        || lower.contains("cannot find")
+        || lower.contains("not found")
     {
-        format!("{text} (is the shell installed, and is it on the PATH?)")
+        format!("{reason} (is the shell installed, and is it on the PATH?)")
     } else {
-        text
+        reason.into()
     }
 }
 
@@ -763,10 +876,10 @@ Use 'wsl.exe --install' to install.
     #[test]
     fn opening_a_shell_never_asks_wsl() {
         *WSL_LISTED.lock().unwrap() = None;
-        let wsl = local_shell_for(Some("wsl:Ubuntu")).unwrap();
+        let wsl = local_shell_for(Some("wsl:Ubuntu"), &[]).unwrap();
         assert_eq!(wsl.target(None, Vec::new()).args, ["-d", "Ubuntu"]);
-        assert_eq!(local_shell_for(Some("cmd")).unwrap().id, "cmd");
-        assert!(local_shell_for(None).is_some());
+        assert_eq!(local_shell_for(Some("cmd"), &[]).unwrap().id, "cmd");
+        assert!(local_shell_for(None, &[]).is_ok());
         assert!(WSL_LISTED.lock().unwrap().is_none());
     }
 }
