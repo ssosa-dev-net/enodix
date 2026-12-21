@@ -266,6 +266,12 @@ export function openFiles(id: string) {
   openView("files", id);
 }
 
+/** Opens the port forwards of the host `id` in a tab of their own, without
+ * a terminal (or brings it forward, #126). */
+export function openForwards(id: string) {
+  openView("forwards", id);
+}
+
 /** Opens the CSV import tab (or brings it forward) with `folder` as its
  * target. */
 export function openCsvImport(folder: string) {

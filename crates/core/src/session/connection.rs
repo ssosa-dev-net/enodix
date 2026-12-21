@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 
+use super::forward::Forwards;
 pub(crate) use super::ssh::SubsystemRefusal;
-use super::ssh::{self, Connected};
+use super::ssh::{self, Connected, DeviceConnection};
 use super::{
     HostKeyAsker, HostKeyDecision, HostKeyQuestion, LockGate, LoginPrompt, NegotiatedAlgorithms,
     OpenError, Prompter, QuestionId, QuestionIds, Reply, SessionEvent, SshTarget, UserWait,
@@ -154,6 +155,18 @@ impl FileConnection {
         moves: Vec<crate::credentials::AddressChange>,
         gate: Option<LockGate>,
     ) -> Opening {
+        Self::open_carrying(target, known_hosts, moves, gate, None)
+    }
+
+    /// [`Self::open_gated`], whose device may also open channels for the
+    /// remote forwards that `remote_forwards` requested of it (#126).
+    pub(super) fn open_carrying(
+        target: SshTarget,
+        known_hosts: KnownHosts,
+        moves: Vec<crate::credentials::AddressChange>,
+        gate: Option<LockGate>,
+        remote_forwards: Option<std::sync::Weak<Forwards>>,
+    ) -> Opening {
         let (events_tx, events) = mpsc::unbounded_channel();
         let (asked_tx, mut asked) = mpsc::unbounded_channel();
         let (answers_tx, answers) = mpsc::unbounded_channel();
@@ -184,8 +197,13 @@ impl FileConnection {
         };
         let task = tokio::spawn(async move {
             let opened = {
-                let opening =
-                    ssh::open_connection(&target, known_hosts.clone(), asker, &mut prompter);
+                let opening = ssh::open_connection(
+                    &target,
+                    known_hosts.clone(),
+                    asker,
+                    &mut prompter,
+                    remote_forwards,
+                );
                 tokio::pin!(opening);
                 loop {
                     tokio::select! {
@@ -292,6 +310,17 @@ impl FileConnection {
         if let Some(closing) = self.connected.closing() {
             closing.await;
         }
+    }
+
+    /// The device's connection, for port forwards to open channels on:
+    /// any number, beside the one channel it carries.
+    pub(super) fn device(&self) -> DeviceConnection {
+        self.connected.device()
+    }
+
+    /// Drops the login it was opened with, wiped: it connects no more.
+    pub(super) fn forget_login(&mut self) {
+        self.target.wipe();
     }
 
     /// The channel it may carry, unless one is open already.

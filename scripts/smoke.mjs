@@ -198,6 +198,7 @@ async function closePreferences(evaluate) {
  * host's header that holds each action, by the action's own marker. */
 const HOST_MENU_OF = {
   "data-open-files": "open",
+  "data-open-forwards": "open",
   "data-open-logs": "open",
   "data-open-config-history": "open",
   "data-host-run-snippet": "run",
@@ -19939,6 +19940,121 @@ async function screensOf080({
     );
   };
 
+  // ---- The same host's forwards without a terminal (#126), from its
+  // context menu: a tab of their own that asks what the terminal asked
+  // (nothing was remembered), opens no session, carries both, stops and
+  // starts one, and closes every port with the tab. Then the palette's
+  // action, which brings the open tab forward, and a host with none.
+  const forwardsWithoutTerminal = async ({ forwarding, targetPort }) => {
+    const id = "Lab/fwd-r1.yaml";
+    const tab = `.slot.view [data-view=forwards][data-host="${id}"]`;
+    const inTab = (selector) => `${tab} ${selector}`;
+    const card = (name) => inTab(`[data-remote-question=${name}]`);
+    const refused = (port) =>
+      readFromPort(port).then(
+        () => false,
+        (error) => error.code === "ECONNREFUSED",
+      );
+    const fromMenu = async (row) => {
+      await mouseClick(evaluate, row, { button: "right" });
+      await until("Port forwards in the context menu", () =>
+        exists("[role=menu] [data-menu=port-forwards]"),
+      );
+      await mouseClick(evaluate, "[role=menu] [data-menu=port-forwards]");
+    };
+    const rowText = (name) => text(inTab(`[data-forward-row=${name}]`));
+
+    await fromMenu(forwarding.row);
+    for (const name of ["web", "proxy"]) {
+      await until(`the question about ${name} over the tab`, () =>
+        exists(`${card(name)} [data-decision=openThisSession]:not(:disabled)`),
+      );
+      if (name === "web") {
+        if (!(await refused(FORWARD_PORT)))
+          fail("the tab's forward listened before it was approved");
+        await screenshot("forwards-tab-question");
+      }
+      await mouseClick(
+        evaluate,
+        `${card(name)} [data-decision=openThisSession]`,
+      );
+    }
+    await until("both forwards open in the tab", () =>
+      exists(
+        `${tab}[data-forwards-state=connected]:has([data-forward-row=web][data-forward-state=listening]):has([data-forward-row=proxy][data-forward-state=listening])`,
+      ),
+    );
+    if (await exists("[data-forwards-marker]"))
+      fail("forwards without a terminal opened a session");
+    const proxyPort = Number(
+      /SOCKS5 proxy on 127\.0\.0\.1:(\d+)/.exec(await rowText("proxy"))?.[1] ??
+        0,
+    );
+    if (!proxyPort) fail(`the tab lists ${await rowText("proxy")}`);
+    if ((await readFromPort(FORWARD_PORT)) !== "forward-target-ok\n")
+      fail("the tab's local forward did not reach its target");
+    if (
+      (await readThroughSocks(proxyPort, targetPort)) !== "forward-target-ok\n"
+    )
+      fail("the tab's SOCKS proxy did not reach its target");
+    await screenshot("forwards-tab");
+    step(
+      "a host's forwards opened in a tab without a terminal, after the terminal's questions, and both carried data",
+    );
+
+    await mouseClick(evaluate, inTab("[data-forward-stop=web]"));
+    await until("Start offered for the stopped forward", () =>
+      exists(inTab("[data-forward-start=web]")),
+    );
+    await until("the stopped forward's port closed", () =>
+      refused(FORWARD_PORT),
+    );
+    await mouseClick(evaluate, inTab("[data-forward-start=web]"));
+    await until("the forward open again", () =>
+      exists(inTab("[data-forward-stop=web]")),
+    );
+    if ((await readFromPort(FORWARD_PORT)) !== "forward-target-ok\n")
+      fail("the forward started again did not reach its target");
+
+    // The palette names the selected host, and shows the tab it has.
+    await mouseClick(evaluate, forwarding.row);
+    await pressKey(evaluate, "k", "KeyK", 2);
+    await until("the palette", () => exists("input[name=palette-query]"));
+    await paletteChoose(
+      evaluate,
+      "port forwards",
+      '[data-palette-command="port-forwards"]',
+    );
+    await until(
+      "the palette closed",
+      async () => !(await exists("input[name=palette-query]")),
+    );
+    const tabs = await evaluate(
+      `document.querySelectorAll(${JSON.stringify(tab)}).length`,
+    );
+    if (tabs !== 1) fail(`the host has ${tabs} Port forwards tabs`);
+
+    await closeTabOf(evaluate, tab);
+    for (const port of [FORWARD_PORT, proxyPort])
+      await until(`port ${port} closed with the tab`, () => refused(port));
+    step(
+      "one forward stopped and started again; the palette showed the same tab; closing it closed both ports",
+    );
+
+    const none = await labHost("fwd-none");
+    await fromMenu(none.row);
+    const noneTab =
+      '.slot.view [data-view=forwards][data-host="Lab/fwd-none.yaml"]';
+    await until("the host with no forwards said so", () =>
+      exists(
+        `${noneTab}[data-forwards-state=none] [data-forwards-action=edit-host]`,
+      ),
+    );
+    await closeTabOf(evaluate, noneTab);
+    await removeHost(none);
+    step("a host with no forwards says so and offers its editor");
+  };
+
   // ---- Local shell (#22), from quick connect's third mode.
   await until("the connect view", () => exists(".slot.connect"));
   await mouseClick(evaluate, ".slot.connect [data-quick-mode=local]");
@@ -20126,6 +20242,7 @@ async function screensOf080({
       ),
     );
     step("Stop closed one forward; closing the session closed the other");
+    await forwardsWithoutTerminal({ forwarding, targetPort });
     await removeHost(forwarding);
   } finally {
     target.close();

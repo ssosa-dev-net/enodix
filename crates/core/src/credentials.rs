@@ -1303,6 +1303,21 @@ impl<'a> Profiles<'a> {
         Ok(())
     }
 
+    /// Why the port forwards of the host `id` cannot be opened without a
+    /// terminal (#126), if they cannot: its settings reach it otherwise
+    /// than over SSH, which alone carries them.
+    pub fn forwards_refusal(&self, id: &HostId) -> Result<(), ProfileError> {
+        let way = match self.resolve(id)?.settings.protocol.value {
+            Protocol::Ssh => return Ok(()),
+            Protocol::Telnet => "telnet",
+            Protocol::Serial => "a serial port",
+            Protocol::Raw => "raw TCP",
+        };
+        Err(ProfileError::Invalid(format!(
+            "{id} is reached over {way}, and port forwards go over SSH"
+        )))
+    }
+
     /// The target for reaching the host `id` over raw TCP (#133), whatever
     /// protocol its settings name, through its jump hosts like
     /// [`Self::telnet_target`]. Raw has no default port: a host that sets

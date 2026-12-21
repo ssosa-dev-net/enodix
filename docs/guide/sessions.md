@@ -1122,6 +1122,41 @@ proxy, credential profile and legacy crypto); otherwise each asks as a
 workspace's does, until you keep it for where the host is now. A job, a backup on login, a duplicate or a second
 channel opens none of them.
 
+### Port forwards without a terminal
+
+To use a host's forwards and nothing else, as `ssh -N` does, choose **Port
+forwards** in its context menu in the Hosts view, under **Open** in its
+details, or in the command palette (**Port forwards of** *host*, for the
+selected host). It is offered for SSH hosts. A tab opens with a connection
+of its own, through the host's jump hosts and proxy and with its credential
+profile, and asks for no shell on the device. It opens the forwards a
+terminal session to the host would, the workspace's and your own.
+
+The tab asks what a terminal's pane asks, in the same order: each forward
+the workspace asks for and you have not approved (**Leave it closed**, **Open
+for this tab** or **Always open this forward on** *host*, an answer that
+counts for terminals too), then the host key, the password, a key's
+passphrase or a one-time code. Until you answer, nothing listens and nothing
+reaches the device. If you leave every forward closed, it does not connect.
+Your SSH agent is never forwarded on this connection.
+
+Once connected, each forward is listed with where it listens, how many
+connections it carries and why the last one failed, if one did. **Stop**
+closes one and ends its connections; **Start** opens one that is stopped or
+failed, and asks first if you had left it closed.
+
+The connection sends keepalives even when the host's settings turn them
+off, since you type nothing that would show a dead link. When it is lost,
+every forward closes, and the tab says why and offers **Connect again**; it
+never connects again by itself. Closing the tab, switching workspace or
+closing the app closes the connection and every port. A saved layout does
+not keep the tab, so no port opens because the app started. Locking the
+vault leaves an open connection as it is; the next one waits for the master
+password.
+
+A host with no forwards says so, with **Edit host** to add some. A change to
+a host's forwards counts from the tab's next connection.
+
 ## Local shell
 
 A local shell is a program on your computer in a terminal tab: on Windows
@@ -1468,7 +1503,9 @@ and a serial line send what the terminal does, the keypad included. The Backspac
   reach the device and run. For a paste you may need to stop, set a **Paste
   line delay (ms)** or **Paste waits for the prompt (s)** on the host.
 - Port forwards share the terminal's connection: while the terminal is
-  paused (its window cannot keep up with the output), they pause with it. A duplicate or a
+  paused (its window cannot keep up with the output), they pause with it;
+  open them [without a terminal](#port-forwards-without-a-terminal) to keep
+  them apart. A duplicate or a
   second channel of a session opens none. A device's connection for a remote
   forward is matched by the port and address it listens on, as the device
   names them; a device that names its address differently than it was asked

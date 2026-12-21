@@ -61,10 +61,11 @@ struct Client {
     /// The agent the server may reach back to, when the session forwards
     /// one; without one, the server's agent channels are refused.
     forward_agent: Option<SshAgent>,
-    /// The remote port forwards (#126) of the terminal session this is the
-    /// device's connection of: the only `forwarded-tcpip` channels its
-    /// server may open are for one of those it requested. `None` (a jump
-    /// host, a file connection): every such channel is refused.
+    /// The remote port forwards (#126) of the terminal session, or of the
+    /// connection without one, this is the device's connection of: the only
+    /// `forwarded-tcpip` channels its server may open are for one of those
+    /// it requested. `None` (a jump host, a file connection): every such
+    /// channel is refused.
     remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
     /// The certificate authorities trusted for this host (`@cert-authority`
     /// lines of the known hosts): host certificates are asked for only when
@@ -608,8 +609,8 @@ pub(super) async fn run(
     }
 }
 
-/// A terminal session's connection to the device, for its forwards to open
-/// channels on.
+/// A terminal session's connection to the device, or one without a
+/// terminal, for its forwards to open channels on.
 #[derive(Clone)]
 pub(super) struct DeviceConnection {
     connection: Arc<Handle<Client>>,
@@ -1873,8 +1874,8 @@ struct Hop<'a> {
     followed: Option<Followed>,
     /// The agent the device may use, when the session forwards one.
     forward_agent: Option<SshAgent>,
-    /// The terminal session's forwards, whose remote ones the device may
-    /// open channels for (#126).
+    /// The connection's forwards, whose remote ones the device may open
+    /// channels for (#126).
     remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
     /// The proxy this computer's TCP connection to the hop goes through
     /// (#127): only ever the first hop's.
@@ -2789,11 +2790,12 @@ async fn close(connection: &Handle<Client>, jumps: &[Handle<Client>]) -> CloseRe
 }
 
 /// A connection to the device, through its jump hosts, that is logged in
-/// and has opened no channel: a file connection's.
+/// and has opened no channel: a file connection's, or one for forwards
+/// alone.
 pub(super) struct Connected {
     /// The device's connection first, then the jump hosts', the nearest
     /// first: the order they are closed in.
-    connections: Vec<Handle<Client>>,
+    connections: Vec<Arc<Handle<Client>>>,
     /// The jump hosts' names, in connect order.
     jump_names: Vec<String>,
     /// What each hop agreed on, jump hosts first.
@@ -2810,12 +2812,14 @@ pub(super) struct Connected {
 }
 
 /// [`open_shell`] without the shell: [`connect_device`], watching why the
-/// device's connection ends.
+/// device's connection ends. The device may open channels for the remote
+/// forwards of `remote_forwards`, if given.
 pub(super) async fn open_connection(
     target: &SshTarget,
     known_hosts: KnownHosts,
     asker: HostKeyAsker,
     prompter: &mut Prompter,
+    remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
 ) -> Result<Connected, OpenError> {
     let (ended_tx, ended) = watch::channel(None);
     let channels_ended = ChannelsEnded::default();
@@ -2823,10 +2827,17 @@ pub(super) async fn open_connection(
         ended: ended_tx,
         channels_ended: channels_ended.clone(),
     };
-    let (connection, jumps, algorithms, proxy_command, _) =
-        connect_device(target, known_hosts, asker, prompter, Some(followed), None).await?;
-    let mut connections = vec![connection];
-    connections.extend(jumps.into_iter().rev());
+    let (connection, jumps, algorithms, proxy_command, _) = connect_device(
+        target,
+        known_hosts,
+        asker,
+        prompter,
+        Some(followed),
+        remote_forwards,
+    )
+    .await?;
+    let mut connections = vec![Arc::new(connection)];
+    connections.extend(jumps.into_iter().rev().map(Arc::new));
     Ok(Connected {
         connections,
         jump_names: target.jump_hosts.iter().map(|j| j.name.clone()).collect(),
@@ -2938,6 +2949,14 @@ impl Connected {
                 stage: ConnectStage::Channel,
             }
             .to_string()),
+        }
+    }
+
+    /// The device's connection, for forwards to open channels on.
+    pub(super) fn device(&self) -> DeviceConnection {
+        DeviceConnection {
+            connection: self.connections[0].clone(),
+            timeout: self.connect_timeout,
         }
     }
 
