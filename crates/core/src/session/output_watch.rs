@@ -27,12 +27,16 @@ struct Shared {
     state: Mutex<State>,
     /// Raised on output and on the end.
     changed: Notify,
+    /// Raised for everyone waiting at the end ([`OutputEnd`]).
+    ended: Notify,
 }
 
 #[derive(Default)]
 struct State {
     pending: Vec<u8>,
     closed: bool,
+    /// Output was dropped untaken since [`OutputWatch::take_dropped`].
+    dropped: bool,
 }
 
 impl Shared {
@@ -69,6 +73,12 @@ impl OutputWatch {
         std::mem::take(&mut self.shared.lock().pending)
     }
 
+    /// Whether output was dropped untaken (more than [`WATCH_LIMIT`]
+    /// behind) since the last call (#161: a script is told it missed some).
+    pub fn take_dropped(&mut self) -> bool {
+        std::mem::take(&mut self.shared.lock().dropped)
+    }
+
     /// Whether the connection has ended and everything read before was
     /// taken.
     pub fn is_over(&self) -> bool {
@@ -83,6 +93,44 @@ impl OutputWatch {
         OutputSignal {
             shared: self.shared.clone(),
         }
+    }
+
+    /// Something to wait on for the end of this watch's connection,
+    /// without taking its output (#161: a script's hold on a session ends
+    /// with the connection it was granted on, whether or not the script
+    /// reads).
+    pub fn end_signal(&self) -> OutputEnd {
+        OutputEnd {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+/// Resolves once a watch's connection has ended: see
+/// [`OutputWatch::end_signal`]. Any number may wait.
+pub struct OutputEnd {
+    shared: Arc<Shared>,
+}
+
+impl OutputEnd {
+    /// Waits until the connection has ended (at once if it has).
+    pub async fn ended(&self) {
+        loop {
+            let ended = self.shared.ended.notified();
+            tokio::pin!(ended);
+            // Registered before looking, so an end in between wakes it.
+            ended.as_mut().enable();
+            if self.shared.lock().closed {
+                return;
+            }
+            ended.await;
+        }
+    }
+}
+
+impl std::fmt::Debug for OutputEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputEnd").finish_non_exhaustive()
     }
 }
 
@@ -155,6 +203,7 @@ impl Watchers {
                 let over = state.pending.len().saturating_sub(WATCH_LIMIT);
                 if over > 0 {
                     state.pending.drain(..over);
+                    state.dropped = true;
                 }
             }
             shared.changed.notify_one();
@@ -170,6 +219,7 @@ impl Watchers {
             if let Some(shared) = watch.upgrade() {
                 shared.lock().closed = true;
                 shared.changed.notify_one();
+                shared.ended.notify_waiters();
             }
         }
     }

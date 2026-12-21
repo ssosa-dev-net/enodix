@@ -92,7 +92,7 @@ pub use origin::{HostOrigin, HostSession, HostWay, ReconnectRefused, Reconnectio
 use output::Flow;
 pub use output::{OutputOptions, SessionEvents};
 use output_watch::Watchers;
-pub use output_watch::{OutputSignal, OutputWatch, WATCH_LIMIT};
+pub use output_watch::{OutputEnd, OutputSignal, OutputWatch, WATCH_LIMIT};
 pub use own_forward::{
     HostOwnForwards, OwnForward, OwnForwardError, OwnForwards, OwnTarget,
     FILE_NAME as OWN_FORWARDS_FILE,
@@ -132,7 +132,7 @@ pub use system_ssh::{
 };
 
 /// Identifies one session within its [`SessionManager`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionId(pub u64);
 
 /// Terminal dimensions in character cells.

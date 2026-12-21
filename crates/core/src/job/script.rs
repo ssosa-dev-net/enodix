@@ -321,6 +321,9 @@ impl Runner {
             .map(|agent| agent.grant(&self.name, &script.scope, script.profiles.iter().cloned()));
         if let Some(grant) = &grant {
             command.env(AGENT_TOKEN_VARIABLE, grant.token().as_str());
+            // Its script may be granted this workspace's live sessions
+            // (#161), and no other's.
+            grant.in_workspace(&script.root);
         }
         let not_started = |error: io::Error| {
             format!(

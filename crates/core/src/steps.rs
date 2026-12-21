@@ -703,7 +703,7 @@ pub(crate) fn prompt_end(prompt: Option<&str>) -> Result<(String, Regex), String
 /// Ctrl-U, `reload` runs `reload`). Refused, never shown with marks: a
 /// stepped snippet is a script, and needs none. Line breaks are not counted
 /// here (a line is cut at its first one).
-fn holds_controls(text: &str) -> Option<String> {
+pub(crate) fn holds_controls(text: &str) -> Option<String> {
     let found = control_characters(text, true);
     if found.is_empty() {
         return None;
@@ -812,10 +812,26 @@ impl Pattern {
     }
 
     /// Where it first shows in `text`: the start and end of the match.
-    fn find(&self, text: &str) -> Option<(usize, usize)> {
+    pub(crate) fn find(&self, text: &str) -> Option<(usize, usize)> {
         self.regex
             .find(text)
             .map(|found| (found.start(), found.end()))
+    }
+
+    /// Where it first shows in `text` from `start` on (what comes before
+    /// counts for `^` and `\b`): the start and end of the match.
+    pub(crate) fn find_at(&self, text: &str, start: usize) -> Option<(usize, usize)> {
+        self.regex
+            .find_at(text, start)
+            .map(|found| (found.start(), found.end()))
+    }
+
+    /// The longest text a match can be, in bytes, if that is known: the
+    /// text's own length for plain text, `None` for a regular expression.
+    pub(crate) fn longest_match(&self) -> Option<usize> {
+        let expression =
+            self.source.len() >= 2 && self.source.starts_with('/') && self.source.ends_with('/');
+        (!expression).then_some(self.source.len())
     }
 
     /// What it keeps from `text` (#162): its first group if it has one and
@@ -1725,7 +1741,8 @@ impl StepRuns {
         origin: InputOrigin,
         paste: Option<u64>,
     ) -> Vec<SessionId> {
-        if origin == InputOrigin::Reply {
+        // A script's own input (#161) is never the user's: it stops nothing.
+        if matches!(origin, InputOrigin::Reply | InputOrigin::Script) {
             return targets;
         }
         let pasted = matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste);

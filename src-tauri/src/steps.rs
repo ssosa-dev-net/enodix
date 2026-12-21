@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use enodix_core::guard::{CommandGuard, GuardHit};
+use enodix_core::script_sessions::ScriptSessions;
 use enodix_core::session::{SessionId, SessionManager, SessionRecords};
 use enodix_core::steps::{Permission, RunEvent, StepRuns, StepsPlan};
 use enodix_core::template::Variables;
@@ -129,6 +130,7 @@ pub(super) async fn steps_start(
     manager: State<'_, SessionManager>,
     tabs: State<'_, Tabs>,
     runs: State<'_, StepRuns>,
+    scripts: State<'_, ScriptSessions>,
     id: u64,
     name: String,
     answers: BTreeMap<String, String>,
@@ -143,7 +145,10 @@ pub(super) async fn steps_start(
     runs.start(&manager, SessionId(id), plan, &permission, move |event| {
         let _ = on_event.send(event);
     })
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    // Steps take the session back from a script that drives it (#161).
+    scripts.steps_started(SessionId(id));
+    Ok(())
 }
 
 /// What a run of steps may start on, with the user's preferences.

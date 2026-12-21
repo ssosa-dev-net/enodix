@@ -1036,7 +1036,10 @@ impl Recordings {
     /// terminal's replies to the device and mouse reports are not input
     /// the user gave, and are left out.
     pub fn input(&self, session: SessionId, origin: InputOrigin, bytes: &[u8]) {
-        if matches!(origin, InputOrigin::Reply | InputOrigin::Mouse) {
+        if matches!(
+            origin,
+            InputOrigin::Reply | InputOrigin::Mouse | InputOrigin::Script
+        ) {
             return;
         }
         let Some(entry) = self.lock().get(&session).cloned() else {

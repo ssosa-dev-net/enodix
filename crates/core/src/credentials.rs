@@ -51,7 +51,8 @@ pub use access::{
 #[cfg(windows)]
 pub(crate) use agent::current_user_sid;
 pub use agent::{
-    AgentEndpoint, AgentError, AgentServer, AgentStore, HostCredentials, NamedSecret, AGENT_SOCKET,
+    AgentEndpoint, AgentError, AgentServer, AgentSessions, AgentStore, HostCredentials,
+    NamedSecret, AGENT_SOCKET,
 };
 pub use keychain::{CopiedEntries, KeychainStore, RemovedEntries};
 pub use locker::{Moment, VaultLocker, MAX_IDLE_LOCK_MINUTES};

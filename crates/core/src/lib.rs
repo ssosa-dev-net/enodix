@@ -38,6 +38,7 @@ pub mod python;
 pub mod quick;
 pub mod retention;
 pub mod schedule;
+pub mod script_sessions;
 pub mod scrollback;
 pub mod serve;
 pub mod session;

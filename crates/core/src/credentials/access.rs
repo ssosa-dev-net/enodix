@@ -44,12 +44,14 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
 use crate::names;
+use crate::script_sessions::ScriptRun;
 
 /// The variable a job's processes find their token in.
 pub const AGENT_TOKEN_VARIABLE: &str = "ENODIX_AGENT_TOKEN";
@@ -352,8 +354,17 @@ enum Held {
 }
 
 struct Grant {
+    /// Which grant it is: what a script's sessions are granted to
+    /// ([`crate::script_sessions::ScriptRun`], #161).
+    id: u64,
     job: String,
     scope: String,
+    /// The root of the job's workspace, once known
+    /// ([`JobGrant::in_workspace`]): the sessions its script may be granted
+    /// are that workspace's.
+    root: Option<PathBuf>,
+    /// When it was made (its job started), in milliseconds since 1970.
+    started_ms: u64,
     /// The profiles it may have, folded ([`names::folded`]).
     profiles: BTreeSet<String>,
     held: Held,
@@ -399,6 +410,8 @@ struct State {
     /// How many requests wait for an answer now.
     waiting: usize,
     grants: HashMap<AgentToken, Grant>,
+    /// The id the next grant gets.
+    next_grant: u64,
     /// Requests that handed something out, oldest first, each with the
     /// number of its turn.
     given: VecDeque<(u64, AgentRequest)>,
@@ -422,6 +435,7 @@ impl Default for State {
             approval_lifetime: APPROVAL_LIFETIME,
             waiting: 0,
             grants: HashMap::new(),
+            next_grant: 1,
             given: VecDeque::new(),
             nothing: VecDeque::new(),
             turn: 0,
@@ -494,6 +508,8 @@ pub struct AgentAccess {
     listener: Mutex<Option<Listener>>,
     questioner: Mutex<Option<Questioner>>,
     closer: Mutex<Option<Closer>>,
+    /// Told the id of each grant that ends (#161).
+    ended: Mutex<Option<Closer>>,
 }
 
 impl fmt::Debug for AgentAccess {
@@ -558,6 +574,14 @@ impl AgentAccess {
     /// it away.
     pub fn on_question_closed(&self, closer: impl Fn(u64) + Send + Sync + 'static) {
         *self.closer.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(closer));
+    }
+
+    /// Calls `ended` with the id of each job's grant as it ends (its
+    /// [`JobGrant`] dropped as the job's script ended): what the script's
+    /// live sessions were granted for ends with it (#161). It must not call
+    /// back into the agent.
+    pub fn on_grant_ended(&self, ended: impl Fn(u64) + Send + Sync + 'static) {
+        *self.ended.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(ended));
     }
 
     /// The questions waiting for the user, oldest first.
@@ -658,11 +682,19 @@ impl AgentAccess {
         profiles: impl IntoIterator<Item = String>,
     ) -> JobGrant {
         let token = AgentToken::new();
-        self.lock().grants.insert(
+        let mut state = self.lock();
+        let id = state.next_grant;
+        state.next_grant += 1;
+        state.grants.insert(
             token.clone(),
             Grant {
+                id,
                 job: job.to_string(),
                 scope: scope.to_string(),
+                root: None,
+                started_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_millis() as u64),
                 profiles: profiles
                     .into_iter()
                     .map(|name| names::folded(name.trim()))
@@ -670,10 +702,44 @@ impl AgentAccess {
                 held: Held::NotStarted,
             },
         );
+        drop(state);
         JobGrant {
             access: self.clone(),
             token,
+            id,
         }
+    }
+
+    /// The script run `asker` belongs to, proven by `token` (#161): only a
+    /// process of a running job, showing that job's own token, may reach
+    /// the app's live sessions. No token, a token of another job or of none,
+    /// or a process outside every job: refused, and a program outside every
+    /// job is told only [`REFUSED`]. The token is compared in constant time.
+    pub(crate) fn script_run(
+        &self,
+        asker: &Asker,
+        token: Option<&AgentToken>,
+    ) -> Result<ScriptRun, String> {
+        let state = self.lock();
+        let Some((own, grant)) = state.grants.iter().find(|(_, grant)| grant.has(asker)) else {
+            return Err(REFUSED.to_string());
+        };
+        let Some(token) = token else {
+            return Err(
+                "a script reaches the app's sessions only with its run's token, and none was shown"
+                    .into(),
+            );
+        };
+        if !same_secret(token.as_str(), own.as_str()) {
+            return Err("the token shown is not this script run's".into());
+        }
+        Ok(ScriptRun::new(
+            grant.id,
+            &grant.job,
+            &grant.scope,
+            grant.root.clone(),
+            grant.started_ms,
+        ))
     }
 
     /// Whether `asker`, showing `token` and `approval`, may have the
@@ -990,11 +1056,26 @@ fn unheld() -> &'static str {
     "the job's processes could not be held together (no job object or process group), so the app cannot tell them from other programs"
 }
 
+/// Whether the secrets `a` and `b` are the same, taking as long whatever
+/// they hold (only their lengths, which are fixed, can be told apart).
+fn same_secret(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let differ = a
+        .iter()
+        .zip(b)
+        .fold(0u8, |differ, (x, y)| differ | std::hint::black_box(x ^ y));
+    std::hint::black_box(differ) == 0
+}
+
 /// A running job's permission to ask the agent: see [`AgentAccess::grant`].
 /// Dropping it ends the permission.
 pub struct JobGrant {
     access: Arc<AgentAccess>,
     token: AgentToken,
+    id: u64,
 }
 
 impl fmt::Debug for JobGrant {
@@ -1007,6 +1088,30 @@ impl JobGrant {
     /// What the job's processes ask with.
     pub fn token(&self) -> &AgentToken {
         &self.token
+    }
+
+    /// The job's workspace is at `root`: its script may be granted that
+    /// workspace's live sessions, and no other's (#161).
+    pub fn in_workspace(&self, root: &Path) {
+        if let Some(grant) = self.access.lock().grants.get_mut(&self.token) {
+            grant.root = Some(root.to_path_buf());
+        }
+    }
+
+    /// The script run this grant is for (#161), as its processes are
+    /// recognised by [`crate::script_sessions::ScriptSessions`]: what the
+    /// app tells a script's requests by, and what a test drives sessions
+    /// as.
+    pub fn script_run(&self) -> ScriptRun {
+        let state = self.access.lock();
+        let grant = state.grants.get(&self.token);
+        ScriptRun::new(
+            self.id,
+            grant.map_or("", |grant| grant.job.as_str()),
+            grant.map_or("", |grant| grant.scope.as_str()),
+            grant.and_then(|grant| grant.root.clone()),
+            grant.map_or(0, |grant| grant.started_ms),
+        )
     }
 
     /// The job's processes are started, held together as `members`
@@ -1025,6 +1130,15 @@ impl JobGrant {
 impl Drop for JobGrant {
     fn drop(&mut self) {
         self.access.lock().grants.remove(&self.token);
+        if let Some(ended) = self
+            .access
+            .ended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            ended(self.id);
+        }
     }
 }
 

@@ -51,8 +51,10 @@ use crate::keymap::MappedPaste;
 use crate::session::{Encoding, SessionId, SessionManager, SessionRecords};
 use crate::workspace::Workspace;
 
-/// How long a plan's token lives: a paste whose question is left open, or
-/// that is cut short, is forgotten after this.
+/// How long a plan's token lives after it was made or its last line went:
+/// a paste whose question is left open, or that is cut short, is forgotten
+/// after this; one whose lines keep going (slowly, a line delay over many
+/// lines) is not (#161).
 pub const PASTE_TOKEN_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 /// The longest single write that counts as typing: far more than a key or
@@ -540,6 +542,7 @@ impl PasteGate {
             return Err(PasteRefused::NotThePlannedLine);
         }
         lines.sent += 1;
+        grant.made = Instant::now();
         let done = grant
             .sessions
             .values()
@@ -685,4 +688,49 @@ pub fn is_mouse_report(data: &[u8]) -> bool {
         && data
             .chunks(6)
             .all(|report| report.starts_with(b"\x1b[M") && report[3..].iter().all(|&b| b >= 0x20))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Makes every plan `gate` keeps look `by` older.
+    fn age(gate: &PasteGate, by: Duration) {
+        for grant in gate.lock().values_mut() {
+            grant.made -= by;
+        }
+    }
+
+    fn now() -> SessionNow {
+        SessionNow {
+            safety: PasteSafety::default(),
+            guard: CommandGuard::default(),
+            connection: Some(1),
+        }
+    }
+
+    #[test]
+    fn a_paste_whose_lines_keep_going_outlives_the_token_lifetime() {
+        let gate = PasteGate::new();
+        let session = SessionId(1);
+        let planned = gate.plan(session, "one\ntwo\nthree\n", now(), PasteRules::OFF);
+        assert!(gate.approve(&planned.token));
+        let minute = Duration::from_secs(60);
+        age(&gate, PASTE_TOKEN_LIFETIME - minute);
+        gate.pasted(Some(&planned.token), session, b"one\r", None, now())
+            .unwrap();
+        // Past the lifetime since the plan, but not since its last line:
+        // another plan made meanwhile does not forget it.
+        age(&gate, 2 * minute);
+        gate.plan(session, "other\n", now(), PasteRules::OFF);
+        gate.pasted(Some(&planned.token), session, b"two\r", None, now())
+            .unwrap();
+        // Left alone past the lifetime, it is forgotten.
+        age(&gate, PASTE_TOKEN_LIFETIME + minute);
+        gate.plan(session, "other\n", now(), PasteRules::OFF);
+        assert_eq!(
+            gate.pasted(Some(&planned.token), session, b"three\r", None, now()),
+            Err(PasteRefused::Unknown)
+        );
+    }
 }

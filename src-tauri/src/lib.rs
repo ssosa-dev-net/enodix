@@ -17,10 +17,9 @@ use enodix_core::configs::{
 };
 use enodix_core::credentials::{
     prepare_workspace, vault_file, vault_record_file, ActiveStore, AddressChange, AddressChanges,
-    AgentAccess, AgentDecision, AgentEndpoint, AgentQuestion, AgentRequest, AgentServer,
-    FolderAccess, HostLogin, KeychainStore, LoginPlaces, MemoryStore, Moment, OlderVaultFile,
-    ProfileDraft, ProfileError, ProfileSummary, Profiles, Secrets, VaultError, VaultLocker,
-    VaultStatus,
+    AgentAccess, AgentDecision, AgentQuestion, AgentRequest, AgentServer, FolderAccess, HostLogin,
+    KeychainStore, LoginPlaces, MemoryStore, Moment, OlderVaultFile, ProfileDraft, ProfileError,
+    ProfileSummary, Profiles, Secrets, VaultError, VaultLocker, VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -64,6 +63,7 @@ use enodix_core::quick::{
     quick_ssh_target, quick_telnet_target, QuickHost, QuickLogin, QuickSsh, QuickTelnet,
 };
 use enodix_core::schedule;
+use enodix_core::script_sessions::ScriptSessions;
 use enodix_core::session::{
     list_agent_keys, local_environment, local_shell_for, local_shells, local_start_folder,
     system_ssh_target_asking, AgentApprovals, AgentForwardingDecision, AgentForwardingQuestion,
@@ -111,6 +111,7 @@ mod paste_wait;
 mod python;
 mod recording;
 mod schedules;
+mod scripts;
 mod serve;
 mod session_windows;
 mod sftp;
@@ -5490,6 +5491,7 @@ async fn session_input(
     manager: State<'_, SessionManager>,
     tabs: State<'_, Tabs>,
     runs: State<'_, StepRuns>,
+    scripts: State<'_, ScriptSessions>,
     records: State<'_, SessionRecords>,
     gate: State<'_, PasteGate>,
     stops: State<'_, PasteStops>,
@@ -5529,6 +5531,7 @@ async fn session_input(
         &manager,
         &tabs,
         &runs,
+        &scripts,
         &records,
         &gate,
         &recordings,
@@ -5676,6 +5679,7 @@ fn session_input_now(
     manager: &SessionManager,
     tabs: &Tabs,
     runs: &StepRuns,
+    scripts: &ScriptSessions,
     records: &SessionRecords,
     gate: &PasteGate,
     recordings: &Recordings,
@@ -5726,6 +5730,30 @@ fn session_input_now(
     // The user's input stops a snippet's steps running on a target, which
     // then does not get it (#23).
     let targets = runs.user_input_of(targets, origin, paste);
+    // And takes a session back from a script that drives it (#161): the
+    // key that does so is not sent either, nor any line of a paste that
+    // does; the session's terminal says why the paste went nowhere.
+    let taken = scripts.user_input_of(targets, origin, paste);
+    let targets = taken.targets;
+    let own = taken
+        .withheld
+        .into_iter()
+        .find(|(session, _)| *session == SessionId(id));
+    if let Some((_, reason)) = own {
+        if matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste) {
+            let _ = app.emit(
+                PASTE_REFUSED_EVENT,
+                PasteNotSent {
+                    id,
+                    reason: reason.clone(),
+                },
+            );
+            // The window stops the paste: nothing of it went anywhere.
+            if targets.is_empty() {
+                return LineAnswer::Refused { reason };
+            }
+        }
+    }
     // Typed in the group: whoever joined or connected mid-line waits for
     // the next one (#118). Decided once for the whole group, before the
     // split below; input to one session never changes it.
@@ -5756,6 +5784,11 @@ fn session_input_now(
             );
             answer = LineAnswer::Refused { reason };
         }
+    }
+    // An Enter, ^U or ^C of the user's own ends what a script typed on
+    // those lines without Enter (#161).
+    if !matches!(origin, InputOrigin::Reply | InputOrigin::Script) {
+        scripts.user_wrote(&targets, &data);
     }
     if recorded {
         recordings.input(SessionId(id), origin, &data);
@@ -5810,9 +5843,15 @@ fn session_resize(manager: State<'_, SessionManager>, id: u64, size: Size) -> Re
         .map_err(|error| error.to_string())
 }
 
-/// Sends a break on a serial session's line.
+/// Sends a break on a serial session's line. As the user's typing, it
+/// takes the session back from a script that drives it (#161).
 #[tauri::command]
-fn session_break(manager: State<'_, SessionManager>, id: u64) -> Result<(), String> {
+fn session_break(
+    manager: State<'_, SessionManager>,
+    scripts: State<'_, ScriptSessions>,
+    id: u64,
+) -> Result<(), String> {
+    scripts.user_break(SessionId(id));
     manager
         .send_break(SessionId(id))
         .map_err(|error| error.to_string())
@@ -6830,14 +6869,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 let _ = closing.emit_to(MAIN_WINDOW, AGENT_QUESTION_CLOSED_EVENT, id);
             });
             app.manage(AgentRequests(access.clone()));
-            let agent = AgentServer::start(
-                AgentEndpoint::for_data_folder(&data_folder),
-                credentials.clone(),
-                access,
-            )
-            .inspect_err(|error| eprintln!("scripts cannot ask for credentials: {error}"))
-            .ok();
-            app.manage(CredentialAgent(agent));
+            // The agent starts once the sessions it offers scripts (#161)
+            // can be answered for: below, after the shell is kept.
+            let agent_store = credentials.clone();
+            let agent_folder = data_folder.clone();
             // Trusted host keys are per user, beside the app state.
             let known_hosts = KnownHosts::in_data_folder(&data_folder);
             // So are the hosts the user always forwards the agent to,
@@ -7058,11 +7093,18 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                         &product_name(app.handle()),
                         &app.package_info().version.to_string(),
                     )
-                    .with_activity(activity),
+                    .with_activity(activity.clone()),
                 credentials,
                 workspace: Mutex::new(None),
                 watcher: Mutex::new(None),
             });
+            // Scripts get credentials from the running app over a pipe
+            // only this user can open (the headless binary asks there
+            // first), and the live sessions the user grants them (#161).
+            // Without it (another instance serves already) they read the
+            // store themselves.
+            let agent = scripts::start(app.handle(), &agent_folder, agent_store, access, activity);
+            app.manage(CredentialAgent(agent));
             let title = product_name(app.handle());
             let main = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::default())
                 .additional_browser_args(WEBVIEW_ARGUMENTS)
@@ -7200,6 +7242,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             credential_agent_answer,
             credential_agent_decisions,
             credential_agent_forget,
+            scripts::script_session_questions,
+            scripts::script_session_answer,
+            scripts::script_session_grants,
+            scripts::script_session_revoke,
             vault_keychain,
             vault_unlock,
             vault_turn_on,
