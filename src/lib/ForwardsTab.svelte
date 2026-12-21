@@ -5,14 +5,21 @@
   // terminal's own questions over the tab (each forward the workspace asks
   // for, the host key, the login). Then it lists each forward, to stop or
   // start. It never connects again by itself: a lost connection says why
-  // and offers it. The connection, and every port, ends with the tab.
+  // and offers it. A login typed here is kept by the core for that, and
+  // goes to a new address only once the terminal's address card is
+  // answered. The connection, and every port, ends with the tab.
   import { onDestroy, onMount } from "svelte";
+  import AddressCheck from "./AddressCheck.svelte";
   import Button from "./Button.svelte";
   import HostKeyCheck from "./HostKeyCheck.svelte";
   import LoginQuestions from "./LoginQuestions.svelte";
   import RemoteForwardCheck from "./RemoteForwardCheck.svelte";
   import VaultUnlockCard from "./VaultUnlockCard.svelte";
-  import { addressChangeText, hostLogin } from "./credentials";
+  import {
+    acceptLoginAddress,
+    type AddressChange,
+    type AddressChanges,
+  } from "./credentials";
   import {
     answerHostForwards,
     cancelHostForwards,
@@ -28,13 +35,20 @@
   import { forwardText, type ForwardStatus } from "./forwards.svelte";
   import { hostSafety, inventory } from "./inventory.svelte";
   import { profiles } from "./profiles.svelte";
-  import type {
-    HostKeyDecision,
-    HostKeyQuestion,
-    LoginPrompt,
-    RemoteForwardDecision,
-    RemoteForwardQuestion,
+  import {
+    reconnectFailure,
+    type HostKeyDecision,
+    type HostKeyQuestion,
+    type LoginPrompt,
+    type RemoteForwardDecision,
+    type RemoteForwardQuestion,
   } from "./session";
+  import {
+    loginForm,
+    loginToType,
+    typedLogin,
+    type TypedLogin,
+  } from "./tabLogin";
   import { onVaultChanged } from "./vault";
   import { openView } from "./views";
   import { findHost } from "./workspace";
@@ -63,17 +77,16 @@
     | { kind: "failed"; reason: string }
     | { kind: "lost"; reason: string };
 
-  type Login = { username: string; password: string };
-
   let phase = $state<Phase>({ kind: "starting" });
   /** The connection's id, once the shell has given it. */
   let connection = $state<number | null>(null);
   /** Counts attempts, so an earlier one's late events are dropped. */
   let generation = 0;
-  /** The login typed for this tab once it got in, kept to connect again. */
-  let typed: Login | null = null;
-  /** The login being tried. */
-  let trying: Login | null = null;
+  /** The core keeps the login typed for the last connection, to connect
+   * again without asking. */
+  let kept = false;
+  /** The username typed last, filled in when the login is asked again. */
+  let username = $state("");
   /** The vault is locked (#96): a new login waits for the master password. */
   const vaultLocked = $derived(profiles.vault === "locked");
   /** The master password is asked, to connect again. */
@@ -88,31 +101,18 @@
   );
   let hostKey = $state<{ question: HostKeyQuestion; key: number } | null>(null);
   let prompt = $state<{ prompt: LoginPrompt; key: number } | null>(null);
+  /** The kept login would go to a new address: asked first (#93). */
+  let moved = $state<AddressChanges | null>(null);
   let questions = 0;
-
-  /** The tab's own login form, not a question of the core: its id, 0, is
-   * never one the core gives (they start at 1). */
-  const LOGIN_PROMPT: LoginPrompt = {
-    id: 0,
-    name: "",
-    instructions: "",
-    questions: [
-      { text: "Username", echo: true },
-      { text: "Password", echo: false },
-    ],
-    device: null,
-  };
 
   let unlistenVault: (() => void) | null = null;
   let destroyed = false;
 
   onMount(() => {
     void start();
-    // A lock drops the login typed here too, as the core drops its own.
+    // The core drops the login typed here at a lock.
     void onVaultChanged((status) => {
-      if (status !== "locked") return;
-      typed = null;
-      trying = null;
+      if (status === "locked") kept = false;
     }).then((unlisten) => {
       if (destroyed) unlisten();
       else unlistenVault = unlisten;
@@ -129,10 +129,11 @@
     forward = null;
     hostKey = null;
     prompt = null;
+    moved = null;
   }
 
-  /** Connects as the host logs in, with the forwards it has now. A typed
-   * login is kept for the next time. */
+  /** Connects as the host logs in, with the forwards it has now; with the
+   * login typed before, while the core keeps it. */
   async function start() {
     generation += 1;
     const mine = generation;
@@ -149,19 +150,11 @@
         phase = { kind: "none" };
         return;
       }
-      if (typed) return void open(typed);
-      const login = await hostLogin(host, "ssh");
+      if (kept) return void open(null);
+      const asked = await loginToType(host);
       if (mine !== generation) return;
-      if (login.kind === "profile") return void open(null);
-      phase = {
-        kind: "credentials",
-        why:
-          login.kind === "notSetUp"
-            ? `The profile ${login.profile} is not set up on this computer.`
-            : login.kind === "moved"
-              ? `${login.changes.map(addressChangeText).join("; ")}: its stored password is not sent to a new address from here. Type the login, or connect to it from the Hosts view to confirm the address.`
-              : null,
-      };
+      if (asked) phase = { kind: "credentials", why: asked.why };
+      else void open(null);
     } catch (reason) {
       if (mine === generation)
         phase = { kind: "failed", reason: String(reason) };
@@ -169,22 +162,58 @@
   }
 
   /** Opens a new connection in place of the last one, if there was one. */
-  async function open(credentials: Login | null) {
+  async function open(
+    credentials: TypedLogin | null,
+    confirmed: AddressChange[] = [],
+  ) {
     const before = connection;
     connection = null;
     generation += 1;
     const mine = generation;
-    trying = credentials;
     phase = { kind: "connecting" };
     try {
-      const id = await openHostForwards(host, credentials, before, (event) => {
-        if (mine === generation) onevent(event);
-      });
+      const id = await openHostForwards(
+        host,
+        credentials,
+        before,
+        confirmed,
+        (event) => {
+          if (mine === generation) onevent(event);
+        },
+      );
       if (mine === generation) connection = id;
       else void closeHostForwards(id);
+    } catch (error) {
+      if (mine !== generation) {
+        // The tab closed meanwhile; the last connection was not replaced.
+        if (before !== null) void closeHostForwards(before);
+        return;
+      }
+      const { reason, confirm } = reconnectFailure(error);
+      connection = before;
+      moved = confirm;
+      if (!confirm) kept = false;
+      phase = { kind: "failed", reason };
+    }
+  }
+
+  /** The user said yes to the new addresses `asked`: connects there with
+   * the login typed before. */
+  async function confirmAddress(asked: AddressChanges) {
+    const mine = generation;
+    moved = null;
+    try {
+      // The typed login's own is only for now; a jump host's stored one is
+      // kept, as from a terminal.
+      if (asked.changes.some((change) => change.profile))
+        await acceptLoginAddress(asked);
+      if (mine === generation) void open(null, asked.changes);
     } catch (reason) {
       if (mine === generation)
-        phase = { kind: "failed", reason: String(reason) };
+        phase = {
+          kind: "failed",
+          reason: `the new address could not be kept: ${reason}`,
+        };
     }
   }
 
@@ -206,12 +235,11 @@
         forwards = event.forwards;
         break;
       case "connected":
-        typed = trying;
+        kept = event.kept;
         phase = { kind: "connected" };
         break;
       case "failed":
-        // A typed login that did not get in is asked again next time.
-        if (!typed) trying = null;
+        kept = event.kept;
         noQuestions();
         phase = { kind: "failed", reason: event.reason };
         break;
@@ -252,8 +280,10 @@
     prompt = null;
   }
 
-  function typedLogin([username, password]: string[]) {
-    void open({ username: username ?? "", password: password ?? "" });
+  function logIn(answers: string[]) {
+    const login = typedLogin(answers);
+    username = login.username;
+    void open(login);
   }
 
   /** Stops or starts one forward; its new state comes as an event. */
@@ -287,7 +317,9 @@
       <span class="production" data-forwards-production>PROD</span>
     {/if}
     <span class="status" role="status" data-forwards-status>
-      {#if phase.kind === "connecting" || phase.kind === "starting"}
+      {#if phase.kind === "connecting" && listening > 0}
+        Opening the forwards, {listening} of {forwards.length} open
+      {:else if phase.kind === "connecting" || phase.kind === "starting"}
         Connecting…
       {:else if phase.kind === "connected"}
         Connected, {listening} of {forwards.length} open
@@ -385,7 +417,7 @@
               phase.kind === "connected" ? "Stopped" : "Not open",
             )}</span
           >
-          {#if phase.kind === "connected"}
+          {#if phase.kind === "connected" || status.state === "listening"}
             <Button
               size="compact"
               data-forward-stop={status.state === "listening"
@@ -412,18 +444,22 @@
   {#if phase.kind === "credentials"}
     <div data-forwards-login>
       <LoginQuestions
-        prompt={{
-          ...LOGIN_PROMPT,
-          name: `Log in to ${name}`,
-          sentTo: { host: name },
-          instructions: phase.why ?? "",
-        }}
+        prompt={loginForm(name, phase.why)}
+        filled={[username]}
         ready={true}
-        onanswer={typedLogin}
+        onanswer={logIn}
         oncancel={() =>
           (phase = { kind: "failed", reason: "no login was given" })}
       />
     </div>
+  {/if}
+  {#if moved}
+    {@const asked = moved}
+    <AddressCheck
+      changes={asked.changes}
+      ongo={() => void confirmAddress(asked)}
+      onstop={() => (moved = null)}
+    />
   {/if}
   {#if forward}
     {#key forward.key}

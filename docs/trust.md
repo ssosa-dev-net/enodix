@@ -335,7 +335,7 @@ or off.
   Files tabs stay connected: their devices are not logged out. A
   reconnect that needs a stored login (the host's profile, or a jump
   host's) asks for the master password first; one whose password you
-  typed asks for it again; a quick connection asks for its password
+  typed asks for it again, and so does a Port forwards tab; a quick connection asks for its password
   again. **Unlock** in the status line types the master password again.
   A session, job plan or Files tab whose login was being read when the
   lock came is refused rather than kept, and a backup on login waiting
@@ -1155,7 +1155,10 @@ for and refuses any other, and closes them all with the session.
 over a connection that asks the device for no shell. It asks no less than a
 terminal does: the same questions before anything listens or reaches the
 device, the same kept approvals (an "always" said in either counts in both),
-the same host-key check, login and limits. It never forwards your SSH
+the same host-key check, login and limits. A login you typed in the tab is
+kept in memory while the tab is open, for **Connect again**: it goes to a new
+address only once you confirm that, as in a terminal, and it is dropped once
+a device may have refused it. The tab never forwards your SSH
 agent. Only you open it: no port opens because the app started or a layout
 was brought back, and a lost connection closes every port and is not made
 again until you ask. The ports close with the tab, when you switch

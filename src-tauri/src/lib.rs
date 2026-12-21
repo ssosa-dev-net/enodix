@@ -1173,6 +1173,10 @@ fn relocate<T>(
             records: &records,
         }),
     );
+    // The Port forwards tabs connect again to the new ids too (#126).
+    app.state::<forwards::ForwardTabs>()
+        .connections
+        .move_hosts(workspace.root(), &moved.hosts);
     let sessions_moved = !carried.sessions.is_empty();
     let relocated = Relocated {
         workspace: WorkspaceView::from(&*workspace),
@@ -4683,6 +4687,20 @@ impl From<String> for ReconnectFailure {
     }
 }
 
+impl From<ReconnectRefused> for ReconnectFailure {
+    fn from(refused: ReconnectRefused) -> Self {
+        Self {
+            reason: refused.to_string(),
+            advice: refused.advice(),
+            locked: matches!(refused, ReconnectRefused::VaultLocked { .. }),
+            confirm: match refused {
+                ReconnectRefused::AddressToConfirm(changes) => Some(changes),
+                _ => None,
+            },
+        }
+    }
+}
+
 /// Opens a session that has closed again, in place, the same id. A
 /// session to a workspace host works its target out again from the host's
 /// settings and credential profile as they are now (#130, the core's
@@ -4742,17 +4760,7 @@ async fn session_reconnect(
                 )
             };
             match worked_out {
-                Err(refused) => {
-                    return Err(ReconnectFailure {
-                        reason: refused.to_string(),
-                        advice: refused.advice(),
-                        confirm: match &refused {
-                            ReconnectRefused::AddressToConfirm(changes) => Some(changes.clone()),
-                            _ => None,
-                        },
-                        locked: matches!(refused, ReconnectRefused::VaultLocked { .. }),
-                    })
-                }
+                Err(refused) => return Err(refused.into()),
                 Ok(Reconnection::AsMade { note }) => Some((None, note)),
                 Ok(Reconnection::Again(host)) => {
                     // Its Backspace and Delete keys are the host's now (#100).

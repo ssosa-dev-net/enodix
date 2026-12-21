@@ -3964,7 +3964,11 @@ impl Link {
         let report = Box::new(move |now| {
             let _ = events.send(SessionEvent::Forwards(now));
         });
-        self.forwards.start(opening, device, report).await;
+        if options.is_empty() {
+            return;
+        }
+        self.forwards.list(&opening, device, report);
+        self.forwards.start(opening).await;
     }
 
     /// Ends the session's forwards: its connection has ended. They listen

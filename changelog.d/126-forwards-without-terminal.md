@@ -7,3 +7,9 @@ New
   many connections it carries, stops and starts them one by one, and closes
   every port with the tab. A lost connection says why and is made again
   only when you ask [126].
+
+Fixed
+
+- A terminal that reconnects with a password you typed asks before it sends
+  it to a changed address also when the host was renamed or moved in the
+  app since: it was sent there without asking [126].

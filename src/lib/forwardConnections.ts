@@ -5,6 +5,7 @@
 // what is left with the window.
 
 import { Channel, invoke } from "@tauri-apps/api/core";
+import type { AddressChange } from "./credentials";
 import type { ForwardStatus } from "./forwards.svelte";
 import type {
   HostKeyDecision,
@@ -13,6 +14,7 @@ import type {
   RemoteForwardDecision,
   RemoteForwardQuestion,
 } from "./session";
+import type { TypedLogin } from "./tabLogin";
 
 export type ForwardConnectionEvent =
   /** Whether to open one of the forwards (`decideHostForward`). */
@@ -23,8 +25,10 @@ export type ForwardConnectionEvent =
   | { kind: "notice"; text: string }
   /** Every forward as it is now, those not open included. */
   | { kind: "forwards"; forwards: ForwardStatus[] }
-  | { kind: "connected" }
-  | { kind: "failed"; reason: string }
+  /** `kept`: the core kept the login typed for it, to connect again. */
+  | { kind: "connected"; kept: boolean }
+  /** `kept`: as above; false once a device may have refused it. */
+  | { kind: "failed"; reason: string; kept: boolean }
   /** The connection ended; none of its forwards listens any more. */
   | { kind: "lost"; reason: string; forwards: ForwardStatus[] };
 
@@ -33,19 +37,23 @@ export type ForwardConnectionEvent =
 export const plannedForwards = (host: string) =>
   invoke<ForwardStatus[]>("host_forwards_planned", { host });
 
-/** Connects to `host` (its stored profile, or the typed `credentials`) and
- * opens its forwards, in place of the tab's connection `before`. Returns
- * its id. */
+/** Connects to `host` and opens its forwards, in place of the tab's
+ * connection `before`: with the typed `credentials`, else the ones the core
+ * kept from `before`, else the host's stored profile. Returns its id.
+ * Refused as a terminal's reconnect is (`reconnectFailure`): kept ones go
+ * to a new address only once it is among `confirmed`. */
 export function openHostForwards(
   host: string,
-  credentials: { username: string; password: string } | null,
+  credentials: TypedLogin | null,
   before: number | null,
+  confirmed: AddressChange[],
   onevent: (event: ForwardConnectionEvent) => void,
 ) {
   return invoke<number>("host_forwards_open", {
     host,
     credentials,
     before,
+    confirmed,
     onEvent: new Channel<ForwardConnectionEvent>(onevent),
   });
 }

@@ -105,13 +105,41 @@ const row = (name: string) =>
   );
 const state = () => find<HTMLElement>("[data-view=forwards]")!.dataset;
 
-async function connected() {
+async function connected(kept = false) {
   await send({
     kind: "forwards",
     forwards: [listening(web, 8443), socks],
   });
-  await send({ kind: "connected" });
+  await send({ kind: "connected", kept });
 }
+
+/** Types a login into the tab's form and sends it. */
+async function logIn() {
+  const form = find<HTMLElement>("[data-forwards-login]")!;
+  const [username, password] = form.querySelectorAll("input");
+  username!.value = "admin";
+  username!.dispatchEvent(new Event("input"));
+  password!.value = "typed secret";
+  password!.dispatchEvent(new Event("input"));
+  flushSync();
+  form.querySelector<HTMLButtonElement>("button[type=submit]")!.click();
+  await settle();
+  flushSync();
+}
+
+/** Clicks what matches `selector`. */
+async function click(selector: string) {
+  find(selector)!.click();
+  await settle();
+  flushSync();
+}
+
+const lost = () =>
+  send({ kind: "lost", reason: "no answer", forwards: [web, socks] });
+const reconnect = "[data-forwards-action=reconnect]";
+/** The logins the shell was asked to connect with. */
+const credentials = () =>
+  shell.called("host_forwards_open").map((call) => call.args.credentials);
 
 test("it connects as it opens, asks about a forward and lists each with its state", async () => {
   await show();
@@ -199,7 +227,7 @@ test("a lost connection says why and connects again only when asked", async () =
   expect(shell.called("host_forwards_open")[1]!.args.before).toBe(1);
 
   // A late event of the first connection changes nothing.
-  events[0]!.onmessage({ kind: "failed", reason: "late" });
+  events[0]!.onmessage({ kind: "failed", reason: "late", kept: false });
   flushSync();
   expect(state().forwardsState).toBe("connecting");
 });
@@ -247,20 +275,11 @@ test("a host not reached over SSH is refused before a login is asked", async () 
 test("a lock offers Unlock and drops the login typed in the tab", async () => {
   shell.answer("host_login", () => ({ kind: "prompt" }));
   await show();
-  const form = find<HTMLElement>("[data-forwards-login]")!;
-  const [username, password] = form.querySelectorAll("input");
-  username!.value = "admin";
-  username!.dispatchEvent(new Event("input"));
-  password!.value = "typed secret";
-  password!.dispatchEvent(new Event("input"));
-  flushSync();
-  form.querySelector<HTMLButtonElement>("button[type=submit]")!.click();
-  await settle();
-  expect(shell.called("host_forwards_open")[0]!.args.credentials).toEqual({
-    username: "admin",
-    password: "typed secret",
-  });
-  await connected();
+  await logIn();
+  expect(credentials()).toEqual([
+    { username: "admin", password: "typed secret" },
+  ]);
+  await connected(true);
 
   profiles.vault = "locked";
   await shell.emit("vault-changed", "locked");
@@ -275,4 +294,103 @@ test("a lock offers Unlock and drops the login typed in the tab", async () => {
   // Not sent again: the login is asked.
   expect(shell.called("host_forwards_open")).toHaveLength(1);
   expect(find("[data-forwards-login]")).not.toBeNull();
+});
+
+test("a login refused later is asked again, not sent again", async () => {
+  shell.answer("host_login", () => ({ kind: "prompt" }));
+  await show();
+  await logIn();
+  await connected(true);
+  await lost();
+  // The core kept it: connecting again asks nothing.
+  await click(reconnect);
+  expect(credentials()).toHaveLength(2);
+  expect(find("[data-forwards-login]")).toBeNull();
+
+  await send({ kind: "failed", reason: "authentication failed", kept: false });
+  await click(reconnect);
+  expect(credentials()).toHaveLength(2);
+  const inputs = target.querySelectorAll<HTMLInputElement>(
+    "[data-forwards-login] input",
+  );
+  expect([...inputs].map((input) => input.value)).toEqual(["admin", ""]);
+  expect(document.activeElement).toBe(inputs[1]);
+});
+
+test("a device not reached leaves the typed login for the next try", async () => {
+  shell.answer("host_login", () => ({ kind: "prompt" }));
+  await show();
+  await logIn();
+  await send({ kind: "failed", reason: "no route", kept: true });
+  await click(reconnect);
+  expect(find("[data-forwards-login]")).toBeNull();
+  // Typed once: the page does not hold the password.
+  expect(credentials()).toEqual([
+    { username: "admin", password: "typed secret" },
+    null,
+  ]);
+});
+
+test("the typed login goes to a new address only after the card's yes", async () => {
+  const change = {
+    host: "r1",
+    name: "r1",
+    profile: "",
+    was: { address: "10.0.0.7", port: 22 },
+    now: { address: "203.0.113.9", port: 22 },
+    sendsSecret: true,
+    jumpHost: false,
+  };
+  shell.answer("host_login", () => ({ kind: "prompt" }));
+  shell.answer("host_forwards_open", (args) => {
+    if (args.before !== null && !(args.confirmed as unknown[]).length)
+      throw {
+        reason: "r1 was 10.0.0.7 and is now 203.0.113.9",
+        confirm: { host: "r1", changes: [change] },
+      };
+    events.push(args.onEvent as Channel<ForwardConnectionEvent>);
+    return events.length;
+  });
+  await show();
+  await logIn();
+  await connected(true);
+  await lost();
+
+  await click(reconnect);
+  expect(find("[data-address-check]")!.textContent).toContain(
+    "The password you typed would go where it has not gone",
+  );
+  await click("[data-address-check=stop]");
+  expect(find("[data-address-check]")).toBeNull();
+  expect(find("[data-forwards-reason]")!.textContent).toContain(
+    "r1 was 10.0.0.7 and is now 203.0.113.9",
+  );
+
+  // Asked again, of the same connection.
+  await click(reconnect);
+  await click("[data-address-check=go]");
+  const calls = shell.called("host_forwards_open").slice(1);
+  expect(calls.map((call) => [call.args.before, call.args.confirmed])).toEqual([
+    [1, []],
+    [1, []],
+    [1, [change]],
+  ]);
+  // No stored login goes there: nothing is kept for one.
+  expect(shell.called("login_address_accept")).toHaveLength(0);
+  expect(state().forwardsState).toBe("connecting");
+});
+
+test("a forward open while another still waits shows so, with Stop", async () => {
+  await show();
+  await send({ kind: "forwards", forwards: [listening(web, 8443), socks] });
+  expect(state().forwardsState).toBe("connecting");
+  expect(find("[data-forwards-status]")!.textContent).toContain(
+    "Opening the forwards, 1 of 2 open",
+  );
+  expect(find("[data-forward-start]")).toBeNull();
+  await click("[data-forward-stop=web]");
+  expect(shell.called("host_forwards_stop")[0]!.args).toEqual({
+    id: 1,
+    name: "web",
+  });
 });

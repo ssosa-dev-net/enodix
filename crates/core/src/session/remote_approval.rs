@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use super::agent_approval::KeptKeys;
 use super::forward::{is_this_computer, ForwardKind, PortForward, Target};
 use super::origin::HostOrigin;
-use super::own_forward::OwnForwards;
+use super::own_forward::{with_own, HostForward, OwnForwards};
 
 /// The approvals file's name inside the data folder.
 pub const FILE_NAME: &str = "remote_forwards.json";
@@ -260,13 +260,12 @@ impl HostForwards {
         origin: &HostOrigin,
         address: &str,
         port: u16,
-        mut forwards: Vec<PortForward>,
+        forwards: Vec<PortForward>,
         own: Option<&OwnForwards>,
         approvals: &RemoteForwardApprovals,
         answers: &TabAnswers,
     ) -> Self {
         let own = own.map_or_else(Vec::new, |own| own.for_session(origin, address, port));
-        forwards.retain(|f| !own.iter().any(|o| o.forward.name == f.name));
         let folder = crate::app_state::resolved_path(origin.workspace());
         let gate = |forward: &PortForward, own: bool| Gate {
             workspace: origin.workspace_identity(),
@@ -280,18 +279,19 @@ impl HostForwards {
             answers: answers.clone(),
             own,
         };
-        let mut gates: Vec<Gate> = forwards.iter().map(|f| gate(f, false)).collect();
-        let mut names = Vec::with_capacity(own.len());
-        for own in own {
-            gates.push(gate(&own.forward, own.unasked));
-            names.push(own.forward.name.clone());
-            forwards.push(own.forward);
+        let mut host = Self {
+            forwards: Vec::new(),
+            own: Vec::new(),
+            gates: Vec::new(),
+        };
+        for HostForward { forward, own } in with_own(forwards, own) {
+            host.gates.push(gate(&forward, own.unwrap_or(false)));
+            if own.is_some() {
+                host.own.push(forward.name.clone());
+            }
+            host.forwards.push(forward);
         }
-        Self {
-            forwards,
-            own: names,
-            gates,
-        }
+        host
     }
 }
 

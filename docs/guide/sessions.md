@@ -1143,12 +1143,17 @@ Your SSH agent is never forwarded on this connection.
 Once connected, each forward is listed with where it listens, how many
 connections it carries and why the last one failed, if one did. **Stop**
 closes one and ends its connections; **Start** opens one that is stopped or
-failed, and asks first if you had left it closed.
+failed, and asks first if you had left it closed. A remote forward opens only
+once the device answers; the others are listed, and work, meanwhile.
 
 The connection sends keepalives even when the host's settings turn them
 off, since you type nothing that would show a dead link. When it is lost,
 every forward closes, and the tab says why and offers **Connect again**; it
-never connects again by itself. Closing the tab, switching workspace or
+never connects again by itself. A login you typed in the tab is used again
+then, but not once the device refused it (or the connection broke off during
+the login) or the vault was locked: the tab asks for it. If the host's
+address changed since you typed it, the tab asks before it sends the password
+there. Closing the tab, switching workspace or
 closing the app closes the connection and every port. A saved layout does
 not keep the tab, so no port opens because the app started. Locking the
 vault leaves an open connection as it is; the next one waits for the master

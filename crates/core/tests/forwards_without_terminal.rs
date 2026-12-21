@@ -18,8 +18,8 @@ use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{
     ForwardConnectionEvent, ForwardConnectionId, ForwardConnections, ForwardQuestionKind,
     ForwardState, ForwardStatus, HostKeyDecision, HostSession, HostWay, OpenForwardsError,
-    OwnForwards, QuestionId, RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion,
-    SessionManager, TypedLogin, REMOTE_CONNECTIONS_MAX,
+    OwnForwards, QuestionId, ReconnectRefused, RemoteForwardApprovals, RemoteForwardDecision,
+    RemoteForwardQuestion, SessionManager, TypedLogin, REMOTE_CONNECTIONS_MAX,
 };
 use enodix_core::workspace::{ForwardSetting, HostId};
 use support::forwards::banner;
@@ -27,7 +27,8 @@ use support::jobs::{host, host_at, Lab};
 use support::proxy::LinkProxy;
 use support::tcp::TcpService;
 use support::{
-    TestSshServer, CODE_QUESTION, ONE_TIME_CODE, OTP_USERNAME, PASSWORD, USERNAME, WAIT,
+    Misbehaviour, Stage, TestSshServer, CODE_QUESTION, ONE_TIME_CODE, OTP_USERNAME, PASSWORD,
+    USERNAME, WAIT,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -73,10 +74,33 @@ impl<'a> Tab<'a> {
         }
     }
 
-    fn session(&self, typed: Option<TypedLogin>) -> HostSession {
+    fn profiles(&self) -> Profiles<'a> {
         Profiles::new(&self.lab.store, &self.lab.workspace)
+    }
+
+    fn session(&self, typed: Option<TypedLogin>) -> HostSession {
+        self.profiles()
             .host_session(&r1(), HostWay::Ssh { typed })
             .unwrap()
+    }
+
+    /// Opens the forwards of `r1.yaml` with `session`, in place of
+    /// `before`.
+    fn open_with(
+        &self,
+        session: HostSession,
+        before: Option<ForwardConnectionId>,
+    ) -> (ForwardConnectionId, Events) {
+        let host = self.lab.workspace.resolve_host(&r1()).unwrap();
+        self.tabs
+            .open(session, host.port_forwards(), self.tabs.locks(), before)
+            .unwrap()
+    }
+
+    /// What connecting again as `id` does, with the login typed for it:
+    /// `None` when that is not kept.
+    fn again(&self, id: ForwardConnectionId) -> Option<Result<HostSession, ReconnectRefused>> {
+        self.tabs.again(id, &self.profiles(), &[])
     }
 
     /// Opens the forwards of `r1.yaml` as the app does, in place of
@@ -140,15 +164,18 @@ async fn question(events: &mut Events) -> RemoteForwardQuestion {
     }
 }
 
-/// Waits until it is connected, with no question on the way: the forwards.
+/// Waits until it is connected, with no question on the way: the forwards,
+/// as last reported while each was opened.
 async fn connected(events: &mut Events) -> Vec<ForwardStatus> {
-    let forwards = match next(events).await {
-        ForwardConnectionEvent::Forwards { forwards } => forwards,
-        other => panic!("expected the forwards, got {other:?}"),
-    };
-    match next(events).await {
-        ForwardConnectionEvent::Connected => forwards,
-        other => panic!("expected it to connect, got {other:?}"),
+    let mut last = None;
+    loop {
+        match next(events).await {
+            ForwardConnectionEvent::Forwards { forwards } => last = Some(forwards),
+            ForwardConnectionEvent::Connected { .. } => {
+                return last.expect("the forwards are listed before it is connected")
+            }
+            other => panic!("expected it to connect, got {other:?}"),
+        }
     }
 }
 
@@ -178,10 +205,22 @@ async fn lost(events: &mut Events) -> (String, Vec<ForwardStatus>) {
 }
 
 async fn failed(events: &mut Events) -> String {
+    failed_keeping(events).await.0
+}
+
+/// Why it failed, and whether a typed login is kept.
+async fn failed_keeping(events: &mut Events) -> (String, bool) {
     match next(events).await {
-        ForwardConnectionEvent::Failed { reason } => reason,
+        ForwardConnectionEvent::Failed { reason, kept } => (reason, kept),
         other => panic!("expected it to fail, got {other:?}"),
     }
+}
+
+fn typed(password: &str) -> Option<TypedLogin> {
+    Some(TypedLogin {
+        username: USERNAME.into(),
+        password: password.into(),
+    })
 }
 
 /// Nothing is said for a moment, and nothing reached the device.
@@ -624,6 +663,39 @@ async fn a_lost_connection_ends_the_listeners_says_why_and_only_you_connect_agai
 }
 
 #[tokio::test]
+async fn each_forward_is_listed_as_it_opens_and_kept_when_the_link_drops_meanwhile() {
+    let server = TestSshServer::start().await;
+    server.never_answer_remote_forwards();
+    let port = free_port().await;
+    let lab = lab_with(&server, &format!("  proxy: D {port}\n  web: R 8080:80\n"));
+    let tab = Tab::new(&support::manager(), &lab);
+    let (id, mut events) = tab.open();
+    for _ in 0..2 {
+        let asked = question(&mut events).await;
+        tab.decide(id, &asked, RemoteForwardDecision::OpenThisSession);
+    }
+
+    // The proxy listens while the device says nothing about the other one.
+    let forwards = until(&mut events, |now| now.iter().any(|f| f.is_listening())).await;
+    assert_eq!(port_of(&forwards, "proxy"), port);
+    assert_eq!(state_of(&forwards, "web"), &ForwardState::Stopped);
+    tokio::time::timeout(WAIT, async {
+        while server.remote_forward_requests() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the device was asked for the remote forward");
+
+    server.sever_connections();
+    let (_, forwards) = lost(&mut events).await;
+    let names: Vec<&str> = forwards.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["proxy", "web"], "every forward is still listed");
+    assert!(forwards.iter().all(|f| f.state == ForwardState::Stopped));
+    assert!(is_free(port).await);
+}
+
+#[tokio::test]
 async fn a_device_that_goes_silent_is_noticed_even_with_keepalives_off() {
     let server = TestSshServer::start().await;
     let link = LinkProxy::to_ssh(&server).await;
@@ -729,7 +801,7 @@ async fn locking_the_vault_ends_a_waiting_one_and_leaves_an_open_one() {
     // The question may be asked first: it is not waited for.
     let reason = loop {
         match next(&mut events).await {
-            ForwardConnectionEvent::Failed { reason } => break reason,
+            ForwardConnectionEvent::Failed { reason, .. } => break reason,
             ForwardConnectionEvent::Forward { .. } => {}
             other => panic!("expected it to fail, got {other:?}"),
         }
@@ -749,22 +821,78 @@ async fn locking_the_vault_ends_a_waiting_one_and_leaves_an_open_one() {
 }
 
 #[tokio::test]
-async fn a_typed_login_opens_them_as_well() {
+async fn a_typed_login_opens_them_and_connects_again_until_it_is_refused() {
     let server = TestSshServer::start().await;
     let lab = lab_with(&server, "  proxy: D 0\n");
     let tab = Tab::new(&support::manager(), &lab);
-    let session = tab.session(Some(TypedLogin {
-        username: USERNAME.into(),
-        password: PASSWORD.into(),
-    }));
-    let forwards = lab.workspace.resolve_host(&r1()).unwrap().port_forwards();
-    let (id, mut events) = tab
-        .tabs
-        .open(session, forwards, tab.tabs.locks(), None)
-        .unwrap();
+    let (id, mut events) = tab.open_with(tab.session(typed(PASSWORD)), None);
     let asked = question(&mut events).await;
     tab.decide(id, &asked, RemoteForwardDecision::OpenThisSession);
     port_of(&connected(&mut events).await, "proxy");
+
+    // Lost: the login connects again without being typed again.
+    server.cut_connections().await;
+    lost(&mut events).await;
+    let session = tab.again(id).expect("the login is kept").unwrap();
+    let (id, mut events) = tab.open_with(session, Some(id));
+    connected(&mut events).await;
+    assert_eq!(server.logins(), 2);
+
+    // The next login breaks off once it has begun: the device may have
+    // counted it against the account, so it is not sent again unasked.
+    server.cut_connections().await;
+    lost(&mut events).await;
+    server
+        .quirks()
+        .misbehave_at(Stage::Login, Misbehaviour::Close);
+    let session = tab.again(id).expect("the login is kept").unwrap();
+    let (id, mut events) = tab.open_with(session, Some(id));
+    let (reason, kept) = failed_keeping(&mut events).await;
+    assert!(!kept, "{reason}");
+    assert!(tab.again(id).is_none());
+}
+
+#[tokio::test]
+async fn a_typed_login_is_kept_only_while_no_device_refused_it() {
+    let server = TestSshServer::start().await;
+    let lab = lab_with(&server, "  proxy: D 0\n");
+    let tab = Tab::new(&support::manager(), &lab);
+    let (id, mut events) = tab.open_with(tab.session(typed("wrong")), None);
+    let asked = question(&mut events).await;
+    tab.decide(id, &asked, RemoteForwardDecision::OpenThisSession);
+    assert_eq!(
+        failed_keeping(&mut events).await,
+        ("authentication failed".into(), false)
+    );
+    assert!(tab.again(id).is_none());
+
+    // A device not reached was sent nothing.
+    let lab = Lab::new(&[(
+        "r1.yaml",
+        host_at(
+            support::closed_port().await,
+            "frr",
+            "forwards:\n  proxy: D 0\n",
+        ),
+    )]);
+    let manager = support::manager();
+    let tab = Tab::new(&manager, &lab);
+    let (id, mut events) = tab.open_with(tab.session(typed(PASSWORD)), None);
+    let asked = question(&mut events).await;
+    tab.decide(id, &asked, RemoteForwardDecision::OpenThisSession);
+    let (reason, kept) = failed_keeping(&mut events).await;
+    assert!(kept, "{reason}");
+    assert!(tab.again(id).unwrap().is_ok());
+
+    // A lock of the vault lets go of it.
+    manager.forget_logins();
+    tokio::time::timeout(WAIT, async {
+        while tab.again(id).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the typed login outlived the lock");
 }
 
 #[tokio::test]
@@ -811,10 +939,20 @@ async fn it_goes_through_the_hosts_jump_host_and_never_forwards_the_agent() {
         ),
     ]);
     let tab = Tab::new(&support::manager(), &lab);
-    // One question, the forward's: the agent is not asked about.
+    // One question, the forward's: the agent is not asked about, and the
+    // device cannot reach it over the connection by itself either.
     let (_, mut events, forwards) = tab.approved(1).await;
     assert_eq!(banner(port_of(&forwards, "gui")).await, "behind both");
     assert_eq!(server.agent_requests(), 0);
+    for device in [&server, &bastion] {
+        match device.open_agent().await {
+            Err(russh::Error::ChannelOpenFailure(why)) => {
+                assert_eq!(why, russh::ChannelOpenFailure::AdministrativelyProhibited);
+            }
+            Err(other) => panic!("expected the agent channel to be refused, got {other}"),
+            Ok(_) => panic!("the device reached the agent"),
+        }
+    }
     assert_eq!((bastion.logins(), server.logins()), (1, 1));
 
     bastion.cut_connections().await;

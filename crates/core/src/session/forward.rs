@@ -393,7 +393,9 @@ pub(super) type Report = Box<dyn Fn(Vec<ForwardStatus>) + Send>;
 #[derive(Default)]
 pub(super) struct Forwards {
     inner: Mutex<Inner>,
-    /// Whether local and dynamic forwards count their connections too.
+    /// Whether local and dynamic forwards count their connections too, and
+    /// each forward is reported as it opens (a tab follows them, #126),
+    /// not all of them once the last one has.
     counting: bool,
 }
 
@@ -417,9 +419,11 @@ pub(super) type Target = Result<Vec<SocketAddr>, String>;
 #[derive(Default)]
 struct Inner {
     slots: Vec<Slot>,
-    /// Where changes are reported, once all were started: they are listed
-    /// from then on.
+    /// Where changes are reported, from [`Forwards::list`] on.
     report: Option<Report>,
+    /// They are being started, and neither listed nor reported until all
+    /// were (never set if [`Forwards::counting`]).
+    quiet: bool,
     /// The remote forwards requested of the device and not stopped: the
     /// only ones whose `forwarded-tcpip` channels are accepted.
     requested: Vec<Requested>,
@@ -453,7 +457,8 @@ pub(super) struct Forwarded {
 }
 
 impl Forwards {
-    /// Forwards of every kind counting the connections they carry.
+    /// Forwards of every kind counting the connections they carry, and
+    /// each reported as it opens.
     pub(super) fn counting() -> Self {
         Self {
             inner: Mutex::default(),
@@ -466,10 +471,10 @@ impl Forwards {
     }
 
     /// Every forward, in the order they were given; none until all were
-    /// started.
+    /// started (from [`Self::list`] on, if [`Self::counting`]).
     pub(super) fn status(&self) -> Vec<ForwardStatus> {
         let inner = self.inner();
-        if inner.report.is_none() {
+        if inner.report.is_none() || inner.quiet {
             return Vec::new();
         }
         inner.slots.iter().map(|s| s.status.clone()).collect()
@@ -477,48 +482,47 @@ impl Forwards {
 
     /// Reports the forwards as they are now.
     fn report(inner: &Inner) {
-        if let Some(report) = &inner.report {
+        if let Some(report) = inner.report.as_ref().filter(|_| !inner.quiet) {
             report(inner.slots.iter().map(|s| s.status.clone()).collect());
         }
     }
 
-    /// Starts the forwards of `opening` (all but its `closed` ones),
-    /// carrying their connections over `device`; reports them all once
-    /// (to `report`), then on every change. A remote one is requested only
-    /// with its target's address; one whose lookup failed is reported
-    /// failed.
+    /// Takes the forwards of `opening`, none open yet, whose connections
+    /// `device` will carry and whose changes go to `report`. Then
+    /// [`Self::start`] opens them.
+    pub(super) fn list(&self, opening: &Opening<'_>, device: DeviceConnection, report: Report) {
+        let mut inner = self.inner();
+        inner.device = Some(device);
+        inner.report = Some(report);
+        inner.quiet = !self.counting;
+        inner.slots = opening
+            .forwards
+            .iter()
+            .map(|forward| Slot {
+                status: ForwardStatus {
+                    name: forward.name.clone(),
+                    spec: forward.spec(),
+                    state: ForwardState::Stopped,
+                    last_failure: None,
+                    connections: None,
+                    own: opening.own.contains(&forward.name),
+                },
+                forward: forward.clone(),
+                task: None,
+            })
+            .collect();
+    }
+
+    /// Opens the forwards of `opening` (all but its `closed` ones), once
+    /// [`Self::list`]ed; reports them all once, then on every change. If
+    /// [`Self::counting`], each is reported as it opens: the device may
+    /// take a connect timeout to answer for a remote one. A remote one is
+    /// requested only with its target's address; one whose lookup failed is
+    /// reported failed.
     ///
     /// Dropped halfway, what listens already is still this one's to end
     /// ([`Self::end`]).
-    pub(super) async fn start(
-        self: &Arc<Self>,
-        opening: Opening<'_>,
-        device: DeviceConnection,
-        report: Report,
-    ) {
-        if opening.forwards.is_empty() {
-            return;
-        }
-        {
-            let mut inner = self.inner();
-            inner.device = Some(device);
-            inner.slots = opening
-                .forwards
-                .iter()
-                .map(|forward| Slot {
-                    status: ForwardStatus {
-                        name: forward.name.clone(),
-                        spec: forward.spec(),
-                        state: ForwardState::Stopped,
-                        last_failure: None,
-                        connections: None,
-                        own: opening.own.contains(&forward.name),
-                    },
-                    forward: forward.clone(),
-                    task: None,
-                })
-                .collect();
-        }
+    pub(super) async fn start(self: &Arc<Self>, opening: Opening<'_>) {
         for forward in opening.forwards {
             if opening.closed.contains(&forward.name) {
                 continue;
@@ -531,8 +535,9 @@ impl Forwards {
             self.open(&forward.name, target).await;
         }
         let mut inner = self.inner();
-        inner.report = Some(report);
-        Self::report(&inner);
+        if std::mem::take(&mut inner.quiet) {
+            Self::report(&inner);
+        }
     }
 
     /// Opens the forward `name`, unless it is open: a remote one with its

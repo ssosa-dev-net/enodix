@@ -808,6 +808,38 @@ fn a_reconnect_by_hand_asks_before_a_typed_password_goes_to_a_new_address() {
 }
 
 #[test]
+fn a_typed_password_asks_about_a_new_address_after_a_rename_too() {
+    let mut lab = Lab::new(&[("r1.yaml", host(2201, ""))]);
+    let typed = HostWay::Ssh {
+        typed: Some(TypedLogin {
+            username: USERNAME.into(),
+            password: PASSWORD.into(),
+        }),
+    };
+    let session = lab
+        .profiles()
+        .host_session(&host_id("r1.yaml"), typed)
+        .unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let manager = support::manager();
+    let (id, _events) = manager.open_host(session, SIZE, OpenOptions::default());
+
+    let moved = lab
+        .workspace
+        .rename_host(&host_id("r1.yaml"), "core1")
+        .unwrap();
+    assert_eq!(manager.move_hosts(lab.workspace.root(), &moved.hosts), 1);
+    lab.rewrite("core1.yaml", &host(2202, ""));
+
+    let origin = manager.origin(id).unwrap().unwrap();
+    assert!(matches!(
+        Reconnection::work_out(&origin, Some(&lab.profiles())),
+        Err(ReconnectRefused::AddressToConfirm(_))
+    ));
+}
+
+#[test]
 fn a_host_only_scripts_reach_is_guarded_too() {
     let mut lab = Lab::new(&[("r1.yaml", host(2201, "credential_profile: lab\n"))]);
     lab.password_profile("lab");

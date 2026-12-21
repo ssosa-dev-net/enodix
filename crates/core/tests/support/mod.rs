@@ -475,6 +475,9 @@ pub struct ServerQuirks {
     shell_banner: Mutex<Option<Vec<u8>>>,
     input_delay: Mutex<Option<Duration>>,
     refuse_forwarding: AtomicBool,
+    /// Remote forward requests are never answered
+    /// ([`TestSshServer::never_answer_remote_forwards`]).
+    hold_remote_forwards: AtomicBool,
     /// A device wipes its `--More--` as IOS does (backspaces, blanks,
     /// backspaces) instead of with an escape sequence.
     ios_erase: AtomicBool,
@@ -1096,6 +1099,31 @@ impl TestSshServer {
         handle
             .channel_open_forwarded_tcpip(address, port, "198.51.100.7", 40123)
             .await
+    }
+
+    /// Opens an agent channel (`auth-agent@openssh.com`) to the client of
+    /// its latest connection, as a device does to use the client's SSH
+    /// agent: whether or not the client forwards one.
+    #[allow(dead_code)]
+    pub async fn open_agent(&self) -> Result<Channel<russh::server::Msg>, russh::Error> {
+        let handle = self
+            .serving
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("a client is connected");
+        handle.channel_open_agent().await
+    }
+
+    /// From now on, a request for a remote forward is counted
+    /// ([`Self::remote_forward_requests`]) and never answered, and nor is
+    /// anything its connection sends after it.
+    #[allow(dead_code)]
+    pub fn never_answer_remote_forwards(&self) {
+        self.quirks
+            .hold_remote_forwards
+            .store(true, Ordering::SeqCst);
     }
 
     /// How many shells its clients have asked for.
@@ -2935,6 +2963,9 @@ impl Handler for ScriptedShell {
         _session: &mut Session,
     ) -> Result<bool, Self::Error> {
         let asked = self.remote_forwards.asked.fetch_add(1, Ordering::SeqCst);
+        if self.quirks.hold_remote_forwards.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if *port == 0 {
             *port = 41000 + u32::try_from(asked).unwrap_or(0);
         }

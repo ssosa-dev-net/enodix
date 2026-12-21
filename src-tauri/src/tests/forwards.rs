@@ -91,7 +91,8 @@ fn open(app: &TestApp) -> (Value, Receiver<InvokeResponseBody>, u16) {
         json!({ "id": id, "question": key["question"]["id"], "decision": "trustOnce" }),
     );
     let listed = event(&events, "forwards");
-    event(&events, "connected");
+    // Logged in with the stored profile: no typed login to keep.
+    assert_eq!(event(&events, "connected")["kept"], json!(false));
     let web = &listed["forwards"][0];
     assert_eq!(web["name"], "web", "{listed}");
     assert_eq!(web["state"], "listening", "{listed}");
@@ -147,6 +148,85 @@ fn the_ports_close_when_the_window_starts_afresh() {
         assert!(started.elapsed() < SESSION_WAIT, "it still listens");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// A typed login connects again without being typed again, but goes to a
+/// new address only once that is confirmed, as in a terminal; and a host
+/// renamed meanwhile is still the same one.
+#[test]
+fn a_typed_login_goes_to_a_new_address_only_once_confirmed() {
+    let server = block_on(TestSshServer::start());
+    let other = block_on(TestSshServer::start());
+    let (app, temp) = app_with(&server);
+    let root = temp.path().join("workspace");
+    let host = |port: u16| format!("address: 127.0.0.1\nport: {port}\nforwards:\n  web: D 0\n");
+    fs::write(root.join("typed.yaml"), host(server.port())).unwrap();
+    app.open_workspace(&root);
+
+    let approve = |id: &Value, events: &Receiver<InvokeResponseBody>| {
+        let asked = event(events, "forward");
+        app.call(
+            "host_forwards_decide",
+            json!({
+                "id": id,
+                "question": asked["question"]["id"],
+                "spec": asked["question"]["spec"],
+                "decision": "openThisSession",
+            }),
+        );
+        let key = event(events, "hostKey");
+        app.call(
+            "host_forwards_decide_host_key",
+            json!({ "id": id, "question": key["question"]["id"], "decision": "trustOnce" }),
+        );
+        assert_eq!(event(events, "connected")["kept"], json!(true));
+    };
+    let (on_event, events) = app.channel();
+    let id = app.call(
+        "host_forwards_open",
+        json!({
+            "host": "typed.yaml",
+            "credentials": { "username": USERNAME, "password": PASSWORD },
+            "onEvent": on_event,
+        }),
+    );
+    approve(&id, &events);
+
+    let renamed = app.call(
+        "host_rename",
+        json!({ "id": "typed.yaml", "name": "moved" }),
+    );
+    assert_eq!(renamed["result"], "moved.yaml", "{renamed}");
+    fs::write(root.join("moved.yaml"), host(other.port())).unwrap();
+    app.open_workspace(&root);
+    block_on(server.cut_connections());
+    event(&events, "lost");
+
+    let again = |confirmed: Value| {
+        let (on_event, events) = app.channel();
+        let opened = app.invoke(
+            "host_forwards_open",
+            json!({
+                "host": "moved.yaml",
+                "before": id,
+                "confirmed": confirmed,
+                "onEvent": on_event,
+            }),
+        );
+        (opened, events)
+    };
+    // Asked each time, and nothing is sent.
+    for _ in 0..2 {
+        let refused = again(json!([])).0.unwrap_err();
+        let moved = &refused["confirm"]["changes"][0];
+        assert_eq!(moved["was"]["port"], server.port(), "{refused}");
+        assert_eq!(moved["now"]["port"], other.port(), "{refused}");
+        assert_eq!(other.connections(), 0);
+    }
+    let changes = again(json!([])).0.unwrap_err()["confirm"]["changes"].clone();
+    let (id, events) = again(changes);
+    approve(&id.unwrap(), &events);
+    assert_eq!(other.logins(), 1);
 }
 
 #[test]

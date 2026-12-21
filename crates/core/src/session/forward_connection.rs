@@ -30,11 +30,21 @@
 //! would see it hang: keepalives are always sent, also for a host whose
 //! settings turn them off.
 //!
+//! A login the user typed is kept beside it until it is closed, so that
+//! connecting again need not ask for it: worked out as a terminal's
+//! reconnect by hand is ([`Reconnection::work_out_confirmed`]), so it goes
+//! to another address only once the user says yes
+//! ([`ForwardConnections::again`]). It is dropped, and asked for again, once
+//! a device may have refused it.
+//!
 //! Locking the vault does to it what it does to a Files tab: one waiting
 //! for the user with a stored login ends, one logging in does not go on,
-//! and an open one stays open, holding no login.
+//! and an open one stays open, holding no login. The typed one kept is
+//! wiped too.
 
 use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -45,8 +55,8 @@ use tokio::task::JoinHandle;
 
 use super::connection::{FileConnection, Lost, OpeningEvent};
 use super::forward::{self, ForwardState, ForwardStatus, Forwards, PortForward};
-use super::origin::HostSession;
-use super::own_forward::{OwnForwardError, OwnForwards};
+use super::origin::{HostOrigin, HostSession, ReconnectRefused, Reconnection};
+use super::own_forward::{with_own, HostForward, OwnForwardError, OwnForwards};
 use super::remote_approval::{
     settle_all, AskForward, Gate, HostForwards, RemoteForwardApprovals, RemoteForwardDecision,
     RemoteForwardQuestion, Settled, TabAnswers,
@@ -55,18 +65,18 @@ use super::{
     HostKeyDecision, HostKeyQuestion, Keepalive, LockGate, LoginPrompt, OpenError, QuestionId,
     QuestionIds, RemoteAnswer, Reply, SessionManager, SessionTarget, SshTarget,
 };
-use crate::credentials::AddressChange;
+use crate::credentials::{AddressChange, Profiles};
 use crate::known_hosts::KnownHosts;
-use crate::workspace::{ForwardSetting, HostId, Workspace};
+use crate::workspace::{HostId, HostMove, Workspace};
 
 /// Which connection a command is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ForwardConnectionId(pub u64);
 
-/// What a connection reports, in order: its questions, then `Forwards` and
-/// `Connected`, or `Failed`; while connected, `Forwards` on every change
-/// and `Lost` when it ends (not when it is closed).
+/// What a connection reports, in order: its questions, then `Forwards` as
+/// each opens and `Connected`, or `Failed`; while connected, `Forwards` on
+/// every change. `Lost` when it ends once logged in (not when it is closed).
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ForwardConnectionEvent {
@@ -85,10 +95,13 @@ pub enum ForwardConnectionEvent {
     /// Every forward as it is now, those not open included.
     Forwards { forwards: Vec<ForwardStatus> },
     /// Logged in, and each forward to open was started (its state says how
-    /// that went).
-    Connected,
-    /// It could not be opened (given up included): why.
-    Failed { reason: String },
+    /// that went). `kept`: the login the user typed got in, and is kept to
+    /// connect again ([`ForwardConnections::again`]).
+    Connected { kept: bool },
+    /// It could not be opened (given up included): why. `kept`: the login
+    /// the user typed is kept to connect again, as nothing of it was sent;
+    /// otherwise it is dropped, as another try could lock the account.
+    Failed { reason: String, kept: bool },
     /// The connection ended: why, and the forwards, none of which listens
     /// any more.
     Lost {
@@ -132,6 +145,23 @@ struct Slot {
     task: JoinHandle<()>,
     forwards: Arc<Forwards>,
     answers: TabAnswers,
+    typed: KeptLogin,
+}
+
+/// How a connection with a login the user typed was asked for, the login
+/// included (wiped when dropped); `None` with a stored profile, or once
+/// the login was let go.
+type KeptLogin = Arc<Mutex<Option<HostOrigin>>>;
+
+fn kept(typed: &KeptLogin) -> MutexGuard<'_, Option<HostOrigin>> {
+    typed.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Lets go of the login `typed` once the vault locks; never ends.
+async fn forget_at_lock(locks: LockGate, typed: KeptLogin) -> Infallible {
+    locks.lock().await;
+    kept(&typed).take();
+    std::future::pending().await
 }
 
 impl Slot {
@@ -184,34 +214,52 @@ impl ForwardConnections {
         let resolved = workspace
             .resolve_host(host)
             .ok_or_else(|| OwnForwardError::NoHost(host.clone()))?;
-        let own: Vec<PortForward> = match self.own.of_host(workspace, host) {
-            Ok(own) => own
-                .forwards
-                .iter()
-                .filter_map(|own| {
-                    ForwardSetting::new(&own.name, &own.forward)
-                        .port_forward()?
-                        .ok()
-                })
-                .collect(),
-            // Unreadable: a connection opens none of them either.
-            Err(_) => Vec::new(),
-        };
-        let mut forwards = resolved.port_forwards();
-        forwards.retain(|f| !own.iter().any(|o| o.name == f.name));
-        let not_open = |forward: &PortForward, own| ForwardStatus {
-            name: forward.name.clone(),
-            spec: forward.spec(),
-            state: ForwardState::Stopped,
-            last_failure: None,
-            connections: None,
-            own,
-        };
-        Ok(forwards
-            .iter()
-            .map(|forward| not_open(forward, false))
-            .chain(own.iter().map(|forward| not_open(forward, true)))
+        let own = self.own.planned(workspace, host)?;
+        Ok(with_own(resolved.port_forwards(), own)
+            .into_iter()
+            .map(|HostForward { forward, own }| ForwardStatus {
+                spec: forward.spec(),
+                name: forward.name,
+                state: ForwardState::Stopped,
+                last_failure: None,
+                connections: None,
+                own: own.is_some(),
+            })
             .collect())
+    }
+
+    /// The session that connects again as `id` did, with the login the user
+    /// typed for it, by the rule of a terminal's reconnect by hand
+    /// ([`Reconnection::work_out_confirmed`], `confirmed` as there): refused
+    /// with [`ReconnectRefused::AddressToConfirm`] while the host is at
+    /// another address than the login was typed for, and `id` stays as it
+    /// is. Give it to [`Self::open`]. `None`: no typed login is kept.
+    pub fn again(
+        &self,
+        id: ForwardConnectionId,
+        profiles: &Profiles<'_>,
+        confirmed: &[AddressChange],
+    ) -> Option<Result<HostSession, ReconnectRefused>> {
+        let origin = kept(&self.slots().get(&id)?.typed).clone()?;
+        let worked_out = Reconnection::work_out_confirmed(&origin, Some(profiles), confirmed);
+        Some(worked_out.and_then(|reconnection| match reconnection {
+            Reconnection::Again(session) => Ok(session),
+            // Of a workspace no longer open, whose tabs are closed.
+            Reconnection::AsMade { .. } => Err(ReconnectRefused::Gone {
+                name: origin.name().to_owned(),
+            }),
+        }))
+    }
+
+    /// The hosts of `moves` in the workspace at `root` have new ids: the
+    /// connections to them connect again to the new ones, as sessions do
+    /// ([`SessionManager::move_hosts`]).
+    pub fn move_hosts(&self, root: &Path, moves: &[HostMove]) {
+        for slot in self.slots().values() {
+            if let Some(origin) = kept(&slot.typed).as_mut() {
+                origin.follow(root, moves);
+            }
+        }
     }
 
     /// How many times the vault was locked so far: read it before working
@@ -221,7 +269,7 @@ impl ForwardConnections {
     }
 
     /// Connects to the host of `session` (from
-    /// [`crate::credentials::Profiles::host_session`], worked out when
+    /// [`Profiles::host_session`] or [`Self::again`], worked out when
     /// [`Self::locks`] was `as_of`) and opens `forwards`, the workspace's
     /// for it ([`crate::workspace::ResolvedHost::port_forwards`]), and the
     /// user's own. `before`: the tab's connection until now, which this one
@@ -267,12 +315,20 @@ impl ForwardConnections {
         let id = ForwardConnectionId(self.next.fetch_add(1, Ordering::Relaxed));
         let (events_tx, events) = mpsc::unbounded_channel();
         let (commands_tx, commands) = mpsc::unbounded_channel();
-        let (open, closed) = oneshot::channel::<()>();
+        let (open, mut closed) = oneshot::channel::<()>();
         let running = Arc::new(Forwards::counting());
         // A question with a stored login behind it ends at a lock (#355).
         let locks = LockGate::new(self.locks.clone(), as_of);
+        if let Some(text) = session.note {
+            let _ = events_tx.send(ForwardConnectionEvent::Notice { text });
+        }
+        let moves = session.origin.address_moves().to_vec();
+        let typed: KeptLogin = Arc::new(Mutex::new(
+            session.origin.is_typed().then_some(session.origin),
+        ));
+        let mut forgetting = Box::pin(forget_at_lock(locks.clone(), typed.clone()));
         let run = Run {
-            moves: session.origin.address_moves().to_vec(),
+            moves,
             known_hosts: self.known_hosts.clone(),
             timeout: target.connect_timeout,
             lock_gate: target.holds_stored_login().then(|| locks.clone()),
@@ -280,6 +336,7 @@ impl ForwardConnections {
             target: Some(target),
             host,
             answers: answers.clone(),
+            typed: typed.clone(),
             forwards: running.clone(),
             asker: Asker {
                 events: events_tx.clone(),
@@ -290,6 +347,7 @@ impl ForwardConnections {
         };
         let before = before.map(Slot::end);
         let forwards = running.clone();
+        let login = typed.clone();
         let task = tokio::spawn(async move {
             // The ports of the connection before are free by then.
             if let Some(before) = before {
@@ -297,23 +355,42 @@ impl ForwardConnections {
             }
             let ended = tokio::select! {
                 biased;
-                _ = closed => None,
+                _ = &mut closed => None,
                 // Nobody follows it: a port nobody sees open is closed.
                 () = events_tx.closed() => None,
+                never = &mut forgetting => match never {},
                 ended = run.run() => Some(ended),
             };
             // Before anybody hears that it ended, nothing listens.
             let listed = forwards.status();
             forwards.end().await;
             let event = match ended {
-                None => return,
-                Some(Ended::Failed(reason)) => ForwardConnectionEvent::Failed { reason },
+                None => {
+                    kept(&login).take();
+                    return;
+                }
+                Some(Ended::Failed { reason, unsent }) => {
+                    let mut login = kept(&login);
+                    if !unsent {
+                        login.take();
+                    }
+                    let kept = login.is_some();
+                    ForwardConnectionEvent::Failed { reason, kept }
+                }
                 Some(Ended::Lost(lost)) => ForwardConnectionEvent::Lost {
                     reason: lost.to_string(),
                     forwards: listed.into_iter().map(not_listening).collect(),
                 },
             };
             let _ = events_tx.send(event);
+            drop(events_tx);
+            // What is kept to connect again goes at a lock, or once closed.
+            if kept(&login).is_some() {
+                tokio::select! {
+                    _ = &mut closed => {}
+                    never = &mut forgetting => match never {},
+                }
+            }
         });
         self.slots().insert(
             id,
@@ -323,6 +400,7 @@ impl ForwardConnections {
                 task,
                 forwards: running,
                 answers,
+                typed,
             },
         );
         Ok((id, events))
@@ -423,8 +501,23 @@ fn not_listening(status: ForwardStatus) -> ForwardStatus {
 
 /// How a connection ended by itself.
 enum Ended {
-    Failed(String),
+    /// Why it was not opened. `unsent`: nothing of the login was sent, so
+    /// trying it again is safe.
+    Failed {
+        reason: String,
+        unsent: bool,
+    },
     Lost(Lost),
+}
+
+impl Ended {
+    /// Not opened, and the login is not to be tried again unasked.
+    fn failed(reason: impl Into<String>) -> Self {
+        Self::Failed {
+            reason: reason.into(),
+            unsent: false,
+        }
+    }
 }
 
 /// Asks the tab, and takes what it says.
@@ -503,6 +596,7 @@ struct Run {
     timeout: Duration,
     host: HostForwards,
     answers: TabAnswers,
+    typed: KeptLogin,
     forwards: Arc<Forwards>,
     asker: Asker,
     /// Whether the vault was locked since the login was read; and the same
@@ -518,7 +612,7 @@ impl Run {
         self.asker.lock_gate = self.lock_gate.clone();
         let gates = self.host.gates.clone();
         let Some(settled) = settle_all(gates, &mut self.asker, self.timeout).await else {
-            return Ended::Failed(self.given_up());
+            return Ended::failed(self.given_up());
         };
         // From here on the login has its own gate, and once logged in no
         // login waits behind a question.
@@ -526,11 +620,14 @@ impl Run {
         if settled.denied.len() == self.host.forwards.len() {
             // Connecting again asks again.
             self.lock_answers().clear();
-            return Ended::Failed(NONE_OPENED.into());
+            return Ended::Failed {
+                reason: NONE_OPENED.into(),
+                unsent: true,
+            };
         }
         let connection = match self.log_in().await {
             Ok(connection) => connection,
-            Err(reason) => return Ended::Failed(reason),
+            Err(ended) => return ended,
         };
         let opening = forward::Opening {
             forwards: &self.host.forwards,
@@ -545,11 +642,15 @@ impl Run {
                 let _ = events.send(ForwardConnectionEvent::Forwards { forwards });
             }
         });
+        // Listed first: a connection lost while they open says them all.
+        self.forwards.list(&opening, connection.device(), report);
         tokio::select! {
+            biased;
             lost = connection.lost() => return Ended::Lost(lost),
-            () = self.forwards.start(opening, connection.device(), report) => {}
+            () = self.forwards.start(opening) => {}
         }
-        self.asker.send(ForwardConnectionEvent::Connected);
+        let kept = kept(&self.typed).is_some();
+        self.asker.send(ForwardConnectionEvent::Connected { kept });
         tokio::select! {
             lost = connection.lost() => Ended::Lost(lost),
             () = async {
@@ -575,8 +676,11 @@ impl Run {
 
     /// Logs in as a file connection does, passing its questions out and
     /// the answers in; or why it did not.
-    async fn log_in(&mut self) -> Result<FileConnection, String> {
-        let target = self.target.take().ok_or("it has logged in already")?;
+    async fn log_in(&mut self) -> Result<FileConnection, Ended> {
+        let target = self
+            .target
+            .take()
+            .ok_or_else(|| Ended::failed("it has logged in already"))?;
         let mut opening = FileConnection::open_carrying(
             target,
             self.known_hosts.clone(),
@@ -597,13 +701,16 @@ impl Run {
                         self.asker.send(ForwardConnectionEvent::Notice { text });
                     }
                     Some(OpeningEvent::Opened(connection)) => break connection,
-                    Some(OpeningEvent::Failed(error)) => return Err(error.to_string()),
-                    None => return Err("the connection ended while it was being opened".into()),
+                    Some(OpeningEvent::Failed(error)) => return Err(Ended::Failed {
+                        reason: error.to_string(),
+                        unsent: error.allows_auto_reconnect(),
+                    }),
+                    None => return Err(Ended::failed("the connection ended while it was being opened")),
                 },
                 command = self.asker.commands.recv() => match command {
                     Some(Command::Answer(answers)) => opening.reply(answers),
                     Some(Command::HostKey(decision)) => opening.decide(decision),
-                    Some(Command::Cancel) | None => return Err(GIVEN_UP.into()),
+                    Some(Command::Cancel) | None => return Err(Ended::failed(GIVEN_UP)),
                     // Answers no question of the login; nothing is listed
                     // to start yet.
                     Some(Command::Forward(_) | Command::Start(_)) => {}
@@ -612,7 +719,7 @@ impl Run {
         };
         if self.locks.locked() {
             connection.close().await;
-            return Err(LOCKED_MEANWHILE.into());
+            return Err(Ended::failed(LOCKED_MEANWHILE));
         }
         connection.forget_login();
         Ok(connection)

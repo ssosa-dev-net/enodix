@@ -5,6 +5,7 @@
 //! closed when its tab closes (`host_forwards_close`), and all are closed
 //! with the main window, the only one that shows the tab.
 
+use enodix_core::credentials::AddressChange;
 use enodix_core::session::{
     ForwardConnectionEvent, ForwardConnectionId, ForwardConnections, ForwardStatus,
     HostKeyDecision, HostWay, QuestionId, RemoteForwardDecision, TypedLogin,
@@ -13,7 +14,9 @@ use enodix_core::workspace::HostId;
 use tauri::ipc::Channel;
 use tauri::State;
 
-use super::{read, with_open_profiles, Prompted, Shell, WebviewWindow, MAIN_WINDOW};
+use super::{
+    read, with_open_profiles, Prompted, ReconnectFailure, Shell, WebviewWindow, MAIN_WINDOW,
+};
 
 /// The open connections of the Port forwards tabs.
 pub(super) struct ForwardTabs {
@@ -36,10 +39,13 @@ pub(super) fn host_forwards_planned(
     .map_err(|error| error.to_string())
 }
 
-/// Connects to the open workspace's host `host`, with its stored profile
-/// or with `credentials` the user typed, and opens its port forwards.
-/// `before` is the tab's connection until now, which this one replaces.
-/// Its events arrive on `on_event`.
+/// Connects to the open workspace's host `host` and opens its port
+/// forwards: with `credentials` the user typed, else with the ones typed
+/// for `before` if the core kept them (refused, as a terminal's reconnect
+/// is, while they would go to a new address the user has not `confirmed`),
+/// else with its stored profile. `before` is the tab's connection until
+/// now, which this one replaces. Its events arrive on `on_event`.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(super) async fn host_forwards_open(
     window: WebviewWindow,
@@ -48,10 +54,13 @@ pub(super) async fn host_forwards_open(
     host: HostId,
     credentials: Option<Prompted>,
     before: Option<ForwardConnectionId>,
+    confirmed: Option<Vec<AddressChange>>,
     on_event: Channel<ForwardConnectionEvent>,
-) -> Result<ForwardConnectionId, String> {
+) -> Result<ForwardConnectionId, ReconnectFailure> {
     if window.label() != MAIN_WINDOW {
-        return Err("port forwards without a terminal open in the main window".into());
+        return Err(
+            String::from("port forwards without a terminal open in the main window").into(),
+        );
     }
     let typed =
         credentials.map(|Prompted { username, password }| TypedLogin { username, password });
@@ -59,14 +68,22 @@ pub(super) async fn host_forwards_open(
     let as_of = tabs.connections.locks();
     let (session, forwards) = with_open_profiles(&shell, |profiles| {
         profiles.forwards_refusal(&host)?;
-        let session = profiles.host_session(&host, HostWay::Ssh { typed })?;
+        let again = before.filter(|_| typed.is_none()).and_then(|before| {
+            let confirmed = confirmed.as_deref().unwrap_or_default();
+            tabs.connections.again(before, profiles, confirmed)
+        });
+        let session = match again {
+            Some(Ok(session)) => session,
+            Some(Err(refused)) => return Ok(Err(refused)),
+            None => profiles.host_session(&host, HostWay::Ssh { typed })?,
+        };
         let forwards = profiles
             .workspace()
             .resolve_host(&host)
             .map(|host| host.port_forwards())
             .unwrap_or_default();
-        Ok((session, forwards))
-    })?;
+        Ok(Ok((session, forwards)))
+    })??;
     let (id, mut events) = tabs
         .connections
         .open(session, forwards, as_of, before)
