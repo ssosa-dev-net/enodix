@@ -781,7 +781,8 @@ async fn a_text_that_runs_a_guarded_command_is_never_typed_nor_asked_about() {
 
 /// Control characters do not hide a guarded command from the guard: not
 /// NUL after it, nor a line cleared with Ctrl-U or erased with backspace
-/// or DEL before it, nor a word erased with Ctrl-W.
+/// or DEL before it, nor a word erased with Ctrl-W. Nor does IOS's help
+/// question mark (#446).
 #[test]
 fn control_characters_do_not_hide_a_guarded_command() {
     let guard = CommandGuard::everywhere();
@@ -793,6 +794,8 @@ fn control_characters_do_not_hide_a_guarded_command() {
         "show \u{17}\u{17}reload\r",
         "re\u{1b}load\r",
         "re\u{200b}load\r",
+        "reload?\r",
+        "x\u{15}rel?oad\r",
     ] {
         let checked = AntiIdleText::new(text).guarded_by(&guard);
         assert_eq!(checked.guarded(), Some("rel[oad]"), "{text:?}");

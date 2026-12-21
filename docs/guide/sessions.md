@@ -678,8 +678,10 @@ sends, each line whole. A line with control characters in it is read the
 ways the device may take them: as it is, each one as a blank, `^U` or
 `^C` clearing what came before, backspace or `^?` rubbing out a
 character, `^W` a word, each one dropped. Such a line is checked even
-without an Enter at its end, since some control keys run the line. It
-does not see:
+without an Enter at its end, since some control keys run the line. A line
+with a `?` in it is also read without it, on every host: Cisco IOS shows
+help at a `?` and keeps it out of the line, so `reload?` or `rel?oad` and
+Enter run `reload`. It does not see:
 
 - what you type: keys are yours, and only a paste is checked;
 - a line pasted with no line break: it runs nothing until you press
@@ -687,6 +689,9 @@ does not see:
 - a command split over two pastes, or over two lines;
 - a line edited with keys that move the cursor (`^A`, an Escape and a
   letter) and then text typed in the middle;
+- a command after a `?` whose help is longer than the screen: the device
+  stops at `--More--` and takes the next keys, an Enter too, as answers to
+  that, so `?qreload` can run `reload`;
 - a form shorter than the app's: each platform's shortest forms were
   checked on one release (cEOS 4.36.0.1F, FRR 10.2.1, cJunos Evolved
   25.4R1.13, SR Linux 24.10.1) or, for IOS and NX-OS, come from the
