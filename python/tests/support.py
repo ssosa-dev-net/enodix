@@ -6,6 +6,8 @@ the example server and the wheel, installs the wheel into a virtual
 environment and runs these tests with:
 
 - ``ENODIX_CLI``: the built ``enodix-cli``;
+- ``ENODIX_TEST_SCRIPT_APP``: the built ``script_sessions_app`` example, a
+  stand-in app for ``test_sessions.py``;
 - ``ENODIX_TEST_SSH_SERVER``: the built ``test_ssh_server`` example
   (``crates/core/examples``), started here with ``--credential-agent``: it
   serves test profiles from memory as the running app would, so the binary

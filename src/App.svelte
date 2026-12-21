@@ -118,6 +118,7 @@
   import JobNotice from "./lib/JobNotice.svelte";
   import AgentRequestNotice from "./lib/AgentRequestNotice.svelte";
   import AgentQuestionCard from "./lib/AgentQuestionCard.svelte";
+  import ScriptSessionCards from "./lib/ScriptSessionCards.svelte";
   import { startUpdates } from "./lib/updates.svelte";
   import { lockVault, vaultStatus } from "./lib/vault";
   import WorkspacesDialog from "./lib/WorkspacesDialog.svelte";
@@ -3315,6 +3316,7 @@
 {/if}
 
 <BottomNotices>
+  <ScriptSessionCards />
   {#if lockFailure}
     <JobNotice role="alert" data-vault-lock-failure>
       <span>{lockFailure}</span>

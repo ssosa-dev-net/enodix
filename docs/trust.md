@@ -51,6 +51,9 @@ name](#the-move-from-the-former-name).
   Service) itself, and it can drive the app's window. A program outside a
   script job that asks the app for a login gets nothing until you say yes
   in the window. The app does not protect you from malware running as you.
+- A script job can type into a session you have open only after you tick
+  that session for that run, in the window; see "What a script can do in
+  an open session" below.
 
 ## Where logins are kept
 
@@ -734,6 +737,45 @@ new key), NAPALM's `junos`, `iosxr_netconf`, `eos` and `nxos`, and
 `nornir_netconf` (your own `~/.ssh/known_hosts`) get none unless you name
 them for that host, with a warning each time it loads. Connect to each host once in the app, and trust and
 remember its key, before a script logs in to it.
+
+## What a script can do in an open session
+
+A script the app runs as a job can ask to drive sessions you have open
+(`enodix.session("r1")`, `enodix-cli session`). What it can reach:
+
+- Nothing before you answer. Its question goes to the window, names the
+  job and the open sessions of its own workspace that match what it asked
+  for, and ticks none: it gets only the sessions you tick, for that run.
+  Nothing in a workspace, a saved job or a schedule can grant a session
+  ahead of time. A no is final for the run.
+- Only through the job: the app answers a process of the job's own process
+  tree that shows the job's token (`ENODIX_AGENT_TOKEN`, compared in
+  constant time), as it does for logins. The token is refused in any other
+  process and once the job has ended; a program that is not the job learns
+  only that it was refused. The token is in the job's environment, never
+  on a command line or in a file.
+- In a session it holds: it types as a paste of the same text would go.
+  The command guard and the production question ask you first, showing the
+  lines; on a production host every text it sends asks, with its Enter or
+  without. Both look at the whole line the device runs, with what the
+  script typed on it before without Enter, so a command split over several
+  sends is still caught at its Enter. Your paste settings apply; a line
+  with a control character is refused; a session in the multi-send group
+  takes nothing; it never reaches another session, nor one another run
+  holds. It reads what the session shows (the text, at most 1 MiB held
+  unread), without holding the session back.
+- Until any of these: the script ends, the session closes or reconnects,
+  you take it back from the card that lists it, you type, paste or click
+  in the session (that first key only takes it back, and is not sent; nor
+  is any line of that paste), you send a break there, or a snippet's
+  steps start there. No line of the script's goes after that. The card
+  shows the change at once; the script's next call says why.
+
+Each grant and each text a script sends is noted in the session log and in
+the activity record (the text there as a keyed digest, like the other
+entries). What it cannot be kept from: a program running as you can drive
+the window and answer the card itself (see below), and a script you grant a
+session can do there anything you could type, within the checks above.
 
 ## The paste question
 
