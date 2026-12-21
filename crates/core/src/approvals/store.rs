@@ -13,11 +13,17 @@
 //!   place, as for the known host keys: two windows, two copies of the app
 //!   or the app and `enodix-cli` never undo each other's change, so an
 //!   approval taken back does not return with another one's save.
+//! - The wait for that lock is short ([`SAVE_WAIT`]): approvals are given
+//!   while the caller holds more (the shell its workspace, on the window's
+//!   thread; a session its turn), and a copy that hangs while it saves must
+//!   not freeze this one. The save then fails and says so. Nothing else
+//!   waits meanwhile: a handle holds no lock of its own over the file.
 //! - A file that cannot be read is an error, and is never overwritten.
 
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::de::DeserializeOwned;
@@ -25,7 +31,11 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::known_hosts::{self, Reader, SaveLock, LOCK_WAIT};
+use crate::known_hosts::{self, Reader, SaveLock};
+
+/// How long a save, or a look-up that meets one just putting its file in
+/// place, waits for another's save. A save holds the lock for milliseconds.
+const SAVE_WAIT: Duration = Duration::from_secs(2);
 
 /// The field of an entry saying when it was given: RFC 3339, in UTC.
 const GIVEN: &str = "given";
@@ -34,38 +44,34 @@ const GIVEN: &str = "given";
 /// handle to the same.
 #[derive(Clone)]
 pub(crate) struct ApprovalFile {
-    store: Arc<Mutex<Store>>,
+    store: Store,
 }
 
+#[derive(Clone)]
 enum Store {
-    File(PathBuf),
-    Memory(Document),
+    /// Kept apart by the lock file alone, this process's handles too.
+    File(Arc<PathBuf>),
+    Memory(Arc<Mutex<Document>>),
 }
 
 impl ApprovalFile {
     /// The approvals in `file`, created when the first one is given.
     pub(crate) fn in_file(file: PathBuf) -> Self {
-        Self::with(Store::File(file))
+        Self {
+            store: Store::File(file.into()),
+        }
     }
 
     /// Approvals kept only as long as this value (and its clones) lives.
     pub(crate) fn in_memory() -> Self {
-        Self::with(Store::Memory(Document::default()))
-    }
-
-    fn with(store: Store) -> Self {
         Self {
-            store: Arc::new(Mutex::new(store)),
+            store: Store::Memory(Arc::default()),
         }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Store> {
-        self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The file's full path, for the user.
     pub(crate) fn name(&self) -> String {
-        match &*self.lock() {
+        match &self.store {
             Store::File(file) => file.display().to_string(),
             Store::Memory(_) => "memory".into(),
         }
@@ -73,10 +79,10 @@ impl ApprovalFile {
 
     /// What is kept now: nothing when there is no file.
     pub(crate) fn read(&self) -> io::Result<Document> {
-        match &*self.lock() {
-            Store::Memory(document) => Ok(document.clone()),
+        match &self.store {
+            Store::Memory(kept) => Ok(locked(kept).clone()),
             Store::File(file) => {
-                Document::parse(known_hosts::read(file, Reader::Outside, LOCK_WAIT)?)
+                Document::parse(known_hosts::read(file, Reader::Outside, SAVE_WAIT)?)
             }
         }
     }
@@ -88,16 +94,17 @@ impl ApprovalFile {
         &self,
         change: impl FnOnce(&mut Document) -> io::Result<T>,
     ) -> io::Result<T> {
-        match &mut *self.lock() {
+        match &self.store {
             Store::Memory(kept) => {
+                let mut kept = locked(kept);
                 let mut document = kept.clone();
                 let answer = change(&mut document)?;
                 *kept = document;
                 Ok(answer)
             }
             Store::File(file) => {
-                let _alone = SaveLock::take(file, LOCK_WAIT)?;
-                let kept = Document::parse(known_hosts::read(file, Reader::Saving, LOCK_WAIT)?)?;
+                let _alone = SaveLock::take(file, SAVE_WAIT)?;
+                let kept = Document::parse(known_hosts::read(file, Reader::Saving, SAVE_WAIT)?)?;
                 let mut document = kept.clone();
                 let answer = change(&mut document)?;
                 if document != kept {
@@ -109,6 +116,10 @@ impl ApprovalFile {
             }
         }
     }
+}
+
+fn locked(kept: &Mutex<Document>) -> MutexGuard<'_, Document> {
+    kept.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What a file of approvals holds, as it is written.

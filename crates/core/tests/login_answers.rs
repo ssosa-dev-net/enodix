@@ -25,6 +25,7 @@ use enodix_core::session::{
     SessionManager, SessionState, TerminalSize, LOGIN_ANSWER_SETTLE,
 };
 use enodix_core::workspace::{HostId, Workspace};
+use support::raw::RawDevice;
 use support::serial::{VirtualDevice, VirtualSerialPorts};
 use support::telnet::{
     EchoMode, TestTelnetServer, ENABLE_DENIED, ENABLE_SECRET, LOGIN_INCORRECT,
@@ -1166,4 +1167,159 @@ async fn a_definition_taken_back_answers_nothing_at_the_tab_s_next_connection() 
     shown_until(&mut events, b"Switch>").await;
     shown_for(&mut events, unanswered()).await;
     nothing_sent(&manager, id, &device).await;
+}
+
+/// The definition a session's answers go by, one question of each kind of
+/// its own.
+const OWN_QUESTIONS: &str = "mine:
+  prompt: 'Switch[>#]'
+  username_prompt: 'Operator:'
+  password_prompt: 'Word:'
+  privilege_command: enable
+  privilege_prompt: 'Key:'
+";
+
+/// The approval of a definition taken back while a session is open and its
+/// device silent (#211): nothing more is answered in that session, whichever
+/// of its questions comes next and however late.
+#[tokio::test]
+async fn a_definition_taken_back_answers_nothing_more_in_an_open_session() {
+    // What the device asks, and what the session answers it with.
+    let steps = [
+        ("\r\nOperator: ", USERNAME),
+        ("\r\nWord: ", PASSWORD),
+        ("\r\nSwitch>", "enable"),
+        ("enable\r\nKey: ", ENABLE_SECRET),
+    ];
+    for answered_before in 0..steps.len() {
+        let ports = VirtualSerialPorts::new();
+        let device = ports.add("COM3", "USB Serial Port");
+        let host = "platform: mine\nanswer_login: true\nenter_enable: true\n";
+        let lab = Lab::new(&[
+            ("_platforms.yaml", OWN_QUESTIONS.into()),
+            ("sw1.yaml", serial_host("COM3", host)),
+        ]);
+        lab.enabling_profile(ENABLE_SECRET);
+        let approvals = Approvals::in_data_folder(&lab.temp.path().join("data"));
+        approvals
+            .approve_platform(lab.workspace.platform("mine").unwrap())
+            .unwrap();
+        let manager = serial_manager(&ports);
+        let session = lab
+            .profiles()
+            .with_approvals(approvals.clone())
+            .host_session(&HostId::new("sw1.yaml"), HostWay::Serial)
+            .unwrap();
+        let (id, mut events) = manager.open_host(session, SIZE, OpenOptions::default());
+        connected(&mut events).await;
+        for (question, answer) in &steps[..answered_before] {
+            device.send(question.as_bytes()).unwrap();
+            answered(&device, answer).await;
+            shown_until(&mut events, question.as_bytes()).await;
+        }
+
+        let taken = KeptApprovals::in_data_folder(&lab.temp.path().join("data")).take_back_all();
+        assert_eq!(taken.taken, 1);
+        let (question, _) = steps[answered_before];
+        device.send(question.as_bytes()).unwrap();
+        shown_until(&mut events, question.as_bytes()).await;
+        shown_for(&mut events, unanswered()).await;
+        nothing_sent(&manager, id, &device).await;
+        // The watch is over: a question every host is known by is the
+        // user's now too.
+        device.send(b"\r\nUsername: ").unwrap();
+        shown_until(&mut events, b"Username: ").await;
+        shown_for(&mut events, unanswered()).await;
+        nothing_sent(&manager, id, &device).await;
+        close(&manager, id, &mut events).await;
+    }
+}
+
+/// The same over telnet.
+#[tokio::test]
+async fn a_definition_taken_back_answers_nothing_more_in_an_open_telnet_session() {
+    let device = RawDevice::sending(vec![(
+        Duration::from_millis(1500),
+        b"\r\nOperator: ".to_vec(),
+    )])
+    .await;
+    let host = "platform: mine\nanswer_login: true\n";
+    let lab = Lab::new(&[
+        ("_platforms.yaml", OWN_QUESTIONS.into()),
+        ("r1.yaml", telnet_host(device.port(), host)),
+    ]);
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_platform(lab.workspace.platform("mine").unwrap())
+        .unwrap();
+    let kept = KeptApprovals::new(
+        &approvals,
+        &AgentApprovals::in_memory(),
+        &RemoteForwardApprovals::in_memory(),
+    );
+    let manager = support::manager();
+    // Answered while it is approved; then not.
+    for taken_back in [false, true] {
+        let session = lab
+            .profiles()
+            .with_approvals(approvals.clone())
+            .host_session(&HostId::new("r1.yaml"), HostWay::Telnet)
+            .unwrap();
+        let (id, mut events) = manager.open_host(session, SIZE, OpenOptions::default());
+        connected(&mut events).await;
+        if taken_back {
+            assert_eq!(kept.take_back_all().taken, 1);
+        }
+        let before = device.received().len();
+        shown_until(&mut events, b"Operator: ").await;
+        tokio::time::sleep(unanswered()).await;
+        let received = device.received().split_off(before);
+        assert_eq!(contains(&received, USERNAME), !taken_back, "{received:?}");
+        close(&manager, id, &mut events).await;
+    }
+}
+
+/// Another copy of the app hangs while it saves an approval: a session goes
+/// on, and still answers by a definition that is approved.
+#[tokio::test]
+async fn a_hung_save_of_approvals_does_not_keep_a_question_from_its_answer() {
+    let ports = VirtualSerialPorts::new();
+    let device = ports.add("COM3", "USB Serial Port");
+    let lab = Lab::new(&[
+        ("_platforms.yaml", OWN_QUESTIONS.into()),
+        (
+            "sw1.yaml",
+            serial_host("COM3", "platform: mine\nanswer_login: true\n"),
+        ),
+    ]);
+    let data = lab.temp.path().join("data");
+    let approvals = Approvals::in_data_folder(&data);
+    approvals
+        .approve_platform(lab.workspace.platform("mine").unwrap())
+        .unwrap();
+    let manager = serial_manager(&ports);
+    let session = lab
+        .profiles()
+        .with_approvals(approvals.clone())
+        .host_session(&HostId::new("sw1.yaml"), HostWay::Serial)
+        .unwrap();
+    let (_id, mut events) = manager.open_host(session, SIZE, OpenOptions::default());
+    connected(&mut events).await;
+
+    let hung = fs::File::options()
+        .write(true)
+        .open(data.join("approvals.json.lock"))
+        .unwrap();
+    hung.lock().unwrap();
+    // This copy waits for it with a save of its own meanwhile.
+    let saving = std::thread::spawn(move || approvals.approve_anti_idle_text("show clock"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let asked = std::time::Instant::now();
+    device.send(b"\r\nOperator: ").unwrap();
+    answered(&device, USERNAME).await;
+    let waited = asked.elapsed();
+    assert!(waited < Duration::from_secs(1), "answered after {waited:?}");
+    shown_until(&mut events, b"Operator: ").await;
+    hung.unlock().unwrap();
+    saving.join().unwrap().unwrap();
 }

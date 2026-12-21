@@ -57,7 +57,7 @@ use crate::session::{
     AgentApprovals, AgentForwardingKey, AntiIdleText, ForwardKind, PortForward,
     RemoteForwardApprovals, RemoteForwardKey, KEPT_KEYS,
 };
-use crate::workspace::{workspace_id_at, Workspace};
+use crate::workspace::{read_workspace_id, Workspace};
 
 /// What kind of approval one is: each is kept in a list of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -240,16 +240,17 @@ pub struct ApprovalNames {
 impl ApprovalNames {
     /// The names of the workspaces known on this computer
     /// ([`crate::app_state::AppState::known_workspaces`]); each one's id is
-    /// read from its folder, and one whose id cannot be read now is a
-    /// possible owner of an approval that is none of the others'.
+    /// read from its folder. One whose id cannot be read now is a possible
+    /// owner of an approval that is none of the others'; one that was read
+    /// and has no id yet owns none kept by an id.
     pub fn of_workspaces(known: &[KnownWorkspace]) -> Self {
         let mut names = Self::default();
         for known in known {
             let (name, folder) = (known.name.clone(), known.path.clone());
-            let id = known.available.then(|| workspace_id_at(&folder)).flatten();
-            match id {
-                Some(id) => names.workspaces.push((id, name, folder)),
-                None => names.unread.push((name, folder)),
+            match read_workspace_id(&folder) {
+                Ok(Some(id)) => names.workspaces.push((id, name, folder)),
+                Ok(None) => {}
+                Err(_) => names.unread.push((name, folder)),
             }
         }
         names

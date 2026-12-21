@@ -63,7 +63,23 @@ pub(super) fn load_id(root: &Path, problems: &mut Vec<Problem>) -> Option<String
 /// it: none when the folder is not there, holds no [`WORKSPACE_FILE`], or
 /// one that cannot be read or holds no valid identifier.
 pub fn workspace_id_at(root: &Path) -> Option<String> {
-    load_id(root, &mut Vec::new())
+    read_workspace_id(root).ok().flatten()
+}
+
+/// As [`workspace_id_at`], telling a folder that was read and has no
+/// identifier yet (`None`) from one whose identifier cannot be told now:
+/// the folder is not there, or its file cannot be read or holds no valid
+/// one.
+pub(crate) fn read_workspace_id(root: &Path) -> Result<Option<String>, String> {
+    // The file missing from a folder that is there, and nothing else.
+    let there = |path: &Path| path.try_exists().map_err(|error| error.to_string());
+    if !there(root)? {
+        return Err("the folder is not there".into());
+    }
+    if !there(&root.join(WORKSPACE_FILE))? {
+        return Ok(None);
+    }
+    read_mapping(&root.join(WORKSPACE_FILE)).and_then(|document| id_in(&document))
 }
 
 /// The identifier a [`WORKSPACE_FILE`] mapping holds, if any.

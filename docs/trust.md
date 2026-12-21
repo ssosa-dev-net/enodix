@@ -1525,14 +1525,18 @@ whose date an older version of the app dropped when it rewrote the file.
   - a retention: no old log is deleted any more, not even when an open
     session's log starts a new file;
   - a log folder: the next connection logs to the app's own folder;
-  - a platform definition: the next telnet or serial connection answers no
-    question by its patterns and does not enter enable mode with them, and
-    the next upload of an open Files tab does not run its checksum command
-    ("Not verified").
+  - a platform definition: a telnet or serial session that is open answers
+    no further login question, however late its device asks, and the next
+    connection answers none by the definition's patterns and does not enter
+    enable mode with them; the next upload of an open Files tab does not run
+    its checksum command ("Not verified").
 - **What already runs is not stopped.** An open session keeps its forwards,
   the forwarded agent, its proxy command, its anti-idle text and the log
   folder it writes to until it ends. Close the tab to end them now; one
   forward can be stopped in the session's header.
+- **Another copy of the app that hangs while it saves an approval** holds
+  this one up for 2 seconds at most: what you were approving or taking back
+  then fails, and the app says it could not get the lock.
 - **A file that cannot be read is never overwritten.** The list names it and
   says why. Nothing in it counts as approved until it can be read.
 - **What a newer version of the app wrote stays.** The list names what it

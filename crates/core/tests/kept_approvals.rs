@@ -9,6 +9,7 @@ mod support;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use enodix_core::app_state::{AppState, KnownWorkspace};
@@ -332,18 +333,31 @@ fn an_approval_of_a_workspace_that_cannot_be_read_now_is_not_said_to_be_unknown(
         let list = KeptApprovals::in_data_folder(&data).list(&ApprovalNames::of_workspaces(known));
         values(one(&list, ApprovalKind::LoginBackup), "Workspace")[0].to_owned()
     };
-    // Every one on the list was read, and it is none of them.
-    let text = named(&state_with(&["here"]));
+    // Every one on the list was read, and it is none of them: a folder
+    // that has no id yet can own no approval either.
+    fs::create_dir_all(temp.path().join("new")).unwrap();
+    let no_id = temp.path().join("no-id");
+    fs::create_dir_all(&no_id).unwrap();
+    fs::write(no_id.join("_workspace.yaml"), "log_folder: logs\n").unwrap();
+    let text = named(&state_with(&["here", "new", "no-id"]));
     assert!(text.contains("not in this computer's list"), "{text}");
 
     let bare = temp.path().join("damaged");
     fs::create_dir_all(&bare).unwrap();
     fs::write(bare.join("_workspace.yaml"), "id: [\n").unwrap();
-    let text = named(&state_with(&["here", "unplugged", "damaged"]));
+    let text = named(&state_with(&[
+        "here",
+        "new",
+        "no-id",
+        "unplugged",
+        "damaged",
+    ]));
     assert!(!text.contains("not in this computer's list"), "{text}");
     assert!(text.contains("id w1"), "{text}");
     assert!(text.contains("unplugged (") && text.contains("damaged ("));
-    assert!(!text.contains("here ("), "{text}");
+    for readable in ["here (", "new (", "no-id ("] {
+        assert!(!text.contains(readable), "{text}");
+    }
 }
 
 /// The files as earlier versions wrote them: no dates, and keys that have
@@ -685,6 +699,45 @@ fn approvals_given_and_taken_back_at_the_same_moment_do_not_undo_each_other() {
         .flat_map(|lane| (0..EACH).map(move |n| format!("new{lane}-{n}.yaml")))
         .collect();
     assert_eq!(left, new);
+}
+
+/// Another copy of the app hangs while it saves an approval: a save here
+/// gives up soon, with why, and what is approved is looked up at once
+/// meanwhile, also through the handle whose save waits.
+#[test]
+fn a_save_that_hangs_in_another_copy_holds_nothing_up_for_long() {
+    let data = TempDir::new().unwrap();
+    let approvals = Approvals::in_data_folder(data.path());
+    let mine = definition("mine");
+    approvals.approve_platform(&mine).unwrap();
+    let hung = fs::File::options()
+        .write(true)
+        .open(data.path().join(format!("{FILE_NAME}.lock")))
+        .unwrap();
+    hung.lock().unwrap();
+
+    let started = Instant::now();
+    let saving = std::thread::spawn({
+        let approvals = approvals.clone();
+        move || approvals.approve_platform(&definition("other"))
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let asked = Instant::now();
+    assert!(approvals.platform_approved(&mine.digest()));
+    let waited = asked.elapsed();
+    assert!(!saving.is_finished(), "the save did not wait");
+    let error = saving.join().unwrap().unwrap_err();
+    let gave_up = started.elapsed();
+    assert!(waited < Duration::from_secs(1), "looked up in {waited:?}");
+    assert!(gave_up < Duration::from_secs(10), "gave up in {gave_up:?}");
+    assert!(
+        error.to_string().contains("could not get the lock"),
+        "{error}"
+    );
+
+    hung.unlock().unwrap();
+    approvals.approve_platform(&definition("other")).unwrap();
+    assert_eq!(approvals.approved_platforms().len(), 2);
 }
 
 /// Pre-flight stops a job on a definition whose approval was taken back.
