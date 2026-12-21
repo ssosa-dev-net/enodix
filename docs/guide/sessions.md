@@ -1351,8 +1351,13 @@ set on a folder like the others:
   With `on`, the session header says **Local echo**, and what you type while
   the device's last line asks for a password (`Password:`, a line ending in
   `password ...:` or `passphrase:`, or, on a telnet host whose login is
-  answered from its profile, the platform's own password questions) is
-  neither shown nor logged; only the line end is. Any other secret you type
+  answered from its profile, the platform's own password and privilege
+  questions) is neither shown nor logged; only the line end is. The
+  platform's own questions count even when its definition comes from the
+  workspace and you have not approved it on this computer: hiding what you
+  type is then all it does, but a pattern that matches too much hides more
+  than passwords, commands included. One that is very long or slow to match
+  is left out until you approve the definition. Any other secret you type
   is shown and logged as typed, and so is a password the device asks for in
   other words. In `auto`, a device (or someone in the middle) that never
   offers to echo gets the same treatment.

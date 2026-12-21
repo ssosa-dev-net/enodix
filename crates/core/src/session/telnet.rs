@@ -171,13 +171,10 @@ pub(super) async fn run(
     let mut probes = Probes::default();
     let mut idle = AntiIdleTimer::new(target.anti_idle.as_ref());
     // What is typed at a password question is never echoed here (#357).
-    // Read before the login watch takes the answers and their patterns
+    // Made before the login watch takes the answers with their patterns
     // (#456).
-    let mut secret = (target.line.local_echo != LocalEcho::Off).then(|| {
-        login_answer::SecretQuestion::new(
-            link.login_answers.as_ref().map(|answers| &answers.patterns),
-        )
-    });
+    let mut secret = (target.line.local_echo != LocalEcho::Off)
+        .then(|| login_answer::SecretQuestion::new(link.login_answers.as_ref()));
     let mut login = link.login_watch();
     let reason = loop {
         // Ended once done, and at a lock of the vault (#355).
@@ -213,6 +210,9 @@ pub(super) async fn run(
                                 watch.interrupted();
                             }
                             let (bytes, held) = input.into_parts();
+                            if let Some(secret) = &mut secret {
+                                secret.sent(&bytes);
+                            }
                             let (encoded, _echo) = telnet.input(&bytes, false);
                             let _ = to_device.send(Out {
                                 bytes: encoded,
@@ -233,6 +233,9 @@ pub(super) async fn run(
                     .and_then(|watch| watch.due(std::time::Instant::now()));
                 if let Some((answer, answered)) = due {
                     let bytes = link.login_input(&answer);
+                    if let Some(secret) = &mut secret {
+                        secret.sent(&bytes);
+                    }
                     let (encoded, echo) = telnet.input(&bytes, false);
                     let _ = to_device.send(Out {
                         bytes: encoded,
@@ -266,6 +269,9 @@ pub(super) async fn run(
                         watch.typed(&bytes);
                     }
                     let hidden = secret.as_ref().is_some_and(login_answer::SecretQuestion::asked);
+                    if let Some(secret) = &mut secret {
+                        secret.sent(&bytes);
+                    }
                     let (encoded, echo) = telnet.input(&bytes, hidden);
                     let _ = to_device.send(Out {
                         bytes: encoded,
