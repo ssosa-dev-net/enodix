@@ -476,7 +476,7 @@ impl Store {
 /// here, a reader that meets either waits for any save going on and reads
 /// again before concluding anything. One holding the save lock waits for
 /// nobody: no save but its own can be going on.
-fn read(file: &Path, reader: Reader, lock_wait: Duration) -> io::Result<Option<String>> {
+pub(crate) fn read(file: &Path, reader: Reader, lock_wait: Duration) -> io::Result<Option<String>> {
     let missing = |error: io::Error| match error.kind() {
         io::ErrorKind::NotFound => Ok(None),
         _ => Err(error),
@@ -501,21 +501,22 @@ fn read(file: &Path, reader: Reader, lock_wait: Duration) -> io::Result<Option<S
 
 /// Who reads the file: one holding the save lock, or anyone else.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Reader {
+pub(crate) enum Reader {
     Saving,
     Outside,
 }
 
-/// The exclusive lock on the lock file beside the known-hosts file, held
+/// The exclusive lock on the lock file beside the known-hosts file (or the
+/// file of approvals, `crate::approvals`, that is saved the same way), held
 /// around a save; let go of when dropped, or by the system if the process
 /// dies.
-struct SaveLock(fs::File);
+pub(crate) struct SaveLock(fs::File);
 
 impl SaveLock {
     /// Waits for the lock of `file` (holders keep it for milliseconds), at
     /// most `lock_wait`, making the lock file, and its folder, if there are
     /// none.
-    fn take(file: &Path, lock_wait: Duration) -> io::Result<Self> {
+    pub(crate) fn take(file: &Path, lock_wait: Duration) -> io::Result<Self> {
         if let Some(folder) = file.parent() {
             crate::private::make_folders(folder)?;
         }

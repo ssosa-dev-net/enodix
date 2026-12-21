@@ -1016,7 +1016,8 @@ only once you approve it on this computer. The first time, the session's
 pane shows the program, as its full path with the SHA-256 of the file, and
 each argument as it will run, with **Cancel** focused: **Run once** runs it
 for this tab, **Always run** remembers it on this computer (outside the
-workspace) for every host that uses this command, and **Cancel** runs
+workspace) for every host that uses this command, until you
+[take it back](#taking-an-approval-back), and **Cancel** runs
 nothing for this tab. Approval covers the program file's path and contents
 and the arguments as written: a change to any of them (a program replaced
 at the same path included) asks again. The program inherits the app's
@@ -1097,11 +1098,11 @@ forward is listed as not open, with why.
 - **Open for this session**: this tab opens it, its reconnects too, until it
   is closed.
 - **Always open this forward on** *host*: from now on it opens without asking. This
-  is kept in the app's data folder (`remote_forwards.json`), never in the  workspace, and covers only that forward exactly as written (both ends),
+  is kept in the app's data folder (`remote_forwards.json`), never in the workspace, and covers only that forward exactly as written (both ends),
   with the addresses its service resolved to, of that host of that workspace
   open from that folder, at that address and port. A copy of the workspace
   in another folder (the same id, a colleague's handed over, say) asks
-  again.
+  again. Preferences lists it and [takes it back](#taking-an-approval-back).
 
 Connecting without it also holds for the tab until it is closed. A host with
 several remote forwards asks about each in turn. Each new question takes no
@@ -1299,7 +1300,8 @@ the host and its address and port:
   the host's address or port changes, another host asks, the same files
   are opened as another workspace, or a copy of the workspace (the same
   id, a colleague's handed over, say) is open from another folder, you are
-  asked again. Delete the file to forget every answer.
+  asked again. Preferences lists the answer and
+  [takes it back](#taking-an-approval-back).
 
 Connecting without forwarding also holds for the tab until it is closed;
 closing the tab while the question is open closes the session.
@@ -1315,6 +1317,23 @@ Windows the OpenSSH agent or Pageant). It is forwarded to the device only,
 never to a jump host, and only for terminal sessions: jobs, file
 connections, the back up on login and script tunnels do not forward it,
 even to a host you always forward to. A quick connection never does.
+
+## Taking an approval back
+
+Everything you allowed for good because a workspace asked is listed in
+**Preferences → Approvals on this computer**: agents always forwarded, port
+forwards always opened, proxy commands, anti-idle texts and CA files, and
+with them log folders, platform definitions, backups on login and retentions
+that delete old history. Open a row to read exactly what it covers. Each
+says when you gave it, or "date not recorded" for one given before the app
+kept dates.
+
+**Take back** removes that one; **Take all back…** asks first, then removes
+them all, for every workspace. The question comes back at the next
+connection (a reconnect in the same tab included), job or backup. A session
+that is already open keeps what it was given until it ends: close the tab,
+or stop a forward in the session's header, to end it now. An answer you gave
+for this tab or session only is not in the list; it goes with the tab.
 
 ## Raw TCP and line options
 

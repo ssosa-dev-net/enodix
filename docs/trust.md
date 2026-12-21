@@ -479,7 +479,7 @@ readable by anyone who can read your files:
 | Trusted TLS certificates (telnet over TLS) | `<data folder>\known_certificates` and its `.lock`   | No (fingerprints)                       |
 | A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder (on Linux in `$XDG_RUNTIME_DIR`, else `$XDG_CACHE_HOME`, else `~/.cache`), removed when the tab's session ends (one a crash left is removed by the next tab after ten minutes) | No (public keys)          |
 | Where each host's login last went, what each host was when first seen, approved folders, the secrets marked as proxy logins | `<data folder>\login-places.json` | No (addresses, folders, secret names) |
-| Approvals you gave on this computer (platform definitions, backup on login, agent and remote forwards, and the like) | `<data folder>\approvals.json`, `agent_forwarding.json`, `remote_forwards.json` | No |
+| Approvals you gave on this computer (platform definitions, backup on login, agent and port forwards, and the like), and when | `<data folder>\approvals.json`, `agent_forwarding.json`, `remote_forwards.json`, and a `.lock` beside each (it holds nothing) | No |
 | The vault's record (which vault file was last seen) | `<local folder>\vault-record`            | No (it holds no secret)                 |
 | Saved tab layouts                         | `<data folder>\layouts.json`                          | No                                      |
 | The day's record of jobs, steps and confirmed pastes ("Today") | `<local folder>\jobs\.activity`   | No (snippet names, operators, hosts, line counts and digests; not the text sent)   |
@@ -1494,6 +1494,50 @@ access list), removed when the step ends; never in the temp folder itself, which
 computer shares (Python imports from the folder it runs in first). The
 check imports nothing before it has taken that folder off Python's path.
 
+## The approvals you gave
+
+A workspace can only ask for the risky settings above. What you allowed for
+good is kept on this computer, and **Preferences → Approvals on this
+computer** lists all of it, for every workspace:
+
+- platform definitions, backup on login, proxy commands, anti-idle texts,
+  CA files, log folders and retentions that delete (`approvals.json`);
+- the hosts your SSH agent is always forwarded to
+  (`agent_forwarding.json`);
+- the port forwards of a workspace that always open
+  (`remote_forwards.json`).
+
+Each says what it covers (the host, address and port, the command, the
+folder, or the digest of what you read) and when you gave it. Approvals
+given before the app recorded dates say "date not recorded"; so does one
+whose date an older version of the app dropped when it rewrote the file.
+
+- **Taking one back** removes exactly the approval you were shown. If it is
+  no longer in the file as shown, nothing is removed and the list is read
+  again. **Take all back** asks first, covers all three files, and names any
+  file it could not change.
+- **It counts from the next check**: the next connection (a reconnect in the
+  same tab too), job, host of a running job or backup asks again, or is
+  refused where nobody can answer.
+- **What already runs is not stopped.** An open session keeps its forwards,
+  the forwarded agent, its proxy command and its anti-idle text until it
+  ends. Close the tab to end them now; one forward can be stopped in the
+  session's header.
+- **A file that cannot be read is never overwritten.** The list names it and
+  says why. Nothing in it counts as approved until it can be read.
+- **What a newer version of the app wrote stays.** The list names what it
+  does not know, and taking all back leaves that alone.
+
+What the list does not hold, because it is not an approval of something a
+workspace asked for, or has its own place: your own forwards (the host's
+settings), trusted host keys and certificates (`known_hosts`,
+`known_certificates`), the folders a workspace may use its stored logins
+from and the secrets marked as proxy logins (`login-places.json`; the marks
+are in the Credentials view), and what you grant a script, which ends with
+its run and is written nowhere. The approved folders cannot be taken back in
+the app: with none left, the next folder to open the workspace would be
+taken as its first and use the logins without asking.
+
 ## What the app never does
 
 - It sends no telemetry, usage statistics or crash reports, and has no
@@ -1604,8 +1648,8 @@ check imports nothing before it has taken that folder off Python's path.
   command, pattern and name, so a changed definition asks again. A
   command or file folder holding a character that shows as nothing or
   turns the text around is refused, and what is shown for approval
-  writes such characters out. The app has no list of approvals yet: to
-  take them back, delete `approvals.json` or an entry in it. A log folder
+  writes such characters out. [Preferences lists every approval](#the-approvals-you-gave)
+  and takes them back. A log folder
   the workspace suggests (`log_folder` in `_workspace.yaml`) is approved the
   same way, for that workspace and that exact path: session logs can hold
   secrets, so they are never written where a workspace says without your yes,

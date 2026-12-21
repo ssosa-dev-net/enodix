@@ -1,0 +1,92 @@
+//! The approvals kept on this computer through the shell (#211): listed
+//! with the open workspace's name, taken back one by one or all, as the
+//! interface calls them.
+
+use std::fs;
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+use super::app::TestApp;
+
+/// The kinds listed, and the answer.
+fn listed(app: &TestApp) -> (Vec<String>, Value) {
+    let list = app.call("approvals_list", json!({}));
+    let kinds = list["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|approval| approval["kind"].as_str().unwrap().to_string())
+        .collect();
+    (kinds, list)
+}
+
+#[test]
+fn an_approval_is_listed_with_its_workspaces_name_and_taken_back() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("campus");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("r1.yaml"),
+        "address: 127.0.0.1\nbackup_keep_versions: 1\nlog_keep_days: 7\n",
+    )
+    .unwrap();
+    let app = TestApp::start();
+    app.open_workspace(&root);
+    assert_eq!(listed(&app).0, Vec::<String>::new());
+
+    for (kind, value) in [("backupVersions", 1), ("logDays", 7)] {
+        app.call(
+            "retention_approve",
+            json!({ "host": "r1.yaml", "kind": kind, "value": value }),
+        );
+    }
+    let agent = app.data_folder().join("agent_forwarding.json");
+    fs::write(
+        &agent,
+        json!({ "always": [{
+            "workspace": "w", "folder": "/x", "host": "r1.yaml", "address": "127.0.0.1", "port": 22,
+        }] })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (kinds, list) = listed(&app);
+    assert_eq!(
+        kinds,
+        ["agentForwarding", "retention", "retention"],
+        "{list}"
+    );
+    let first = &list["approvals"][1];
+    let workspace = first["covers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|covered| covered["label"] == "Workspace")
+        .unwrap();
+    assert!(
+        workspace["value"].as_str().unwrap().starts_with("campus ("),
+        "{workspace}"
+    );
+    assert!(first["given"].is_string(), "{first}");
+    assert!(list["approvals"][0]["given"].is_null(), "{list}");
+
+    // One: the setting asks again, the other does not.
+    let one = json!({ "kind": first["kind"], "id": first["id"] });
+    app.call("approval_take_back", one.clone());
+    let asks = app.call("retention_asks", json!({ "host": "r1.yaml" }));
+    assert_eq!(asks.as_array().unwrap().len(), 1, "{asks}");
+    let gone = app.invoke("approval_take_back", one).unwrap_err();
+    assert_eq!(gone["gone"], true, "{gone}");
+
+    // All of them, but the file that cannot be read, which is named.
+    fs::write(&agent, "not json").unwrap();
+    let list = listed(&app).1;
+    assert_eq!(list["unreadable"][0]["file"], agent.display().to_string());
+    let taken = app.call("approvals_take_back_all", json!({}));
+    assert_eq!(taken["taken"], 1, "{taken}");
+    assert_eq!(taken["failed"][0]["file"], agent.display().to_string());
+    assert_eq!(fs::read_to_string(&agent).unwrap(), "not json");
+    assert_eq!(listed(&app).0, Vec::<String>::new());
+    app.workspace_answers();
+}

@@ -103,6 +103,7 @@ pub(crate) type Runtime = tauri::test::MockRuntime;
 pub(crate) type AppHandle = tauri::AppHandle<Runtime>;
 pub(crate) type WebviewWindow = tauri::WebviewWindow<Runtime>;
 
+mod approvals;
 mod computer_lock;
 mod files;
 mod group;
@@ -7373,6 +7374,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_decide_remote_forward,
             session_decide_login_backup,
             platform_approve,
+            approvals::approvals_list,
+            approvals::approval_take_back,
+            approvals::approvals_take_back_all,
             session_acknowledge,
             session_resize,
             session_close,

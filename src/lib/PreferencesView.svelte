@@ -30,6 +30,7 @@
   import { openView } from "./views";
   import { pickWorkspaceFolder } from "./workspace";
   import { checkNow, describeStatus, updates } from "./updates.svelte";
+  import ApprovalsSection from "./ApprovalsSection.svelte";
   import LogSettings from "./LogSettings.svelte";
   import VaultSection from "./VaultSection.svelte";
   import PythonSection from "./PythonSection.svelte";
@@ -834,6 +835,8 @@
     <VaultSection />
 
     <PythonSection />
+
+    <ApprovalsSection />
 
     <dl>
       {#each SHORTCUTS as [what, keys] (what)}

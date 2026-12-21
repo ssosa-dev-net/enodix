@@ -51,15 +51,25 @@
 //! ([`LoginBackupKey`]). Built-in definitions need no approval.
 //!
 //! The approvals are kept in [`FILE_NAME`] in the per-user application data
-//! folder, never in a workspace, as the "always" of agent forwarding is.
-//! The file is read on every check, so an approval given in another window
-//! (or removed by hand) counts at once. A file that cannot be read counts
-//! as no approval, and is never overwritten.
+//! folder, never in a workspace, as the "always" of agent forwarding is,
+//! each with when it was given (#211). The file is read on every check, so
+//! an approval given or taken back in another window counts at once. A
+//! file that cannot be read counts as no approval, and is never
+//! overwritten. How it is read and written is in `approvals/store.rs`;
+//! [`KeptApprovals`] lists every approval of this computer, the forwarding
+//! ones included, and takes them back.
 
-use std::fs;
+mod list;
+mod store;
+
+pub use list::{
+    ApprovalFileError, ApprovalKind, ApprovalList, ApprovalNames, Covered, KeptApproval,
+    KeptApprovals, TakeBackError, TakenBack, UnknownApprovals,
+};
+pub(crate) use store::{ApprovalFile, Document};
+
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +78,15 @@ use crate::workspace::Workspace;
 
 /// The approvals file's name inside the data folder.
 pub const FILE_NAME: &str = "approvals.json";
+
+/// The lists of the file, one for each kind.
+const PLATFORMS: &str = "platforms";
+const LOGIN_BACKUPS: &str = "loginBackups";
+const LOG_FOLDERS: &str = "logFolders";
+const CA_FILES: &str = "caFiles";
+const PROXY_COMMANDS: &str = "proxyCommands";
+const ANTI_IDLE_TEXTS: &str = "antiIdleTexts";
+const RETENTIONS: &str = "retentions";
 
 /// Why [`Approvals::approve_shown`] approved nothing.
 #[derive(Debug, thiserror::Error)]
@@ -222,7 +241,8 @@ pub struct RetentionKey {
     pub value: u32,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+/// What the file holds, as the checks read it.
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Kept {
     #[serde(default)]
@@ -241,16 +261,11 @@ struct Kept {
     login_backups: Vec<LoginBackupKey>,
 }
 
-enum Store {
-    File(PathBuf),
-    Memory(Kept),
-}
-
 /// The user's approvals on this computer. Cloning gives another handle to
 /// the same approvals.
 #[derive(Clone)]
 pub struct Approvals {
-    store: Arc<Mutex<Store>>,
+    file: ApprovalFile,
 }
 
 impl std::fmt::Debug for Approvals {
@@ -270,52 +285,37 @@ impl Approvals {
     /// The approvals kept in `data_folder` (the per-user application data
     /// folder). The file is created when the first one is given.
     pub fn in_data_folder(data_folder: &Path) -> Self {
-        Self::with(Store::File(data_folder.join(FILE_NAME)))
+        Self {
+            file: ApprovalFile::in_file(data_folder.join(FILE_NAME)),
+        }
     }
 
     /// Approvals kept only as long as this value (and its clones) lives;
     /// none at first.
     pub fn in_memory() -> Self {
-        Self::with(Store::Memory(Kept::default()))
-    }
-
-    fn with(store: Store) -> Self {
         Self {
-            store: Arc::new(Mutex::new(store)),
+            file: ApprovalFile::in_memory(),
         }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
-        self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// What is approved now; nothing when the file cannot be read.
     fn kept(&self) -> Kept {
-        match &*self.lock() {
-            Store::Memory(kept) => kept.clone(),
-            Store::File(file) => read(file).unwrap_or_default(),
-        }
+        self.file
+            .read()
+            .and_then(|document| document.typed())
+            .unwrap_or_default()
     }
 
-    /// Changes the approvals with `change`, keeping the result.
-    fn update(&self, change: impl FnOnce(&mut Kept)) -> io::Result<()> {
-        match &mut *self.lock() {
-            Store::Memory(kept) => {
-                change(kept);
-                Ok(())
-            }
-            Store::File(file) => {
-                let mut kept = match read(file) {
-                    Ok(kept) => kept,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Kept::default(),
-                    // Never overwrite a file that cannot be read.
-                    Err(error) => return Err(error),
-                };
-                change(&mut kept);
-                let text = serde_json::to_string_pretty(&kept).map_err(io::Error::other)?;
-                crate::known_hosts::write_atomically(file, &text)
-            }
-        }
+    /// Changes the approvals with `change`, given what is approved now. A
+    /// file that cannot be read is an error, and left as it is.
+    fn update(
+        &self,
+        change: impl FnOnce(&Kept, &mut Document) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.file.update(|document| {
+            let kept = document.typed()?;
+            change(&kept, document)
+        })
     }
 
     /// Whether `platform` may be used for what is sent out of sight: it is
@@ -359,13 +359,17 @@ impl Approvals {
     /// Approves `definition` as it is now: a change to it asks again.
     pub fn approve_platform(&self, definition: &PlatformDefinition) -> io::Result<()> {
         let digest = definition.digest();
-        self.update(|kept| {
-            if !kept.platforms.iter().any(|p| p.digest == digest) {
-                kept.platforms.push(ApprovedPlatform {
+        self.update(|kept, document| {
+            if kept.platforms.iter().any(|p| p.digest == digest) {
+                return Ok(());
+            }
+            document.add(
+                PLATFORMS,
+                &ApprovedPlatform {
                     digest,
                     name: definition.name.clone(),
-                });
-            }
+                },
+            )
         })
     }
 
@@ -406,10 +410,11 @@ impl Approvals {
 
     /// Approves logs going to `key`'s folder from now on.
     pub fn approve_log_folder(&self, key: LogFolderKey) -> io::Result<()> {
-        self.update(|kept| {
-            if !kept.log_folders.contains(&key) {
-                kept.log_folders.push(key);
+        self.update(|kept, document| {
+            if kept.log_folders.contains(&key) {
+                return Ok(());
             }
+            document.add(LOG_FOLDERS, &key)
         })
     }
 
@@ -422,9 +427,9 @@ impl Approvals {
     /// Approves the CA file `key` names, with these contents, from now on;
     /// an approval of the same path with other contents is replaced.
     pub fn approve_ca_file(&self, key: CaFileKey) -> io::Result<()> {
-        self.update(|kept| {
-            kept.ca_files.retain(|kept| kept.path != key.path);
-            kept.ca_files.push(key);
+        self.update(|_, document| {
+            document.remove(CA_FILES, |kept: &CaFileKey| kept.path == key.path);
+            document.add(CA_FILES, &key)
         })
     }
 
@@ -435,10 +440,11 @@ impl Approvals {
 
     /// Approves the proxy command `key` from now on.
     pub fn approve_proxy_command(&self, key: ProxyCommandKey) -> io::Result<()> {
-        self.update(|kept| {
-            if !kept.proxy_commands.contains(&key) {
-                kept.proxy_commands.push(key);
+        self.update(|kept, document| {
+            if kept.proxy_commands.contains(&key) {
+                return Ok(());
             }
+            document.add(PROXY_COMMANDS, &key)
         })
     }
 
@@ -457,17 +463,21 @@ impl Approvals {
     /// is never looked up, so approving one changes nothing.
     pub fn approve_anti_idle_text(&self, text: &str) -> io::Result<()> {
         let sha256 = crate::session::AntiIdleText::new(text).digest();
-        self.update(|kept| {
-            if !kept
+        self.update(|kept, document| {
+            if kept
                 .anti_idle_texts
                 .iter()
                 .any(|kept| kept.sha256 == sha256)
             {
-                kept.anti_idle_texts.push(ApprovedAntiIdleText {
+                return Ok(());
+            }
+            document.add(
+                ANTI_IDLE_TEXTS,
+                &ApprovedAntiIdleText {
                     sha256,
                     text: text.to_owned(),
-                });
-            }
+                },
+            )
         })
     }
 
@@ -498,17 +508,18 @@ impl Approvals {
         if key.value == 0 {
             return Ok(());
         }
-        self.update(|kept| {
-            if !covered(kept, &key.workspace, &key.host, key.kind, key.value) {
-                // An approval of a larger value is covered by this one.
-                kept.retentions.retain(|old| {
-                    !(old.workspace == key.workspace
-                        && old.host == key.host
-                        && old.kind == key.kind
-                        && old.value > key.value)
-                });
-                kept.retentions.push(key);
+        self.update(|kept, document| {
+            if covered(kept, &key.workspace, &key.host, key.kind, key.value) {
+                return Ok(());
             }
+            // An approval of a larger value is covered by this one.
+            document.remove(RETENTIONS, |old: &RetentionKey| {
+                old.workspace == key.workspace
+                    && old.host == key.host
+                    && old.kind == key.kind
+                    && old.value > key.value
+            });
+            document.add(RETENTIONS, &key)
         })
     }
 
@@ -537,10 +548,11 @@ impl Approvals {
 
     /// Approves backups on login of `key`'s host from now on.
     pub fn approve_login_backup(&self, key: LoginBackupKey) -> io::Result<()> {
-        self.update(|kept| {
-            if !kept.login_backups.contains(&key) {
-                kept.login_backups.push(key);
+        self.update(|kept, document| {
+            if kept.login_backups.contains(&key) {
+                return Ok(());
             }
+            document.add(LOGIN_BACKUPS, &key)
         })
     }
 }
@@ -563,9 +575,4 @@ fn covered(kept: &Kept, workspace: &str, host: &str, kind: RetentionKind, value:
     kept.retentions.iter().any(|kept| {
         kept.workspace == workspace && kept.host == host && kept.kind == kind && kept.value <= value
     })
-}
-
-fn read(file: &Path) -> io::Result<Kept> {
-    let text = fs::read_to_string(file)?;
-    serde_json::from_str(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }

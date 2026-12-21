@@ -323,8 +323,12 @@ pub(super) async fn settle(
     };
     let send = match asker.ask(question).await {
         Some(HostKeyDecision::TrustAndRemember) if once_only.is_none() => {
+            if text.approvals.approve_anti_idle_text(&text.text).is_ok() {
+                // Not the tab's answer too: the tab's next connection
+                // looks it up, so that it asks once taken back (#211).
+                return true;
+            }
             // Not kept: it is still sent in this tab, and asked again.
-            let _ = text.approvals.approve_anti_idle_text(&text.text);
             true
         }
         Some(HostKeyDecision::TrustAndRemember | HostKeyDecision::TrustOnce) => true,

@@ -486,7 +486,8 @@ destination you type does not.
 The approval is kept in the app's data folder, never in the workspace, and
 covers the definition exactly as you read it: change any command, pattern or
 name in it and it asks again. The same definition in another workspace needs
-no second approval. Built-in definitions need none.
+no second approval. Built-in definitions need none. Preferences lists what
+you approved and [takes it back](sessions.md#taking-an-approval-back).
 
 ## Python scripts as jobs
 

@@ -11,16 +11,20 @@
 //! ([`AgentForwardingKey`]). A changed address, another host, the same files
 //! opened as another workspace, or a copy of the workspace (the same id)
 //! open from another folder ask again.
-//! The file is read on every check, so an approval given in another window
-//! (or removed by hand) counts at once. A file that cannot be read counts as
-//! no approval: the session asks rather than forwarding.
+//! The file is read on every check, so an approval given or taken back
+//! (`crate::approvals::KeptApprovals`, #211) in another window counts at
+//! once. A file that cannot be read counts as no approval: the session asks
+//! rather than forwarding.
 
 use std::fs;
 use std::io;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
+
+use crate::approvals::{ApprovalFile, Document};
 
 /// The approvals file's name inside the data folder.
 pub const FILE_NAME: &str = "agent_forwarding.json";
@@ -108,99 +112,81 @@ impl AgentApprovals {
     pub fn remember(&self, key: AgentForwardingKey) -> io::Result<()> {
         self.kept.remember(key)
     }
+
+    pub(crate) fn file(&self) -> &ApprovalFile {
+        self.kept.file()
+    }
 }
 
+/// The list the keys are in, in either file of forwarding approvals.
+pub(crate) const KEPT_KEYS: &str = "always";
+
 /// Keys the user said "always" to, kept in a file of the data folder (as
-/// `{"always": [...]}`) or in memory. Shared by agent forwarding and remote
-/// port forwards (#126). The file is read on every check; one that cannot
-/// be read holds no key, and is never overwritten.
+/// `{"always": [...]}`) or in memory. Shared by agent forwarding and the
+/// workspace's port forwards (#126). The file is read on every check; one
+/// that cannot be read holds no key, and is never overwritten
+/// (`crate::approvals::ApprovalFile`).
 pub(super) struct KeptKeys<K> {
-    store: Arc<Mutex<Store<K>>>,
+    file: ApprovalFile,
+    keys: PhantomData<fn() -> K>,
 }
 
 impl<K> Clone for KeptKeys<K> {
     fn clone(&self) -> Self {
-        Self {
-            store: self.store.clone(),
-        }
+        Self::with(self.file.clone())
     }
 }
 
-enum Store<K> {
-    File(PathBuf),
-    Memory(Vec<K>),
-}
+impl<K> KeptKeys<K> {
+    pub(super) fn in_file(file: PathBuf) -> Self {
+        Self::with(ApprovalFile::in_file(file))
+    }
 
-#[derive(Serialize, Deserialize)]
-struct Approvals<K> {
-    /// Each key approved for good.
-    #[serde(default = "Vec::new")]
-    always: Vec<K>,
+    pub(super) fn in_memory() -> Self {
+        Self::with(ApprovalFile::in_memory())
+    }
+
+    fn with(file: ApprovalFile) -> Self {
+        Self {
+            file,
+            keys: PhantomData,
+        }
+    }
+
+    pub(super) fn file(&self) -> &ApprovalFile {
+        &self.file
+    }
 }
 
 impl<K> KeptKeys<K>
 where
     K: PartialEq + Serialize + serde::de::DeserializeOwned,
 {
-    pub(super) fn in_file(file: PathBuf) -> Self {
-        Self::with(Store::File(file))
-    }
-
-    pub(super) fn in_memory() -> Self {
-        Self::with(Store::Memory(Vec::new()))
-    }
-
-    fn with(store: Store<K>) -> Self {
-        Self {
-            store: Arc::new(Mutex::new(store)),
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Store<K>> {
-        self.store.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// Whether `key` was approved for good.
     pub(super) fn contains(&self, key: &K) -> bool {
-        match &*self.lock() {
-            Store::Memory(keys) => keys.contains(key),
-            Store::File(file) => {
-                read::<K>(file).is_ok_and(|approvals| approvals.always.contains(key))
-            }
-        }
+        self.file
+            .read()
+            .and_then(|document| holds(&document, key))
+            .unwrap_or(false)
     }
 
     /// Remembers `key` for good.
     pub(super) fn remember(&self, key: K) -> io::Result<()> {
-        match &mut *self.lock() {
-            Store::Memory(keys) => {
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
-                Ok(())
+        self.file.update(|document| {
+            if holds(document, &key)? {
+                return Ok(());
             }
-            Store::File(file) => {
-                let mut approvals = match read::<K>(file) {
-                    Ok(approvals) => approvals,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        Approvals { always: Vec::new() }
-                    }
-                    // Never overwrite a file that cannot be read.
-                    Err(error) => return Err(error),
-                };
-                if !approvals.always.contains(&key) {
-                    approvals.always.push(key);
-                }
-                let text = serde_json::to_string_pretty(&approvals).map_err(io::Error::other)?;
-                write_atomically(file, &text)
-            }
-        }
+            document.add(KEPT_KEYS, &key)
+        })
     }
 }
 
-fn read<K: serde::de::DeserializeOwned>(file: &Path) -> io::Result<Approvals<K>> {
-    let text = fs::read_to_string(file)?;
-    serde_json::from_str(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+fn holds<K: PartialEq + serde::de::DeserializeOwned>(
+    document: &Document,
+    key: &K,
+) -> io::Result<bool> {
+    let kept = document.entries::<K>(KEPT_KEYS)?;
+    Ok(kept.iter().any(|kept| kept.key == *key))
 }
 
 /// Writes `text` beside `file`, then puts it in place, so that a crash
@@ -255,9 +241,13 @@ impl Gate {
             AgentForwardingDecision::WithoutForwarding => false,
             AgentForwardingDecision::ForwardThisSession => true,
             AgentForwardingDecision::AlwaysForward => {
-                // Not saved: it still forwards this session, and asks next
-                // time.
-                let _ = self.approvals.remember(self.key.clone());
+                if self.approvals.remember(self.key.clone()).is_ok() {
+                    // Not the tab's answer too: the tab's next connection
+                    // looks it up, so that it asks once taken back (#211).
+                    return Some(true);
+                }
+                // Not saved: it still forwards in this tab, and another
+                // one asks.
                 true
             }
         };

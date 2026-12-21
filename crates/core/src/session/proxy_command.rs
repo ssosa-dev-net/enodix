@@ -1260,6 +1260,7 @@ pub(crate) async fn open(
                     })),
                 };
                 let decision = asker.lock().await.ask(question).await;
+                let mut kept = false;
                 let run = match decision {
                     Some(HostKeyDecision::TrustAndRemember) => {
                         command
@@ -1270,6 +1271,7 @@ pub(crate) async fn open(
                                     "its approval could not be kept: {error}"
                                 )))
                             })?;
+                        kept = true;
                         true
                     }
                     Some(HostKeyDecision::TrustOnce) => true,
@@ -1277,13 +1279,17 @@ pub(crate) async fn open(
                     // Nobody answered: nothing kept, nothing run.
                     None => return Err(failed(ProxyFailure::CommandNotApproved)),
                 };
-                let mut answers = command
-                    .answers
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                answers.retain(|(kept, _)| *kept != key);
-                answers.push((key.clone(), run));
-                drop(answers);
+                // One approved for good is not the tab's answer too: the
+                // tab's next connection looks it up, so that it asks once
+                // taken back (#211).
+                if !kept {
+                    let mut answers = command
+                        .answers
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    answers.retain(|(kept, _)| *kept != key);
+                    answers.push((key.clone(), run));
+                }
                 if !run {
                     return Err(failed(ProxyFailure::CommandDenied));
                 }

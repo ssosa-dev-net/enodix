@@ -20240,6 +20240,57 @@ async function screensOf080({
   step(
     "Always forward to this host wrote agent_forwarding.json, and a new tab to it forwarded without asking",
   );
+
+  // Taken back in Preferences (#211): listed with the host, its address
+  // and a date; the open session keeps the agent, the next one asks.
+  await openPreferences(evaluate);
+  const approvalRow = `${PREFERENCES} [data-approval=agentForwarding]`;
+  await until("the approval listed", () => exists(approvalRow));
+  await mouseClick(evaluate, `${approvalRow} summary`);
+  const listed = await text(approvalRow);
+  if (
+    !listed.includes("Lab/agent-fwd.yaml") ||
+    !listed.includes(`127.0.0.1 port ${SSH_PORT}`) ||
+    !/given /.test(listed)
+  ) {
+    fail(`the approval is listed as ${JSON.stringify(listed)}`);
+  }
+  await screenshot("approvals");
+  await mouseClick(evaluate, `${PREFERENCES} [data-approvals-take-all]`);
+  await until("the question before taking all back", async () =>
+    (await text("[role=dialog] #dialog-title")).includes(
+      "Take back every approval?",
+    ),
+  );
+  await screenshot("approvals-take-all");
+  await pressKey(evaluate, "Escape");
+  await until(
+    "the question closed",
+    async () => !(await exists("[role=dialog] #dialog-title")),
+  );
+  if (!(await exists(approvalRow))) {
+    fail("Escape took the approvals back all the same");
+  }
+  await mouseClick(evaluate, `${approvalRow} [data-approval-take-back]`);
+  await until(
+    "the approval gone from the list",
+    async () => !(await exists(approvalRow)),
+  );
+  if (readFileSync(agentFile, "utf8").includes("agent-fwd")) {
+    fail("the approval taken back is still in agent_forwarding.json");
+  }
+  await closePreferences(evaluate);
+  if (!(await exists(forwarded))) {
+    fail("taking the approval back ended the open session's forwarding");
+  }
+  await closeShown();
+  await question();
+  await pressKey(evaluate, "Escape");
+  await connected();
+  if (await exists(forwarded)) fail("a host taken back forwarded the agent");
+  step(
+    "Preferences listed the approval with its host and date, asked before taking all back, and once it was taken back a new tab to the host asked again",
+  );
   await closeShown();
   await removeHost(agentHost);
   rmSync(agentFile, { force: true });

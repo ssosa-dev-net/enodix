@@ -3,6 +3,7 @@
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import Info from "@lucide/svelte/icons/info";
   import X from "@lucide/svelte/icons/x";
+  import { approvalChanges, approvalsChanged } from "./approvals.svelte";
   import Button from "./Button.svelte";
   import ForwardsSetting from "./ForwardsSetting.svelte";
   import IconButton from "./IconButton.svelte";
@@ -926,6 +927,8 @@
     }
   }
   $effect(() => {
+    // Again when an approval is taken back in Preferences (#211).
+    void approvalChanges.count;
     if (retentionKey === null || item.kind !== "host") {
       asks = [];
       return;
@@ -939,6 +942,7 @@
         await deleteHeldRetention(item.id, ask.value, ask.wouldDelete);
       } else {
         await approveRetention(item.id, ask.kind, ask.value);
+        approvalsChanged();
       }
     } catch (error) {
       askError = String(error);

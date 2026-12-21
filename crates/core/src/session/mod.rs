@@ -54,6 +54,7 @@ use crate::known_hosts::{HostKey, KnownHosts};
 use crate::logging::{LogDetails, LogFailure, LogNotes, LogReporter, Logger, SessionLog};
 pub use crate::workspace::{Encoding, EnterSends, LocalEcho, TerminalType};
 pub use agent::{list_agent_keys, AgentKey};
+pub(crate) use agent_approval::KEPT_KEYS;
 pub use agent_approval::{
     AgentApprovals, AgentForwardingDecision, AgentForwardingKey, AgentForwardingQuestion,
 };

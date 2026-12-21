@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use super::agent_approval::KeptKeys;
 use super::forward::{is_this_computer, ForwardKind, PortForward};
+use crate::approvals::ApprovalFile;
 
 /// The approvals file's name inside the data folder.
 pub const FILE_NAME: &str = "remote_forwards.json";
@@ -219,6 +220,10 @@ impl RemoteForwardApprovals {
     pub fn remember(&self, key: RemoteForwardKey) -> io::Result<()> {
         self.kept.remember(key)
     }
+
+    pub(crate) fn file(&self) -> &ApprovalFile {
+        self.kept.file()
+    }
 }
 
 /// What a tab answered about its workspace forwards, kept for its
@@ -325,9 +330,13 @@ impl Gate {
             RemoteForwardDecision::DoNotOpen => false,
             RemoteForwardDecision::OpenThisSession => true,
             RemoteForwardDecision::AlwaysOpen => {
-                // Not saved: it still opens this session, and asks next
-                // time.
-                let _ = self.approvals.remember(key.clone());
+                if self.approvals.remember(key.clone()).is_ok() {
+                    // Not the tab's answer too: the tab's next connection
+                    // looks it up, so that it asks once taken back (#211).
+                    return Some(settled(true));
+                }
+                // Not saved: it still opens in this tab, and another one
+                // asks.
                 true
             }
         };

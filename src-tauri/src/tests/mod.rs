@@ -14,6 +14,7 @@ mod support;
 
 mod agent;
 mod app;
+mod approvals;
 mod layouts;
 mod paste;
 mod retention;
