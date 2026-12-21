@@ -16,6 +16,11 @@
   } from "./approvals.svelte";
   import { inventory } from "./inventory.svelte";
 
+  /** `shown`: the view is on screen (a hidden tab stays mounted);
+   * `active`: its pane is the one in use. */
+  let { shown = true, active = shown }: { shown?: boolean; active?: boolean } =
+    $props();
+
   let list = $state<ApprovalList | null>(null);
   /** Why the list could not be read at all. */
   let failed = $state<string | null>(null);
@@ -38,12 +43,15 @@
     }
   }
 
-  // Again when the open workspace changes (it names them) and when an
-  // approval is given or taken back in this window.
+  // Again when the open workspace changes (it names them), when an
+  // approval is given or taken back in this window, and when the view is
+  // shown or its pane is used: a question answered in a terminal keeps one
+  // too. Another window's shows when this one gets the focus.
   $effect(() => {
     void inventory.workspace?.root;
     void approvalChanges.count;
-    void reload();
+    void active;
+    if (shown) void reload();
   });
 
   const count = $derived(list?.approvals.length ?? 0);
@@ -82,7 +90,7 @@
       message:
         `${count === 1 ? "The 1 approval" : `All ${count} approvals`} kept on this computer, for every workspace. ` +
         "Whatever needs one asks again, and is refused where nobody can answer (a scheduled job, a script). " +
-        "Sessions already open keep what they were given until they end.",
+        "Sessions already open keep their forwards, the forwarded agent, their proxy command, anti-idle text and log folder until they end.",
       fields: [],
       confirm: "Take all back",
       danger: true,
@@ -104,14 +112,21 @@
   }
 </script>
 
+<svelte:window
+  onfocus={() => {
+    if (shown) void reload();
+  }}
+/>
+
 <section class="approvals" data-approvals={list ? count : undefined}>
   <h3>Approvals on this computer</h3>
   <p class="hint">
     What you allowed for good when a workspace asked. Take one back and it asks
     again from the next connection, job or backup on. What is already running
     keeps it until it ends: an open session goes on with its forwards, the
-    forwarded agent, its proxy command and its anti-idle text (Stop in the
-    session's Forwarding list closes a forward sooner).
+    forwarded agent, its proxy command, its anti-idle text and the log folder it
+    writes to (Stop in the session's Forwarding list closes a forward sooner).
+    Old logs stop being deleted at once.
   </p>
   <p class="hint">
     Not in this list: your own forwards (in the host's settings), trusted host

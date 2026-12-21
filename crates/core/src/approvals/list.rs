@@ -230,6 +230,9 @@ pub enum TakeBackError {
 pub struct ApprovalNames {
     /// The id, folder name and folder of each workspace known here.
     workspaces: Vec<(String, String, PathBuf)>,
+    /// The folder name and folder of each known workspace whose id could
+    /// not be read (a drive not connected, a damaged file).
+    unread: Vec<(String, PathBuf)>,
     /// The name and digest of each definition of the open workspace.
     platforms: Vec<(String, String)>,
 }
@@ -237,19 +240,19 @@ pub struct ApprovalNames {
 impl ApprovalNames {
     /// The names of the workspaces known on this computer
     /// ([`crate::app_state::AppState::known_workspaces`]); each one's id is
-    /// read from its folder.
+    /// read from its folder, and one whose id cannot be read now is a
+    /// possible owner of an approval that is none of the others'.
     pub fn of_workspaces(known: &[KnownWorkspace]) -> Self {
-        Self {
-            workspaces: known
-                .iter()
-                .filter(|known| known.available)
-                .filter_map(|known| {
-                    let id = workspace_id_at(&known.path)?;
-                    Some((id, known.name.clone(), known.path.clone()))
-                })
-                .collect(),
-            platforms: Vec::new(),
+        let mut names = Self::default();
+        for known in known {
+            let (name, folder) = (known.name.clone(), known.path.clone());
+            let id = known.available.then(|| workspace_id_at(&folder)).flatten();
+            match id {
+                Some(id) => names.workspaces.push((id, name, folder)),
+                None => names.unread.push((name, folder)),
+            }
         }
+        names
     }
 
     /// The same, saying of each platform definition whether it is the one
@@ -276,11 +279,21 @@ impl ApprovalNames {
             .filter(|(known, ..)| known == id)
             .map(|(_, name, folder)| format!("{name} ({})", folder.display()))
             .collect();
-        if known.is_empty() {
-            format!("one not in this computer's list of workspaces (id {id})")
-        } else {
-            known.join(" or ")
+        if !known.is_empty() {
+            return known.join(" or ");
         }
+        if self.unread.is_empty() {
+            return format!("one not in this computer's list of workspaces (id {id})");
+        }
+        let unread: Vec<String> = self
+            .unread
+            .iter()
+            .map(|(name, folder)| format!("{name} ({})", folder.display()))
+            .collect();
+        format!(
+            "none of those whose id can be read now (id {id}); it may be {}, which cannot",
+            unread.join(" or ")
+        )
     }
 }
 
@@ -567,8 +580,12 @@ fn platform(key: &ApprovedPlatform, names: &ApprovalNames) -> Told {
         ));
     }
     Told {
-        allows: "Jobs and backups on login send the commands of this definition, and type \
-                 the enable secret where it says, in any workspace that has it."
+        allows: "Jobs and backups on login send the commands of this definition and type \
+                 the enable secret where it says, and file jobs put files in its folder. In \
+                 telnet and serial sessions whose host answers logins, it decides which \
+                 questions of the device get your username, password and enable secret. Its \
+                 checksum command checks an upload on the device. All of this in any \
+                 workspace that has it."
             .into(),
         covers,
         note: None,

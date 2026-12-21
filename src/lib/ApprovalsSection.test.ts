@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, test } from "vitest";
 import ApprovalsSection from "./ApprovalsSection.svelte";
 import type { ApprovalList, KeptApproval } from "./approvals.svelte";
 import { inventory } from "./inventory.svelte";
+import { reactiveProps } from "../test/reactive.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
 
 let shell: FakeShell;
@@ -41,13 +42,16 @@ const AGENT: KeptApproval = {
   note: "It covers nothing any more: the host asks again.",
 };
 
-async function start(list: Partial<ApprovalList>) {
+async function start(
+  list: Partial<ApprovalList>,
+  props: { shown?: boolean; active?: boolean } = {},
+) {
   document.body.innerHTML = "";
   kept = { approvals: [], unreadable: [], unknown: [], ...list };
   shell = fakeShell();
   shell.answer("approvals_list", () => structuredClone(kept));
   const target = document.body.appendChild(document.createElement("div"));
-  component = mount(ApprovalsSection, { target });
+  component = mount(ApprovalsSection, { target, props });
   flushSync();
   await settle();
 }
@@ -84,7 +88,39 @@ test("each approval shows what it covers and when it was given", async () => {
   expect(text(`${agent} dl`)).toContain("10.0.0.1 port 22");
   expect(text(`${agent} [data-approval-note]`)).toContain("covers nothing");
   // What already runs is said to go on.
-  expect(text("[data-approvals]")).toContain("until it ends");
+  const said = text("[data-approvals]");
+  expect(said).toContain("until it ends");
+  expect(said).toContain("the log folder it writes to");
+  expect(said).toContain("Old logs stop being deleted at once");
+});
+
+test("the list is read again when it is shown, its pane is used, or the window gets the focus", async () => {
+  const props = reactiveProps({ shown: true, active: true });
+  await start({}, props);
+  const listed = () => document.querySelectorAll("[data-approval]").length;
+  expect(listed()).toBe(0);
+
+  // An "always" answered in a terminal tab, Preferences out of sight.
+  props.shown = props.active = false;
+  await settle();
+  kept.approvals = [AGENT];
+  props.shown = props.active = true;
+  await settle();
+  expect(listed()).toBe(1);
+
+  // Beside it, in the other pane of a split.
+  props.active = false;
+  await settle();
+  kept.approvals = [AGENT, PLATFORM];
+  props.active = true;
+  await settle();
+  expect(listed()).toBe(2);
+
+  // In another window.
+  kept.approvals = [];
+  window.dispatchEvent(new Event("focus"));
+  await settle();
+  expect(text("[data-approvals-none]")).toBe("No approval is kept.");
 });
 
 test("with none kept it says so and offers nothing to take back", async () => {
@@ -147,6 +183,7 @@ test("all are taken back only once confirmed, and a file that failed is named", 
   const dialog = inventory.dialog!;
   expect(dialog.message).toContain("All 2 approvals");
   expect(dialog.message).toContain("Sessions already open");
+  expect(dialog.message).toContain("log folder");
 
   expect(await dialog.onconfirm({})).toBeNull();
   await settle();

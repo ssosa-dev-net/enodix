@@ -45,6 +45,7 @@
   import { preferences } from "./preferences.svelte";
   import { visible } from "./visible";
   import SaveJobForm from "./SaveJobForm.svelte";
+  import { approvalsChanged } from "./approvals.svelte";
   import { approvePlatform, type PlatformInUse } from "./workspace";
   import { openView } from "./views";
   import { detachRun } from "./windows";
@@ -357,6 +358,7 @@
     await attempt(async () => {
       await approvePlatform(platform.definition.name, platform.digest);
       approved = true;
+      approvalsChanged();
     });
     if (approved) await preflight();
   }

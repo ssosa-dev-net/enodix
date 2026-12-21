@@ -10,13 +10,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::TimeZone;
-use enodix_core::approvals::Approvals;
+use enodix_core::approvals::{Approvals, KeptApprovals};
 use enodix_core::history::{self};
 use enodix_core::logging::{
     approve_suggestion, choose_root, LogFolder, LogNameTemplate, LogRootSource, Migrated,
     NameValues,
 };
-use enodix_core::session::{CloseReason, SessionEvents, SessionState, SessionTarget, TerminalSize};
+use enodix_core::session::{
+    AgentApprovals, CloseReason, RemoteForwardApprovals, SessionEvents, SessionState,
+    SessionTarget, TerminalSize,
+};
 use enodix_core::workspace::{HostId, Workspace};
 use support::{next_state, output_ending_with, TestSshServer, PASSWORD, PROMPT, USERNAME};
 use tempfile::TempDir;
@@ -723,4 +726,82 @@ async fn a_reconnection_keeps_the_ticket_in_its_file_name() {
         .collect();
     names.sort();
     assert_eq!(names, ["CHG42_r1.log", "CHG42_r1_2.log"]);
+}
+
+/// The names of the log files in `folder`, none if it is not there.
+fn logs_in(folder: &Path) -> usize {
+    fs::read_dir(folder).map_or(0, Iterator::count)
+}
+
+/// Waits until the session is connected and shows its prompt.
+async fn started(events: &mut SessionEvents) {
+    assert_eq!(next_state(events).await, SessionState::Connecting);
+    assert_eq!(next_state(events).await, SessionState::Connected);
+    output_ending_with(events, PROMPT).await;
+}
+
+/// A suggested log folder taken back (#211): the open session goes on in
+/// its file, and the next connection of the tab, reconnected as it was
+/// made or duplicated, logs to the app's own folder.
+#[tokio::test]
+async fn a_suggested_folder_taken_back_is_not_used_by_the_tab_s_next_connection() {
+    let server = TestSshServer::start().await;
+    let own = TempDir::new().unwrap();
+    let share = TempDir::new().unwrap();
+    // The app's own folder below the suggested one: still told apart.
+    for default in [own.path().to_path_buf(), share.path().join("team/app")] {
+        let suggested = share.path().join("team");
+        let (_temp, workspace) = workspace(&[
+            (
+                "_workspace.yaml",
+                format!("id: {ID_A}\nlog_folder: '{}'\n", suggested.display()),
+            ),
+            ("r1.yaml", "address: 10.0.0.1\n".into()),
+        ]);
+        let approvals = Approvals::in_memory();
+        approve_suggestion(&workspace, &suggested.display().to_string(), &approvals).unwrap();
+        let below = |root: &Path| root.join("workspaces/lab-3f2b8c4e/r1");
+        let log = LogFolder::new(&default)
+            .with_chosen_root("", Some(&workspace), &approvals)
+            .host_log(&workspace, &HostId::new("r1.yaml"))
+            .unwrap();
+        assert_eq!(log.folder(), below(&suggested));
+
+        let manager = support::manager();
+        let target = SessionTarget::Ssh(server.target());
+        let (id, mut events) = manager.open_logged(target, SIZE, Some(log));
+        started(&mut events).await;
+        let kept = KeptApprovals::new(
+            &approvals,
+            &AgentApprovals::in_memory(),
+            &RemoteForwardApprovals::in_memory(),
+        );
+        assert_eq!(kept.take_back_all().taken, 1);
+
+        // A duplicate does not move the open session's log.
+        let (copy, mut copied) = manager.duplicate(id, SIZE).unwrap();
+        started(&mut copied).await;
+        manager.close(copy).unwrap();
+        while !matches!(next_state(&mut copied).await, SessionState::Closed(_)) {}
+        assert_eq!(logs_in(&below(&suggested)), 1);
+        assert_eq!(logs_in(&below(&default)), 1);
+        manager.write(id, b"lines 1\r".to_vec()).unwrap();
+        output_ending_with(&mut events, PROMPT).await;
+        manager.close(id).unwrap();
+        while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
+        let first = fs::read_dir(below(&suggested)).unwrap().next().unwrap();
+        let first = fs::read_to_string(first.unwrap().path()).unwrap();
+        assert!(first.contains("lines 1"), "{first}");
+
+        // As made, twice: the folder is worked out once.
+        for count in 2..4 {
+            let mut events = manager.reconnect(id, SIZE).unwrap();
+            started(&mut events).await;
+            manager.close(id).unwrap();
+            while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
+            assert_eq!(logs_in(&below(&suggested)), 1);
+            assert_eq!(logs_in(&below(&default)), count);
+        }
+        fs::remove_dir_all(&suggested).unwrap();
+    }
 }

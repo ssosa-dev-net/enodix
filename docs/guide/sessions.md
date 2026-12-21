@@ -1331,8 +1331,11 @@ kept dates.
 **Take back** removes that one; **Take all back…** asks first, then removes
 them all, for every workspace. The question comes back at the next
 connection (a reconnect in the same tab included), job or backup. A session
-that is already open keeps what it was given until it ends: close the tab,
-or stop a forward in the session's header, to end it now. An answer you gave
+that is already open keeps its forwards, the forwarded agent, its proxy
+command, its anti-idle text and its log folder until it ends: close the tab,
+or stop a forward in the session's header, to end it now. Old logs stop being
+deleted at once, and an open Files tab stops running the checksum command of
+a definition you took back. An answer you gave
 for this tab or session only is not in the list; it goes with the tab.
 
 ## Raw TCP and line options

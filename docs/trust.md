@@ -1518,11 +1518,21 @@ whose date an older version of the app dropped when it rewrote the file.
   file it could not change.
 - **It counts from the next check**: the next connection (a reconnect in the
   same tab too), job, host of a running job or backup asks again, or is
-  refused where nobody can answer.
+  refused where nobody can answer. The same goes for a duplicate of a tab,
+  and for a tab whose workspace is no longer open, which otherwise
+  reconnects as it was made. Three of them stop without a question while you
+  connect:
+  - a retention: no old log is deleted any more, not even when an open
+    session's log starts a new file;
+  - a log folder: the next connection logs to the app's own folder;
+  - a platform definition: the next telnet or serial connection answers no
+    question by its patterns and does not enter enable mode with them, and
+    the next upload of an open Files tab does not run its checksum command
+    ("Not verified").
 - **What already runs is not stopped.** An open session keeps its forwards,
-  the forwarded agent, its proxy command and its anti-idle text until it
-  ends. Close the tab to end them now; one forward can be stopped in the
-  session's header.
+  the forwarded agent, its proxy command, its anti-idle text and the log
+  folder it writes to until it ends. Close the tab to end them now; one
+  forward can be stopped in the session's header.
 - **A file that cannot be read is never overwritten.** The list names it and
   says why. Nothing in it counts as approved until it can be read.
 - **What a newer version of the app wrote stays.** The list names what it

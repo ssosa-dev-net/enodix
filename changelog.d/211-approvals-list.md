@@ -6,13 +6,19 @@ New
   and retentions that delete. Each says what it covers and when you gave it
   (one given in an earlier version says that its date is not recorded), and
   can be taken back, alone or all at once. The question comes back at the
-  next connection, job or backup; a session already open keeps what it was
-  given until it ends [211].
+  next connection, job or backup; a session already open keeps its forwards,
+  forwarded agent, proxy command, anti-idle text and log folder until it
+  ends [211].
 
 Changed
 
 - An "always" answered in a tab is looked up again each time that tab
   reconnects, so taking it back counts there too [211].
+- So are a suggested log folder and the login questions of a workspace's
+  platform definition, also in a duplicated tab and in one whose workspace
+  is no longer open. Whether old logs may be deleted is looked up before each
+  deletion, and a definition's checksum command before each upload's
+  check [211].
 
 Fixed
 

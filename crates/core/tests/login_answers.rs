@@ -13,15 +13,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use enodix_core::approvals::{Approvals, KeptApprovals};
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, HostLogin, LoginPlaces, LoginWay, MemoryStore, ProfileAuth,
     ProfileError, Profiles,
 };
 use enodix_core::logging::LogFolder;
 use enodix_core::session::{
-    CloseReason, HostWay, LoginAnswered, OpenOptions, OutputOptions, ReconnectRefused,
-    Reconnection, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
-    TerminalSize, LOGIN_ANSWER_SETTLE,
+    AgentApprovals, CloseReason, HostWay, LoginAnswered, OpenOptions, OutputOptions,
+    ReconnectRefused, Reconnection, RemoteForwardApprovals, SessionEvent, SessionEvents, SessionId,
+    SessionManager, SessionState, TerminalSize, LOGIN_ANSWER_SETTLE,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use support::serial::{VirtualDevice, VirtualSerialPorts};
@@ -1084,6 +1085,85 @@ async fn enter_at_the_password_question_cancels_its_answer() {
     manager.write(id, b"\r".to_vec()).unwrap();
     let received = device.received_ending_with(b"\r").await;
     assert_eq!(received, b"\r");
+    shown_for(&mut events, unanswered()).await;
+    nothing_sent(&manager, id, &device).await;
+}
+
+/// The workspace's definition taken back (#211): the tab's next connection,
+/// reconnected as it was made or duplicated, answers no question of its
+/// patterns and sends no command of it; the default questions still count.
+#[tokio::test]
+async fn a_definition_taken_back_answers_nothing_at_the_tab_s_next_connection() {
+    let ports = VirtualSerialPorts::new();
+    let device = ports.add("COM3", "USB Serial Port");
+    let lab = Lab::new(&[
+        (
+            "_platforms.yaml",
+            "mine:\n  prompt: 'Switch[>#]'\n  username_prompt: 'Operator:'\n  privilege_command: enable\n  privilege_prompt: 'Password:'\n"
+                .into(),
+        ),
+        (
+            "sw1.yaml",
+            serial_host(
+                "COM3",
+                "platform: mine\nanswer_login: true\nenter_enable: true\n",
+            ),
+        ),
+    ]);
+    lab.enabling_profile(ENABLE_SECRET);
+    let approvals = Approvals::in_memory();
+    let mine = lab.workspace.platform("mine").unwrap();
+    approvals.approve_platform(mine).unwrap();
+    let manager = serial_manager(&ports);
+    let session = lab
+        .profiles()
+        .with_approvals(approvals.clone())
+        .host_session(&HostId::new("sw1.yaml"), HostWay::Serial)
+        .unwrap();
+    let (id, mut events) = manager.open_host(session, SIZE, OpenOptions::default());
+    connected(&mut events).await;
+    device.send(b"\r\nOperator: ").unwrap();
+    answered(&device, USERNAME).await;
+
+    let kept = KeptApprovals::new(
+        &approvals,
+        &AgentApprovals::in_memory(),
+        &RemoteForwardApprovals::in_memory(),
+    );
+    assert_eq!(kept.take_back_all().taken, 1);
+    close(&manager, id, &mut events).await;
+    device.wait_until_closed().await;
+
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    connected(&mut events).await;
+    device.send(b"\r\nOperator: ").unwrap();
+    shown_until(&mut events, b"Operator: ").await;
+    shown_for(&mut events, unanswered()).await;
+    nothing_sent(&manager, id, &device).await;
+    close(&manager, id, &mut events).await;
+    device.wait_until_closed().await;
+
+    let (copy, mut events) = manager.duplicate(id, SIZE).unwrap();
+    connected(&mut events).await;
+    device.send(b"\r\nOperator: ").unwrap();
+    shown_until(&mut events, b"Operator: ").await;
+    shown_for(&mut events, unanswered()).await;
+    nothing_sent(&manager, copy, &device).await;
+    close(&manager, copy, &mut events).await;
+    device.wait_until_closed().await;
+
+    // The questions every host is known by are answered, as in a new tab;
+    // the definition's `enable` is not sent.
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    connected(&mut events).await;
+    device.send(b"\r\nUsername: ").unwrap();
+    answered(&device, USERNAME).await;
+    device
+        .send(format!("{USERNAME}\r\nPassword: ").as_bytes())
+        .unwrap();
+    answered(&device, PASSWORD).await;
+    device.send(b"\r\nSwitch>").unwrap();
+    shown_until(&mut events, b"Switch>").await;
     shown_for(&mut events, unanswered()).await;
     nothing_sent(&manager, id, &device).await;
 }

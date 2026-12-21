@@ -56,6 +56,7 @@ use regex::Regex;
 use serde::Serialize;
 use zeroize::Zeroize;
 
+use crate::approvals::PlatformApproval;
 use crate::logging::PlainText;
 
 /// How long a question must stay the last thing shown, with nothing after
@@ -126,6 +127,9 @@ pub struct LoginAnswers {
     /// The profile's enable secret, if it has one.
     enable_secret: Option<String>,
     pub patterns: LoginPatterns,
+    /// The approval the patterns are used under, when they are a
+    /// workspace's definition's.
+    approval: Option<PlatformApproval>,
 }
 
 impl LoginAnswers {
@@ -142,7 +146,33 @@ impl LoginAnswers {
             enable: false,
             enable_secret: None,
             patterns,
+            approval: None,
         }
+    }
+
+    /// These answers, their patterns a workspace's definition's that
+    /// `approval` covers.
+    pub(crate) fn approved_by(mut self, approval: Option<PlatformApproval>) -> Self {
+        self.approval = approval;
+        self
+    }
+
+    /// These answers as a connection may give them now: when the
+    /// definition their patterns come from is no longer approved (a tab
+    /// keeps its answers between connections, and the approval was taken
+    /// back, #211), by the default patterns and without entering enable
+    /// mode, as for a definition never approved.
+    pub(crate) fn if_still_approved(mut self) -> Self {
+        if self
+            .approval
+            .as_ref()
+            .is_none_or(PlatformApproval::still_given)
+        {
+            return self;
+        }
+        self.patterns = LoginPatterns::default();
+        self.approval = None;
+        self.without_enable()
     }
 
     /// These answers, entering enable mode after the login with `secret`

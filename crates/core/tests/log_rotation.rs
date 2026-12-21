@@ -13,11 +13,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local, TimeZone};
-use enodix_core::approvals::{Approvals, RetentionKey, RetentionKind};
+use enodix_core::approvals::{Approvals, KeptApprovals, RetentionKey, RetentionKind};
 use enodix_core::logging::{LogFolder, LogNameTemplate, SessionLog};
 use enodix_core::session::{
-    CloseReason, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
-    SessionTarget, TerminalSize,
+    AgentApprovals, CloseReason, RemoteForwardApprovals, SessionEvent, SessionEvents, SessionId,
+    SessionManager, SessionState, SessionTarget, TerminalSize,
 };
 use enodix_core::workspace::{Effective, HostId, Origin, Workspace};
 use support::{next_state, output_ending_with, TestSshServer, COLOR_OUTPUT, PROMPT};
@@ -931,4 +931,79 @@ fn a_workspace_log_retention_deletes_nothing_until_approved() {
     assert_eq!(logs.host_log(&workspace, &id).unwrap().keep_days(), Some(7));
     assert!(logs.log_retention_approved(&workspace, &id, 30));
     assert!(!logs.log_retention_approved(&workspace, &id, 4));
+}
+
+/// Waits until the session is connected and shows its prompt.
+async fn started(events: &mut SessionEvents) {
+    assert_eq!(next_state(events).await, SessionState::Connecting);
+    assert_eq!(next_state(events).await, SessionState::Connected);
+    output_ending_with(events, PROMPT).await;
+}
+
+async fn closed(manager: &SessionManager, id: SessionId, events: &mut SessionEvents) {
+    manager.close(id).unwrap();
+    while !matches!(next_state(events).await, SessionState::Closed(_)) {}
+}
+
+/// An approved retention taken back (#211) deletes nothing more, whatever
+/// the session was opened with: not when an open session's log starts a new
+/// file, nor when the tab reconnects as it was made, nor in a duplicate.
+#[tokio::test]
+async fn a_log_retention_taken_back_deletes_nothing_more_in_an_open_tab() {
+    let server = TestSshServer::start().await;
+    let (_temp, mut workspace) =
+        workspace(&[("r1.yaml", "address: 10.0.0.1\nlog_keep_days: 7\n".into())]);
+    workspace.ensure_id().unwrap();
+    let root = TempDir::new().unwrap();
+    let approvals = Approvals::in_memory();
+    let key = RetentionKey {
+        workspace: workspace.id().unwrap().into(),
+        host: "r1.yaml".into(),
+        kind: RetentionKind::LogDays,
+        value: 7,
+    };
+    approvals.approve_retention(key.clone()).unwrap();
+    let clock = Clock::new(at(1, 12, 0));
+    let log = LogFolder::new(root.path())
+        .with_approvals(approvals.clone())
+        .host_log(&workspace, &HostId::new("r1.yaml"))
+        .unwrap();
+    let folder = log.folder();
+    let old = || file_from(&folder, "2026-10-01_10-00-00.log", clock.now(), 60);
+
+    let deleted = old();
+    let mut session = open(&server, clock.tell(log)).await;
+    output_ending_with(&mut session.events, PROMPT).await;
+    session.run("lines 1").await;
+    let kept_approvals = KeptApprovals::new(
+        &approvals,
+        &AgentApprovals::in_memory(),
+        &RemoteForwardApprovals::in_memory(),
+    );
+    assert_eq!(kept_approvals.take_back_all().taken, 1);
+
+    // The open session's next file.
+    let kept = old();
+    clock.advance(chrono::Duration::days(1));
+    session.run("lines 1").await;
+    closed(&session.manager, session.id, &mut session.events).await;
+    assert_eq!(deleted, kept);
+    assert!(folder.join("2026-12-02_12-00-00_part002.log").exists());
+    assert!(kept.exists(), "a new file deleted it");
+
+    // The same tab again, as it was made.
+    session.events = session.manager.reconnect(session.id, SIZE).unwrap();
+    started(&mut session.events).await;
+    let (copy, mut copied) = session.manager.duplicate(session.id, SIZE).unwrap();
+    started(&mut copied).await;
+    closed(&session.manager, copy, &mut copied).await;
+    closed(&session.manager, session.id, &mut session.events).await;
+    assert!(kept.exists(), "a reconnect or a duplicate deleted it");
+
+    // Allowed again, it counts again.
+    approvals.approve_retention(key).unwrap();
+    session.events = session.manager.reconnect(session.id, SIZE).unwrap();
+    started(&mut session.events).await;
+    session.close().await;
+    assert!(!kept.exists());
 }
