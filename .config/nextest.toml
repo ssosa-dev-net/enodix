@@ -14,7 +14,7 @@ slow-timeout = { period = "60s" }
 # several processes at once still starts its processes together, so it can
 # still end the daemon: it runs last, and then fails alone. A new test
 # binary that opens the real keychain goes in the second filter (the
-# headless binary's three open it through the binary they run).
+# headless binary's four open it through the binary they run).
 [test-groups]
 secret-service = { max-threads = 1 }
 
@@ -27,7 +27,7 @@ priority = -100
 platform = 'cfg(target_os = "linux")'
 filter = """
 binary(/^keychain/)
-| (package(enodix-cli) & (binary(approvals) | binary(credentials) | binary(jobs)))
+| (package(enodix-cli) & (binary(approvals) | binary(credentials) | binary(jobs) | binary(secret_managers)))
 """
 test-group = "secret-service"
 
