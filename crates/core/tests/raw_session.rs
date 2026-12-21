@@ -9,12 +9,15 @@ mod support;
 use std::fs;
 use std::time::Duration;
 
-use enodix_core::credentials::{HostLogin, MemoryStore, Profiles};
+use enodix_core::approvals::Approvals;
+use enodix_core::credentials::{
+    CredentialProfile, CredentialStore, HostLogin, MemoryStore, ProfileAuth, Profiles,
+};
 use enodix_core::logging::LogFolder;
 use enodix_core::session::{
-    CloseReason, HostWay, LineOptions, ModemProtocol, SessionEvents, SessionId, SessionManager,
-    SessionRecord, SessionState, SessionTarget, TerminalSize, TransferAction, TransferError,
-    TransferRequest, TransferTimeouts, Transport,
+    CloseReason, HostWay, LineOptions, ModemProtocol, OpenOptions, SessionEvents, SessionId,
+    SessionManager, SessionRecord, SessionState, SessionTarget, TerminalSize, TransferAction,
+    TransferError, TransferRequest, TransferTimeouts, Transport,
 };
 use enodix_core::workspace::{EnterSends, HostId, LocalEcho, Workspace};
 use support::raw::{RawDevice, DO, ECHO, IAC, WILL};
@@ -216,6 +219,92 @@ async fn local_echo_shows_and_logs_nothing_typed_at_a_password_question() {
             !logged.contains("hunter2"),
             "the password was logged: {logged}"
         );
+    }
+}
+
+/// The same at the password and privilege questions of the host's own
+/// platform (#456), which hold none of the default words: what the user
+/// types at them after the login was answered is not shown nor logged.
+#[tokio::test]
+async fn local_echo_hides_what_is_typed_at_the_platforms_own_questions() {
+    let typing = Duration::from_secs(2);
+    let device = RawDevice::sending(vec![
+        // Logged in already: the login watch ends at the prompt.
+        (Duration::ZERO, b"\r\nr1> ".to_vec()),
+        (Duration::from_millis(300), b"\r\nPIN: ".to_vec()),
+        (typing, b"\r\nr1> \r\nToken: ".to_vec()),
+        (typing, b"\r\nr1# ".to_vec()),
+    ])
+    .await;
+    let (temp, mut workspace) = workspace(&[
+        (
+            "_platforms.yaml",
+            "mine:\n  prompt: 'r1[>#]'\n  password_prompt: 'PIN:'\n  \
+             privilege_command: enable\n  privilege_prompt: 'Token:'\n"
+                .into(),
+        ),
+        (
+            "r1.yaml",
+            format!(
+                "address: 127.0.0.1\nport: {}\nprotocol: telnet\nlocal_echo: on\n\
+                 platform: mine\ncredential_profile: lab\nanswer_login: true\n",
+                device.port()
+            ),
+        ),
+    ]);
+    workspace.ensure_id().unwrap();
+    let store = MemoryStore::new();
+    let profile = CredentialProfile {
+        name: "lab".into(),
+        username: "admin".into(),
+        auth: ProfileAuth::Password {
+            password: "stored".into(),
+        },
+        enable_secret: None,
+    };
+    store.put(&workspace.credential_scope(), &profile).unwrap();
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_platform(workspace.platform("mine").unwrap())
+        .unwrap();
+    let r1 = HostId::new("r1.yaml");
+    let session = Profiles::new(&store, &workspace)
+        .with_approvals(approvals)
+        .host_session(&r1, HostWay::Telnet)
+        .unwrap();
+    let logs = LogFolder::new(temp.path().join("logs"));
+    let log = logs.host_log(&workspace, &r1).unwrap();
+    let folder = log.folder();
+    let options = OpenOptions {
+        log: Some(log),
+        ..OpenOptions::default()
+    };
+    let manager = support::manager();
+    let (id, mut events) = manager.open_host(session, SIZE, options);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+
+    let mut shown = output_ending_with(&mut events, b"PIN: ").await;
+    manager.write(id, b"4711\r".to_vec()).unwrap();
+    shown.extend(output_ending_with(&mut events, b"Token: ").await);
+    manager.write(id, b"0815\r".to_vec()).unwrap();
+    shown.extend(output_ending_with(&mut events, b"r1# ").await);
+    manager.write(id, b"show\r".to_vec()).unwrap();
+    shown.extend(output_ending_with(&mut events, b"show\r\n").await);
+    manager.close(id).unwrap();
+    while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
+
+    let shown = String::from_utf8_lossy(&shown).into_owned();
+    let mut logged = String::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        logged.push_str(&fs::read_to_string(entry.unwrap().path()).unwrap());
+    }
+    assert!(logged.contains("show"), "{logged}");
+    let received = String::from_utf8_lossy(&device.received()).into_owned();
+    for secret in ["4711", "0815"] {
+        assert!(received.contains(secret), "not sent: {received:?}");
+        assert!(!logged.contains(secret), "in the log: {logged:?}");
+        assert!(!shown.contains(secret), "on screen: {shown:?}");
     }
 }
 

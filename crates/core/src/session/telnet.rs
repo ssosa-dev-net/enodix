@@ -170,13 +170,15 @@ pub(super) async fn run(
     tokio::pin!(silence);
     let mut probes = Probes::default();
     let mut idle = AntiIdleTimer::new(target.anti_idle.as_ref());
-    let mut login = link.login_watch();
     // What is typed at a password question is never echoed here (#357).
+    // Read before the login watch takes the answers and their patterns
+    // (#456).
     let mut secret = (target.line.local_echo != LocalEcho::Off).then(|| {
         login_answer::SecretQuestion::new(
             link.login_answers.as_ref().map(|answers| &answers.patterns),
         )
     });
+    let mut login = link.login_watch();
     let reason = loop {
         // Ended once done, and at a lock of the vault (#355).
         if login.as_ref().is_some_and(|watch| !watch.watching()) || link.login_locked() {

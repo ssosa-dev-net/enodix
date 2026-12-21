@@ -1350,7 +1350,8 @@ set on a folder like the others:
   that echoes without saying so, if you see everything twice.
   With `on`, the session header says **Local echo**, and what you type while
   the device's last line asks for a password (`Password:`, a line ending in
-  `password ...:` or `passphrase:`, or the platform's password questions) is
+  `password ...:` or `passphrase:`, or, on a telnet host whose login is
+  answered from its profile, the platform's own password questions) is
   neither shown nor logged; only the line end is. Any other secret you type
   is shown and logged as typed, and so is a password the device asks for in
   other words. In `auto`, a device (or someone in the middle) that never
