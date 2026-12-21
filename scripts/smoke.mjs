@@ -12085,16 +12085,19 @@ async function filesTab({
     );
   };
   // Types the login over the tab with the keyboard: the username field
-  // has the focus, Tab goes to the password, Enter sends.
-  const typeLogin = async (host) => {
+  // has the focus, Tab goes to the password, Enter sends. Asked again, the
+  // form has the username, and the focus is on the password.
+  const typeLogin = async (host, { again = false } = {}) => {
     const form = `${tabOf(host)} [data-login-prompt]`;
-    await until("the login asked over the tab", async () =>
-      evaluate(
-        `document.activeElement === document.querySelector(${json(`${form} input[name=answer-0]`)})`,
-      ),
-    );
-    await type(USERNAME);
-    await press("Tab", "Tab", 9);
+    if (!again) {
+      await until("the login asked over the tab", async () =>
+        evaluate(
+          `document.activeElement === document.querySelector(${json(`${form} input[name=answer-0]`)})`,
+        ),
+      );
+      await type(USERNAME);
+      await press("Tab", "Tab", 9);
+    }
     await until("the password field focused", () =>
       evaluate(
         `document.activeElement === document.querySelector(${json(`${form} input[name=answer-1]`)})`,
@@ -12202,7 +12205,7 @@ async function filesTab({
     );
     await screenshot("files-not-connected");
     await clickOn(`${tabOf(typed)} [data-files-action=reconnect]`);
-    await typeLogin(typed);
+    await typeLogin(typed, { again: true });
     // Trust and remember has the focus: Enter takes it.
     await until("the key asked again, focused", () =>
       evaluate(
@@ -12490,6 +12493,79 @@ async function filesTab({
       fail("closing the Files tabs touched the terminal");
     step(
       "closing a Files tab closes its connection (the server sees it go); the terminal is unaffected",
+    );
+
+    // A login typed in the tab (#453) connects again without being typed,
+    // but goes to a changed address only once the terminal's card is
+    // answered; Stop leaves the tab as it was. Nothing answers at 127.0.0.2,
+    // so the login is still there for the way back.
+    const moveTyped = async (address) => {
+      writeFileSync(typedFile, `address: ${address}\nport: ${SSH_PORT}\n`);
+      await until(`the move to ${address} seen`, () =>
+        evaluate(
+          `document.querySelector(${json(row(typed))})?.title.includes(${json(address)}) ?? false`,
+        ),
+      );
+    };
+    const typedCheck = `${tabOf(typed)} [data-address-check]`;
+    const reconnectAsked = async () => {
+      await clickOn(`${tabOf(typed)} [data-files-action=reconnect]`);
+      await until("the address question over the Files tab", () =>
+        exists(typedCheck),
+      );
+    };
+    await contextMenu(typed);
+    await until("Files in the context menu", () =>
+      exists("[role=menu] [data-menu=files]"),
+    );
+    await clickOn("[role=menu] [data-menu=files]");
+    await typeLogin(typed);
+    await listed(typed, "/");
+    const typedTab = await evaluate(
+      `document.querySelector(${json(tabOf(typed))}).closest(".slot").dataset.tab`,
+    );
+    await terminal("cut sftp", "cut 1 sftp connections");
+    await until(
+      "the typed login's lost connection said",
+      async () => (await filesState(typed)) === "lost",
+    );
+    await clickOn(`[data-tab-bar] [data-tab="${typedTab}"]`);
+    await until("files-typed's tab shown", () =>
+      exists(`.slot[data-tab="${typedTab}"]:not([hidden])`),
+    );
+    await moveTyped("127.0.0.2");
+    await reconnectAsked();
+    const typedAsked = await evaluate(
+      `document.querySelector(${json(typedCheck)}).textContent`,
+    );
+    if (
+      !typedAsked.includes(
+        `files-typed was 127.0.0.1 port ${SSH_PORT} and is now 127.0.0.2 port ${SSH_PORT}`,
+      ) ||
+      !typedAsked.includes("The password you typed")
+    )
+      fail(`the Files tab's address question says: ${typedAsked}`);
+    await screenshot("files-address-changed");
+    await clickOn(`${typedCheck} [data-address-check=stop]`);
+    await until(
+      "the Files tab's question gone",
+      async () => !(await exists(typedCheck)),
+    );
+    if ((await filesState(typed)) !== "lost" || !(await names(typed)).length)
+      fail("Stop did not leave the Files tab as it was");
+    await reconnectAsked();
+    await clickOn(`${typedCheck} [data-address-check=go]`);
+    await until(
+      "the try at 127.0.0.2 ended",
+      async () => (await filesState(typed)) === "failed",
+    );
+    await moveTyped("127.0.0.1");
+    await reconnectAsked();
+    await clickOn(`${typedCheck} [data-address-check=go]`);
+    await listed(typed, "/");
+    await closeFilesTab(typed);
+    step(
+      "a login typed in the Files tab connects again unasked, and to a changed address only after the question (Stop leaves the tab as it was)",
     );
 
     // From a session window (#167): the Files tab opens in that window,

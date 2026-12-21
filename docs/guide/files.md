@@ -225,6 +225,13 @@ hidden files included, each with its size, time and permissions.
 - The tab stays connected while it is open. A lost connection is said with
   its reason and a Reconnect button; transfers that were waiting run once
   it is back.
+- A login you typed in the tab is used again by Reconnect while the tab is
+  open. If the host's address changed since you typed it, the tab asks
+  before it sends the password there: **Stop** sends nothing and leaves the
+  tab as it was, the file you were editing included. The tab asks for the
+  login again once a device may have refused it (also when the device then
+  let you in with another answer, such as a passcode or a new password),
+  and after the vault locked.
 
 ### A device with SCP only
 
@@ -298,9 +305,11 @@ cannot take is not used.
 
 So each file is a new login. A stored profile makes that invisible, and a
 login typed when the tab opened is kept while the tab is open and used for
-each file. What the device itself asks at each login is asked over the
-tab, as it was when the tab opened: a one-time code, or a host key that
-was trusted once and not remembered. The transfer shows as connecting
+each file. A typed login that does not get in for a transfer is not sent
+again: that transfer fails, the tab says so, Reconnect asks for the login,
+and the transfers that were waiting go on after it. What the device itself
+asks at each login is asked over the tab, as it was when the tab opened: a
+one-time code, or a host key that was trusted once and not remembered. The transfer shows as connecting
 until you answer, however long that takes. Cancel fails that transfer
 alone ("the login was cancelled", or the refused key); the next one
 connects and asks for itself. Closing the tab with a question open

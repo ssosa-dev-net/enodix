@@ -13,6 +13,14 @@
 //! transfers connects attended (#109): what its login asks comes out as the
 //! browser's `HostKey` and `Prompt` events and is answered with the same
 //! commands as the browser's own login.
+//!
+//! A login the user typed ([`FileBrowsers::open_session`]) is kept beside
+//! the browser until it is closed, so that connecting again need not ask
+//! for it (#453), by the rule of the Port forwards tab (`kept_login.rs`):
+//! it goes to another address only once the user says yes
+//! ([`FileBrowsers::again`]), and it is dropped, to be typed again, once a
+//! device may have refused it, a transfer's login included, and when the
+//! vault locks.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -46,13 +54,16 @@ use super::transfer::{
 };
 use super::verify::{ChecksumMismatch, UploadCheck, Verification};
 use super::{Files, Protocol, Scp};
-use crate::credentials::AddressChange;
+use crate::credentials::{AddressChange, Profiles};
 use crate::known_hosts::KnownHosts;
 use crate::platform::PlatformDefinition;
 use crate::session::connection::{ConnectError, FileConnection, OpeningEvent};
+use crate::session::kept_login::KeptLogin;
 use crate::session::{
-    HostKeyDecision, HostKeyQuestion, LockGate, LoginPrompt, QuestionId, Reply, SshTarget,
+    HostKeyDecision, HostKeyQuestion, HostSession, LockGate, LoginPrompt, QuestionId,
+    ReconnectRefused, Reply, SessionTarget, SshTarget,
 };
+use crate::workspace::HostMove;
 
 /// How long a closed browser's connection stays for its host's cancelled
 /// transfer to clean up (remove its partial file).
@@ -89,25 +100,36 @@ pub enum BrowserEvent {
     /// shows it. Never a secret.
     Notice { text: String },
     /// Logged in, SFTP started, the starting folder listed. `notice` says
-    /// why it is not the folder asked for, when it is not.
+    /// why it is not the folder asked for, when it is not. `kept`: the
+    /// login the user typed got in, and is kept to connect again
+    /// ([`FileBrowsers::again`]).
     Connected {
         listing: Listing,
         notice: Option<String>,
+        kept: bool,
     },
     /// Logged in, but the device offers no SFTP (to this account): the
     /// browser sends and fetches by path over SCP, connecting for each
     /// transfer, and holds no connection meanwhile. `reason` says why there
     /// is no SFTP, `hint` how to get a listing (Junos), `folder` is the
     /// folder it was asked to start in (the platform's file folder).
+    /// `kept`: as for `Connected`.
     TransferOnly {
         reason: String,
         hint: Option<String>,
         folder: Option<String>,
+        kept: bool,
     },
-    /// It could not be opened (cancelled included): why.
-    Failed { reason: String },
-    /// The connection ended: why.
-    Lost { reason: String },
+    /// It could not be opened (cancelled included): why. `kept`: the login
+    /// the user typed is kept to connect again, as nothing of it was
+    /// refused; otherwise it is dropped, as another try could lock the
+    /// account.
+    Failed { reason: String, kept: bool },
+    /// The connection ended: why. After `TransferOnly`, which holds none:
+    /// the login its transfers connect with was dropped (the vault was
+    /// locked, or the device refused it to a transfer), and they wait for
+    /// the next browser. `kept`: as for `Connected`.
+    Lost { reason: String, kept: bool },
     /// After `TransferOnly`: the question asked for a transfer's
     /// connection is no longer open, though nobody answered it (the
     /// transfer was cancelled, or its connection gave up). The tab takes it
@@ -118,6 +140,9 @@ pub enum BrowserEvent {
 /// Why a browser command failed, in the app's words.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BrowseError {
+    /// The session to browse is not an SSH one.
+    #[error("files go over SSH, and this is not an SSH connection")]
+    NotSsh,
     /// The browser is not connected (still logging in, lost, or closed).
     #[error("not connected")]
     NotConnected,
@@ -177,12 +202,25 @@ struct Slot {
     keep_times_scp: Arc<AtomicBool>,
     /// The window whose tab it serves, once named ([`FileBrowsers::set_owner`]).
     owner: Option<u64>,
+    /// The login the user typed for it, to connect again.
+    typed: KeptLogin,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// How a browser starts and sends ([`FileBrowsers::open_session`]).
+#[derive(Debug, Clone, Default)]
+pub struct BrowseSettings<'a> {
+    /// The folder it starts in, as for [`FileBrowsers::open`].
+    pub start: Option<String>,
+    /// The host's platform, for the hint after a fall back to SCP.
+    pub platform: Option<&'a PlatformDefinition>,
+    /// How its uploads are checked on the device once sent (#166).
+    pub check: UploadCheck,
 }
 
 /// The numbers of an upload that does not fit (#167).
@@ -538,11 +576,101 @@ impl FileBrowsers {
         moves: Vec<AddressChange>,
         as_of: u64,
     ) -> (BrowserId, mpsc::UnboundedReceiver<BrowserEvent>) {
+        let settings = BrowseSettings {
+            start,
+            platform,
+            check,
+        };
+        let login = Login {
+            target,
+            moves,
+            typed: KeptLogin::default(),
+            note: None,
+            as_of,
+        };
+        self.start(host, login, known_hosts, settings)
+    }
+
+    /// Opens a browser on the host of `session` (from
+    /// [`Profiles::host_session`] or [`Self::again`], worked out when
+    /// [`Self::locks`] was `as_of`), as [`Self::open_checking_as_of`] does.
+    /// A login the user typed is kept beside it to connect again. `before`:
+    /// the tab's browser until now, which this one replaces: it is closed
+    /// first, and its host's waiting transfers go on through this one.
+    pub fn open_session(
+        &self,
+        session: HostSession,
+        known_hosts: KnownHosts,
+        settings: BrowseSettings<'_>,
+        as_of: u64,
+        before: Option<BrowserId>,
+    ) -> Result<(BrowserId, mpsc::UnboundedReceiver<BrowserEvent>), BrowseError> {
+        let SessionTarget::Ssh(target) = session.target else {
+            return Err(BrowseError::NotSsh);
+        };
+        if let Some(before) = before {
+            self.close(before);
+        }
+        let host = session.origin.host().clone();
+        let login = Login {
+            target,
+            moves: session.origin.address_moves().to_vec(),
+            typed: KeptLogin::of(session.origin),
+            note: session.note,
+            as_of,
+        };
+        Ok(self.start(host.as_str(), login, known_hosts, settings))
+    }
+
+    /// The session that connects again as the browser `id` did, with the
+    /// login the user typed for it, by the rule of a terminal's reconnect
+    /// by hand ([`crate::session::Reconnection::work_out_confirmed`],
+    /// `confirmed` as there): refused with
+    /// [`ReconnectRefused::AddressToConfirm`] while the host is at another
+    /// address than the login was typed for, and the browser stays as it
+    /// is. Give it to [`Self::open_session`]. `None`: no typed login is
+    /// kept.
+    pub fn again(
+        &self,
+        id: BrowserId,
+        profiles: &Profiles<'_>,
+        confirmed: &[AddressChange],
+    ) -> Option<Result<HostSession, ReconnectRefused>> {
+        let typed = self.slots().get(&id)?.typed.clone();
+        typed.again(profiles, confirmed)
+    }
+
+    /// The hosts of `moves` in the workspace at `root` have new ids: the
+    /// browsers' typed logins are for the new ones, as sessions' are
+    /// ([`crate::session::SessionManager::move_hosts`]).
+    pub fn move_hosts(&self, root: &Path, moves: &[HostMove]) {
+        for slot in self.slots().values() {
+            slot.typed.follow(root, moves);
+        }
+    }
+
+    fn start(
+        &self,
+        host: &str,
+        login: Login,
+        known_hosts: KnownHosts,
+        settings: BrowseSettings<'_>,
+    ) -> (BrowserId, mpsc::UnboundedReceiver<BrowserEvent>) {
+        let Login {
+            target,
+            moves,
+            typed,
+            note,
+            as_of,
+        } = login;
         let id = BrowserId(self.next.fetch_add(1, Ordering::Relaxed) + 1);
         let (events_tx, events) = mpsc::unbounded_channel();
         let (commands_tx, commands) = mpsc::unbounded_channel();
         let open = Arc::new(Mutex::new(Reach::default()));
         let asking = Arc::new(AtomicBool::new(false));
+        if let Some(text) = note {
+            let _ = events_tx.send(BrowserEvent::Notice { text });
+        }
         // A card with a stored login behind it ends at a lock (#355).
         let lock_gate = target
             .holds_stored_login()
@@ -558,9 +686,10 @@ impl FileBrowsers {
                 target,
                 known_hosts,
                 moves,
-                start,
-                platform: platform.cloned(),
+                start: settings.start,
+                platform: settings.platform.cloned(),
                 asking: asking.clone(),
+                typed: typed.clone(),
             },
             events_tx,
             commands,
@@ -574,12 +703,17 @@ impl FileBrowsers {
                 task,
                 open,
                 asking,
-                check,
+                check: settings.check,
                 keep_times: Arc::new(AtomicBool::new(true)),
                 keep_times_scp: Arc::new(AtomicBool::new(false)),
                 owner: None,
+                typed: typed.clone(),
             },
         );
+        // A lock that came before it was among them.
+        if self.locks() != as_of {
+            typed.let_go();
+        }
         (id, events)
     }
 
@@ -635,7 +769,7 @@ impl FileBrowsers {
         let closing: Vec<(BrowserId, Slot)> = {
             let mut all = self.slots();
             mine.iter()
-                .filter_map(|id| all.remove(id).map(|slot| (*id, slot)))
+                .filter_map(|id| take(&mut all, *id).map(|slot| (*id, slot)))
                 .collect()
         };
         // Released with the slots unlocked: the host's link goes to a
@@ -742,7 +876,7 @@ impl FileBrowsers {
     /// connection holds it until it ends (#348). The host's waiting ones go
     /// on over another browser open on the host, else wait for the next.
     pub fn close(&self, id: BrowserId) {
-        let slot = self.slots().remove(&id);
+        let slot = take(&mut self.slots(), id);
         if let Some(slot) = &slot {
             self.release(id, slot);
         }
@@ -822,7 +956,7 @@ impl FileBrowsers {
                 .filter(|(_, slot)| slot.host == host)
                 .map(|(id, _)| *id)
                 .collect();
-            ids.iter().filter_map(|id| all.remove(id)).collect()
+            ids.iter().filter_map(|id| take(&mut all, *id)).collect()
         };
         self.transfers.close(host);
         self.hosts().remove(host);
@@ -832,7 +966,8 @@ impl FileBrowsers {
     /// Drops the logins kept for later connections (#96: the vault was
     /// locked): an SCP-only browser's transfers are refused from now on
     /// ([`super::VAULT_LOCKED_LOGIN`]) and its tab is told it lost its
-    /// login; a browser connected over SFTP stays connected.
+    /// login; a browser connected over SFTP stays connected. The logins the
+    /// user typed go too: connecting again asks for them.
     pub fn forget_logins(&self) {
         // First: a browser that keeps its link after this sees it.
         let locks = self.locks.fetch_add(1, Ordering::SeqCst) + 1;
@@ -841,6 +976,7 @@ impl FileBrowsers {
             .slots()
             .values()
             .filter_map(|slot| {
+                slot.typed.let_go();
                 slot.open
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -858,7 +994,11 @@ impl FileBrowsers {
     /// showed them is gone).
     pub fn close_all(&self) {
         self.owned().clear();
-        let slots: Vec<Slot> = self.slots().drain().map(|(_, slot)| slot).collect();
+        let slots: Vec<Slot> = {
+            let mut all = self.slots();
+            let ids: Vec<BrowserId> = all.keys().copied().collect();
+            ids.iter().filter_map(|id| take(&mut all, *id)).collect()
+        };
         let hosts: Vec<String> = self.hosts().drain().collect();
         for host in &hosts {
             self.transfers.close(host);
@@ -1311,6 +1451,27 @@ impl FileBrowsers {
     }
 }
 
+/// Takes the browser `id` off `slots`, to close it. The login kept to
+/// connect again goes now, however long its connection stays for a cancelled
+/// transfer to clean up.
+fn take(slots: &mut HashMap<BrowserId, Slot>, id: BrowserId) -> Option<Slot> {
+    let slot = slots.remove(&id)?;
+    slot.typed.let_go();
+    Some(slot)
+}
+
+/// What a browser logs in with.
+struct Login {
+    target: SshTarget,
+    /// What a host-key question says about where its hosts were (#93).
+    moves: Vec<AddressChange>,
+    typed: KeptLogin,
+    /// What the user is told about the login first.
+    note: Option<String>,
+    /// [`FileBrowsers::locks`] when it was worked out.
+    as_of: u64,
+}
+
 /// What a browser's task is given.
 struct Run {
     /// The browser's id: what its notice is kept under.
@@ -1328,7 +1489,13 @@ struct Run {
     as_of: u64,
     /// Ends its login's waits for the user at a lock (#355).
     lock_gate: Option<LockGate>,
+    typed: KeptLogin,
 }
+
+/// Why the transfers of a browser without SFTP connect no more once a
+/// device refused the login typed for them (#453).
+const REFUSED_LOGIN: &str =
+    "the login typed for this tab did not get in for a transfer: type it again";
 
 /// Why a browser that was logging in when the vault was locked (#96) did
 /// not go on: the login it made had been read from the vault.
@@ -1357,10 +1524,16 @@ async fn run(
         locks,
         as_of,
         lock_gate,
+        typed,
     } = run;
     let locked = || locks.load(Ordering::SeqCst) != as_of;
     let send = |event| {
         let _ = events.send(event);
+    };
+    // The login did not get in: nothing of it was sent, or it goes.
+    let failed = |reason: String, unsent: bool| BrowserEvent::Failed {
+        reason,
+        kept: typed.after_failure(unsent),
     };
     // The tab is told, once, when the device takes fewer transfers at once
     // than asked (#167).
@@ -1377,12 +1550,13 @@ async fn run(
                 Some(OpeningEvent::Notice(text)) => send(BrowserEvent::Notice { text }),
                 Some(OpeningEvent::Opened(connection)) => break connection,
                 Some(OpeningEvent::Failed(error)) => {
-                    return send(BrowserEvent::Failed { reason: error.to_string() });
+                    return send(failed(error.to_string(), error.allows_auto_reconnect()));
                 }
                 None => {
-                    return send(BrowserEvent::Failed {
-                        reason: "the connection ended while it was being opened".into(),
-                    });
+                    return send(failed(
+                        "the connection ended while it was being opened".into(),
+                        false,
+                    ));
                 }
             },
             command = commands.recv() => match command {
@@ -1390,7 +1564,7 @@ async fn run(
                 Some(Command::Decide(decision)) => opening.decide(decision),
                 Some(Command::Cancel) | None => {
                     drop(opening);
-                    return send(BrowserEvent::Failed { reason: "the login was cancelled".into() });
+                    return send(failed("the login was cancelled".into(), false));
                 }
             },
         }
@@ -1398,13 +1572,23 @@ async fn run(
     drop(opening);
     if locked() {
         connection.close().await;
-        return send(BrowserEvent::Failed {
-            reason: VAULT_LOCKED_WHILE_LOGGING_IN.into(),
-        });
+        return send(failed(VAULT_LOCKED_WHILE_LOGGING_IN.into(), false));
     }
+    // In, but maybe not by the password typed.
+    let refused_typed = typed.is_kept() && !typed.after_login(&connection);
     let (connection, sftp) = match connection.start_files(platform.as_ref()).await {
-        Ok(Files::Sftp { connection, sftp }) => (connection, sftp),
+        Ok(Files::Sftp {
+            mut connection,
+            sftp,
+        }) => {
+            // It connects no more: only the login kept above may.
+            connection.forget_login();
+            (connection, sftp)
+        }
         Ok(Files::Scp(scp)) => {
+            if refused_typed {
+                scp.ask_password();
+            }
             let reason = StartError::NoSftp(scp.no_sftp()).to_string();
             let hint = scp.hint().map(str::to_owned);
             // A lock since the login began: the new `Scp` starts forgotten,
@@ -1418,6 +1602,8 @@ async fn run(
                 events: events.clone(),
                 commands: tokio::sync::Mutex::new(commands),
                 asking,
+                typed: typed.clone(),
+                refused: AtomicBool::new(false),
             });
             open.lock().unwrap_or_else(|e| e.into_inner()).link = Some(link.clone());
             transfers.connect(&host, link.clone());
@@ -1425,10 +1611,12 @@ async fn run(
                 reason,
                 hint,
                 folder: start,
+                kept: typed.is_kept(),
             });
             if locked_before {
                 send(BrowserEvent::Lost {
                     reason: super::VAULT_LOCKED_LOGIN.into(),
+                    kept: false,
                 });
             } else if locked() {
                 // A lock while the link was being kept: it may have missed
@@ -1437,11 +1625,8 @@ async fn run(
             }
             return;
         }
-        Err(error) => {
-            return send(BrowserEvent::Failed {
-                reason: error.to_string(),
-            })
-        }
+        // The login got in: what failed after it is not its fault.
+        Err(error) => return send(failed(error.to_string(), true)),
     };
     let mut notice = None;
     let first = match &start {
@@ -1458,11 +1643,8 @@ async fn run(
     };
     let listing = match first {
         Ok(listing) => listing,
-        Err(error) => {
-            return send(BrowserEvent::Failed {
-                reason: error.to_string(),
-            })
-        }
+        // The login got in: what failed after it is not its fault.
+        Err(error) => return send(failed(error.to_string(), true)),
     };
     let connection = Arc::new(connection);
     // The link holds the connection too (#348): transfers running over it,
@@ -1475,12 +1657,17 @@ async fn run(
     };
     // The host's waiting transfers (from before a loss) go on through it.
     transfers.connect(&host, link);
-    send(BrowserEvent::Connected { listing, notice });
+    send(BrowserEvent::Connected {
+        listing,
+        notice,
+        kept: typed.is_kept(),
+    });
     let lost = browser.connection.lost().await;
     *open.lock().unwrap_or_else(|e| e.into_inner()) = Reach::default();
     drop(browser);
     send(BrowserEvent::Lost {
         reason: lost.to_string(),
+        kept: typed.is_kept(),
     });
 }
 
@@ -1491,12 +1678,23 @@ async fn run(
 /// only what the device itself asks is asked. Transfers run several at a
 /// time per host: a question is asked by one connection at a time (each
 /// waits for the commands), and the others go on.
+///
+/// A login the user typed is sent by a transfer only while no device
+/// refused it (#453). Refused outright, it is dropped and the tab is told
+/// ([`BrowserEvent::Lost`]): the transfers waiting go on through the next
+/// browser, whose login is typed again. Refused while another answer may
+/// still get in, its password alone is dropped, and each transfer asks for
+/// it from then on.
 struct Asking {
     scp: Scp,
     events: mpsc::UnboundedSender<BrowserEvent>,
     commands: tokio::sync::Mutex<mpsc::UnboundedReceiver<Command>>,
     /// Whether a question is open (the slot's, for `close`).
     asking: Arc<AtomicBool>,
+    /// The browser's typed login.
+    typed: KeptLogin,
+    /// It was dropped because a device refused it to a transfer.
+    refused: AtomicBool,
 }
 
 impl Connect for Asking {
@@ -1511,6 +1709,7 @@ impl Connect for Asking {
         self.scp.forget_login();
         let _ = self.events.send(BrowserEvent::Lost {
             reason: super::VAULT_LOCKED_LOGIN.into(),
+            kept: false,
         });
     }
 
@@ -1547,16 +1746,51 @@ impl Drop for Open<'_> {
 }
 
 impl Asking {
-    async fn attended(&self) -> Result<FileConnection, ConnectFailure> {
-        let failed = |error: ConnectError| ConnectFailure::Failed(error.to_string());
+    /// Why no transfer connects with the login any more, once it was
+    /// dropped.
+    fn dropped(&self) -> Option<ConnectFailure> {
+        if self.refused.load(Ordering::SeqCst) {
+            // Not failed: it waits for the login to be typed again.
+            return Some(ConnectFailure::NoLogin(REFUSED_LOGIN.into()));
+        }
         // Declined, not failed: the link stays, so every transfer waiting
         // is refused at once rather than left waiting for a new one.
-        if self.scp.login_forgotten() {
-            return Err(ConnectFailure::Declined(
-                ConnectError::VaultLocked.to_string(),
-            ));
+        self.scp
+            .login_forgotten()
+            .then(|| ConnectFailure::Declined(ConnectError::VaultLocked.to_string()))
+    }
+
+    /// The device does not take the typed password, though the login goes
+    /// on: it is not sent again.
+    fn password_refused(&self) {
+        if self.typed.is_kept() {
+            self.typed.let_go();
+            self.scp.ask_password();
+        }
+    }
+
+    /// The device refused the typed login, saying `reason`: no other
+    /// transfer sends it, and the tab asks for it again.
+    fn login_refused(&self, reason: &str) {
+        self.typed.let_go();
+        self.refused.store(true, Ordering::SeqCst);
+        self.scp.forget_login();
+        let _ = self.events.send(BrowserEvent::Lost {
+            reason: format!("{REFUSED_LOGIN} ({reason})"),
+            kept: false,
+        });
+    }
+
+    async fn attended(&self) -> Result<FileConnection, ConnectFailure> {
+        let failed = |error: ConnectError| ConnectFailure::Failed(error.to_string());
+        if let Some(dropped) = self.dropped() {
+            return Err(dropped);
         }
         let mut commands = self.commands.lock().await;
+        // Dropped while another transfer was logging in with it.
+        if let Some(dropped) = self.dropped() {
+            return Err(dropped);
+        }
         // What was sent while nothing was asked answers nothing now.
         loop {
             match commands.try_recv() {
@@ -1595,15 +1829,27 @@ impl Asking {
                         open.ask(BrowserEvent::HostKey { question });
                     }
                     Some(OpeningEvent::Prompt(prompt)) => {
+                        // Now, whatever becomes of the question.
+                        if opening.password_refused() {
+                            self.password_refused();
+                        }
                         waiting = Some(prompt.id);
                         open.ask(BrowserEvent::Prompt { prompt });
                     }
                     Some(OpeningEvent::Notice(text)) => {
                         let _ = self.events.send(BrowserEvent::Notice { text });
                     }
-                    Some(OpeningEvent::Opened(connection)) => return Ok(connection),
+                    Some(OpeningEvent::Opened(connection)) => {
+                        if !connection.password_stands() {
+                            self.password_refused();
+                        }
+                        return Ok(connection);
+                    }
                     Some(OpeningEvent::Failed(error)) => {
                         let reason = error.to_string();
+                        if !declined && !error.allows_auto_reconnect() && self.typed.is_kept() {
+                            self.login_refused(&reason);
+                        }
                         let no_more = matches!(error, crate::session::OpenError::ClosedBeforeLogin);
                         return Err(if declined {
                             ConnectFailure::Declined(reason)

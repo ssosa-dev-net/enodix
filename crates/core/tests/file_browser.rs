@@ -139,7 +139,9 @@ async fn it_starts_in_the_folder_given_and_falls_back_to_the_login_folder_with_a
         None,
     );
     match next(&mut events).await {
-        BrowserEvent::Connected { listing, notice } => {
+        BrowserEvent::Connected {
+            listing, notice, ..
+        } => {
             assert_eq!(listing.folder, "/");
             let notice = notice.expect("a notice");
             assert!(notice.contains("/nowhere"), "{notice}");
@@ -260,7 +262,7 @@ async fn an_unknown_host_key_is_asked_and_cancelling_it_says_why() {
     ));
     browsers.decide_host_key(id, HostKeyDecision::Cancel);
     match next(&mut events).await {
-        BrowserEvent::Failed { reason } => assert!(reason.contains("host key"), "{reason}"),
+        BrowserEvent::Failed { reason, .. } => assert!(reason.contains("host key"), "{reason}"),
         other => panic!("expected a failure, got {other:?}"),
     }
 
@@ -304,7 +306,7 @@ async fn a_login_question_is_asked_and_answered_or_cancelled() {
     ));
     browsers.cancel(id);
     match next(&mut events).await {
-        BrowserEvent::Failed { reason } => assert!(reason.contains("cancelled"), "{reason}"),
+        BrowserEvent::Failed { reason, .. } => assert!(reason.contains("cancelled"), "{reason}"),
         other => panic!("expected a failure, got {other:?}"),
     }
     assert_eq!(server.logins(), 1, "only the answered login got in");
@@ -315,7 +317,7 @@ async fn a_cut_connection_is_reported_with_its_reason_and_a_new_one_lists_again(
     let mut opened = Opened::start(&["a.txt"], None).await;
     opened.server.cut_connections().await;
     match next(&mut opened.events).await {
-        BrowserEvent::Lost { reason } => {
+        BrowserEvent::Lost { reason, .. } => {
             assert!(reason.contains("closed the connection"), "{reason}")
         }
         other => panic!("expected the loss, got {other:?}"),
@@ -403,7 +405,7 @@ async fn the_test_shell_counts_and_cuts_sftp_connections_leaving_itself_up() {
     manager.write(session, b"cut sftp\r".to_vec()).unwrap();
     output_ending_with(&mut shell, PROMPT).await;
     match next(&mut opened.events).await {
-        BrowserEvent::Lost { reason } => assert!(reason.contains("going down"), "{reason}"),
+        BrowserEvent::Lost { reason, .. } => assert!(reason.contains("going down"), "{reason}"),
         other => panic!("expected the loss, got {other:?}"),
     }
     manager.write(session, b"show sftp\r".to_vec()).unwrap();

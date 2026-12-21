@@ -4,6 +4,7 @@
 //! login flow, legacy crypto, connect timeouts, keepalives) and stops before
 //! the shell.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
@@ -93,6 +94,7 @@ pub struct Opening {
     answers: Option<mpsc::UnboundedSender<Reply<Vec<String>>>>,
     decisions: mpsc::UnboundedSender<Reply<HostKeyDecision>>,
     task: tokio::task::JoinHandle<()>,
+    password_refused: Arc<AtomicBool>,
 }
 
 /// Why a file connection opened unattended
@@ -177,7 +179,9 @@ impl FileConnection {
             ..UserWait::default()
         };
         let ids = QuestionIds;
+        let password_refused = Arc::new(AtomicBool::new(false));
         let mut prompter = Prompter {
+            password_refused: password_refused.clone(),
             events: asked_tx.clone(),
             answers,
             jump_host: None,
@@ -245,6 +249,7 @@ impl FileConnection {
             answers: Some(answers_tx),
             decisions: decisions_tx,
             task,
+            password_refused,
         }
     }
 
@@ -326,7 +331,7 @@ impl FileConnection {
     }
 
     /// Drops the login it was opened with, wiped: it connects no more.
-    pub(super) fn forget_login(&mut self) {
+    pub(crate) fn forget_login(&mut self) {
         self.target.wipe();
     }
 
@@ -401,6 +406,14 @@ impl Opening {
     /// or [`OpeningEvent::Failed`]); `None` after that.
     pub async fn next(&mut self) -> Option<OpeningEvent> {
         self.events.recv().await
+    }
+
+    /// Whether the device has refused the login's own password by now,
+    /// though the login goes on: a question it asks after that is for
+    /// another answer ([`FileConnection::password_stands`], before the
+    /// outcome).
+    pub(crate) fn password_refused(&self) -> bool {
+        self.password_refused.load(Ordering::SeqCst)
     }
 
     /// Answers the waiting [`OpeningEvent::Prompt`]'s questions, in their

@@ -1512,6 +1512,9 @@ async fn authenticate(
     if (partial_success || ask_after_refusal)
         && remaining.contains(&MethodKind::KeyboardInteractive)
     {
+        if password_tried && !partial_success {
+            prompter.refused_password();
+        }
         // An accepted password is not offered again: a password question
         // after it is a second factor's, for the user.
         let password_for_prompt = password_for_prompt.filter(|_| !partial_success);
@@ -1757,6 +1760,7 @@ async fn keyboard_interactive(
                 let texts = prompts.iter().map(|prompt| prompt.prompt.as_str());
                 if said.into_iter().chain(texts).any(names_a_password) {
                     own = OwnPassword::NotAgain;
+                    prompter.refused_password();
                 }
                 let prompt = LoginPrompt {
                     id: QuestionId::default(),

@@ -15,11 +15,7 @@
   import LoginQuestions from "./LoginQuestions.svelte";
   import RemoteForwardCheck from "./RemoteForwardCheck.svelte";
   import VaultUnlockCard from "./VaultUnlockCard.svelte";
-  import {
-    acceptLoginAddress,
-    type AddressChange,
-    type AddressChanges,
-  } from "./credentials";
+  import type { AddressChange, AddressChanges } from "./credentials";
   import {
     answerHostForwards,
     cancelHostForwards,
@@ -44,6 +40,7 @@
     type RemoteForwardQuestion,
   } from "./session";
   import {
+    acceptForTab,
     loginForm,
     loginToType,
     typedLogin,
@@ -112,7 +109,9 @@
     void start();
     // The core drops the login typed here at a lock.
     void onVaultChanged((status) => {
-      if (status === "locked") kept = false;
+      if (status !== "locked") return;
+      kept = false;
+      moved = null;
     }).then((unlisten) => {
       if (destroyed) unlisten();
       else unlistenVault = unlisten;
@@ -203,10 +202,7 @@
     const mine = generation;
     moved = null;
     try {
-      // The typed login's own is only for now; a jump host's stored one is
-      // kept, as from a terminal.
-      if (asked.changes.some((change) => change.profile))
-        await acceptLoginAddress(asked);
+      await acceptForTab(asked);
       if (mine === generation) void open(null, asked.changes);
     } catch (reason) {
       if (mine === generation)

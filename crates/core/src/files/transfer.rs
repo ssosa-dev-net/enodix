@@ -518,6 +518,11 @@ pub enum TransferError {
     /// another to end when others run, and fails with this when none does.
     #[error("the device took no more sessions: {0}")]
     SessionRefused(String),
+    /// The login was let go before the transfer sent anything (#453): it
+    /// waits for the host's next link, and never ends with this while its
+    /// host is open.
+    #[error("could not connect for the transfer: {0}")]
+    NoLogin(String),
     /// The user said no to a question while the transfer connected (the
     /// login cancelled, the host key refused): why. Only this transfer
     /// fails; the host's next one connects and asks for itself.
@@ -555,7 +560,7 @@ impl TransferError {
     fn connection_gone(&self) -> bool {
         matches!(
             self,
-            Self::Lost(_) | Self::Connect(_) | Self::SessionRefused(_)
+            Self::Lost(_) | Self::Connect(_) | Self::SessionRefused(_) | Self::NoLogin(_)
         )
     }
 }
@@ -617,6 +622,11 @@ pub enum ConnectFailure {
     /// never this.
     #[error("{0}")]
     Refused(String),
+    /// The login it connects with was let go before this transfer sent
+    /// anything (#453: the device refused it to the transfer before): it
+    /// goes back to the queue, and waits with the others for a new link.
+    #[error("{0}")]
+    NoLogin(String),
 }
 
 impl From<String> for ConnectFailure {
@@ -1649,6 +1659,36 @@ impl Transfers {
                     if gone && !(refused && others > 0) && entry.generation == generation {
                         entry.link = None;
                     }
+                }
+                let no_login = matches!(
+                    &outcome,
+                    Outcome::Failed {
+                        error: TransferError::NoLogin(_),
+                        ..
+                    }
+                );
+                if no_login && !closed {
+                    if let Some(entry) = state.hosts.get_mut(&host) {
+                        queued.status.send_replace(Status::Waiting);
+                        // Where it was: those put back with it keep their order.
+                        let at = entry
+                            .waiting
+                            .iter()
+                            .position(|other| other.id > queued.id)
+                            .unwrap_or(entry.waiting.len());
+                        entry.waiting.insert(
+                            at,
+                            Queued {
+                                id: queued.id,
+                                transfer: queued.transfer,
+                                status: queued.status,
+                            },
+                        );
+                    }
+                    drop(state);
+                    guard.armed = false;
+                    engine.pump(&host);
+                    return;
                 }
                 // The device took no extra channel or connection while
                 // others ran: it takes as many as run now, and this one
@@ -3336,6 +3376,7 @@ async fn scp_connection(
             ConnectFailure::Failed(reason) => TransferError::Connect(reason),
             ConnectFailure::Declined(reason) => TransferError::Declined(reason),
             ConnectFailure::Refused(reason) => TransferError::SessionRefused(reason),
+            ConnectFailure::NoLogin(reason) => TransferError::NoLogin(reason),
         })),
     }
 }
