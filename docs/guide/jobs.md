@@ -484,10 +484,18 @@ uses the definition's file folder, so it needs the same approval; a
 destination you type does not.
 
 The approval is kept in the app's data folder, never in the workspace, and
-covers the definition exactly as you read it: change any command, pattern or
-name in it and it asks again. The same definition in another workspace needs
-no second approval. Built-in definitions need none. Preferences lists what
+covers the definition exactly as you read it: when any command, pattern or
+name in it is changed in the workspace, it asks again. The same definition
+in another workspace needs no second approval. Built-in definitions need none. Preferences lists what
 you approved and [takes it back](sessions.md#taking-an-approval-back).
+
+Saving in the **Platform definitions** tab approves the definition as you
+saved it, on this computer only, when you had read all of it: when it is a
+new one, or when the version it replaces is the built-in one or was already
+approved here. An edit to a definition someone else wrote, and that you have
+not approved, is saved but not approved, so the next pre-flight shows the
+whole definition and asks. The tab says which it was after each save.
+Everyone else who uses the workspace is still asked.
 
 ## Python scripts as jobs
 

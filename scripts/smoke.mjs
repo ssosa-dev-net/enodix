@@ -22667,6 +22667,16 @@ async function editInventory({
     "the new definition listed",
     async () => (await platformSource("mikrotik")) === "workspace",
   );
+  // A save says whether it approved the definition on this computer
+  // (#212): a new one is.
+  const platformSaved = () =>
+    evaluate(
+      `document.querySelector("${platformsDialog} [data-platform-saved]")?.getAttribute("data-platform-saved") ?? null`,
+    );
+  await until(
+    "the new definition approved with its save",
+    async () => (await platformSaved()) === "approved",
+  );
   if (
     (await evaluate(
       `document.querySelector(${JSON.stringify(`${platformRow("mikrotik")} [data-platform-file-folder]`)})?.textContent ?? null`,
@@ -22790,6 +22800,33 @@ async function editInventory({
       fail(`the platform field does not offer ${name}: ${offered.join(", ")}`);
     }
   }
+
+  // Written by someone else (#212): an edit to it here saves, approves
+  // nothing and says so.
+  writeFileSync(
+    file(platformsFile),
+    "mikrotik:\n  prompt: 'theirs>'\n  other_names: routeros\n",
+  );
+  await openPlatforms("palette");
+  await until("the definition someone else wrote", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(platformRow("mikrotik"))})?.textContent.includes("theirs>") ?? false`,
+    ),
+  );
+  await clickOn(`${platformRow("mikrotik")} [data-platform-action=edit]`);
+  await until("the mikrotik form", formOpen);
+  await fillForm({ "platform-show-config": "/export terse" }, platformForm);
+  await until(
+    "the edit saved and not approved",
+    async () => (await platformSaved()) === "notApproved",
+  );
+  if (!contents(platformsFile)?.includes("show_config: /export terse"))
+    fail("the edit to someone else's definition was not saved");
+  await screenshot("platform-saved-not-approved");
+  await closePlatforms();
+  step(
+    "a definition saved in the platform editor is approved on this computer when it is new, and not when someone else wrote what it replaces",
+  );
 
   // Edited outside the app: a broken prompt is shown and not used.
   writeFileSync(

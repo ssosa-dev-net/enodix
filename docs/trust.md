@@ -1512,6 +1512,23 @@ folder, or the digest of what you read) and when you gave it. Approvals
 given before the app recorded dates say "date not recorded"; so does one
 whose date an older version of the app dropped when it rewrote the file.
 
+One approval is given without a question of its own: **saving a platform
+definition in the app** (#212). It approves the definition exactly as saved,
+on this computer only, when it is new, or when the version it replaces was
+already approved here or is the built-in one: then every value in it was
+approved before or came from the form you saved. The version replaced is the
+one in the file at the moment of the save, not the one the app had loaded. If
+that one was never approved here, or cannot be read, the save stands, nothing
+is approved, and the next job's pre-flight shows the whole definition and
+asks. A definition someone else writes just before or after your save is
+never approved by it, as the approval goes by the digest of what you saved.
+The tab says after each save whether it approved.
+
+One case it does not catch: you open an unapproved definition in the form,
+someone puts the file back to a version you had approved, and then you save.
+That save approves what the form held: all of it was on your screen, but a
+form field, unlike pre-flight, does not write invisible characters out.
+
 - **Taking one back** removes exactly the approval you were shown. If it is
   no longer in the file as shown, nothing is removed and the list is read
   again. **Take all back** asks first, covers all three files, and names any
@@ -1645,8 +1662,10 @@ taken as its first and use the logins without asking.
   it is the path the form offers you). These approvals are kept in the
   app's data folder (`approvals.json`), never in the workspace; a
   definition's covers it exactly as you read it, by a digest of every
-  command, pattern and name, so a changed definition asks again. A
-  command or file folder holding a character that shows as nothing or
+  command, pattern and name, so a changed definition asks again.
+  [Saving in the platform editor](#the-approvals-you-gave) can approve what
+  you saved. A command or file folder holding a character that shows as
+  nothing or
   turns the text around is refused, and what is shown for approval
   writes such characters out. [Preferences lists every approval](#the-approvals-you-gave)
   and takes them back. A log folder

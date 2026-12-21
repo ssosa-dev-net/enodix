@@ -337,6 +337,29 @@ pub(super) fn clean(definition: &PlatformDefinition) -> Result<PlatformDefinitio
     Ok(clean)
 }
 
+/// What [`write`] over `previous` with a definition called `name` takes the
+/// place of in `document`: every entry of either name, each as a workspace
+/// holding only it would list it, `None` for one that cannot be read as a
+/// definition.
+pub(super) fn replaced(
+    document: &Mapping,
+    previous: &str,
+    name: &str,
+) -> Vec<Option<ListedPlatform>> {
+    document
+        .iter()
+        .filter(|(key, _)| same_key(key, previous) || same_key(key, name))
+        .map(|(key, values)| {
+            let mut alone = Mapping::new();
+            alone.insert(key.clone(), values.clone());
+            load(&alone)
+                .0
+                .into_iter()
+                .find(|listed| listed.source != PlatformSource::BuiltIn)
+        })
+        .collect()
+}
+
 /// Writes `definition` into the platforms file's `document`: in place of
 /// the entry called `previous` (or `definition`'s own name), else after the
 /// others. A built-in definition gets only what differs from the built-in

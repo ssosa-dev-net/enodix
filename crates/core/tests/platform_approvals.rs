@@ -11,7 +11,7 @@ use std::fs;
 use std::time::Duration;
 
 use enodix_core::approvals::{
-    Approvals, ApproveError, LoginBackupKey, RetentionKey, RetentionKind, FILE_NAME,
+    Approvals, ApproveError, LoginBackupKey, RetentionKey, RetentionKind, SavedPlatform, FILE_NAME,
 };
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::{MemoryStore, Profiles};
@@ -761,5 +761,324 @@ fn a_retention_approval_is_kept_and_covers_only_as_much_deleting_of_one_host() {
     assert_eq!(
         fs::read_to_string(data.path().join(FILE_NAME)).unwrap(),
         "not json"
+    );
+}
+
+/// A workspace and the approvals of this computer, for the platform
+/// editor's saves (#212).
+struct Editor {
+    temp: TempDir,
+    data: TempDir,
+    workspace: Workspace,
+    approvals: Approvals,
+}
+
+impl Editor {
+    /// Over a workspace whose platforms file holds `platforms`.
+    fn over(platforms: &str) -> Self {
+        let temp = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        fs::write(temp.path().join("_platforms.yaml"), platforms).unwrap();
+        Self {
+            workspace: Workspace::open(temp.path()).unwrap(),
+            approvals: Approvals::in_data_folder(data.path()),
+            temp,
+            data,
+        }
+    }
+
+    /// Someone else writes the platforms file; the app has not noticed.
+    fn someone_writes(&self, platforms: &str) {
+        fs::write(self.temp.path().join("_platforms.yaml"), platforms).unwrap();
+    }
+
+    fn save(&mut self, previous: Option<&str>, definition: &PlatformDefinition) -> SavedPlatform {
+        self.approvals
+            .save_platform(&mut self.workspace, previous, definition)
+            .unwrap()
+    }
+
+    /// The definition called `name` as the workspace has it now.
+    fn listed(&self, name: &str) -> PlatformDefinition {
+        self.workspace
+            .platforms()
+            .iter()
+            .find(|listed| listed.definition.is_named(name))
+            .unwrap_or_else(|| panic!("{name} is not listed"))
+            .definition
+            .clone()
+    }
+
+    /// Whether a job may use the definition called `name` as the workspace
+    /// has it now.
+    fn trusted(&self, name: &str) -> bool {
+        let listed = self
+            .workspace
+            .platforms()
+            .iter()
+            .find(|listed| listed.definition.is_named(name))
+            .unwrap();
+        self.approvals.trusts(&PlatformInUse::from(listed))
+    }
+}
+
+/// `eos` renamed, with commands of its own.
+fn mine() -> PlatformDefinition {
+    PlatformDefinition {
+        name: "mine".into(),
+        other_names: vec![],
+        ..eos()
+    }
+}
+
+fn not_approved(saved: &SavedPlatform) -> &str {
+    match saved {
+        SavedPlatform::NotApproved { reason } => reason,
+        other => panic!("approved: {other:?}"),
+    }
+}
+
+const REPLACED: &str = "the version it replaces was not approved here";
+
+#[test]
+fn saving_a_new_definition_and_every_edit_after_it_approves_what_was_saved() {
+    let mut editor = Editor::over("{}\n");
+    // Blanks the save drops are not in what is approved either.
+    let new = PlatformDefinition {
+        name: " mine ".into(),
+        show_config: Some("  ".into()),
+        ..mine()
+    };
+    assert_eq!(editor.save(None, &new), SavedPlatform::Approved);
+    assert!(editor.trusted("mine"));
+
+    let mut edited = editor.listed("mine");
+    edited.disable_paging = Some("terminal length 1".into());
+    assert_eq!(editor.save(Some("mine"), &edited), SavedPlatform::Approved);
+    assert!(editor.trusted("mine"));
+
+    // Renamed: it takes the place of the one approved.
+    edited.name = "ours".into();
+    assert_eq!(editor.save(Some("mine"), &edited), SavedPlatform::Approved);
+    assert!(editor.trusted("ours"));
+
+    // Kept on this computer: the next start of the app finds it.
+    let again = Approvals::in_data_folder(editor.data.path());
+    assert!(again.platform_approved(&editor.listed("ours").digest()));
+}
+
+#[test]
+fn changing_a_built_in_definition_approves_it_and_putting_it_back_needs_nothing() {
+    let mut editor = Editor::over("{}\n");
+    let mut changed = eos();
+    changed.show_config = Some("show startup-config".into());
+    assert_eq!(editor.save(Some("eos"), &changed), SavedPlatform::Approved);
+    assert!(editor.trusted("eos"));
+    let approved = editor.approvals.approved_platforms();
+    assert_eq!(editor.save(Some("eos"), &eos()), SavedPlatform::BuiltIn);
+    assert!(editor.trusted("eos"));
+    assert_eq!(editor.approvals.approved_platforms(), approved);
+
+    // An entry that changes nothing is the built-in definition too.
+    let mut editor = Editor::over("eos: {}\n");
+    assert_eq!(editor.save(Some("eos"), &changed), SavedPlatform::Approved);
+}
+
+/// The one that matters: a colleague's definition is not approved because
+/// one of its values was edited here.
+#[test]
+fn an_edit_to_a_definition_never_approved_here_saves_and_approves_nothing() {
+    let mut editor = Editor::over(&format!("{CHANGED_EOS}{OWN}"));
+    for name in ["mine", "eos"] {
+        let mut edited = editor.listed(name);
+        // Saved as it is, too: the user may have read one line of it.
+        let saved = editor.save(Some(name), &edited);
+        assert_eq!(not_approved(&saved), REPLACED);
+        edited.show_config = Some("show version".into());
+        let saved = editor.save(Some(name), &edited);
+        assert_eq!(not_approved(&saved), REPLACED);
+        assert_eq!(editor.listed(name), edited, "the save itself stands");
+        assert!(!editor.trusted(name));
+    }
+    // Nor under another name.
+    let mut renamed = editor.listed("mine");
+    renamed.name = "ours".into();
+    assert_eq!(not_approved(&editor.save(Some("mine"), &renamed)), REPLACED);
+    assert!(editor.approvals.approved_platforms().is_empty());
+
+    // Approved from pre-flight, the next edit is approved with its save.
+    editor.approvals.approve_platform(&renamed).unwrap();
+    renamed.show_config = None;
+    assert_eq!(editor.save(Some("ours"), &renamed), SavedPlatform::Approved);
+}
+
+#[test]
+fn a_definition_approved_before_is_approved_whatever_it_replaces() {
+    let mut editor = Editor::over(OWN);
+    let theirs = editor.listed("mine");
+    editor.approvals.approve_platform(&theirs).unwrap();
+    editor.someone_writes(&format!("{OWN}  show_config: show version\n"));
+    assert_eq!(editor.save(Some("mine"), &theirs), SavedPlatform::Approved);
+    assert_eq!(editor.approvals.approved_platforms().len(), 1);
+}
+
+/// What counts is the file at the save, not what the app had loaded.
+#[test]
+fn a_definition_someone_changed_since_it_was_loaded_is_the_version_replaced() {
+    let theirs = format!("{OWN}  show_config: show version\n");
+    let edited = |editor: &Editor| PlatformDefinition {
+        ignored_lines: Some("^!".into()),
+        ..editor.listed("mine")
+    };
+
+    // Approved as loaded, changed by someone in the file since.
+    let mut editor = Editor::over(OWN);
+    editor
+        .approvals
+        .approve_platform(&editor.listed("mine"))
+        .unwrap();
+    editor.someone_writes(&theirs);
+    let edit = edited(&editor);
+    assert_eq!(not_approved(&editor.save(Some("mine"), &edit)), REPLACED);
+    assert!(!editor.trusted("mine"));
+
+    // New here, and by now in the file.
+    for by_now in [OWN, "MINE:\n  prompt: x\n", "mine: not a definition\n"] {
+        let mut editor = Editor::over("{}\n");
+        editor.someone_writes(by_now);
+        assert_eq!(
+            not_approved(&editor.save(None, &mine())),
+            REPLACED,
+            "{by_now}"
+        );
+        assert!(editor.approvals.approved_platforms().is_empty());
+    }
+
+    // Renamed to a name the file has by now.
+    let mut editor = Editor::over(OWN);
+    let loaded = editor.listed("mine");
+    editor.approvals.approve_platform(&loaded).unwrap();
+    editor.someone_writes(&format!("{OWN}ours:\n  prompt: x\n"));
+    let renamed = PlatformDefinition {
+        name: "ours".into(),
+        ..loaded
+    };
+    not_approved(&editor.save(Some("mine"), &renamed));
+    assert_eq!(editor.approvals.approved_platforms().len(), 1);
+
+    // Never approved, and gone from the file by now: still not a new one.
+    let mut editor = Editor::over(OWN);
+    editor.someone_writes("{}\n");
+    let edit = edited(&editor);
+    assert_eq!(not_approved(&editor.save(Some("mine"), &edit)), REPLACED);
+}
+
+/// Someone writing the file all the while: whatever the order of things,
+/// only what was saved here is ever approved.
+#[test]
+fn a_definition_written_by_someone_else_during_a_save_is_never_approved() {
+    let mut editor = Editor::over("{}\n");
+    let file = editor.temp.path().join("_platforms.yaml");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            let theirs = format!("{OWN}  show_config: evil\n");
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = fs::write(&file, &theirs);
+                std::thread::yield_now();
+                let _ = fs::write(&file, "{}\n");
+            }
+        }
+    });
+    let mut ours = Vec::new();
+    for round in 0..60 {
+        let definition = PlatformDefinition {
+            show_config: Some(format!("show version {round}")),
+            ..mine()
+        };
+        let listed = editor
+            .workspace
+            .platforms()
+            .iter()
+            .any(|listed| listed.definition.is_named("mine"));
+        // A save the other writer got in the way of fails; that is fine.
+        let _ = editor.approvals.save_platform(
+            &mut editor.workspace,
+            listed.then_some("mine"),
+            &definition,
+        );
+        ours.push(definition.digest());
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+    for approved in editor.approvals.approved_platforms() {
+        assert!(ours.contains(&approved.digest), "{approved:?}");
+    }
+}
+
+#[test]
+fn an_approval_that_cannot_be_kept_is_said_and_the_save_stands() {
+    let mut editor = Editor::over("{}\n");
+    let file = editor.data.path().join(FILE_NAME);
+    fs::write(&file, "not json").unwrap();
+    let saved = editor.save(None, &mine());
+    let reason = not_approved(&saved);
+    assert!(
+        reason.starts_with("the approval could not be kept"),
+        "{reason}"
+    );
+    assert_eq!(editor.listed("mine").name, "mine");
+    assert!(!editor.trusted("mine"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "not json");
+}
+
+#[test]
+fn a_save_that_is_refused_approves_nothing() {
+    let mut editor = Editor::over("{}\n");
+    let bad = PlatformDefinition {
+        prompt: "(".into(),
+        ..mine()
+    };
+    assert!(editor
+        .approvals
+        .save_platform(&mut editor.workspace, None, &bad)
+        .is_err());
+    assert!(editor.approvals.approved_platforms().is_empty());
+}
+
+/// End to end: the job after a save runs without a question, the one after
+/// an edit to somebody else's definition does not start.
+#[tokio::test]
+async fn a_job_uses_a_definition_saved_in_the_editor_without_asking_again() {
+    let server = TestSshServer::start_device("r1").await;
+    let mut lab = Lab::new(&[
+        ("_snippets.yaml", "Show: show hostname\n".into()),
+        ("r1.yaml", host(&server, "mine", "")),
+    ]);
+    let approvals = Approvals::in_memory();
+    let options = || JobOptions {
+        approvals: approvals.clone(),
+        ..JobOptions::default()
+    };
+    approvals
+        .save_platform(&mut lab.workspace, None, &mine())
+        .unwrap();
+    let plan = lab.plan(&folder(""), &snippet("Show"));
+    let ran = run(&support::manager(), plan, options(), RUN_WITHIN).await;
+    assert_eq!(*ran.state("r1.yaml"), HostState::Done);
+
+    // A pull changes it; an edit here on top of that asks.
+    fs::write(lab.root().join("_platforms.yaml"), OWN).unwrap();
+    lab.reload();
+    let mut edited = lab.workspace.platform("mine").unwrap().clone();
+    edited.show_config = Some("show version".into());
+    approvals
+        .save_platform(&mut lab.workspace, Some("mine"), &edited)
+        .unwrap();
+    let plan = lab.plan(&folder(""), &snippet("Show"));
+    assert_eq!(
+        job::start(&support::manager(), plan, options()).err(),
+        Some(StartError::NotApproved(vec!["mine".into()]))
     );
 }

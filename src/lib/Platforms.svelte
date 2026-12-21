@@ -1,9 +1,14 @@
 <script lang="ts">
   // The open workspace's platform definitions, in their tab (#72; one at a
   // time), so a prompt pattern can be edited next to a live terminal.
+  import { approvalsChanged } from "./approvals.svelte";
   import { deletePlatform, inventory, savePlatform } from "./inventory.svelte";
   import { visible } from "./visible";
-  import type { ListedPlatform, PlatformDefinition } from "./workspace";
+  import type {
+    ListedPlatform,
+    PlatformDefinition,
+    SavedPlatform,
+  } from "./workspace";
 
   interface Props {
     /** Closes the tab. */
@@ -186,6 +191,8 @@
     form: Form;
   } | null>(null);
   let error = $state<string | null>(null);
+  /** The last save, and whether it approved the definition (#212). */
+  let saved = $state<{ name: string; result: SavedPlatform } | null>(null);
 
   const SOURCES: Record<ListedPlatform["source"], string> = {
     builtIn: "built in",
@@ -253,6 +260,7 @@
   }
 
   async function run(change: () => Promise<void>): Promise<boolean> {
+    saved = null;
     try {
       await change();
       error = null;
@@ -266,11 +274,19 @@
   async function save() {
     if (!editing) return;
     const { previous, form } = editing;
-    if (await run(() => savePlatform(previous, fromForm(form)))) editing = null;
+    let result: SavedPlatform | null = null;
+    const done = await run(async () => {
+      result = await savePlatform(previous, fromForm(form));
+    });
+    if (!done || !result) return;
+    editing = null;
+    saved = { name: form.name.trim(), result };
+    approvalsChanged();
   }
 
   function edit(listed: ListedPlatform) {
     error = null;
+    saved = null;
     editing = {
       previous: listed.definition.name,
       builtIn: listed.source !== "workspace",
@@ -280,6 +296,7 @@
 
   function add() {
     error = null;
+    saved = null;
     editing = {
       previous: null,
       builtIn: false,
@@ -332,6 +349,25 @@
     {#if error}
       <p class="error" role="alert" data-platform-error-message>{error}</p>
     {/if}
+    <div role="status">
+      {#if saved}
+        <p
+          class:warning={saved.result.approval === "notApproved"}
+          data-platform-saved={saved.result.approval}
+        >
+          {#if saved.result.approval === "approved"}
+            {visible(saved.name)} is saved, and approved on this computer as you saved
+            it: jobs use it without asking.
+          {:else if saved.result.approval === "builtIn"}
+            {visible(saved.name)} is saved as built in, which needs no approval.
+          {:else}
+            {visible(saved.name)} is saved, but not approved on this computer: {saved
+              .result.reason}. The next job that uses it shows all of it at
+            pre-flight and asks.
+          {/if}
+        </p>
+      {/if}
+    </div>
 
     {#if editing}
       {@const form = editing.form}
@@ -492,6 +528,11 @@
     color: var(--danger);
     overflow-wrap: anywhere;
     white-space: pre-wrap;
+  }
+
+  .warning {
+    color: var(--warning);
+    overflow-wrap: anywhere;
   }
 
   .mono {

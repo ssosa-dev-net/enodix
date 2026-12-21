@@ -90,3 +90,33 @@ fn an_approval_is_listed_with_its_workspaces_name_and_taken_back() {
     assert_eq!(listed(&app).0, Vec::<String>::new());
     app.workspace_answers();
 }
+
+/// The platform editor's save (#212) approves a new definition in the
+/// shell's own approvals, and says so to the interface.
+#[test]
+fn a_new_definition_saved_in_the_editor_is_listed_as_approved() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("campus");
+    fs::create_dir_all(&root).unwrap();
+    let app = TestApp::start();
+    app.open_workspace(&root);
+    let definition = json!({ "name": "mine", "otherNames": [], "prompt": "[>#]" });
+    let saved = app.call(
+        "platform_save",
+        json!({ "previous": null, "definition": definition }),
+    );
+    assert_eq!(saved["result"], json!({ "approval": "approved" }));
+    let (kinds, list) = listed(&app);
+    assert_eq!(kinds, ["platform"], "{list}");
+
+    // Someone else's, edited here: saved, and not approved.
+    fs::write(root.join("_platforms.yaml"), "mine:\n  prompt: x\n").unwrap();
+    let saved = app.call(
+        "platform_save",
+        json!({ "previous": "mine", "definition": {
+            "name": "mine", "otherNames": [], "prompt": "[>#]", "showConfig": "show version",
+        } }),
+    );
+    assert_eq!(saved["result"]["approval"], "notApproved", "{saved}");
+    assert_eq!(listed(&app).0, ["platform"]);
+}

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use enodix_core::activity::{ActivityEntry, ActivityLog};
 use enodix_core::app_state::{resolved_path, same_folder, AppState, KnownWorkspace};
-use enodix_core::approvals::Approvals;
+use enodix_core::approvals::{Approvals, SavedPlatform};
 use enodix_core::configs::{
     BackedUpHost, ConfigSearch, ConfigSearchResults, ConfigStore, ConfigVersion, HostComparison,
     MaskRules,
@@ -2081,15 +2081,18 @@ fn highlight_rule_delete(shell: State<'_, Shell>, name: String) -> Result<Edited
 }
 
 /// Saves a platform definition in place of the one called `previous`, or
-/// as a new one.
+/// as a new one, and approves it on this computer when the core says that
+/// adds nothing the user has not read (#212).
 #[tauri::command]
 fn platform_save(
     shell: State<'_, Shell>,
     previous: Option<String>,
     definition: PlatformDefinition,
-) -> Result<Edited<()>, String> {
+) -> Result<Edited<SavedPlatform>, String> {
     edit(&shell, |workspace| {
-        workspace.save_platform(previous.as_deref(), &definition)
+        shell
+            .approvals
+            .save_platform(workspace, previous.as_deref(), &definition)
     })
 }
 

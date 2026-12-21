@@ -74,7 +74,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::platform::{PlatformDefinition, PlatformInUse, PlatformSource};
-use crate::workspace::Workspace;
+use crate::workspace::{EditError, PlatformSave, Workspace};
 
 /// The approvals file's name inside the data folder.
 pub const FILE_NAME: &str = "approvals.json";
@@ -103,6 +103,22 @@ pub enum ApproveError {
     /// The approvals file could not be written (or read, to add to it).
     #[error("the approval could not be kept: {0}")]
     Store(#[from] io::Error),
+}
+
+/// What saving a definition in the platform editor did about its approval
+/// ([`Approvals::save_platform`], #212).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "approval", rename_all = "camelCase")]
+pub enum SavedPlatform {
+    /// Saved as the built-in definition, which needs no approval.
+    BuiltIn,
+    /// Saved, and approved on this computer as saved.
+    Approved,
+    /// Saved, and not approved: a job's pre-flight shows it and asks.
+    NotApproved {
+        /// Why, for the user, to follow "not approved on this computer: ".
+        reason: String,
+    },
 }
 
 /// A platform definition the user approved: its digest, and its name then
@@ -396,6 +412,63 @@ impl Approvals {
             return Err(ApproveError::Changed(named));
         }
         Ok(self.approve_platform(&listed.definition)?)
+    }
+
+    /// Saves `definition` in `workspace` as
+    /// [`Workspace::save_platform`] does, for the user who has every value
+    /// of it on screen, and approves it as saved when that adds nothing
+    /// they have not read (#212): it is new, or what it takes the place of
+    /// was already approved on this computer or is the built-in one. A
+    /// definition someone else changed is so not approved by an edit to
+    /// one of its values; pre-flight shows it whole and asks.
+    ///
+    /// What it takes the place of is what the file held at the save, not
+    /// what was loaded before, and the approval is
+    /// [`Self::approve_shown`]'s with the digest of what was saved: another
+    /// definition written by someone else before or after the save is never
+    /// approved. The save stands whatever comes of the approval.
+    pub fn save_platform(
+        &self,
+        workspace: &mut Workspace,
+        previous: Option<&str>,
+        definition: &PlatformDefinition,
+    ) -> Result<SavedPlatform, EditError> {
+        let PlatformSave { saved, replaced } =
+            workspace.save_platform_over(previous, definition)?;
+        if crate::platform::built_in_platform(&saved.name)
+            .is_some_and(|built_in| built_in.definition() == saved)
+        {
+            return Ok(SavedPlatform::BuiltIn);
+        }
+        let kept = self.kept();
+        let digest = saved.digest();
+        if kept.platforms.iter().any(|p| p.digest == digest) {
+            return Ok(SavedPlatform::Approved);
+        }
+        // `BuiltIn` asks by content: an entry in the file that changes
+        // nothing is the built-in definition too.
+        let read = replaced.iter().all(|old| {
+            old.as_ref()
+                .is_some_and(|old| trusted(PlatformSource::BuiltIn, &old.definition, &kept))
+        });
+        if !read {
+            return Ok(SavedPlatform::NotApproved {
+                reason: "the version it replaces was not approved here".into(),
+            });
+        }
+        Ok(match self.approve_shown(workspace, &saved.name, &digest) {
+            Ok(()) => SavedPlatform::Approved,
+            Err(ApproveError::Store(error)) => SavedPlatform::NotApproved {
+                reason: format!("the approval could not be kept ({error})"),
+            },
+            Err(
+                ApproveError::NoSuchPlatform(_)
+                | ApproveError::BuiltIn(_)
+                | ApproveError::Changed(_),
+            ) => SavedPlatform::NotApproved {
+                reason: "the workspace's file was changed again since".into(),
+            },
+        })
     }
 
     /// The definitions approved, in the order they were.
