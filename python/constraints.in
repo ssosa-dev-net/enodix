@@ -21,3 +21,7 @@ scrapli>=2023,<2026.2.21
 # lxml 6.2.1 has no Linux wheels; 6.2.0 has wheels for CPython 3.10 to 3.15
 # on Windows and Linux.
 lxml!=6.2.1
+
+# Windows on ARM (#172): 50.x has no win_arm64 wheel; 51 has them for
+# CPython 3.11 and newer (abi3).
+cryptography>=51

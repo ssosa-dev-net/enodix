@@ -3,7 +3,8 @@
 #
 # - Pushing a tag v<version> (the version in Cargo.toml) builds the Windows
 #   installer, its updater signature, the portable zip and latest.json, and
-#   the Linux .deb, .rpm and AppImage, then publishes them as a PRE-RELEASE
+#   the Linux .deb, .rpm and AppImage, each for x64 and for ARM64 on a
+#   runner of that architecture (#172), then publishes them as a PRE-RELEASE
 #   with the changelog's section for the version and SHA256SUMS.txt. Before
 #   anything is built, the gate job checks what a workflow can of the release
 #   gate (docs/dev/releasing.md, "The release gate"): CI green on the tagged
@@ -100,9 +101,16 @@ jobs:
         run: scripts/release-gate.sh "$GITHUB_SHA" "$MODE"
 
   windows:
-    name: Windows files
+    name: Windows files (${{ matrix.arch }})
     needs: [version, gate]
-    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
     # The environment holding the updater key.
     environment: release
     timeout-minutes: 90
@@ -117,6 +125,11 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           rustc --version
+      # ring builds for Windows on ARM with clang only (its BUILDING.md).
+      - name: clang for ring (Windows on ARM)
+        if: runner.arch == 'ARM64'
+        shell: bash
+        run: scripts/windows-arm-clang.sh
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
@@ -128,18 +141,25 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows
+          name: windows-${{ matrix.arch }}
           path: |
             target/dist/${{ needs.version.outputs.version }}/*
             !target/dist/${{ needs.version.outputs.version }}/SHA256SUMS.txt
           if-no-files-found: error
 
   linux:
-    name: Linux packages
+    name: Linux packages (${{ matrix.arch }})
     needs: [version, gate]
-    # The oldest supported Ubuntu with WebKitGTK 4.1: the AppImage then runs
-    # on systems with that glibc or newer.
-    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        # The oldest supported Ubuntu with WebKitGTK 4.1: the AppImage then
+        # runs on systems with that glibc or newer.
+        include:
+          - arch: x64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
       # linuxdeploy is an AppImage; the runner has no FUSE to mount it.
@@ -166,7 +186,7 @@ jobs:
         run: npm run release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux
+          name: linux-${{ matrix.arch }}
           path: |
             target/dist/${{ needs.version.outputs.version }}/*
             !target/dist/${{ needs.version.outputs.version }}/SHA256SUMS.txt
@@ -217,7 +237,8 @@ jobs:
           cargo metadata --locked --format-version 1 > /dev/null
           # One file per workspace crate, beside its Cargo.toml; the core's is
           # left out (it is in both programs' trees).
-          for target in x86_64-pc-windows-msvc x86_64-unknown-linux-gnu; do
+          for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc \
+            x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
             cargo cyclonedx --format json --spec-version 1.5 --target "$target" --target-in-filename
             mv "src-tauri/enodix_$target.cdx.json" "$OUT/${product}_${VERSION}_sbom-rust-app_$target.cdx.json"
             mv "crates/cli/enodix-cli_$target.cdx.json" "$OUT/${product}_${VERSION}_sbom-rust-cli_$target.cdx.json"
@@ -247,7 +268,14 @@ jobs:
       # Each platform's own files only, under the names its build gives
       # them: a build that left anything else, or lacks one, publishes
       # nothing (a Linux build cannot put a latest.json or an installer in
-      # place of the Windows one).
+      # place of the Windows one, nor an x64 build an ARM64 file). The two
+      # Windows builds' latest.json are put together into one
+      # (scripts/release-files.mjs), which fails unless they name the same
+      # version and page, together hold exactly the platforms
+      # windows-x86_64 and windows-aarch64 (each once, none empty), and each
+      # entry is exactly a non-empty signature and the url of its own
+      # architecture's installer (..._<version>_x64-setup.exe or
+      # ..._<version>_arm64-setup.exe).
       - name: Take each platform's files
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -263,14 +291,25 @@ jobs:
             extra=$(cd "built/$platform" && ls -A | grep -vxF "$(printf '%s\n' "$@")" || true)
             test -z "$extra" || { echo "the $platform build left more than its files: $extra"; exit 1; }
           }
-          take windows "${product}_${VERSION}_x64-setup.exe" "${product}_${VERSION}_x64-setup.exe.sig" \
-            "${product}_${VERSION}_x64-portable.zip" latest.json
-          take linux "${product}_${VERSION}_amd64.deb" "${product}-${VERSION}-1.x86_64.rpm" \
+          # latest.json is each Windows build's own (one platform each): put
+          # together below, not copied.
+          for arch in x64 arm64; do
+            take "windows-$arch" "${product}_${VERSION}_${arch}-setup.exe" "${product}_${VERSION}_${arch}-setup.exe.sig" \
+              "${product}_${VERSION}_${arch}-portable.zip" latest.json
+            rm dist/latest.json
+          done
+          node scripts/release-files.mjs latest --platforms windows-x86_64,windows-aarch64 \
+            dist/latest.json built/windows-x64/latest.json built/windows-arm64/latest.json
+          take linux-x64 "${product}_${VERSION}_amd64.deb" "${product}-${VERSION}-1.x86_64.rpm" \
             "${product}_${VERSION}_amd64.AppImage"
+          take linux-arm64 "${product}_${VERSION}_arm64.deb" "${product}-${VERSION}-1.aarch64.rpm" \
+            "${product}_${VERSION}_aarch64.AppImage"
           sbom="${product}_${VERSION}_sbom"
-          take sbom "${sbom}-rust-app_x86_64-pc-windows-msvc.cdx.json" "${sbom}-rust-cli_x86_64-pc-windows-msvc.cdx.json" \
-            "${sbom}-rust-app_x86_64-unknown-linux-gnu.cdx.json" "${sbom}-rust-cli_x86_64-unknown-linux-gnu.cdx.json" \
-            "${sbom}-npm.cdx.json"
+          files=("${sbom}-npm.cdx.json")
+          for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            files+=("${sbom}-rust-app_$target.cdx.json" "${sbom}-rust-cli_$target.cdx.json")
+          done
+          take sbom "${files[@]}"
           (cd dist && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
