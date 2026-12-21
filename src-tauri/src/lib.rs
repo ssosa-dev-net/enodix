@@ -2079,19 +2079,20 @@ fn highlight_rule_delete(shell: State<'_, Shell>, name: String) -> Result<Edited
     edit(&shell, |workspace| workspace.delete_highlight_rule(&name))
 }
 
-/// Saves a platform definition in place of the one called `previous`, or
-/// as a new one, and approves it on this computer when the core says that
-/// adds nothing the user has not read (#212).
+/// Saves a platform definition in place of `opened`, the one the form was
+/// opened on as it was listed then, or as a new one, and approves it on this
+/// computer when the core says that adds nothing the user has not read
+/// (#212).
 #[tauri::command]
 fn platform_save(
     shell: State<'_, Shell>,
-    previous: Option<String>,
+    opened: Option<PlatformDefinition>,
     definition: PlatformDefinition,
 ) -> Result<Edited<SavedPlatform>, String> {
     edit(&shell, |workspace| {
         shell
             .approvals
-            .save_platform(workspace, previous.as_deref(), &definition)
+            .save_platform(workspace, opened.as_ref(), &definition)
     })
 }
 

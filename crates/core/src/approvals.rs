@@ -411,11 +411,15 @@ impl Approvals {
     /// Saves `definition` in `workspace` as
     /// [`Workspace::save_platform`] does, for the user who has every value
     /// of it on screen, and approves it as saved when that adds nothing
-    /// they have not read (#212): it is new, or what it takes the place of
-    /// was already approved on this computer or is the built-in one. A
-    /// definition someone else changed is so not approved by an edit to
-    /// one of its values; pre-flight shows it whole and asks.
+    /// they have not read (#212): it is new, or both what the form was
+    /// opened on (`opened`, which it is saved in place of; `None` for a new
+    /// one) and what it takes the place of were already approved on this
+    /// computer or are the built-in one. A definition someone else changed
+    /// is so not approved by an edit to one of its values; pre-flight shows
+    /// it whole and asks.
     ///
+    /// The two differ when the file changed while the form was open: what
+    /// the user did not type is `opened`'s, whatever the file holds by now.
     /// What it takes the place of is what the file held at the save, not
     /// what was loaded before, and the approval is
     /// [`Self::approve_shown`]'s with the digest of what was saved: another
@@ -424,9 +428,10 @@ impl Approvals {
     pub fn save_platform(
         &self,
         workspace: &mut Workspace,
-        previous: Option<&str>,
+        opened: Option<&PlatformDefinition>,
         definition: &PlatformDefinition,
     ) -> Result<SavedPlatform, EditError> {
+        let previous = opened.map(|opened| opened.name.as_str());
         let PlatformSave { saved, replaced } =
             workspace.save_platform_over(previous, definition)?;
         if crate::platform::built_in_platform(&saved.name)
@@ -448,6 +453,11 @@ impl Approvals {
         if !read {
             return Ok(SavedPlatform::NotApproved {
                 reason: "the version it replaces was not approved here".into(),
+            });
+        }
+        if opened.is_some_and(|opened| !trusted(PlatformSource::BuiltIn, opened, &kept)) {
+            return Ok(SavedPlatform::NotApproved {
+                reason: "the version the form was opened on was not approved here".into(),
             });
         }
         Ok(match self.approve_shown(workspace, &saved.name, &digest) {

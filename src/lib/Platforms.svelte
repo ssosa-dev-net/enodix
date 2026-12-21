@@ -184,9 +184,10 @@
     values: Record<Field, string>;
   }
 
-  /** The definition being edited (`previous`: its name; null for a new one). */
+  /** The definition being edited (`opened`: as it was listed when the form
+   * opened, whatever a live reload lists since; null for a new one). */
   let editing = $state<{
-    previous: string | null;
+    opened: PlatformDefinition | null;
     builtIn: boolean;
     form: Form;
   } | null>(null);
@@ -273,10 +274,10 @@
 
   async function save() {
     if (!editing) return;
-    const { previous, form } = editing;
+    const { opened, form } = editing;
     let result: SavedPlatform | null = null;
     const done = await run(async () => {
-      result = await savePlatform(previous, fromForm(form));
+      result = await savePlatform(opened, fromForm(form));
     });
     if (!done || !result) return;
     editing = null;
@@ -288,7 +289,7 @@
     error = null;
     saved = null;
     editing = {
-      previous: listed.definition.name,
+      opened: $state.snapshot(listed.definition),
       builtIn: listed.source !== "workspace",
       form: toForm(listed.definition),
     };
@@ -298,7 +299,7 @@
     error = null;
     saved = null;
     editing = {
-      previous: null,
+      opened: null,
       builtIn: false,
       form: toForm({
         name: "",

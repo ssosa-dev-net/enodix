@@ -85,7 +85,7 @@ test("a save that approved says so, and the list of approvals is read again", as
   expect(approvalChanges.count).toBe(before + 1);
   // What was on screen is what is sent, whole.
   expect(shell.called("platform_save")[0].args).toMatchObject({
-    previous: "mine",
+    opened: MINE.definition,
     definition: {
       name: "mine",
       otherNames: ["ours"],
@@ -126,4 +126,22 @@ test("a refused save says why and nothing about an approval", async () => {
     document.querySelector("[data-platform-error-message]")?.textContent,
   ).toContain("cannot be saved");
   expect(document.querySelector("[data-platform-form]")).not.toBeNull();
+});
+
+test("the save says what the form was opened on, whatever is listed by then", async () => {
+  answer = () => ({ approval: "approved" });
+  await press("edit");
+  // A live reload lists another version under the open form.
+  inventory.workspace = {
+    root: "/w",
+    platforms: [
+      { ...MINE, definition: { ...MINE.definition, disablePaging: null } },
+    ],
+  } as unknown as WorkspaceView;
+  await settle();
+  await press("save");
+  expect(shell.called("platform_save")[0].args).toEqual({
+    opened: MINE.definition,
+    definition: expect.objectContaining({ disablePaging: "terminal length 0" }),
+  });
 });

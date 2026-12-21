@@ -792,9 +792,21 @@ impl Editor {
         fs::write(self.temp.path().join("_platforms.yaml"), platforms).unwrap();
     }
 
-    fn save(&mut self, previous: Option<&str>, definition: &PlatformDefinition) -> SavedPlatform {
+    /// Saves the form, opened on `opened` as the app lists it now.
+    fn save(&mut self, opened: Option<&str>, definition: &PlatformDefinition) -> SavedPlatform {
+        let opened = opened.map(|name| self.listed(name));
+        self.save_opened_on(opened.as_ref(), definition)
+    }
+
+    /// Saves the form that was opened on `opened`, whatever the app lists
+    /// by now.
+    fn save_opened_on(
+        &mut self,
+        opened: Option<&PlatformDefinition>,
+        definition: &PlatformDefinition,
+    ) -> SavedPlatform {
         self.approvals
-            .save_platform(&mut self.workspace, previous, definition)
+            .save_platform(&mut self.workspace, opened, definition)
             .unwrap()
     }
 
@@ -973,6 +985,48 @@ fn a_definition_someone_changed_since_it_was_loaded_is_the_version_replaced() {
     assert_eq!(not_approved(&editor.save(Some("mine"), &edit)), REPLACED);
 }
 
+/// The form keeps what it was opened on while a live reload puts something
+/// approved, or the built-in definition, in the file under it: the rest of
+/// what it holds was never approved.
+#[test]
+fn a_form_opened_on_a_definition_never_approved_here_approves_nothing_after_a_reload() {
+    const OPENED: &str = "the version the form was opened on was not approved here";
+    let edit = |opened: &PlatformDefinition| PlatformDefinition {
+        show_config: Some("show version".into()),
+        ..opened.clone()
+    };
+
+    // A colleague's changes to a built-in one, then gone from the file.
+    let mut editor = Editor::over(CHANGED_EOS);
+    let theirs = editor.listed("eos");
+    editor.someone_writes("{}\n");
+    assert!(editor.workspace.refresh().unwrap());
+    assert_eq!(editor.listed("eos"), eos());
+    let saved = editor.save_opened_on(Some(&theirs), &edit(&theirs));
+    assert_eq!(not_approved(&saved), OPENED);
+    assert!(!editor.trusted("eos"));
+
+    // Back to the version approved here.
+    let mut editor = Editor::over(OWN);
+    let approved = editor.listed("mine");
+    editor.approvals.approve_platform(&approved).unwrap();
+    editor.someone_writes(&format!("{OWN}  ignored_lines: '^!'\n"));
+    assert!(editor.workspace.refresh().unwrap());
+    let theirs = editor.listed("mine");
+    editor.someone_writes(OWN);
+    assert!(editor.workspace.refresh().unwrap());
+    let saved = editor.save_opened_on(Some(&theirs), &edit(&theirs));
+    assert_eq!(not_approved(&saved), OPENED);
+    assert_eq!(editor.approvals.approved_platforms().len(), 1);
+
+    // Opened on the approved one, it is approved as before.
+    let mut editor = Editor::over(OWN);
+    let approved = editor.listed("mine");
+    editor.approvals.approve_platform(&approved).unwrap();
+    let saved = editor.save_opened_on(Some(&approved), &edit(&approved));
+    assert_eq!(saved, SavedPlatform::Approved);
+}
+
 /// Someone writing the file all the while: whatever the order of things,
 /// only what was saved here is ever approved.
 #[test]
@@ -1001,13 +1055,12 @@ fn a_definition_written_by_someone_else_during_a_save_is_never_approved() {
             .workspace
             .platforms()
             .iter()
-            .any(|listed| listed.definition.is_named("mine"));
+            .find(|listed| listed.definition.is_named("mine"))
+            .map(|listed| listed.definition.clone());
         // A save the other writer got in the way of fails; that is fine.
-        let _ = editor.approvals.save_platform(
-            &mut editor.workspace,
-            listed.then_some("mine"),
-            &definition,
-        );
+        let _ = editor
+            .approvals
+            .save_platform(&mut editor.workspace, listed.as_ref(), &definition);
         ours.push(definition.digest());
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1071,10 +1124,11 @@ async fn a_job_uses_a_definition_saved_in_the_editor_without_asking_again() {
     // A pull changes it; an edit here on top of that asks.
     fs::write(lab.root().join("_platforms.yaml"), OWN).unwrap();
     lab.reload();
-    let mut edited = lab.workspace.platform("mine").unwrap().clone();
+    let theirs = lab.workspace.platform("mine").unwrap().clone();
+    let mut edited = theirs.clone();
     edited.show_config = Some("show version".into());
     approvals
-        .save_platform(&mut lab.workspace, Some("mine"), &edited)
+        .save_platform(&mut lab.workspace, Some(&theirs), &edited)
         .unwrap();
     let plan = lab.plan(&folder(""), &snippet("Show"));
     assert_eq!(

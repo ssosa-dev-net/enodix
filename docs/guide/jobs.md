@@ -491,8 +491,8 @@ you approved and [takes it back](sessions.md#taking-an-approval-back).
 
 Saving in the **Platform definitions** tab approves the definition as you
 saved it, on this computer only, when you had read all of it: when it is a
-new one, or when the version it replaces is the built-in one or was already
-approved here. An edit to a definition someone else wrote, and that you have
+new one, or when the version you opened and the one it replaces in the file
+are the built-in one or were already approved here. An edit to a definition someone else wrote, and that you have
 not approved, is saved but not approved, so the next pre-flight shows the
 whole definition and asks. The tab says which it was after each save.
 Everyone else who uses the workspace is still asked.

@@ -103,20 +103,36 @@ fn a_new_definition_saved_in_the_editor_is_listed_as_approved() {
     let definition = json!({ "name": "mine", "otherNames": [], "prompt": "[>#]" });
     let saved = app.call(
         "platform_save",
-        json!({ "previous": null, "definition": definition }),
+        json!({ "opened": null, "definition": definition }),
     );
     assert_eq!(saved["result"], json!({ "approval": "approved" }));
     let (kinds, list) = listed(&app);
     assert_eq!(kinds, ["platform"], "{list}");
 
-    // Someone else's, edited here: saved, and not approved.
-    fs::write(root.join("_platforms.yaml"), "mine:\n  prompt: x\n").unwrap();
+    // The form opened on it as the interface lists it: approved again.
+    let mine = |saved: &Value| {
+        let listed = saved["workspace"]["platforms"].as_array().unwrap();
+        let mine = listed.iter().find(|p| p["definition"]["name"] == "mine");
+        mine.unwrap()["definition"].clone()
+    };
+    let opened = mine(&saved);
+    let mut edited = opened.clone();
+    edited["showConfig"] = json!("show version");
     let saved = app.call(
         "platform_save",
-        json!({ "previous": "mine", "definition": {
-            "name": "mine", "otherNames": [], "prompt": "[>#]", "showConfig": "show version",
-        } }),
+        json!({ "opened": opened, "definition": edited }),
+    );
+    assert_eq!(saved["result"], json!({ "approval": "approved" }));
+
+    // Someone else's, edited here: saved, and not approved.
+    let opened = mine(&saved);
+    fs::write(root.join("_platforms.yaml"), "mine:\n  prompt: x\n").unwrap();
+    edited["showConfig"] = json!("show clock");
+    let saved = app.call(
+        "platform_save",
+        json!({ "opened": opened, "definition": edited }),
     );
     assert_eq!(saved["result"]["approval"], "notApproved", "{saved}");
-    assert_eq!(listed(&app).0, ["platform"]);
+    // The new one and the edit to it.
+    assert_eq!(listed(&app).0, ["platform", "platform"]);
 }

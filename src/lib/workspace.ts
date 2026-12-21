@@ -1735,13 +1735,16 @@ export type SavedPlatform =
   | { approval: "approved" }
   | { approval: "notApproved"; reason: string };
 
-/** Saves a platform definition in place of `previous`, or as a new one. */
+/**
+ * Saves a platform definition in place of `opened`, the one the form was
+ * opened on as it was listed then, or as a new one.
+ */
 export function savePlatform(
-  previous: string | null,
+  opened: PlatformDefinition | null,
   definition: PlatformDefinition,
 ) {
   return invoke<Edited<SavedPlatform>>("platform_save", {
-    previous,
+    opened,
     definition,
   });
 }
