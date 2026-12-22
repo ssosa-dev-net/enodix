@@ -50,8 +50,9 @@ use enodix_core::layout::{
     TabId, View, WindowId, WindowView, Windows,
 };
 use enodix_core::logging::{
-    approve_suggestion, check_logs, choose_root, finish_with_the_app, wait_until_recorded,
-    LogCheck, LogFolder, LogNameTemplate, LogRoot, Migrated, SessionLog, DEFAULT_TEMPLATE, FIELDS,
+    approve_suggestion, check_logs, choose_root, finish_with_the_app, read_copy_settings,
+    wait_until_recorded, LogCheck, LogCopies, LogCopyStatus, LogFolder, LogNameTemplate, LogRoot,
+    Migrated, SessionLog, DEFAULT_TEMPLATE, FIELDS,
 };
 use enodix_core::paste::{
     confirm_joining, is_mouse_report, is_typing, GatedGroupPastePlan, GatedPastePlan, PasteGate,
@@ -300,6 +301,9 @@ struct Shell {
     /// The log folder and file name template of the preferences (#151),
     /// as last saved.
     log_preferences: Mutex<(String, String)>,
+    /// Where else logs are copied (#154): the user's choice on this
+    /// computer, never a workspace's.
+    log_copies: LogCopies,
     /// The keychain, or the vault once its file exists (locked until the
     /// interface's unlock screen unlocks it).
     credentials: Arc<ActiveStore>,
@@ -360,6 +364,25 @@ impl Shell {
             .with_approvals(self.approvals.clone())
     }
 
+    /// Copies the logs where `preferences` say (#154), from the app's own
+    /// folder and the user's, and what is not copied yet; or why it cannot.
+    fn copy_logs(&self, preferences: &Preferences) -> Result<(), String> {
+        let own = self.logs.clone();
+        let chosen = own
+            .clone()
+            .with_chosen_root(&preferences.log_folder, None, &self.approvals);
+        let (folder, syslog) = read_copy_settings(
+            chosen.root(),
+            &preferences.log_copy_folder,
+            &preferences.log_syslog,
+        )
+        .inspect_err(|_| self.log_copies.set(None, None))?;
+        self.log_copies.set(folder, syslog);
+        own.catch_up_copies();
+        chosen.catch_up_copies();
+        Ok(())
+    }
+
     /// Moves the logs `workspace` wrote before logs were kept apart by
     /// workspace id (#151) to its folder now, unless another workspace
     /// known here has a folder of the same name (whose they are cannot be
@@ -385,6 +408,8 @@ impl Shell {
             folders.push(own);
         }
         for logs in folders {
+            // The folder this workspace suggests may have some to copy.
+            logs.catch_up_copies();
             match logs.migrate_workspace_logs(workspace, &others) {
                 Migrated::Nothing | Migrated::Moved { .. } => {}
                 Migrated::Shared { folder } => eprintln!(
@@ -4276,12 +4301,23 @@ struct LogSettings {
     fields: Vec<(String, String)>,
     /// The default file name template.
     default_template: String,
+    /// How copying the logs elsewhere goes (#154).
+    copies: LogCopyStatus,
+    /// Why the copies the preferences ask for are not made at all.
+    copies_problem: Option<String>,
 }
 
 /// Where logs go now: the user's folder, a workspace's approved
 /// suggestion, or the app's own, and what the open workspace suggests.
 #[tauri::command]
-fn log_settings(shell: State<'_, Shell>) -> LogSettings {
+fn log_settings(shell: State<'_, Shell>, preferred: State<'_, UserPreferences>) -> LogSettings {
+    let (copy_folder, syslog) = {
+        let preferences = preferred.lock();
+        (
+            preferences.log_copy_folder.clone(),
+            preferences.log_syslog.clone(),
+        )
+    };
     let folder = shell
         .log_preferences
         .lock()
@@ -4292,6 +4328,8 @@ fn log_settings(shell: State<'_, Shell>) -> LogSettings {
     let root = choose_root(shell.logs.root(), &folder, guard.as_ref(), &shell.approvals);
     LogSettings {
         default_folder: shell.logs.root().display().to_string(),
+        copies: shell.log_copies.status(),
+        copies_problem: read_copy_settings(Path::new(&root.folder), &copy_folder, &syslog).err(),
         root,
         fields: FIELDS
             .iter()
@@ -6221,6 +6259,21 @@ fn adopt_preferences(
         return Err(format!("the log file name is not valid: {error}"));
     }
     let next = next.normalized();
+    let copies = |of: &Preferences| {
+        (
+            of.log_folder.clone(),
+            of.log_copy_folder.clone(),
+            of.log_syslog.clone(),
+        )
+    };
+    let copies_changed = copies(&next) != copies(current);
+    if copies_changed {
+        let logs = shell
+            .logs
+            .clone()
+            .with_chosen_root(&next.log_folder, None, &shell.approvals);
+        read_copy_settings(logs.root(), &next.log_copy_folder, &next.log_syslog)?;
+    }
     next.save(&shell.data_folder)
         .map_err(|error| format!("the preferences could not be saved: {error}"))?;
     let theme_changed = next.theme != current.theme;
@@ -6247,6 +6300,9 @@ fn adopt_preferences(
         .lock()
         .unwrap_or_else(PoisonError::into_inner) =
         (next.log_folder.clone(), next.log_file_name.clone());
+    if copies_changed {
+        shell.copy_logs(&next)?;
+    }
     *current = next.clone();
     if theme_changed {
         for window in app.webview_windows().values() {
@@ -7244,6 +7300,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 preferences.log_folder.clone(),
                 preferences.log_file_name.clone(),
             );
+            let copied = preferences.clone();
             locker.set_idle_minutes(preferences.vault_lock_minutes);
             locker.set_lock_with_computer(preferences.vault_lock_with_computer);
             // Scripts ask the same lookups, and a lock drops what they hold.
@@ -7324,6 +7381,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 checker,
                 updater_plugin,
             });
+            let log_copies = LogCopies::default();
+            log_copies.tell(activity.clone());
             app.manage(Shell {
                 approvals,
                 places: LoginPlaces::in_data_folder(&data_folder),
@@ -7337,12 +7396,17 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                         &product_name(app.handle()),
                         &app.package_info().version.to_string(),
                     )
-                    .with_activity(activity.clone()),
+                    .with_activity(activity.clone())
+                    .with_copies(log_copies.clone()),
+                log_copies,
                 credentials,
                 secret_lookups,
                 workspace: Mutex::new(None),
                 watcher: Mutex::new(None),
             });
+            if let Err(error) = app.state::<Shell>().copy_logs(&copied) {
+                eprintln!("the session logs are not copied: {error}");
+            }
             // Scripts get credentials from the running app over a pipe
             // only this user can open (the headless binary asks there
             // first), and the live sessions the user grants them (#161).
@@ -7732,6 +7796,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
 /// finished (#154): a disk or share that answers takes a moment.
 const LOGS_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// How long it then waits for their copies (#154).
+const LOG_COPIES_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The app is closing (#124): every running job is cancelled as Cancel
 /// does and a Python setup under way is stopped, waiting a bounded time
 /// for them to end and their runs to be kept; a secret manager's client
@@ -7758,5 +7825,10 @@ fn end_with_the_app(app: &AppHandle) {
     // Last: what the devices still said while the rest ended is logged.
     if !finish_with_the_app(LOGS_CLOSE_WAIT) {
         eprintln!("some session logs were not finished when the app closed");
+    }
+    // What is left goes to the folder at the next start; what the syslog
+    // server did not take is gone.
+    if !app.state::<Shell>().log_copies.wait(LOG_COPIES_WAIT) {
+        eprintln!("some session logs were not copied when the app closed");
     }
 }

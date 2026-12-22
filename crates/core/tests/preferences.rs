@@ -448,6 +448,8 @@ right_panel_hidden: true
             secret_manager_programs: BTreeMap::new(),
             log_folder: String::new(),
             log_file_name: String::new(),
+            log_copy_folder: String::new(),
+            log_syslog: String::new(),
             config_git_mask_secrets: true,
             config_export_mask_secrets: false,
             color_scheme: ColorScheme::Default,
@@ -1016,16 +1018,25 @@ fn the_log_folder_and_file_name_are_the_apps_own_by_default_and_remembered() {
     let defaults = Preferences::load(data.path());
     assert_eq!(defaults.log_folder, "");
     assert_eq!(defaults.log_file_name, "");
+    // Nothing is copied anywhere until the user says where (#154).
+    assert_eq!(
+        (&*defaults.log_copy_folder, &*defaults.log_syslog),
+        ("", "")
+    );
 
     let chosen = Preferences {
         log_folder: "  /srv/logs  ".into(),
         log_file_name: " {ticket}_{host}_{date} ".into(),
+        log_copy_folder: " /mnt/logs ".into(),
+        log_syslog: " tls://logs.example.com ".into(),
         ..Preferences::default()
     };
     chosen.save(data.path()).unwrap();
     let loaded = Preferences::load(data.path());
     assert_eq!(loaded.log_folder, "/srv/logs");
     assert_eq!(loaded.log_file_name, "{ticket}_{host}_{date}");
+    assert_eq!(loaded.log_copy_folder, "/mnt/logs");
+    assert_eq!(loaded.log_syslog, "tls://logs.example.com");
 
     // A template that does not parse is not kept.
     let broken = Preferences {

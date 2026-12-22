@@ -28,6 +28,29 @@ export interface LogSettings {
   /** The fields a file name may use, with what each is. */
   fields: [string, string][];
   defaultTemplate: string;
+  copies: LogCopyStatus;
+  /** Why the copies set in the preferences are not made at all; null when
+   * they are, or none are set. */
+  copiesProblem: string | null;
+}
+
+/** Somewhere the logs are copied to, as it goes now (#154). */
+export interface LogCopyTarget {
+  target: string;
+  /** What is not safe about the way the lines go there. */
+  warning: string | null;
+  /** Why it does not work now; it is tried again until it does. */
+  problem: string | null;
+  /** The logs that could not be copied, the first with why, while the
+   * others are. */
+  leftOut: string | null;
+  /** Lines never sent, as the server did not answer for too long. */
+  lost: number;
+}
+
+export interface LogCopyStatus {
+  folder: LogCopyTarget | null;
+  syslog: LogCopyTarget | null;
 }
 
 /** An example file name for a template, or why it is not one. */
@@ -48,6 +71,8 @@ export interface LogFinding {
 /** The logs compared with the record beside them (#154). */
 export interface LogCheck {
   folder: string;
+  /** It was checked as a folder logs are copied to. */
+  copy: boolean;
   passed: boolean;
   /** The days the record has; 0: there is no record. */
   days: number;
@@ -56,6 +81,8 @@ export interface LogCheck {
   findings: LogFinding[];
   /** Never finished: still being written, or the app stopped before. */
   unfinished: string[];
+  /** In a copy, the logs that were never finished: they are not there. */
+  notCopied: string[];
   /** Deleted by the app by age, as the record says; `sha256` is null for one
    * that was never finished. */
   deleted: { file: string; at: string; sha256: string | null }[];

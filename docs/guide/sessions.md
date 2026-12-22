@@ -974,7 +974,7 @@ What it proves, and what it does not:
   someone who left the record alone.
 - The check prints the hash of the record's last line. Keep it where someone
   who can write the log folder cannot change it (a ticket, a mail, a
-  colleague's notebook), and give it to a later check
+  colleague's notebook, or the copies below), and give it to a later check
   (`enodix-cli logs check --expect <hash>`). If the record still has that
   line and the check passes, no log finished before that line was changed
   since, and none was taken away but those the check names as deleted.
@@ -1039,6 +1039,112 @@ Details:
   can have the same effect.
 - Job results and config backups have no such record. The config backups' git
   store, if you use it, has git's own chain of hashes.
+
+### Copies of the logs elsewhere
+
+**Preferences → Session logs** has two places the session logs can go besides
+the log folder. Both are off until you set them, and are settings of this
+computer: a workspace cannot set or suggest one, as the copies hold what the
+logs hold, secrets a device shows included.
+
+**Copy logs to** is a folder, for example on a file server. When a session
+ends, its log (the raw one too) is copied there, and then its lines of the
+record.
+
+- The logs go into a folder named after this computer and its log folder
+  (`NOC-PC7-1a2b3c4d`), so that several computers can share one place. Check
+  that folder with
+  [`enodix-cli logs check --copy <that folder>`](cli.md#check-the-session-logs).
+  The record there also tells of logs that are still open, or that a crash left
+  unfinished. Those are not copied: with `--copy` the check lists them as
+  **not copied** and passes, and without it they are missing.
+- The first time, every log the record has is copied, not only new ones. Logs
+  from before the record began are not.
+- The folder you set must exist; the app never makes it. While it cannot be
+  written (a share that is away), the sessions and their logs go on,
+  Preferences and **Today** in the Jobs view say why, and it is tried again
+  at least every minute. What is missing is copied once it is back, or at the
+  next start of the app. Nothing waits in memory for that: the log folder has
+  it. A log **Keep logs (days)** deletes before it was copied is not copied.
+- If nothing could be copied for 3 minutes for another reason, Preferences and
+  **Today** say that too: the folder does not answer, or another program holds
+  the file `integrity/.lock` there (anyone who can read the copy can do that).
+- Nothing in the copy is ever deleted or overwritten. **Keep logs (days)** does not
+  reach it, so it grows until you clear it. If a host is renamed, its copies
+  move with it. Where the file name has no date or time, a new log can have
+  the name of one deleted from the log folder. The copy keeps the old one and
+  puts the new one beside it (`r1.log (2)`); the check with `--copy` knows
+  both.
+- If the record in the log folder no longer goes on from the copy's, one of
+  the two was changed. The app says so in Today, leaves the copy as it is and
+  goes on in a new folder beside it (`... (2)`). A log that was changed after
+  its session ended and before it was copied is copied as it is, once, and said
+  too. So is a line of the record that is far too long to be the app's.
+- If two copies of the app log to one folder and one of them deletes a log,
+  uses its name again and is slow to record that (more than a second), the
+  other can copy the new file as a changed log. The check with `--copy` then
+  keeps naming that file.
+- For each log that is copied, and each line about one that was started,
+  renamed or deleted, the whole record is read again (about 600 bytes per log
+  in the log folder). Sessions do not wait for that.
+- Another copy of the app can be late with what it writes in the record, and a
+  line can then say that an earlier one was about another log of the same
+  name. The copies of both logs then go where they belong, and one that was
+  taken for a deleted log is copied after all.
+- A log that cannot be copied when its turn comes (another program has it open
+  for itself, it is behind a link, or it is not where the record says and the
+  record does not say that it was deleted) is put off, and the ones after it
+  are copied. It is looked for again, wherever the record says it is by then,
+  for 3 minutes. Then Today and Preferences say so, and it is tried now and
+  then (at most every half an hour, when another log is copied, and at each
+  start of the app) for 30 days. After that the copy stays without it, Preferences no
+  longer mentions it, and only the check with `--copy` names it. The file
+  `integrity/to-copy.jsonl` in the copy lists the logs that are put off.
+- If the folder you set refuses one log (its path is too long there, or a
+  virus scanner blocks it), the copying stops at that log. Preferences and
+  **Today** say so, and it goes on once the log can be written.
+- While a log is being copied it is `integrity/log.copying`, and gets its name
+  once it is whole. If the app was ended in between, that file stays until the
+  next log is copied.
+- Links are not followed. If one is in the way in the folder you set, nothing
+  is copied, and Preferences and Today say so. If one is in the log folder in
+  the place of a log or of a folder with logs (you moved a host's logs to
+  another disk, say), the logs behind it are put off as described above, and
+  the others are copied.
+- Someone who can write to both the log folder and the copy can still change
+  both. The copy proves more only if they cannot: a share where your account
+  may add files but not change them would, but the app needs to rename a file
+  as it finishes copying it and to add to the record's file, so test such a
+  share first. A server that keeps snapshots does as well.
+
+**Syslog server** is `tls://host:port`, `tcp://host:port` or
+`udp://host:port` (without a port: 6514 for TLS, 514 for the others). Each
+line of a log is sent as it is written, as an RFC 5424 message: facility
+local0, severity informational, the app's name, `LOG`, and the text
+`<log file>: <line>`. Each line of the record is sent as `RECORD`, with the
+record's file and the line's hash in front, which is the hash
+`enodix-cli logs check --expect` takes. Whoever changes a log here and
+rewrites the record cannot change the hashes the server has. A raw log is not
+sent.
+
+- **Use TLS if the server has it.** The certificate must be for the name you
+  typed and signed by an authority this computer trusts (add your company's
+  to the system's list if need be). Over TCP and UDP everything goes
+  unencrypted, and Preferences says so while one is set. UDP can also lose
+  lines with nobody told, and lines longer than 1,024 bytes go in several
+  messages (6,000 bytes over TLS and TCP).
+- While the server does not answer, or takes no more, sessions go on and up to
+  8 MB of lines wait in memory; it is tried again at least every minute. Lines
+  beyond that are not sent: Preferences counts them, and a `LOST` message tells the server
+  how many are missing. Today says once that the server does not answer.
+- Unlike the folder, the server does not get later what it missed: lines
+  still waiting when the app closes (it waits at most 2 seconds) are lost to
+  it. The log files have them.
+- Syslog has no receipt. Lines handed to a connection just before it breaks
+  can be missing, and some can arrive twice.
+
+Job results and config backups are not copied. For the backups, the
+**Config git store** is a repository you can push elsewhere.
 
 ## Keyword highlighting
 

@@ -352,6 +352,14 @@ pub struct Preferences {
     /// of the date and time (`logging::LogNameTemplate`). Empty: the
     /// default, `{date}_{time}`.
     pub log_file_name: String,
+    /// A folder each finished session log is copied to (#154), a full path
+    /// on this computer, and a syslog server each line of a log is sent to
+    /// (`tls://host:port`, `tcp://...` or `udp://...`). Empty: none, as
+    /// they start. Preferences, never workspace settings: a shared
+    /// workspace must not send what devices show somewhere
+    /// (`logging::read_copy_settings`).
+    pub log_copy_folder: String,
+    pub log_syslog: String,
     /// The git store (#163) commits configurations with their secrets
     /// masked. On as it starts.
     pub config_git_mask_secrets: bool,
@@ -410,6 +418,8 @@ impl Default for Preferences {
             secret_manager_programs: BTreeMap::new(),
             log_folder: String::new(),
             log_file_name: String::new(),
+            log_copy_folder: String::new(),
+            log_syslog: String::new(),
             config_git_mask_secrets: true,
             config_export_mask_secrets: false,
             color_scheme: ColorScheme::Default,
@@ -476,6 +486,8 @@ impl Preferences {
             secret_manager_programs: read_strings(&mapping, "secret_manager_programs"),
             log_folder: read(&mapping, "log_folder").unwrap_or(defaults.log_folder),
             log_file_name: read(&mapping, "log_file_name").unwrap_or(defaults.log_file_name),
+            log_copy_folder: read(&mapping, "log_copy_folder").unwrap_or(defaults.log_copy_folder),
+            log_syslog: read(&mapping, "log_syslog").unwrap_or(defaults.log_syslog),
             config_git_mask_secrets: read(&mapping, "config_git_mask_secrets")
                 .unwrap_or(defaults.config_git_mask_secrets),
             config_export_mask_secrets: read(&mapping, "config_export_mask_secrets")
@@ -573,6 +585,11 @@ impl Preferences {
         );
         put("log_folder", Value::String(preferences.log_folder));
         put("log_file_name", Value::String(preferences.log_file_name));
+        put(
+            "log_copy_folder",
+            Value::String(preferences.log_copy_folder),
+        );
+        put("log_syslog", Value::String(preferences.log_syslog));
         put(
             "config_git_mask_secrets",
             preferences.config_git_mask_secrets.into(),
@@ -674,6 +691,8 @@ impl Preferences {
             })
             .collect();
         self.log_folder = self.log_folder.trim().to_string();
+        self.log_copy_folder = self.log_copy_folder.trim().to_string();
+        self.log_syslog = self.log_syslog.trim().to_string();
         // A template that does not parse is not kept (the Settings panel
         // says why before it is saved).
         self.log_file_name = self.log_file_name.trim().to_string();

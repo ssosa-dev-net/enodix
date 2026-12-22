@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 use enodix_core::known_hosts::KnownHosts;
-use enodix_core::logging::{wait_until_recorded, LogFolder};
+use enodix_core::logging::{wait_until_recorded, LogCopies, LogFolder};
 use enodix_core::session::{
     SessionEvent, SessionManager, SessionState, SessionTarget, TelnetTarget, TerminalSize,
     TerminalType, DEFAULT_CONNECT_TIMEOUT,
@@ -138,6 +138,56 @@ async fn it_says_what_is_missing_or_changed_and_checks_a_kept_hash() {
     assert!(!said.contains("was changed or taken away"), "{said}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_passes_without_the_logs_that_were_never_finished() {
+    let data = TempDir::new().unwrap();
+    let (root, base) = (data.path().join("logs"), data.path().join("copies"));
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&base).unwrap();
+    log_a_session(&root, "r1").await;
+    let good = cli(data.path(), &["logs", "check", "--json"]);
+    let json: Value = serde_json::from_slice(&good.stdout).unwrap();
+    assert_eq!(json["copy"], false);
+    let record = root
+        .join("integrity")
+        .join(json["last"]["file"].as_str().unwrap());
+    let mut lines = fs::read_to_string(&record).unwrap();
+    lines.push_str(&format!(
+        "{{\"prev\":{},\"at\":\"2099-12-22T10:00:00Z\",\"kind\":\"started\",\"file\":\"quick connect/r2.log\"}}\n",
+        json["last"]["hash"]
+    ));
+    fs::write(&record, lines).unwrap();
+    let copies = LogCopies::default();
+    copies.set(Some(base.clone()), None);
+    LogFolder::new(&root)
+        .with_copies(copies.clone())
+        .catch_up_copies();
+    assert!(copies.wait(Duration::from_secs(30)));
+
+    let copy = fs::read_dir(&base).unwrap().next().unwrap().unwrap().path();
+    let copy = copy.to_str().unwrap();
+    // Whether it is a copy is for the user to say.
+    let checked = cli(data.path(), &["logs", "check", copy]);
+    let said = text(&checked.stdout);
+    assert_eq!(checked.status.code(), Some(1), "{said}");
+    assert!(said.contains("missing    quick connect/r2.log"), "{said}");
+    let checked = cli(data.path(), &["logs", "check", "--copy", copy]);
+    let said = text(&checked.stdout);
+    assert_eq!(checked.status.code(), Some(0), "{said}");
+    assert!(said.starts_with("Copies of logs in "), "{said}");
+    assert!(
+        said.contains("not copied quick connect/r2.log: never finished"),
+        "{said}"
+    );
+    let json = cli(data.path(), &["logs", "check", copy, "--copy", "--json"]);
+    let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(json["copy"], true);
+    assert_eq!(
+        json["notCopied"],
+        serde_json::json!(["quick connect/r2.log"])
+    );
+}
+
 /// The right contents under another name do not make up for a changed log,
 /// whatever its date and whatever the folder says it is.
 #[tokio::test(flavor = "multi_thread")]
@@ -160,16 +210,21 @@ async fn a_changed_log_beside_its_original_does_not_pass() {
     fs::write(root.join("integrity").join("copy.txt"), "").unwrap();
 
     let root = root.to_str().unwrap();
-    let checked = cli(data.path(), &["logs", "check", root, "--expect", hash]);
-    let said = text(&checked.stdout);
-    assert_eq!(checked.status.code(), Some(1), "{said}");
-    let name = log.file_name().unwrap().to_str().unwrap();
-    assert!(
-        said.lines()
-            .any(|line| line.starts_with("changed") && line.contains(&format!("{name}: "))),
-        "{said}"
-    );
-    assert!(!said.contains("no log finished before"), "{said}");
+    for args in [
+        &["logs", "check", root, "--expect", hash][..],
+        &["logs", "check", root, "--copy", "--expect", hash][..],
+    ] {
+        let checked = cli(data.path(), args);
+        let said = text(&checked.stdout);
+        assert_eq!(checked.status.code(), Some(1), "{said}");
+        let name = log.file_name().unwrap().to_str().unwrap();
+        assert!(
+            said.lines()
+                .any(|line| line.starts_with("changed") && line.contains(&format!("{name}: "))),
+            "{said}"
+        );
+        assert!(!said.contains("no log finished before"), "{said}");
+    }
 }
 
 /// A log the record says the app deleted is named, with a hash kept
@@ -296,6 +351,7 @@ fn what_it_does_not_understand_or_cannot_check() {
         (&["logs", "mend"][..], 2, "unknown logs call"),
         (&["logs", "check", "a", "b"][..], 2, "unexpected argument"),
         (&["logs", "check", "--all"][..], 2, "--all"),
+        (&["logs", "check", "--copy"][..], 2, "--copy needs"),
         (
             &["logs", "check", "--expect", "abc"][..],
             2,

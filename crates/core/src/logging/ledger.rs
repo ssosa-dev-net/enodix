@@ -1,5 +1,6 @@
 //! What the record says of each log (#154), from its lines: the one reading
-//! of it, for the check ([`super::check`]). The rules:
+//! of it, for the check ([`super::check`]) and the copies
+//! ([`super::copies`]). The rules:
 //!
 //! - **A log is known by its id**, which its started and its finished line
 //!   hold. Whoever moved it meanwhile, its end is told of the right log.
@@ -26,7 +27,7 @@
 //!   for those lines only that the two orders have differently
 //!   ([`Ledger::end`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use chrono::{DateTime, FixedOffset};
@@ -160,7 +161,8 @@ pub(super) enum State {
 #[derive(Debug, Clone)]
 pub(super) struct Name {
     pub(super) name: String,
-    /// When.
+    /// By which line, and when.
+    pub(super) line: usize,
     pub(super) at: String,
 }
 
@@ -192,6 +194,13 @@ impl Log {
     pub(super) fn is_finished(&self) -> bool {
         matches!(self.state, State::Finished { .. })
     }
+
+    /// The name it had by the lines up to `line`; `None`: it was not there
+    /// yet.
+    pub(super) fn name_after(&self, line: usize) -> Option<&str> {
+        let had = self.names.iter().rev().find(|name| name.line <= line);
+        had.map(|name| &*name.name)
+    }
 }
 
 /// A line that says the app deleted a log.
@@ -206,6 +215,7 @@ pub(super) struct Deleted {
 /// What a line says that happened to the names.
 #[derive(Debug, Clone)]
 struct Event {
+    line: usize,
     at: String,
     when: When,
     what: What,
@@ -256,6 +266,9 @@ pub(super) struct Ledger {
     here: Names<Vec<usize>>,
     /// How many names were given.
     given: usize,
+    /// The lines that say what happened before, or in the same moment as,
+    /// what a line before them says, if they can change what that one says.
+    late: BTreeSet<usize>,
 }
 
 impl Ledger {
@@ -271,6 +284,7 @@ impl Ledger {
             beginning: true,
             here: Names::new(ignores_case),
             given: 0,
+            late: BTreeSet::new(),
         }
     }
 
@@ -285,6 +299,41 @@ impl Ledger {
         let key = self.here.key(name);
         key.and_then(|key| self.here.get(&key))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// What the lines up to `line` alone say. No more can be taken by it.
+    pub(super) fn up_to(&self, line: usize) -> Self {
+        let events = self.events.partition_point(|event| event.line <= line);
+        let events = self.events[..events].to_vec();
+        let (mut logs, mut deleted) = (0, 0);
+        for event in &events {
+            match &event.what {
+                What::There(files) => logs += files.len(),
+                What::Started(..) => logs += 1,
+                What::Moved { .. } => {}
+                What::Deleted(_) => deleted += 1,
+            }
+        }
+        let mut ledger = Self {
+            logs: self.logs[..logs].to_vec(),
+            deleted: self.deleted[..deleted].to_vec(),
+            lines: line,
+            ids: HashMap::new(),
+            events,
+            looked: self.looked,
+            beginning: false,
+            here: self.here.none(),
+            given: 0,
+            late: BTreeSet::new(),
+        };
+        ledger.end();
+        ledger
+    }
+
+    /// The first line after `line` that can change what the lines before it
+    /// say of a log, if one there is.
+    pub(super) fn late_after(&self, line: usize) -> Option<usize> {
+        self.late.range(line + 1..).next().copied()
     }
 
     /// Takes the next line; `None` is one that cannot be read. An error is
@@ -362,6 +411,7 @@ impl Ledger {
         // One that does not say it well happened right after the one before.
         let before = self.events.last().map(|event| event.when);
         self.events.push(Event {
+            line: self.lines,
             at: line.at.clone(),
             when: when.or(before).unwrap_or_default(),
             what,
@@ -408,14 +458,18 @@ impl Ledger {
 
     /// The events in stretches, each wholly before the next both by the
     /// lines and by the times.
-    fn stretches(&self) -> Vec<Range<usize>> {
+    fn stretches(&mut self) -> Vec<Range<usize>> {
         let mut earliest: Vec<When> = self.events.iter().map(|event| event.when).collect();
         for n in (1..earliest.len()).rev() {
             earliest[n - 1] = earliest[n - 1].min(earliest[n]);
         }
         let mut stretches = Vec::new();
-        let (mut start, mut latest) = (0, None);
+        let (mut start, mut latest, mut mixed) = (0, None, false);
         for (n, event) in self.events.iter().enumerate() {
+            mixed = latest > Some(event.when) || (mixed && latest == Some(event.when));
+            if mixed {
+                self.late.insert(event.line);
+            }
             latest = latest.max(Some(event.when));
             // In one moment, what is written first need not have been.
             if earliest.get(n + 1).is_none_or(|next| latest < Some(*next)) {
@@ -467,6 +521,7 @@ impl Ledger {
             if before < 2 {
                 break;
             }
+            let moment: Vec<usize> = events.iter().map(|event| event.line).collect();
             events.retain(|event| {
                 let fits = self.fits(event) == Fits::Yes;
                 if fits {
@@ -474,6 +529,10 @@ impl Ledger {
                 }
                 !fits
             });
+            if !events.is_empty() {
+                // Not in the order of the lines.
+                self.late.extend(moment);
+            }
             if events.len() == before {
                 // One of them has to be first all the same.
                 let perhaps = |event: &&Event| self.fits(event) == Fits::Perhaps;
@@ -646,6 +705,7 @@ impl Event {
     fn name(&self, name: &str) -> Name {
         Name {
             name: name.to_owned(),
+            line: self.line,
             at: self.at.clone(),
         }
     }

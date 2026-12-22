@@ -27,7 +27,8 @@ name](#the-move-from-the-former-name).
 - Session logs, job results, config backups, the workspace, known host keys
   and preferences are plain files. Nothing encrypts them.
 - With the update check off, the app connects only where you send it: a
-  session, a Files tab, a job, a script or a Python setup you confirmed.
+  session, a Files tab, a job, a script, a Python setup you confirmed, or a
+  syslog server you set for copies of the session logs.
   A local shell is a program the app starts as you, in a pseudo terminal:
   it can do whatever you type, and nothing it does is seen or limited by
   the app. The app gives it only the workspace folder and the headless
@@ -592,6 +593,7 @@ readable by anyone who can read your files:
 | Profiles and secrets, without the vault   | Windows Credential Manager; on Linux the Secret Service | By the system, for your account       |
 | Session logs (on for every host by default) | `<local folder>\logs`, or the folder you chose in Preferences | No                          |
 | The record of the session logs (names of hosts and logs, sizes, hashes) | `integrity` in the log folder    | No, and not signed                      |
+| Copies of the session logs and their record, if you turn them on | the folder you chose for them  | No                                      |
 | Kept job results (every host's output)    | `<local folder>\jobs`                                 | No                                      |
 | Config backups and their history          | `<local folder>\configs`                              | No                                      |
 | The workspace (hosts, folders, snippets, web links, jobs) | the folder you chose                  | No                                      |
@@ -626,9 +628,9 @@ The app keeps a chain of SHA-256 hashes of the session logs beside them, a
 file per day, and can check the logs against it. The chain is not signed: it
 shows accidents and changes by someone who left the chain alone, but whoever
 can write the log folder can change a log and write a new chain that fits. It
-shows more only to someone who kept the hash of its last line where that
-person could not change it, and the lines after that one are theirs to judge:
-the check names what they say of the older logs
+shows more only to someone who kept the hash of its last line, or a copy
+of the chain, where that person could not change it, and the lines after that
+one are theirs to judge: the check names what they say of the older logs
 ([Checking that the logs were not changed](guide/sessions.md#checking-that-the-logs-were-not-changed)).
 Job results and config backups have no such chain.
 
@@ -962,6 +964,7 @@ with other text, at most 1024 bytes at once).
 | A secret manager's client              | You, by using a profile whose secret is in one                        | Wherever that client connects (it runs as you): its own server or desktop app |
 | The SSH agent                          | You, with a profile that uses it                                      | The agent on this computer (a pipe or local socket, not the network) |
 | A security key                         | You, with a profile whose key file belongs to one                     | The security key plugged in to this computer, through Windows or OpenSSH's `ssh-sk-helper`, not the network |
+| Copies of the session logs             | The app, while you have a **Syslog server** set in Preferences, as the logs are written; into a folder you set, as each session ends | The syslog server you typed (TLS, TCP or UDP), or the folder, which can be on a file server |
 | Serial                                 | You                                                                   | The serial port (`COM3`, `/dev/ttyUSB0`), not the network      |
 
 Only the name of the first machine this computer connects to (the host,
@@ -971,6 +974,25 @@ name itself, a proxy is sent the host's name to look up, and a proxy
 command gets it as `%h`. A remote forward's target is looked up on this
 computer once, when the forward opens, and those addresses are used for
 every connection it carries.
+
+### Copies of the session logs
+
+Off until you set a folder or a syslog server in Preferences → Session logs.
+Only you can, on this computer: neither a workspace nor a job can name one.
+What goes there is what the logs hold, secrets a device shows included.
+
+- Over `tls://` the server must show a certificate for the name you typed,
+  signed by an authority this computer trusts; there is no way to accept
+  another. Nothing is sent before that check.
+- Over `tcp://` and `udp://` everything goes in the clear: anyone on the way
+  can read and change it. Preferences says so while one is set.
+- The server's name is looked up through the system's resolver, and the
+  connection is made straight, not through a host's proxy or jump hosts.
+- The app does not log in to the server or the folder with any login it
+  keeps. A folder on a file server is opened as you, by the system.
+
+[Copies of the logs elsewhere](guide/sessions.md#copies-of-the-logs-elsewhere)
+says what is copied and what can be missing.
 
 ### Proxies
 
@@ -1835,8 +1857,9 @@ taken as its first and use the logins without asking.
   NetBox or Nautobot you name, and a secret manager is only read, through
   its own client, for a profile you made.
 - It never uploads your inventory, your logins, session output or
-  configs. Device output leaves the computer only if you copy it, or a
-  script of yours sends it.
+  configs. Device output leaves the computer only if you copy it, a
+  script of yours sends it, or you set a folder on a file server or a syslog
+  server for copies of the session logs.
 - It opens no port reachable from the network unless you start the TFTP,
   SFTP or FTP server, and then only that server: the TFTP server's port on the
   address you chose and, for each transfer, a port the system picks on the

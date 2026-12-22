@@ -18,7 +18,10 @@
 //!   and the check then names that log as moved, finished or deleted since
 //!   ([`SinceKept`]). For that it compares each log as the lines up to the
 //!   hash have it with what all lines make of it ([`since`]), so it does not
-//!   matter how they do it.
+//!   matter how they do it;
+//! - that a folder is one logs are copied to ([`super::copies`]) is for the
+//!   caller to say ([`check_copy`]), never for the folder. What such a check
+//!   allows is listed.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -32,11 +35,11 @@ use sha2::{Digest, Sha256};
 use super::integrity::{
     self, day_of_record, hash_file, hex, record_files, Entry, Line, RecordLine, RECORD_FOLDER,
 };
-use super::ledger::{Ledger, Log, Names, State};
+use super::ledger::{fold, Ledger, Log, Names, State};
 use super::{QUICK_CONNECT, WORKSPACES};
 
 /// After what time the record has what the app just did.
-const SETTLED_AFTER: Duration = Duration::from_secs(1);
+pub(super) const SETTLED_AFTER: Duration = Duration::from_secs(1);
 
 /// What is wrong with a log, or with the record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -126,6 +129,8 @@ pub struct SinceKept {
 #[serde(rename_all = "camelCase")]
 pub struct LogCheck {
     pub folder: PathBuf,
+    /// It was checked as a folder the app copies logs to ([`check_copy`]).
+    pub copy: bool,
     /// Nothing is missing, changed, added or unreadable, the record holds
     /// together, and it has the hash that was given, if one was. A folder
     /// without a record does not pass.
@@ -141,6 +146,9 @@ pub struct LogCheck {
     /// Logs the record has no end of: still being written, or the app
     /// stopped before it finished them. Their contents cannot be checked.
     pub unfinished: Vec<String>,
+    /// In a copy, the logs the record has no end of: open when it was
+    /// copied, or cut short by a crash. Only finished logs are copied.
+    pub not_copied: Vec<String>,
     /// Every log the record says the app deleted (keep logs for days), in
     /// that order, but for one that is there as it was. One stays listed
     /// whatever its name was used for since: whoever can write the folder
@@ -148,7 +156,7 @@ pub struct LogCheck {
     pub deleted: Vec<DeletedLog>,
     /// Logs that were there when the record began, as it says (from before
     /// this version, usually). What they held is not known, so they are not
-    /// covered.
+    /// covered; in a copy, they are not there.
     pub earlier: Vec<String>,
     pub last: Option<LastEntry>,
     /// Whether the hash kept elsewhere is one of the record's lines;
@@ -198,17 +206,29 @@ impl LogCheck {
 /// An error is one that leaves nothing to say: the folder or its record
 /// cannot be read at all.
 pub fn check_logs(folder: &Path, kept: Option<&str>) -> io::Result<LogCheck> {
-    let (check, gone) = check_once(folder, kept)?;
+    check(folder, kept, false)
+}
+
+/// [`check_logs`] for a folder the app copies logs to
+/// ([`super::LogCopies`]). Only finished logs are there: the others are
+/// listed as not copied. Those the app deleted by age stay there, beside
+/// later ones of the same name (`name (2)` and so on).
+pub fn check_copy(folder: &Path, kept: Option<&str>) -> io::Result<LogCheck> {
+    check(folder, kept, true)
+}
+
+fn check(folder: &Path, kept: Option<&str>, copy: bool) -> io::Result<LogCheck> {
+    let (check, gone) = check_once(folder, kept, copy)?;
     if gone {
         std::thread::sleep(SETTLED_AFTER);
-        return Ok(check_once(folder, kept)?.0);
+        return Ok(check_once(folder, kept, copy)?.0);
     }
     Ok(check)
 }
 
 /// Also whether a file went while the folder was looked at: the app deletes
 /// and moves logs whenever it wants.
-fn check_once(folder: &Path, kept: Option<&str>) -> io::Result<(LogCheck, bool)> {
+fn check_once(folder: &Path, kept: Option<&str>, copy: bool) -> io::Result<(LogCheck, bool)> {
     if !fs::metadata(folder)?.is_dir() {
         return Err(io::Error::other("it is not a folder"));
     }
@@ -216,7 +236,7 @@ fn check_once(folder: &Path, kept: Option<&str>) -> io::Result<(LogCheck, bool)>
     // The files first: one started meanwhile is then in neither.
     let (mut files, mut problems) = walk(folder);
     let mut record = read_record(folder, kept.as_deref())?;
-    if names_differ(&files, &record.ledger) {
+    if names_differ(&files, &record.ledger, copy) {
         // Sessions may be logging right now: a file made since the walk, or
         // one whose entry was not written yet. Looked at once more.
         std::thread::sleep(SETTLED_AFTER);
@@ -233,12 +253,14 @@ fn check_once(folder: &Path, kept: Option<&str>) -> io::Result<(LogCheck, bool)>
     let since_kept = record.kept.as_ref().map(|then| since(then, &record.ledger));
     let mut check = LogCheck {
         folder: folder.to_path_buf(),
+        copy,
         passed: false,
         days: record.days,
         entries: record.ledger.lines,
         unchanged: 0,
         findings,
         unfinished: Vec::new(),
+        not_copied: Vec::new(),
         deleted: Vec::new(),
         earlier: Vec::new(),
         last: record.last,
@@ -250,6 +272,7 @@ fn check_once(folder: &Path, kept: Option<&str>) -> io::Result<(LogCheck, bool)>
         .iter()
         .any(|(_, file)| file.hash == Some(None) && fs::symlink_metadata(&file.path).is_err());
     check.unfinished.sort();
+    check.not_copied.sort();
     check.earlier.sort();
     // The record's own first, each in the order it is read.
     check.findings.sort_by(|a, b| {
@@ -274,7 +297,10 @@ fn compare(ledger: &Ledger, files: &mut Names<Found>, check: &mut LogCheck) {
     let mut others: Vec<&Log> = Vec::new();
     for log in ledger.living() {
         match &log.state {
-            State::Finished { sha256, .. } if holds(files, log.name(), sha256, check) => {
+            // Copying two logs of one name that hold the same can make one file.
+            State::Finished { sha256, .. }
+                if holds(files, ledger, log.name(), sha256, check.copy, check) =>
+            {
                 check.unchanged += 1;
             }
             _ => others.push(log),
@@ -284,11 +310,16 @@ fn compare(ledger: &Ledger, files: &mut Names<Found>, check: &mut LogCheck) {
     // Of the others, the last that came to a name has the file there.
     others.sort_by_key(|log| std::cmp::Reverse(log.came));
     for log in others {
-        let place = files.key(log.name());
-        let there = place.as_ref().and_then(|place| files.get_mut(place));
-        match (&log.state, there.filter(|file| !file.told)) {
-            (state, Some(file)) => {
-                let place = place.as_ref().expect("it is there");
+        let places = places(files, ledger, log.name(), check.copy);
+        let free = places
+            .iter()
+            .find(|place| !files.get(place).is_some_and(|file| file.told));
+        match (&log.state, free) {
+            // Only finished logs are copied.
+            (State::Started, _) if check.copy => check.not_copied.push(log.name().to_owned()),
+            (State::Earlier, _) if check.copy => check.earlier.push(log.name().to_owned()),
+            (state, Some(place)) => {
+                let file = files.get_mut(place).expect("it is a place");
                 file.told = true;
                 match state {
                     State::Started => check.unfinished.push(place.clone()),
@@ -307,7 +338,7 @@ fn compare(ledger: &Ledger, files: &mut Names<Found>, check: &mut LogCheck) {
             }
             (state, None) => {
                 let (at, mut name) = (&log.at, log.name());
-                let detail = if place.is_none() {
+                let detail = if places.is_empty() {
                     format!("in the record of {at}, but not in the folder")
                 } else {
                     // Not where somebody says it went, onto another.
@@ -329,13 +360,19 @@ fn compare(ledger: &Ledger, files: &mut Names<Found>, check: &mut LogCheck) {
         if file.told || file.hash == Some(None) {
             continue;
         }
-        let living = ledger.named(name);
-        let gone = deleted.key(name).and_then(|key| deleted.get(&key));
+        let log = if check.copy {
+            copied_as(ledger, name)
+        } else {
+            name
+        };
+        let living = ledger.named(log);
+        let gone = deleted.key(log).and_then(|key| deleted.get(&key));
         let (kind, detail) = if living.iter().any(|log| ledger.logs[*log].is_finished()) {
             let detail = "not what was written to any log of that name";
             (LogFindingKind::Changed, detail.to_owned())
         } else if !living.is_empty() {
-            let detail = "another file beside the log of that name";
+            let detail =
+                "the record does not say what it held, so it was never copied, but it is there";
             (LogFindingKind::Added, detail.to_owned())
         } else if let Some(DeletedLog { at, sha256, .. }) = gone {
             match sha256 {
@@ -364,7 +401,8 @@ fn compare(ledger: &Ledger, files: &mut Names<Found>, check: &mut LogCheck) {
 }
 
 /// Lists the logs the app deleted, but for those that are there as they
-/// were: someone put one back. The last of each name is returned.
+/// were: a copy keeps them, or someone put one back. The last of each name
+/// is returned.
 fn compare_deleted(
     ledger: &Ledger,
     files: &mut Names<Found>,
@@ -376,8 +414,8 @@ fn compare_deleted(
             State::Finished { sha256, .. } => Some(sha256.clone()),
             State::Started | State::Earlier => None,
         });
-        // Another log can have the name by now.
-        let its_own = ledger.named(&deleted.file).is_empty();
+        // In the log folder, another log can have the name by now.
+        let its_own = check.copy || ledger.named(&deleted.file).is_empty();
         let log = DeletedLog {
             file: deleted.file.clone(),
             at: deleted.at.clone(),
@@ -387,7 +425,7 @@ fn compare_deleted(
             last.insert(log.file.clone(), log.clone());
         }
         match &log.sha256 {
-            Some(sha256) if its_own && holds(files, &log.file, sha256, check) => {
+            Some(sha256) if its_own && holds(files, ledger, &log.file, sha256, false, check) => {
                 check.unchanged += 1;
             }
             _ => check.deleted.push(log),
@@ -397,34 +435,78 @@ fn compare_deleted(
     last
 }
 
-/// Whether the file `name`, not told yet, holds what has the hash `sha256`;
-/// it is told then.
-fn holds(files: &mut Names<Found>, name: &str, sha256: &str, check: &mut LogCheck) -> bool {
-    let Some(name) = files.key(name) else {
-        return false;
-    };
-    let file = files.get_mut(&name).expect("it is a key");
-    if file.told {
-        return false;
+/// Whether a file where the log `name` can be holds what has the hash
+/// `sha256`; it is told then. `again`: also one that was told.
+fn holds(
+    files: &mut Names<Found>,
+    ledger: &Ledger,
+    name: &str,
+    sha256: &str,
+    again: bool,
+    check: &mut LogCheck,
+) -> bool {
+    for place in places(files, ledger, name, check.copy) {
+        let file = files.get_mut(&place).expect("it is a place");
+        if file.told && !again {
+            continue;
+        }
+        if file.hash.is_none() {
+            file.hash = Some(match hash_file(&file.path) {
+                Ok((_, now)) => Some(now),
+                Err(error) => {
+                    check.finding(LogFindingKind::Unreadable, &place, error.to_string());
+                    None
+                }
+            });
+        }
+        if file.hash.as_ref().and_then(Option::as_deref) == Some(sha256) {
+            file.told = true;
+            return true;
+        }
     }
-    if file.hash.is_none() {
-        file.hash = Some(match hash_file(&file.path) {
-            Ok((_, now)) => Some(now),
-            Err(error) => {
-                check.finding(LogFindingKind::Unreadable, &name, error.to_string());
-                None
-            }
-        });
+    false
+}
+
+/// The files the log `name` can be: the one of that name and, in a copy,
+/// those beside it that were copied while it was taken.
+fn places(files: &Names<Found>, ledger: &Ledger, name: &str, copy: bool) -> Vec<String> {
+    let mut places: Vec<String> = files.key(name).into_iter().collect();
+    if copy {
+        let beside = files.starting(&format!("{name} ("));
+        let its_own = |place: &String| fold(copied_as(ledger, place)) == fold(name);
+        places.extend(beside.into_iter().filter(its_own));
     }
-    file.told = file.hash.as_ref().and_then(Option::as_deref) == Some(sha256);
-    file.told
+    places
+}
+
+/// The name of the log that the file `file` of a copy is: without the number
+/// it got (`name (2)` and so on), unless the record knows it by that.
+fn copied_as<'a>(ledger: &Ledger, file: &'a str) -> &'a str {
+    let numbered = file
+        .strip_suffix(')')
+        .and_then(|name| name.rsplit_once(" ("));
+    match numbered {
+        Some((name, n))
+            if !n.is_empty()
+                && n.bytes().all(|byte| byte.is_ascii_digit())
+                && ledger.named(file).is_empty() =>
+        {
+            name
+        }
+        _ => file,
+    }
 }
 
 /// Whether a file is in the folder and not in the record, or the other way.
-fn names_differ(files: &Names<Found>, ledger: &Ledger) -> bool {
+fn names_differ(files: &Names<Found>, ledger: &Ledger, copy: bool) -> bool {
     let deleted: BTreeSet<&str> = ledger.deleted.iter().map(|log| &*log.file).collect();
-    let unknown = |name: &str| ledger.named(name).is_empty() && !deleted.contains(name);
-    let away = |log: &Log| files.key(log.name()).is_none();
+    let unknown = |name: &str| {
+        let log = if copy { copied_as(ledger, name) } else { name };
+        ledger.named(log).is_empty() && !deleted.contains(log)
+    };
+    let away = |log: &Log| {
+        (log.is_finished() || !copy) && places(files, ledger, log.name(), copy).is_empty()
+    };
     files.iter().any(|(name, _)| unknown(name)) || ledger.living().any(away)
 }
 
@@ -573,7 +655,7 @@ fn read_day(
     before: Option<&(String, Option<String>)>,
     kept: Option<&str>,
 ) -> io::Result<Option<String>> {
-    let mut lines = integrity::whole_lines(folder, name)?;
+    let (mut lines, _) = integrity::whole_lines(folder, name, 0)?;
     let mut last: Option<String> = None;
     let mut number = 0;
     // A line without its end is not read: it is being written now, or was

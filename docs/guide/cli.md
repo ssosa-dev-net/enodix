@@ -631,6 +631,7 @@ that proves and what it does not):
 enodix-cli logs check                       # the folder the app logs to
 enodix-cli logs check /mnt/archive/logs     # another one, or a copy
 enodix-cli logs check --expect 3f9c...e1    # with a hash kept elsewhere
+enodix-cli logs check --copy /mnt/copies/NOC-PC7-1a2b3c4d
 ```
 
 Without a folder it takes the one in Preferences, or the app's own; a folder a
@@ -648,9 +649,18 @@ write the folder can add such an entry. The logs started since are counted.
 That the hash is still there says nothing by itself; the last line says what
 follows from it and the rest together.
 
-`--json` prints one object instead: `format` (1), `passed`, `folder`, `days`
+`--copy` says that the folder is one the app copies logs to
+([Copies of the logs elsewhere](sessions.md#copies-of-the-logs-elsewhere)).
+Only you can say so: nothing in the folder does. Logs that were never finished
+are then not missing but listed as `not copied`, and logs the app deleted by
+age may still be there, with a number after their name (`r1.log (2)`) if a
+later log had it too. A file whose contents the record does not know is
+`changed` or `added` all the same.
+
+`--json` prints one object instead: `format` (1), `passed`, `folder`, `copy`
+(whether `--copy` was given), `days`
 and `entries` (of the record), `unchanged` (a count), `findings` (each with
-`kind`, `file` and `detail`), `unfinished` and `earlier` (file names),
+`kind`, `file` and `detail`), `unfinished`, `notCopied` and `earlier` (file names),
 `deleted` (each log deleted by age, as the record says: `file`, `at` and
 `sha256`, null if the log was never finished), `last` (`file`, `at`,
 `hash`), `keptFound` (whether the `--expect` hash was
@@ -660,8 +670,8 @@ the logs: `moved`, each with `from`, `file` and `at`, and `deleted`,
 
 It ends with status 0 when everything is as recorded, 1 when something is not
 or the folder has no record, and 2 for a command line it does not understand.
-Unfinished logs and files from before the record began do not change the
-status.
+Unfinished logs, those not copied for that reason, and files from before the
+record began do not change the status.
 
 ## Remove every saved login
 

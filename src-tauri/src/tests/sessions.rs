@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use enodix_core::logging::check_copy;
 use serde_json::{json, Value};
 use tauri::async_runtime::block_on;
 use tempfile::TempDir;
@@ -47,7 +48,7 @@ fn host(id: &str) -> Value {
 #[test]
 fn an_ssh_host_opens_asks_for_its_key_and_logs_in_with_its_profile() {
     let server = block_on(TestSshServer::start());
-    let (_temp, root) = workspace(&[(
+    let (temp, root) = workspace(&[(
         "r1.yaml",
         format!(
             "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n",
@@ -67,6 +68,20 @@ fn an_ssh_host_opens_asks_for_its_key_and_logs_in_with_its_profile() {
             },
         }),
     );
+    // Its log is copied too (#154), to a folder that can be one.
+    let copies = temp.path().join("copies");
+    fs::create_dir(&copies).unwrap();
+    let mut preferences = app.call("preferences_get", json!({}));
+    preferences["logCopyFolder"] = json!("copies");
+    let refused = app
+        .invoke("preferences_save", json!({ "preferences": preferences }))
+        .unwrap_err();
+    assert!(
+        refused.as_str().unwrap().contains("not a full path"),
+        "{refused}"
+    );
+    preferences["logCopyFolder"] = json!(copies);
+    app.call("preferences_save", json!({ "preferences": preferences }));
 
     let mut session = app.open_session(json!({ "kind": "host", "id": host("r1.yaml") }));
     assert_eq!(session.opened["transport"], "ssh");
@@ -93,6 +108,24 @@ fn an_ssh_host_opens_asks_for_its_key_and_logs_in_with_its_profile() {
     let check = app.call("logs_check", json!({}));
     assert_eq!(check["passed"], true, "{check}");
     assert_eq!(check["unchanged"], 1, "{check}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let copy = fs::read_dir(&copies).unwrap().next();
+        let copy = copy.and_then(|copy| check_copy(&copy.unwrap().path(), None).ok());
+        // Before that it says that the log is not finished.
+        if copy
+            .as_ref()
+            .is_some_and(|copy| copy.passed && copy.unchanged == 1)
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{copy:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let settings = app.call("log_settings", json!({}));
+    assert_eq!(settings["copies"]["folder"]["target"], json!(copies));
+    assert_eq!(settings["copies"]["folder"]["problem"], Value::Null);
+    assert_eq!(settings["copiesProblem"], Value::Null);
     app.workspace_answers();
 }
 

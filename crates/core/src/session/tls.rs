@@ -197,6 +197,25 @@ fn system_roots() -> &'static SystemRoots {
     })
 }
 
+/// A TLS client that takes only a certificate one of the system's
+/// authorities vouches for, for the name asked for (the syslog server of
+/// the session logs, #154): nobody is there to be asked about another.
+pub(crate) fn system_client_config() -> Result<Arc<ClientConfig>, String> {
+    let system = system_roots();
+    if let Some(problem) = &system.problem {
+        return Err(format!(
+            "this computer's list of trusted certificate authorities {problem}"
+        ));
+    }
+    let config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|error| error.to_string())?
+            .with_root_certificates(system.roots.clone())
+            .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
 /// Refuses a CA file on a network share before anything touches it:
 /// opening `\\server\share\...` (or a drive letter mapped to one) would
 /// have Windows sign in to that server with the user's account, which

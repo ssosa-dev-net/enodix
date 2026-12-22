@@ -1753,7 +1753,7 @@ async fn whatever_the_app_does_passes_and_what_others_do_is_told() {
 }
 
 async fn a_life_of_a_log_folder(seed: u64) {
-    let mut world = World::new(seed).await;
+    let mut world = World::new(seed, 2, |logs| logs).await;
     let mut kept: Option<String> = None;
     for steps in [12, 8] {
         world.live(steps).await;

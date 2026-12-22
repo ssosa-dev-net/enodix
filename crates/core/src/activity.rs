@@ -57,7 +57,7 @@ pub enum ActivityKind {
     /// A session log that could not be closed: the disk or share did not
     /// finish writing it in time, or closing it failed (#363). The file
     /// may be missing its end. Or the record of the logs could not be
-    /// written for now (#154).
+    /// written for now, or a copy of them made (#154).
     Log,
 }
 
@@ -270,6 +270,22 @@ impl ActivityLog {
             what: format!("record of the session logs not written, tried again: {reason}"),
             hosts: Vec::new(),
             outcome: Some(folder.display().to_string()),
+            digest: None,
+            workspace: None,
+            run: None,
+        })
+    }
+
+    /// Keeps what went wrong with the copies of the session logs that go to
+    /// `target`, a folder or a syslog server (#154).
+    pub fn logs_not_copied(&self, target: &str, what: &str) -> Result<(), ActivityError> {
+        self.keep(&ActivityEntry {
+            at: now(),
+            kind: ActivityKind::Log,
+            operator: Some(Operator::here(&self.app_version)),
+            what: format!("copy of the session logs: {what}"),
+            hosts: Vec::new(),
+            outcome: Some(target.to_owned()),
             digest: None,
             workspace: None,
             run: None,

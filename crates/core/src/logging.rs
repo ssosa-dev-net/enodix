@@ -37,23 +37,28 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 mod check;
+mod copies;
 mod integrity;
 mod ledger;
 mod machine;
 mod migrate;
 mod retention;
 mod root;
+mod syslog;
 mod template;
 
 pub use check::{
-    check_logs, DeletedLog, LastEntry, LogCheck, LogFinding, LogFindingKind, MovedLog, SinceKept,
+    check_copy, check_logs, DeletedLog, LastEntry, LogCheck, LogFinding, LogFindingKind, MovedLog,
+    SinceKept,
 };
+pub use copies::{read_copy_settings, LogCopies, LogCopyStatus, LogCopyTarget};
 pub use integrity::{wait_until_recorded, RECORD_FOLDER};
 pub use migrate::Migrated;
 pub use root::{approve_suggestion, choose_root, LogFolderSuggestion, LogRoot, LogRootSource};
+pub use syslog::{SyslogAddress, SyslogTransport};
 pub use template::{LogNameTemplate, NameValues, DEFAULT_TEMPLATE, FIELDS};
 
-use integrity::{Entry, Event};
+use integrity::{Entry, Event, Outside};
 #[cfg(windows)]
 pub(crate) use machine::system_user;
 pub(crate) use machine::this_machine;
@@ -100,6 +105,8 @@ pub struct LogFolder {
     approvals: Option<crate::approvals::Approvals>,
     /// Where a log that could not be closed is listed (#363).
     activity: Option<ActivityLog>,
+    /// Where else logs are copied (#154), if the user says so.
+    copies: LogCopies,
     /// Set when `root` is what a workspace suggests.
     suggested: Option<SuggestedRoot>,
 }
@@ -112,8 +119,23 @@ impl LogFolder {
             template: LogNameTemplate::default(),
             approvals: None,
             activity: None,
+            copies: LogCopies::default(),
             suggested: None,
         }
+    }
+
+    /// The same folder, its logs copied where `copies` say (#154), now and
+    /// whenever that changes.
+    #[must_use]
+    pub fn with_copies(mut self, copies: LogCopies) -> Self {
+        self.copies = copies;
+        self
+    }
+
+    /// Copies what was logged here and not copied yet: while the folder for
+    /// copies was away, or before there was one.
+    pub fn catch_up_copies(&self) {
+        self.copies.catch_up(&self.root);
     }
 
     /// The same folder, its logs that could not be closed (the disk or
@@ -320,6 +342,7 @@ impl LogFolder {
         let mut log = SessionLog::new(folder);
         log.app.clone_from(&self.app);
         log.activity.clone_from(&self.activity);
+        log.copies = self.copies.clone();
         log.suggested.clone_from(&self.suggested);
         log.root.clone_from(&self.root);
         log.unshare_suggested();
@@ -350,7 +373,15 @@ impl LogFolder {
                 (from != file).then_some((moved.at, Event::Entry(Entry::Moved { from, file })))
             })
             .collect();
-        integrity::record(&self.root, events, self.activity.as_ref());
+        integrity::record(
+            &self.root,
+            events,
+            Outside {
+                activity: self.activity.clone(),
+                copies: self.copies.clone(),
+                app: app_name(self.app.as_deref()).to_owned(),
+            },
+        );
     }
 }
 
@@ -368,6 +399,13 @@ impl MovedFile {
         fs::rename(&from, &to)?;
         Ok(Self { from, to, at })
     }
+}
+
+/// The name in what [`LogFolder::with_app`] keeps; empty if the app gave
+/// none.
+fn app_name(app: Option<&str>) -> &str {
+    app.and_then(|app| app.rsplit_once(' '))
+        .map_or("", |(name, _)| name)
 }
 
 /// A log folder a workspace suggests, used because the user approved it
@@ -447,6 +485,8 @@ pub struct SessionLog {
     actions: bool,
     /// Where the log is listed if it cannot be closed (#363).
     activity: Option<ActivityLog>,
+    /// Where else the log is copied (#154).
+    copies: LogCopies,
 }
 
 /// Where notes for a connection's log are handed in (#153): the logger
@@ -564,6 +604,7 @@ impl SessionLog {
             clock: None,
             actions: true,
             activity: None,
+            copies: LogCopies::default(),
         }
     }
 
@@ -679,7 +720,17 @@ impl SessionLog {
     /// Hands `events`, each with when it happened, to the record of the log
     /// folder `root` (#154); never waits for the disk.
     fn record(&self, root: &Path, events: Vec<(chrono::DateTime<chrono::Local>, Event)>) {
-        integrity::record(root, events, self.activity.as_ref());
+        let to = Outside {
+            activity: self.activity.clone(),
+            copies: self.copies.clone(),
+            app: app_name(self.app.as_deref()).to_owned(),
+        };
+        integrity::record(root, events, to);
+    }
+
+    /// The file `name` of this log, as the record names it.
+    fn record_name(&self, name: &str) -> Option<String> {
+        integrity::record_name(self.root(), &self.folder().join(name))
     }
 
     /// The same log, also writing what the device sent, byte for byte, to
@@ -1757,7 +1808,15 @@ impl Writer {
         let path = self.path();
         self.text
             .write(text.as_bytes())
-            .map_err(|error| LogFailure::new(&path, &error))
+            .map_err(|error| LogFailure::new(&path, &error))?;
+        // To the syslog server, if there is one (#154): queued, or dropped.
+        if self.log.copies.wants_lines() {
+            if let Some(file) = self.log.record_name(&self.name) {
+                let app = app_name(self.log.app.as_deref());
+                self.log.copies.lines(app, &file, text);
+            }
+        }
+        Ok(())
     }
 }
 

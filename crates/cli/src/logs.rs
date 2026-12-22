@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use enodix_core::import::netbox::visible;
-use enodix_core::logging::{check_logs, LogCheck, LogFindingKind};
+use enodix_core::logging::{check_copy, check_logs, LogCheck, LogFindingKind};
 use enodix_core::preferences::Preferences;
 use serde_json::json;
 
@@ -22,11 +22,12 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
     }
 }
 
-/// `check [<log folder>] [--expect <hash>] [--json]`.
+/// `check [<log folder>] [--copy] [--expect <hash>] [--json]`.
 fn check(args: &[String]) -> Result<(), Failure> {
     let mut folder: Option<&str> = None;
     let mut expect: Option<&str> = None;
     let mut as_json = false;
+    let mut copy = false;
     let mut options_ended = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -53,14 +54,25 @@ fn check(args: &[String]) -> Result<(), Failure> {
                 }
             }
             ("--json", None) => as_json = true,
+            ("--copy", None) => copy = true,
             _ => return Err(unknown_option(arg)),
         }
     }
     let folder = match folder {
         Some(folder) => PathBuf::from(folder),
+        None if copy => {
+            return Err(Failure::Usage(
+                "--copy needs the folder the logs are copied to".into(),
+            ))
+        }
         None => own_folder()?,
     };
-    let checked = check_logs(&folder, expect).map_err(|error| {
+    let checked = if copy {
+        check_copy(&folder, expect)
+    } else {
+        check_logs(&folder, expect)
+    };
+    let checked = checked.map_err(|error| {
         Failure::Error(format!(
             "the logs in {} cannot be checked: {error}",
             folder.display()
@@ -98,7 +110,8 @@ fn own_folder() -> Result<PathBuf, Failure> {
 }
 
 fn told(check: &LogCheck) -> String {
-    let mut text = format!("Logs in {}\n", check.folder.display());
+    let what = if check.copy { "Copies of logs" } else { "Logs" };
+    let mut text = format!("{what} in {}\n", check.folder.display());
     for finding in &check.findings {
         let kind = match finding.kind {
             LogFindingKind::Record => "record",
@@ -116,6 +129,12 @@ fn told(check: &LogCheck) -> String {
     for name in &check.unfinished {
         text.push_str(&format!(
             "unfinished {}: not checked, still being written or {PRODUCT} stopped before its end\n",
+            visible(name)
+        ));
+    }
+    for name in &check.not_copied {
+        text.push_str(&format!(
+            "not copied {}: never finished, it was open when this was copied or {PRODUCT} stopped before its end\n",
             visible(name)
         ));
     }
@@ -185,8 +204,13 @@ fn told(check: &LogCheck) -> String {
     }
     if !check.earlier.is_empty() {
         text.push_str(&format!(
-            "{} from before the record began, which it only names: not checked\n",
-            count(check.earlier.len(), "log")
+            "{} from before the record began, which it only names: {}\n",
+            count(check.earlier.len(), "log"),
+            if check.copy {
+                "not copied"
+            } else {
+                "not checked"
+            }
         ));
     }
     if let Some(last) = &check.last {
