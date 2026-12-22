@@ -827,6 +827,31 @@ fn control_characters_do_not_hide_a_guarded_command() {
     assert!(AntiIdleText::new(" ").why_asked_every_time().is_none());
 }
 
+/// Between two keys that run the line, or completed by a tab (#470): also
+/// where the next interval brings the tab, and where a key moved the cursor.
+#[test]
+fn a_command_between_two_controls_or_completed_by_a_tab_is_never_typed() {
+    let guard = CommandGuard::everywhere();
+    for text in [
+        "x\u{f}reload\u{f}y",
+        "x\u{f}re\0load\u{1a}y",
+        "rebo\t\r",
+        "\t\rrebo",
+        "bo\u{1}re\t\r",
+    ] {
+        let checked = AntiIdleText::new(text).guarded_by(&guard);
+        let why = checked.refusal(Encoding::Utf8);
+        assert!(
+            why.as_deref().is_some_and(|why| why.contains("guarded")),
+            "{text:?}: {why:?}"
+        );
+    }
+    for text in ["\t", " \t\r", "\u{f}", "\u{1}\t", "show ver\t\r"] {
+        let checked = AntiIdleText::new(text).guarded_by(&guard);
+        assert_eq!(checked.refusal(Encoding::Utf8), None, "{text:?}");
+    }
+}
+
 /// The text is typed again at every interval (#462): what it leaves on the
 /// command line and what it begins with make one line.
 #[test]

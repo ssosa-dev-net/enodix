@@ -270,6 +270,24 @@ async fn one_that_completes_a_guarded_command_later_is_never_sent_nor_asked_abou
     }
 }
 
+/// The longest texts a workspace may give, full of control characters, are
+/// checked in every order while a session opens (#470).
+#[test]
+fn the_longest_texts_full_of_control_characters_are_checked_at_once() {
+    let started = Instant::now();
+    for piece in ["\\x01a", "\\x0fa", "\\x01\\t", "\\x0f?"] {
+        let settings = format!(
+            "address: 127.0.0.1\nanti_idle: 60\nanti_idle_send: \"{}\"\nbreak_sequence: \"{}\"\n",
+            piece.repeat(128),
+            piece.repeat(16),
+        );
+        let (_temp, workspace) = workspace_of(&settings, "");
+        assert!(options_of(&workspace).break_sequence.is_some());
+    }
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
 /// The host's anti-idle text is typed into the same line, before the
 /// sequence or after it: together they must not make a guarded command.
 #[tokio::test]
@@ -299,6 +317,11 @@ async fn one_that_makes_a_guarded_command_with_the_anti_idle_text_is_never_sent(
         ),
         (
             "anti_idle: 60\nanti_idle_send: \"t\\rreb\"\nbreak_sequence: o\n",
+            true,
+        ),
+        // A tab of the one completes the word of the other (#470).
+        (
+            "anti_idle: 60\nanti_idle_send: \"\\t\\r\"\nbreak_sequence: rebo\n",
             true,
         ),
         // A key of the one that moves the cursor among the letters of the

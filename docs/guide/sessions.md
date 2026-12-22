@@ -719,7 +719,10 @@ a script job you let drive the session
 sends, each line whole. A line with control characters in it is read the
 ways the device may take them: as it is, each one as a blank, `^U` or
 `^C` clearing what came before, backspace or `^?` rubbing out a
-character, `^W` a word, each one dropped. Such a line is checked even
+character, `^W` a word, each one dropped, and each one ending the line, so
+that `x`, `^O`, `reload`, `^O` and `y` is asked about too. In a very long
+line (hundreds of kilobytes, as when a binary file is pasted by mistake)
+only the first 256 bytes after each are read so. Such a line is checked even
 without an Enter at its end, since some control keys run the line. A line
 with a `?` in it is also read without it, on every host: Cisco IOS shows
 help at a `?` and keeps it out of the line, so `reload?` or `rel?oad` and
@@ -730,7 +733,12 @@ host: after an ambiguous start of a word a tab leaves the line as it was,
 so `re`, a tab, `load` and Enter run `reload`. A tab after `reload cancel`
 or a soft BGP reset counts as a blank. A pasted table asks nothing for its
 tabs, unless the first cells of a row join up into one of these commands
-(`RE`, a tab, `Load`). It does not see:
+(`RE`, a tab, `Load`). In a Linux shell a tab completes a word that begins
+one command only, so `rebo`, a tab and Enter run `reboot`: a command that
+has no short forms (`reboot`, `poweroff`, `halt`, `systemctl reboot`, or one
+your workspace writes in full) also counts from its first three letters when
+a tab ends the command, and with its last one or two letters left out when
+more follows the tab (`rebo`, a tab, `-f`). It does not see:
 
 - what you type: keys are yours, and only a paste is checked;
 - a line pasted with no line break: it runs nothing until you press
@@ -749,6 +757,9 @@ tabs, unless the first cells of a row join up into one of these commands
 - a line in which one tab separates words and another does nothing inside a
   word (`configure`, a tab, `re`, a tab, `place`): its tabs are read all as
   blanks, or all as nothing;
+- a tab that completes a shorter start than that with more after it (`pow`,
+  a tab, `-f`), or that completes a word before the command (`sud`, a tab,
+  `reboot`);
 - a shell's wildcards: `/sbin/re?oot`, `/sbin/reb*` and `/sbin/re[b]oot` all
   run `/sbin/reboot`;
 - a form shorter than the app's: each platform's shortest forms were
