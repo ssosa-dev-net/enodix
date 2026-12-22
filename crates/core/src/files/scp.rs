@@ -825,6 +825,17 @@ impl Scp {
         }
     }
 
+    /// Wipes and drops the device's password alone (#453: the device
+    /// refused it, and let the tab in by other answers): each transfer's
+    /// login asks for it from now on, instead of sending it again.
+    pub(crate) fn ask_password(&self) {
+        self.target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .auth
+            .forget_secret();
+    }
+
     /// Whether its login was dropped ([`Self::forget_login`]).
     pub fn login_forgotten(&self) -> bool {
         self.forgotten.load(std::sync::atomic::Ordering::SeqCst)

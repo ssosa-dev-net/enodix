@@ -8,20 +8,22 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use enodix_core::credentials::AddressChange;
 use enodix_core::files::{
-    existing_locally, follow, list_local, local_roots, local_start, Added, BrowserEvent, BrowserId,
-    EditFormat, EditOpened, EntryKind, FileBrowsers, FileVersion, FolderPlan, FolderRunId,
-    FolderStarted, FolderSummary, Listing, LocalListing, Permissions, PlanId, ResumeOffer,
-    SaveOptions, SaveOutcome, Space, SyncMode, SyncPlan, TransferId, TransferState, TransferWatch,
+    existing_locally, follow, list_local, local_roots, local_start, Added, BrowseSettings,
+    BrowserEvent, BrowserId, EditFormat, EditOpened, EntryKind, FileBrowsers, FileVersion,
+    FolderPlan, FolderRunId, FolderStarted, FolderSummary, Listing, LocalListing, Permissions,
+    PlanId, ResumeOffer, SaveOptions, SaveOutcome, Space, SyncMode, SyncPlan, TransferId,
+    TransferState, TransferWatch,
 };
 use enodix_core::known_hosts::KnownHosts;
-use enodix_core::session::{HostKeyDecision, QuestionId};
+use enodix_core::session::{HostKeyDecision, HostWay, QuestionId, TypedLogin};
 use enodix_core::workspace::HostId;
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::State;
 
-use super::{calling_window, with_open_profiles, Prompted, Shell, WebviewWindow};
+use super::{calling_window, with_open_profiles, Prompted, ReconnectFailure, Shell, WebviewWindow};
 
 /// The open browsers, and the trusted host keys they check against (the
 /// sessions' own).
@@ -30,12 +32,17 @@ pub(super) struct FileTabs {
     pub(super) known_hosts: KnownHosts,
 }
 
-/// Opens a browser on the open workspace's host `host`: with its stored
-/// profile, or with `credentials` the user typed. It starts in `folder`
+/// Opens a browser on the open workspace's host `host`: with `credentials`
+/// the user typed, else with the ones typed for `before` if the core kept
+/// them (refused, as a terminal's reconnect is, while they would go to a
+/// new address the user has not `confirmed`, #453), else with its stored
+/// profile. `before` is the tab's browser until now, which this one
+/// replaces; refused, it stays as it is. It starts in `folder`
 /// (a reconnect's), else in the host's platform file folder, else in the
 /// login's folder. Its events arrive on `on_event`. The browser belongs to
 /// the calling window (the main one or a session window, #167): closing that
 /// window's tab leaves another window's tab to the same host alone.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(super) async fn files_open(
     window: WebviewWindow,
@@ -44,24 +51,26 @@ pub(super) async fn files_open(
     host: HostId,
     credentials: Option<Prompted>,
     folder: Option<String>,
+    before: Option<BrowserId>,
+    confirmed: Option<Vec<AddressChange>>,
     on_event: Channel<BrowserEvent>,
-) -> Result<BrowserId, String> {
+) -> Result<BrowserId, ReconnectFailure> {
     let owner = calling_window(&window)?;
+    let typed =
+        credentials.map(|Prompted { username, password }| TypedLogin { username, password });
     // A lock while the login is read keeps nothing of it (#96).
     let as_of = files.browsers.locks();
-    let (target, moves) = with_open_profiles(&shell, |profiles| {
-        // Before the target, which keeps a key login's new address (#93):
-        // the host-key card says it.
+    let session = with_open_profiles(&shell, |profiles| {
         profiles.files_refusal(&host)?;
-        let moves = profiles.address_changes(&host)?;
-        let target = match credentials {
-            Some(Prompted { username, password }) => {
-                profiles.prompted_target(&host, username, password)
-            }
-            None => profiles.profile_target(&host),
-        }?;
-        Ok((target, moves))
-    })?;
+        let again = before.filter(|_| typed.is_none()).and_then(|before| {
+            let confirmed = confirmed.as_deref().unwrap_or_default();
+            files.browsers.again(before, profiles, confirmed)
+        });
+        Ok(match again {
+            Some(again) => again,
+            None => Ok(profiles.host_session(&host, HostWay::Ssh { typed })?),
+        })
+    })??;
     let (start, platform, check) = {
         let workspace = shell.workspace();
         let workspace = workspace.as_ref();
@@ -75,16 +84,15 @@ pub(super) async fn files_open(
             .unwrap_or_default();
         (start, platform, check)
     };
-    let (id, mut events) = files.browsers.open_checking_as_of(
-        host.as_str(),
-        target,
-        files.known_hosts.clone(),
+    let settings = BrowseSettings {
         start,
-        platform.as_ref(),
+        platform: platform.as_ref(),
         check,
-        moves,
-        as_of,
-    );
+    };
+    let (id, mut events) = files
+        .browsers
+        .open_session(session, files.known_hosts.clone(), settings, as_of, before)
+        .map_err(|error| error.to_string())?;
     files.browsers.set_owner(id, owner.0);
     tauri::async_runtime::spawn(async move {
         while let Some(event) = events.recv().await {

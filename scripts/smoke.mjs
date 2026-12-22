@@ -101,6 +101,9 @@ const FORWARD_PORT = 22729;
 const TFTP_PORT = 22740;
 // Where the temporary SFTP server listens (#137), on 127.0.0.1 (TCP).
 const SFTP_PORT = 22750;
+// Where the temporary FTP server listens (#137), on 127.0.0.1 (TCP). Its
+// passive transfers use the ports it always does (28021-28036).
+const FTP_PORT = 22760;
 const DEVTOOLS_PORT = 9333;
 // A port of this computer nobody listens on, for the refused connection.
 const CLOSED_PORT = 1;
@@ -198,6 +201,7 @@ async function closePreferences(evaluate) {
  * host's header that holds each action, by the action's own marker. */
 const HOST_MENU_OF = {
   "data-open-files": "open",
+  "data-open-forwards": "open",
   "data-open-logs": "open",
   "data-open-config-history": "open",
   "data-host-run-snippet": "run",
@@ -4171,6 +4175,8 @@ async function main() {
   await tftpServer({ evaluate, screenshot, step });
 
   await sftpServer({ evaluate, screenshot, step });
+
+  await ftpServer({ evaluate, screenshot, step });
 
   await secureCrtImport({ evaluate, fillForm, text, screenshot, step });
 
@@ -8716,6 +8722,226 @@ async function sftpServer({ evaluate, screenshot, step }) {
   step("Stop in the status line closed the SFTP server's port");
 }
 
+/**
+ * Fetches `file` from the FTP server on 127.0.0.1:`port` as a device does:
+ * logs in, asks for a passive port (`PASV`) and reads the file from it.
+ * `{ data, transferPort }`, or `{ error }` with what went wrong.
+ */
+async function ftpGet(port, { username, password }, file, wait = 5000) {
+  const control = tcpConnect(port, "127.0.0.1");
+  let text = "";
+  let gone = null;
+  let wake = () => {};
+  control.on("data", (chunk) => {
+    text += chunk.toString("latin1");
+    wake();
+  });
+  control.on("error", (error) => {
+    gone = error.code ?? "error";
+    wake();
+  });
+  control.on("close", () => {
+    gone ??= "closed";
+    wake();
+  });
+  /** The next reply (all here are one line), which must start with `code`. */
+  const reply = async (code) => {
+    const until = Date.now() + wait;
+    while (!text.includes("\r\n")) {
+      if (gone) throw new Error(`${gone}, not ${code}`);
+      if (Date.now() > until) throw new Error(`no ${code} in time`);
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 200);
+        wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+    }
+    const line = text.slice(0, text.indexOf("\r\n"));
+    text = text.slice(line.length + 2);
+    if (!line.startsWith(`${code} `)) throw new Error(line);
+    return line;
+  };
+  const say = (command, code) => {
+    control.write(`${command}\r\n`);
+    return reply(code);
+  };
+  try {
+    await reply(220);
+    await say(`USER ${username}`, 331);
+    await say(`PASS ${password}`, 230);
+    await say("TYPE I", 200);
+    const passive = await say("PASV", 227);
+    const numbers = passive.match(/\((\d+(?:,\d+){5})\)/)[1].split(",");
+    const transferPort = Number(numbers[4]) * 256 + Number(numbers[5]);
+    const transfer = tcpConnect(transferPort, "127.0.0.1");
+    const received = new Promise((resolve, reject) => {
+      const chunks = [];
+      transfer.on("data", (chunk) => chunks.push(chunk));
+      transfer.on("end", () => resolve(Buffer.concat(chunks).toString()));
+      transfer.on("error", reject);
+    });
+    // Waited for below, or not at all when the server refuses the file.
+    received.catch(() => {});
+    try {
+      await say(`RETR ${file}`, 150);
+      const data = await received;
+      await reply(226);
+      await say("QUIT", 221);
+      return { data, transferPort };
+    } finally {
+      transfer.destroy();
+    }
+  } catch (error) {
+    return { error: String(error.message ?? error) };
+  } finally {
+    control.destroy();
+  }
+}
+
+/**
+ * The temporary FTP server (#137): the palette opens its panel, which says
+ * that FTP is not encrypted and starts read only, for the open sessions'
+ * devices, on port 21 by default. Started on 127.0.0.1 answering any
+ * address, it shows the login made for this start and is in the status
+ * line; a device logs in and fetches a file over a passive port of those
+ * the panel names, a path outside the folder and an anonymous login are
+ * refused; Stop in the status line closes it.
+ */
+async function ftpServer({ evaluate, screenshot, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const SMOKE_CONFIG = "hostname smoke\n";
+  const folder = join(userData, "ftp");
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "smoke.cfg"), SMOKE_CONFIG);
+
+  await pressKey(evaluate, "k", "KeyK", CTRL);
+  await until("the palette", () => exists("input[name=palette-query]"));
+  await paletteChoose(
+    evaluate,
+    "ftp server",
+    '[data-palette-command="ftp-server"]',
+  );
+  await until("the FTP panel's form", () =>
+    exists("[data-dialog=ftp] [data-ftp-form]"),
+  );
+  await until("the FTP panel's addresses", () =>
+    evaluate(
+      `document.querySelectorAll("[name=ftp-address] option").length > 0`,
+    ),
+  );
+  const defaults = await evaluate(`(() => {
+    const field = (name) => document.querySelector("[name=" + name + "]");
+    return {
+      any: field("ftp-any-address").checked,
+      write: field("ftp-allow-write").checked,
+      port: field("ftp-port").value,
+      minutes: field("ftp-minutes").value,
+      warning: document.querySelector("[data-ftp-warning]")?.textContent ?? "",
+    };
+  })()`);
+  if (
+    defaults.any ||
+    defaults.write ||
+    defaults.port !== "21" ||
+    defaults.minutes !== "30" ||
+    !defaults.warning.includes("not encrypted")
+  )
+    fail(`the FTP form's defaults: ${json(defaults)}`);
+  if (await exists("[data-status-line] [data-status-ftp]"))
+    fail("the status line shows an FTP server before one started");
+
+  await evaluate(`(() => {
+    const set = (name, value, event) => {
+      const input = document.querySelector("[name=" + name + "]");
+      if (input.type === "checkbox") input.checked = value;
+      else input.value = value;
+      input.dispatchEvent(new Event(event, { bubbles: true }));
+    };
+    set("ftp-folder", ${json(folder)}, "input");
+    set("ftp-address", "127.0.0.1", "change");
+    set("ftp-port", ${json(String(FTP_PORT))}, "input");
+    set("ftp-minutes", "5", "input");
+    set("ftp-any-address", true, "change");
+  })()`);
+  await until("the FTP loopback note", () => exists("[data-ftp-loopback]"));
+  await mouseClick(evaluate, "[data-ftp-start]");
+  const address = `127.0.0.1:${FTP_PORT}`;
+  await until("the FTP server listening", async () => {
+    const error = await evaluate(
+      `document.querySelector("[data-ftp-error]")?.textContent ?? ""`,
+    );
+    if (error) fail(`the FTP server did not start: ${error}`);
+    return exists(`[data-ftp-running="${address}"]`);
+  });
+  const login = await evaluate(`(() => {
+    const text = (selector) => document.querySelector(selector)?.textContent ?? "";
+    return {
+      username: text("[data-ftp-username]"),
+      password: text("[data-ftp-password]"),
+      ports: text("[data-ftp-passive-ports]"),
+    };
+  })()`);
+  if (
+    login.username.length < 8 ||
+    login.password.length < 16 ||
+    !/^\d+-\d+$/.test(login.ports)
+  )
+    fail(`the FTP server's login and passive ports: ${json(login)}`);
+  await until("the FTP server in the status line", () =>
+    exists(`[data-status-line] [data-status-ftp="${address}"]`),
+  );
+
+  const fetched = await ftpGet(FTP_PORT, login, "smoke.cfg");
+  const [first, last] = login.ports.split("-").map(Number);
+  if (
+    fetched.data !== SMOKE_CONFIG ||
+    fetched.transferPort < first ||
+    fetched.transferPort > last
+  )
+    fail(`a device's fetch from the FTP server: ${json(fetched)}`);
+  const outside = await ftpGet(FTP_PORT, login, "../app-data/preferences.json");
+  if (!outside.error?.startsWith("550"))
+    fail(`a path outside the FTP folder was not refused: ${json(outside)}`);
+  const anonymous = await ftpGet(
+    FTP_PORT,
+    { username: "anonymous", password: "smoke@example.com" },
+    "smoke.cfg",
+  );
+  if (!anonymous.error?.startsWith("530"))
+    fail(`an anonymous login was not refused: ${json(anonymous)}`);
+  await until("the fetch and the refusals in the FTP log", () =>
+    evaluate(`(() => {
+      const row = (file) => document.querySelector('[data-ftp-log-row="' + file + '"]')?.dataset.ftpOutcome;
+      return row("/smoke.cfg") === "sent" && row("../app-data/preferences.json") === "refused" && row("anonymous") === "refused";
+    })()`),
+  );
+  await checkContrast(evaluate, "FTP panel");
+  await screenshot("ftp-panel");
+  step(
+    "the FTP panel started a server on 127.0.0.1 with a login of its own, said not to be encrypted; a device fetched a file over a passive port; a path outside the folder and an anonymous login were refused",
+  );
+
+  await mouseClick(evaluate, "[data-ftp-close]");
+  await until(
+    "the FTP panel closed",
+    async () => !(await exists("[data-dialog=ftp]")),
+  );
+  await mouseClick(evaluate, "[data-status-line] [data-ftp-stop]");
+  await until(
+    "the FTP server gone from the status line",
+    async () => !(await exists("[data-status-line] [data-status-ftp]")),
+  );
+  await until("the FTP server's port closed", async () => {
+    const after = await tcpGreeting(FTP_PORT, 1500);
+    return after.refused !== undefined;
+  });
+  step("Stop in the status line closed the FTP server's port");
+}
+
 async function exportHosts({ evaluate, step }) {
   const json = (value) => JSON.stringify(value);
   await mouseClick(evaluate, "[data-add-menu]");
@@ -12101,16 +12327,19 @@ async function filesTab({
     );
   };
   // Types the login over the tab with the keyboard: the username field
-  // has the focus, Tab goes to the password, Enter sends.
-  const typeLogin = async (host) => {
+  // has the focus, Tab goes to the password, Enter sends. Asked again, the
+  // form has the username, and the focus is on the password.
+  const typeLogin = async (host, { again = false } = {}) => {
     const form = `${tabOf(host)} [data-login-prompt]`;
-    await until("the login asked over the tab", async () =>
-      evaluate(
-        `document.activeElement === document.querySelector(${json(`${form} input[name=answer-0]`)})`,
-      ),
-    );
-    await type(USERNAME);
-    await press("Tab", "Tab", 9);
+    if (!again) {
+      await until("the login asked over the tab", async () =>
+        evaluate(
+          `document.activeElement === document.querySelector(${json(`${form} input[name=answer-0]`)})`,
+        ),
+      );
+      await type(USERNAME);
+      await press("Tab", "Tab", 9);
+    }
     await until("the password field focused", () =>
       evaluate(
         `document.activeElement === document.querySelector(${json(`${form} input[name=answer-1]`)})`,
@@ -12218,7 +12447,7 @@ async function filesTab({
     );
     await screenshot("files-not-connected");
     await clickOn(`${tabOf(typed)} [data-files-action=reconnect]`);
-    await typeLogin(typed);
+    await typeLogin(typed, { again: true });
     // Trust and remember has the focus: Enter takes it.
     await until("the key asked again, focused", () =>
       evaluate(
@@ -12506,6 +12735,79 @@ async function filesTab({
       fail("closing the Files tabs touched the terminal");
     step(
       "closing a Files tab closes its connection (the server sees it go); the terminal is unaffected",
+    );
+
+    // A login typed in the tab (#453) connects again without being typed,
+    // but goes to a changed address only once the terminal's card is
+    // answered; Stop leaves the tab as it was. Nothing answers at 127.0.0.2,
+    // so the login is still there for the way back.
+    const moveTyped = async (address) => {
+      writeFileSync(typedFile, `address: ${address}\nport: ${SSH_PORT}\n`);
+      await until(`the move to ${address} seen`, () =>
+        evaluate(
+          `document.querySelector(${json(row(typed))})?.title.includes(${json(address)}) ?? false`,
+        ),
+      );
+    };
+    const typedCheck = `${tabOf(typed)} [data-address-check]`;
+    const reconnectAsked = async () => {
+      await clickOn(`${tabOf(typed)} [data-files-action=reconnect]`);
+      await until("the address question over the Files tab", () =>
+        exists(typedCheck),
+      );
+    };
+    await contextMenu(typed);
+    await until("Files in the context menu", () =>
+      exists("[role=menu] [data-menu=files]"),
+    );
+    await clickOn("[role=menu] [data-menu=files]");
+    await typeLogin(typed);
+    await listed(typed, "/");
+    const typedTab = await evaluate(
+      `document.querySelector(${json(tabOf(typed))}).closest(".slot").dataset.tab`,
+    );
+    await terminal("cut sftp", "cut 1 sftp connections");
+    await until(
+      "the typed login's lost connection said",
+      async () => (await filesState(typed)) === "lost",
+    );
+    await clickOn(`[data-tab-bar] [data-tab="${typedTab}"]`);
+    await until("files-typed's tab shown", () =>
+      exists(`.slot[data-tab="${typedTab}"]:not([hidden])`),
+    );
+    await moveTyped("127.0.0.2");
+    await reconnectAsked();
+    const typedAsked = await evaluate(
+      `document.querySelector(${json(typedCheck)}).textContent`,
+    );
+    if (
+      !typedAsked.includes(
+        `files-typed was 127.0.0.1 port ${SSH_PORT} and is now 127.0.0.2 port ${SSH_PORT}`,
+      ) ||
+      !typedAsked.includes("The password you typed")
+    )
+      fail(`the Files tab's address question says: ${typedAsked}`);
+    await screenshot("files-address-changed");
+    await clickOn(`${typedCheck} [data-address-check=stop]`);
+    await until(
+      "the Files tab's question gone",
+      async () => !(await exists(typedCheck)),
+    );
+    if ((await filesState(typed)) !== "lost" || !(await names(typed)).length)
+      fail("Stop did not leave the Files tab as it was");
+    await reconnectAsked();
+    await clickOn(`${typedCheck} [data-address-check=go]`);
+    await until(
+      "the try at 127.0.0.2 ended",
+      async () => (await filesState(typed)) === "failed",
+    );
+    await moveTyped("127.0.0.1");
+    await reconnectAsked();
+    await clickOn(`${typedCheck} [data-address-check=go]`);
+    await listed(typed, "/");
+    await closeFilesTab(typed);
+    step(
+      "a login typed in the Files tab connects again unasked, and to a changed address only after the question (Stop leaves the tab as it was)",
     );
 
     // From a session window (#167): the Files tab opens in that window,
@@ -19956,6 +20258,121 @@ async function screensOf080({
     );
   };
 
+  // ---- The same host's forwards without a terminal (#126), from its
+  // context menu: a tab of their own that asks what the terminal asked
+  // (nothing was remembered), opens no session, carries both, stops and
+  // starts one, and closes every port with the tab. Then the palette's
+  // action, which brings the open tab forward, and a host with none.
+  const forwardsWithoutTerminal = async ({ forwarding, targetPort }) => {
+    const id = "Lab/fwd-r1.yaml";
+    const tab = `.slot.view [data-view=forwards][data-host="${id}"]`;
+    const inTab = (selector) => `${tab} ${selector}`;
+    const card = (name) => inTab(`[data-remote-question=${name}]`);
+    const refused = (port) =>
+      readFromPort(port).then(
+        () => false,
+        (error) => error.code === "ECONNREFUSED",
+      );
+    const fromMenu = async (row) => {
+      await mouseClick(evaluate, row, { button: "right" });
+      await until("Port forwards in the context menu", () =>
+        exists("[role=menu] [data-menu=port-forwards]"),
+      );
+      await mouseClick(evaluate, "[role=menu] [data-menu=port-forwards]");
+    };
+    const rowText = (name) => text(inTab(`[data-forward-row=${name}]`));
+
+    await fromMenu(forwarding.row);
+    for (const name of ["web", "proxy"]) {
+      await until(`the question about ${name} over the tab`, () =>
+        exists(`${card(name)} [data-decision=openThisSession]:not(:disabled)`),
+      );
+      if (name === "web") {
+        if (!(await refused(FORWARD_PORT)))
+          fail("the tab's forward listened before it was approved");
+        await screenshot("forwards-tab-question");
+      }
+      await mouseClick(
+        evaluate,
+        `${card(name)} [data-decision=openThisSession]`,
+      );
+    }
+    await until("both forwards open in the tab", () =>
+      exists(
+        `${tab}[data-forwards-state=connected]:has([data-forward-row=web][data-forward-state=listening]):has([data-forward-row=proxy][data-forward-state=listening])`,
+      ),
+    );
+    if (await exists("[data-forwards-marker]"))
+      fail("forwards without a terminal opened a session");
+    const proxyPort = Number(
+      /SOCKS5 proxy on 127\.0\.0\.1:(\d+)/.exec(await rowText("proxy"))?.[1] ??
+        0,
+    );
+    if (!proxyPort) fail(`the tab lists ${await rowText("proxy")}`);
+    if ((await readFromPort(FORWARD_PORT)) !== "forward-target-ok\n")
+      fail("the tab's local forward did not reach its target");
+    if (
+      (await readThroughSocks(proxyPort, targetPort)) !== "forward-target-ok\n"
+    )
+      fail("the tab's SOCKS proxy did not reach its target");
+    await screenshot("forwards-tab");
+    step(
+      "a host's forwards opened in a tab without a terminal, after the terminal's questions, and both carried data",
+    );
+
+    await mouseClick(evaluate, inTab("[data-forward-stop=web]"));
+    await until("Start offered for the stopped forward", () =>
+      exists(inTab("[data-forward-start=web]")),
+    );
+    await until("the stopped forward's port closed", () =>
+      refused(FORWARD_PORT),
+    );
+    await mouseClick(evaluate, inTab("[data-forward-start=web]"));
+    await until("the forward open again", () =>
+      exists(inTab("[data-forward-stop=web]")),
+    );
+    if ((await readFromPort(FORWARD_PORT)) !== "forward-target-ok\n")
+      fail("the forward started again did not reach its target");
+
+    // The palette names the selected host, and shows the tab it has.
+    await mouseClick(evaluate, forwarding.row);
+    await pressKey(evaluate, "k", "KeyK", 2);
+    await until("the palette", () => exists("input[name=palette-query]"));
+    await paletteChoose(
+      evaluate,
+      "port forwards",
+      '[data-palette-command="port-forwards"]',
+    );
+    await until(
+      "the palette closed",
+      async () => !(await exists("input[name=palette-query]")),
+    );
+    const tabs = await evaluate(
+      `document.querySelectorAll(${JSON.stringify(tab)}).length`,
+    );
+    if (tabs !== 1) fail(`the host has ${tabs} Port forwards tabs`);
+
+    await closeTabOf(evaluate, tab);
+    for (const port of [FORWARD_PORT, proxyPort])
+      await until(`port ${port} closed with the tab`, () => refused(port));
+    step(
+      "one forward stopped and started again; the palette showed the same tab; closing it closed both ports",
+    );
+
+    const none = await labHost("fwd-none");
+    await fromMenu(none.row);
+    const noneTab =
+      '.slot.view [data-view=forwards][data-host="Lab/fwd-none.yaml"]';
+    await until("the host with no forwards said so", () =>
+      exists(
+        `${noneTab}[data-forwards-state=none] [data-forwards-action=edit-host]`,
+      ),
+    );
+    await closeTabOf(evaluate, noneTab);
+    await removeHost(none);
+    step("a host with no forwards says so and offers its editor");
+  };
+
   // ---- Local shell (#22), from quick connect's third mode.
   await until("the connect view", () => exists(".slot.connect"));
   await mouseClick(evaluate, ".slot.connect [data-quick-mode=local]");
@@ -20030,6 +20447,35 @@ async function screensOf080({
   );
   await closeShown();
 
+  // Git Bash is listed by itself where Git for Windows is installed (#210).
+  if (shells.includes("git-bash")) {
+    await mouseClick(evaluate, ".slot.connect [data-quick-mode=local]");
+    await until("Git Bash among the shells", () =>
+      evaluate(
+        `!!document.querySelector(".slot.connect [name=local-shell] option[value=git-bash]")`,
+      ),
+    );
+    await evaluate(`(() => {
+      const select = document.querySelector(".slot.connect [name=local-shell]");
+      select.value = "git-bash";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await mouseClick(evaluate, ".slot.connect [data-open-local-shell]");
+    await until(
+      "Git Bash's prompt",
+      async () => /^\$ *$/m.test(await screen()),
+      40_000,
+    );
+    await type("echo git-$MSYSTEM-$((6*7))\r");
+    await until("Git Bash's output", async () =>
+      /^git-\w+-42\s*$/m.test(await screen()),
+    );
+    step("Git Bash was listed by itself, opened and ran a command");
+    await closeShown();
+  } else if (existsSync("C:/Program Files/Git/bin/bash.exe")) {
+    fail(`Git Bash is installed and not listed: ${JSON.stringify(shells)}`);
+  }
+
   // The palette's New local shell opens the default one (PowerShell).
   await mouseClick(evaluate, ".slot.connect [data-empty-pane=palette]");
   await until("the palette", () => exists("input[name=palette-query]"));
@@ -20051,6 +20497,78 @@ async function screensOf080({
     /^ps-ok\s*$/m.test(await screen()),
   );
   step("the palette's New local shell opened PowerShell, which ran a command");
+
+  // A shell of the user's own (#210): refused while its program is not
+  // there, then kept in this computer's preferences and in the palette.
+  const preferencesText = () =>
+    readFileSync(join(appData, "preferences.yaml"), "utf8");
+  const ownForm = `${PREFERENCES} [data-own-shell-form]`;
+  const saveOwn = async (fields) => {
+    await evaluate(`(() => {
+      for (const [name, value] of Object.entries(${JSON.stringify(fields)})) {
+        const input = document.querySelector(${JSON.stringify(ownForm)} + " [name=own-shell-" + name + "]");
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    })()`);
+    await mouseClick(evaluate, `${ownForm} button[type=submit]`);
+  };
+  await openPreferences(evaluate);
+  await mouseClick(evaluate, `${PREFERENCES} [data-own-shell-add]`);
+  await until("the own shell form", () => exists(ownForm));
+  await saveOwn({
+    name: "Smoke shell",
+    program: "no-such-program-210",
+    arguments: '/d /k "echo own shell ok"',
+  });
+  await until("the reason an own shell is refused", () =>
+    exists(`${ownForm} [data-own-shell-error]`),
+  );
+  if (preferencesText().includes("no-such-program-210")) {
+    fail("an own shell whose program is not there was saved");
+  }
+  await screenshot("own-shell-refused");
+  await saveOwn({ program: "cmd" });
+  const ownRow = `${PREFERENCES} [data-own-shell="Smoke shell"]`;
+  await until("the own shell listed", () => exists(ownRow));
+  if (!preferencesText().includes("echo own shell ok")) {
+    fail(`the own shell is not in the preferences: ${preferencesText()}`);
+  }
+  if (
+    !(await exists(
+      `${PREFERENCES} [name=preference-local-shell] option[value="own:Smoke shell"]`,
+    ))
+  ) {
+    fail("the own shell is not offered as the default local shell");
+  }
+  await screenshot("own-shell");
+  await closePreferences(evaluate);
+  await closeShown();
+
+  await mouseClick(evaluate, ".slot.connect [data-empty-pane=palette]");
+  await until("the palette", () => exists("input[name=palette-query]"));
+  await paletteChoose(
+    evaluate,
+    "smoke shell",
+    '[data-palette-command="local-shell:own:Smoke shell"]',
+  );
+  await until(
+    "the own shell's output",
+    async () => /^own shell ok\s*$/m.test(await screen()),
+    30_000,
+  );
+  await openPreferences(evaluate);
+  await until("the own shell's row", () => exists(ownRow));
+  await mouseClick(evaluate, `${ownRow} [data-own-shell-remove]`);
+  await until(
+    "the own shell removed",
+    async () =>
+      !(await exists(ownRow)) && !preferencesText().includes("Smoke shell"),
+  );
+  await closePreferences(evaluate);
+  step(
+    "a local shell of the user's own was refused without its program, kept in the preferences, opened from the palette with its arguments and removed",
+  );
   await closeShown();
 
   // ---- Port forwards (#21): a local forward to a port of the test's own
@@ -20143,6 +20661,7 @@ async function screensOf080({
       ),
     );
     step("Stop closed one forward; closing the session closed the other");
+    await forwardsWithoutTerminal({ forwarding, targetPort });
     await removeHost(forwarding);
   } finally {
     target.close();

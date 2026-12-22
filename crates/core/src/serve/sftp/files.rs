@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,26 +17,21 @@ use russh_sftp::protocol::{
 };
 use russh_sftp::server::StatusReply;
 
-use super::super::names::{self, Look, NameRefusal, Upload};
+use super::super::door::NO_LONGER_ANSWERED;
+use super::super::names::{self, inside, read_up_to, real_path, Look, NameRefusal, Upload};
 use super::super::quota::Share;
-use super::super::FREE_SPACE_MARGIN;
+use super::super::{FREE_SPACE_MARGIN, MAX_LISTED};
 use super::{SftpOperation, SftpOutcome, Shared, Task, MAX_HANDLES};
 
 /// Folders being listed at once on one connection (a listing is read
 /// whole when the folder is opened).
 pub const MAX_LISTINGS: usize = 2;
 
-/// The most entries of one folder listed; past them the listing is cut.
-pub const MAX_LISTED: usize = 5000;
-
 /// The most bytes one read answers.
 const MAX_READ: u32 = 64 * 1024;
 
 /// Entries sent per answer to a listing.
 const LISTING_BATCH: usize = 100;
-
-/// The longest path taken.
-const MAX_PATH: usize = 4096;
 
 /// Refusals of one session logged; the rest are only refused.
 const MAX_REFUSALS_LOGGED: u32 = 32;
@@ -49,6 +44,10 @@ pub(super) struct Limits {
 }
 
 impl Limits {
+    pub(super) fn nothing_open(&self) -> bool {
+        self.handles.load(Ordering::Acquire) == 0
+    }
+
     fn take(counter: &AtomicUsize, most: usize) -> bool {
         let mut held = counter.load(Ordering::Acquire);
         while held < most {
@@ -151,7 +150,18 @@ impl Files {
         }
         self.refusals_logged += 1;
         self.shared
-            .log(self.peer, operation, path, SftpOutcome::Refused { reason });
+            .log
+            .add(self.peer, operation, path, SftpOutcome::Refused { reason });
+    }
+
+    /// Refuses what a device asks for once its address is no longer
+    /// answered; what it has open it may finish.
+    fn still_answered(&mut self, operation: SftpOperation, path: &str) -> Result<(), StatusReply> {
+        if self.shared.door.answers(self.peer.ip()) {
+            return Ok(());
+        }
+        self.refused(operation, path, NO_LONGER_ANSWERED.into());
+        Err(StatusCode::PermissionDenied.with_message("this address is no longer answered"))
     }
 
     /// Refuses a change to the folder: nothing is ever removed, renamed
@@ -167,6 +177,7 @@ impl Files {
     }
 
     async fn open_for_reading(&mut self, id: u32, path: String) -> Result<Handle, StatusReply> {
+        self.still_answered(SftpOperation::Fetch, &path)?;
         let name = match inside(&path) {
             Ok(Some(name)) => name,
             Ok(None) => return Err(StatusCode::Failure.with_message("a folder, not a file")),
@@ -184,7 +195,7 @@ impl Files {
                 return Err(self.refusal(SftpOperation::Fetch, &path, refusal));
             }
         };
-        let log = self.shared.log(
+        let log = self.shared.log.add(
             self.peer,
             SftpOperation::Fetch,
             &path,
@@ -205,6 +216,7 @@ impl Files {
         path: String,
         flags: OpenFlags,
     ) -> Result<Handle, StatusReply> {
+        self.still_answered(SftpOperation::Upload, &path)?;
         if !self.shared.allow_write {
             let reason = "this server takes no uploads".to_string();
             self.refused(SftpOperation::Upload, &path, reason.clone());
@@ -252,7 +264,7 @@ impl Files {
                 return Err(self.refusal(SftpOperation::Upload, &path, refusal));
             }
         };
-        let log = self.shared.log(
+        let log = self.shared.log.add(
             self.peer,
             SftpOperation::Upload,
             &path,
@@ -286,7 +298,7 @@ impl Files {
     fn fail_upload(&mut self, handle: &str, reason: String) -> StatusReply {
         if let Some(Open::Write { end, log, .. }) = self.open.remove(handle) {
             Limits::give_back(&self.limits.handles);
-            self.shared.update(
+            self.shared.log.update(
                 log,
                 SftpOutcome::Failed {
                     reason: reason.clone(),
@@ -300,6 +312,7 @@ impl Files {
     /// What `path` is, for STAT and LSTAT (which are the same: no link is
     /// ever followed or shown).
     async fn look(&mut self, id: u32, path: String) -> Result<Attrs, StatusReply> {
+        self.still_answered(SftpOperation::Other, &path)?;
         let name =
             inside(&path).map_err(|refusal| self.refusal(SftpOperation::Other, &path, refusal))?;
         let root = self.shared.root.clone();
@@ -325,7 +338,7 @@ impl Drop for Files {
             match open {
                 Open::Read {
                     size, sent, log, ..
-                } => self.shared.update(
+                } => self.shared.log.update(
                     log,
                     if sent >= size {
                         SftpOutcome::Sent { bytes: sent }
@@ -336,7 +349,7 @@ impl Drop for Files {
                         }
                     },
                 ),
-                Open::Write { end, log, .. } => self.shared.update(
+                Open::Write { end, log, .. } => self.shared.log.update(
                     log,
                     SftpOutcome::Failed {
                         reason: "the connection ended before the file was closed (removed)".into(),
@@ -377,12 +390,17 @@ impl russh_sftp::server::Handler for Files {
         let Some(open) = self.open.remove(&handle) else {
             return Err(StatusCode::Failure.with_message("no such handle"));
         };
-        Limits::give_back(&self.limits.handles);
         match open {
             Open::Read { sent, log, .. } => {
-                self.shared.update(log, SftpOutcome::Sent { bytes: sent });
+                Limits::give_back(&self.limits.handles);
+                self.shared
+                    .log
+                    .update(log, SftpOutcome::Sent { bytes: sent });
             }
-            Open::Folder { .. } => Limits::give_back(&self.limits.listings),
+            Open::Folder { .. } => {
+                Limits::give_back(&self.limits.handles);
+                Limits::give_back(&self.limits.listings);
+            }
             Open::Write {
                 upload,
                 mut share,
@@ -390,16 +408,20 @@ impl russh_sftp::server::Handler for Files {
                 log,
             } => {
                 let Some(upload) = upload else {
+                    Limits::give_back(&self.limits.handles);
                     return Err(StatusCode::Failure.with_message("the upload failed"));
                 };
                 let root = self.shared.root.clone();
                 let finished = tokio::task::spawn_blocking(move || upload.finish(&root))
                     .await
                     .unwrap_or_else(|_| Err(NameRefusal::Io("the file could not be named".into())));
+                // Open until it has its name: a connection with nothing
+                // open may be closed (`no_longer_answered`).
+                Limits::give_back(&self.limits.handles);
                 match finished {
                     Ok(saved_as) => {
                         share.keep();
-                        self.shared.update(
+                        self.shared.log.update(
                             log,
                             SftpOutcome::Received {
                                 bytes: end,
@@ -409,7 +431,7 @@ impl russh_sftp::server::Handler for Files {
                     }
                     Err(refusal) => {
                         let reason = refusal.reason();
-                        self.shared.update(
+                        self.shared.log.update(
                             log,
                             SftpOutcome::Failed {
                                 reason: reason.clone(),
@@ -457,6 +479,7 @@ impl russh_sftp::server::Handler for Files {
             *sent = sent.saturating_add(data.len() as u64);
             let (sent, log) = (*sent, *log);
             self.shared
+                .log
                 .update(log, SftpOutcome::InProgress { bytes: sent });
         }
         Ok(Data { id, data })
@@ -515,6 +538,7 @@ impl russh_sftp::server::Handler for Files {
             *end = (*end).max(last);
             let (end, log) = (*end, *log);
             self.shared
+                .log
                 .update(log, SftpOutcome::InProgress { bytes: end });
         }
         Ok(ok(id))
@@ -556,6 +580,7 @@ impl russh_sftp::server::Handler for Files {
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        self.still_answered(SftpOperation::List, &path)?;
         let name =
             inside(&path).map_err(|refusal| self.refusal(SftpOperation::List, &path, refusal))?;
         if !Limits::take(&self.limits.listings, MAX_LISTINGS) {
@@ -585,7 +610,7 @@ impl russh_sftp::server::Handler for Files {
                 return Err(self.refusal(SftpOperation::List, &path, refusal));
             }
         };
-        self.shared.log(
+        self.shared.log.add(
             self.peer,
             SftpOperation::List,
             &path,
@@ -689,41 +714,6 @@ impl russh_sftp::server::Handler for Files {
     }
 }
 
-/// The name inside the folder a device's path stands for (`/` is the
-/// folder; a path without `/` first is taken from it too): `None` for the
-/// folder itself. `..` is left in, for `names` to refuse.
-fn inside(path: &str) -> Result<Option<String>, NameRefusal> {
-    if path.len() > MAX_PATH {
-        return Err(NameRefusal::Invalid("too long"));
-    }
-    let parts: Vec<&str> = path
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != ".")
-        .collect();
-    Ok((!parts.is_empty()).then(|| parts.join("/")))
-}
-
-/// A path made absolute in the folder's own terms, `..` taken back: what
-/// `cd` shows. Refused if it would leave the folder.
-fn real_path(path: &str) -> Result<String, NameRefusal> {
-    if path.len() > MAX_PATH {
-        return Err(NameRefusal::Invalid("too long"));
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                if parts.pop().is_none() {
-                    return Err(NameRefusal::Outside);
-                }
-            }
-            part => parts.push(part),
-        }
-    }
-    Ok(format!("/{}", parts.join("/")))
-}
-
 /// The status a refusal answers.
 fn status_of(refusal: &NameRefusal) -> StatusCode {
     match refusal {
@@ -767,48 +757,5 @@ fn ok(id: u32) -> Status {
         status_code: StatusCode::Ok,
         error_message: "Ok".into(),
         language_tag: "en-US".into(),
-    }
-}
-
-/// Reads up to `size` bytes (fewer only at the end of the file).
-fn read_up_to(file: &mut impl Read, size: usize) -> std::io::Result<Vec<u8>> {
-    let mut data = vec![0u8; size];
-    let mut filled = 0;
-    while filled < size {
-        match file.read(&mut data[filled..])? {
-            0 => break,
-            read => filled += read,
-        }
-    }
-    data.truncate(filled);
-    Ok(data)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_path_is_a_name_inside_the_folder() {
-        assert_eq!(inside("/"), Ok(None));
-        assert_eq!(inside(""), Ok(None));
-        assert_eq!(inside("."), Ok(None));
-        assert_eq!(inside("/r1.cfg"), Ok(Some("r1.cfg".into())));
-        assert_eq!(
-            inside("//images/./ios.bin"),
-            Ok(Some("images/ios.bin".into()))
-        );
-        // Left for `names` to refuse.
-        assert_eq!(inside("/../secret"), Ok(Some("../secret".into())));
-    }
-
-    #[test]
-    fn a_real_path_never_leaves_the_folder() {
-        assert_eq!(real_path("."), Ok("/".into()));
-        assert_eq!(real_path(""), Ok("/".into()));
-        assert_eq!(real_path("/images/../r1.cfg"), Ok("/r1.cfg".into()));
-        assert_eq!(real_path("images/./a/"), Ok("/images/a".into()));
-        assert_eq!(real_path(".."), Err(NameRefusal::Outside));
-        assert_eq!(real_path("/a/../../b"), Err(NameRefusal::Outside));
     }
 }

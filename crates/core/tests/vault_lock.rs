@@ -528,7 +528,7 @@ async fn a_files_tabs_scp_login_is_dropped_on_lock() {
     locker.lock().unwrap();
 
     match next(&mut events).await {
-        BrowserEvent::Lost { reason } => assert_eq!(reason, VAULT_LOCKED_LOGIN),
+        BrowserEvent::Lost { reason, .. } => assert_eq!(reason, VAULT_LOCKED_LOGIN),
         other => panic!("expected the login lost, got {other:?}"),
     }
     let local = TempDir::new().unwrap();
@@ -714,7 +714,9 @@ async fn a_files_tab_logging_in_at_a_lock_keeps_nothing() {
     // never sent (#355).
     browsers.decide_host_key(id, HostKeyDecision::TrustOnce);
     match next(&mut events).await {
-        BrowserEvent::Failed { reason } => assert_eq!(reason, OpenError::VaultLocked.to_string()),
+        BrowserEvent::Failed { reason, .. } => {
+            assert_eq!(reason, OpenError::VaultLocked.to_string())
+        }
         other => panic!("expected a failure, got {other:?}"),
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -735,7 +737,9 @@ async fn a_files_tab_logging_in_at_a_lock_keeps_nothing() {
     // never sent (#355).
     browsers.decide_host_key(id, HostKeyDecision::TrustOnce);
     match next(&mut events).await {
-        BrowserEvent::Failed { reason } => assert_eq!(reason, OpenError::VaultLocked.to_string()),
+        BrowserEvent::Failed { reason, .. } => {
+            assert_eq!(reason, OpenError::VaultLocked.to_string())
+        }
         other => panic!("expected a failure, got {other:?}"),
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -771,7 +775,7 @@ async fn a_files_tab_whose_login_was_read_before_a_lock_keeps_nothing() {
         .expect("an event in time")
         .expect("an event");
     match event {
-        BrowserEvent::Failed { reason } => assert_eq!(reason, VAULT_LOCKED_WHILE_LOGGING_IN),
+        BrowserEvent::Failed { reason, .. } => assert_eq!(reason, VAULT_LOCKED_WHILE_LOGGING_IN),
         other => panic!("expected a failure, got {other:?}"),
     }
 }

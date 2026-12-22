@@ -107,6 +107,16 @@ test("a host new on this computer is asked about as such (#343)", () => {
   );
 });
 
+test("a typed password is named as one, beside a jump host's stored one", () => {
+  show([
+    { ...moved, profile: "" },
+    { ...moved, host: "bastion.yaml", name: "bastion", jumpHost: true },
+  ]);
+  expect(target.querySelector("p")?.textContent).toMatch(
+    /^The password you typed and the stored password of the credential profile lab would go where/,
+  );
+});
+
 test("a proxy login's first use is asked about as such (#344)", () => {
   show([
     {

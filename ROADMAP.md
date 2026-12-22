@@ -55,12 +55,9 @@ These need hardware, devices or setups the project does not have.
 
 ## Later, undated
 
-- A temporary FTP server serving a chosen folder, beside the TFTP and SFTP
-  servers, for old devices that can only fetch files that way.
 - Dragging tabs out of a window and between windows; remembering session
   windows across restarts.
 - Checking TLS certificates for ports a script reaches through a tunnel.
-- Port forwards opened without a terminal, as a Files connection is.
 - Quick tools: ping, traceroute, a subnet calculator, MAC vendor lookup.
 - A topology map from LLDP and CDP neighbours.
 - **Waiting until the app is further along:**

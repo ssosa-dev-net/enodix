@@ -17,11 +17,20 @@
     /** Whether the device's login banner is in the terminal behind (#134):
      * the card then sits at the bottom, leaving it readable and scrollable. */
     banner?: boolean;
+    /** What the first fields hold already (a username typed before). */
+    filled?: string[];
     onanswer: (answers: string[]) => void;
     oncancel: () => void;
   }
 
-  let { prompt, ready, banner = false, onanswer, oncancel }: Props = $props();
+  let {
+    prompt,
+    ready,
+    banner = false,
+    filled = [],
+    onanswer,
+    oncancel,
+  }: Props = $props();
 
   // Whose questions these are (#345). Only the app's own say so with a
   // `device` of null; anything else is a server's, whose words are shown
@@ -53,7 +62,9 @@
   const questions = untrack(() =>
     ask ? prompt.questions.slice(0, 1) : prompt.questions,
   );
-  let answers = $state(untrack(() => prompt.questions).map(() => ""));
+  let answers = $state(
+    untrack(() => prompt.questions.map((_, index) => filled[index] ?? "")),
+  );
   // A first try starts clean; a retry of the same key keeps the boxes.
   const kept = untrack(() =>
     ask && ask.attempt > 1 && carried?.keyFile === ask.keyFile ? carried : null,
@@ -66,7 +77,9 @@
   // card is not scrolled to the field: its top, which names who asks,
   // stays in view (#345).
   onMount(() => {
-    form.querySelector("input")?.focus({ preventScroll: true });
+    const inputs = [...form.querySelectorAll("input")];
+    const first = inputs.find((_, index) => !answers[index]) ?? inputs[0];
+    first?.focus({ preventScroll: true });
     if (form.parentElement) form.parentElement.scrollTop = 0;
   });
 

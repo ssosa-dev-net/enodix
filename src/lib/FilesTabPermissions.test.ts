@@ -86,7 +86,12 @@ test("Permissions… on an entry opens the dialog; a change is said and the fold
   shell.answer("files_set_permissions", () => now);
   shell.answer("files_list", () => LISTING);
   await show();
-  await send({ kind: "connected", notice: null, listing: LISTING });
+  await send({
+    kind: "connected",
+    notice: null,
+    listing: LISTING,
+    kept: false,
+  });
   await click(
     "[data-files-entry='running.cfg'] [data-files-entry-action=permissions]",
   );
@@ -110,6 +115,7 @@ test("over SCP the tab says permissions cannot be changed, and offers no action"
   await show();
   await send({
     kind: "transferOnly",
+    kept: false,
     reason: "no SFTP",
     hint: null,
     folder: null,
@@ -126,6 +132,7 @@ test("over SCP the time is sent only when its own box, off as it starts, is tick
   await show();
   await send({
     kind: "transferOnly",
+    kept: false,
     reason: "no SFTP",
     hint: null,
     folder: null,
@@ -145,7 +152,12 @@ test("over SCP the time is sent only when its own box, off as it starts, is tick
 
 test("Keep file times is on, and switching it off tells the browser", async () => {
   await show();
-  await send({ kind: "connected", notice: null, listing: LISTING });
+  await send({
+    kind: "connected",
+    notice: null,
+    listing: LISTING,
+    kept: false,
+  });
   const box = target.querySelector<HTMLInputElement>(
     "[data-files-keep-times]",
   )!;

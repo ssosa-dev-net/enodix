@@ -1151,14 +1151,57 @@ proxy, credential profile and legacy crypto); otherwise each asks as a
 workspace's does, until you keep it for where the host is now. A job, a backup on login, a duplicate or a second
 channel opens none of them.
 
+### Port forwards without a terminal
+
+To use a host's forwards and nothing else, as `ssh -N` does, choose **Port
+forwards** in its context menu in the Hosts view, under **Open** in its
+details, or in the command palette (**Port forwards of** *host*, for the
+selected host). It is offered for SSH hosts. A tab opens with a connection
+of its own, through the host's jump hosts and proxy and with its credential
+profile, and asks for no shell on the device. It opens the forwards a
+terminal session to the host would, the workspace's and your own.
+
+The tab asks what a terminal's pane asks, in the same order: each forward
+the workspace asks for and you have not approved (**Leave it closed**, **Open
+for this tab** or **Always open this forward on** *host*, an answer that
+counts for terminals too), then the host key, the password, a key's
+passphrase or a one-time code. Until you answer, nothing listens and nothing
+reaches the device. If you leave every forward closed, it does not connect.
+Your SSH agent is never forwarded on this connection.
+
+Once connected, each forward is listed with where it listens, how many
+connections it carries and why the last one failed, if one did. **Stop**
+closes one and ends its connections; **Start** opens one that is stopped or
+failed, and asks first if you had left it closed. A remote forward opens only
+once the device answers; the others are listed, and work, meanwhile.
+
+The connection sends keepalives even when the host's settings turn them
+off, since you type nothing that would show a dead link. When it is lost,
+every forward closes, and the tab says why and offers **Connect again**; it
+never connects again by itself. A login you typed in the tab is used again
+then, but not once the device refused it (also if a passcode or a new
+password then got you in), the connection broke off during the login or the
+vault was locked: the tab asks for it. If the host's
+address changed since you typed it, the tab asks before it sends the password
+there. Closing the tab, switching workspace or
+closing the app closes the connection and every port. A saved layout does
+not keep the tab, so no port opens because the app started. Locking the
+vault leaves an open connection as it is; the next one waits for the master
+password.
+
+A host with no forwards says so, with **Edit host** to add some. A change to
+a host's forwards counts from the tab's next connection.
+
 ## Local shell
 
 A local shell is a program on your computer in a terminal tab: on Windows
-PowerShell, Command Prompt (cmd) and each installed WSL distribution, on
-Linux your login shell (`$SHELL`) and the others `/etc/shells` lists. The
-**Local shell** preference picks the one a new tab opens; the quick connect
-form can pick another for one tab. It has the same search, copy and paste,
-font and scrollback as any session, and follows the pane's size.
+PowerShell, Command Prompt (cmd), Git Bash when Git for Windows is installed
+and each installed WSL distribution, on Linux your login shell (`$SHELL`) and
+the others `/etc/shells` lists. The **Local shell** preference picks the one a
+new tab opens; the quick connect form can pick another for one tab, and the
+palette has an entry for each (**New local shell: Git Bash**). It has the same
+search, copy and paste, font and scrollback as any session, and follows the
+pane's size.
 
 ![The quick connect form on its Local shell choice](../images/local-shell.png)
 
@@ -1180,6 +1223,60 @@ font and scrollback as any session, and follows the pane's size.
 - **When it ends.** Typing `exit` closes the session, which shows why and
   reconnects (Enter) by starting the shell again. Closing the tab ends the
   shell and what it started.
+
+### A shell of your own
+
+Any other program that runs in a terminal can be a local shell too: Nushell,
+an MSYS2 shell, a Python prompt. In **Preferences**, under **Local shell**,
+choose **Add your own…** and fill in:
+
+- **Program**: its full path, or its name if it is in a folder of the `PATH`.
+  A name is never looked up in the current folder, and a relative path is
+  refused. On Windows `.exe` can be left out, and quotes around a copied path
+  are fine.
+- **Arguments**: on one line, separated by spaces. An argument that holds a
+  space goes between quotes, `"…"` or `'…'`; to pass a quote on, put it between
+  quotes of the other kind. Nothing else is special: `\` stays `\`, and
+  `%PATH%`, `$HOME`, `~` and `*` reach the program as you wrote them, because no
+  shell reads the line.
+- **Name**: what the lists show. Left empty, the program's.
+
+For example, for a Python prompt of a virtual environment: program
+`C:\work\venv\Scripts\python.exe`, arguments `-I -i -c "import netaddr"`. The
+`-I` matters: see the workspace folder below.
+
+**Save** refuses a program that does not exist, that you may not run or, on
+Windows, that is no program (a `.ps1` or a `.txt`), and says why. After that the shell is listed after the computer's own ones in the
+**Local shell** preference (choose it there to make it the default), in quick
+connect and in the palette. **Edit** and **Remove** are beside it. If its
+program goes missing later, Preferences says so, and a tab that opens it closes
+with the reason.
+
+- **Kept on this computer only**, in `preferences.yaml` (`own_shells`). A
+  workspace cannot add one or say what one runs.
+- **It starts in the workspace folder**, like every local shell, and some
+  programs load files from the folder they start in by themselves, before you
+  type anything. If the workspace came from someone else, that is their code
+  running as you. Python is one: without `-I` (or `-P`, from Python 3.11 on) it
+  imports modules from that folder first, so a `netaddr.py` or a `readline.py`
+  there runs when the prompt opens. Check this for the program you add.
+- **Batch files** (`.bat`, `.cmd`) run through Windows' `cmd.exe`, which reads
+  their arguments again. One of `" % & | < > ^ !` or `/?` in an argument is
+  therefore refused, and so is one of those characters in the file's path;
+  `,` `;` and `=` outside quotes still part `%1` from `%2` in the batch file, as
+  they always do. A command given by name alone, in the batch file or in a
+  Command Prompt it leaves open, is not looked up in the current folder
+  (`NoDefaultCurrentDirectoryInExePath` is set): write `.\tool.cmd` for one that
+  is there.
+- **A script** that Windows does not run by itself (`.ps1`, `.py`) goes in the
+  arguments of the program that reads it: `pwsh`, with `-NoExit -File
+  "C:\my scripts\lab.ps1"`.
+- **A saved layout** remembers a shell of your own by its name. If you rename or
+  remove it, the tab says that the preferences no longer have it.
+- **An older version** of the app does not know these shells: it opens its first
+  one instead, and forgets yours when it saves its preferences.
+- **An entry written by hand** in `preferences.yaml` that the app cannot read as
+  a shell is not listed. It stays in the file for you to put right.
 
 ## Files over the console line
 
@@ -1497,7 +1594,9 @@ and a serial line send what the terminal does, the keypad included. The Backspac
   reach the device and run. For a paste you may need to stop, set a **Paste
   line delay (ms)** or **Paste waits for the prompt (s)** on the host.
 - Port forwards share the terminal's connection: while the terminal is
-  paused (its window cannot keep up with the output), they pause with it. A duplicate or a
+  paused (its window cannot keep up with the output), they pause with it;
+  open them [without a terminal](#port-forwards-without-a-terminal) to keep
+  them apart. A duplicate or a
   second channel of a session opens none. A device's connection for a remote
   forward is matched by the port and address it listens on, as the device
   names them; a device that names its address differently than it was asked

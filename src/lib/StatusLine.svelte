@@ -4,6 +4,7 @@
   import KeyRound from "@lucide/svelte/icons/key-round";
   import GroupStatus from "./GroupStatus.svelte";
   import ServerStatusItem from "./ServerStatusItem.svelte";
+  import { followFtp, ftp, ftpListening, stopFtp } from "./ftp.svelte";
   import { followSftp, sftp, stopSftp } from "./sftp.svelte";
   import { followTftp, listening, stopTftp, tftp } from "./tftp.svelte";
   import type { LayoutEdit } from "./layout";
@@ -27,6 +28,8 @@
     ontftp?: () => void;
     /** Opens the SFTP panel (#137), as `ontftp` does the TFTP one. */
     onsftp?: () => void;
+    /** Opens the FTP panel (#137). */
+    onftp?: () => void;
   }
 
   let {
@@ -38,6 +41,7 @@
     onunlock,
     ontftp,
     onsftp,
+    onftp,
   }: Props = $props();
 
   const VAULT_TEXT: Record<VaultStatus, string> = {
@@ -110,6 +114,14 @@
     follow={followSftp}
     onstop={stopSftp}
     onopen={onsftp}
+  />
+  <ServerStatusItem
+    marker="ftp"
+    name="FTP"
+    status={ftpListening(ftp.status) ? ftp.status : null}
+    follow={followFtp}
+    onstop={stopFtp}
+    onopen={onftp}
   />
   <span class="spacer"></span>
   {#if session}

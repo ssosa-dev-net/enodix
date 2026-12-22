@@ -50,6 +50,9 @@ pub(crate) const MAX_NAME: usize = 255;
 /// The most folders deep a name may go below the served folder.
 const MAX_DEPTH: usize = 8;
 
+/// The longest path taken.
+const MAX_PATH: usize = 4096;
+
 /// The most `name (n)` tried for an upload whose name is taken.
 const MAX_COPIES: u32 = 99;
 
@@ -150,6 +153,55 @@ fn parts(name: &str) -> Result<Vec<&str>, NameRefusal> {
         }
     }
     Ok(parts)
+}
+
+/// The name inside the folder a device's path stands for (`/` is the
+/// folder; a path without `/` first is taken from it too): `None` for the
+/// folder itself. `..` is left in, for `names` to refuse.
+pub(crate) fn inside(path: &str) -> Result<Option<String>, NameRefusal> {
+    if path.len() > MAX_PATH {
+        return Err(NameRefusal::Invalid("too long"));
+    }
+    let parts: Vec<&str> = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    Ok((!parts.is_empty()).then(|| parts.join("/")))
+}
+
+/// A path made absolute in the folder's own terms, `..` taken back: what
+/// `cd` shows. Refused if it would leave the folder.
+pub(crate) fn real_path(path: &str) -> Result<String, NameRefusal> {
+    if path.len() > MAX_PATH {
+        return Err(NameRefusal::Invalid("too long"));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(NameRefusal::Outside);
+                }
+            }
+            part => parts.push(part),
+        }
+    }
+    Ok(format!("/{}", parts.join("/")))
+}
+
+/// Reads up to `size` bytes (fewer only at the end of the file).
+pub(crate) fn read_up_to(file: &mut impl Read, size: usize) -> std::io::Result<Vec<u8>> {
+    let mut data = vec![0u8; size];
+    let mut filled = 0;
+    while filled < size {
+        match file.read(&mut data[filled..])? {
+            0 => break,
+            read => filled += read,
+        }
+    }
+    data.truncate(filled);
+    Ok(data)
 }
 
 /// `name`, or `stem (n).ext` past the first.
@@ -1096,6 +1148,30 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_is_a_name_inside_the_folder() {
+        assert_eq!(inside("/"), Ok(None));
+        assert_eq!(inside(""), Ok(None));
+        assert_eq!(inside("."), Ok(None));
+        assert_eq!(inside("/r1.cfg"), Ok(Some("r1.cfg".into())));
+        assert_eq!(
+            inside("//images/./ios.bin"),
+            Ok(Some("images/ios.bin".into()))
+        );
+        // Left for `names` to refuse.
+        assert_eq!(inside("/../secret"), Ok(Some("../secret".into())));
+    }
+
+    #[test]
+    fn a_real_path_never_leaves_the_folder() {
+        assert_eq!(real_path("."), Ok("/".into()));
+        assert_eq!(real_path(""), Ok("/".into()));
+        assert_eq!(real_path("/images/../r1.cfg"), Ok("/r1.cfg".into()));
+        assert_eq!(real_path("images/./a/"), Ok("/images/a".into()));
+        assert_eq!(real_path(".."), Err(NameRefusal::Outside));
+        assert_eq!(real_path("/a/../../b"), Err(NameRefusal::Outside));
+    }
 
     #[test]
     fn names_that_leave_the_folder_or_name_a_device_are_refused() {

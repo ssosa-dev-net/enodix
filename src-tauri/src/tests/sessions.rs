@@ -1137,3 +1137,70 @@ fn a_folder_save_of_another_setting_chooses_no_profile() {
     assert_eq!(moved["changes"][0]["wasProfile"], "prod");
     assert_eq!(moved["changes"][0]["profile"], "lab");
 }
+
+/// #210: a shell of the user's own is kept as typed, listed after the
+/// computer's, opened by its id and gone once removed.
+#[test]
+fn a_local_shell_of_the_users_own_is_kept_listed_and_opened() {
+    let app = TestApp::start();
+    let refused = |args: Value| match app.invoke("own_shell_save", args) {
+        Err(Value::String(reason)) => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let ids = |app: &TestApp| -> Vec<String> {
+        let list = app.call("local_shell_list", json!({}));
+        let id = |shell: &Value| shell["id"].as_str().unwrap().to_owned();
+        list.as_array().unwrap().iter().map(id).collect()
+    };
+    let computers = ids(&app);
+    let (program, arguments) = if cfg!(windows) {
+        ("cmd", "/d /k \"echo own-shell\"")
+    } else {
+        ("sh", "-c 'echo own-shell; read x'")
+    };
+    let typed = |name: &str, program: &str, replacing: Option<&str>| {
+        json!({
+            "name": name,
+            "program": program,
+            "arguments": arguments,
+            "replacing": replacing,
+        })
+    };
+
+    let reason = refused(typed("Mine", "no-such-program-210", None));
+    assert!(reason.contains("PATH"), "{reason}");
+    let saved = app.call("own_shell_save", typed("Mine", program, None));
+    assert_eq!(saved["ownShells"][0]["program"], program);
+    let reason = refused(typed("mine", program, None));
+    assert!(reason.contains("already"), "{reason}");
+    app.call("own_shell_save", typed("My own", program, Some("Mine")));
+    let listed = ids(&app);
+    assert_eq!(listed[..computers.len()], computers);
+    assert_eq!(listed[computers.len()..], ["own:My own"]);
+
+    let mut session = app.open_session(json!({ "kind": "local", "shell": "own:My own" }));
+    assert_eq!(session.opened["transport"], "local");
+    session.connected();
+    session.output_showing("own-shell");
+    session.close();
+
+    // One whose program goes missing stays in the list and says why.
+    let problem = |name: &str| app.call("own_shell_problem", json!({ "name": name }));
+    assert_eq!(problem("My own"), Value::Null);
+    let mut kept = app.call("preferences_get", json!({}));
+    kept["ownShells"][0]["program"] = json!("no-such-program-210");
+    app.call("preferences_save", json!({ "preferences": kept }));
+    assert!(ids(&app).contains(&"own:My own".to_owned()));
+    let reason = problem("My own");
+    assert!(reason.as_str().unwrap().contains("PATH"), "{reason}");
+
+    let left = app.call("own_shell_remove", json!({ "name": "My own" }));
+    assert_eq!(left["ownShells"], json!([]));
+    // A tab that still names it opens nothing in its place.
+    let tab = app.open_tab();
+    let gone = app
+        .try_open_session_in(json!({ "kind": "local", "shell": "own:My own" }), tab)
+        .unwrap_err();
+    assert!(gone.as_str().unwrap().contains("no longer"), "{gone}");
+    assert_eq!(ids(&app), computers);
+}
