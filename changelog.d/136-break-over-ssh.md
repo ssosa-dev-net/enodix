@@ -13,6 +13,6 @@ New
   Break type it. As the workspace may be written by others, the app shows
   the text and asks before it first types it, and never sends one that runs
   a guarded command, by itself, typed again or together with the host's
-  anti-idle text. A sequence you always send is in the approvals of
-  Preferences, and asks again once you take it back. A reconnect takes the
-  sequence the host sets then [136].
+  anti-idle text, in any order. A sequence you always send is in the
+  approvals of Preferences, and asks again once you take it back. A
+  reconnect takes the sequence the host sets then [136].

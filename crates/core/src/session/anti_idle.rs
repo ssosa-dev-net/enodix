@@ -243,6 +243,29 @@ impl AntiIdleText {
         })
     }
 
+    /// Why this text may not be typed into a line that `other` is typed
+    /// into too, if it may not ([`Self::refusal`], the encoding left out):
+    /// checked in every order of the two up to [`IN_TURN`] pieces with this
+    /// one among them, as `re` and `load` run `reload` in one order only,
+    /// and `\rpowero` and `f` run `poweroff` once `f` came twice.
+    pub(super) fn refusal_beside(&self, other: &Self, guard: &CommandGuard) -> Option<String> {
+        (2..=IN_TURN)
+            .flat_map(|pieces| (1..1_u32 << pieces).map(move |order| (pieces, order)))
+            .find_map(|(pieces, order)| {
+                let typed: String = (0..pieces)
+                    .map(|piece| match order >> piece & 1 {
+                        1 => self.text(),
+                        _ => other.text(),
+                    })
+                    .collect();
+                Self::unsafe_as(
+                    guarded_in(&typed, guard).as_deref(),
+                    rearranged_in(&typed, guard).as_deref(),
+                    brings_back_in(&typed),
+                )
+            })
+    }
+
     /// Why what is typed may not be: the guarded command it runs, the one
     /// it could make by moving the cursor, or a key that brings back text.
     fn unsafe_as(
@@ -517,6 +540,10 @@ fn escape_brings_back(after: &str) -> bool {
         None => false,
     }
 }
+
+/// How many pieces of two texts typed into the same line are checked in
+/// every order ([`AntiIdleText::refusal_beside`]).
+const IN_TURN: u32 = 4;
 
 /// Whether `typed` holds a key that brings back earlier text
 /// ([`AntiIdleText::brings_back_text`]).

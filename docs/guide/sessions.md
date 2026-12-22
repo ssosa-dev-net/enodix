@@ -1604,7 +1604,9 @@ it runs a guarded command, also only once it is typed again; when it holds a
 key that brings back earlier text, or one that moves the cursor and the
 letters of a guarded command; or when the host's `encoding` cannot hold
 it. Nor is it sent when it makes a guarded command together with the host's
-anti-idle text (`re`, with an anti-idle text of `load` and Enter).
+anti-idle text, whichever comes first and also when you press **Send break**
+again in between (`re`, with an anti-idle text of `load` and Enter). The app
+checks every order of the two, up to four in a row.
 
 The session takes the host's sequence when it connects: after a change,
 reconnect the tab.

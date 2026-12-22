@@ -27,14 +27,17 @@ use crate::workspace::Encoding;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BreakSequence {
     text: AntiIdleText,
-    /// The sequence and the host's anti-idle text, one after the other
+    /// Why it may not be typed beside the host's anti-idle text
     /// ([`Self::beside`]).
-    joined: Option<AntiIdleText>,
+    refused_beside: Option<String>,
 }
 
 impl From<AntiIdleText> for BreakSequence {
     fn from(text: AntiIdleText) -> Self {
-        Self { text, joined: None }
+        Self {
+            text,
+            refused_beside: None,
+        }
     }
 }
 
@@ -84,12 +87,12 @@ struct TabYes {
 impl BreakSequence {
     /// The same sequence, for a session that types `anti_idle` while idle:
     /// `re` and an anti-idle text of `load` and Enter run `reload` between
-    /// them, whichever comes first (checked against `guard` as it repeats,
-    /// [`AntiIdleText::guarded_by`]). The sequence is then never sent; the
-    /// anti-idle text still is.
+    /// them. Either may come first, and Send break be pressed more than
+    /// once in between (checked against `guard` in every order,
+    /// [`AntiIdleText::refusal_beside`]). The sequence is then never sent;
+    /// the anti-idle text still is.
     pub(crate) fn beside(mut self, anti_idle: &AntiIdleText, guard: &CommandGuard) -> Self {
-        let joined = format!("{}{}", self.text.text(), anti_idle.text());
-        self.joined = Some(AntiIdleText::new(joined).guarded_by(guard));
+        self.refused_beside = self.text.refusal_beside(anti_idle, guard);
         self
     }
 
@@ -101,13 +104,17 @@ impl BreakSequence {
         yeses: &TabYeses,
         approvals: &Approvals,
     ) -> Result<BreakPlan, SessionError> {
-        let Self { text, joined } = self;
+        let Self {
+            text,
+            refused_beside,
+        } = self;
         if let Some(reason) = text.refusal(encoding) {
             return Err(SessionError::BreakRefused(reason));
         }
-        if let Some(reason) = joined.as_ref().and_then(|both| both.refusal(encoding)) {
+        if let Some(reason) = refused_beside {
             return Err(SessionError::BreakRefused(format!(
-                "typed before or after the host's anti-idle text, {reason}"
+                "typed before or after the host's anti-idle text, or pressed again in between, \
+                 {reason}"
             )));
         }
         let digest = text.digest();

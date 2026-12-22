@@ -1938,7 +1938,8 @@ taken as its first and use the logins without asking.
   sequence (`break_sequence`), which **Send break** types into an SSH or raw
   TCP session, is held to the same rules and approved apart from anti-idle
   texts; nor is it sent when it makes such a command together with the
-  host's anti-idle text (`re` after `load` and Enter), and nothing of it is
+  host's anti-idle text (`re` after `load` and Enter), in any order of up to
+  four of the two, and nothing of it is
   sent before you press **Send break** and say yes to the text shown. While
   the anti-idle card waits, the session waits too; opening many such hosts at once
   shows one card per tab. That covers SSH, telnet and raw TCP sessions alike, a raw port

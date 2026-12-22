@@ -285,6 +285,41 @@ async fn one_that_makes_a_guarded_command_with_the_anti_idle_text_is_never_sent(
             "anti_idle: 60\nanti_idle_send: re\nbreak_sequence: \"load\\r\"\n",
             true,
         ),
+        // The anti-idle text first, with nothing before the sequence to
+        // begin a line.
+        (
+            "anti_idle: 60\nanti_idle_send: re\nbreak_sequence: load\n",
+            true,
+        ),
+        // Pressed twice between two of the anti-idle text, and between the
+        // end of one and the start of the next.
+        (
+            "anti_idle: 60\nanti_idle_send: \"\\rpowero\"\nbreak_sequence: f\n",
+            true,
+        ),
+        (
+            "anti_idle: 60\nanti_idle_send: \"t\\rreb\"\nbreak_sequence: o\n",
+            true,
+        ),
+        // A key of the one that moves the cursor among the letters of the
+        // other.
+        (
+            "anti_idle: 60\nanti_idle_send: load\nbreak_sequence: \"\\x01re\"\n",
+            true,
+        ),
+        // Harmless in every order.
+        (
+            "anti_idle: 60\nanti_idle_send: \"show clock\\r\"\nbreak_sequence: \"\\r~b\"\n",
+            false,
+        ),
+        (
+            "anti_idle: 60\nanti_idle_send: \" \\b\"\nbreak_sequence: '~break'\n",
+            false,
+        ),
+        (
+            "anti_idle: 60\nanti_idle_send: ' '\nbreak_sequence: \"\\x01b\"\n",
+            false,
+        ),
         // An anti-idle text that is not typed joins nothing: none is sent
         // without an interval, and never one refused itself.
         ("anti_idle_send: \"load\\r\"\nbreak_sequence: re\n", false),
@@ -306,8 +341,8 @@ async fn one_that_makes_a_guarded_command_with_the_anti_idle_text_is_never_sent(
         if refused {
             let why = sent(plan.map(|_| ()));
             assert!(
-                why.contains("anti-idle") && why.contains("rel[oad]"),
-                "{why}"
+                why.contains("anti-idle") && why.contains("guarded"),
+                "{settings}: {why}"
             );
             sent(manager.send_break(id));
         } else {
