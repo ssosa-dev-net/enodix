@@ -3,6 +3,7 @@
 // what each tab holds (its session) itself, by tab id.
 
 import { invoke } from "@tauri-apps/api/core";
+import type { HostMove } from "./workspace";
 
 export type TabId = number;
 export type PaneId = number;
@@ -185,6 +186,9 @@ export type LayoutEdit =
   | { kind: "openView"; view: ViewName; subject: string | null }
   /** The view about `from` is about `to` now (its host moved, #99). */
   | { kind: "retargetView"; view: ViewName; from: string; to: string }
+  /** The Files tabs follow hosts that were renamed or moved; the tab of a
+   * deleted host whose id one of them took closes (#463). */
+  | { kind: "moveFiles"; moves: HostMove[] }
   | { kind: "openTabBeside"; tab: TabId }
   | { kind: "activate"; tab: TabId }
   | { kind: "activatePane"; pane: PaneId }

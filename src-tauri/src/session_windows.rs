@@ -40,7 +40,7 @@ use enodix_core::session::{
     RemoteForwardQuestion, SessionId, SessionManager, SessionRecord, SessionRecords, SessionRelays,
     SessionState, Transport,
 };
-use enodix_core::workspace::{HostId, Workspace};
+use enodix_core::workspace::{HostId, HostMove, Workspace};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{
@@ -50,7 +50,8 @@ use tauri::{
 use super::page_watch::Page;
 use super::{
     calling_window, focused_main, product_name, window_theme, window_view, AppHandle, Channels,
-    LoginBackupOutcome, Shell, StateMessage, Tabs, UserPreferences, WebviewWindow, MAIN_WINDOW,
+    LoginBackupOutcome, Shell, StateMessage, Tabs, UserPreferences, WebviewWindow, WorkspaceView,
+    MAIN_WINDOW,
 };
 
 const SESSION_WINDOW_PREFIX: &str = "session-";
@@ -59,6 +60,8 @@ const SESSION_WINDOW_PREFIX: &str = "session-";
 const SESSION_ARRIVED_EVENT: &str = "session-arrived";
 /// An open session window is given a tab (#85); only it listens.
 const SESSION_TAB_ARRIVED_EVENT: &str = "session-tab-arrived";
+/// An open session window is told that hosts were renamed or moved (#463).
+const HOSTS_MOVED_EVENT: &str = "hosts-moved";
 /// Every window is told which session windows are open (#85).
 const SESSION_WINDOWS_EVENT: &str = "session-windows";
 /// The main window is told the terminal used last (#86), for its Snippets
@@ -1040,6 +1043,57 @@ pub(super) fn session_windows_close_files(
         }
     }
     Ok(())
+}
+
+/// What a session window is told when hosts were renamed or moved (#463).
+#[derive(Clone, Serialize)]
+struct HostsMoved<'a> {
+    /// The workspace with the hosts under their new ids: what the page knows
+    /// of a host (its name, that it is production) it finds by its id.
+    workspace: &'a WorkspaceView,
+    moves: &'a [HostMove],
+    /// The window's layout, its Files tabs on the new ids.
+    layout: Option<WindowView>,
+}
+
+/// Hosts were renamed or moved, `workspace` holds them as they are now
+/// (#463): the Files tabs of every session window follow them (the core's
+/// `move_session_window_files`), and each page is told; a window left
+/// without a tab is destroyed. The main page asked for the move and follows
+/// it by itself.
+pub(super) fn hosts_moved(
+    app: &AppHandle,
+    tabs: &Tabs,
+    workspace: &WorkspaceView,
+    moves: &[HostMove],
+) {
+    if moves.is_empty() {
+        return;
+    }
+    let (closed, views) = {
+        let mut windows = tabs.lock();
+        let (closed, _) = windows.move_session_window_files(moves);
+        let views: Vec<_> = windows
+            .windows()
+            .into_iter()
+            .filter(|window| *window != WindowId::MAIN)
+            .map(|window| (window, windows.view(window)))
+            .collect();
+        (closed, views)
+    };
+    for (window, layout) in views {
+        let told = HostsMoved {
+            workspace,
+            moves,
+            layout,
+        };
+        let _ = app.emit_to(label_of(window).as_str(), HOSTS_MOVED_EVENT, told);
+    }
+    for window in closed {
+        if let Some(webview) = app.get_webview_window(&label_of(window)) {
+            let _ = webview.destroy();
+        }
+    }
 }
 
 /// The main window closes (#88), its question answered or none needed:

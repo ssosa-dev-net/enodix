@@ -654,9 +654,10 @@ export const resumeTransfer = (
 export const cancelTransfer = (transfer: number) =>
   invoke<boolean>("files_cancel_transfer", { transfer });
 
-/** The host's Files tab closed: its browsers and transfers go. */
-export const closeFilesHost = (host: string) =>
-  invoke<void>("files_close_host", { host });
+/** The host's Files tab closed, whose last browser was `browser`: its
+ * browsers and transfers go. */
+export const closeFilesHost = (host: string, browser: number) =>
+  invoke<void>("files_close_host", { host, browser });
 
 /** `name` in `folder`, as the device writes paths (the core's
  * `join_path`). */

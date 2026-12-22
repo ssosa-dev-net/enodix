@@ -29,10 +29,12 @@ mod placement;
 mod saved;
 mod windows;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+
+use crate::workspace::{HostId, HostMove};
 
 pub use answers::{Answered, PageAnswers, PAGE_ANSWER_WAIT, PAGE_ASK_EVERY};
 pub use closing::{close_workspace_sessions, live_in_session_windows, WorkspaceClosed};
@@ -402,7 +404,8 @@ impl Layout {
     /// The tab showing `from` shows it about `subject` from now on (its
     /// subject was renamed: a host moved, say), in its place; returns that
     /// tab, or `None` if `from` is not open. If a tab already shows the
-    /// view about `subject`, that one stays and `from`'s tab closes.
+    /// view about `subject`, that one stays and `from`'s tab closes
+    /// (Files tabs follow by [`Self::move_files`]).
     pub fn retarget_view(&mut self, from: &View, subject: Option<String>) -> Option<TabId> {
         let tab = self.view_tab(from)?;
         let to = View::new(from.view.clone(), subject);
@@ -416,6 +419,31 @@ impl Layout {
         self.kinds.insert(tab, TabKind::View(to));
         self.changed();
         Some(tab)
+    }
+
+    /// The Files tabs follow the hosts of `moves`, which were renamed or
+    /// moved (#463), each in its place; returns whether any tab changed. A
+    /// new id that already has a tab had it from a host deleted since (no
+    /// host moves onto one that is there): that tab closes, whether or not
+    /// the host moved there has one here, as its browser and transfers were
+    /// closed ([`crate::files::FileBrowsers::move_hosts`]) and it would show
+    /// the files of one device under the name of another.
+    pub fn move_files(&mut self, moves: &[HostMove]) -> bool {
+        let files = |host: &HostId| View::new(FILES_VIEW, Some(host.as_str().to_owned()));
+        let before = self.revision;
+        let left: HashSet<&HostId> = moves.iter().map(|host| &host.from).collect();
+        for taken in moves.iter().map(|host| &host.to) {
+            if left.contains(taken) {
+                continue;
+            }
+            if let Some(tab) = self.view_tab(&files(taken)) {
+                self.close_tab(tab).expect("the view's tab exists");
+            }
+        }
+        for host in moves {
+            self.retarget_view(&files(&host.from), Some(host.to.as_str().to_owned()));
+        }
+        self.revision != before
     }
 
     fn open_new(&mut self, kind: TabKind) -> TabId {

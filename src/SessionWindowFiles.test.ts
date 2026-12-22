@@ -5,12 +5,14 @@
 
 import { flushSync, mount, unmount } from "svelte";
 import type { Channel } from "@tauri-apps/api/core";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import SessionWindow from "./SessionWindow.svelte";
 import { setActiveTransfers, setUnsavedEdit } from "./lib/fileTransfers.svelte";
+import { hostSafety, setWorkspace } from "./lib/inventory.svelte";
 import type { Layout } from "./lib/layout";
 import { profiles } from "./lib/profiles.svelte";
 import type { BrowserEvent } from "./lib/files";
+import type { WorkspaceView } from "./lib/workspace";
 import { fakeShell, settle, type FakeShell } from "./test/shell";
 
 // jsdom lays nothing out: the shown tab scrolls into view as a no-op.
@@ -218,4 +220,52 @@ test("closing the only tab, a Files tab, closes the window", async () => {
   await settle();
 
   expect(shell.called("session_window_close")).toHaveLength(1);
+});
+
+test("a Files tab follows its host renamed in the main window, and is still asked about", async () => {
+  await show();
+  // Read as the window opened the tab.
+  setWorkspace(WORKSPACE as unknown as WorkspaceView);
+  await vi.waitFor(() => expect(opened).toHaveLength(1), 4_000);
+  const moved = layout(2, [1, 2]);
+  moved.kinds[1] = { kind: "view", view: "files", subject: "core1" };
+  const tree = {
+    ...WORKSPACE.tree,
+    hosts: [
+      { id: "core1", name: "core1" },
+      { id: "r2", name: "r2" },
+    ],
+  };
+  const production = { environment: "production", paste_line_delay_ms: 0 };
+
+  await shell.emit("hosts-moved", {
+    workspace: { ...WORKSPACE, tree, host_safety: { core1: production } },
+    moves: [{ from: "r1", to: "core1" }],
+    layout: moved,
+  });
+  await settle();
+  flushSync();
+
+  // The same tab with the same connection, and known as production's.
+  const tab = document.body.querySelector("[data-host=core1]");
+  expect(tab).not.toBeNull();
+  expect(document.body.querySelector("[data-host=r1]")).toBeNull();
+  expect(hostSafety("core1")?.environment).toBe("production");
+  await vi.waitFor(() => expect(opened).toHaveLength(2));
+  const opens = shell.called("files_open").map((call) => call.args.host);
+  expect(opens).toEqual(["r1", "r2"]);
+
+  setActiveTransfers("core1", 2);
+  await settle();
+  document.body
+    .querySelector<HTMLButtonElement>("[data-tab='1'] [data-tab-close]")!
+    .click();
+  await settle();
+  flushSync();
+  const asked = document.body.querySelector<HTMLElement>(
+    "[data-confirm-close][data-confirm-transfers]",
+  );
+  expect(asked?.dataset.confirmTransfers).toBe("2");
+  expect(asked?.textContent).toContain("core1");
+  setActiveTransfers("core1", 0);
 });

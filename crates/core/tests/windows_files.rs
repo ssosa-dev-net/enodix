@@ -8,7 +8,7 @@ use enodix_core::layout::{
     WindowId, Windows,
 };
 use enodix_core::session::SessionId;
-use enodix_core::workspace::HostId;
+use enodix_core::workspace::{HostId, HostMove};
 
 const MAIN: WindowId = WindowId::MAIN;
 
@@ -398,4 +398,115 @@ fn switching_workspace_closes_the_files_tabs_of_the_session_windows() {
         vec![main],
         "the main page closes its own"
     );
+}
+
+// Hosts renamed or moved.
+
+fn moved(from: &str, to: &str) -> HostMove {
+    HostMove {
+        from: HostId::new(from),
+        to: HostId::new(to),
+    }
+}
+
+#[test]
+fn the_files_tabs_of_every_session_window_follow_a_moved_host_in_their_place() {
+    let mut windows = Windows::new();
+    let (first, second, other) = (
+        windows.open_session_window(),
+        windows.open_session_window(),
+        windows.open_session_window(),
+    );
+    let r1 = open_files(&mut windows, first, "core/r1");
+    let r2 = open_files(&mut windows, first, "core/r2");
+    let terminal = session_tab(&mut windows, first, 1);
+    let again = open_files(&mut windows, second, "core/r1");
+    let elsewhere = open_files(&mut windows, other, "edge/r1");
+    let main = open_files(&mut windows, MAIN, "core/r1");
+    windows.report_files(first, r1, 2, true).unwrap();
+    let before = windows.layout(first).unwrap().revision();
+
+    // The folder was renamed.
+    let (closed, changed) = windows.move_session_window_files(&[
+        moved("core/r1", "spine/r1"),
+        moved("core/r2", "spine/r2"),
+        moved("core/r3", "spine/r3"),
+    ]);
+
+    assert_eq!((closed, changed), (vec![], vec![first, second]));
+    let layout = windows.layout(first).unwrap();
+    assert!(layout.revision() > before);
+    assert_eq!(layout.view_tab(&files("spine/r1")), Some(r1));
+    assert_eq!(layout.view_tab(&files("spine/r2")), Some(r2));
+    assert_eq!(layout.active_tab(), Some(terminal));
+    assert_eq!(tabs_of(&windows, first), vec![r1, r2, terminal]);
+    // What closing the tab would lose is still known.
+    let at_stake = windows.files_activity_in_session_windows();
+    assert_eq!((at_stake.transfers, at_stake.edits), (2, 1));
+    let layout = windows.layout(second).unwrap();
+    assert_eq!(layout.view_tab(&files("spine/r1")), Some(again));
+    let layout = windows.layout(other).unwrap();
+    assert_eq!(layout.view_tab(&files("edge/r1")), Some(elsewhere));
+    // The main page moves its own.
+    let layout = windows.layout(MAIN).unwrap();
+    assert_eq!(layout.view_tab(&files("core/r1")), Some(main));
+}
+
+#[test]
+fn a_files_tab_whose_host_takes_the_id_of_one_that_is_gone_replaces_its_tab() {
+    // In a session window, as the core moves it, and in the main one, as
+    // its page asks for it.
+    let mut windows = Windows::new();
+    let window = windows.open_session_window();
+    open_files(&mut windows, window, "gone");
+    let r1 = open_files(&mut windows, window, "r1");
+    let (closed, changed) = windows.move_session_window_files(&[moved("r1", "gone")]);
+    assert_eq!((closed, changed), (vec![], vec![window]));
+    assert_eq!(tabs_of(&windows, window), vec![r1]);
+    let layout = windows.layout(window).unwrap();
+    assert_eq!(layout.view_tab(&files("gone")), Some(r1));
+
+    let mut layout = Layout::new();
+    let gone = layout.open_view(files("gone")).unwrap();
+    let r1 = layout.open_view(files("r1")).unwrap();
+    assert!(layout.move_files(&[moved("r1", "gone")]));
+    assert_eq!(layout.view_tab(&files("gone")), Some(r1));
+    assert_eq!(layout.tab_kind(gone), None);
+}
+
+#[test]
+fn the_tab_of_a_host_that_is_gone_closes_where_the_one_taking_its_id_has_none() {
+    let mut windows = Windows::new();
+    let (only, mixed, moving) = (
+        windows.open_session_window(),
+        windows.open_session_window(),
+        windows.open_session_window(),
+    );
+    open_files(&mut windows, only, "gone");
+    let terminal = session_tab(&mut windows, mixed, 1);
+    let stale = open_files(&mut windows, mixed, "gone");
+    let kept = open_files(&mut windows, mixed, "r2");
+    windows.report_files(mixed, stale, 1, true).unwrap();
+    let r1 = open_files(&mut windows, moving, "r1");
+
+    let (closed, changed) = windows.move_session_window_files(&[moved("r1", "gone")]);
+
+    assert_eq!(closed, vec![only], "nothing else was in it");
+    assert_eq!(changed, vec![mixed, moving]);
+    assert_eq!(windows.windows(), vec![MAIN, mixed, moving]);
+    assert_eq!(tabs_of(&windows, mixed), vec![terminal, kept]);
+    assert!(windows.files_activity_in_session_windows().is_idle());
+    let layout = windows.layout(moving).unwrap();
+    assert_eq!(layout.view_tab(&files("gone")), Some(r1));
+
+    // In the main window, as its page asks for it.
+    let mut layout = Layout::new();
+    let gone = layout.open_view(files("gone")).unwrap();
+    assert!(layout.move_files(&[moved("r1", "gone")]));
+    assert_eq!(layout.tab_kind(gone), None);
+    // A host that is there keeps its tab.
+    let r2 = layout.open_view(files("r2")).unwrap();
+    assert!(!layout.move_files(&[moved("r1", "gone")]));
+    assert!(!layout.move_files(&[moved("r2", "r2")]));
+    assert_eq!(layout.view_tab(&files("r2")), Some(r2));
 }

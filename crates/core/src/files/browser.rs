@@ -186,7 +186,7 @@ struct Reach {
 }
 
 struct Slot {
-    host: String,
+    host: HostName,
     commands: mpsc::UnboundedSender<Command>,
     task: tokio::task::JoinHandle<()>,
     open: Arc<Mutex<Reach>>,
@@ -204,6 +204,31 @@ struct Slot {
     owner: Option<u64>,
     /// The login the user typed for it, to connect again.
     typed: KeptLogin,
+}
+
+/// The id of a browser's host, shared by the browser's slot and its login.
+/// Whoever acts on the host's transfers by its id holds this meanwhile
+/// ([`HostName::lock`]), so that a rename (#463,
+/// [`FileBrowsers::move_hosts`]) comes before or after, never between.
+#[derive(Clone)]
+struct HostName(Arc<Mutex<String>>);
+
+impl HostName {
+    fn new(host: &str) -> Self {
+        Self(Arc::new(Mutex::new(host.to_owned())))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is(&self, host: &str) -> bool {
+        *self.lock() == host
+    }
+
+    fn get(&self) -> String {
+        self.lock().clone()
+    }
 }
 
 impl Drop for Slot {
@@ -471,6 +496,13 @@ pub struct FileBrowsers {
     /// and host so that a reconnect (a new browser) keeps them: closing the
     /// tab cancels these, and only these, whatever other tabs the host has.
     owned: Mutex<HashMap<(u64, String), Vec<TransferId>>>,
+    /// Browsers of a host that is gone, closed because another host was
+    /// given its id (#463): their tab closing closes nothing of the other's
+    /// ([`FileBrowsers::close_tab`]).
+    replaced: Mutex<HashSet<BrowserId>>,
+    /// Held while hosts get new ids and while browsers close, so that one
+    /// comes after the other. Taken before every other lock here.
+    moving: Mutex<()>,
     /// Where the editor's scratch folders go (#359): the app's private
     /// data folder; the system's temporary folder when none was given.
     scratch: Option<PathBuf>,
@@ -596,9 +628,8 @@ impl FileBrowsers {
     /// [`Self::locks`] was `as_of`), as [`Self::open_checking_as_of`] does.
     /// A login the user typed is kept beside it to connect again. `before`:
     /// the tab's browser until now, which this one replaces: it is closed
-    /// first. The waiting transfers added under the session's host go on
-    /// through this one; those of a host that was renamed since stay under
-    /// its old id, and wait.
+    /// first. The host's waiting transfers go on through this one, those
+    /// added before it was renamed too ([`Self::move_hosts`]).
     pub fn open_session(
         &self,
         session: HostSession,
@@ -644,11 +675,74 @@ impl FileBrowsers {
 
     /// The hosts of `moves` in the workspace at `root` have new ids: the
     /// browsers' typed logins are for the new ones, as sessions' are
-    /// ([`crate::session::SessionManager::move_hosts`]).
+    /// ([`crate::session::SessionManager::move_hosts`]), and so are the
+    /// browsers of every window and all the hosts' transfers, running,
+    /// waiting and ended (#463). Nothing stops or starts again.
+    ///
+    /// A new id that still has browsers or transfers had them from a host
+    /// deleted since (no host moves onto one that is there): those are
+    /// closed as with its tab, so that none of them reaches the device of
+    /// the host moved there. Within a Tokio runtime, a cancelled upload of
+    /// theirs removes its partial file first.
     pub fn move_hosts(&self, root: &Path, moves: &[HostMove]) {
-        for slot in self.slots().values() {
+        let to_new: HashMap<&str, &str> = moves
+            .iter()
+            .map(|host| (host.from.as_str(), host.to.as_str()))
+            .filter(|(from, to)| from != to)
+            .collect();
+        let _moving = self.moving();
+        let mut known: HashSet<String> = self.hosts().clone();
+        known.extend(self.slots().values().map(|slot| slot.host.get()));
+        for taken in to_new.values().filter(|to| !to_new.contains_key(*to)) {
+            if known.contains(*taken) {
+                self.replace_host(taken);
+            }
+        }
+        // The slots first, then their names, as everywhere.
+        let slots = self.slots();
+        for slot in slots.values() {
             slot.typed.follow(root, moves);
         }
+        let mut names: Vec<MutexGuard<'_, String>> =
+            slots.values().map(|slot| slot.host.lock()).collect();
+        self.transfers.move_hosts(&to_new);
+        let new_id = |host: &str| to_new.get(host).copied().unwrap_or(host).to_owned();
+        {
+            let mut owned = self.owned();
+            for ((window, host), ids) in std::mem::take(&mut *owned) {
+                owned
+                    .entry((window, new_id(&host)))
+                    .or_default()
+                    .extend(ids);
+            }
+        }
+        {
+            let mut hosts = self.hosts();
+            *hosts = hosts.iter().map(|host| new_id(host)).collect();
+        }
+        for name in &mut names {
+            **name = new_id(name);
+        }
+    }
+
+    fn moving(&self) -> MutexGuard<'_, ()> {
+        self.moving.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Closes what the id `host` still has: another host takes it.
+    fn replace_host(&self, host: &str) {
+        let browsers: Vec<BrowserId> = self
+            .slots()
+            .iter()
+            .filter(|(_, slot)| slot.host.is(host))
+            .map(|(id, _)| *id)
+            .collect();
+        self.replaced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(browsers);
+        self.owned().retain(|(_, owned), _| owned != host);
+        self.close_all_of(host);
     }
 
     fn start(
@@ -666,6 +760,7 @@ impl FileBrowsers {
             as_of,
         } = login;
         let id = BrowserId(self.next.fetch_add(1, Ordering::Relaxed) + 1);
+        let host = HostName::new(host);
         let (events_tx, events) = mpsc::unbounded_channel();
         let (commands_tx, commands) = mpsc::unbounded_channel();
         let open = Arc::new(Mutex::new(Reach::default()));
@@ -683,7 +778,7 @@ impl FileBrowsers {
                 locks: self.locks.clone(),
                 as_of,
                 key: id.0,
-                host: host.to_owned(),
+                host: host.clone(),
                 transfers: self.transfers.clone(),
                 target,
                 known_hosts,
@@ -700,7 +795,7 @@ impl FileBrowsers {
         self.slots().insert(
             id,
             Slot {
-                host: host.to_owned(),
+                host,
                 commands: commands_tx,
                 task,
                 open,
@@ -729,6 +824,26 @@ impl FileBrowsers {
         }
     }
 
+    /// The Files tab of `owner` on `host` closed, and `browser` was its
+    /// last browser: as [`Self::close_host_of`], for the host as it is
+    /// called now if it was renamed as the tab closed, and nothing at all
+    /// if its host was gone and another took the id (#463:
+    /// [`Self::move_hosts`] closed it then). A tab that never had a browser
+    /// has nothing to close: its id alone may be another host's by now.
+    pub fn close_tab(&self, host: &str, owner: u64, browser: BrowserId) {
+        let _moving = self.moving();
+        let replaced = self
+            .replaced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&browser);
+        if replaced {
+            return;
+        }
+        let now = self.slots().get(&browser).map(|slot| slot.host.get());
+        self.close_window_of(now.as_deref().unwrap_or(host), owner);
+    }
+
     /// The host's Files tab of `owner` closed (#167): its browsers close and
     /// the transfers they added are cancelled, running and waiting, and
     /// nothing else: another window's tab to the host keeps its connection
@@ -739,12 +854,18 @@ impl FileBrowsers {
     /// is [`Self::close_host`]. A cancelled upload removes its partial file
     /// over its own connection first, as for a closed host.
     pub fn close_host_of(&self, host: &str, owner: u64) {
+        let _moving = self.moving();
+        self.close_window_of(host, owner);
+    }
+
+    /// [`Self::close_host_of`], while no host moves.
+    fn close_window_of(&self, host: &str, owner: u64) {
         self.prune_owned();
         let (mine, mut others): (Vec<BrowserId>, bool) = {
             let slots = self.slots();
             let mut mine = Vec::new();
             let mut others = false;
-            for (id, slot) in slots.iter().filter(|(_, slot)| slot.host == host) {
+            for (id, slot) in slots.iter().filter(|(_, slot)| slot.host.is(host)) {
                 if slot.owner == Some(owner) {
                     mine.push(*id);
                 } else {
@@ -763,7 +884,7 @@ impl FileBrowsers {
             owned.remove(&(owner, host.to_owned())).unwrap_or_default()
         };
         if !others {
-            return self.close_host(host);
+            return self.close_all_of(host);
         }
         for id in &ids {
             self.transfers.cancel_closing(*id);
@@ -805,11 +926,12 @@ impl FileBrowsers {
     /// The window `owner` is gone (#167): every host it had a browser on is
     /// closed for it ([`Self::close_host_of`]).
     pub fn close_owner(&self, owner: u64) {
+        let _moving = self.moving();
         let mut hosts: HashSet<String> = self
             .slots()
             .values()
             .filter(|slot| slot.owner == Some(owner))
-            .map(|slot| slot.host.clone())
+            .map(|slot| slot.host.get())
             .collect();
         // A tab whose browser was replaced (a reconnect) still has its transfers.
         hosts.extend(
@@ -819,7 +941,7 @@ impl FileBrowsers {
                 .map(|(_, host)| host.clone()),
         );
         for host in hosts {
-            self.close_host_of(&host, owner);
+            self.close_window_of(&host, owner);
         }
     }
 
@@ -878,6 +1000,7 @@ impl FileBrowsers {
     /// connection holds it until it ends (#348). The host's waiting ones go
     /// on over another browser open on the host, else wait for the next.
     pub fn close(&self, id: BrowserId) {
+        let _moving = self.moving();
         let slot = take(&mut self.slots(), id);
         if let Some(slot) = &slot {
             self.release(id, slot);
@@ -887,7 +1010,8 @@ impl FileBrowsers {
 
     /// What closing a browser undoes besides dropping its slot.
     fn release(&self, id: BrowserId, slot: &Slot) {
-        self.transfers.remove_notice(&slot.host, id.0);
+        let host = slot.host.get();
+        self.transfers.remove_notice(&host, id.0);
         let link = slot
             .open
             .lock()
@@ -898,7 +1022,7 @@ impl FileBrowsers {
         let others: Vec<Link> = self
             .slots()
             .values()
-            .filter(|other| other.host == slot.host)
+            .filter(|other| other.host.is(&host))
             .filter_map(|other| {
                 other
                     .open
@@ -908,9 +1032,9 @@ impl FileBrowsers {
                     .clone()
             })
             .collect();
-        self.transfers.hand_over(&slot.host, link.as_ref(), others);
+        self.transfers.hand_over(&host, link.as_ref(), others);
         if slot.asking.load(Ordering::SeqCst) {
-            for connecting in self.transfers.connecting(&slot.host) {
+            for connecting in self.transfers.connecting(&host) {
                 self.transfers.cancel(connecting);
             }
         }
@@ -920,19 +1044,11 @@ impl FileBrowsers {
         self.owned.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The key `browser`'s transfers are kept under: its window (any, until
-    /// named) and host.
-    fn owner_key(&self, browser: BrowserId) -> Option<(u64, String)> {
-        let slots = self.slots();
-        let slot = slots.get(&browser)?;
-        Some((slot.owner.unwrap_or(u64::MAX), slot.host.clone()))
-    }
-
-    fn own(&self, browser: BrowserId, transfer: TransferId) {
-        if let Some(key) = self.owner_key(browser) {
-            self.prune_owned();
-            self.owned().entry(key).or_default().push(transfer);
-        }
+    /// Keeps `transfer` under `key`: its browser's window (any, until named)
+    /// and host.
+    fn own(&self, key: (u64, String), transfer: TransferId) {
+        self.prune_owned();
+        self.owned().entry(key).or_default().push(transfer);
     }
 
     /// Forgets the transfers that are done or forgotten, and the entries left empty, so a
@@ -951,11 +1067,17 @@ impl FileBrowsers {
     /// Closes the host's browsers and cancels its transfers, running and
     /// waiting (its tab closed).
     pub fn close_host(&self, host: &str) {
+        let _moving = self.moving();
+        self.close_all_of(host);
+    }
+
+    /// [`Self::close_host`], while no host moves.
+    fn close_all_of(&self, host: &str) {
         let slots: Vec<Slot> = {
             let mut all = self.slots();
             let ids: Vec<BrowserId> = all
                 .iter()
-                .filter(|(_, slot)| slot.host == host)
+                .filter(|(_, slot)| slot.host.is(host))
                 .map(|(id, _)| *id)
                 .collect();
             ids.iter().filter_map(|id| take(&mut all, *id)).collect()
@@ -1040,18 +1162,12 @@ impl FileBrowsers {
 
     /// The browser's host and its link (SFTP while connected, SCP once
     /// fallen back).
-    fn link(&self, id: BrowserId) -> Result<(String, Link), BrowseError> {
-        let (host, link, _) = self.link_checking(id)?;
-        Ok((host, link))
-    }
-
-    /// [`Self::link`], and how the browser's uploads are checked.
-    fn link_checking(&self, id: BrowserId) -> Result<(String, Link, UploadCheck), BrowseError> {
+    fn link(&self, id: BrowserId) -> Result<(HostName, Link), BrowseError> {
         let slots = self.slots();
         let slot = slots.get(&id).ok_or(BrowseError::NotConnected)?;
         let open = slot.open.lock().unwrap_or_else(|e| e.into_inner());
         let link = open.link.clone().ok_or(BrowseError::NotConnected)?;
-        Ok((slot.host.clone(), link, slot.check.clone()))
+        Ok((slot.host.clone(), link))
     }
 
     /// Adds `transfers` (each with its file's name) to the end of the
@@ -1086,7 +1202,12 @@ impl FileBrowsers {
         keep: bool,
         times: bool,
     ) -> Result<Vec<(Added, TransferWatch)>, BrowseError> {
-        let (host, link, check) = self.link_checking(id)?;
+        let (host, link) = self.link(id)?;
+        let (check, window) = {
+            let slots = self.slots();
+            let slot = slots.get(&id).ok_or(BrowseError::NotConnected)?;
+            (slot.check.clone(), slot.owner.unwrap_or(u64::MAX))
+        };
         let scp = link.protocol() == Protocol::Scp;
         // SFTP sets the time after the transfer; SCP only sends it, with
         // `-p`, which is its own choice (a device may refuse it).
@@ -1097,6 +1218,7 @@ impl FileBrowsers {
             };
         // A link the engine dropped (an SCP connection that failed) is
         // given again: the browser still reaches the device that way.
+        let host = host.lock();
         if !self.transfers.is_connected(&host) {
             self.transfers.connect(&host, link);
         }
@@ -1113,7 +1235,7 @@ impl FileBrowsers {
                 let remote = transfer.remote.clone();
                 let local = transfer.local.clone();
                 let (transfer_id, watch) = self.transfers.add(&host, transfer);
-                self.own(id, transfer_id);
+                self.own((window, host.clone()), transfer_id);
                 let added = Added {
                     id: transfer_id,
                     direction,
@@ -1132,9 +1254,9 @@ impl FileBrowsers {
     /// refuses an extra channel lowers it, and the tab is told once
     /// ([`BrowserEvent::Notice`]).
     pub fn parallel(&self, id: BrowserId) -> usize {
-        self.slots()
-            .get(&id)
-            .map_or(PARALLEL_DEFAULT, |slot| self.transfers.parallel(&slot.host))
+        self.slots().get(&id).map_or(PARALLEL_DEFAULT, |slot| {
+            self.transfers.parallel(&slot.host.lock())
+        })
     }
 
     /// Sets how many transfers the browser's host runs at once, between 1
@@ -1142,7 +1264,7 @@ impl FileBrowsers {
     pub fn set_parallel(&self, id: BrowserId, count: usize) {
         let host = self.slots().get(&id).map(|slot| slot.host.clone());
         if let Some(host) = host {
-            self.transfers.set_parallel(&host, count);
+            self.transfers.set_parallel(&host.lock(), count);
         }
     }
 
@@ -1361,7 +1483,10 @@ impl FileBrowsers {
             .transfers
             .ended_transfer(transfer)
             .ok_or(ResumeError::Nothing)?;
+        // No rename between taking it and adding it again (#463).
+        let moving = self.moving();
         let (id, watch) = self.transfers.resume_with(transfer, ignore_space)?;
+        drop(moving);
         // The resumed transfer belongs to the tab the old one did.
         if let Some(own) = self
             .owned()
@@ -1478,7 +1603,7 @@ struct Login {
 struct Run {
     /// The browser's id: what its notice is kept under.
     key: u64,
-    host: String,
+    host: HostName,
     transfers: Transfers,
     target: SshTarget,
     known_hosts: KnownHosts,
@@ -1543,7 +1668,7 @@ async fn run(
     // The tab is told, once, when the device takes fewer transfers at once
     // than asked (#167).
     let notices = events.clone();
-    transfers.on_notice(&host, key, move |text| {
+    transfers.on_notice(&host.lock(), key, move |text| {
         let _ = notices.send(BrowserEvent::Notice { text });
     });
     let mut opening = FileConnection::open_gated(target, known_hosts, moves, lock_gate);
@@ -1612,7 +1737,7 @@ async fn run(
                 refused: AtomicBool::new(false),
             });
             open.lock().unwrap_or_else(|e| e.into_inner()).link = Some(link.clone());
-            transfers.connect(&host, link.clone());
+            transfers.connect(&host.lock(), link.clone());
             send(BrowserEvent::TransferOnly {
                 reason,
                 hint,
@@ -1662,7 +1787,7 @@ async fn run(
         link: Some(link.clone()),
     };
     // The host's waiting transfers (from before a loss) go on through it.
-    transfers.connect(&host, link);
+    transfers.connect(&host.lock(), link);
     send(BrowserEvent::Connected {
         listing,
         notice,

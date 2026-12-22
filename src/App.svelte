@@ -357,7 +357,7 @@
   let closing = $state<TabId | null>(null);
   /** A Files tab whose closing would cancel its transfers, waiting for
    * the user's confirmation (#106). */
-  let closingFiles = $state<{ tab: TabId; host: string } | null>(null);
+  let closingFiles = $state<{ tab: TabId } | null>(null);
   /** Each tab's terminal, for sending snippets to it. */
   const terminals: Record<TabId, TerminalSession | null> = {};
   /** Whether the workspace switcher is open. */
@@ -578,8 +578,8 @@
     openViewTab({ view: "snippet", subject: addRecorded(recorded) });
   }
 
-  // A host renamed or moved (#99): the sessions to it and its config
-  // history tab follow it to its new id.
+  // A host renamed or moved (#99): the sessions to it and its tabs follow
+  // it to its new id.
   $effect(() =>
     onHostsMoved((moves, root) => {
       untrack(() => {
@@ -595,7 +595,6 @@
         for (const item of viewTabs) {
           if (
             (item.view !== "configs" &&
-              item.view !== "files" &&
               item.view !== "forwards" &&
               item.view !== "host") ||
             item.subject === null
@@ -615,6 +614,8 @@
             );
           }
         }
+        if (viewTabs.some((item) => item.view === "files"))
+          void edit({ kind: "moveFiles", moves }, undefined, false);
       });
     }),
   );
@@ -629,6 +630,10 @@
         })
       : [],
   );
+
+  /** The host whose files `tab` shows, by its id now (#463). */
+  const filesHost = (tab: TabId) =>
+    viewTabs.find((item) => item.tab === tab)?.subject ?? "";
 
   /** Drops the sessions of tabs no longer in the layout (their terminals go),
    * and the drafts of closed job tabs. */
@@ -1474,7 +1479,7 @@
         shows.subject &&
         (activeTransfers(shows.subject) > 0 || unsavedEdit(shows.subject))
       )
-        closingFiles = { tab, host: shows.subject };
+        closingFiles = { tab };
       else closeViewTab(tab);
       return;
     }
@@ -3169,6 +3174,7 @@
         {/if}
         {#if closingFiles}
           {@const question = closingFiles}
+          {@const about = filesHost(question.tab)}
           {@const pane = placement.get(question.tab)?.pane}
           {@const rect = pane === undefined ? undefined : rects[pane]}
           <div
@@ -3181,13 +3187,13 @@
           >
             <ConfirmClose
               name={(inventory.workspace &&
-                findHost(inventory.workspace.tree, question.host)?.name) ??
-                question.host}
+                findHost(inventory.workspace.tree, about)?.name) ??
+                about}
               state="connected"
-              environment={hostSafety(question.host)?.environment ?? null}
+              environment={hostSafety(about)?.environment ?? null}
               files
-              transfers={activeTransfers(question.host)}
-              unsaved={unsavedEdit(question.host)}
+              transfers={activeTransfers(about)}
+              unsaved={unsavedEdit(about)}
               onclose={() => {
                 // Read before clearing: `question` follows `closingFiles`.
                 const tab = question.tab;

@@ -1181,8 +1181,12 @@ fn relocate<T>(
             records: &records,
         }),
     );
-    // The Port forwards and Files tabs connect again to the new ids too
-    // (#126, #453).
+    // The Port forwards and Files tabs go on under the new ids too, with
+    // what the latter transfer (#126, #453, #463). An id taken over from a
+    // host that is gone is closed first, on the runtime: its cancelled
+    // uploads remove their partial files.
+    let runtime = tauri::async_runtime::handle();
+    let _runtime = runtime.inner().enter();
     app.state::<forwards::ForwardTabs>()
         .connections
         .move_hosts(workspace.root(), &moved.hosts);
@@ -1198,6 +1202,12 @@ fn relocate<T>(
         left: carried.left,
     };
     drop(guard);
+    session_windows::hosts_moved(
+        app,
+        &app.state::<Tabs>(),
+        &relocated.workspace,
+        &relocated.moved,
+    );
     if sessions_moved {
         session_windows::announce(app, &app.state::<Tabs>(), &records);
     }
@@ -4993,6 +5003,10 @@ enum LayoutEdit {
         from: String,
         to: String,
     },
+    /// The Files tabs follow hosts that were renamed or moved (#463).
+    MoveFiles {
+        moves: Vec<HostMove>,
+    },
     OpenTabBeside {
         tab: TabId,
     },
@@ -5394,6 +5408,10 @@ fn apply_layout_edit(
         LayoutEdit::RetargetView { view, from, to } => layout
             .retarget_view(&View::new(view, Some(from)), Some(to))
             .map(|tab| tab.0),
+        LayoutEdit::MoveFiles { moves } => {
+            layout.move_files(&moves);
+            None
+        }
         LayoutEdit::OpenTabBeside { tab } => Some(layout.open_tab_beside(tab).map(|t| t.0)?),
         LayoutEdit::Activate { tab } => layout.activate(tab).map(|()| None)?,
         LayoutEdit::ActivatePane { pane } => layout.activate_pane(pane).map(|()| None)?,

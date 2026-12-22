@@ -65,7 +65,11 @@
     typedLogin,
     type TypedLogin,
   } from "./tabLogin";
-  import { setActiveTransfers, setUnsavedEdit } from "./fileTransfers.svelte";
+  import {
+    filesTabKey,
+    setActiveTransfers,
+    setUnsavedEdit,
+  } from "./fileTransfers.svelte";
   import FileEditor from "./FileEditor.svelte";
   import FreeSpace from "./FreeSpace.svelte";
   import PermissionsDialog from "./PermissionsDialog.svelte";
@@ -196,9 +200,14 @@
   const vaultLocked = $derived(profiles.vault === "locked");
   /** The master password is asked, to connect again. */
   let unlocking = $state(false);
-  /** The host ids browsers were opened for (one, unless it was renamed),
-   * whose transfers end with the tab. */
-  const opened = new Set<string>();
+  /** The last browser the shell gave, whose transfers end with the tab: by
+   * it the core knows whose tab closes though the host's id went to another
+   * host (#463). Null: there is nothing to close. */
+  let latest: number | null = null;
+  /** What this tab's transfers and unsaved text are counted under. */
+  const counts = filesTabKey();
+  /** The file open in the editor has changes that are not saved. */
+  let unsaved = $state(false);
 
   let hostKey = $state<{ question: HostKeyQuestion; key: number } | null>(null);
   let prompt = $state<{ prompt: LoginPrompt; key: number } | null>(null);
@@ -345,13 +354,13 @@
   onDestroy(() => {
     destroyed = true;
     clearInterval(ticker);
-    setUnsavedEdit(host, false);
     unlistenDrops?.();
     unlistenVault?.();
     generation += 1;
     // Closes the browsers too, once a cancelled upload removed its partial
-    // file over their connection.
-    for (const key of opened) void closeFilesHost(key);
+    // file over their connection. One still being opened closes when its id
+    // comes.
+    if (latest !== null) void closeFilesHost(host, latest);
   });
 
   const isActive = (state: TransferState) =>
@@ -363,16 +372,19 @@
   // The app asks before closing the tab, the window or the workspace
   // while any of these run or wait.
   $effect(() => {
-    const counted = host;
     setActiveTransfers(
-      counted,
+      host,
       transfers.filter((row) => isActive(row.state)).length +
         (folderResult && folderRunning(folderResult)
           ? Math.max(1, folderLeft(folderResult))
           : 0),
+      counts,
     );
-    // A host renamed meanwhile leaves no count behind.
-    return () => setActiveTransfers(counted, 0);
+    return () => setActiveTransfers(host, 0, counts);
+  });
+  $effect(() => {
+    setUnsavedEdit(host, unsaved, counts);
+    return () => setUnsavedEdit(host, false, counts);
   });
 
   const RAW_FILES_REASON =
@@ -434,7 +446,6 @@
     error = null;
     notice = null;
     phase = { kind: "connecting" };
-    opened.add(host);
     try {
       const id = await openFiles(
         host,
@@ -450,6 +461,7 @@
       if (mine === generation) {
         held = null;
         browser = id;
+        latest = id;
         if (!keepTimes) void setKeepTimes(id, false);
         if (keepTimesScp) void setKeepTimesScp(id, true);
       } else void closeFiles(id);
@@ -1754,7 +1766,7 @@
       path={editing}
       host={name}
       {production}
-      ondirty={(dirty) => setUnsavedEdit(host, dirty)}
+      ondirty={(dirty) => (unsaved = dirty)}
       onclose={() => {
         editing = null;
         void refreshListing();

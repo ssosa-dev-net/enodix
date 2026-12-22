@@ -15,7 +15,7 @@
 
 use std::fs;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
 use super::jobs::{self, JOBS_FILE};
@@ -27,7 +27,7 @@ use super::{
 
 /// A host whose id changed: it was renamed or moved, or a folder above it
 /// was.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostMove {
     pub from: HostId,
     pub to: HostId,

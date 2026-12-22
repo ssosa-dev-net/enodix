@@ -107,3 +107,87 @@ fn a_typed_login_goes_to_a_new_address_only_once_confirmed() {
     assert_eq!(other.logins(), 1);
     app.workspace_answers();
 }
+
+/// The Files tabs of the session windows follow a host that is renamed in
+/// the main one (#463): each window is told, with the workspace that names
+/// the host by its new id.
+#[test]
+fn a_session_window_is_told_that_its_files_tabs_host_was_renamed() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("r1.yaml"), "address: 127.0.0.1\n").unwrap();
+    let app = TestApp::start();
+    app.open_workspace(&root);
+    let tab = app.files_tab_in_a_session_window("r1.yaml");
+    let told = app.hears_saying("hosts-moved");
+
+    app.call("host_rename", json!({ "id": "r1.yaml", "name": "core1" }));
+
+    let told = told.recv_timeout(SESSION_WAIT).expect("the window is told");
+    let told: Value = serde_json::from_str(&told).unwrap();
+    assert_eq!(
+        told["moves"],
+        json!([{ "from": "r1.yaml", "to": "core1.yaml" }])
+    );
+    let shows = &told["layout"]["kinds"][tab.to_string()];
+    assert_eq!(shows["subject"], "core1.yaml", "{told}");
+    assert_eq!(told["workspace"]["tree"]["hosts"][0]["id"], "core1.yaml");
+    app.workspace_answers();
+}
+
+/// A tab that closes names its last browser: the host may have been
+/// renamed since the page read its id (#463).
+#[test]
+fn a_tab_closes_its_browser_though_its_host_was_renamed_meanwhile() {
+    let server = block_on(TestSshServer::start());
+    let remote = TempDir::new().unwrap();
+    server.serve_sftp(remote.path());
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let host = format!("address: 127.0.0.1\nport: {}\n", server.port());
+    fs::write(root.join("r1.yaml"), host).unwrap();
+    let app = TestApp::start();
+    app.open_workspace(&root);
+    let (on_event, events) = app.channel();
+    let id = app.call(
+        "files_open",
+        json!({
+            "host": "r1.yaml",
+            "credentials": { "username": USERNAME, "password": PASSWORD },
+            "onEvent": on_event,
+        }),
+    );
+    listed(&app, &id, &events);
+
+    app.call("host_rename", json!({ "id": "r1.yaml", "name": "core1" }));
+    app.call(
+        "files_close_host",
+        json!({ "host": "r1.yaml", "browser": id }),
+    );
+
+    let list = json!({ "id": id, "folder": "/", "path": "" });
+    let gone = app.invoke("files_list", list).unwrap_err();
+    assert!(gone.to_string().contains("not connected"), "{gone}");
+}
+
+/// The main page asks for its Files tabs to follow a rename (#463): the tab
+/// of a deleted host whose id was taken closes, and the others stay.
+#[test]
+fn the_main_windows_files_tab_of_a_host_that_is_gone_closes_when_its_id_is_taken() {
+    let app = TestApp::start();
+    let edit = |edit: Value| app.call("layout_edit", json!({ "edit": edit }));
+    let open = |host: &str| {
+        let opened = edit(json!({ "kind": "openView", "view": "files", "subject": host }));
+        opened["created"].to_string()
+    };
+    let (gone, r2) = (open("old.yaml"), open("r2.yaml"));
+
+    let moves = json!([{ "from": "r1.yaml", "to": "old.yaml" }]);
+    let changed = edit(json!({ "kind": "moveFiles", "moves": moves }));
+
+    let kinds = &changed["layout"]["kinds"];
+    assert_eq!(kinds.get(&gone), None, "{changed}");
+    assert_eq!(kinds[&r2]["subject"], "r2.yaml", "{changed}");
+}

@@ -225,6 +225,15 @@ hidden files included, each with its size, time and permissions.
 - The tab stays connected while it is open. A lost connection is said with
   its reason and a Reconnect button; transfers that were waiting run once
   it is back.
+- Renaming or moving the host in the app, or a folder above it, stops
+  nothing: its Files tabs in every window show it under its new name, the
+  transfers running and waiting go on, and one that stopped can still be
+  resumed. If the new name was that of a host you deleted whose Files tab is
+  still open, that tab closes, in whichever window it is, and its transfers
+  are cancelled, so that none of them goes to the other device. It closes
+  without asking: text edited there and not saved is lost, so save it before
+  you give its host's name to another. A host file renamed outside the app
+  is another host: its open tab stays on the old one.
 - A login you typed in the tab is used again by Reconnect while the tab is
   open. If the host's address changed since you typed it, the tab asks
   before it sends the password there: **Stop** sends nothing and leaves the

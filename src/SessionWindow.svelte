@@ -107,6 +107,7 @@
     dockAll,
     dockSession,
     onAnswerCheck,
+    onHostsMovedElsewhere,
     onSnippetSend,
     onTabArrived,
     reportFilesActivity,
@@ -181,7 +182,7 @@
   } | null>(null);
   /** A Files tab whose closing would cancel its transfers or drop unsaved
    * text, waiting for the user's yes (#167). */
-  let closingFiles = $state<{ tab: TabId; host: string } | null>(null);
+  let closingFiles = $state<{ tab: TabId } | null>(null);
   /** Whether the palette is open (#88). */
   let palette = $state(false);
   /** Tabs opened here whose record was fetched from the app (#88). */
@@ -270,6 +271,19 @@
   // The group changed in another window: its markers and size here too.
   void onLayoutChanged((next) => adopt(next));
 
+  // Hosts were renamed or moved in the main window (#463): the workspace
+  // read here, the sessions to them and the Files tabs follow at once, so
+  // that a production host is still known as one.
+  void onHostsMovedElsewhere(({ workspace, moves, layout: next }) => {
+    if (inventory.workspace?.root === workspace.root)
+      inventory.workspace = workspace;
+    for (const { record } of Object.values(sessions)) {
+      const move = moves.find((each) => each.from === record.host);
+      if (move && record.workspace === workspace.root) record.host = move.to;
+    }
+    if (next) adopt(next);
+  });
+
   takeSessions().then(
     (taken) => {
       for (const each of taken.sessions) receive(each);
@@ -331,6 +345,10 @@
         })
       : [],
   );
+  /** The host whose files `tab` shows, by its id now (#463). */
+  const filesHost = (tab: TabId) =>
+    viewTabs.find((item) => item.tab === tab)?.subject ?? "";
+
   /** The tabs showing sessions, in reading order. */
   const sessionTabs = $derived(
     tabOrder.filter((tab) => !layout || !viewOf(layout, tab)),
@@ -438,7 +456,7 @@
         shows.subject &&
         (activeTransfers(shows.subject) > 0 || unsavedEdit(shows.subject))
       )
-        closingFiles = { tab, host: shows.subject };
+        closingFiles = { tab };
       else closeNow(tab);
       return;
     }
@@ -1327,6 +1345,7 @@
       {/each}
       {#if closingFiles}
         {@const question = closingFiles}
+        {@const about = filesHost(question.tab)}
         {@const pane = placement.get(question.tab)?.pane}
         {@const rect = pane === undefined ? undefined : rects[pane]}
         <div
@@ -1338,12 +1357,12 @@
           style:height={rect ? `${rect.height}px` : "100%"}
         >
           <ConfirmClose
-            name={VIEWS.files.title(question.host)}
+            name={VIEWS.files.title(about)}
             state="connected"
-            environment={hostSafety(question.host)?.environment ?? null}
+            environment={hostSafety(about)?.environment ?? null}
             files
-            transfers={activeTransfers(question.host)}
-            unsaved={unsavedEdit(question.host)}
+            transfers={activeTransfers(about)}
+            unsaved={unsavedEdit(about)}
             onclose={() => {
               // Read before clearing: `question` follows `closingFiles`.
               const tab = question.tab;

@@ -229,6 +229,30 @@ impl TestApp {
         hearing
     }
 
+    /// [`Self::hears`], with what is said (JSON), whichever window it is
+    /// said to.
+    pub fn hears_saying(&self, event: &str) -> Receiver<String> {
+        use tauri::Listener;
+        let (heard, hearing) = mpsc::channel();
+        self.main.listen_any(event.to_string(), move |event| {
+            let _ = heard.send(event.payload().to_owned());
+        });
+        hearing
+    }
+
+    /// A new session window showing only `host`'s Files tab, as the core
+    /// keeps it (no page runs); returns the tab.
+    pub fn files_tab_in_a_session_window(&self, host: &str) -> u64 {
+        use enodix_core::layout::View;
+        let tabs = self._app.state::<crate::Tabs>();
+        let mut windows = tabs.lock();
+        let window = windows.open_session_window();
+        let files = View::new("files", Some(host.to_owned()));
+        let mut layout = windows.layout_mut(window).expect("just opened");
+        let tab = layout.open_view(files).expect("Files opens there");
+        serde_json::to_value(tab).unwrap().as_u64().unwrap()
+    }
+
     /// Tells the app the computer locked or is going to sleep, as the
     /// system would (#96). Whether the vault was locked.
     pub fn computer_event(&self, event: crate::computer_lock::ComputerEvent) -> bool {
