@@ -48,8 +48,9 @@ mod vault;
 pub(crate) use access::Members;
 pub use access::{
     AgentAccess, AgentApproval, AgentDecision, AgentQuestion, AgentRequest, AgentRequestKind,
-    AgentToken, JobGrant, AGENT_TOKEN_VARIABLE, APPROVAL_LIFETIME, CLI_NAME, MAX_QUESTIONS,
-    MAX_WAITING, QUESTION_TIMEOUT, RECENT_REQUESTS, REFUSALS_BEFORE_DELAY, REFUSAL_DELAY, REFUSED,
+    AgentSessionUse, AgentToken, JobGrant, AGENT_TOKEN_VARIABLE, APPROVAL_LIFETIME, CLI_NAME,
+    MAX_QUESTIONS, MAX_WAITING, QUESTION_TIMEOUT, RECENT_REQUESTS, REFUSALS_BEFORE_DELAY,
+    REFUSAL_DELAY, REFUSED,
 };
 #[cfg(windows)]
 pub(crate) use agent::current_user_sid;

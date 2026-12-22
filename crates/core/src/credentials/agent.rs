@@ -36,8 +36,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use zeroize::Zeroize;
 
 use super::access::{
-    peer, AgentAccess, AgentApproval, AgentRequestKind, AgentToken, Asker, REFUSALS_BEFORE_DELAY,
-    REFUSAL_DELAY,
+    peer, AgentAccess, AgentApproval, AgentRequestKind, AgentSessionUse, AgentToken, Asker,
+    REFUSALS_BEFORE_DELAY, REFUSAL_DELAY,
 };
 use super::{
     CredentialProfile, CredentialStore, FailureReason, ProfileAuth, SecretLookups, SecretPurpose,
@@ -428,8 +428,11 @@ fn answer(
                 },
                 Err(error) => failed(error),
             },
-            // Asked with its own request ([`answer_tunnels`]).
-            AgentRequestKind::Tunnel => unreachable!("no store holds a tunnel"),
+            // Asked with their own requests ([`answer_tunnels`],
+            // [`answer_session`]).
+            AgentRequestKind::Tunnel | AgentRequestKind::Session => {
+                unreachable!("no store holds a tunnel or a session")
+            }
         }
     };
     access.answered(asker, kind, &scope, &name, &verdict, answer.hands_out());
@@ -465,7 +468,9 @@ fn fetched(
 
 /// What the agent answers a script's `call` for its live sessions (#161),
 /// asked with `token` by `asker`: only a process of a running job showing
-/// that job's token is answered ([`AgentAccess::script_run`]).
+/// that job's token is answered ([`AgentAccess::script_sessions`]). What it
+/// is let into, what it does there and what it is refused go to the list of
+/// what was asked (#484), never with what it sends or reads.
 async fn answer_session(
     sessions: Option<&ScriptSessions>,
     access: &AgentAccess,
@@ -474,17 +479,41 @@ async fn answer_session(
     call: SessionCall,
 ) -> Answer {
     let token = token.map(AgentToken::from_text);
-    let run = match access.script_run(asker, token.as_ref()) {
-        Ok(run) => run,
+    let session = match &call {
+        SessionCall::List | SessionCall::Ask { .. } => None,
+        SessionCall::Send { session, .. }
+        | SessionCall::Read { session }
+        | SessionCall::Expect { session, .. } => Some(SessionId(*session)),
+    };
+    let asked_hosts = match &call {
+        SessionCall::Ask { hosts } => hosts.clone(),
+        _ => Vec::new(),
+    };
+    // The hosts of the sessions it is about, looked up only for a refusal.
+    let named = |root: Option<&Path>| match (sessions, session) {
+        (Some(sessions), Some(session)) => sessions.host_of(session),
+        (Some(sessions), None) => sessions.hosts_asked(&asked_hosts, root),
+        (None, _) => Vec::new(),
+    };
+    let asked = match access.script_sessions(asker, token.as_ref(), named) {
+        Ok(asked) => asked,
         Err(message) => return Answer::Refused { message },
     };
+    let run = asked.run();
     let Some(sessions) = sessions else {
+        let message = "this app offers no live sessions to scripts";
+        asked.refused(None, &[], message.into());
         return Answer::Refused {
-            message: "this app offers no live sessions to scripts".into(),
+            message: message.into(),
         };
     };
-    let refused = |error: ScriptError| Answer::Refused {
-        message: error.to_string(),
+    let refused = |error: ScriptError| {
+        if let Some(why) = error.kept_reason() {
+            asked.refused(session, &named(run.root()), why);
+        }
+        Answer::Refused {
+            message: error.to_string(),
+        }
     };
     let shown = |shown: crate::script_sessions::Shown| Answer::Shown {
         text: shown.text,
@@ -492,9 +521,12 @@ async fn answer_session(
     };
     match call {
         SessionCall::List => Answer::Sessions {
-            sessions: sessions.list(&run),
+            sessions: sessions.list(run),
         },
-        SessionCall::Ask { hosts } => match sessions.ask(&run, &hosts).await {
+        SessionCall::Ask { hosts } => match sessions
+            .ask_noting(run, &hosts, |session| asked.let_in(session))
+            .await
+        {
             Ok(granted) => Answer::Sessions { sessions: granted },
             Err(error) => refused(error),
         },
@@ -503,15 +535,22 @@ async fn answer_session(
             mut text,
             enter,
         } => {
-            let sent = sessions.send(&run, SessionId(session), &text, enter).await;
+            let session = SessionId(session);
+            let typed = || asked.uses(session, AgentSessionUse::Typed);
+            let sent = sessions
+                .send_noting(run, session, &text, enter, typed)
+                .await;
             text.zeroize();
             match sent {
                 Ok(sent) => Answer::Sent { lines: sent.lines },
                 Err(error) => refused(error),
             }
         }
-        SessionCall::Read { session } => match sessions.read(&run, SessionId(session)).await {
-            Ok(text) => shown(text),
+        SessionCall::Read { session } => match sessions.read(run, SessionId(session)).await {
+            Ok(text) => {
+                asked.uses(SessionId(session), AgentSessionUse::Read);
+                shown(text)
+            }
             Err(error) => refused(error),
         },
         SessionCall::Expect {
@@ -519,11 +558,12 @@ async fn answer_session(
             pattern,
             timeout_ms,
         } => match sessions
-            .expect(
-                &run,
+            .expect_noting(
+                run,
                 SessionId(session),
                 &pattern,
                 timeout_ms.map(std::time::Duration::from_millis),
+                || asked.uses(SessionId(session), AgentSessionUse::Read),
             )
             .await
         {

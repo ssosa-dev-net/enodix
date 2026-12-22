@@ -43,7 +43,9 @@
 //!   take-back end the hold under: none goes after either.
 //! - **Recorded.** Every grant and every send is noted in the session's log
 //!   (when its host's `log_actions` is on) and in the day's activity
-//!   ([`ActivityLog`]), never with the text sent.
+//!   ([`ActivityLog`]), never with the text sent. The credential agent also
+//!   lists each session a script was let into, and what it was refused
+//!   ([`crate::credentials::AgentAccess::recent`], #484).
 //!
 //! Reading ([`ScriptSessions::read`], [`ScriptSessions::expect`]) watches
 //! the session's output beside the window ([`OutputWatch`]): it takes no
@@ -60,9 +62,9 @@
 //! (with what a match could start in before it), and holds the session's
 //! text only while it looks, so a read never waits behind it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -174,6 +176,11 @@ impl ScriptRun {
     /// Its workspace's credential scope.
     pub fn scope(&self) -> &str {
         &self.scope
+    }
+
+    /// Its workspace's root, if it is known.
+    pub(crate) fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
     }
 }
 
@@ -317,8 +324,9 @@ pub enum ScriptError {
     NotGranted(u64),
     #[error("the script may no longer drive {name}: {why}")]
     Ended { name: String, why: String },
-    #[error("{0}")]
-    NoSession(String),
+    /// `why`: the same without what the script asked for.
+    #[error("{message}")]
+    NoSession { message: String, why: &'static str },
     #[error("no session was granted: {0}")]
     Refused(String),
     #[error("{name} is in the multi-send group: a script never types into the group; take the tab out of it first")]
@@ -350,6 +358,34 @@ pub enum ScriptError {
     },
     #[error("{0}")]
     Pattern(String),
+}
+
+impl ScriptError {
+    /// Why the request was refused, as the list of what programs asked keeps
+    /// it (#484): only what the app itself says, never a word of what the
+    /// script asked with, sent or read (the message above may quote some).
+    /// `None`: it was not refused (what it waited for did not come).
+    pub(crate) fn kept_reason(&self) -> Option<String> {
+        Some(match self {
+            Self::NotGranted(_) => "you did not let it into that session".into(),
+            Self::Ended { why, .. } => format!("it may no longer drive the session: {why}"),
+            Self::NoSession { why, .. } => (*why).into(),
+            Self::Refused(why) => why.clone(),
+            Self::InGroup { .. } => "the session is in the multi-send group".into(),
+            Self::Controls { .. } => "the text held a control character".into(),
+            Self::Unencodable { .. } => {
+                "the text held characters the session's encoding cannot hold".into()
+            }
+            Self::TooLong => "the text was too long".into(),
+            Self::LineTooLong => "the line was too long".into(),
+            Self::Empty => "there was nothing to send".into(),
+            Self::NotConfirmed { why, .. } => format!("its lines were not sent: {why}"),
+            Self::Cut { sent: 0, why, .. } => format!("none of its lines was sent: {why}"),
+            Self::Cut { why, .. } => format!("not all of its lines were sent: {why}"),
+            Self::Pattern(_) => "the pattern to wait for was not valid".into(),
+            Self::TimedOut { .. } => return None,
+        })
+    }
 }
 
 /// What the user answered.
@@ -636,20 +672,30 @@ fn now_ms() -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
-/// Whether `record` is the session of the host `asked` (its name, its id,
-/// or its id without `.yaml`, ignoring case).
-fn is_host(record: &SessionRecord, asked: &str) -> bool {
-    let asked = asked.trim();
-    if names::same_trimmed_name(&record.name, asked) {
-        return true;
+/// The hosts a script asked for, each name folded once: a request can hold
+/// tens of thousands of names, and any program of the user's can send one.
+struct AskedHosts(HashSet<String>);
+
+impl AskedHosts {
+    fn new(hosts: &[String]) -> Self {
+        Self(
+            hosts
+                .iter()
+                .map(|host| names::folded(host.trim()))
+                .collect(),
+        )
     }
-    record.host.as_ref().is_some_and(|host| {
-        let id = host.as_str();
-        names::same_name(id, asked)
-            || id
-                .strip_suffix(".yaml")
-                .is_some_and(|stem| names::same_name(stem, asked))
-    })
+
+    /// Whether `record` is the session of one of them (its name, its id, or
+    /// its id without `.yaml`, ignoring case).
+    fn have(&self, record: &SessionRecord) -> bool {
+        let asked = |name: &str| self.0.contains(&names::folded(name));
+        asked(record.name.trim())
+            || record.host.as_ref().is_some_and(|host| {
+                let id = host.as_str();
+                asked(id) || id.strip_suffix(".yaml").is_some_and(asked)
+            })
+    }
 }
 
 impl ScriptSessions {
@@ -1086,6 +1132,36 @@ impl ScriptSessions {
 
     // --- The script's side ---
 
+    /// The host of the session `session`, as the app knows it (its tab's
+    /// name if it goes to no workspace host), for the list of what programs
+    /// asked (#484).
+    pub(crate) fn host_of(&self, session: SessionId) -> Vec<String> {
+        self.hosts_where(|id, _| id == session)
+    }
+
+    /// The hosts of the sessions the names `hosts` ask for, in the workspace
+    /// at `root` if one is given. Never the names themselves: a script may
+    /// ask with anything.
+    pub(crate) fn hosts_asked(&self, hosts: &[String], root: Option<&Path>) -> Vec<String> {
+        let asked = AskedHosts::new(hosts);
+        self.hosts_where(|_, record| {
+            root.is_none_or(|root| record.workspace.as_deref() == Some(root)) && asked.have(record)
+        })
+    }
+
+    fn hosts_where(&self, asked: impl Fn(SessionId, &SessionRecord) -> bool) -> Vec<String> {
+        let sessions = self.inner.host.sessions();
+        let names: BTreeSet<String> = sessions
+            .into_iter()
+            .filter(|(session, record)| asked(*session, record))
+            .map(|(_, record)| match record.host {
+                Some(host) => host.as_str().to_string(),
+                None => record.name,
+            })
+            .collect();
+        names.into_iter().collect()
+    }
+
     /// The sessions `run` was granted, ended ones with why.
     pub fn list(&self, run: &ScriptRun) -> Vec<GrantedSession> {
         self.sweep();
@@ -1126,10 +1202,24 @@ impl ScriptSessions {
         run: &ScriptRun,
         hosts: &[String],
     ) -> Result<Vec<GrantedSession>, ScriptError> {
+        self.ask_noting(run, hosts, |_| ()).await
+    }
+
+    /// [`Self::ask`], calling `let_in` with each session newly granted just
+    /// before the run can use it: another process of the script may, while
+    /// the rest are still being granted.
+    pub(crate) async fn ask_noting(
+        &self,
+        run: &ScriptRun,
+        hosts: &[String],
+        mut let_in: impl FnMut(&GrantedSession) + Send,
+    ) -> Result<Vec<GrantedSession>, ScriptError> {
         let Some(root) = run.root.clone() else {
-            return Err(ScriptError::NoSession(
-                "the script run's workspace is not known, so no session is offered".into(),
-            ));
+            const WHY: &str = "the script run's workspace is not known, so no session is offered";
+            return Err(ScriptError::NoSession {
+                message: WHY.into(),
+                why: WHY,
+            });
         };
         self.sweep();
         let (held, elsewhere): (Vec<SessionId>, HashSet<SessionId>) = {
@@ -1153,6 +1243,7 @@ impl ScriptSessions {
         };
         let manager = &self.inner.manager;
         let group = manager.multi_send_sessions();
+        let asked = AskedHosts::new(hosts);
         let mut candidates: Vec<(SessionId, SessionRecord)> = self
             .inner
             .host
@@ -1161,7 +1252,7 @@ impl ScriptSessions {
             .filter(|(session, record)| {
                 record.workspace.as_deref() == Some(root.as_path())
                     && manager.is_connected(*session)
-                    && (hosts.is_empty() || hosts.iter().any(|host| is_host(record, host)))
+                    && (hosts.is_empty() || asked.have(record))
             })
             .collect();
         candidates.sort_by_key(|(session, _)| session.0);
@@ -1186,11 +1277,19 @@ impl ScriptSessions {
             } else {
                 format!("to {}", hosts.join(", "))
             };
-            return Err(ScriptError::NoSession(if taken {
-                format!("every session {what} open in the app is driven by another script run")
+            return Err(if taken {
+                ScriptError::NoSession {
+                    message: format!(
+                        "every session {what} open in the app is driven by another script run"
+                    ),
+                    why: "every session it asked for is driven by another script run",
+                }
             } else {
-                format!("no session {what} is open in the app")
-            }));
+                ScriptError::NoSession {
+                    message: format!("no session {what} is open in the app"),
+                    why: "no session it asked for is open in the app",
+                }
+            });
         }
         let mut sessions = Vec::new();
         for (session, record) in &offered {
@@ -1254,13 +1353,21 @@ impl ScriptSessions {
                 reader: Arc::new(Mutex::new(Reader::new(watch))),
                 sending: Arc::default(),
             };
-            {
-                let mut state = self.state();
+            // Another run's question may have been answered meanwhile.
+            let free = |state: &State| {
                 if state.ended.contains(&run.id) {
                     return Err(ScriptError::Refused("the script run has ended".into()));
                 }
-                // Another run's question may have been answered meanwhile.
-                if Self::held_elsewhere(&state, run.id).contains(&session) {
+                Ok(!Self::held_elsewhere(state, run.id).contains(&session))
+            };
+            if !free(&self.state())? {
+                continue;
+            }
+            // Outside the lock, so looked at again under it.
+            let_in(&held.granted(session));
+            {
+                let mut state = self.state();
+                if !free(&state)? {
                     continue;
                 }
                 state
@@ -1370,6 +1477,19 @@ impl ScriptSessions {
         session: SessionId,
         text: &str,
         enter: bool,
+    ) -> Result<Sent, ScriptError> {
+        self.send_noting(run, session, text, enter, || ()).await
+    }
+
+    /// [`Self::send`], calling `typed` once its first line went to the
+    /// session.
+    pub(crate) async fn send_noting(
+        &self,
+        run: &ScriptRun,
+        session: SessionId,
+        text: &str,
+        enter: bool,
+        typed: impl FnOnce() + Send,
     ) -> Result<Sent, ScriptError> {
         let (name, _, mut stop) = self.held(run, session)?;
         // One send at a time on a hold, from reading the device's line to
@@ -1500,6 +1620,7 @@ impl ScriptSessions {
                 .min(crate::paste::MAX_PASTE_LINE_DELAY_MS),
         ));
         let mut sent = 0;
+        let mut typed = Some(typed);
         for (index, line) in plan.lines.iter().enumerate() {
             let cut = |sent: usize, why: String| ScriptError::Cut {
                 name: name.clone(),
@@ -1547,6 +1668,9 @@ impl ScriptSessions {
                 });
             }
             sent += 1;
+            if let Some(typed) = typed.take() {
+                typed();
+            }
             tokio::select! {
                 biased;
                 _ = stop.changed() => {}
@@ -1690,11 +1814,26 @@ impl ScriptSessions {
         pattern: &str,
         timeout: Option<Duration>,
     ) -> Result<Shown, ScriptError> {
+        self.expect_noting(run, session, pattern, timeout, || ())
+            .await
+    }
+
+    /// [`Self::expect`], calling `reads` as it starts to look at what the
+    /// session shows (it may wait for an hour).
+    pub(crate) async fn expect_noting(
+        &self,
+        run: &ScriptRun,
+        session: SessionId,
+        pattern: &str,
+        timeout: Option<Duration>,
+        reads: impl FnOnce() + Send,
+    ) -> Result<Shown, ScriptError> {
         let pattern = Pattern::new(pattern).map_err(ScriptError::Pattern)?;
         let timeout = timeout
             .unwrap_or(DEFAULT_EXPECT_TIMEOUT)
             .min(Duration::from_secs(MAX_EXPECT_TIMEOUT_SECS));
         let (name, reader, mut stop) = self.held(run, session)?;
+        reads();
         let deadline = Instant::now() + timeout;
         let signal = lock(&reader).watch.signal();
         let mut scan = Scan::default();
