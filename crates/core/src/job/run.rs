@@ -1,7 +1,8 @@
 //! Running a planned job: one headless session per host, at most
 //! [`JobOptions::parallel`] at once.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use regex::Regex;
@@ -451,11 +452,12 @@ pub fn start(
         });
     }
     let git_store = configs.clone();
-    let masking: std::collections::HashMap<HostId, MaskRules> = plan
+    let masking: HashMap<HostId, MaskRules> = plan
         .hosts
         .iter()
         .map(|host| (host.id.clone(), super::masking_of(&host.work)))
         .collect();
+    let patterns = Arc::new(SharedPatterns::default());
     let tasks: Vec<_> = plan
         .hosts
         .into_iter()
@@ -470,6 +472,7 @@ pub fn start(
                 configs.clone(),
             );
             runner.logins_as_of = Some(logins.as_of());
+            runner.patterns = patterns.clone();
             let login = (logins.clone(), index);
             (
                 named,
@@ -539,6 +542,8 @@ struct HostRunner {
     events: mpsc::UnboundedSender<JobEvent>,
     id: HostId,
     options: JobOptions,
+    /// The compiled patterns, one set for all the job's hosts that share it.
+    patterns: Arc<SharedPatterns>,
     /// Where a config backup keeps what it fetches, and the workspace id.
     configs: Option<(ConfigStore, String)>,
     text: PlainText,
@@ -658,6 +663,37 @@ enum NoPrompt {
     NotSent,
 }
 
+/// What a host's [`Patterns`] are compiled from.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PatternSources {
+    /// The platform's name, for the reason one cannot be used.
+    platform: String,
+    prompt: String,
+    privilege_prompt: Option<String>,
+    errors: Option<String>,
+    pager: Option<String>,
+}
+
+/// The patterns of a job's hosts, compiled once for all the hosts driven
+/// by the same ones: a set takes hundreds of KiB, and megabytes on the way
+/// to compile, which a job on many hosts at once would pay for each (#479).
+#[derive(Default)]
+struct SharedPatterns(Mutex<HashMap<PatternSources, Arc<Patterns>>>);
+
+impl SharedPatterns {
+    /// The patterns of `sources`, or why one cannot be used.
+    fn get(&self, sources: PatternSources) -> Result<Arc<Patterns>, String> {
+        // Held while they compile: the other hosts wait for the same set.
+        let mut sets = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(patterns) = sets.get(&sources) {
+            return Ok(patterns.clone());
+        }
+        let patterns = Arc::new(Patterns::compile(&sources)?);
+        sets.insert(sources, patterns.clone());
+        Ok(patterns)
+    }
+}
+
 /// The patterns a host is driven by.
 struct Patterns {
     /// The prompt, at the end of the line being shown.
@@ -670,6 +706,39 @@ struct Patterns {
     errors: Option<Regex>,
     /// The platform's pager line, as the whole line being shown (#157).
     pager: Option<Regex>,
+}
+
+impl Patterns {
+    fn compile(sources: &PatternSources) -> Result<Self, String> {
+        let compile = |pattern: String, what: &str| {
+            Regex::new(&pattern).map_err(|error| {
+                format!(
+                    "the {what} pattern of the platform {} cannot be used: {error}",
+                    sources.platform
+                )
+            })
+        };
+        let prompt = &sources.prompt;
+        Ok(Self {
+            prompt_end: compile(format!(r"(?:{prompt})[ \t]*\z"), "prompt")?,
+            prompt_line: compile(format!(r"\A[ \t]*(?:{prompt})[ \t]*\z"), "prompt")?,
+            privilege_prompt: match &sources.privilege_prompt {
+                Some(pattern) => Some(compile(
+                    format!(r"(?:{pattern})[ \t]*\z"),
+                    "privilege password",
+                )?),
+                None => None,
+            },
+            errors: match &sources.errors {
+                Some(pattern) => Some(compile(pattern.clone(), "error")?),
+                None => None,
+            },
+            pager: match &sources.pager {
+                Some(pattern) => Some(compile(format!(r"\A[ \t]*(?:{pattern})[ \t]*\z"), "pager")?),
+                None => None,
+            },
+        })
+    }
 }
 
 /// What came back after something was sent.
@@ -881,6 +950,7 @@ impl HostRunner {
             id: id.clone(),
             output: KeptOutput::new(options.output_limit),
             options,
+            patterns: Arc::default(),
             configs,
             text: PlainText::new(),
             backup: None,
@@ -1511,34 +1581,14 @@ impl HostRunner {
     }
 
     /// The host's patterns, or why one cannot be used.
-    fn patterns(&self, host: &PlannedHost) -> Result<Patterns, String> {
-        let compile = |pattern: String, what: &str| {
-            Regex::new(&pattern).map_err(|error| {
-                format!(
-                    "the {what} pattern of the platform {} cannot be used: {error}",
-                    host.platform
-                )
-            })
-        };
-        let prompt = &host.work.prompt;
-        Ok(Patterns {
-            prompt_end: compile(format!(r"(?:{prompt})[ \t]*\z"), "prompt")?,
-            prompt_line: compile(format!(r"\A[ \t]*(?:{prompt})[ \t]*\z"), "prompt")?,
-            privilege_prompt: match &host.work.privilege_prompt {
-                Some(pattern) => Some(compile(
-                    format!(r"(?:{pattern})[ \t]*\z"),
-                    "privilege password",
-                )?),
-                None => None,
-            },
-            errors: match &host.work.error_patterns {
-                Some(pattern) => Some(compile(pattern.clone(), "error")?),
-                None => None,
-            },
-            pager: match &host.work.pace.pager {
-                Some(pattern) => Some(compile(format!(r"\A[ \t]*(?:{pattern})[ \t]*\z"), "pager")?),
-                None => None,
-            },
+    fn patterns(&self, host: &PlannedHost) -> Result<Arc<Patterns>, String> {
+        let work = &host.work;
+        self.patterns.get(PatternSources {
+            platform: host.platform.clone(),
+            prompt: work.prompt.clone(),
+            privilege_prompt: work.privilege_prompt.clone(),
+            errors: work.error_patterns.clone(),
+            pager: work.pace.pager.clone(),
         })
     }
 

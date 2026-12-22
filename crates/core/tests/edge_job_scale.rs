@@ -1,7 +1,8 @@
 //! Edge testing of jobs at scale (#119): hundreds of hosts against one
 //! in-process device, at the default parallel limit and at the highest,
-//! kept as a run and opened again; the process's memory and handles before
-//! and after, and the time each piece takes (printed, for the notes).
+//! kept as a run and opened again; the memory the process holds and its
+//! handles before and after, and the time each piece takes (printed, for the
+//! notes). Its own binary's allocator counts what is held, on every thread.
 //!
 //! The 100-host run is part of the suite; the 500-host one (the ticket's
 //! number) is `#[ignore]`d for its time:
@@ -14,8 +15,11 @@ use std::time::{Duration, Instant};
 use enodix_core::job::results::{OutputRef, RunStore};
 use enodix_core::job::{self, HostState, JobOptions};
 use support::jobs::{closes, folder, host, snippet, Lab};
-use support::memory::{self, MIB};
+use support::memory::{self, KIB, MIB};
 use support::TestSshServer;
+
+#[global_allocator]
+static ALLOCATOR: memory::Counting = memory::Counting;
 
 /// `hosts` hosts on one device, run with each parallel limit in turn and
 /// kept; returns nothing, asserts everything.
@@ -43,7 +47,9 @@ async fn many_hosts(hosts: usize) {
     let manager = support::manager();
 
     let resident_before = memory::resident();
+    let held_before = memory::held();
     let mut handles = Vec::new();
+    let mut held = Vec::new();
     // The last run again, to see that nothing grows from run to run (the
     // first warms the runtime's threads up).
     for parallel in [job::DEFAULT_PARALLEL, job::MAX_PARALLEL, job::MAX_PARALLEL] {
@@ -56,6 +62,7 @@ async fn many_hosts(hosts: usize) {
         let mut recorder = store.begin(&ws, &folder(""), &plan).unwrap();
         let id = recorder.id().to_string();
         let peak = memory::Peak::start();
+        memory::most_held();
         let running = Instant::now();
         let options = JobOptions {
             parallel,
@@ -77,6 +84,7 @@ async fn many_hosts(hosts: usize) {
         }
         let ran = running.elapsed();
         let highest = peak.stop();
+        let grew = memory::most_held().saturating_sub(held_before);
         let report = report.expect("a report");
 
         // Every host done, once, with its own output.
@@ -123,24 +131,28 @@ async fn many_hosts(hosts: usize) {
         let hits = store.search(&ws, &id, "line 30").unwrap();
         assert_eq!(hits.len(), hosts);
         let searched = searching.elapsed();
-        let grew = highest.saturating_sub(resident_before.unwrap_or(0));
+        let resident = highest.saturating_sub(resident_before.unwrap_or(0));
         println!(
-            "{hosts} hosts, {parallel} at once: planned in {planned:?}, ran in {ran:?} (recording {recording:?}), opened again in {opened:?}, searched in {searched:?}; memory peak +{} MiB",
-            grew / MIB
+            "{hosts} hosts, {parallel} at once: planned in {planned:?}, ran in {ran:?} (recording {recording:?}), opened again in {opened:?}, searched in {searched:?}; memory held at most +{} KiB (resident +{} MiB)",
+            grew / KIB,
+            resident / MIB
         );
-        // Bounded: far less than a megabyte per host held.
-        if resident_before.is_some() {
-            assert!(
-                grew < 64 * MIB + hosts as u64 * MIB / 4,
-                "memory grew {} MiB",
-                grew / MIB
-            );
-        }
+        // Bounded: what 50 connections take, both ends of them, and far less
+        // than a megabyte per host. Patterns compiled for each host took it
+        // from 19 to 32 MiB (#479).
+        assert!(
+            grew < 20 * MIB + hosts as u64 * MIB / 16,
+            "memory held grew {} KiB",
+            grew / KIB
+        );
+        drop((job, recorder, kept, report));
         closes(&device, Duration::from_secs(30)).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
+        device.forget_connections();
         handles.push(memory::open_handles());
+        held.push(memory::held() / KIB);
     }
-    println!("handles after each run: {handles:?}");
+    println!("handles after each run: {handles:?}; memory held: {held:?} KiB");
     // Nothing left open from run to run: connections, files.
     if let [_, Some(second), Some(third)] = handles[..] {
         assert!(
@@ -148,6 +160,13 @@ async fn many_hosts(hosts: usize) {
             "handles grew from {second} to {third} over one run"
         );
     }
+    // Nor memory: less than a run leaves with 4 KiB kept of each host.
+    assert!(
+        held[2] < held[1] + hosts as u64 * 4,
+        "memory held grew from {} to {} KiB over one run",
+        held[1],
+        held[2]
+    );
     let listed = store.list(&ws).unwrap();
     assert_eq!(listed.runs.len(), 3);
 }
