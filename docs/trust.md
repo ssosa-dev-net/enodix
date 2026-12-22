@@ -107,6 +107,18 @@ The workspace's YAML files hold only a profile's name
 where you keep it; the profile holds its path and its passphrase, never a
 copy of the key.
 
+The key file of a security key (`ed25519-sk`, `ecdsa-sk`) holds no key that
+can log in by itself: the security key signs each login, once you touch it.
+On Windows the app asks through the system's own Windows Security window
+(`webauthn.dll`), so it never sees the PIN. On Linux it starts OpenSSH's
+`ssh-sk-helper` from the system's folders, or the one that the environment
+variable `SSH_SK_HELPER` names with a full path, and gives it the key
+file's contents, the data to sign and the PIN if the security key needs
+one. You type that PIN in the app; it is used for that login, never sent to
+the device and never stored. The app asks for a signature only for a login
+you opened, only once the device has accepted the key, and only with a key
+made for SSH. Jobs and scripts' tunnels never ask.
+
 ### Windows Credential Manager (the default)
 
 Each profile is one generic credential named
@@ -934,6 +946,7 @@ with other text, at most 1024 bytes at once).
 | A web link, a release's page           | You, with a click                                                     | Your web browser opens it, not the app                         |
 | A secret manager's client              | You, by using a profile whose secret is in one                        | Wherever that client connects (it runs as you): its own server or desktop app |
 | The SSH agent                          | You, with a profile that uses it                                      | The agent on this computer (a pipe or local socket, not the network) |
+| A security key                         | You, with a profile whose key file belongs to one                     | The security key plugged in to this computer, through Windows or OpenSSH's `ssh-sk-helper`, not the network |
 | Serial                                 | You                                                                   | The serial port (`COM3`, `/dev/ttyUSB0`), not the network      |
 
 Only the name of the first machine this computer connects to (the host,

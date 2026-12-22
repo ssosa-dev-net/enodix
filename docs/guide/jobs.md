@@ -68,6 +68,9 @@ A host is skipped when:
   this run of the app (a job cannot ask for one: connect to the host in a
   terminal and tick **Remember until the app closes**, or save it in the
   profile);
+- its login, or a jump host's, uses the key file of a
+  [security key](credentials.md#security-keys), which needs a touch each
+  time;
 - the platform has no show-config command (for a config backup);
 - for a file, it has no destination: no folder was typed and its platform
   has no file folder (or its platform definition is refused, which the

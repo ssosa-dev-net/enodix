@@ -201,6 +201,23 @@ test("the app's own login question says where the answer goes", () => {
   expect(target.querySelector("[data-device-label]")).toBeNull();
 });
 
+test("a security key's PIN is the app's question and is sent to no host", () => {
+  const { card } = show({
+    id: 5,
+    name: "Security key PIN",
+    instructions: "The security key of id_ed25519_sk asks for its PIN.",
+    questions: [{ text: "PIN: ", echo: false }],
+    device: null,
+    sentTo: null,
+  });
+  expect(card.hasAttribute("data-app-question")).toBe(true);
+  expect(card.textContent).toContain("Security key PIN");
+  expect(card.textContent).toContain("asks for its PIN");
+  expect(target.querySelector("[data-login-sent-to]")).toBeNull();
+  expect(question("[data-login-send]")).toBe("Send");
+  expect(card.querySelector("input")!.type).toBe("password");
+});
+
 test("the app's passphrase card names no host to send to", () => {
   show({
     ...imitation,

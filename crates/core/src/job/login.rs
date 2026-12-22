@@ -294,7 +294,7 @@ impl LoginBackup {
                 .profile_target(id)
                 .ok()
                 .filter(|target| target.jump_hosts.iter().all(|j| j.auth != SshAuth::Prompt))
-                .filter(|target| crate::session::key_needing_passphrase(target).is_none()),
+                .filter(|target| crate::session::key_needing_person(target).is_none()),
             SessionLogin::Typed => None,
         };
         let secrets = Arc::new(Mutex::new(Secrets {

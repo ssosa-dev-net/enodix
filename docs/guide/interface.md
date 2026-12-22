@@ -315,7 +315,8 @@ it, and the terminals in tabs and split panes.
   logging-failed and backup markers, paste confirmation (over the pane
   pasted in, with the host's line delay), host-key and login questions of
   a reconnect there, and the password login offered after the SSH agent
-  failed (the main window then asks for the password). Snippets from the
+  or a security key failed (the main window then asks for the password).
+  Snippets from the
   main window's Snippets view or palette go to the terminal you used last,
   whichever window it is in: the view names it, and its questions appear
   over that pane, in that window, which comes forward. Details on a moved
@@ -424,8 +425,13 @@ it, and the terminals in tabs and split panes.
   **Stop** (typing in the terminal stops it too, without sending the key).
   When they end, the bar says how (done, or where and why they stopped)
   until you dismiss it. See [Snippets](snippets.md).
+- **A login that waits for a touch of your security key** says so, naming
+  the host: a terminal in its pane and status line, a Files or Port
+  forwards tab in a line of its own with **Cancel**. See
+  [Security keys](credentials.md#security-keys).
 - **A connection that fails** says what happened and what to
-  check next, in the bar under the terminal (or the SSH agent's card):
+  check next, in the bar under the terminal (or the card for a login with
+  the SSH agent or a security key):
   the address for a name that does not resolve, the Port setting for a
   refused port, the username and password (and the Credentials view) for a
   refused login, the agent for an agent login; a jump host's failure

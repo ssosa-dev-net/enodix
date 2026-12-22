@@ -1475,6 +1475,11 @@ pub enum SkipReason {
     /// Opening the host in a terminal asks, and can remember the answer.
     #[error("its private key {key_file} is encrypted and no passphrase is stored or given in this run of the app, and a job cannot ask for one")]
     KeyNeedsPassphrase { key_file: String },
+    /// Its login (or a jump host's) uses the file of a security key (#124),
+    /// which signs only once it is touched. Also one made without that
+    /// (`no-touch-required`): Windows asks for the touch all the same.
+    #[error("its login uses the security key file {key_file}, which needs a touch each time, and a job cannot ask for one")]
+    KeyNeedsTouch { key_file: String },
     /// Sending a file with no destination typed, and its platform gives
     /// no file folder.
     #[error("{}", no_destination(.platform))]
@@ -2113,11 +2118,7 @@ fn runnable(
         // Only the jump hosts have keys of their own to unlock.
         let mut hops = host.ssh_target_with(String::new(), SshAuth::Prompt);
         hops.jump_hosts = jump_hosts;
-        if let Some(key_file) = crate::session::key_needing_passphrase(&hops) {
-            return Err(SkipReason::KeyNeedsPassphrase {
-                key_file: key_file.display().to_string(),
-            });
-        }
+        no_person_needed(&hops)?;
         let console = console_session(profiles, id, way, listed)?;
         let keys = match &console.target {
             ConsoleTarget::Telnet(telnet) => KeyPlace::of_jumps(&telnet.jump_hosts),
@@ -2126,11 +2127,7 @@ fn runnable(
         (None, Some(console), keys)
     } else {
         let target = profiles.profile_target(id).map_err(SkipReason::from)?;
-        if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
-            return Err(SkipReason::KeyNeedsPassphrase {
-                key_file: key_file.display().to_string(),
-            });
-        }
+        no_person_needed(&target)?;
         let keys = KeyPlace::of(&target);
         (Some(target), None, keys)
     };
@@ -2420,11 +2417,7 @@ fn fetch_runnable(
     let definition = listed.map(|listed| listed.definition.clone());
     let platform = host.settings.platform.as_ref().map(|p| p.value.clone());
     let target = profiles.profile_target(id).map_err(SkipReason::from)?;
-    if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
-        return Err(SkipReason::KeyNeedsPassphrase {
-            key_file: key_file.display().to_string(),
-        });
-    }
+    no_person_needed(&target)?;
     let work = HostWork {
         keys: KeyPlace::of(&target),
         target: Some(target),
@@ -2506,11 +2499,7 @@ fn file_runnable(
             })?
     };
     let target = profiles.profile_target(id).map_err(SkipReason::from)?;
-    if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
-        return Err(SkipReason::KeyNeedsPassphrase {
-            key_file: key_file.display().to_string(),
-        });
-    }
+    no_person_needed(&target)?;
     let work = HostWork {
         keys: KeyPlace::of(&target),
         target: Some(target),
@@ -2580,14 +2569,24 @@ fn tunnelled(
             let mut target = host.ssh_target_with(String::new(), SshAuth::Prompt);
             target.jump_hosts = jump_hosts.clone();
             // The tunnel cannot ask for a hop's key passphrase either.
-            if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
-                return Err(SkipReason::KeyNeedsPassphrase {
-                    key_file: key_file.display().to_string(),
-                });
-            }
+            no_person_needed(&target)?;
             Ok(KeyPlace::of(&target))
         }
     }
+}
+
+/// Leaves out a host whose login to `target` (or to a jump host) needs a
+/// person each time: to type a passphrase or touch a security key.
+fn no_person_needed(target: &crate::session::SshTarget) -> Result<(), SkipReason> {
+    use crate::session::KeyNeeds;
+    let Some((key_file, needs)) = crate::session::key_needing_person(target) else {
+        return Ok(());
+    };
+    let key_file = key_file.display().to_string();
+    Err(match needs {
+        KeyNeeds::Touch => SkipReason::KeyNeedsTouch { key_file },
+        KeyNeeds::Passphrase => SkipReason::KeyNeedsPassphrase { key_file },
+    })
 }
 
 /// The credential profiles a script job's hosts log in with, and their

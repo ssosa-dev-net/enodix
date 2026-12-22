@@ -87,9 +87,11 @@ uuid = { version = "1", features = ["v4"] }
 # system ssh tunnel's exclusive port (WinSock); the machine's addresses for
 # a TFTP server (IpHelper, #137); the account and computer a log and a
 # run record name (Security, SystemInformation, #363); the
-# job object that holds a Python process with the processes it starts.
+# job object that holds a Python process with the processes it starts; the
+# types of the security key dialog (WindowsWebServices; its library is
+# loaded when it is needed) and the window to show it over (#124).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Networking_WindowsWebServices", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 # Ending a Python process with the processes it started (its process group).
 [target.'cfg(unix)'.dependencies]
@@ -133,6 +135,15 @@ doc = false
 [[bin]]
 name = "enodix-test-secret-manager"
 path = "tests/support/secret_manager_command.rs"
+test = false
+bench = false
+doc = false
+
+# The stand-in for OpenSSH's ssh-sk-helper (#124), for the tests only as
+# well.
+[[bin]]
+name = "enodix-test-sk-helper"
+path = "tests/support/sk_helper_command.rs"
 test = false
 bench = false
 doc = false

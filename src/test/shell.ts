@@ -141,11 +141,11 @@ export function sessionEvents(channels: SessionChannels) {
     remoteForward(question: unknown) {
       channels.onRemoteForward.onmessage(question);
     },
-    closed(reason = "the connection closed") {
+    closed(reason = "the connection closed", offersPasswordLogin = false) {
       channels.onState.onmessage({
         state: "closed",
         reason,
-        offersPasswordLogin: false,
+        offersPasswordLogin,
         negotiation: null,
       });
     },

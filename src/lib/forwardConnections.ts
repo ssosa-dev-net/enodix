@@ -23,6 +23,9 @@ export type ForwardConnectionEvent =
   | { kind: "prompt"; prompt: LoginPrompt }
   /** Something the login tells the user that ends nothing. */
   | { kind: "notice"; text: string }
+  /** What the login waits for (a touch of the security key), null once
+   * that is over. */
+  | { kind: "waiting"; text: string | null }
   /** Every forward as it is now, those not open included. */
   | { kind: "forwards"; forwards: ForwardStatus[] }
   /** `kept`: the core kept the login typed for it, to connect again. */

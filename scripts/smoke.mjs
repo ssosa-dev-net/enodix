@@ -55,7 +55,7 @@ import {
 } from "node:net";
 import { createSocket } from "node:dgram";
 import { tmpdir as osTmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import {
@@ -419,6 +419,13 @@ async function editHost(evaluate, fields) {
 // A public key the test server does not have: stored as the server's key,
 // it makes the server's real key look changed.
 const OTHER_KEY_FILE = "crates/core/tests/fixtures/keys/rsa_client.pub";
+
+// The key file of a security key that does not exist (#124): its handle is
+// random. Nothing here may ask a real one for a touch, so it is only planned
+// with, never logged in with.
+const SECURITY_KEY_FILE = resolve(
+  "crates/core/tests/fixtures/keys/ed25519_sk_client",
+);
 
 const children = [];
 /** Every copy of the app started, and the network log of each one's
@@ -11023,6 +11030,76 @@ async function jobs({
     await until(
       "the TelnetJobs folder gone",
       async () => !(await exists(telnetRow)),
+    );
+
+    // A host whose login needs a touch of a security key is left out
+    // (#124): planned only, so no security key is asked for anything.
+    await newProfile(evaluate);
+    await until("the profile form's ways to log in", () =>
+      exists(`${profilesDialog} [name=profile-auth]`),
+    );
+    await evaluate(`(() => {
+      const select = document.querySelector("${profilesDialog} [name=profile-auth]");
+      select.value = "private_key";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await until("the key file field", () =>
+      exists(`${profilesDialog} [name=profile-key-file]`),
+    );
+    await fillForm(
+      {
+        "profile-name": "jobs-touch",
+        "profile-username": USERNAME,
+        "profile-key-file": SECURITY_KEY_FILE,
+      },
+      `${profilesDialog} form`,
+    );
+    await until("the security key's profile listed", () =>
+      exists(`${profilesDialog} [data-profile="jobs-touch"]`),
+    );
+    await showSideView(evaluate, "hosts");
+    const touchFolder = join(workspace, "TouchJobs");
+    mkdirSync(touchFolder, { recursive: true });
+    writeFileSync(
+      join(touchFolder, "jobs-touched.yaml"),
+      "address: 192.0.2.53\nplatform: ios\ncredential_profile: jobs-touch\n",
+    );
+    const touchRow = 'nav button[data-item=folder][data-path="TouchJobs"]';
+    await until("the TouchJobs folder in the tree", () => exists(touchRow));
+    await clickOn(touchRow);
+    await showDetails(evaluate);
+    await until("the TouchJobs folder's side panel", () =>
+      exists(".side [data-folder-run-snippet]"),
+    );
+    await clickOn(".side [data-folder-run-snippet]");
+    await until("the TouchJobs folder's run-snippet tab", () =>
+      atStep("snippet"),
+    );
+    await pickSnippet("Job hang");
+    await clickOn(`${dialog} [data-job=plan]`);
+    await until("the security key job's pre-flight", () => atStep("preflight"));
+    const touched = await evaluate(
+      `[...document.querySelectorAll("${dialog} [data-job-skipped]")].map((r) => [r.dataset.jobSkipped, r.dataset.skipReason, r.textContent])`,
+    );
+    if (
+      touched.length !== 1 ||
+      touched[0][0] !== "TouchJobs/jobs-touched.yaml" ||
+      touched[0][1] !== "keyNeedsTouch" ||
+      !touched[0][2].includes("needs a touch")
+    )
+      fail(`the security key job's pre-flight skips ${json(touched)}`);
+    step(
+      "pre-flight leaves out a host whose login needs a touch of a security key, and says so (#124)",
+    );
+    await clickOn(`${dialog} [data-job=dismiss]`);
+    await until(
+      "the security key job tab closed",
+      async () => !(await exists(dialog)),
+    );
+    rmSync(touchFolder, { recursive: true, force: true });
+    await until(
+      "the TouchJobs folder gone",
+      async () => !(await exists(touchRow)),
     );
 
     await runFromFolder();
