@@ -2498,9 +2498,14 @@ async fn connect_and_log_in(
     };
     // A secret kept in a secret manager is asked for first (#177).
     let auth = from.resolve(prompter).await?;
+    let trying = from.trying(&auth);
+    prompter.trying = trying.as_ref().map(|trying| trying.0.clone());
     let reached = log_in_with(&auth, hop, via, known_hosts, asker, prompter, progress).await;
-    if let Err(error) = &reached {
-        from.failed(&auth, error);
+    prompter.trying = None;
+    match (&reached, trying) {
+        (Ok((.., OwnPassword::Stands)), Some(trying)) => trying.accepted(),
+        (Err(OpenError::PrivateKey { .. }), _) => from.does_not_open_its_key(&auth),
+        _ => {}
     }
     reached
 }
@@ -2653,6 +2658,7 @@ async fn log_in_with(
     };
     let mut connection = connected?;
     progress.set(Step::At(ConnectStage::Login));
+    prompter.login_begins();
     let agreed = negotiated
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

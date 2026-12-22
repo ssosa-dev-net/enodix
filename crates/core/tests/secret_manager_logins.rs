@@ -11,13 +11,18 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
+use enodix_core::approvals::Approvals;
+use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::{
     vault_file, ActiveStore, AgentAccess, AgentEndpoint, AgentServer, AgentStore, AuthDraft,
     LoginPlaces, ManagedDraft, MemoryStore, ProfileAuth, ProfileDraft, Profiles, SecretLookups,
     SecretManager, SecretPrograms, SecretReference, VaultLocker,
 };
 use enodix_core::files::{ConnectError, FileConnection};
-use enodix_core::job::{self, HostState, JobEvent, JobPlan, JobStep, JobTarget};
+use enodix_core::job::{
+    self, HostState, JobEvent, JobPlan, JobStep, JobTarget, LoginBackup, LoginBackupGate,
+    LoginBackupOutcome, SessionLogin,
+};
 use enodix_core::session::{
     CloseReason, HostWay, OpenError, OpenOptions, SessionEvent, SessionEvents, SessionId,
     SessionManager, SessionState, TerminalSize,
@@ -619,6 +624,36 @@ async fn an_entry_this_user_cannot_decrypt_fails_its_own_hosts_only() {
     assert_eq!(ran.state(id), &HostState::Done, "{}", ran.result(id).output);
 }
 
+/// A wrong passphrase is one of the key of the whole store: `gpg` asked for
+/// it three times, and the job does not start that again for each entry.
+#[tokio::test]
+async fn a_wrong_passphrase_is_asked_for_by_one_entry_only() {
+    let (server, mut hosts) = site(2).await;
+    hosts[0].1 = host(&server, "frr", "credential_profile: core\n");
+    let managed = Managed::new(&files(&hosts));
+    for (profile, entry) in [("core", "network/core"), ("lab", "network/lab")] {
+        let entry = SecretReference::Pass {
+            entry: entry.into(),
+        };
+        managed.save(
+            profile,
+            AuthDraft::Password { password: None },
+            Some(entry),
+            None,
+        );
+    }
+    managed.managers.fails(
+        SecretManager::Pass,
+        "gpg: public key decryption failed: Bad passphrase\ngpg: decryption failed: No secret key",
+    );
+    let ran = one_by_one(&managed).await;
+    for id in ["Site/r1.yaml", "Site/r2.yaml"] {
+        let told = ran.failure(id);
+        assert!(told.contains("passphrase"), "{told}");
+    }
+    assert_eq!(managed.managers.calls(SecretManager::Pass).len(), 1);
+}
+
 #[tokio::test]
 async fn a_job_uses_a_managed_enable_secret_and_misses_it_only_when_asked() {
     let guarded = TestSshServer::start_unprivileged_device("r1").await;
@@ -644,7 +679,7 @@ async fn a_job_uses_a_managed_enable_secret_and_misses_it_only_when_asked() {
     let back_up = || async {
         let plan = managed.plan(&folder("Site"), &JobStep::ConfigBackup);
         let mut options = approved(&plan);
-        options.configs = Some(enodix_core::configs::ConfigStore::new(configs.clone()));
+        options.configs = Some(ConfigStore::new(configs.clone()));
         run(&manager, plan, options, WAIT * 2).await
     };
 
@@ -664,6 +699,94 @@ async fn a_job_uses_a_managed_enable_secret_and_misses_it_only_when_asked() {
         "{told}"
     );
     assert_eq!(ran.state("Site/r2.yaml"), &HostState::Done);
+}
+
+/// A backup on login is a login of the session's, not a job: an enable
+/// secret the device refuses is asked for again at the next one.
+#[tokio::test]
+async fn an_enable_secret_refused_to_a_backup_on_login_is_not_held() {
+    let server = TestSshServer::start_unprivileged_device("r1").await;
+    let managed = Managed::new(&[("r1.yaml", host(&server, "ios", "backup_on_login: true\n"))]);
+    managed.save(
+        "lab",
+        AuthDraft::Password { password: None },
+        Some(one_password(LOGIN)),
+        Some(one_password(ENABLE)),
+    );
+    let gate = LoginBackupGate::new(Approvals::in_memory());
+    let configs = ConfigStore::new(managed.lab.folder("configs"));
+    let manager = manager();
+    let asked = || {
+        let calls = managed.managers.arguments(OP);
+        calls.iter().filter(|a| a.contains(&ENABLE.into())).count()
+    };
+    let back_up = |enable: &str| {
+        managed.managers.script(
+            OP,
+            json!({ "answers": [
+                { "for": LOGIN, "stdout": PASSWORD },
+                { "for": ENABLE, "stdout": enable },
+            ] }),
+        );
+        let backup = LoginBackup::plan(
+            &managed.lab.workspace,
+            &managed.profiles(),
+            &HostId::new("r1.yaml"),
+            SessionLogin::Profile,
+            configs.clone(),
+            &gate,
+        )
+        .expect("it applies");
+        let approvals = gate.approvals();
+        approvals
+            .approve_login_backup(backup.key().clone())
+            .unwrap();
+        let session = managed
+            .profiles()
+            .host_session(&HostId::new("r1.yaml"), SSH)
+            .unwrap();
+        let options = OpenOptions {
+            when_connected: Some(Arc::new(backup)),
+            ..OpenOptions::default()
+        };
+        manager.open_host(session, SIZE, options)
+    };
+
+    let (_id, mut events) = back_up("the-old-one");
+    match backed_up(&mut events).await {
+        LoginBackupOutcome::Failed { reason } => {
+            assert!(reason.contains("refused the enable secret"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(asked(), 1);
+    // Corrected in the manager; then held, as the device took it.
+    for _ in 0..2 {
+        let (_id, mut events) = back_up(ENABLE_SECRET);
+        let outcome = backed_up(&mut events).await;
+        let kept = matches!(
+            outcome,
+            LoginBackupOutcome::Saved { .. } | LoginBackupOutcome::Unchanged { .. }
+        );
+        assert!(kept, "{outcome:?}");
+        assert_eq!(asked(), 2);
+    }
+}
+
+/// How the backup on login of a session ended.
+async fn backed_up(events: &mut SessionEvents) -> LoginBackupOutcome {
+    tokio::time::timeout(WAIT * 2, async {
+        loop {
+            match events.next().await.expect("the session goes on") {
+                SessionEvent::Output(bytes) => events.acknowledge(bytes.len()),
+                SessionEvent::Backup(LoginBackupOutcome::Started) => {}
+                SessionEvent::Backup(outcome) => return outcome,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the backup ends")
 }
 
 /// With nobody there a client that waits for a person ends, and the run

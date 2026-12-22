@@ -1561,12 +1561,16 @@ impl HostRunner {
         // same text as the secret is kept as it is, not with part of it
         // replaced.
         self.typed_secret = None;
-        match shown {
+        let entered = match shown {
             Ok(Shown::Prompt) if self.text.current_line().trim() == before => Err(refused()),
             Ok(Shown::Prompt) => Ok(()),
             Ok(Shown::PrivilegePrompt) => Err(refused()),
             Err(error) => Err(self.no_prompt_after("the enable secret", error)),
+        };
+        if entered.is_err() {
+            secret.refused_by_device();
         }
+        entered
     }
 
     /// Sends `line` and waits for the device to answer with the prompt

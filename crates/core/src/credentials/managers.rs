@@ -354,10 +354,12 @@ pub enum FailureReason {
     SeveralItems {
         reference: String,
     },
-    /// No key here opens it, or its passphrase was wrong.
+    /// It is encrypted to no key that is here.
     NotDecrypted {
         reference: String,
     },
+    /// The passphrase of the key it would be decrypted with was wrong.
+    WrongPassphrase,
     /// The account or token may not read it.
     Forbidden {
         reference: String,
@@ -413,7 +415,9 @@ impl FailureReason {
             | Self::Stopped
             | Self::VaultLocked
             | Self::Unavailable => Reach::Manager,
-            Self::NotSignedIn | Self::Locked | Self::Declined => Reach::Account,
+            Self::NotSignedIn | Self::Locked | Self::Declined | Self::WrongPassphrase => {
+                Reach::Account
+            }
             Self::NoSuchItem { .. }
             | Self::SeveralItems { .. }
             | Self::NotDecrypted { .. }
@@ -458,8 +462,11 @@ impl FailureReason {
                 "more than one item fits {reference}. Use the item's id in the profile"
             ),
             Self::NotDecrypted { reference } => format!(
-                "{reference} could not be decrypted: no key it is encrypted to is here, or the passphrase was wrong"
+                "{reference} could not be decrypted: no key it is encrypted to is here"
             ),
+            Self::WrongPassphrase => {
+                "the passphrase of the key of its store was wrong, or was not given. Try again and type it".into()
+            }
             Self::Forbidden { reference } => {
                 format!("this account may not read {reference}")
             }

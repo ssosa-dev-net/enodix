@@ -8,15 +8,17 @@
 //! ```json
 //! {
 //!   "answers": [{ "for": "op://lab/core/password", "stdout": "..." }],
-//!   "stdout": "", "stderr": "", "code": 0, "wait_ms": 0, "until": "file"
+//!   "stdout": "", "stderr": "", "code": 0, "wait_ms": 0, "until": "file",
+//!   "runs": "another-program"
 //! }
 //! ```
 //!
 //! The first of `answers` whose `for` is one of its arguments is what it
 //! does, else the script itself. `until` waits for a file of that name to
-//! be there, `wait_ms` for a time. Each run adds a line to `<name>.calls`:
-//! its arguments, process id, current folder, and the names of the managers'
-//! environment variables it was given.
+//! be there, `wait_ms` for a time. `runs` starts another program by its
+//! name, as `pass` starts `gpg`, and gives what that one wrote. Each run
+//! adds a line to `<name>.calls`: its arguments, process id, current folder,
+//! `PATH`, and the names of the environment variables it was given.
 //!
 //! Built only for the tests (`CARGO_BIN_EXE_...`); never shipped.
 
@@ -38,12 +40,12 @@ fn main() {
 
     let environment: Vec<String> = std::env::vars_os()
         .filter_map(|(name, _)| name.into_string().ok())
-        .filter(|name| ["OP_", "BW_", "VAULT_"].iter().any(|p| name.starts_with(p)))
         .collect();
     let call = json!({
         "args": args,
         "pid": std::process::id(),
         "folder": std::env::current_dir().ok(),
+        "path": std::env::var("PATH").ok(),
         "environment": environment,
     });
     // One write, so that two runs never mix their lines.
@@ -77,6 +79,12 @@ fn main() {
     }
     let _ = std::io::stderr().write_all(doing["stderr"].as_str().unwrap_or_default().as_bytes());
     let mut stdout = std::io::stdout();
+    if let Some(other) = doing["runs"].as_str() {
+        let gave = std::process::Command::new(other)
+            .output()
+            .unwrap_or_else(|error| panic!("{other} was not started: {error}"));
+        let _ = stdout.write_all(&gave.stdout);
+    }
     let _ = stdout.write_all(doing["stdout"].as_str().unwrap_or_default().as_bytes());
     let _ = stdout.flush();
     std::process::exit(doing["code"].as_i64().unwrap_or(0) as i32);

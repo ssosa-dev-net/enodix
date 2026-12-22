@@ -182,6 +182,7 @@ impl FileConnection {
         let password_refused = Arc::new(AtomicBool::new(false));
         let mut prompter = Prompter {
             password_refused: password_refused.clone(),
+            trying: None,
             events: asked_tx.clone(),
             answers,
             jump_host: None,

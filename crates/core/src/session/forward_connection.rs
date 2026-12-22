@@ -683,7 +683,7 @@ impl Run {
                     Some(OpeningEvent::Opened(connection)) => break connection,
                     Some(OpeningEvent::Failed(error)) => return Err(Ended::Failed {
                         reason: error.to_string(),
-                        unsent: error.allows_auto_reconnect(),
+                        unsent: error.nothing_was_sent(),
                     }),
                     None => return Err(Ended::failed("the connection ended while it was being opened")),
                 },

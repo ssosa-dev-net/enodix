@@ -52,7 +52,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 
-use crate::credentials::{ManagedSecret, SecretFailure};
+use crate::credentials::{ManagedSecret, SecretFailure, SecretValue};
 use crate::known_hosts::{HostKey, KnownHosts};
 use crate::logging::{LogDetails, LogFailure, LogNotes, LogReporter, Logger, SessionLog};
 pub use crate::workspace::{Encoding, EnterSends, LocalEcho, TerminalType};
@@ -113,7 +113,10 @@ pub(crate) use proxy::open_unattended as open_first_hop_unattended;
 pub use proxy::{
     Proxy, ProxyAddress, ProxyFailure, ProxyKind, ProxyLogin, ProxyRoute, ProxySetting, PROXY_RULE,
 };
-pub(crate) use proxy_command::{is_program, refuse_program, refuse_program_text, working_folder};
+pub(crate) use proxy_command::{
+    app_folder, inside, is_program, leads_inside, refuse_program, refuse_program_text, search_path,
+    working_folder,
+};
 pub use proxy_command::{
     resolve_program, ProxyCommand, ProxyCommandKey, ProxyCommandQuestion, ProxyCommandSpec,
     MAX_STDERR as PROXY_COMMAND_MAX_STDERR, PROXY_COMMAND_ALGORITHM, PROXY_COMMAND_RULE,
@@ -654,21 +657,64 @@ impl ManagedAuth {
         })
     }
 
-    /// The login with `resolved` failed for `error`: a secret that did not
-    /// log in, or did not open the key, is not held for the next one.
-    fn failed(&self, resolved: &SshAuth, error: &OpenError) {
-        match (resolved, error) {
-            (SshAuth::Password(tried), OpenError::AuthenticationFailed) => {
-                self.secret.refused_by_device(tried);
-            }
-            (
-                SshAuth::PrivateKey {
-                    passphrase: Some(tried),
-                    ..
-                },
-                OpenError::PrivateKey { .. },
-            ) => self.secret.refused_by_device(tried),
-            _ => {}
+    /// `resolved` about to be tried, if it logs in with the manager's
+    /// password.
+    fn trying(&self, resolved: &SshAuth) -> Option<Trying> {
+        match resolved {
+            SshAuth::Password(password) => Some(Trying(Arc::new(TriedPassword {
+                secret: self.secret.clone(),
+                password: SecretValue::new(password),
+                doubted: AtomicBool::new(false),
+            }))),
+            _ => None,
+        }
+    }
+
+    /// The key of `resolved` could not be opened with the manager's
+    /// passphrase, which is not held for the next login.
+    fn does_not_open_its_key(&self, resolved: &SshAuth) {
+        if let SshAuth::PrivateKey {
+            passphrase: Some(tried),
+            ..
+        } = resolved
+        {
+            self.secret.refused_by_device(tried);
+        }
+    }
+}
+
+/// A secret manager's password that a login tries on a device (#177).
+struct TriedPassword {
+    secret: ManagedSecret,
+    password: SecretValue,
+    /// The device may have it, and has not taken it (yet).
+    doubted: AtomicBool,
+}
+
+impl TriedPassword {
+    /// The device refused it, or may have: the next login asks the manager,
+    /// where the user may have corrected it by then.
+    fn refused(&self) {
+        self.secret.refused_by_device(self.password.expose());
+    }
+}
+
+/// While a login tries a [`TriedPassword`]. Dropped however the login ends
+/// (refused, cut short by the device, given up by the user, out of time),
+/// it counts as refused once it was sent, unless the device took it: the
+/// rule of a login the user typed (`kept_login.rs`).
+struct Trying(Arc<TriedPassword>);
+
+impl Trying {
+    fn accepted(self) {
+        self.0.doubted.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Trying {
+    fn drop(&mut self) {
+        if self.0.doubted.load(Ordering::SeqCst) {
+            self.0.refused();
         }
     }
 }
@@ -1572,6 +1618,19 @@ impl OpenError {
             Self::JumpHost { error, .. } => error.allows_auto_reconnect(),
             Self::Proxy { failure, .. } => failure.allows_auto_reconnect(),
             _ => false,
+        }
+    }
+
+    /// Whether nothing of a login the user typed was sent anywhere, so that
+    /// it can be kept to connect again (`kept_login.rs`). Beside what
+    /// [`Self::allows_auto_reconnect`] says: a jump host's secret manager
+    /// gave nothing (#177), which happens before that hop is reached; a
+    /// person asked for that is not asked again by itself.
+    pub(crate) fn nothing_was_sent(&self) -> bool {
+        match self {
+            Self::SecretManager(_) => true,
+            Self::JumpHost { error, .. } => error.nothing_was_sent(),
+            _ => self.allows_auto_reconnect(),
         }
     }
 }
@@ -3967,6 +4026,7 @@ impl Link {
             notices: None,
             ids,
             password_refused: Arc::default(),
+            trying: None,
         };
         let asker = HostKeyAsker {
             events: events.clone(),
@@ -4280,6 +4340,7 @@ pub(crate) async fn open_jump_chain_unattended(
         notices: None,
         ids,
         password_refused: Arc::default(),
+        trying: None,
     };
     let asker = HostKeyAsker {
         events,
@@ -4358,6 +4419,8 @@ struct Prompter {
     /// Set once the device (no jump host) refused the login's own password,
     /// or may have, while its login goes on (`ssh::OwnPassword::NotAgain`).
     password_refused: Arc<AtomicBool>,
+    /// The secret manager's password the hop being logged in to gets (#177).
+    trying: Option<Arc<TriedPassword>>,
 }
 
 /// Whether the session being opened waits for the user (to answer login
@@ -4410,6 +4473,17 @@ impl Prompter {
     fn refused_password(&self) {
         if self.jump_host.is_none() {
             self.password_refused.store(true, Ordering::SeqCst);
+        }
+        // At once: the question that follows may stay open a while.
+        if let Some(tried) = &self.trying {
+            tried.refused();
+        }
+    }
+
+    /// The login begins: what it holds may reach the server from now on.
+    fn login_begins(&self) {
+        if let Some(tried) = &self.trying {
+            tried.doubted.store(true, Ordering::SeqCst);
         }
     }
 

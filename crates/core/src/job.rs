@@ -1206,6 +1206,11 @@ enum EnableSecret {
     Known(String),
     /// In a secret manager, read just before the host connects (#177).
     Managed(Box<ManagedSecret>),
+    /// Read from there.
+    Read {
+        secret: String,
+        from: Box<ManagedSecret>,
+    },
     /// The manager did not give it: why. Said only if the device asks.
     Failed(String),
 }
@@ -1226,9 +1231,17 @@ impl EnableSecret {
     /// The secret itself, or why there is none.
     fn known(&self) -> Result<&str, &str> {
         match self {
-            Self::Known(secret) => Ok(secret),
+            Self::Known(secret) | Self::Read { secret, .. } => Ok(secret),
             Self::Managed(_) => Err("the enable secret was not read"),
             Self::Failed(why) => Err(why),
+        }
+    }
+
+    /// The device refused it, or may have: one a manager gave is not held
+    /// for the next login (but in a job, which holds what it read).
+    fn refused_by_device(&self) {
+        if let Self::Read { secret, from } = self {
+            from.refused_by_device(secret);
         }
     }
 }
@@ -1319,7 +1332,10 @@ impl HostWork {
         }
         if let Some(EnableSecret::Managed(managed)) = &self.enable_secret {
             let read = match managed.get().await {
-                Ok(secret) => EnableSecret::Known(secret.expose().to_owned()),
+                Ok(secret) => EnableSecret::Read {
+                    secret: secret.expose().to_owned(),
+                    from: managed.clone(),
+                },
                 Err(failure) => EnableSecret::Failed(failure.to_string()),
             };
             self.enable_secret = Some(read);
@@ -1348,7 +1364,7 @@ impl Drop for HostWork {
 impl Drop for EnableSecret {
     fn drop(&mut self) {
         use zeroize::Zeroize;
-        if let Self::Known(secret) = self {
+        if let Self::Known(secret) | Self::Read { secret, .. } = self {
             secret.zeroize();
         }
     }
