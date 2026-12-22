@@ -46,6 +46,7 @@
     openSshConfigImport,
     openConfigHistory,
     openFiles,
+    openForwards,
     remove,
     removeFilter,
     removeHostsOf,
@@ -451,13 +452,19 @@
           label: "Config history",
           action: () => openConfigHistory(item.id),
         },
-        // Over SFTP: SSH hosts only (#103).
+        // Over SSH: SSH hosts only (#103, #126).
         ...(settings?.protocol.value === "ssh"
           ? [
               {
                 id: "files",
                 label: "Files",
                 action: () => openFiles(item.id),
+              },
+              // Without a terminal (#126).
+              {
+                id: "port-forwards",
+                label: "Port forwards",
+                action: () => openForwards(item.id),
               },
             ]
           : []),

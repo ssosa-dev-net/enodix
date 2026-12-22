@@ -390,13 +390,17 @@ async fn a_raw_host_opens_a_raw_session_without_answering_anything() {
 }
 
 #[test]
-fn files_refuse_a_raw_host() {
+fn files_and_forwards_refuse_a_raw_host() {
     let (_temp, workspace) = workspace(&[
         (
             "port.yaml",
             "address: 10.0.0.2\nport: 7001\nprotocol: raw\n".into(),
         ),
         ("router.yaml", "address: 10.0.0.1\n".into()),
+        (
+            "switch.yaml",
+            "address: 10.0.0.3\nprotocol: telnet\n".into(),
+        ),
     ]);
     let store = MemoryStore::new();
     let profiles = Profiles::new(&store, &workspace);
@@ -409,6 +413,17 @@ fn files_refuse_a_raw_host() {
         "port.yaml is reached over raw TCP, and files go over SSH: a raw port does not speak SFTP or SCP"
     );
     assert!(profiles.files_refusal(&HostId::new("router.yaml")).is_ok());
+    // Neither does it carry port forwards (#126), nor does telnet.
+    for (host, way) in [("port.yaml", "raw TCP"), ("switch.yaml", "telnet")] {
+        let refused = profiles.forwards_refusal(&HostId::new(host)).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            format!("{host} is reached over {way}, and port forwards go over SSH")
+        );
+    }
+    assert!(profiles
+        .forwards_refusal(&HostId::new("router.yaml"))
+        .is_ok());
 }
 
 #[tokio::test]

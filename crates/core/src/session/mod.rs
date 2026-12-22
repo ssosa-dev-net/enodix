@@ -14,6 +14,7 @@ mod auto_reconnect;
 pub(crate) mod connection;
 mod encoding;
 mod forward;
+mod forward_connection;
 mod input;
 mod local;
 mod login_answer;
@@ -73,12 +74,17 @@ pub use forward::{
     ForwardKind, ForwardState, ForwardStatus, PortForward, REMOTE_CONNECTIONS_MAX,
     SOCKS_HANDSHAKE_TIMEOUT,
 };
+pub use forward_connection::{
+    ForwardConnectionEvent, ForwardConnectionId, ForwardConnections, OpenForwardsError,
+};
 use input::{Input, InputQueue};
 pub use input::{INPUT_ROOM, MAX_INPUT_QUEUED};
 pub use local::{
-    local_environment, local_shell_for, local_shells, local_start_folder, pick_local_shell,
-    LocalShell, LocalTarget, CLI_VARIABLE, WORKSPACE_VARIABLE,
+    join_arguments, local_environment, local_shell_for, local_shells, local_start_folder,
+    pick_local_shell, split_arguments, LocalShell, LocalTarget, OwnShell, OwnShellRuns,
+    CLI_VARIABLE, WORKSPACE_VARIABLE,
 };
+pub(crate) use local::{own_name, read_own_shells};
 pub use login_answer::{
     LoginAnswered, LoginAnswers, LoginPatterns, DEFAULT_PASSWORD_PROMPT, DEFAULT_PROMPT,
     DEFAULT_USERNAME_PROMPT, MAX_OUTPUT as LOGIN_ANSWER_MAX_OUTPUT,
@@ -2675,35 +2681,20 @@ impl SessionManager {
         let mut own_names = Vec::new();
         match (&entry.target, &entry.origin) {
             (SessionTarget::Ssh(ssh), Some(origin)) => {
-                let own = if channel || !entry.options.own_forwards {
-                    Vec::new()
-                } else {
-                    self.inner
-                        .own_forwards
-                        .for_session(origin, &ssh.host, ssh.port)
-                };
-                forward_options.retain(|f| !own.iter().any(|o| o.forward.name == f.name));
-                let folder = crate::app_state::resolved_path(origin.workspace());
-                let gate = |forward: &PortForward, own: bool| remote_approval::Gate {
-                    workspace: origin.workspace_identity(),
-                    folder: folder.clone(),
-                    host: origin.host().to_string(),
-                    name: origin.name().to_owned(),
-                    address: ssh.host.clone(),
-                    port: ssh.port,
-                    forward: forward.clone(),
-                    approvals: self.inner.remote_approvals.clone(),
-                    answers: entry.remote_answers.clone(),
+                let own =
+                    (!channel && entry.options.own_forwards).then_some(&self.inner.own_forwards);
+                let host = remote_approval::HostForwards::of(
+                    origin,
+                    &ssh.host,
+                    ssh.port,
+                    forward_options,
                     own,
-                };
-                for forward in &forward_options {
-                    remote_gates.push(gate(forward, false));
-                }
-                for own in own {
-                    remote_gates.push(gate(&own.forward, own.unasked));
-                    own_names.push(own.forward.name.clone());
-                    forward_options.push(own.forward);
-                }
+                    &self.inner.remote_approvals,
+                    &entry.remote_answers,
+                );
+                forward_options = host.forwards;
+                own_names = host.own;
+                remote_gates = host.gates;
             }
             _ => forward_options.retain(|f| !f.is_remote()),
         }
@@ -2812,27 +2803,18 @@ impl SessionManager {
                         target.agent_forwarding &= forward_unasked;
                     }
                     agent_live.store(target.agent_forwarding, Ordering::Release);
-                    for gate in remote_gates {
-                        let name = gate.forward.name.clone();
-                        let gate_remote = gate.forward.is_remote();
-                        let Some(settled) = gate.settle(&mut link, target.connect_timeout).await
-                        else {
-                            break 'ssh CloseReason::ClosedLocally;
-                        };
-                        match settled {
-                            remote_approval::Settled::Open(at) => {
-                                if gate_remote {
-                                    link.remote_targets.push((name, Ok(at)));
-                                }
-                            }
-                            remote_approval::Settled::Unresolved(reason) => {
-                                link.remote_targets.push((name, Err(reason)));
-                            }
-                            remote_approval::Settled::Denied => {
-                                link.forward_options.retain(|f| f.name != name);
-                            }
-                        }
-                    }
+                    let Some(settled) = remote_approval::settle_all(
+                        remote_gates,
+                        &mut link,
+                        target.connect_timeout,
+                    )
+                    .await
+                    else {
+                        break 'ssh CloseReason::ClosedLocally;
+                    };
+                    link.remote_targets = settled.targets;
+                    link.forward_options
+                        .retain(|f| !settled.denied.contains(&f.name));
                     let (host, port) = (target.host.clone(), target.port);
                     if !link
                         .settle_anti_idle(&mut target.anti_idle, &host, port)
@@ -2859,7 +2841,7 @@ impl SessionManager {
                     })
                 }
                 SessionTarget::Serial(target) => serial::run(target, serial_ports, &mut link).await,
-                SessionTarget::Local(target) => local::run(target, &mut link).await,
+                SessionTarget::Local(target) => local::run_shell(target, &mut link).await,
                 SessionTarget::SystemSsh(target) => {
                     system_ssh::run(target, known_hosts, &mut link).await
                 }
@@ -3660,7 +3642,7 @@ struct Link {
     forwards: Arc<forward::Forwards>,
     /// Where each approved remote forward's connections go, by name, as
     /// looked up before connecting (or why it could not be) (#126).
-    remote_targets: Vec<(String, Result<Vec<std::net::SocketAddr>, String>)>,
+    remote_targets: Vec<(String, forward::Target)>,
     /// This session, and the sessions in the multi-send group (#111).
     id: SessionId,
     multi_send: MultiSendSessions,
@@ -3998,9 +3980,21 @@ impl Link {
     async fn start_forwards(&mut self, device: ssh::DeviceConnection) {
         let options = std::mem::take(&mut self.forward_options);
         let targets = std::mem::take(&mut self.remote_targets);
-        self.forwards
-            .start(&options, &self.own_forwards, &targets, device, &self.events)
-            .await;
+        let opening = forward::Opening {
+            forwards: &options,
+            own: &self.own_forwards,
+            closed: &[],
+            targets: &targets,
+        };
+        let events = self.events.clone();
+        let report = Box::new(move |now| {
+            let _ = events.send(SessionEvent::Forwards(now));
+        });
+        if options.is_empty() {
+            return;
+        }
+        self.forwards.list(&opening, device, report);
+        self.forwards.start(opening).await;
     }
 
     /// Ends the session's forwards: its connection has ended. They listen
@@ -4052,28 +4046,6 @@ impl Link {
             SessionEvent::AgentForwarding(question),
             |command| match command {
                 Command::AgentForwarding(reply) if reply.answers(id) => Some(*reply.value()),
-                _ => None,
-            },
-        )
-        .await
-    }
-
-    /// Asks whether to open a remote forward and waits for the answer,
-    /// before anything is sent to the device, as
-    /// [`Link::ask_agent_forwarding`] does. Only an answer naming this
-    /// question, and the forward it showed, counts (#350).
-    async fn ask_remote_forward(
-        &mut self,
-        mut question: RemoteForwardQuestion,
-    ) -> Option<RemoteForwardDecision> {
-        question.id = QuestionIds.next();
-        let asked = question.clone();
-        self.ask_before_connecting(
-            SessionEvent::RemoteForward(question),
-            |command| match command {
-                Command::RemoteForward(answer) if answer.answers(&asked) => {
-                    Some(*answer.reply.value())
-                }
                 _ => None,
             },
         )
@@ -4161,6 +4133,30 @@ impl Link {
                 when_connected(&self.events);
             }
         }
+    }
+}
+
+impl remote_approval::AskForward for Link {
+    /// Asks whether to open a workspace's forward and waits for the answer,
+    /// before anything is sent to the device, as
+    /// [`Link::ask_agent_forwarding`] does. Only an answer naming this
+    /// question, and the forward it showed, counts (#350).
+    async fn ask_forward(
+        &mut self,
+        mut question: RemoteForwardQuestion,
+    ) -> Option<RemoteForwardDecision> {
+        question.id = QuestionIds.next();
+        let asked = question.clone();
+        self.ask_before_connecting(
+            SessionEvent::RemoteForward(question),
+            |command| match command {
+                Command::RemoteForward(answer) if answer.answers(&asked) => {
+                    Some(*answer.reply.value())
+                }
+                _ => None,
+            },
+        )
+        .await
     }
 }
 

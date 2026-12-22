@@ -6,6 +6,7 @@
   import FileDown from "@lucide/svelte/icons/file-down";
   import FileUp from "@lucide/svelte/icons/file-up";
   import FolderInput from "@lucide/svelte/icons/folder-input";
+  import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
   import FolderOpen from "@lucide/svelte/icons/folder-open";
   import Logs from "@lucide/svelte/icons/logs";
   import Play from "@lucide/svelte/icons/play";
@@ -37,6 +38,7 @@
     openEnrich,
     openConfigHistory,
     openFiles,
+    openForwards,
     openJob,
     openScript,
     openFetchFile,
@@ -121,6 +123,14 @@
             title: "Browse this host's files over SFTP, in a tab",
             attributes: { "data-open-files": "" },
             run: () => openFiles(host.id),
+          },
+          {
+            label: "Port forwards",
+            icon: ArrowRightLeft,
+            title:
+              "Open this host's port forwards in a tab, without a terminal",
+            attributes: { "data-open-forwards": "" },
+            run: () => openForwards(host.id),
           },
         ]
       : []),

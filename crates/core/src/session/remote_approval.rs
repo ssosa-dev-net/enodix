@@ -7,7 +7,8 @@
 //! session to a workspace host opens a forward only once the user has said
 //! so on this computer, seeing exactly where it listens and what it
 //! reaches: for that tab (until it is closed), or always for that forward
-//! of that host. The types keep the name of the remote forwards they were
+//! of that host. A connection that opens them without a terminal
+//! ([`super::ForwardConnections`]) asks through the same [`Gate`]. The types keep the name of the remote forwards they were
 //! made for; [`RemoteForwardQuestion::kind`] says which kind is asked
 //! about.
 //!
@@ -38,7 +39,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use super::agent_approval::KeptKeys;
-use super::forward::{is_this_computer, ForwardKind, PortForward};
+use super::forward::{is_this_computer, ForwardKind, PortForward, Target};
+use super::origin::HostOrigin;
+use super::own_forward::{with_own, HostForward, OwnForwards};
 use crate::approvals::ApprovalFile;
 
 /// The approvals file's name inside the data folder.
@@ -230,8 +233,107 @@ impl RemoteForwardApprovals {
 /// reconnects: each answer holds while its key stays the same.
 pub(super) type TabAnswers = Arc<Mutex<Vec<(RemoteForwardKey, bool)>>>;
 
+/// Who settles a forward asks: the user, through the session's pane or the
+/// tab of a connection without a terminal.
+pub(super) trait AskForward {
+    /// Asks `question` (given its id here) and waits for the answer that
+    /// names it. `None`: closed, given up, or the vault locked meanwhile.
+    fn ask_forward(
+        &mut self,
+        question: RemoteForwardQuestion,
+    ) -> impl std::future::Future<Output = Option<RemoteForwardDecision>> + Send;
+}
+
+/// The forwards a connection to a workspace host opens, and what settles
+/// each before connecting.
+pub(super) struct HostForwards {
+    /// The workspace's, then the user's own.
+    pub(super) forwards: Vec<PortForward>,
+    /// The names of those that are the user's own (#126).
+    pub(super) own: Vec<String>,
+    /// One per forward, in the same order.
+    pub(super) gates: Vec<Gate>,
+}
+
+impl HostForwards {
+    /// The forwards of `origin`'s host for a connection to `address` and
+    /// `port`: the workspace's (`forwards`), each asked about unless
+    /// approved, and the user's own from `own` (`None`: not opened there),
+    /// which replace a workspace forward of the same name and open without
+    /// asking while the host is reached as when they were kept.
+    pub(super) fn of(
+        origin: &HostOrigin,
+        address: &str,
+        port: u16,
+        forwards: Vec<PortForward>,
+        own: Option<&OwnForwards>,
+        approvals: &RemoteForwardApprovals,
+        answers: &TabAnswers,
+    ) -> Self {
+        let own = own.map_or_else(Vec::new, |own| own.for_session(origin, address, port));
+        let folder = crate::app_state::resolved_path(origin.workspace());
+        let gate = |forward: &PortForward, own: bool| Gate {
+            workspace: origin.workspace_identity(),
+            folder: folder.clone(),
+            host: origin.host().to_string(),
+            name: origin.name().to_owned(),
+            address: address.to_owned(),
+            port,
+            forward: forward.clone(),
+            approvals: approvals.clone(),
+            answers: answers.clone(),
+            own,
+        };
+        let mut host = Self {
+            forwards: Vec::new(),
+            own: Vec::new(),
+            gates: Vec::new(),
+        };
+        for HostForward { forward, own } in with_own(forwards, own) {
+            host.gates.push(gate(&forward, own.unwrap_or(false)));
+            if own.is_some() {
+                host.own.push(forward.name.clone());
+            }
+            host.forwards.push(forward);
+        }
+        host
+    }
+}
+
+/// How a connection's forwards were settled.
+#[derive(Default)]
+pub(super) struct SettledForwards {
+    /// Where each remote one that opens goes, by name, or why its service
+    /// could not be looked up.
+    pub(super) targets: Vec<(String, Target)>,
+    /// The names of those the user chose not to open.
+    pub(super) denied: Vec<String>,
+}
+
+/// Settles each forward of `gates` in turn ([`Gate::settle`]). `None`:
+/// closed or given up while asking.
+pub(super) async fn settle_all(
+    gates: Vec<Gate>,
+    asker: &mut impl AskForward,
+    timeout: std::time::Duration,
+) -> Option<SettledForwards> {
+    let mut settled = SettledForwards::default();
+    for gate in gates {
+        let name = gate.forward.name.clone();
+        let remote = gate.forward.is_remote();
+        match gate.settle(asker, timeout).await? {
+            Settled::Open(at) if remote => settled.targets.push((name, Ok(at))),
+            Settled::Open(_) => {}
+            Settled::Unresolved(reason) => settled.targets.push((name, Err(reason))),
+            Settled::Denied => settled.denied.push(name),
+        }
+    }
+    Some(settled)
+}
+
 /// What a session to a workspace host needs to settle one of its forwards
 /// before connecting.
+#[derive(Clone)]
 pub(super) struct Gate {
     /// The workspace's identity, the folder it is open from (resolved), and
     /// the host's id, name, address and port.
@@ -266,11 +368,11 @@ pub(super) enum Settled {
 impl Gate {
     /// Looks a remote forward's service up (within `timeout`), then
     /// whether to open the forward this connection: as remembered, as the
-    /// tab answered, or as the user answers now (asked through `link`).
+    /// tab answered, or as the user answers now (asked through `asker`).
     /// `None`: the session was closed while asking.
     pub(super) async fn settle(
         self,
-        link: &mut super::Link,
+        asker: &mut impl AskForward,
         timeout: std::time::Duration,
     ) -> Option<Settled> {
         let target = if self.forward.is_remote() {
@@ -325,7 +427,7 @@ impl Gate {
             &self.forward,
             &target,
         );
-        let decision = link.ask_remote_forward(question).await?;
+        let decision = asker.ask_forward(question).await?;
         let open = match decision {
             RemoteForwardDecision::DoNotOpen => false,
             RemoteForwardDecision::OpenThisSession => true,

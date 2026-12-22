@@ -9,6 +9,7 @@ use enodix_core::preferences::{
     DEFAULT_FONT_SIZE, DEFAULT_LEFT_PANEL_WIDTH, MAX_FONT_SIZE, MAX_PANEL_WIDTH, MAX_SCROLLBACK,
     MIN_FONT_SIZE, MIN_PANEL_WIDTH, RESERVED_KEYS,
 };
+use enodix_core::session::{join_arguments, split_arguments, OwnShell};
 use tempfile::TempDir;
 
 #[test]
@@ -442,6 +443,7 @@ right_panel_hidden: true
             button_bar_hidden: true,
             side_view: SideView::Hosts,
             local_shell: String::new(),
+            own_shells: Vec::new(),
             config_git_repository: String::new(),
             log_folder: String::new(),
             log_file_name: String::new(),
@@ -469,6 +471,268 @@ fn the_local_shell_is_remembered_and_defaults_to_the_computers_first() {
     chosen.save(data.path()).unwrap();
 
     assert_eq!(Preferences::load(data.path()).local_shell, "wsl:Ubuntu");
+}
+
+fn own_shell(name: &str, program: &str, args: &[&str]) -> OwnShell {
+    OwnShell {
+        name: name.into(),
+        program: program.into(),
+        args: args.iter().map(|arg| (*arg).into()).collect(),
+    }
+}
+
+#[test]
+fn own_shells_are_remembered_with_their_arguments_as_a_list() {
+    let data = TempDir::new().unwrap();
+    assert!(Preferences::default().own_shells.is_empty());
+
+    let mut chosen = Preferences::default();
+    let args = ["-c", "say \"it's\" $HOME", "", "C:\\My files\\"];
+    chosen
+        .put_own_shell(own_shell("Nushell", "nu", &args), None)
+        .unwrap();
+    chosen.local_shell = "own:Nushell".into();
+    chosen.save(data.path()).unwrap();
+
+    let loaded = Preferences::load(data.path());
+    assert_eq!(loaded.own_shells, [own_shell("Nushell", "nu", &args)]);
+    assert_eq!(loaded.local_shell, "own:Nushell");
+}
+
+#[test]
+fn the_arguments_of_an_own_shell_are_split_at_spaces_outside_quotes() {
+    let split = |line: &str| split_arguments(line).unwrap();
+    assert!(split("  ").is_empty());
+    assert_eq!(split("  --login \t -i "), ["--login", "-i"]);
+    // Quotes keep spaces; a backslash is only a backslash.
+    assert_eq!(
+        split(r#"-d "C:\My files\" 'say "hi"' --at="a b"c """#),
+        ["-d", r"C:\My files\", "say \"hi\"", "--at=a bc", ""]
+    );
+    // Nothing a shell would do is done.
+    assert_eq!(
+        split("$HOME %PATH% ~ * a;b"),
+        ["$HOME", "%PATH%", "~", "*", "a;b"]
+    );
+    assert!(split_arguments("-c \"never closed")
+        .unwrap_err()
+        .contains("not closed"));
+    assert!(split_arguments("it's").is_err());
+    assert!(split_arguments("a\nb").is_err());
+}
+
+#[test]
+fn arguments_are_shown_as_they_would_be_typed() {
+    for args in [
+        &["--login", "-i"][..],
+        &["", "two words", r"C:\My files\", r"C:\plain\"],
+        &[
+            "it's",
+            "say \"hi\"",
+            "it's \"both\"",
+            "\"",
+            "\"\"'",
+            "'\" \"'",
+        ],
+        &[],
+    ] {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
+        let line = join_arguments(&args);
+        assert_eq!(split_arguments(&line).unwrap(), args, "{line}");
+    }
+    assert_eq!(join_arguments(&["-d".into(), "a b".into()]), "-d \"a b\"");
+}
+
+#[test]
+fn an_own_shell_typed_in_a_form_is_tidied_and_named() {
+    let typed = OwnShell::typed(" ", " \"C:\\Tools\\nu.exe\" ", "-l").unwrap();
+    assert_eq!(typed, own_shell("nu", "C:\\Tools\\nu.exe", &["-l"]));
+    assert_eq!(typed.id(), "own:nu");
+    assert_eq!(
+        OwnShell::typed("REPL", "python3.12", "").unwrap(),
+        own_shell("REPL", "python3.12", &[])
+    );
+    assert_eq!(
+        OwnShell::typed("", "python3.12", "").unwrap().name,
+        "python3.12"
+    );
+    assert!(OwnShell::typed("x", " \"\" ", "").is_err());
+    assert!(OwnShell::typed("x", "a\nb", "").is_err());
+}
+
+/// An older version reads each key it knows on its own and has no
+/// `own_shells`: what it does know must keep the form it had.
+#[test]
+fn own_shells_leave_the_rest_of_the_file_as_older_versions_read_it() {
+    let data = TempDir::new().unwrap();
+    let file = data.path().join("preferences.yaml");
+    let plain = Preferences {
+        font_size: 18,
+        ..Preferences::default()
+    };
+    plain.save(data.path()).unwrap();
+    let before = fs::read_to_string(&file).unwrap();
+    assert!(!before.contains("own_shells"), "{before}");
+
+    let mut chosen = plain;
+    chosen
+        .put_own_shell(own_shell("Nushell", "nu", &["-l"]), None)
+        .unwrap();
+    chosen.save(data.path()).unwrap();
+    let after = fs::read_to_string(&file).unwrap();
+    let mut mapping: serde_norway::Mapping = serde_norway::from_str(&after).unwrap();
+    assert!(mapping.remove("own_shells").is_some(), "{after}");
+    assert_eq!(
+        mapping,
+        serde_norway::from_str::<serde_norway::Mapping>(&before).unwrap()
+    );
+}
+
+/// What `own_shells` holds in the file, as it is written.
+fn own_shells_in_file(data: &TempDir) -> Vec<serde_norway::Value> {
+    let text = fs::read_to_string(data.path().join("preferences.yaml")).unwrap();
+    let file: serde_norway::Value = serde_norway::from_str(&text).unwrap();
+    file["own_shells"]
+        .as_sequence()
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+fn plain_numbers_and_switches_among_the_arguments_are_their_text() {
+    let data = TempDir::new().unwrap();
+    fs::write(
+        data.path().join("preferences.yaml"),
+        "local_shell: own:Lab
+own_shells:
+  - {name: Lab, program: ssh, args: [-p, 22, -1, true, no]}
+",
+    )
+    .unwrap();
+
+    let loaded = Preferences::load(data.path());
+
+    let args = ["-p", "22", "-1", "true", "no"];
+    assert_eq!(loaded.own_shells, [own_shell("Lab", "ssh", &args)]);
+    assert_eq!(loaded.local_shell, "own:Lab");
+}
+
+#[test]
+fn an_own_shell_that_cannot_be_read_stays_in_the_file() {
+    let data = TempDir::new().unwrap();
+    let file = data.path().join("preferences.yaml");
+    fs::write(
+        &file,
+        "own_shells:
+  - {name: Slip, program: two, args: [--rate, 1.10], note: mine}
+  - {name: One, program: one}
+  - just text
+",
+    )
+    .unwrap();
+    let written = own_shells_in_file(&data);
+
+    let mut loaded = Preferences::load(data.path());
+    assert_eq!(loaded.own_shells, [own_shell("One", "one", &[])]);
+    loaded.font_size = 18;
+    loaded.save(data.path()).unwrap();
+    loaded.remove_own_shell("One");
+    loaded.save(data.path()).unwrap();
+    // Twice: each is there once.
+    loaded.save(data.path()).unwrap();
+
+    assert_eq!(
+        own_shells_in_file(&data),
+        [written[0].clone(), written[2].clone()]
+    );
+    assert_eq!(Preferences::load(data.path()).font_size, 18);
+
+    // Put right by hand, it is a shell like any other.
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text.replace("1.1", "'1.10'")).unwrap();
+    assert_eq!(
+        Preferences::load(data.path()).own_shells,
+        [own_shell("Slip", "two", &["--rate", "1.10"])]
+    );
+}
+
+#[test]
+fn a_slip_in_one_own_shell_costs_only_that_one() {
+    let data = TempDir::new().unwrap();
+    fs::write(
+        data.path().join("preferences.yaml"),
+        "font_size: 18
+local_shell: own:Gone
+own_shells:
+  - {name: One, program: one}
+  - {name: Bad argument, program: two, args: [-p, [22]]}
+  - {name: No program}
+  - just text
+  - {name: ' one ', program: ' \"C:\\Some where\\three.exe\" ', args: [x]}
+  - {program: /opt/four.exe}
+",
+    )
+    .unwrap();
+
+    let loaded = Preferences::load(data.path());
+
+    assert_eq!(
+        loaded.own_shells,
+        [
+            own_shell("One", "one", &[]),
+            own_shell("one (2)", "C:\\Some where\\three.exe", &["x"]),
+            own_shell("four", "/opt/four.exe", &[]),
+        ]
+    );
+    // The default is never one that is not there.
+    assert_eq!(loaded.local_shell, "");
+    assert_eq!(loaded.font_size, 18);
+
+    fs::write(
+        data.path().join("preferences.yaml"),
+        "font_size: 18\nown_shells: bash\n",
+    )
+    .unwrap();
+    let loaded = Preferences::load(data.path());
+    assert!(loaded.own_shells.is_empty());
+    assert_eq!(loaded.font_size, 18);
+}
+
+#[test]
+fn the_default_follows_an_own_shell_that_is_renamed_or_removed() {
+    let mut chosen = Preferences::default();
+    chosen
+        .put_own_shell(own_shell("One", "one", &[]), None)
+        .unwrap();
+    chosen
+        .put_own_shell(own_shell("Two", "two", &[]), None)
+        .unwrap();
+    chosen.local_shell = "own:One".into();
+
+    // No two have one name, whatever the case.
+    let refused = chosen.put_own_shell(own_shell("ONE", "x", &[]), None);
+    assert!(refused.unwrap_err().contains("already"));
+    assert!(chosen
+        .put_own_shell(own_shell("two", "x", &[]), Some("One"))
+        .is_err());
+
+    chosen
+        .put_own_shell(own_shell("Uno", "one", &["-x"]), Some("One"))
+        .unwrap();
+    assert_eq!(chosen.local_shell, "own:Uno");
+    assert_eq!(
+        chosen.own_shells,
+        [
+            own_shell("Uno", "one", &["-x"]),
+            own_shell("Two", "two", &[])
+        ]
+    );
+
+    chosen.remove_own_shell("Two");
+    assert_eq!(chosen.local_shell, "own:Uno");
+    chosen.remove_own_shell("Uno");
+    assert!(chosen.own_shells.is_empty());
+    assert_eq!(chosen.local_shell, "");
 }
 
 #[test]
