@@ -1460,6 +1460,7 @@ dependencies = [
  "rand",
  "rcgen",
  "regex",
+ "regex-syntax",
  "reqwest",
  "russh",
  "russh-sftp",

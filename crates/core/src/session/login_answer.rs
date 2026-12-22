@@ -53,6 +53,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use regex::{Regex, RegexBuilder};
+use regex_syntax::hir::{Capture, Hir, HirKind, Look, Repetition};
 use serde::Serialize;
 use zeroize::Zeroize;
 
@@ -402,8 +403,10 @@ impl WholeLine {
     /// at the end of a line too, after anything but a letter, a digit or
     /// `_`, as a device may ask on the line of its prompt or of a refusal
     /// (`Bad token. Token:`). One that matches nothing at all would do so
-    /// at the end of most lines, so it has to match the whole line.
-    /// `None` if it cannot be used.
+    /// at the end of most lines, so it has to match the whole line. The
+    /// start of the line that it asks for (`^`, `\A`, wherever it stands in
+    /// the pattern) is not where the question starts, so it is not asked
+    /// for. `None` if it cannot be used.
     ///
     /// One from a definition nobody approved is `limited` to
     /// [`MAX_HIDING_PATTERN`] and [`MAX_HIDING_SIZE`]: matching takes time
@@ -432,9 +435,19 @@ impl WholeLine {
         if whole.is_match("") {
             return Some(Self(whole));
         }
-        // The start of the line it may ask for is not where it stands here.
-        let start = pattern.strip_prefix('^').unwrap_or(pattern);
-        Some(Self(anchored(r"(?:.*\W)?", start).unwrap_or(whole)))
+        let anywhere = regex_syntax::parse(pattern)
+            .ok()
+            .map(|parsed| without_line_start(parsed).to_string())
+            .and_then(|pattern| anchored(r"(?:.*\W)?", &pattern));
+        Some(Self(anywhere.unwrap_or(whole)))
+    }
+
+    /// Whether what is typed after `line` is hidden, for one made with
+    /// [`Self::hiding`]: a pattern may ask for the blank after its question,
+    /// so the line counts as it is and without the blanks around it.
+    fn hides_after(&self, line: &str) -> bool {
+        let trimmed = line.trim_matches([' ', '\t']);
+        self.0.is_match(trimmed) || (trimmed != line && self.0.is_match(line))
     }
 
     /// Whether the pattern matches all of `line` but the blanks around it.
@@ -443,6 +456,32 @@ impl WholeLine {
         self.0
             .find(line)
             .is_some_and(|found| found.start() == 0 && found.end() == line.len())
+    }
+}
+
+/// `pattern` without its assertions of the start of the text or of a line
+/// (`^`, `\A`): it matches where it did, and further on in a line too.
+/// As deep as the parser lets a pattern nest.
+fn without_line_start(pattern: Hir) -> Hir {
+    match pattern.into_kind() {
+        HirKind::Look(Look::Start | Look::StartLF | Look::StartCRLF) | HirKind::Empty => {
+            Hir::empty()
+        }
+        HirKind::Look(look) => Hir::look(look),
+        HirKind::Literal(literal) => Hir::literal(literal.0),
+        HirKind::Class(class) => Hir::class(class),
+        HirKind::Repetition(repetition) => Hir::repetition(Repetition {
+            sub: Box::new(without_line_start(*repetition.sub)),
+            ..repetition
+        }),
+        HirKind::Capture(capture) => Hir::capture(Capture {
+            sub: Box::new(without_line_start(*capture.sub)),
+            ..capture
+        }),
+        HirKind::Concat(parts) => Hir::concat(parts.into_iter().map(without_line_start).collect()),
+        HirKind::Alternation(parts) => {
+            Hir::alternation(parts.into_iter().map(without_line_start).collect())
+        }
     }
 }
 
@@ -745,7 +784,7 @@ impl SecretQuestion {
             if !completed.is_empty() {
                 self.still_asked = false;
             }
-            if text.current_line().len() > MAX_QUESTION_LINE {
+            if text.current_line_to_cursor().len() > MAX_QUESTION_LINE {
                 text.clear_line();
             }
         }
@@ -762,15 +801,23 @@ impl SecretQuestion {
 
     /// Whether the last line shown is a password question.
     pub(super) fn asked(&self) -> bool {
-        let shown = |text: &PlainText| {
-            let line = text.current_line();
-            line.trim_end_matches([' ', '\t', '*']).to_owned()
-        };
+        let blank = |line: &str| line.trim_matches([' ', '\t', '*']).is_empty();
         let asks = |line: &str| {
-            !line.trim().is_empty() && self.questions.iter().any(|question| question.matches(line))
+            // The stars a device echoes, and the blanks between them.
+            let stars = line.trim_end_matches([' ', '\t', '*']);
+            let question = match line[stars.len()..].find('*') {
+                Some(at) => &line[..stars.len() + at],
+                None => line,
+            };
+            !blank(question)
+                && self
+                    .questions
+                    .iter()
+                    .any(|pattern| pattern.hides_after(question))
         };
-        let since = shown(&self.since_enter);
-        (self.still_asked && since.trim().is_empty()) || asks(&since) || asks(&shown(&self.text))
+        let since = self.since_enter.current_line_to_cursor();
+        let whole = self.text.current_line_to_cursor();
+        (self.still_asked && blank(&since)) || asks(&since) || (whole != since && asks(&whole))
     }
 }
 
@@ -894,6 +941,19 @@ mod tests {
             ("^Token:$", "r1> ", false),
             ("(Token:)?", "r1> ", false),
             ("(Token:)?", "Token: ", true),
+            // However that is written.
+            (r"(?i)^token:\s*$", "Bad token. Token: ", true),
+            ("(?m)^Token:", "Bad token. Token: ", true),
+            (r"\AToken:", "Bad token. Token: ", true),
+            ("^PIN:|^Token:", "Bad token. Token: ", true),
+            (r"(?:^|\s)Token:", "Bad token. Token: ", true),
+            ("^PIN:|^Token:", "Bad token. ", false),
+            ("^PIN:|^Token:", "SPIN: ", false),
+            // One that asks for the blank after it.
+            ("Token: $", "Token: ", true),
+            ("Token: $", "Bad token. Token: ", true),
+            ("^Token: $", "Token: ***", true),
+            ("Token: $", "r1> ", false),
         ] {
             for approved in [true, false] {
                 let mut patterns = LoginPatterns::default();
@@ -966,6 +1026,7 @@ mod tests {
             // The slowest that fit, and the same too large.
             "(?:[ab]?){1024}[cd]".to_owned(),
             "(?i)(?:[ab]*a[ab]?){512}[cd]".into(),
+            "^(?:[ab]?){1024}[cd]|^PIN:".into(),
             "(?:[ab]?){40000}[cd]".into(),
             r"(?:(?:\w{99}){99}){99}|.*".into(),
             format!("{}|.*", "a".repeat(100_000)),
