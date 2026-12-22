@@ -540,7 +540,17 @@ protects your logins only with the vault on: with it off on Windows, any
 program of yours can read Credential Manager directly. Each request shows in a notice, and the Credentials view
 lists, under **Asked by programs**, what was asked lately, by which
 program, and whether it was given; also the tunnels the app opened for a job's
-script, and through which jump hosts. If the app is not running, `enodix-cli` reads
+script, and through which jump hosts.
+
+The list also has the sessions you let a job's script into (see
+[Python scripts as jobs](jobs.md#python-scripts-as-jobs)). Each has one line, however often the script
+uses it: the program, the job, the session's host, and whether the script has
+read or typed there. What the script was refused about your open sessions is
+listed below that, with the reason and how many times. The text a script sends
+or reads is never in the list. A program that shows a job's token from outside
+that job is refused, and shows in a notice.
+
+If the app is not running, `enodix-cli` reads
 Credential Manager itself, or asks for the master password on the terminal
 when the vault is on. Nothing is written to disk. See
 [the Python guide](../../python/README.md) for how to load the inventory with

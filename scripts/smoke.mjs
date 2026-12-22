@@ -5927,7 +5927,8 @@ except enodix.CliFailed:
  * with a session open to session-telnet, a script job asks for it; the grant
  * card names the job and the session, ticks none, and takes no answer at
  * first; ticked and allowed, the script holds it and the card lists it
- * with Take back; taken back, the script is told and can send nothing.
+ * with Take back; taken back, the script is told and can send nothing. The
+ * Credentials view then lists the session and the refused send (#484).
  * SKIPPED without Python.
  */
 async function scriptDrivesASession({ evaluate, screenshot, step, ready }) {
@@ -6075,6 +6076,31 @@ async function scriptDrivesASession({ evaluate, screenshot, step, ready }) {
     );
     await clickOn(`${dialog} [data-job=close]`);
     await until("the job tab closed", async () => !(await exists(dialog)));
+
+    // Listed under "Asked by programs": the session it was let into, and
+    // its send after the end, refused (#484).
+    await showSideView(evaluate, "credentials");
+    const entry = (list) =>
+      evaluate(
+        `document.querySelector('[data-agent-requests="${list}"] [data-agent-request="${SESSION_HOST}"]')?.textContent.replace(/\\s+/g, " ") ?? ""`,
+      );
+    await until("the script's session listed", async () =>
+      (await entry("sessions")).includes("let in"),
+    );
+    const refusal = await entry("sessions-refused");
+    if (
+      !(await entry("sessions")).includes(`job ${SESSION_SCRIPT}`) ||
+      !refusal.includes("the user took it back") ||
+      refusal.includes("never sent")
+    )
+      fail(
+        `the script's session listed as ${json(await entry("sessions"))}, its refusal as ${json(refusal)}`,
+      );
+    await screenshot("script-session-asked");
+    await showSideView(evaluate, "hosts");
+    step(
+      "the Credentials view lists the session a script was let into, and what it was refused there, without what it sent (#484)",
+    );
   } finally {
     if (tab !== null) {
       await showSessionTab(evaluate, "session-telnet").catch(() => {});

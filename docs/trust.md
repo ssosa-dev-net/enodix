@@ -809,10 +809,11 @@ The app, not the script, decides what the agent gives out:
   however many requests that got nothing follow (they are kept apart, the
   same one counted once, and a connection that keeps getting nothing is
   slowed down). A job's token shown from outside its job is shown too,
-  whether it was tried on a login or on
-  [tunnels](#tunnels-for-scripts). The list also has the tunnels the app
-  opened for a job's script: to which of its hosts, and through which jump
-  hosts.
+  whether it was tried on a login, on [tunnels](#tunnels-for-scripts) or on
+  [an open session](#what-a-script-can-do-in-an-open-session). The list also
+  has the tunnels the app opened for a job's script: to which of its hosts,
+  and through which jump hosts. And it has the sessions you let a job's
+  script into.
 
 A script can still start a process outside its job: on Windows by having
 something else start it (WMI, the task scheduler, a service, a program
@@ -914,7 +915,16 @@ A script the app runs as a job can ask to drive sessions you have open
 
 Each grant and each text a script sends is noted in the session log and in
 the activity record (the text there as a keyed digest, like the other
-entries). What it cannot be kept from: a program running as you can drive
+entries). The Credentials view lists under **Asked by programs** each session
+you let a script into: the program, the job, the session's host, and whether
+the script has read or typed there. It is one entry for each session and run,
+not one for each text. A refused request is listed with its reason. The list
+never holds what a script sent, waited for or read, nor the name it asked for
+when no session matches it. It keeps the last 100 sessions and the last 100
+different refusals of jobs' scripts, apart from the logins and from what
+programs outside a job were refused, so a busy script pushes neither out. The
+list is in memory only and is gone when the app closes. What it cannot be
+kept from: a program running as you can drive
 the window and answer the card itself (see below), and a script you grant a
 session can do there anything you could type, within the checks above.
 

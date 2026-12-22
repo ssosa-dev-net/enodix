@@ -56,9 +56,17 @@
   const ASKED_SHOWN = 20;
 
   /** What handed something out, and what did not, newest first: kept
-   * apart by the core so that the second never pushes out the first. */
-  const handedOut = $derived(asked.filter((request) => request.found));
-  const gotNothing = $derived(asked.filter((request) => !request.found));
+   * apart by the core so that the second never pushes out the first. What
+   * jobs' scripts asked of open sessions (#484) is apart from both for the
+   * same reason: a script may use many. */
+  const ofSessions = (request: AgentRequest) =>
+    request.kind === "session" && !request.outside;
+  const others = $derived(asked.filter((request) => !ofSessions(request)));
+  const handedOut = $derived(others.filter((request) => request.found));
+  const gotNothing = $derived(others.filter((request) => !request.found));
+  const sessions = $derived(asked.filter(ofSessions));
+  const letIn = $derived(sessions.filter((request) => request.found));
+  const notLetIn = $derived(sessions.filter((request) => !request.found));
 
   function reloadAsked() {
     agentRequests().then(
@@ -439,6 +447,22 @@
         <p class="note">Got nothing (refused, or not there):</p>
         <ul data-agent-requests="nothing">
           {#each gotNothing.slice(0, ASKED_SHOWN) as request, index (index)}
+            {@render asking(request)}
+          {/each}
+        </ul>
+      {/if}
+      {#if letIn.length > 0}
+        <p class="note">Open sessions you let a job's script into:</p>
+        <ul data-agent-requests="sessions">
+          {#each letIn.slice(0, ASKED_SHOWN) as request, index (index)}
+            {@render asking(request)}
+          {/each}
+        </ul>
+      {/if}
+      {#if notLetIn.length > 0}
+        <p class="note">What a job's script was refused on open sessions:</p>
+        <ul data-agent-requests="sessions-refused">
+          {#each notLetIn.slice(0, ASKED_SHOWN) as request, index (index)}
             {@render asking(request)}
           {/each}
         </ul>

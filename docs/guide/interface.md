@@ -38,8 +38,9 @@ it, and the terminals in tabs and split panes.
   before the answer. The Credentials view lists the yeses that still hold,
   each with **Take back**.
 - **Credential request notice** (bottom right): a program that is not a
-  job of the app asked for a login or a secret; it names the program and
-  what it got. **Dismiss** hides it.
+  job of the app asked for a login or a secret, or showed a job's token to
+  ask for tunnels or an open session; it names the program and what it
+  got. **Dismiss** hides it.
 - **Script session cards** (bottom right, in the bottom notices): a script
   job asks to drive sessions you have open. The card names the job, when
   its run started, and the open sessions it may have (those of the job's

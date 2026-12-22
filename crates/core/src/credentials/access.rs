@@ -41,6 +41,15 @@
 //! folded into one entry with a count, and the listener told only of what
 //! is new. The agent also slows down a connection that keeps getting
 //! nothing ([`REFUSALS_BEFORE_DELAY`], [`REFUSAL_DELAY`]).
+//!
+//! What a job's script asks of the user's open sessions (#161) is kept too
+//! (#484), in two lists of its own, so that a script that drives many
+//! sessions, or is refused again and again, pushes out neither a login that
+//! was given nor a refusal of anything else. Each session a run was let
+//! into is one entry, however often it is read or typed into; a refusal is
+//! folded whichever process of the script asked (the headless binary is a
+//! new one for each call). An entry names the session's host as the app
+//! knows it, and never what the script asked with, sent or read.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -52,7 +61,8 @@ use serde::Serialize;
 
 use super::SecretLookups;
 use crate::names;
-use crate::script_sessions::ScriptRun;
+use crate::script_sessions::{GrantedSession, ScriptRun};
+use crate::session::SessionId;
 use crate::tunnel::{JobTunnels, TunnelState, TunnelStatus};
 use crate::workspace::{HostId, Workspace};
 
@@ -60,7 +70,8 @@ use crate::workspace::{HostId, Workspace};
 pub const AGENT_TOKEN_VARIABLE: &str = "ENODIX_AGENT_TOKEN";
 
 /// How many answered requests, and how many (folded) refused ones,
-/// [`AgentAccess::recent`] keeps.
+/// [`AgentAccess::recent`] keeps; and as many sessions scripts were let
+/// into, and refusals of a job's own script about sessions.
 pub const RECENT_REQUESTS: usize = 100;
 
 /// How many answers of nothing (refusals, and names not there) one
@@ -224,6 +235,18 @@ pub enum AgentRequestKind {
     Secret,
     /// Tunnels to hosts of a script job (#125).
     Tunnel,
+    /// Sessions open in the app, asked for or used by a script (#484).
+    Session,
+}
+
+/// What a script did in an open session the user let it into (#484).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentSessionUse {
+    /// It read what the session shows, or waited for output there.
+    Read,
+    /// It typed into it.
+    Typed,
 }
 
 /// One request the agent was asked (or several the same, refused), as the
@@ -231,18 +254,21 @@ pub enum AgentRequestKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRequest {
-    /// When (the last time, for folded refusals), in milliseconds since
-    /// 1970.
+    /// When (the last time, for folded refusals; for a session, when the
+    /// user let the script in), in milliseconds since 1970.
     pub at_ms: u64,
     pub kind: AgentRequestKind,
     /// The workspace's credential scope it was asked in.
     pub scope: String,
     /// The profile's or the secret's name, as asked; for tunnels, the hosts
-    /// (the first few of many), and what they were opened through.
+    /// (the first few of many), and what they were opened through; for
+    /// sessions, their hosts as the app knows them (the first few of many),
+    /// empty when what was asked is no session the app knows.
     pub name: String,
     /// The asking program's file, if the system says.
     pub program: Option<String>,
-    /// The asking process's id, if the system says.
+    /// The asking process's id, if the system says (the last one's, for
+    /// folded refusals about sessions).
     pub process: Option<u32>,
     /// The job it was answered for, or whose token it showed (its
     /// script's name), if any.
@@ -259,6 +285,9 @@ pub struct AgentRequest {
     /// How many times it was asked: requests that handed nothing out, the
     /// same in every other field (the time aside), are kept as one.
     pub count: u32,
+    /// What the script did so far in the session it was let into, each once
+    /// (empty for every other request).
+    pub uses: Vec<AgentSessionUse>,
 }
 
 /// The processes of a running job, as the agent recognises them.
@@ -380,6 +409,10 @@ struct Grant {
     lookups: Option<SecretLookups>,
     /// What opens tunnels for its script (#125), if the app does.
     tunnels: Option<JobTunnels>,
+    /// The sessions its script was let into, by name, and what it did there
+    /// (#484): kept here, so that a use is told once whatever has left the
+    /// list since.
+    sessions: HashMap<SessionId, (String, BTreeSet<AgentSessionUse>)>,
 }
 
 impl Grant {
@@ -394,7 +427,7 @@ impl Grant {
             return Some("the job's token is for another workspace".into());
         }
         match kind {
-            AgentRequestKind::Secret | AgentRequestKind::Tunnel => None,
+            AgentRequestKind::Secret | AgentRequestKind::Tunnel | AgentRequestKind::Session => None,
             AgentRequestKind::Profile if self.profiles.contains(&names::folded(name.trim())) => {
                 None
             }
@@ -403,6 +436,28 @@ impl Grant {
             )),
         }
     }
+}
+
+/// A request as it is kept.
+struct Kept {
+    /// The number of its turn.
+    turn: u64,
+    request: AgentRequest,
+    /// The grant a request about sessions was made with, if any, and the
+    /// session an entry of one let into is about.
+    run: Option<u64>,
+    session: Option<SessionId>,
+}
+
+/// Which list a request is kept in: each has its own limit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum List {
+    Given,
+    Nothing,
+    /// The sessions scripts were let into.
+    LetIn,
+    /// What a job's own script was refused about sessions.
+    OwnRefused,
 }
 
 struct State {
@@ -427,12 +482,16 @@ struct State {
     grants: HashMap<AgentToken, Grant>,
     /// The id the next grant gets.
     next_grant: u64,
-    /// Requests that handed something out, oldest first, each with the
-    /// number of its turn.
-    given: VecDeque<(u64, AgentRequest)>,
+    /// Requests that handed something out, oldest first.
+    given: VecDeque<Kept>,
     /// Those that handed nothing out (refused, or nothing there), folded,
     /// oldest first (by their last turn): never pushing a given one out.
-    nothing: VecDeque<(u64, AgentRequest)>,
+    nothing: VecDeque<Kept>,
+    /// The sessions scripts were let into, one entry for each run and
+    /// session, and what a job's own script was refused about sessions,
+    /// folded (#484): neither pushes out anything of the other lists.
+    let_in: VecDeque<Kept>,
+    own_refused: VecDeque<Kept>,
     /// The number of the next request's turn: their order, whatever the
     /// clock says.
     turn: u64,
@@ -453,47 +512,73 @@ impl Default for State {
             next_grant: 1,
             given: VecDeque::new(),
             nothing: VecDeque::new(),
+            let_in: VecDeque::new(),
+            own_refused: VecDeque::new(),
             turn: 0,
         }
     }
 }
 
 impl State {
-    /// Keeps `request`; whether it is new (not folded into one kept).
-    fn keep(&mut self, request: AgentRequest) -> Option<AgentRequest> {
+    /// The running job's grant `id`.
+    fn grant_of(&mut self, id: u64) -> Option<&mut Grant> {
+        self.grants.values_mut().find(|grant| grant.id == id)
+    }
+
+    /// Keeps `request` (made with the grant `run`, about `session`) in
+    /// `list`; the request if it is new, `None` if it was folded into one
+    /// kept.
+    fn keep(
+        &mut self,
+        list: List,
+        request: AgentRequest,
+        run: Option<u64>,
+        session: Option<SessionId>,
+    ) -> Option<AgentRequest> {
         let turn = self.turn;
         self.turn += 1;
-        let list = if request.found {
-            &mut self.given
-        } else {
-            &mut self.nothing
+        let kept = match list {
+            List::Given => &mut self.given,
+            List::Nothing => &mut self.nothing,
+            List::LetIn => &mut self.let_in,
+            List::OwnRefused => &mut self.own_refused,
         };
-        if !request.found {
-            if let Some(index) = list
+        if matches!(list, List::Nothing | List::OwnRefused) {
+            if let Some(index) = kept
                 .iter()
-                .position(|(_, kept)| same_refusal(kept, &request))
+                .position(|kept| kept.run == run && same_refusal(&kept.request, &request))
             {
-                let (_, mut kept) = list.remove(index).expect("found");
-                kept.count = kept.count.saturating_add(1);
-                kept.at_ms = request.at_ms;
-                list.push_back((turn, kept));
+                let mut again = kept.remove(index).expect("found");
+                again.turn = turn;
+                again.request.count = again.request.count.saturating_add(1);
+                again.request.at_ms = request.at_ms;
+                again.request.process = request.process;
+                kept.push_back(again);
                 return None;
             }
         }
-        if list.len() == RECENT_REQUESTS {
-            list.pop_front();
+        if kept.len() == RECENT_REQUESTS {
+            kept.pop_front();
         }
-        list.push_back((turn, request.clone()));
+        kept.push_back(Kept {
+            turn,
+            request: request.clone(),
+            run,
+            session,
+        });
         Some(request)
     }
 }
 
 fn same_refusal(a: &AgentRequest, b: &AgentRequest) -> bool {
+    // A script asks for sessions through the headless binary, a new process
+    // for each call: the program is enough there, if the system names it.
+    let any_process = a.kind == AgentRequestKind::Session && a.program.is_some();
     a.kind == b.kind
         && a.scope == b.scope
         && a.name == b.name
         && a.program == b.program
-        && a.process == b.process
+        && (any_process || a.process == b.process)
         && a.job == b.job
         && a.outside == b.outside
         && a.refused == b.refused
@@ -610,7 +695,9 @@ impl AgentAccess {
 
     /// Calls `listener` with each request from now on that is kept as a
     /// new entry: every answered one, and the first of a run of refusals
-    /// the same (one at a time; it must not call back into the agent).
+    /// the same; and with the entry of a session a script was let into as it
+    /// is first read and first typed into (one at a time; it must not call
+    /// back into the agent).
     pub fn on_request(&self, listener: impl Fn(&AgentRequest) + Send + Sync + 'static) {
         *self.listener.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(listener));
     }
@@ -729,15 +816,21 @@ impl AgentAccess {
 
     /// The requests asked lately, newest first: up to [`RECENT_REQUESTS`]
     /// that handed something out, and as many (folded) that handed nothing
-    /// out (refused, or nothing there).
+    /// out (refused, or nothing there); and as many sessions scripts were
+    /// let into, and (folded) refusals of a job's own script about sessions.
     pub fn recent(&self) -> Vec<AgentRequest> {
         let state = self.lock();
-        let mut all: Vec<&(u64, AgentRequest)> =
-            state.given.iter().chain(state.nothing.iter()).collect();
-        all.sort_by_key(|(turn, _)| std::cmp::Reverse(*turn));
-        all.into_iter()
-            .map(|(_, request)| request.clone())
-            .collect()
+        let mut all: Vec<&Kept> = [
+            &state.given,
+            &state.nothing,
+            &state.let_in,
+            &state.own_refused,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        all.sort_by_key(|kept| std::cmp::Reverse(kept.turn));
+        all.into_iter().map(|kept| kept.request.clone()).collect()
     }
 
     /// A token for the job `job` (its script's name, for the user) in the
@@ -772,6 +865,7 @@ impl AgentAccess {
                 held: Held::NotStarted,
                 lookups: None,
                 tunnels: None,
+                sessions: HashMap::new(),
             },
         );
         drop(state);
@@ -864,6 +958,85 @@ impl AgentAccess {
                 Err(message)
             }
         }
+    }
+
+    /// The script run `asker` belongs to ([`Self::script_run`]), for one
+    /// request about the app's open sessions, which is kept and reported
+    /// through what this returns (#484). One that is turned away here is
+    /// kept at once, `named` giving the hosts of the sessions it was about,
+    /// from the root of the job's workspace if that is known.
+    pub(crate) fn script_sessions<'a>(
+        &'a self,
+        asker: &'a Asker,
+        token: Option<&AgentToken>,
+        named: impl FnOnce(Option<&Path>) -> Vec<String>,
+    ) -> Result<SessionsAsked<'a>, String> {
+        let message = match self.script_run(asker, token) {
+            Ok(run) => {
+                return Ok(SessionsAsked {
+                    access: self,
+                    asker,
+                    run,
+                })
+            }
+            Err(message) => message,
+        };
+        let (run, scope, root, job, outside, own, why) = {
+            let state = self.lock();
+            let own = state.grants.values().find(|grant| grant.has(asker));
+            let shown = token.and_then(|token| state.grants.get(token));
+            let of = shown.or(own);
+            let scope = of.map_or("", |grant| &grant.scope).to_string();
+            let why = match decide(
+                &state,
+                asker,
+                token,
+                None,
+                AgentRequestKind::Session,
+                &scope,
+                "",
+            ) {
+                // The job's own process, without its token.
+                (.., Decision::Allow | Decision::Ask) => message.clone(),
+                (.., Decision::Refuse(_)) if of.is_none() && token.is_none() => {
+                    if descends_from_job(&state, asker) {
+                        "a process a job started outside its job".into()
+                    } else {
+                        "it showed no job's token".into()
+                    }
+                }
+                (.., Decision::Refuse(why)) => why,
+            };
+            // Outside the job whose token it shows, be it in another's.
+            let another = shown.is_some_and(|shown| own.is_none_or(|own| own.id != shown.id));
+            (
+                of.map(|grant| grant.id),
+                scope,
+                of.and_then(|grant| grant.root.clone()),
+                of.map(|grant| grant.job.clone()),
+                own.is_none() || another,
+                own.is_some() && !another,
+                why,
+            )
+        };
+        let request = AgentRequest {
+            at_ms: now_ms(),
+            kind: AgentRequestKind::Session,
+            scope,
+            name: named_hosts(&named(root.as_deref())),
+            program: asker.program.clone(),
+            process: asker.process,
+            job,
+            outside,
+            refused: Some(why),
+            found: false,
+            count: 1,
+            uses: Vec::new(),
+        };
+        let list = if own { List::OwnRefused } else { List::Nothing };
+        let new = self.lock().keep(list, request, run, None);
+        self.tell(new);
+        Err(message)
     }
 
     /// Whether `asker`, showing `token` and `approval`, may have the
@@ -1055,17 +1228,25 @@ impl AgentAccess {
             refused,
             found,
             count: 1,
+            uses: Vec::new(),
         };
-        let new = self.lock().keep(request);
-        if let Some(new) = new {
-            if let Some(listener) = self
-                .listener
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-            {
-                listener(&new);
-            }
+        let list = if found { List::Given } else { List::Nothing };
+        let new = self.lock().keep(list, request, None, None);
+        self.tell(new);
+    }
+
+    /// Tells the listener of `request`, if there is one to tell.
+    fn tell(&self, request: Option<AgentRequest>) {
+        let Some(request) = request else {
+            return;
+        };
+        if let Some(listener) = self
+            .listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            listener(&request);
         }
     }
 
@@ -1144,10 +1325,129 @@ impl Drop for TunnelsAsked<'_> {
     }
 }
 
+/// A running script's request about the app's open sessions (#484): what of
+/// it is kept in the list of what was asked ([`AgentAccess::recent`]).
+pub(crate) struct SessionsAsked<'a> {
+    access: &'a AgentAccess,
+    asker: &'a Asker,
+    run: ScriptRun,
+}
+
+impl SessionsAsked<'_> {
+    pub(crate) fn run(&self) -> &ScriptRun {
+        &self.run
+    }
+
+    /// The user let the run into the session `granted`: one entry, if it was
+    /// not in it before. Called before the run can use the session, so that
+    /// no use of it comes first and is lost.
+    pub(crate) fn let_in(&self, granted: &GrantedSession) {
+        let session = SessionId(granted.session);
+        let name = granted.host.as_ref().unwrap_or(&granted.name);
+        let new = {
+            let mut state = self.access.lock();
+            match state.grant_of(self.run.id()) {
+                Some(grant) if grant.sessions.contains_key(&session) => None,
+                grant => {
+                    if let Some(grant) = grant {
+                        let known = (name.clone(), BTreeSet::new());
+                        grant.sessions.insert(session, known);
+                    }
+                    let request = self.request(name.clone(), None);
+                    state.keep(List::LetIn, request, Some(self.run.id()), Some(session))
+                }
+            }
+        };
+        self.access.tell(new);
+    }
+
+    /// The run does `what` in `session`: noted on the session's entry the
+    /// first time only.
+    pub(crate) fn uses(&self, session: SessionId, what: AgentSessionUse) {
+        let run = Some(self.run.id());
+        let changed = {
+            let mut state = self.access.lock();
+            let known = match state.grant_of(self.run.id()) {
+                Some(grant) => {
+                    let Some((name, uses)) = grant.sessions.get_mut(&session) else {
+                        return;
+                    };
+                    if !uses.insert(what) {
+                        return;
+                    }
+                    Some((name.clone(), uses.iter().copied().collect()))
+                }
+                // The run ended meanwhile: its entry still says so.
+                None => None,
+            };
+            let kept = state
+                .let_in
+                .iter_mut()
+                .find(|kept| kept.run == run && kept.session == Some(session));
+            match (kept, known) {
+                (Some(kept), _) if kept.request.uses.contains(&what) => None,
+                (Some(kept), _) => {
+                    kept.request.uses.push(what);
+                    kept.request.uses.sort_unstable();
+                    Some(kept.request.clone())
+                }
+                // Many other sessions came after it.
+                (None, Some((name, uses))) => {
+                    let mut request = self.request(name, None);
+                    request.uses = uses;
+                    state.keep(List::LetIn, request, run, Some(session))
+                }
+                (None, None) => None,
+            }
+        };
+        self.access.tell(changed);
+    }
+
+    /// The run was refused what it asked about `session`, or about the
+    /// sessions of `hosts`: `why`, which never holds what it asked with.
+    /// Nothing is kept once the run has ended (its own end is no refusal).
+    pub(crate) fn refused(&self, session: Option<SessionId>, hosts: &[String], why: String) {
+        let run = self.run.id();
+        let new = {
+            let mut state = self.access.lock();
+            let Some(grant) = state.grant_of(run) else {
+                return;
+            };
+            let known = session.and_then(|session| grant.sessions.get(&session));
+            let name = known.map_or_else(|| named_hosts(hosts), |(name, _)| name.clone());
+            let request = self.request(name, Some(why));
+            state.keep(List::OwnRefused, request, Some(run), None)
+        };
+        self.access.tell(new);
+    }
+
+    fn request(&self, name: String, refused: Option<String>) -> AgentRequest {
+        AgentRequest {
+            at_ms: now_ms(),
+            kind: AgentRequestKind::Session,
+            scope: self.run.scope().to_string(),
+            name,
+            program: self.asker.program.clone(),
+            process: self.asker.process,
+            job: Some(self.run.job().to_string()),
+            outside: false,
+            found: refused.is_none(),
+            refused,
+            count: 1,
+            uses: Vec::new(),
+        }
+    }
+}
+
 /// `hosts` for the user, the first few of many.
 fn named(hosts: &[HostId]) -> String {
+    let hosts: Vec<&str> = hosts.iter().map(HostId::as_str).collect();
+    named_hosts(&hosts)
+}
+
+fn named_hosts<T: AsRef<str>>(hosts: &[T]) -> String {
     const NAMED: usize = 3;
-    let names: Vec<&str> = hosts.iter().take(NAMED).map(HostId::as_str).collect();
+    let names: Vec<&str> = hosts.iter().take(NAMED).map(AsRef::as_ref).collect();
     let more = hosts.len().saturating_sub(NAMED);
     match more {
         0 => names.join(", "),
