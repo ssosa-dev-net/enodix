@@ -58,6 +58,7 @@ async function lock() {
 
 const transferOnly: BrowserEvent = {
   kind: "transferOnly",
+  kept: false,
   reason: "no SFTP",
   hint: null,
   folder: null,
@@ -74,7 +75,7 @@ test("a lock offers Unlock, and the tab connects again once unlocked", async () 
   expect(target.querySelector("[data-files-vault-locked]")).toBeNull();
 
   await lock();
-  await send({ kind: "lost", reason: LOCKED });
+  await send({ kind: "lost", reason: LOCKED, kept: false });
   target
     .querySelector<HTMLButtonElement>("[data-files-action=unlock]")!
     .click();
@@ -118,7 +119,7 @@ test("a lock drops the login typed in the tab: it is asked again", async () => {
   await send(transferOnly);
 
   await lock();
-  await send({ kind: "lost", reason: LOCKED });
+  await send({ kind: "lost", reason: LOCKED, kept: false });
   target
     .querySelector<HTMLButtonElement>("[data-files-action=reconnect]")!
     .click();

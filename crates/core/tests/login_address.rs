@@ -15,17 +15,17 @@ use std::fs;
 use std::path::Path;
 
 use enodix_core::credentials::{
-    AuthDraft, CredentialProfile, CredentialStore, FolderAccess, HostLogin, LoginPlace,
-    LoginPlaces, MemoryStore, ProfileAuth, ProfileDraft, ProfileError, Profiles, SecretError,
-    Secrets,
+    AddressChanges, AuthDraft, CredentialProfile, CredentialStore, FolderAccess, HostLogin,
+    LoginPlace, LoginPlaces, MemoryStore, ProfileAuth, ProfileDraft, ProfileError, Profiles,
+    SecretError, Secrets,
 };
 use enodix_core::files::{FileConnection, OpeningEvent};
 use enodix_core::job::{self, JobStep, JobTarget, SkipReason};
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{
-    CloseReason, HostKeyDecision, HostSession, HostWay, OpenError, OpenOptions, ReconnectRefused,
-    Reconnection, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAuth,
-    TerminalSize, TypedLogin,
+    CloseReason, HostKeyDecision, HostOrigin, HostSession, HostWay, OpenError, OpenOptions,
+    ReconnectRefused, Reconnection, SessionEvents, SessionId, SessionManager, SessionState,
+    SessionTarget, SshAuth, TerminalSize, TypedLogin,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use support::{
@@ -808,6 +808,38 @@ fn a_reconnect_by_hand_asks_before_a_typed_password_goes_to_a_new_address() {
 }
 
 #[test]
+fn a_typed_password_asks_about_a_new_address_after_a_rename_too() {
+    let mut lab = Lab::new(&[("r1.yaml", host(2201, ""))]);
+    let typed = HostWay::Ssh {
+        typed: Some(TypedLogin {
+            username: USERNAME.into(),
+            password: PASSWORD.into(),
+        }),
+    };
+    let session = lab
+        .profiles()
+        .host_session(&host_id("r1.yaml"), typed)
+        .unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let manager = support::manager();
+    let (id, _events) = manager.open_host(session, SIZE, OpenOptions::default());
+
+    let moved = lab
+        .workspace
+        .rename_host(&host_id("r1.yaml"), "core1")
+        .unwrap();
+    assert_eq!(manager.move_hosts(lab.workspace.root(), &moved.hosts), 1);
+    lab.rewrite("core1.yaml", &host(2202, ""));
+
+    let origin = manager.origin(id).unwrap().unwrap();
+    assert!(matches!(
+        Reconnection::work_out(&origin, Some(&lab.profiles())),
+        Err(ReconnectRefused::AddressToConfirm(_))
+    ));
+}
+
+#[test]
 fn a_host_only_scripts_reach_is_guarded_too() {
     let mut lab = Lab::new(&[("r1.yaml", host(2201, "credential_profile: lab\n"))]);
     lab.password_profile("lab");
@@ -935,6 +967,8 @@ fn a_yes_goes_through_when_a_key_jump_host_moved_too() {
     lab.profiles()
         .accept_address(&router, &shown.changes)
         .unwrap();
+    // The key's is still said, on its host-key card.
+    assert_eq!(waiting(&lab, &router), ["bastion"]);
     let target = lab.profiles().profile_target(&router).unwrap();
     assert_eq!(target.port, 2204);
     assert_eq!(target.jump_hosts[0].port, 2203);
@@ -986,6 +1020,117 @@ fn a_typed_reconnect_asks_once_for_the_host_and_a_moved_password_jump_host() {
     };
     assert_eq!(target.port, 2204);
     assert_eq!(target.jump_hosts[0].port, 2203);
+}
+
+/// A lab whose router (with the password profile `lab`) is behind the jump
+/// host bastion (password profile `hop`), both logged in to at 2202 and
+/// 2201, and what a typed login to the router was opened with.
+fn typed_beside_a_profile() -> (Lab, HostId, HostOrigin) {
+    let lab = Lab::new(&[
+        ("bastion.yaml", host(2201, "credential_profile: hop\n")),
+        ("router.yaml", host(2202, BEHIND)),
+    ]);
+    lab.password_profile("hop");
+    lab.password_profile("lab");
+    let router = host_id("router.yaml");
+    lab.profiles().profile_target(&router).unwrap();
+    let typed = HostWay::Ssh {
+        typed: Some(TypedLogin {
+            username: USERNAME.into(),
+            password: PASSWORD.into(),
+        }),
+    };
+    let origin = lab.profiles().host_session(&router, typed).unwrap().origin;
+    (lab, router, origin)
+}
+
+const BEHIND: &str = "credential_profile: lab\njump_host: bastion.yaml\n";
+
+/// What reconnecting with a typed login asks to be confirmed.
+fn to_confirm(lab: &Lab, origin: &HostOrigin) -> AddressChanges {
+    match Reconnection::work_out(origin, Some(&lab.profiles())) {
+        Err(ReconnectRefused::AddressToConfirm(changes)) => changes,
+        other => panic!("expected the addresses to be confirmed, got {other:?}"),
+    }
+}
+
+/// The names of the logins on the way to `id` whose place is not kept.
+fn waiting(lab: &Lab, id: &HostId) -> Vec<String> {
+    let changes = lab.profiles().address_changes(id).unwrap();
+    changes.into_iter().map(|change| change.name).collect()
+}
+
+/// The card of a typed login names no profile: a yes to it goes through on
+/// a host that has one too, and is no yes for that one.
+#[test]
+fn a_yes_for_a_typed_login_goes_through_beside_a_profile_and_not_for_it() {
+    let (mut lab, router, origin) = typed_beside_a_profile();
+    lab.rewrite("bastion.yaml", &host(2203, "credential_profile: hop\n"));
+    lab.rewrite("router.yaml", &host(2204, BEHIND));
+    let shown = to_confirm(&lab, &origin);
+    let profiles: Vec<&str> = shown.changes.iter().map(|c| c.profile.as_str()).collect();
+    assert_eq!(profiles, ["", "hop"]);
+
+    lab.profiles()
+        .accept_address(&shown.host, &shown.changes)
+        .unwrap();
+    let Ok(Reconnection::Again(session)) =
+        Reconnection::work_out_confirmed(&origin, Some(&lab.profiles()), &shown.changes)
+    else {
+        panic!("the yes was given");
+    };
+    assert_eq!(typed_port(&session), (2204, true));
+    // The jump host's was shown and is kept; the profile's own was not.
+    assert_eq!(waiting(&lab, &router), ["router"]);
+    said(lab.profiles().profile_target(&router).unwrap_err());
+}
+
+/// The jump host moved again between the card and the yes: refused, and
+/// neither place is kept.
+#[test]
+fn a_yes_for_a_typed_login_keeps_no_jump_host_that_was_not_shown() {
+    let (mut lab, router, origin) = typed_beside_a_profile();
+    lab.rewrite("router.yaml", &host(2204, BEHIND));
+    let only_the_host = to_confirm(&lab, &origin);
+    lab.rewrite("bastion.yaml", &host(2203, "credential_profile: hop\n"));
+    let both = to_confirm(&lab, &origin);
+    lab.rewrite("bastion.yaml", &host(2205, "credential_profile: hop\n"));
+    for shown in [only_the_host, both] {
+        let refused = lab
+            .profiles()
+            .accept_address(&router, &shown.changes)
+            .unwrap_err();
+        assert!(said(refused).contains("the jump host bastion"));
+    }
+    assert_eq!(waiting(&lab, &router), ["router", "bastion"]);
+}
+
+/// The host is where the login was typed, but its profile never logged in
+/// there: only the jump host is asked about, and the yes goes through.
+#[test]
+fn a_yes_for_a_jump_host_alone_goes_through_while_the_hosts_profile_waits() {
+    let (mut lab, router, _) = typed_beside_a_profile();
+    lab.rewrite("router.yaml", &host(2204, BEHIND));
+    let typed = HostWay::Ssh {
+        typed: Some(TypedLogin {
+            username: USERNAME.into(),
+            password: PASSWORD.into(),
+        }),
+    };
+    let origin = lab.profiles().host_session(&router, typed).unwrap().origin;
+    lab.rewrite("bastion.yaml", &host(2203, "credential_profile: hop\n"));
+    let shown = to_confirm(&lab, &origin);
+    assert_eq!(shown.changes.len(), 1);
+    assert_eq!(shown.changes[0].name, "bastion");
+
+    lab.profiles()
+        .accept_address(&router, &shown.changes)
+        .unwrap();
+    assert!(matches!(
+        Reconnection::work_out(&origin, Some(&lab.profiles())),
+        Ok(Reconnection::Again(_))
+    ));
+    assert_eq!(waiting(&lab, &router), ["router"]);
 }
 
 /// #343, case 1: another profile on the same host at the same address is

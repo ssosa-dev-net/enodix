@@ -92,6 +92,7 @@ async function connect() {
   await settle();
   events[0]!.onmessage({
     kind: "connected",
+    kept: false,
     notice: null,
     listing: {
       folder: "/flash",
@@ -252,7 +253,7 @@ test("the pane cannot transfer once the connection is lost", async () => {
   await connect();
   await click("[data-files-action=local-pane]");
   await tick("[data-local-select='a.cfg']");
-  events[0]!.onmessage({ kind: "lost", reason: "gone" });
+  events[0]!.onmessage({ kind: "lost", reason: "gone", kept: false });
   await settle();
   flushSync();
   expect(

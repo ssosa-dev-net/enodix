@@ -201,6 +201,7 @@ async function closePreferences(evaluate) {
  * host's header that holds each action, by the action's own marker. */
 const HOST_MENU_OF = {
   "data-open-files": "open",
+  "data-open-forwards": "open",
   "data-open-logs": "open",
   "data-open-config-history": "open",
   "data-host-run-snippet": "run",
@@ -12326,16 +12327,19 @@ async function filesTab({
     );
   };
   // Types the login over the tab with the keyboard: the username field
-  // has the focus, Tab goes to the password, Enter sends.
-  const typeLogin = async (host) => {
+  // has the focus, Tab goes to the password, Enter sends. Asked again, the
+  // form has the username, and the focus is on the password.
+  const typeLogin = async (host, { again = false } = {}) => {
     const form = `${tabOf(host)} [data-login-prompt]`;
-    await until("the login asked over the tab", async () =>
-      evaluate(
-        `document.activeElement === document.querySelector(${json(`${form} input[name=answer-0]`)})`,
-      ),
-    );
-    await type(USERNAME);
-    await press("Tab", "Tab", 9);
+    if (!again) {
+      await until("the login asked over the tab", async () =>
+        evaluate(
+          `document.activeElement === document.querySelector(${json(`${form} input[name=answer-0]`)})`,
+        ),
+      );
+      await type(USERNAME);
+      await press("Tab", "Tab", 9);
+    }
     await until("the password field focused", () =>
       evaluate(
         `document.activeElement === document.querySelector(${json(`${form} input[name=answer-1]`)})`,
@@ -12443,7 +12447,7 @@ async function filesTab({
     );
     await screenshot("files-not-connected");
     await clickOn(`${tabOf(typed)} [data-files-action=reconnect]`);
-    await typeLogin(typed);
+    await typeLogin(typed, { again: true });
     // Trust and remember has the focus: Enter takes it.
     await until("the key asked again, focused", () =>
       evaluate(
@@ -12731,6 +12735,79 @@ async function filesTab({
       fail("closing the Files tabs touched the terminal");
     step(
       "closing a Files tab closes its connection (the server sees it go); the terminal is unaffected",
+    );
+
+    // A login typed in the tab (#453) connects again without being typed,
+    // but goes to a changed address only once the terminal's card is
+    // answered; Stop leaves the tab as it was. Nothing answers at 127.0.0.2,
+    // so the login is still there for the way back.
+    const moveTyped = async (address) => {
+      writeFileSync(typedFile, `address: ${address}\nport: ${SSH_PORT}\n`);
+      await until(`the move to ${address} seen`, () =>
+        evaluate(
+          `document.querySelector(${json(row(typed))})?.title.includes(${json(address)}) ?? false`,
+        ),
+      );
+    };
+    const typedCheck = `${tabOf(typed)} [data-address-check]`;
+    const reconnectAsked = async () => {
+      await clickOn(`${tabOf(typed)} [data-files-action=reconnect]`);
+      await until("the address question over the Files tab", () =>
+        exists(typedCheck),
+      );
+    };
+    await contextMenu(typed);
+    await until("Files in the context menu", () =>
+      exists("[role=menu] [data-menu=files]"),
+    );
+    await clickOn("[role=menu] [data-menu=files]");
+    await typeLogin(typed);
+    await listed(typed, "/");
+    const typedTab = await evaluate(
+      `document.querySelector(${json(tabOf(typed))}).closest(".slot").dataset.tab`,
+    );
+    await terminal("cut sftp", "cut 1 sftp connections");
+    await until(
+      "the typed login's lost connection said",
+      async () => (await filesState(typed)) === "lost",
+    );
+    await clickOn(`[data-tab-bar] [data-tab="${typedTab}"]`);
+    await until("files-typed's tab shown", () =>
+      exists(`.slot[data-tab="${typedTab}"]:not([hidden])`),
+    );
+    await moveTyped("127.0.0.2");
+    await reconnectAsked();
+    const typedAsked = await evaluate(
+      `document.querySelector(${json(typedCheck)}).textContent`,
+    );
+    if (
+      !typedAsked.includes(
+        `files-typed was 127.0.0.1 port ${SSH_PORT} and is now 127.0.0.2 port ${SSH_PORT}`,
+      ) ||
+      !typedAsked.includes("The password you typed")
+    )
+      fail(`the Files tab's address question says: ${typedAsked}`);
+    await screenshot("files-address-changed");
+    await clickOn(`${typedCheck} [data-address-check=stop]`);
+    await until(
+      "the Files tab's question gone",
+      async () => !(await exists(typedCheck)),
+    );
+    if ((await filesState(typed)) !== "lost" || !(await names(typed)).length)
+      fail("Stop did not leave the Files tab as it was");
+    await reconnectAsked();
+    await clickOn(`${typedCheck} [data-address-check=go]`);
+    await until(
+      "the try at 127.0.0.2 ended",
+      async () => (await filesState(typed)) === "failed",
+    );
+    await moveTyped("127.0.0.1");
+    await reconnectAsked();
+    await clickOn(`${typedCheck} [data-address-check=go]`);
+    await listed(typed, "/");
+    await closeFilesTab(typed);
+    step(
+      "a login typed in the Files tab connects again unasked, and to a changed address only after the question (Stop leaves the tab as it was)",
     );
 
     // From a session window (#167): the Files tab opens in that window,
@@ -20181,6 +20258,121 @@ async function screensOf080({
     );
   };
 
+  // ---- The same host's forwards without a terminal (#126), from its
+  // context menu: a tab of their own that asks what the terminal asked
+  // (nothing was remembered), opens no session, carries both, stops and
+  // starts one, and closes every port with the tab. Then the palette's
+  // action, which brings the open tab forward, and a host with none.
+  const forwardsWithoutTerminal = async ({ forwarding, targetPort }) => {
+    const id = "Lab/fwd-r1.yaml";
+    const tab = `.slot.view [data-view=forwards][data-host="${id}"]`;
+    const inTab = (selector) => `${tab} ${selector}`;
+    const card = (name) => inTab(`[data-remote-question=${name}]`);
+    const refused = (port) =>
+      readFromPort(port).then(
+        () => false,
+        (error) => error.code === "ECONNREFUSED",
+      );
+    const fromMenu = async (row) => {
+      await mouseClick(evaluate, row, { button: "right" });
+      await until("Port forwards in the context menu", () =>
+        exists("[role=menu] [data-menu=port-forwards]"),
+      );
+      await mouseClick(evaluate, "[role=menu] [data-menu=port-forwards]");
+    };
+    const rowText = (name) => text(inTab(`[data-forward-row=${name}]`));
+
+    await fromMenu(forwarding.row);
+    for (const name of ["web", "proxy"]) {
+      await until(`the question about ${name} over the tab`, () =>
+        exists(`${card(name)} [data-decision=openThisSession]:not(:disabled)`),
+      );
+      if (name === "web") {
+        if (!(await refused(FORWARD_PORT)))
+          fail("the tab's forward listened before it was approved");
+        await screenshot("forwards-tab-question");
+      }
+      await mouseClick(
+        evaluate,
+        `${card(name)} [data-decision=openThisSession]`,
+      );
+    }
+    await until("both forwards open in the tab", () =>
+      exists(
+        `${tab}[data-forwards-state=connected]:has([data-forward-row=web][data-forward-state=listening]):has([data-forward-row=proxy][data-forward-state=listening])`,
+      ),
+    );
+    if (await exists("[data-forwards-marker]"))
+      fail("forwards without a terminal opened a session");
+    const proxyPort = Number(
+      /SOCKS5 proxy on 127\.0\.0\.1:(\d+)/.exec(await rowText("proxy"))?.[1] ??
+        0,
+    );
+    if (!proxyPort) fail(`the tab lists ${await rowText("proxy")}`);
+    if ((await readFromPort(FORWARD_PORT)) !== "forward-target-ok\n")
+      fail("the tab's local forward did not reach its target");
+    if (
+      (await readThroughSocks(proxyPort, targetPort)) !== "forward-target-ok\n"
+    )
+      fail("the tab's SOCKS proxy did not reach its target");
+    await screenshot("forwards-tab");
+    step(
+      "a host's forwards opened in a tab without a terminal, after the terminal's questions, and both carried data",
+    );
+
+    await mouseClick(evaluate, inTab("[data-forward-stop=web]"));
+    await until("Start offered for the stopped forward", () =>
+      exists(inTab("[data-forward-start=web]")),
+    );
+    await until("the stopped forward's port closed", () =>
+      refused(FORWARD_PORT),
+    );
+    await mouseClick(evaluate, inTab("[data-forward-start=web]"));
+    await until("the forward open again", () =>
+      exists(inTab("[data-forward-stop=web]")),
+    );
+    if ((await readFromPort(FORWARD_PORT)) !== "forward-target-ok\n")
+      fail("the forward started again did not reach its target");
+
+    // The palette names the selected host, and shows the tab it has.
+    await mouseClick(evaluate, forwarding.row);
+    await pressKey(evaluate, "k", "KeyK", 2);
+    await until("the palette", () => exists("input[name=palette-query]"));
+    await paletteChoose(
+      evaluate,
+      "port forwards",
+      '[data-palette-command="port-forwards"]',
+    );
+    await until(
+      "the palette closed",
+      async () => !(await exists("input[name=palette-query]")),
+    );
+    const tabs = await evaluate(
+      `document.querySelectorAll(${JSON.stringify(tab)}).length`,
+    );
+    if (tabs !== 1) fail(`the host has ${tabs} Port forwards tabs`);
+
+    await closeTabOf(evaluate, tab);
+    for (const port of [FORWARD_PORT, proxyPort])
+      await until(`port ${port} closed with the tab`, () => refused(port));
+    step(
+      "one forward stopped and started again; the palette showed the same tab; closing it closed both ports",
+    );
+
+    const none = await labHost("fwd-none");
+    await fromMenu(none.row);
+    const noneTab =
+      '.slot.view [data-view=forwards][data-host="Lab/fwd-none.yaml"]';
+    await until("the host with no forwards said so", () =>
+      exists(
+        `${noneTab}[data-forwards-state=none] [data-forwards-action=edit-host]`,
+      ),
+    );
+    await closeTabOf(evaluate, noneTab);
+    await removeHost(none);
+    step("a host with no forwards says so and offers its editor");
+  };
+
   // ---- Local shell (#22), from quick connect's third mode.
   await until("the connect view", () => exists(".slot.connect"));
   await mouseClick(evaluate, ".slot.connect [data-quick-mode=local]");
@@ -20469,6 +20661,7 @@ async function screensOf080({
       ),
     );
     step("Stop closed one forward; closing the session closed the other");
+    await forwardsWithoutTerminal({ forwarding, targetPort });
     await removeHost(forwarding);
   } finally {
     target.close();

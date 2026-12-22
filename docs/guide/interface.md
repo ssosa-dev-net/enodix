@@ -133,8 +133,8 @@ it, and the terminals in tabs and split panes.
   their own tabs.
 - **View tabs**: job (pre-flight, running, result), past run, config
   history (one per host), Preferences, CSV import, Nornir import, SSH config import, SecureCRT import, MobaXterm import, PuTTY import, platform
-  definitions, highlight rules, fill-in review, Python setup and Files
-  (one per host). They have an icon and no connection dot, move, split
+  definitions, highlight rules, fill-in review, Python setup, Files
+  (one per host) and Port forwards (one per host). They have an icon and no connection dot, move, split
   and close like session tabs, and never join multi-send. Several job
   tabs can wait at pre-flight at once: each one's Start runs the hosts
   its own pre-flight lists, after its own production question. A
@@ -224,6 +224,14 @@ it, and the terminals in tabs and split panes.
   shows and sets its mode; Keep file times (header, on) gives SFTP transfers their
   source's modification time. [Files on a device](files.md) covers all of it: what
   each platform needs, transfers and the limits.
+- **Port forwards tab**: an SSH host's port forwards on a connection of
+  their own, with no terminal, titled "Forwards" and the host's name. Open it
+  from the host's details sheet (**Open**), the tree's context menu, or the
+  palette, which names the selected host. It lists each forward with its
+  state and **Stop** or **Start**, says why a connection was lost and offers
+  **Connect again**; closing it closes the connection and every port. It
+  opens in the main window only. See
+  [Port forwards without a terminal](sessions.md#port-forwards-without-a-terminal).
 - **Real windows**: a job run and a host's config history can open in a
   window of their own ("Open in window") and dock back. Closing the main
   window closes them; closing a run's window leaves its job running.
@@ -354,7 +362,8 @@ it, and the terminals in tabs and split panes.
   paste confirmation, a snippet's variables, a snippet's steps, closing a
   live tab, joining multi-send) cover only that terminal's pane; the other panes stay usable.
   So do a Files tab's (its login, host key, names, production, upload
-  and download questions, and closing it while transfers run).
+  and download questions, and closing it while transfers run) and a Port
+  forwards tab's (its forwards, login and host key).
   Those about the whole app stay window-modal: delete, rename, new host or
   folder, switching workspace (and keeping or closing its sessions),
   making a folder of other things a workspace, the
