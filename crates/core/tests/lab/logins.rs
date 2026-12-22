@@ -388,6 +388,7 @@ async fn login(
         login_banner: false,
         forwards: Vec::new(),
         encoding: Default::default(),
+        break_sequence: None,
         forward_agent_without_asking: false,
         own_forwards: false,
     };

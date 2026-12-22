@@ -9,12 +9,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tauri::async_runtime::block_on;
 use tempfile::TempDir;
 
 use super::app::{TestApp, COLS, ROWS};
+use super::support::raw::RawDevice;
 use super::support::serial::VirtualSerialPorts;
 use super::support::telnet::{TestTelnetServer, PASSWORD_PROMPT, TELNET_PROMPT, USERNAME_PROMPT};
 use super::support::{closed_port, TestSshServer, PASSWORD, PROMPT, USERNAME};
@@ -84,6 +86,111 @@ fn an_ssh_host_opens_asks_for_its_key_and_logs_in_with_its_profile() {
     session.type_text("size\r");
     session.output_showing(&format!("{COLS}x{ROWS}"));
     app.workspace_answers();
+    session.close();
+}
+
+/// Send break over SSH (#136): the first call answers the question and
+/// sends nothing, one with the yes to the text shown types it, and from
+/// then on the call alone does.
+#[test]
+fn a_break_over_ssh_asks_about_the_host_s_sequence_and_then_types_it() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&[(
+        "r1.yaml",
+        format!(
+            "address: 127.0.0.1\nport: {}\ncredential_profile: lab\nbreak_sequence: '~B'\n",
+            server.port()
+        ),
+    )]);
+    let app = TestApp::start();
+    open(&app, &root);
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    let mut session = app.open_session(json!({ "kind": "host", "id": host("r1.yaml") }));
+    assert_eq!(session.opened["record"]["breakSequence"], "~B");
+    let question = session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "question": question["id"], "decision": "trustOnce" }),
+    );
+    session.connected();
+    session.output_showing(&String::from_utf8_lossy(PROMPT));
+
+    let ask = json!({ "id": session.id, "approval": null });
+    let question = app.call("session_break", ask.clone());
+    assert_eq!(question["shown"], "~B", "{question}");
+    let other = json!({ "digest": "0".repeat(64), "always": true });
+    assert!(app
+        .invoke(
+            "session_break",
+            json!({ "id": session.id, "approval": other })
+        )
+        .is_err());
+    session.type_text("one\r");
+    let shown = session.output_showing("one");
+    assert!(!shown.contains("~B"), "{shown}");
+
+    let yes = json!({ "digest": question["digest"], "always": false });
+    let sent = app.call(
+        "session_break",
+        json!({ "id": session.id, "approval": yes }),
+    );
+    assert_eq!(sent, Value::Null);
+    assert_eq!(app.call("session_break", ask), Value::Null);
+    session.type_text("two\r");
+    session.output_showing("~B~Btwo");
+    session.close();
+}
+
+/// A reconnect takes the break sequence the host sets now (#136): the
+/// window is told, so that its menu offers Send break, or no longer does.
+#[test]
+fn a_reconnect_tells_the_window_the_break_sequence_the_host_sets_now() {
+    let device = block_on(RawDevice::sending(vec![(Duration::ZERO, b"> ".to_vec())]));
+    let written = |more: &str| {
+        let port = device.telnet_target().port;
+        format!("address: 127.0.0.1\nport: {port}\nprotocol: raw\n{more}")
+    };
+    let (_temp, root) = workspace(&[("con1.yaml", written(""))]);
+    let app = TestApp::start();
+    open(&app, &root);
+    let mut session = app.open_session(json!({ "kind": "raw", "id": host("con1.yaml") }));
+    session.connected();
+    let ask = json!({ "id": session.id, "approval": null });
+    assert_eq!(session.opened["record"]["breakSequence"], Value::Null);
+    assert!(app.invoke("session_break", ask.clone()).is_err());
+
+    for (settings, shown) in [
+        ("break_sequence: '~B'\n", json!("~B")),
+        ("break_sequence: \"\\r~C\"\n", json!("\\r~C")),
+        ("", Value::Null),
+    ] {
+        session.close();
+        session.closed();
+        fs::write(root.join("con1.yaml"), written(settings)).unwrap();
+        open(&app, &root);
+        let reconnected = session.reconnect().expect("the host reconnects");
+        app.workspace_answers();
+        session.connected();
+        assert_eq!(reconnected["record"]["breakSequence"], shown);
+        assert_eq!(reconnected["record"]["host"], "con1.yaml");
+        // Another window that shows the session reads it from the app.
+        let kept = app.call("session_record", json!({ "id": session.id }));
+        assert_eq!(kept["breakSequence"], shown);
+        match app.invoke("session_break", ask.clone()) {
+            Ok(question) => assert_eq!(question["shown"], shown),
+            Err(refused) => assert_eq!(shown, Value::Null, "{refused}"),
+        }
+    }
     session.close();
 }
 

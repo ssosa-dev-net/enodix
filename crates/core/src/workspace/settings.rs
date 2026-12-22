@@ -35,6 +35,7 @@ pub(super) const KEEPALIVE: &str = "keepalive";
 pub(super) const KEEPALIVE_MAX: &str = "keepalive_max";
 pub(super) const ANTI_IDLE: &str = "anti_idle";
 pub(super) const ANTI_IDLE_SEND: &str = "anti_idle_send";
+pub(super) const BREAK_SEQUENCE: &str = "break_sequence";
 pub(super) const LOGGING: &str = "logging";
 pub(super) const VERIFY_UPLOADS: &str = "verify_uploads";
 pub(super) const AUTO_RECONNECT: &str = "auto_reconnect";
@@ -96,6 +97,8 @@ pub const MAX_INTERVAL_SECONDS: u32 = 86_400;
 pub const MAX_KEEPALIVE_MAX: u32 = 100;
 /// The longest anti-idle string, in bytes.
 pub const MAX_ANTI_IDLE_SEND_BYTES: usize = 256;
+/// The longest break sequence, in bytes.
+pub const MAX_BREAK_SEQUENCE_BYTES: usize = 32;
 
 /// A time in seconds that may be turned off (`keepalive`, `anti_idle`):
 /// written `30` or `off` in the file, a number or `"off"` over the IPC.
@@ -199,6 +202,10 @@ pub struct Settings {
     /// multi-send group. Unset: nothing the device shows (an SSH
     /// keepalive request that asks for no answer, a telnet NOP).
     pub anti_idle_send: Option<String>,
+    /// What a console server takes for a break on the device's console line
+    /// (`~b`, #136): typed by Send break in a session that has no break of
+    /// its own (SSH, raw TCP), once the user approved it.
+    pub break_sequence: Option<String>,
     pub logging: Option<bool>,
     /// Whether an upload to the host is checked on the device with its
     /// platform's checksum command (#166); on unless set. Written
@@ -656,6 +663,8 @@ pub struct EffectiveSettings {
     pub anti_idle: Effective<Interval>,
     /// `None`: nothing the device shows.
     pub anti_idle_send: Option<Effective<String>>,
+    /// `None`: an SSH or raw TCP session has no break.
+    pub break_sequence: Option<Effective<String>>,
     pub logging: Effective<bool>,
     /// On by default.
     pub verify_uploads: Effective<bool>,
@@ -837,6 +846,7 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         ),
         anti_idle: or_default(nearest(levels, |s| s.anti_idle), Interval::Off),
         anti_idle_send: nearest(levels, |s| s.anti_idle_send.clone()),
+        break_sequence: nearest(levels, |s| s.break_sequence.clone()),
         logging: or_default(nearest(levels, |s| s.logging), true),
         verify_uploads: or_default(nearest(levels, |s| s.verify_uploads), true),
         auto_reconnect: or_default(nearest(levels, |s| s.auto_reconnect), false),
@@ -956,7 +966,8 @@ pub(super) fn settings_read(document: &Mapping) -> Result<(Settings, Vec<String>
         keepalive: read_interval(document, KEEPALIVE)?,
         keepalive_max: read_keepalive_max(document)?,
         anti_idle: read_interval(document, ANTI_IDLE)?,
-        anti_idle_send: read_anti_idle_send(document)?,
+        anti_idle_send: read_typed_text(document, ANTI_IDLE_SEND, MAX_ANTI_IDLE_SEND_BYTES)?,
+        break_sequence: read_typed_text(document, BREAK_SEQUENCE, MAX_BREAK_SEQUENCE_BYTES)?,
         logging: read_flag(document, LOGGING)?,
         verify_uploads: read_on_off(document, VERIFY_UPLOADS)?,
         auto_reconnect: read_flag(document, AUTO_RECONNECT)?,
@@ -1145,19 +1156,18 @@ fn read_keepalive_max(document: &Mapping) -> Result<Option<u32>, String> {
     }
 }
 
-fn anti_idle_send_error(what: &str) -> String {
-    format!("{what} must be text of at most {MAX_ANTI_IDLE_SEND_BYTES} bytes")
+fn typed_text_error(what: &str, most: usize) -> String {
+    format!("{what} must be text of at most {most} bytes")
 }
 
-/// Read as written, not trimmed: a space is a valid string.
-fn read_anti_idle_send(document: &Mapping) -> Result<Option<String>, String> {
-    match document.get(ANTI_IDLE_SEND) {
+/// Text typed into the device. Read as written, not trimmed: a space is a
+/// valid string.
+fn read_typed_text(document: &Mapping, key: &str, most: usize) -> Result<Option<String>, String> {
+    match document.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) if text.is_empty() => Ok(None),
-        Some(Value::String(text)) if text.len() <= MAX_ANTI_IDLE_SEND_BYTES => {
-            Ok(Some(text.clone()))
-        }
-        Some(_) => Err(anti_idle_send_error(&format!("`{ANTI_IDLE_SEND}`"))),
+        Some(Value::String(text)) if text.len() <= most => Ok(Some(text.clone())),
+        Some(_) => Err(typed_text_error(&format!("`{key}`"), most)),
     }
 }
 
@@ -1475,14 +1485,21 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
             "the number of keepalives that may go unanswered",
         )));
     }
-    if edit
-        .anti_idle_send
-        .as_ref()
-        .is_some_and(|text| text.len() > MAX_ANTI_IDLE_SEND_BYTES)
-    {
-        return Err(EditError::Invalid(anti_idle_send_error(
+    for (what, text, most) in [
+        (
             "the anti-idle string",
-        )));
+            &edit.anti_idle_send,
+            MAX_ANTI_IDLE_SEND_BYTES,
+        ),
+        (
+            "the break sequence",
+            &edit.break_sequence,
+            MAX_BREAK_SEQUENCE_BYTES,
+        ),
+    ] {
+        if text.as_ref().is_some_and(|text| text.len() > most) {
+            return Err(EditError::Invalid(typed_text_error(what, most)));
+        }
     }
     if edit
         .paste_line_delay
@@ -1598,6 +1615,7 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
         proxy_login,
         proxy_command,
         anti_idle_send: edit.anti_idle_send.clone().filter(|text| !text.is_empty()),
+        break_sequence: edit.break_sequence.clone().filter(|text| !text.is_empty()),
         web_links,
         forwards,
         unusable_forwards: Vec::new(),
@@ -1671,6 +1689,11 @@ pub(super) fn apply_settings(
         ANTI_IDLE_SEND,
         current.anti_idle_send.clone().map(Value::from),
         edit.anti_idle_send.clone().map(Value::from),
+    );
+    update(
+        BREAK_SEQUENCE,
+        current.break_sequence.clone().map(Value::from),
+        edit.break_sequence.clone().map(Value::from),
     );
     for (key, old, new) in [
         (

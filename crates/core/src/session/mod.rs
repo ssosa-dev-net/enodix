@@ -11,6 +11,7 @@ mod agent_approval;
 mod algorithms;
 mod anti_idle;
 mod auto_reconnect;
+mod break_sequence;
 pub(crate) mod connection;
 mod encoding;
 mod forward;
@@ -72,6 +73,7 @@ pub use anti_idle::{
 pub use auto_reconnect::{
     AutoReconnect, AutoReconnects, Retry, AUTO_RECONNECT_DELAYS, AUTO_RECONNECT_STABLE,
 };
+pub use break_sequence::{BreakPlan, BreakQuestion, BreakSequence};
 pub use forward::{
     ForwardKind, ForwardState, ForwardStatus, PortForward, REMOTE_CONNECTIONS_MAX,
     SOCKS_HANDSHAKE_TIMEOUT,
@@ -1690,9 +1692,13 @@ pub enum SessionError {
     /// The session is still open, so it cannot be reconnected.
     #[error("the session is still open")]
     StillOpen,
-    /// Only serial and telnet sessions can send a break.
-    #[error("only serial and telnet sessions can send a break")]
+    /// The session has no break of its own (only serial and telnet ones
+    /// do), and no break sequence to type instead (#136).
+    #[error("this session has no break: its host sets no break sequence")]
     BreakUnsupported,
+    /// The host's break sequence is not typed, and why.
+    #[error("the break sequence was not sent: {0}")]
+    BreakRefused(String),
     /// Only SSH sessions carry more than one channel.
     #[error("only SSH sessions can open a second channel")]
     ChannelsUnsupported,
@@ -1736,6 +1742,9 @@ pub struct OpenOptions {
     /// written to the session is converted back (#24). A second channel
     /// and local shells use UTF-8.
     pub encoding: Encoding,
+    /// What Send break types in an SSH or raw TCP session, which has no
+    /// break of its own (#136); the others ignore it.
+    pub break_sequence: Option<BreakSequence>,
     /// Lets an SSH session whose target asks for it
     /// ([`SshTarget::agent_forwarding`]) forward the SSH agent without
     /// asking the user. Off, a target's flag alone never forwards: the
@@ -1904,6 +1913,8 @@ struct Entry {
     /// What the tab answered about typing its anti-idle text, for its
     /// reconnects (#340).
     anti_idle_answers: anti_idle::TabAnswers,
+    /// The break sequences the tab said yes to (#136).
+    break_yeses: break_sequence::TabYeses,
     /// For a second channel: whether it asks the device to forward the
     /// agent on it (as its session's connection does). A duplicated
     /// terminal does; the channel a backup on login runs on does not.
@@ -2398,6 +2409,7 @@ impl SessionManager {
                 remote_answers: remote_approval::TabAnswers::default(),
                 proxy_answers: proxy_command::TabAnswers::default(),
                 anti_idle_answers: anti_idle::TabAnswers::default(),
+                break_yeses: break_sequence::TabYeses::default(),
                 channel_agent,
                 open: None,
                 connection: 0,
@@ -3445,22 +3457,77 @@ impl SessionManager {
     /// Sends a break after the input written before it; for interrupting
     /// a device's boot or reaching ROMMON. On a serial line it is held for
     /// [`BREAK_DURATION`]; on telnet it is the BREAK command (RFC 854),
-    /// which a terminal server turns into a break on its console line. SSH
-    /// sessions refuse it: `russh` cannot send the `break` request
-    /// (RFC 4335) yet.
+    /// which a terminal server turns into a break on its console line. An
+    /// SSH or raw TCP session has none (`break_sequence.rs` says why): it
+    /// types its host's break sequence, once the user approved it
+    /// ([`Self::plan_break`]), as input to this session alone.
     pub fn send_break(&self, id: SessionId) -> Result<(), SessionError> {
-        let sessions = self.inner.sessions();
-        let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
-        if !matches!(
-            entry.target.transport(),
-            Transport::Serial | Transport::Telnet
-        ) {
-            return Err(SessionError::BreakUnsupported);
+        match self.plan_break(id)? {
+            BreakPlan::Signal => open_session(&self.inner.sessions(), id)?
+                .commands
+                .send(Command::Break)
+                .map_err(|_| SessionError::NotFound),
+            BreakPlan::Type(text) => self.write(id, text.into_bytes()),
+            BreakPlan::Ask(_) => Err(SessionError::BreakRefused("it is not approved".into())),
         }
-        open_session(&sessions, id)?
-            .commands
-            .send(Command::Break)
-            .map_err(|_| SessionError::NotFound)
+    }
+
+    /// What [`Self::send_break`] does on the session `id` now (#136): sends
+    /// a break of its own, types the host's break sequence, or nothing
+    /// before the user said yes to that sequence ([`Self::approve_break`]).
+    pub fn plan_break(&self, id: SessionId) -> Result<BreakPlan, SessionError> {
+        // The file of approvals is read once the sessions are let go: what
+        // is typed in any tab waits for them.
+        let (sequence, encoding, yes) = {
+            let sessions = self.inner.sessions();
+            let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
+            match entry.target.transport() {
+                Transport::Serial | Transport::Telnet => return Ok(BreakPlan::Signal),
+                Transport::Local => return Err(SessionError::BreakUnsupported),
+                Transport::Ssh | Transport::Raw => {}
+            }
+            let sequence = entry
+                .options
+                .break_sequence
+                .as_ref()
+                .ok_or(SessionError::BreakUnsupported)?;
+            // What is typed before the shell is there would be dropped.
+            if !open_session(&sessions, id)?
+                .connected
+                .load(Ordering::Acquire)
+            {
+                return Err(SessionError::NotConnected);
+            }
+            let yes = entry.break_yeses.cover(sequence);
+            (sequence.clone(), entry.encoding, yes)
+        };
+        sequence.plan(encoding, yes, &self.inner.approvals)
+    }
+
+    /// The user's yes to the break sequence of the session `id` that
+    /// [`BreakPlan::Ask`] showed, named by its `digest`: for this tab, its
+    /// reconnects included, and with `always` for this computer (unless it
+    /// must be asked about in every tab).
+    pub fn approve_break(
+        &self,
+        id: SessionId,
+        digest: &str,
+        always: bool,
+    ) -> Result<(), SessionError> {
+        let sequence = {
+            let sessions = self.inner.sessions();
+            let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
+            entry.options.break_sequence.clone()
+        }
+        .ok_or(SessionError::BreakUnsupported)?;
+        // Not with the sessions held: a save may wait for another copy of
+        // the app, and what is typed in any tab waits for them.
+        if let Some(yes) = sequence.approve(digest, always, &self.inner.approvals)? {
+            let mut sessions = self.inner.sessions();
+            let entry = sessions.get_mut(&id).ok_or(SessionError::NotFound)?;
+            entry.break_yeses.add(yes);
+        }
+        Ok(())
     }
 
     /// Starts sending or receiving files with XMODEM, YMODEM (#47) or

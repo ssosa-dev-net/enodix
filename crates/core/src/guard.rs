@@ -79,9 +79,13 @@
 //! #354); another release or model may take shorter ones. [`EVERYWHERE`]
 //! keeps longer forms, as
 //! it guards Linux shells too, so a device may accept a shorter form on a
-//! host with no platform. A line edited with keys that move
+//! host with no platform. A pasted line edited with keys that move
 //! the cursor and then text typed in the middle (a line with control
-//! characters is otherwise read as the device may run it, #375). Text
+//! characters is otherwise read as the device may run it, #375); an
+//! anti-idle text or a break sequence with such a key is never sent when
+//! its letters could make a guarded command (`AntiIdleText::guarded_by`),
+//! but the keys of a shell set to `vi` that bring back text (Escape, `k`)
+//! are not looked for there. Text
 //! brought back by a key or by a shell's history: `^P` or an arrow brings
 //! back a line, `^Y` what `^U` cut, `!!` the last command, and what is
 //! typed after it completes the command (an anti-idle text with such a key
@@ -185,7 +189,7 @@ pub enum GuardSource {
     Workspace,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Word {
     /// The shortest accepted form; empty for any word (`<asn>`).
     least: String,
@@ -248,6 +252,11 @@ impl GuardedCommand {
     /// used.
     pub fn parse(text: &str, source: GuardSource) -> Result<Self, String> {
         let text = text.trim();
+        if text.len() > MAX_GUARDED_COMMAND_BYTES {
+            return Err(format!(
+                "a guarded command is at most {MAX_GUARDED_COMMAND_BYTES} bytes long"
+            ));
+        }
         if text.chars().any(|c| c.is_control() || invisible(c)) {
             return Err(format!(
                 "{text:?}: a command cannot hold a control character or one that shows as nothing"
@@ -283,11 +292,31 @@ impl GuardedCommand {
     }
 }
 
+/// The most commands one platform definition adds (`guarded_commands`).
+/// Each line checked is compared with them all, and a workspace is written
+/// by others.
+pub const MAX_GUARDED_COMMANDS: usize = 1000;
+
+/// The most bytes a guarded command is written in.
+pub const MAX_GUARDED_COMMAND_BYTES: usize = 256;
+
 /// The commands of a `guarded_commands` field: separated by line breaks or
-/// commas, blank ones left out; why not, if one cannot be used.
-pub fn parse_commands(text: &str, source: GuardSource) -> Result<Vec<GuardedCommand>, String> {
+/// commas, blank ones left out.
+fn written(text: &str) -> impl Iterator<Item = &str> {
     text.split(['\n', '\r', ','])
         .filter(|command| !command.trim().is_empty())
+}
+
+/// The commands of a `guarded_commands` field; why not, if one cannot be
+/// used or there are more than [`MAX_GUARDED_COMMANDS`].
+pub fn parse_commands(text: &str, source: GuardSource) -> Result<Vec<GuardedCommand>, String> {
+    if written(text).nth(MAX_GUARDED_COMMANDS).is_some() {
+        return Err(format!(
+            "it has more than {MAX_GUARDED_COMMANDS} commands, and only the first \
+             {MAX_GUARDED_COMMANDS} are guarded"
+        ));
+    }
+    written(text)
         .map(|command| GuardedCommand::parse(command, source))
         .collect()
 }
@@ -389,11 +418,14 @@ impl CommandGuard {
             // Even from a definition that cannot be used, or is not
             // approved: an addition only asks.
             if let Some(added) = &found.definition.guarded_commands {
-                for command in added.split(['\n', '\r', ',']) {
-                    if let Ok(command) = GuardedCommand::parse(command, GuardSource::Workspace) {
-                        guard.add(command);
-                    }
-                }
+                let mut kept: std::collections::HashSet<Vec<Word>> =
+                    guard.commands.iter().map(|c| c.words.clone()).collect();
+                guard.commands.extend(
+                    written(added)
+                        .take(MAX_GUARDED_COMMANDS)
+                        .filter_map(|c| GuardedCommand::parse(c, GuardSource::Workspace).ok())
+                        .filter(|command| kept.insert(command.words.clone())),
+                );
             }
         }
         guard
@@ -428,6 +460,20 @@ impl CommandGuard {
             self.commands.iter().find(|command| {
                 (command.source == GuardSource::Workspace || !left_alone) && command.matches(&words)
             })
+        })
+    }
+
+    /// The first command that the characters of `typed` could spell in its
+    /// shortest form, whatever their order and however often each is used:
+    /// what a line could run once its cursor moved, when nobody can say
+    /// where the letters went. A command of more than one word needs a
+    /// blank too.
+    pub(crate) fn spelled_with(&self, typed: &str) -> Option<&GuardedCommand> {
+        let letters: std::collections::HashSet<char> = typed.to_lowercase().chars().collect();
+        let blank = letters.iter().any(|letter| letter.is_whitespace());
+        self.commands.iter().find(|command| {
+            let mut least = command.words.iter().flat_map(|word| word.least.chars());
+            (blank || command.words.len() == 1) && least.all(|letter| letters.contains(&letter))
         })
     }
 
@@ -600,7 +646,7 @@ fn past_pager(line: &str) -> &str {
 ///   which it ends or clears the line, Escape included).
 ///
 /// What cannot be read (keys that move the cursor, then text typed in
-/// the middle) is not caught: the guard's limits say so.
+/// the middle) is not caught here: the guard's limits say so.
 fn control_readings(line: &str) -> Vec<String> {
     let control = |c: char| crate::paste::is_control(c);
     if !line.chars().any(control) {
@@ -757,4 +803,93 @@ fn left_alone(words: &[&str], piped: bool) -> bool {
 /// ([`crate::preferences::Preferences::guard_outside_production`]) says so.
 pub fn asks(hits: &[GuardHit], environment: Option<Environment>, outside_production: bool) -> bool {
     !hits.is_empty() && (environment == Some(Environment::Production) || outside_production)
+}
+
+type Characters = std::collections::HashSet<char>;
+
+/// What is typed into one line whose cursor a key may move: the pieces
+/// between such keys. Each is on the line as typed, unless a later one went
+/// in between two of its characters.
+#[derive(Debug, Default)]
+pub(crate) struct Pieces {
+    characters: Characters,
+    /// Two that follow each other in a piece.
+    pairs: std::collections::HashSet<(char, char)>,
+    /// What a piece begins with, and what it ends with.
+    first: Characters,
+    last: Characters,
+    /// What a word begins with in a piece, and what it ends with.
+    begins: Characters,
+    ends: Characters,
+}
+
+impl Pieces {
+    /// Adds `piece`, of whose beginning up to `taken` characters may be
+    /// missing on the line.
+    pub(crate) fn add(&mut self, piece: &str, taken: usize) {
+        let piece: Vec<char> = piece.to_lowercase().chars().collect();
+        for (at, &c) in piece.iter().enumerate() {
+            self.characters.insert(c);
+            if at <= taken {
+                self.first.insert(c);
+            }
+            if at <= taken || !piece[at - 1].is_alphanumeric() {
+                self.begins.insert(c);
+            }
+            match piece.get(at + 1) {
+                Some(&next) => {
+                    self.pairs.insert((c, next));
+                    if !next.is_alphanumeric() {
+                        self.ends.insert(c);
+                    }
+                }
+                None => {
+                    self.last.insert(c);
+                    self.ends.insert(c);
+                }
+            }
+        }
+    }
+
+    /// Whether `next` could come right after `c` on the line: it does in a
+    /// piece, or one of them is where a piece was put in, which then ends
+    /// with `c` or begins with `next`.
+    fn joins(&self, c: char, next: char) -> bool {
+        self.pairs.contains(&(c, next))
+            || self.last.contains(&c) && self.characters.contains(&next)
+            || self.first.contains(&next) && self.characters.contains(&c)
+    }
+
+    /// Whether `word`, or a short form of it, could stand on the line.
+    fn hold(&self, word: &Word) -> bool {
+        let letters: Vec<char> = word.full.chars().collect();
+        let Some(first) = letters.first() else {
+            return true;
+        };
+        // A piece that ends (or begins) with a blank or a mark, put in
+        // before (or after) a letter, makes a word begin (or end) there.
+        let mark = |edges: &Characters| edges.iter().any(|c| !c.is_alphanumeric());
+        let begins = self.begins.contains(first) || mark(&self.last);
+        let ends = |c| self.ends.contains(c) || mark(&self.first);
+        let least = word.least.chars().count();
+        // How many of its letters could follow each other.
+        let joined = letters
+            .windows(2)
+            .take_while(|two| self.joins(two[0], two[1]))
+            .count()
+            + 1;
+        self.characters.contains(first)
+            && begins
+            && (least..=joined).any(|length| ends(&letters[length - 1]))
+    }
+}
+
+impl CommandGuard {
+    /// The first command whose words could each stand on a line made of
+    /// `pieces`, wherever each piece went in.
+    pub(crate) fn put_together(&self, pieces: &Pieces) -> Option<&GuardedCommand> {
+        self.commands
+            .iter()
+            .find(|command| command.words.iter().all(|word| pieces.hold(word)))
+    }
 }

@@ -9,15 +9,16 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
 
-use super::{SessionId, Transport};
+use super::{AntiIdleText, SessionId, Transport};
 use crate::guard::CommandGuard;
 use crate::keys::KeyMap;
 use crate::layout::InputOrigin;
 use crate::paste::PasteSafety;
-use crate::workspace::{HostId, HostMove, Role, Workspace};
+use crate::workspace::{HostId, HostMove, ResolvedHost, Role, Workspace};
 
 /// A session's name, host and header facts, and its paste safety, as they
-/// were when it opened.
+/// were when it opened (its keys and break sequence: when it last connected,
+/// [`SessionRecords::reconnected`]).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRecord {
@@ -57,6 +58,10 @@ pub struct SessionRecord {
     /// the session itself shows what is typed, so the header says so.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub local_echo: bool,
+    /// What Send break types in it, control characters written out (#136):
+    /// for an SSH or raw TCP session whose host sets a break sequence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub break_sequence: Option<String>,
 }
 
 impl SessionRecord {
@@ -77,6 +82,7 @@ impl SessionRecord {
             role: None,
             insecure: None,
             local_echo: false,
+            break_sequence: None,
         }
     }
 
@@ -146,6 +152,7 @@ impl SessionRecord {
             insecure: None,
             local_echo: matches!(transport, Transport::Telnet | Transport::Raw)
                 && resolved.settings.local_echo.value == crate::workspace::LocalEcho::On,
+            break_sequence: shown_break_sequence(&resolved, transport),
         })
     }
 
@@ -185,6 +192,15 @@ impl SessionRecord {
             None => self.guard.clone(),
         }
     }
+}
+
+/// What Send break types in a session over `transport` to `host`
+/// ([`SessionRecord::break_sequence`]).
+fn shown_break_sequence(host: &ResolvedHost, transport: Transport) -> Option<String> {
+    matches!(transport, Transport::Ssh | Transport::Raw)
+        .then_some(host.settings.break_sequence.as_ref())
+        .flatten()
+        .map(|text| AntiIdleText::new(text.value.as_str()).shown())
 }
 
 /// Every session's record, by session id, until it is forgotten.
@@ -254,25 +270,34 @@ impl SessionRecords {
     }
 
     /// `session` connects again (a reconnect by hand, Enter on a closed
-    /// tab, or the automatic tries): its keys are what its host sets in
-    /// `workspace` now (#100), as its target is worked out again. A host no
+    /// tab, or the automatic tries), over the `transport` it had: its keys
+    /// (#100) and its break sequence (#136) are what its host sets in
+    /// `workspace` now, as its target is worked out again. A host no
     /// longer there, or a session of another workspace, keeps its own.
-    pub fn reconnected(&self, session: SessionId, workspace: &Workspace) {
-        let mut records = self.lock();
-        let Some(record) = records.get_mut(&session) else {
-            return;
-        };
-        if let Some(resolved) = record
+    /// Returns the record as it is then, for the session's window.
+    pub fn reconnected(
+        &self,
+        session: SessionId,
+        transport: Transport,
+        workspace: &Workspace,
+    ) -> Option<SessionRecord> {
+        // Worked out before the records are held: typed keys wait for them.
+        let resolved = self
+            .get(session)?
             .host_in(workspace)
-            .and_then(|host| workspace.resolve_host(host))
-        {
+            .and_then(|host| workspace.resolve_host(host));
+        let mut records = self.lock();
+        let record = records.get_mut(&session)?;
+        if let Some(resolved) = resolved {
             let keys = KeyMap::of(&resolved.settings);
             record.keys = if record.keys.terminal.is_some() {
                 keys
             } else {
                 keys.without_terminal()
             };
+            record.break_sequence = shown_break_sequence(&resolved, transport);
         }
+        Some(record.clone())
     }
 
     /// What `targets` get of `data`, input from the terminal of `origin`

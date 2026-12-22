@@ -2,7 +2,7 @@
 //! all of them back (#211).
 //!
 //! [`KeptApprovals`] reads the three files approvals are kept in: the
-//! seven kinds of [`super::Approvals`], the hosts the SSH agent is always
+//! eight kinds of [`super::Approvals`], the hosts the SSH agent is always
 //! forwarded to ([`AgentApprovals`]) and the port forwards always opened
 //! ([`RemoteForwardApprovals`]). Each is given with what it lets happen and
 //! exactly what it covers, in words, and with when it was given if the file
@@ -19,7 +19,7 @@
 //! closing it under the user's hands, and a forward can be stopped by
 //! itself in the session's header. A tab does not go on from memory
 //! either: an "always" answered in it is looked up again at its next
-//! connection.
+//! connection, and one to a break sequence at the next Send break.
 //!
 //! What is not here, and why:
 //!
@@ -49,8 +49,8 @@ use serde::{Deserialize, Serialize};
 
 use super::store::{ApprovalFile, Document, Entry};
 use super::{
-    Approvals, ApprovedAntiIdleText, ApprovedPlatform, CaFileKey, LogFolderKey, LoginBackupKey,
-    ProxyCommandKey, RetentionKey, RetentionKind,
+    Approvals, ApprovedAntiIdleText, ApprovedBreakSequence, ApprovedPlatform, CaFileKey,
+    LogFolderKey, LoginBackupKey, ProxyCommandKey, RetentionKey, RetentionKind,
 };
 use crate::app_state::KnownWorkspace;
 use crate::session::{
@@ -75,6 +75,8 @@ pub enum ApprovalKind {
     ProxyCommand,
     /// An anti-idle text (#340).
     AntiIdleText,
+    /// A break sequence (#136).
+    BreakSequence,
     /// A retention that deletes what this computer keeps (#357).
     Retention,
     /// The SSH agent always forwarded to a host (#26).
@@ -85,13 +87,14 @@ pub enum ApprovalKind {
 
 impl ApprovalKind {
     /// Every kind, in the order they are listed.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Platform,
         Self::LoginBackup,
         Self::ProxyCommand,
         Self::AgentForwarding,
         Self::PortForward,
         Self::AntiIdleText,
+        Self::BreakSequence,
         Self::CaFile,
         Self::LogFolder,
         Self::Retention,
@@ -106,6 +109,7 @@ impl ApprovalKind {
             Self::CaFile => "CA file for telnet over TLS",
             Self::ProxyCommand => "Proxy command",
             Self::AntiIdleText => "Anti-idle text",
+            Self::BreakSequence => "Break sequence",
             Self::Retention => "Deleting old history",
             Self::AgentForwarding => "Agent forwarding",
             Self::PortForward => "Port forward",
@@ -121,6 +125,7 @@ impl ApprovalKind {
             Self::CaFile => super::CA_FILES,
             Self::ProxyCommand => super::PROXY_COMMANDS,
             Self::AntiIdleText => super::ANTI_IDLE_TEXTS,
+            Self::BreakSequence => super::BREAK_SEQUENCES,
             Self::Retention => super::RETENTIONS,
             Self::AgentForwarding | Self::PortForward => KEPT_KEYS,
         }
@@ -139,6 +144,7 @@ impl ApprovalKind {
             Self::CaFile => all::<CaFileKey>(document, list),
             Self::ProxyCommand => all::<ProxyCommandKey>(document, list),
             Self::AntiIdleText => all::<ApprovedAntiIdleText>(document, list),
+            Self::BreakSequence => all::<ApprovedBreakSequence>(document, list),
             Self::Retention => all::<RetentionKey>(document, list),
             Self::AgentForwarding => all::<AgentForwardingKey>(document, list),
             Self::PortForward => all::<RemoteForwardKey>(document, list),
@@ -485,6 +491,7 @@ fn listed(
         ApprovalKind::CaFile => all(kind, document.entries(list)?, ca_file),
         ApprovalKind::ProxyCommand => all(kind, document.entries(list)?, proxy_command),
         ApprovalKind::AntiIdleText => all(kind, document.entries(list)?, anti_idle_text),
+        ApprovalKind::BreakSequence => all(kind, document.entries(list)?, break_sequence),
         ApprovalKind::Retention => all(kind, document.entries(list)?, |key| retention(key, names)),
         ApprovalKind::AgentForwarding => all(kind, document.entries(list)?, |key| {
             agent_forwarding(key, names)
@@ -682,17 +689,34 @@ fn proxy_command(key: &ProxyCommandKey) -> Told {
 }
 
 fn anti_idle_text(key: &ApprovedAntiIdleText) -> Told {
-    let text = AntiIdleText::new(key.text.as_str());
+    typed_text(
+        "Sessions type this text into an idle device, as if you typed it, on every host \
+         whose settings name it.",
+        &key.text,
+        &key.sha256,
+    )
+}
+
+fn break_sequence(key: &ApprovedBreakSequence) -> Told {
+    typed_text(
+        "Send break types this text into the device, as if you typed it, in SSH and raw \
+         TCP sessions of every host whose settings name it.",
+        &key.text,
+        &key.sha256,
+    )
+}
+
+/// An approval of `text`, typed into a device, by its hash `sha256`.
+fn typed_text(allows: &str, text: &str, sha256: &str) -> Told {
+    let text = AntiIdleText::new(text);
     Told {
-        allows: "Sessions type this text into an idle device, as if you typed it, on every \
-                 host whose settings name it."
-            .into(),
+        allows: allows.into(),
         covers: vec![
             covered("Text", text.shown()),
-            covered("Text (SHA-256)", &key.sha256),
+            covered("Text (SHA-256)", sha256),
         ],
         // The hash is what counts; the text is only there to be read.
-        note: (text.digest() != key.sha256).then_some(
+        note: (text.digest() != sha256).then_some(
             "The text shown is not the one the hash is of: the file was changed outside \
              the app. What is approved is the text with that hash.",
         ),

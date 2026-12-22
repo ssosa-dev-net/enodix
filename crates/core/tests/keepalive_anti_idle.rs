@@ -922,9 +922,238 @@ fn a_text_with_a_key_that_brings_back_earlier_text_is_found() {
     }
 }
 
+/// A key that moves the cursor or edits inside the line puts what follows
+/// it, or takes letters away, where the guard cannot read it: `load`,
+/// Ctrl-A and `re` run `reload` on a device that edits lines as Emacs does.
+/// Such a text is refused when its letters could make a guarded command.
+#[test]
+fn a_text_that_could_make_a_guarded_command_by_moving_the_cursor_is_refused() {
+    let back = |key: &str, times: usize| key.repeat(times);
+    let guard = CommandGuard::everywhere();
+    for text in [
+        "load\u{1}re\r".to_string(),
+        "load\u{1}re".into(),
+        "LOAD\u{1}RE\r".into(),
+        format!("load{}re\r", back("\u{2}", 4)),
+        format!("load{}re\r", back("\u{1b}[D", 4)),
+        format!("load{}re\r", back("\u{1b}OD", 4)),
+        format!("load{}re\r", back("\u{9b}D", 4)),
+        "load\u{1b}[Hre\r".into(),
+        "load\u{1b}OHre\r".into(),
+        "load\u{1b}[1~re\r".into(),
+        "load\u{1b}bre\r".into(),
+        "load\u{1b}[1;5Dre\r".into(),
+        // Letters swapped, and taken away inside the line.
+        "reloda\u{14}\r".into(),
+        format!("relxoad{}\u{4}\r", back("\u{2}", 4)),
+        format!("relxoad{}\u{1b}[3~\r", back("\u{1b}[D", 4)),
+        "xreload\u{1}\u{6}\u{8}\r".into(),
+        "reload x\u{1b}b\u{b}\r".into(),
+        "xx reload\u{1}\u{1b}d\r".into(),
+        // Words in another order.
+        "erase \u{1}write \r".into(),
+        // The line begun by one interval, moved in by the next.
+        "re\rshow clock\r\u{5}load\u{1}".into(),
+        "show clock\rload\u{1}re\r".into(),
+    ] {
+        let checked = AntiIdleText::new(text.as_str()).guarded_by(&guard);
+        let why = checked.refusal(Encoding::Utf8);
+        assert!(
+            why.as_deref().is_some_and(|why| why.contains("guarded")),
+            "{text:?}: {why:?}"
+        );
+    }
+    // On a host of each platform, whose commands may be shorter.
+    let guards = [None, Some("ios"), Some("nxos"), Some("eos"), Some("junos")]
+        .into_iter()
+        .chain([Some("frr"), Some("srlinux")])
+        .map(|platform| CommandGuard::for_platform(platform, &[]));
+    for guard in guards {
+        for text in [
+            // What console servers take for a break, or as their escape.
+            "~b",
+            "~B",
+            "~break",
+            "\r~b",
+            "\r~break",
+            "\u{1}b",
+            "\u{1}B",
+            "\u{1}break",
+            "\u{2}b",
+            "\u{1a}b",
+            "\u{1c}b",
+            "\u{1d}b",
+            "\u{1d}send brk\r",
+            "\u{5}cl0",
+            "\u{5}cl1",
+            "\u{1}\u{6}",
+            "\u{1b}b",
+            "\u{1b}B",
+            // What keeps a session from being logged out.
+            " \u{8}",
+            "\u{1b}[C",
+            "\u{1b}[C\u{1b}[D",
+            "\u{1}\u{5}",
+            "\u{1}\u{b}show clock\r",
+            // Followed exactly, so read as before.
+            "\u{15}show version\r",
+            "show vers\u{8}\u{7f}rsion\r",
+            // The key is on another line than the letters.
+            "\u{1}\rshow version\r",
+        ] {
+            let checked = AntiIdleText::new(text).guarded_by(&guard);
+            assert_eq!(checked.refusal(Encoding::Utf8), None, "{text:?}");
+        }
+    }
+}
+
+/// What is guarded with no platform and on each built-in one.
+fn every_guard() -> Vec<(&'static str, CommandGuard)> {
+    ["", "srlinux", "eos", "frr", "ios", "nxos", "junos"]
+        .into_iter()
+        .map(|name| (name, CommandGuard::for_platform(Some(name), &[])))
+        .collect()
+}
+
+/// A text that some key or escape makes a guarded command of is refused on
+/// every platform, whatever a device makes of the key.
+fn assert_refused_everywhere(texts: &[&str]) {
+    for (platform, guard) in every_guard() {
+        for text in texts {
+            let checked = AntiIdleText::new(*text).guarded_by(&guard);
+            let why = checked.refusal(Encoding::Utf8);
+            assert!(
+                why.as_deref().is_some_and(|why| why.contains("guarded")),
+                "{platform:?} {text:?}: {why:?}"
+            );
+        }
+    }
+}
+
+/// Ctrl-V and Ctrl-Q put the next key on the line as it is, and Ctrl-] and
+/// Escape take it: a backspace or an Enter after one is no backspace and no
+/// Enter, and a letter after one may be gone. A shell runs `reload` for each
+/// of these.
+#[test]
+fn a_key_that_takes_the_next_one_does_not_hide_a_guarded_command() {
+    assert_refused_everywhere(&[
+        "rex\u{16}\u{7f}\u{7f}\u{7f}load\r",
+        "rex\u{11}\u{7f}\u{7f}\u{7f}load\r",
+        "re\u{1d}xload\r",
+        "re\u{16}\r\u{7f}load\r",
+        "load\u{1}\u{1d}\rre\r",
+        "re\u{1b}xload\r",
+        "rebx\u{16}\u{7f}\u{7f}\u{7f}oot\r",
+        "re\u{1d}xboot\r",
+        // The key at the end, what it takes at the start of the next time.
+        "xload\rre\u{1d}",
+        // A backspace that rubs out something else than the character
+        // before it: a word key that stops at a mark, a tab the device
+        // took, half a character.
+        "re-x\u{17}\u{8}load\r",
+        "rex\t\u{7f}load\r",
+        "re\u{e9}\u{7f}\u{7f}load\r",
+    ]);
+}
+
+/// A console server takes its escape out of what is typed, with the
+/// letters after it that name what to do (`~b`, `~break`, Ctrl-Z and `b`,
+/// Ctrl-E and `cl0`): the device gets the rest.
+#[test]
+fn a_console_servers_escape_does_not_hide_a_guarded_command() {
+    assert_refused_everywhere(&[
+        "\r~breload\r",
+        "~breload",
+        "\r~breakreload\r",
+        "\r~.reload\r",
+        "\u{1a}breload\r",
+        "\u{1}breload\r",
+        "\u{1c}breload\r",
+        "\u{5}cl0reload\r",
+        "\u{15}breload\r",
+        // In the middle of a line, and joined up when typed again.
+        "re~bload\r",
+        "re~breakload\r",
+        "load\r~bre",
+        "re\u{1a}bload\r",
+        // An escape the console server was set to.
+        "\r#breload\r",
+        "\r!breload\r",
+    ]);
+}
+
+/// A backspace after an escape does not rub out the letter the console
+/// server took with it, but one on the device's line: here the `x`.
+#[test]
+fn a_backspace_after_a_console_servers_escape_does_not_hide_a_guarded_command() {
+    let mut texts = Vec::new();
+    for escape in [
+        "~b", "~break", "~.", "\u{5}cw", "\u{5}cl0", "\u{1a}b", "\u{1d}xy",
+    ] {
+        for rubs_out in ['\u{7f}', '\u{8}'] {
+            texts.push(format!("rexload\u{2}\u{2}\u{2}\u{2}{escape}{rubs_out}\r"));
+            texts.push(format!("rex{escape}{rubs_out}load\r"));
+        }
+    }
+    // Twice over, and an escape that takes its letter from the next time.
+    texts.push("rexxload\u{1}\u{6}\u{6}\u{6}\u{6}~b\u{7f}~b\u{7f}\r".into());
+    texts.push("b\u{7f}load\rrex~".into());
+    assert_refused_everywhere(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+/// What console servers take for a break, and what keeps a session from
+/// being logged out, is refused on no platform.
+#[test]
+fn ordinary_break_sequences_and_anti_idle_texts_are_not_refused() {
+    for (platform, guard) in every_guard() {
+        for text in [
+            "~b",
+            "\r~b",
+            "~break",
+            "\r~break",
+            "~.",
+            "\r~.",
+            "~B",
+            "\u{1}b",
+            "\u{1a}b",
+            "\u{5}cl0",
+            "\u{1d}send brk",
+            "\u{1d}send brk\r",
+            "\u{1c}",
+            "\u{1e}b",
+            "\u{7f}",
+            "\r ",
+            " \r",
+            "\r",
+            " ",
+            " \u{8}",
+            "show clock\r",
+            "show version\r",
+            "show users\r",
+            "show ip interface brief\r",
+            "! idle\r",
+            "# keepalive\r",
+            "\u{15}show version\r",
+            "\u{15}show reload\r",
+        ] {
+            let checked = AntiIdleText::new(text).guarded_by(&guard);
+            assert_eq!(
+                checked.refusal(Encoding::Utf8),
+                None,
+                "{platform:?} {text:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_text_that_brings_back_earlier_text_is_never_typed_nor_asked_about() {
-    for text in ["\u{10}load\rre\r", "\u{1b}[A\r", "load\u{1b}OMre"] {
+async fn a_text_whose_effect_cannot_be_read_is_never_typed_nor_asked_about() {
+    for text in [
+        "\u{10}load\rre\r",
+        "\u{1b}[A\r",
+        "load\u{1b}OMre",
+        "load\u{1}re\r",
+    ] {
         let device = RawDevice::sending(Vec::new()).await;
         let send = AntiIdleText::new(text).guarded_by(&CommandGuard::everywhere());
         let target = TelnetTarget {

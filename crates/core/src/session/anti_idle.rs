@@ -33,7 +33,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use super::{HostKeyAsker, HostKeyDecision, HostKeyQuestion, QuestionId, SessionId};
 use crate::approvals::Approvals;
-use crate::guard::CommandGuard;
+use crate::guard::{CommandGuard, Pieces};
 use crate::known_hosts::HostKey;
 use crate::workspace::Encoding;
 
@@ -102,13 +102,9 @@ pub(crate) struct TabAnswer {
 /// device, Enter included, as if the user typed it. So it is never sent
 /// until the user agreed to this very text on this computer: always
 /// (`approvals.json`, by [digest](Self::digest), so a changed text asks
-/// again) or for the tab. A text that runs a guarded command
-/// ([`Self::guarded`]) is never sent and never asked about, nor is one
-/// with a key that brings back earlier text ([`Self::brings_back_text`]),
-/// as what it runs cannot be read from it, nor one with a character the
-/// session's encoding lacks: it would go out as `?`, the help key, which
-/// the guard did not see (#446). A text with a
-/// line break or another control character (NUL included), or with a character
+/// again) or for the tab. Some are never sent and never asked about
+/// ([`Self::refusal`]), one that runs a guarded command among them. A text
+/// with a line break or another control character (NUL included), or with a character
 /// that shows as nothing ([`Self::why_asked_every_time`]), is never
 /// remembered: it is asked about in each tab that would send it. Until
 /// the text is approved, or when it is refused, the session sends what it
@@ -120,6 +116,9 @@ pub struct AntiIdleText {
     text: String,
     production: bool,
     guarded: Option<String>,
+    /// The guarded command its control keys could make of it
+    /// ([`rearranged_in`]).
+    rearranged: Option<String>,
     /// The approvals of this computer: in memory only unless given; a
     /// terminal session uses its manager's.
     pub(crate) approvals: Approvals,
@@ -132,6 +131,7 @@ impl PartialEq for AntiIdleText {
         self.text == other.text
             && self.production == other.production
             && self.guarded == other.guarded
+            && self.rearranged == other.rearranged
     }
 }
 
@@ -145,6 +145,7 @@ impl AntiIdleText {
             text: text.into(),
             production: false,
             guarded: None,
+            rearranged: None,
             approvals: Approvals::in_memory(),
             answers: TabAnswers::default(),
         }
@@ -159,19 +160,28 @@ impl AntiIdleText {
 
     /// The same text, checked against the host's command guard (#120):
     /// each of its lines, as the guard reads a pasted line. Control
-    /// characters cannot hide a command: the lines are checked as written,
-    /// with control characters dropped, with them read as spaces, and as a
+    /// characters cannot hide a command: the lines are read with them
+    /// dropped, as spaces, as Enter where they run the line, and as a
     /// device's line editor would leave them (backspace and DEL erase a
     /// character, Ctrl-W a word, Ctrl-U the line); a hit in any refuses it.
+    /// Nor can a console server's escape: they are read without it and the
+    /// letters it takes too ([`without_escapes`]).
     ///
     /// The text is typed again at every interval, so it is also checked
     /// twice over (#462): `load`, Enter, `re` leaves `re` on the line, and
     /// the next time completes `reload`. Two in a row hold every line the
     /// text itself makes, as each Enter in it begins a new one. What a key
     /// brings back from before is not in it: [`Self::brings_back_text`].
+    ///
+    /// What a control key does depends on the device: it may move the
+    /// cursor (`load`, Ctrl-A, `re` runs `reload`), take the next key
+    /// (`re`, Ctrl-], `xload`) or keep a backspace from rubbing out. No key
+    /// is followed: such a text is refused when a guarded command could be
+    /// made of it, however the keys work ([`rearranged_in`]).
     pub fn guarded_by(mut self, guard: &CommandGuard) -> Self {
-        self.guarded =
-            guarded_in(&self.text, guard).or_else(|| guarded_in(&self.text.repeat(2), guard));
+        let again = self.text.repeat(2);
+        self.guarded = guarded_in(&self.text, guard).or_else(|| guarded_in(&again, guard));
+        self.rearranged = rearranged_in(&[&self.text], guard);
         self
     }
 
@@ -205,11 +215,91 @@ impl AntiIdleText {
     /// never sent.
     pub fn brings_back_text(&self) -> bool {
         // Twice over, as a key may be whole only where the text joins up.
-        let typed = self.text.repeat(2);
-        typed.contains(BRING_BACK)
-            || typed
-                .match_indices('\u{1b}')
-                .any(|(at, escape)| escape_brings_back(&typed[at + escape.len()..]))
+        brings_back_in(&self.text.repeat(2))
+    }
+
+    /// Why the text is never sent nor asked about on a session that writes
+    /// in `encoding`, if it is not: it runs a guarded command
+    /// ([`Self::guarded`]), or could by its control keys
+    /// ([`Self::guarded_by`]); it holds a key that brings back earlier text
+    /// ([`Self::brings_back_text`]), so what it runs cannot be read from
+    /// it; or a character the encoding lacks, which would go out as `?`,
+    /// the help key, unseen by the guard (#446). Every refusal is here, for
+    /// what the session types while idle and for a break sequence (#136)
+    /// alike. Worded to follow "not sent:".
+    pub fn refusal(&self, encoding: Encoding) -> Option<String> {
+        let unsafe_to_type = Self::unsafe_as(
+            self.guarded(),
+            self.rearranged.as_deref(),
+            self.brings_back_text(),
+        );
+        if unsafe_to_type.is_some() {
+            return unsafe_to_type;
+        }
+        let missing = encoding.unencodable(&self.text);
+        (!missing.is_empty()).then(|| {
+            format!(
+                "the host's encoding cannot hold {}",
+                crate::paste::shown_characters(&missing)
+            )
+        })
+    }
+
+    /// Why this text may not be typed into a line that `other` is typed
+    /// into too, if it may not ([`Self::refusal`], the encoding left out).
+    /// With a control key in either, both are read together, so in any
+    /// order and however often ([`rearranged_in`]). Read as typed, they are
+    /// checked in every order of the two up to [`IN_TURN`] pieces with this
+    /// one among them, as `re` and `load` run `reload` in one order only,
+    /// and `\rpowero` and `f` run `poweroff` once `f` came twice: with no
+    /// key that rubs out, no command needs more.
+    pub(super) fn refusal_beside(&self, other: &Self, guard: &CommandGuard) -> Option<String> {
+        let texts = [self.text(), other.text()];
+        let marks = |text: &str| text.chars().filter(|&c| is_mark(c)).count();
+        if texts.into_iter().map(marks).sum::<usize>() > MOST_MARKS {
+            return Some(format!(
+                "the two hold too many control keys, tabs and marks (; & | ?) to be checked, \
+                 more than {MOST_MARKS}"
+            ));
+        }
+        if let Some(command) = rearranged_in(&texts, guard) {
+            return Self::unsafe_as(None, Some(&command), false);
+        }
+        (2..=IN_TURN)
+            .flat_map(|pieces| (1..1_u32 << pieces).map(move |order| (pieces, order)))
+            .find_map(|(pieces, order)| {
+                let typed: String = (0..pieces)
+                    .map(|piece| texts[usize::from(order >> piece & 1 == 0)])
+                    .collect();
+                Self::unsafe_as(
+                    guarded_in(&typed, guard).as_deref(),
+                    None,
+                    brings_back_in(&typed),
+                )
+            })
+    }
+
+    /// Why what is typed may not be: the guarded command it runs, the one
+    /// its control keys could make of it, or a key that brings back text.
+    fn unsafe_as(
+        guarded: Option<&str>,
+        rearranged: Option<&str>,
+        brings_back: bool,
+    ) -> Option<String> {
+        if let Some(command) = guarded {
+            return Some(format!(
+                "it runs {command}, a command that is guarded on this host"
+            ));
+        }
+        if let Some(command) = rearranged {
+            return Some(format!(
+                "it holds a control key, with which its letters could make {command}, a command \
+                 that is guarded on this host"
+            ));
+        }
+        brings_back.then(|| {
+            "it holds a key that brings back earlier text, so what it runs cannot be known".into()
+        })
     }
 
     /// The SHA-256 of the text's UTF-8 bytes, lower-case hexadecimal: what
@@ -280,10 +370,10 @@ pub struct AntiIdleQuestion {
 }
 
 /// Whether the session may type `plan`'s text (#340): approved on this
-/// computer, or answered for this tab, else asked through `asker`. A
-/// guarded text, one that brings back earlier text and one that `encoding`
-/// (what the session writes in) cannot hold are refused without asking;
-/// nobody answering is a no.
+/// computer, or answered for this tab, else asked through `asker`. One that
+/// is never sent in `encoding`, what the session writes in
+/// ([`AntiIdleText::refusal`]), is refused without asking; nobody answering
+/// is a no.
 pub(super) async fn settle(
     plan: &AntiIdle,
     host: &str,
@@ -294,10 +384,7 @@ pub(super) async fn settle(
     let Some(text) = &plan.send else {
         return true;
     };
-    if text.guarded.is_some()
-        || text.brings_back_text()
-        || !encoding.unencodable(&text.text).is_empty()
-    {
+    if text.refusal(encoding).is_some() {
         return false;
     }
     let digest = text.digest();
@@ -467,15 +554,188 @@ fn escape_brings_back(after: &str) -> bool {
     }
 }
 
-/// The guarded command that `typed` runs, if any
+/// How many pieces of two texts typed into the same line are checked in
+/// every order ([`AntiIdleText::refusal_beside`]).
+const IN_TURN: u32 = 4;
+
+/// Whether `typed` holds a key that brings back earlier text
+/// ([`AntiIdleText::brings_back_text`]).
+fn brings_back_in(typed: &str) -> bool {
+    typed.contains(BRING_BACK)
+        || typed
+            .match_indices('\u{1b}')
+            .any(|(at, escape)| escape_brings_back(&typed[at + escape.len()..]))
+}
+
+/// How many control keys, tabs and marks that part commands
+/// ([`is_mark`]) two texts typed into the same line may hold: each
+/// multiplies the ways to read them, and both come from a workspace.
+const MOST_MARKS: usize = 16;
+
+fn is_mark(c: char) -> bool {
+    is_key(c) || matches!(c, '\t' | ';' | '&' | '|' | '?')
+}
+
+/// The keys that may take away or swap what is on the line, as Emacs-style
+/// line editors have them: Ctrl-D, backspace, Ctrl-K, Ctrl-T, Ctrl-U,
+/// Ctrl-W, Ctrl-X, DEL and Escape, which begins the arrows, Delete and the
+/// word keys; and the C1 controls, among them the one-character form of
+/// `Escape [`. Other control keys move the cursor at most, or take keys that
+/// come right after them.
+fn takes_away(key: char) -> bool {
+    matches!(
+        key,
+        '\u{4}'
+            | '\u{8}'
+            | '\u{b}'
+            | '\u{14}'
+            | '\u{15}'
+            | '\u{17}'
+            | '\u{18}'
+            | '\u{1b}'
+            | '\u{7f}'..='\u{9f}'
+    )
+}
+
+/// How many characters a control key may take with it: the next key
+/// (Ctrl-V, Ctrl-Q, Ctrl-]), or what a console server's escape is followed
+/// by (Ctrl-Z and `b`, Ctrl-E and `cl0`).
+const KEY_TAKES: usize = 3;
+
+/// How many a console server may take after `~`: `~b`, `~break`.
+const TILDE_TAKES: usize = 5;
+
+/// The guarded command that a control key in `texts`, typed in any order and
+/// however often, could make of them. What the key does is not looked up,
+/// as devices differ. If one may take letters away ([`takes_away`]), or
+/// there is a tab, which may add some, it is enough that `texts` have every
+/// letter of the command, in any order and number. Otherwise every letter
+/// typed stays on the line but for those a key took ([`KEY_TAKES`]), so the
+/// pieces between the keys must make the command where they meet or inside
+/// one ([`CommandGuard::put_together`]): Ctrl-A and `b` beside `show
+/// version` make none. An Enter ends no line here, as a key may have taken
+/// it.
+///
+/// Two uses are plain enough to be followed instead ([`guarded_in`]): a
+/// backspace that rubs out what its own text typed right before it, where
+/// no escape may have taken that ([`rubbed_out`]), and Ctrl-U with no other
+/// key.
+fn rearranged_in(texts: &[&str], guard: &CommandGuard) -> Option<String> {
+    // How many characters of the text after it an escape at the end of one
+    // may take: a backspace that then stays may take some too.
+    let mut carried = 0;
+    let typed = loop {
+        let left: Vec<_> = texts.iter().map(|text| rubbed_out(text, carried)).collect();
+        let most = left.iter().map(|(_, takes)| *takes).max().unwrap_or(0);
+        if most <= carried {
+            // Between two texts nothing is on the line for sure.
+            break left
+                .into_iter()
+                .flat_map(|(text, _)| [text, "\n".into()])
+                .collect::<String>();
+        }
+        carried = most;
+    };
+    let mut keys = typed.chars().filter(|&c| is_key(c));
+    if keys.clone().all(|key| key == '\u{15}') {
+        return None;
+    }
+    let command = if keys.any(takes_away) || typed.contains('\t') {
+        let typed: String = typed.chars().filter(|&c| c != '\n').collect();
+        guard.spelled_with(&typed)
+    } else {
+        // How many characters of the text after it a key of one may take.
+        let carried = typed.split('\n').filter_map(|text| {
+            let (piece, taken) = pieces_of(text, 0).pop()?;
+            Some(taken.saturating_sub(piece.chars().count()))
+        });
+        let carried = carried.max().unwrap_or(0);
+        let mut pieces = Pieces::default();
+        for (piece, taken) in typed.split('\n').flat_map(|text| pieces_of(text, carried)) {
+            pieces.add(&piece, taken);
+        }
+        guard.put_together(&pieces)
+    };
+    command.map(|command| command.command.clone())
+}
+
+/// What `text` puts on the line between its keys, each with how many
+/// characters of its beginning the key before it may take, `carried` of the
+/// first. Besides a control key, IOS's help key, an Enter and what a console
+/// server may take for its escape ([`ESCAPES`]) part it.
+fn pieces_of(text: &str, carried: usize) -> Vec<(String, usize)> {
+    let mut pieces = Vec::new();
+    let mut piece = String::new();
+    let mut taken = carried;
+    let mut begins = true;
+    for c in text.chars() {
+        let takes = if c == '\r' {
+            Some(0)
+        } else {
+            may_take(c, begins)
+        };
+        begins = c == '\r';
+        match takes {
+            Some(takes) => pieces.push((
+                std::mem::take(&mut piece),
+                std::mem::replace(&mut taken, takes),
+            )),
+            None => piece.push(c),
+        }
+    }
+    pieces.push((piece, taken));
+    pieces
+}
+
+/// How many characters after `c` may never reach the line, if any: those a
+/// console server takes with its escape ([`ESCAPES`]), or the device with a
+/// control key or IOS's help key.
+fn may_take(c: char, begins: bool) -> Option<usize> {
+    if c == '?' {
+        return Some(KEY_TAKES);
+    }
+    ESCAPES
+        .iter()
+        .find(|(escape, _)| escape(c, begins))
+        .map(|(_, takes)| *takes)
+}
+
+/// `text` without each backspace or DEL that rubs out the character right
+/// before it, and that character: a plain one, which every device rubs out
+/// whole, and one that surely is on the line. A character that something
+/// before it may take ([`may_take`]), or that is an escape itself, may not
+/// be: the backspace after it then rubs out another, and stays. `carried`
+/// characters may be taken by what was typed before the text; how many the
+/// text may take of what comes next is returned too.
+fn rubbed_out(text: &str, carried: usize) -> (String, usize) {
+    // Each character, and whether it surely is on the line.
+    let mut left: Vec<(char, bool)> = Vec::new();
+    let mut takes = carried;
+    let mut begins = true;
+    for c in text.chars() {
+        let rubs_out = matches!(c, '\u{8}' | '\u{7f}')
+            && left
+                .last()
+                .is_some_and(|&(before, there)| there && matches!(before, ' '..='~'));
+        if rubs_out {
+            left.pop();
+            takes = takes.saturating_sub(1);
+        } else {
+            let own = may_take(c, begins);
+            left.push((c, takes == 0 && own.is_none()));
+            takes = takes.saturating_sub(1).max(own.unwrap_or(0));
+        }
+        begins = matches!(c, '\r' | '\n');
+    }
+    (left.into_iter().map(|(c, _)| c).collect(), takes)
+}
+
+/// The guarded command that `typed` runs, if any, as its lines read
 /// ([`AntiIdleText::guarded_by`]).
 fn guarded_in(typed: &str, guard: &CommandGuard) -> Option<String> {
-    let dropped: String = typed.chars().filter(|c| !is_hiding(*c)).collect();
-    let spaced: String = typed
-        .chars()
-        .map(|c| if is_hiding(c) { ' ' } else { c })
-        .collect();
-    let edited = line_edited(typed);
+    // No reading has a letter that is not in the text, so most texts are
+    // done here. A key may be read as a blank.
+    guard.spelled_with(&format!("{typed} "))?;
     // Each Enter as the core knows it, keypad Enter among them, and the
     // keys that run the line as Enter does: Ctrl-O in readline, Ctrl-Z in
     // IOS configuration mode.
@@ -483,25 +743,77 @@ fn guarded_in(typed: &str, guard: &CommandGuard) -> Option<String> {
         .iter()
         .fold(typed.to_string(), |run, enter| run.replace(enter, "\r"))
         .replace(['\u{f}', '\u{1a}'], "\r");
-    let variants = [typed, &dropped, &spaced, &edited, &run];
-    variants.iter().find_map(|variant| {
-        guard
-            .check(variant.split(['\r', '\n']))
-            .into_iter()
-            .next()
-            .map(|hit| hit.command)
-    })
+    let mut readings: Vec<String> = Vec::new();
+    for text in [typed, &run] {
+        readings.push(text.replace(is_key, ""));
+        readings.push(text.replace(is_key, " "));
+        readings.push(line_edited(text));
+    }
+    for (escape, takes) in ESCAPES {
+        readings.extend((1..=*takes).map(|taken| {
+            // The device gets what is left.
+            line_edited(&without_escapes(typed, *escape, taken))
+        }));
+    }
+    let mut read = HashSet::new();
+    readings
+        .iter()
+        .filter(|reading| read.insert(reading.as_str()))
+        .find_map(|reading| {
+            guard
+                .check(reading.split(['\r', '\n']))
+                .into_iter()
+                .next()
+                .map(|hit| hit.command)
+        })
 }
 
-/// A character that could hide a command from the guard: a control
-/// character other than a line break, or one that shows as nothing.
-fn is_hiding(c: char) -> bool {
-    (c.is_control() && c != '\r' && c != '\n') || crate::platform::invisible(c)
+/// Whether a character is an escape, given whether it begins a line.
+type Escape = fn(char, bool) -> bool;
+
+/// What a console server may take for its escape, with how many characters
+/// after it: `~`, a control key, or another mark that begins a line (a
+/// server's escape can be changed). A letter is not known for one.
+const ESCAPES: &[(Escape, usize)] = &[
+    (|c, _| c == '~', TILDE_TAKES),
+    (|c, _| is_key(c), KEY_TAKES),
+    (|c, begins| begins && c.is_ascii_punctuation(), TILDE_TAKES),
+];
+
+/// `typed` as it leaves a console server that takes each `escape` and the
+/// `taken` characters after it out of it.
+fn without_escapes(typed: &str, escape: Escape, taken: usize) -> String {
+    let mut left = String::new();
+    let mut skip = 0;
+    let mut begins = true;
+    for c in typed.chars() {
+        if matches!(c, '\r' | '\n') {
+            (skip, begins) = (0, true);
+            left.push(c);
+            continue;
+        }
+        if skip > 0 {
+            skip -= 1;
+        } else if escape(c, begins) {
+            skip = taken;
+        } else {
+            left.push(c);
+        }
+        begins = false;
+    }
+    left
+}
+
+/// A character that could hide a command from the guard: a control key
+/// (no line break, nor a tab, which the guard reads itself), or a character
+/// that shows as nothing.
+fn is_key(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\r' | '\n' | '\t')) || crate::platform::invisible(c)
 }
 
 /// `text` as a line editor leaves it: backspace and DEL erase the
 /// character before, Ctrl-W the word before, Ctrl-U the line so far; other
-/// hiding characters are dropped.
+/// keys are dropped.
 fn line_edited(text: &str) -> String {
     let mut edited = String::new();
     for c in text.chars() {
@@ -521,7 +833,7 @@ fn line_edited(text: &str) -> String {
                 let start = edited.rfind([' ', '\r', '\n']).map_or(0, |at| at + 1);
                 edited.truncate(start);
             }
-            c if is_hiding(c) => {}
+            c if is_key(c) => {}
             c => edited.push(c),
         }
     }

@@ -64,6 +64,8 @@ export const MAX_LOG_MAX_SIZE_MIB = 10_240;
 export const MAX_INTERVAL_SECONDS = 86_400;
 export const MAX_KEEPALIVE_MAX = 100;
 export const MAX_ANTI_IDLE_SEND_BYTES = 256;
+/** The core's limit on the break sequence (bytes). */
+export const MAX_BREAK_SEQUENCE_BYTES = 32;
 
 /** A number of seconds, or "off". */
 export type Interval = number | "off";
@@ -120,6 +122,9 @@ export interface Settings {
   /** What anti-idle types into the device (null: nothing the device
    * shows). Never sent in the multi-send group. */
   anti_idle_send: string | null;
+  /** What Send break types in an SSH or raw TCP session (null: such a
+   * session has no break, #136). */
+  break_sequence: string | null;
   logging: boolean | null;
   /** Whether an upload is checked on the device with its platform's
    * checksum command (#166); on unless set. */
@@ -321,6 +326,7 @@ export interface EffectiveSettings {
   /** Off by default. */
   anti_idle: Effective<Interval>;
   anti_idle_send: Effective<string> | null;
+  break_sequence: Effective<string> | null;
   logging: Effective<boolean>;
   /** On by default. */
   verify_uploads: Effective<boolean>;

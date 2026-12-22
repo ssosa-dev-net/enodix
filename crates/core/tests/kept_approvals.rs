@@ -2,7 +2,8 @@
 //! in, with what it covers and when it was given, and one or all of them
 //! are taken back (#211). That a session asks again once its approval is
 //! taken back is in the tests of each question (`agent_forwarding.rs`,
-//! `workspace_forwards.rs`, `proxy_command.rs`, `keepalive_anti_idle.rs`).
+//! `workspace_forwards.rs`, `proxy_command.rs`, `keepalive_anti_idle.rs`,
+//! `break_sequence.rs`).
 
 mod support;
 
@@ -21,7 +22,7 @@ use enodix_core::approvals::{
 use enodix_core::job::{self, JobOptions, StartError};
 use enodix_core::platform::{built_in_platform, PlatformDefinition};
 use enodix_core::session::{
-    AgentApprovals, AgentForwardingKey, RemoteForwardApprovals, RemoteForwardKey,
+    AgentApprovals, AgentForwardingKey, AntiIdleText, RemoteForwardApprovals, RemoteForwardKey,
 };
 use enodix_core::workspace::Workspace;
 use serde_json::{json, Value};
@@ -105,6 +106,7 @@ fn give_every_kind(data: &Path) {
         .unwrap();
     approvals.approve_proxy_command(proxy()).unwrap();
     approvals.approve_anti_idle_text("show clock").unwrap();
+    approvals.approve_break_sequence("~b").unwrap();
     approvals
         .approve_retention(RetentionKey {
             workspace: "w1".into(),
@@ -208,6 +210,13 @@ fn every_kind_is_listed_with_what_it_covers_and_when_it_was_given() {
     );
     let text = one(&list, ApprovalKind::AntiIdleText);
     assert_eq!(values(text, "Text"), ["show clock"]);
+    let sequence = one(&list, ApprovalKind::BreakSequence);
+    assert_eq!(values(sequence, "Text"), ["~b"]);
+    assert!(
+        sequence.allows.contains("Send break"),
+        "{}",
+        sequence.allows
+    );
     let retention = one(&list, ApprovalKind::Retention);
     assert_eq!(
         values(retention, "Setting"),
@@ -541,6 +550,9 @@ fn each_kind_taken_back_is_no_longer_approved() {
     assert!(!approvals.platform_approved(&definition("mine").digest()));
     assert!(!approvals.login_backup_approved(&backup_of("r1.yaml")));
     assert!(!approvals.proxy_command_approved(&proxy()));
+    let digest = |text: &str| AntiIdleText::new(text).digest();
+    assert!(!approvals.anti_idle_text_approved(&digest("show clock")));
+    assert!(!approvals.break_sequence_approved(&digest("~b")));
     assert!(!approvals.retention_approved(Some("w1"), "r1.yaml", RetentionKind::BackupVersions, 5));
     assert!(!AgentApprovals::in_data_folder(data.path()).approved(&agent_to("r1.yaml")));
     assert!(
@@ -577,7 +589,8 @@ fn taking_all_back_empties_every_file() {
     let data = TempDir::new().unwrap();
     give_every_kind(data.path());
     let taken = KeptApprovals::in_data_folder(data.path()).take_back_all();
-    assert_eq!((taken.taken, taken.failed.len()), (9, 0));
+    let every = ApprovalKind::ALL.len();
+    assert_eq!((taken.taken, taken.failed.len()), (every, 0));
     assert_eq!(list(data.path()).approvals, []);
     assert!(
         !RemoteForwardApprovals::in_data_folder(data.path()).approved(&forward("L 8080:db:5432"))
@@ -599,7 +612,8 @@ fn an_unreadable_file_is_said_and_left_as_it_is() {
         fs::write(&file, bad).unwrap();
 
         let listed = list(data.path());
-        assert_eq!(listed.approvals.len(), 8);
+        let others = ApprovalKind::ALL.len() - 1;
+        assert_eq!(listed.approvals.len(), others);
         assert_eq!(listed.unreadable.len(), 1);
         assert_eq!(listed.unreadable[0].file, file.display().to_string());
         assert!(!listed.unreadable[0].reason.is_empty());
@@ -612,7 +626,7 @@ fn an_unreadable_file_is_said_and_left_as_it_is() {
             other => panic!("{other:?}"),
         }
         let taken = kept.take_back_all();
-        assert_eq!(taken.taken, 8);
+        assert_eq!(taken.taken, others);
         assert_eq!(taken.failed.len(), 1);
         assert_eq!(taken.failed[0].file, file.display().to_string());
         assert_eq!(fs::read_to_string(&file).unwrap(), bad);
@@ -645,21 +659,24 @@ fn hidden_characters_are_written_out() {
     assert!(values(backup, "Workspace")[0].contains(r"w\u{202E}1"));
 }
 
-/// An anti-idle text counts by its hash: a text beside another one's hash
-/// is not what was approved.
+/// An anti-idle text counts by its hash, and so does a break sequence: a
+/// text beside another one's hash is not what was approved.
 #[test]
-fn an_anti_idle_text_that_is_not_its_hashs_is_said() {
+fn a_typed_text_that_is_not_its_hashs_is_said() {
     let data = TempDir::new().unwrap();
     let approvals = Approvals::in_data_folder(data.path());
     approvals.approve_anti_idle_text("show clock").unwrap();
+    approvals.approve_break_sequence("show clock").unwrap();
     let file = data.path().join(FILE_NAME);
     let changed = fs::read_to_string(&file)
         .unwrap()
         .replace("show clock", "harmless");
     fs::write(&file, changed).unwrap();
     let listed = list(data.path());
-    let note = one(&listed, ApprovalKind::AntiIdleText).note.unwrap();
-    assert!(note.contains("not the one the hash is of"), "{note}");
+    for kind in [ApprovalKind::AntiIdleText, ApprovalKind::BreakSequence] {
+        let note = one(&listed, kind).note.unwrap();
+        assert!(note.contains("not the one the hash is of"), "{note}");
+    }
 }
 
 /// Two copies of the app (two handles) giving and taking back approvals at
