@@ -16,6 +16,7 @@ mod agent;
 mod app;
 mod files;
 mod forwards;
+mod ftp;
 mod layouts;
 mod paste;
 mod python;

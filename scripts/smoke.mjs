@@ -101,6 +101,9 @@ const FORWARD_PORT = 22729;
 const TFTP_PORT = 22740;
 // Where the temporary SFTP server listens (#137), on 127.0.0.1 (TCP).
 const SFTP_PORT = 22750;
+// Where the temporary FTP server listens (#137), on 127.0.0.1 (TCP). Its
+// passive transfers use the ports it always does (28021-28036).
+const FTP_PORT = 22760;
 const DEVTOOLS_PORT = 9333;
 // A port of this computer nobody listens on, for the refused connection.
 const CLOSED_PORT = 1;
@@ -4172,6 +4175,8 @@ async function main() {
   await tftpServer({ evaluate, screenshot, step });
 
   await sftpServer({ evaluate, screenshot, step });
+
+  await ftpServer({ evaluate, screenshot, step });
 
   await secureCrtImport({ evaluate, fillForm, text, screenshot, step });
 
@@ -8715,6 +8720,226 @@ async function sftpServer({ evaluate, screenshot, step }) {
     return after.refused !== undefined;
   });
   step("Stop in the status line closed the SFTP server's port");
+}
+
+/**
+ * Fetches `file` from the FTP server on 127.0.0.1:`port` as a device does:
+ * logs in, asks for a passive port (`PASV`) and reads the file from it.
+ * `{ data, transferPort }`, or `{ error }` with what went wrong.
+ */
+async function ftpGet(port, { username, password }, file, wait = 5000) {
+  const control = tcpConnect(port, "127.0.0.1");
+  let text = "";
+  let gone = null;
+  let wake = () => {};
+  control.on("data", (chunk) => {
+    text += chunk.toString("latin1");
+    wake();
+  });
+  control.on("error", (error) => {
+    gone = error.code ?? "error";
+    wake();
+  });
+  control.on("close", () => {
+    gone ??= "closed";
+    wake();
+  });
+  /** The next reply (all here are one line), which must start with `code`. */
+  const reply = async (code) => {
+    const until = Date.now() + wait;
+    while (!text.includes("\r\n")) {
+      if (gone) throw new Error(`${gone}, not ${code}`);
+      if (Date.now() > until) throw new Error(`no ${code} in time`);
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 200);
+        wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+    }
+    const line = text.slice(0, text.indexOf("\r\n"));
+    text = text.slice(line.length + 2);
+    if (!line.startsWith(`${code} `)) throw new Error(line);
+    return line;
+  };
+  const say = (command, code) => {
+    control.write(`${command}\r\n`);
+    return reply(code);
+  };
+  try {
+    await reply(220);
+    await say(`USER ${username}`, 331);
+    await say(`PASS ${password}`, 230);
+    await say("TYPE I", 200);
+    const passive = await say("PASV", 227);
+    const numbers = passive.match(/\((\d+(?:,\d+){5})\)/)[1].split(",");
+    const transferPort = Number(numbers[4]) * 256 + Number(numbers[5]);
+    const transfer = tcpConnect(transferPort, "127.0.0.1");
+    const received = new Promise((resolve, reject) => {
+      const chunks = [];
+      transfer.on("data", (chunk) => chunks.push(chunk));
+      transfer.on("end", () => resolve(Buffer.concat(chunks).toString()));
+      transfer.on("error", reject);
+    });
+    // Waited for below, or not at all when the server refuses the file.
+    received.catch(() => {});
+    try {
+      await say(`RETR ${file}`, 150);
+      const data = await received;
+      await reply(226);
+      await say("QUIT", 221);
+      return { data, transferPort };
+    } finally {
+      transfer.destroy();
+    }
+  } catch (error) {
+    return { error: String(error.message ?? error) };
+  } finally {
+    control.destroy();
+  }
+}
+
+/**
+ * The temporary FTP server (#137): the palette opens its panel, which says
+ * that FTP is not encrypted and starts read only, for the open sessions'
+ * devices, on port 21 by default. Started on 127.0.0.1 answering any
+ * address, it shows the login made for this start and is in the status
+ * line; a device logs in and fetches a file over a passive port of those
+ * the panel names, a path outside the folder and an anonymous login are
+ * refused; Stop in the status line closes it.
+ */
+async function ftpServer({ evaluate, screenshot, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const SMOKE_CONFIG = "hostname smoke\n";
+  const folder = join(userData, "ftp");
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "smoke.cfg"), SMOKE_CONFIG);
+
+  await pressKey(evaluate, "k", "KeyK", CTRL);
+  await until("the palette", () => exists("input[name=palette-query]"));
+  await paletteChoose(
+    evaluate,
+    "ftp server",
+    '[data-palette-command="ftp-server"]',
+  );
+  await until("the FTP panel's form", () =>
+    exists("[data-dialog=ftp] [data-ftp-form]"),
+  );
+  await until("the FTP panel's addresses", () =>
+    evaluate(
+      `document.querySelectorAll("[name=ftp-address] option").length > 0`,
+    ),
+  );
+  const defaults = await evaluate(`(() => {
+    const field = (name) => document.querySelector("[name=" + name + "]");
+    return {
+      any: field("ftp-any-address").checked,
+      write: field("ftp-allow-write").checked,
+      port: field("ftp-port").value,
+      minutes: field("ftp-minutes").value,
+      warning: document.querySelector("[data-ftp-warning]")?.textContent ?? "",
+    };
+  })()`);
+  if (
+    defaults.any ||
+    defaults.write ||
+    defaults.port !== "21" ||
+    defaults.minutes !== "30" ||
+    !defaults.warning.includes("not encrypted")
+  )
+    fail(`the FTP form's defaults: ${json(defaults)}`);
+  if (await exists("[data-status-line] [data-status-ftp]"))
+    fail("the status line shows an FTP server before one started");
+
+  await evaluate(`(() => {
+    const set = (name, value, event) => {
+      const input = document.querySelector("[name=" + name + "]");
+      if (input.type === "checkbox") input.checked = value;
+      else input.value = value;
+      input.dispatchEvent(new Event(event, { bubbles: true }));
+    };
+    set("ftp-folder", ${json(folder)}, "input");
+    set("ftp-address", "127.0.0.1", "change");
+    set("ftp-port", ${json(String(FTP_PORT))}, "input");
+    set("ftp-minutes", "5", "input");
+    set("ftp-any-address", true, "change");
+  })()`);
+  await until("the FTP loopback note", () => exists("[data-ftp-loopback]"));
+  await mouseClick(evaluate, "[data-ftp-start]");
+  const address = `127.0.0.1:${FTP_PORT}`;
+  await until("the FTP server listening", async () => {
+    const error = await evaluate(
+      `document.querySelector("[data-ftp-error]")?.textContent ?? ""`,
+    );
+    if (error) fail(`the FTP server did not start: ${error}`);
+    return exists(`[data-ftp-running="${address}"]`);
+  });
+  const login = await evaluate(`(() => {
+    const text = (selector) => document.querySelector(selector)?.textContent ?? "";
+    return {
+      username: text("[data-ftp-username]"),
+      password: text("[data-ftp-password]"),
+      ports: text("[data-ftp-passive-ports]"),
+    };
+  })()`);
+  if (
+    login.username.length < 8 ||
+    login.password.length < 16 ||
+    !/^\d+-\d+$/.test(login.ports)
+  )
+    fail(`the FTP server's login and passive ports: ${json(login)}`);
+  await until("the FTP server in the status line", () =>
+    exists(`[data-status-line] [data-status-ftp="${address}"]`),
+  );
+
+  const fetched = await ftpGet(FTP_PORT, login, "smoke.cfg");
+  const [first, last] = login.ports.split("-").map(Number);
+  if (
+    fetched.data !== SMOKE_CONFIG ||
+    fetched.transferPort < first ||
+    fetched.transferPort > last
+  )
+    fail(`a device's fetch from the FTP server: ${json(fetched)}`);
+  const outside = await ftpGet(FTP_PORT, login, "../app-data/preferences.json");
+  if (!outside.error?.startsWith("550"))
+    fail(`a path outside the FTP folder was not refused: ${json(outside)}`);
+  const anonymous = await ftpGet(
+    FTP_PORT,
+    { username: "anonymous", password: "smoke@example.com" },
+    "smoke.cfg",
+  );
+  if (!anonymous.error?.startsWith("530"))
+    fail(`an anonymous login was not refused: ${json(anonymous)}`);
+  await until("the fetch and the refusals in the FTP log", () =>
+    evaluate(`(() => {
+      const row = (file) => document.querySelector('[data-ftp-log-row="' + file + '"]')?.dataset.ftpOutcome;
+      return row("/smoke.cfg") === "sent" && row("../app-data/preferences.json") === "refused" && row("anonymous") === "refused";
+    })()`),
+  );
+  await checkContrast(evaluate, "FTP panel");
+  await screenshot("ftp-panel");
+  step(
+    "the FTP panel started a server on 127.0.0.1 with a login of its own, said not to be encrypted; a device fetched a file over a passive port; a path outside the folder and an anonymous login were refused",
+  );
+
+  await mouseClick(evaluate, "[data-ftp-close]");
+  await until(
+    "the FTP panel closed",
+    async () => !(await exists("[data-dialog=ftp]")),
+  );
+  await mouseClick(evaluate, "[data-status-line] [data-ftp-stop]");
+  await until(
+    "the FTP server gone from the status line",
+    async () => !(await exists("[data-status-line] [data-status-ftp]")),
+  );
+  await until("the FTP server's port closed", async () => {
+    const after = await tcpGreeting(FTP_PORT, 1500);
+    return after.refused !== undefined;
+  });
+  step("Stop in the status line closed the FTP server's port");
 }
 
 async function exportHosts({ evaluate, step }) {

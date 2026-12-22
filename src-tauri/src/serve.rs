@@ -1,6 +1,6 @@
 //! What the temporary servers' commands share (#137): telling every window
-//! of a server's changes, until it has stopped. The TFTP (`tftp.rs`) and
-//! SFTP (`sftp.rs`) commands are thin adapters over
+//! of a server's changes, until it has stopped. The TFTP (`tftp.rs`), SFTP
+//! (`sftp.rs`) and FTP (`ftp.rs`) commands are thin adapters over
 //! `enodix_core::serve`; only they start a server, from their panels.
 
 use std::time::Duration;

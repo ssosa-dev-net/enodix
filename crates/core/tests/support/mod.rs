@@ -105,6 +105,7 @@ pub mod checksum;
 pub mod console;
 pub mod credentials;
 pub mod forwards;
+pub mod ftp_device;
 pub mod http;
 pub mod jobs;
 pub mod keychain;
