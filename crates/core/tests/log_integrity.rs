@@ -84,6 +84,21 @@ fn check(root: &Path) -> LogCheck {
     check_logs(root, None).unwrap()
 }
 
+/// What the check finds once `ends` logs of the record have their end, one of
+/// a session whose log gave up among them. Closing that session does not wait
+/// for its last line if the device sent more after the failed write.
+async fn check_once_ended(root: &Path, ends: usize) -> LogCheck {
+    let until = Instant::now() + LONG;
+    loop {
+        assert!(wait_until_recorded(root, LONG));
+        let whole = check(root);
+        if whole.unchanged >= ends || !whole.passed || Instant::now() > until {
+            return whole;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// What was found, as `(kind, file)`.
 fn found(check: &LogCheck) -> Vec<(LogFindingKind, String)> {
     check
@@ -868,9 +883,8 @@ async fn a_log_that_gave_up_is_recorded_as_it_was_left() {
     while !matches!(events.next().await.unwrap(), SessionEvent::LogFailed(_)) {}
     manager.close(id).unwrap();
     while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
-    assert!(wait_until_recorded(temp.path(), LONG));
 
-    let whole = check(temp.path());
+    let whole = check_once_ended(temp.path(), 1).await;
     assert!(whole.passed, "{whole:?}");
     assert_eq!(whole.unchanged, 1);
     let record = fs::read_to_string(&records(temp.path())[0]).unwrap();
@@ -931,7 +945,9 @@ async fn a_log_that_cannot_be_closed_as_the_next_begins_keeps_what_it_holds() {
             }
         }
         session.close().await;
-        assert!(wait_until_recorded(temp.path(), LONG));
+        // The files of the next part were begun, and nothing came of them.
+        let each = 1 + usize::from(raw);
+        let whole = check_once_ended(temp.path(), each).await;
 
         let what = format!("raw {raw}, file {fails}");
         let logs = logs_of(temp.path(), "r1");
@@ -946,10 +962,7 @@ async fn a_log_that_cannot_be_closed_as_the_next_begins_keeps_what_it_holds() {
         // The raw file is larger, and reaches the size first.
         assert!(output.len() as u64 > SIZE / 2, "{what}: {}", output.len());
         assert!(expected.starts_with(output), "{what}");
-        let whole = check(temp.path());
         assert!(whole.passed, "{what}: {whole:?}");
-        // The files of the next part were begun, and nothing came of them.
-        let each = 1 + usize::from(raw);
         assert_eq!(
             (whole.unchanged, whole.unfinished.len()),
             (each, each),
@@ -1006,9 +1019,8 @@ async fn a_log_that_gave_up_after_its_host_was_renamed_is_not_taken_for_another(
         SessionEvent::LogFailed(_)
     ) {}
     first.close().await;
-    assert!(wait_until_recorded(logs.root(), LONG));
 
-    let whole = check(logs.root());
+    let whole = check_once_ended(logs.root(), 2).await;
     assert!(whole.passed, "{whole:#?}");
     assert_eq!((whole.unchanged, whole.unfinished.len()), (2, 0));
 }
@@ -1930,7 +1942,7 @@ async fn whatever_the_app_does_passes_and_what_others_do_is_told() {
 }
 
 async fn a_life_of_a_log_folder(seed: u64) {
-    let mut world = World::new(seed).await;
+    let mut world = World::new(seed, 2, |logs| logs).await;
     let mut kept: Option<String> = None;
     for steps in [12, 8] {
         world.live(steps).await;
