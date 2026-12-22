@@ -379,11 +379,8 @@ impl Sender {
         // Read as the host starts, as for the other jobs (#89): a
         // destination taken from a definition from the workspace that is
         // not approved is never written to.
-        if let Some(platform) = &host.work.platform {
-            if !self.approvals.trusts(platform) {
-                let reason = super::platform_not_approved(platform, "nothing was sent to it");
-                return self.finish(host, HostState::Failed { reason }, None);
-            }
+        if let Err(refused) = self.approved(&host) {
+            return self.finish(host, refused, None);
         }
         // A pinned file (#159) is checked before anything is sent: other
         // bytes in its place never reach the device.
@@ -414,6 +411,10 @@ impl Sender {
                 return self.finish(host, HostState::Failed { reason }, None);
             }
         }
+        // It may have waited long for its place (#211).
+        if let Err(refused) = self.approved(&host) {
+            return self.finish(host, refused, None);
+        }
         self.state(HostState::Connecting);
         let ready = tokio::select! {
             ready = self.connect(&host, &logins) => ready,
@@ -428,6 +429,14 @@ impl Sender {
         result
     }
 
+    /// Whether `host` may still be sent to: its destination is not taken
+    /// from a definition that is not approved now.
+    fn approved(&self, host: &PlannedHost) -> Result<(), HostState> {
+        let refused =
+            super::refused_platform(&self.approvals, &host.work, "nothing was sent to it");
+        refused.map_or(Ok(()), |reason| Err(failed(reason)))
+    }
+
     /// Connects, reaches the host's files and, without overwrite, looks
     /// whether the file is there; the host's final state if it ends here.
     async fn connect(
@@ -438,6 +447,11 @@ impl Sender {
         let remote = remote(host);
         let (ready, said) = open_link(host, logins, &self.known_hosts, "sending").await?;
         self.line(&said);
+        // The login took its time too: it may have asked a secret manager.
+        if let Err(refused) = self.approved(host) {
+            close_connection(ready.connection).await;
+            return Err(refused);
+        }
         if self.overwrite {
             return Ok(ready);
         }

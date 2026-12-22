@@ -590,9 +590,14 @@ async fn local_echo_hides_what_is_typed_at_a_question_after_an_enter_the_device_
         told.shows_the_command(case.name);
     }
 
-    // The same with a pattern that asks for the start of the line, and for
-    // the blank after the question.
-    for question in [r"(?i)^token:\s*$", "^PIN:|^Token:", "Token: $"] {
+    // The same with a pattern that asks for the start of the line, or for
+    // the blank after the question, or that has a part that may be left out.
+    for question in [
+        r"(?i)^token:\s*$",
+        "^PIN:|^Token:",
+        "Token: $",
+        r"^(?:[\w-]+)? ?Token:",
+    ] {
         let definition = OWN_QUESTIONS.replace("'Token:'", &format!("'{question}'"));
         for approved in [Definition::Approved, Definition::NotApproved] {
             let device =

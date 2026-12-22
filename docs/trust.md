@@ -1756,7 +1756,11 @@ The tab says after each save whether it approved.
 - **What already runs is not stopped.** An open session keeps its forwards,
   the forwarded agent, its proxy command, its anti-idle text and the log
   folder it writes to until it ends. Close the tab to end them now; one
-  forward can be stopped in the session's header.
+  forward can be stopped in the session's header. A running job finishes the
+  hosts it is at work on. It looks at the approval again when a host's turn
+  comes, however long the host waited for its place, a serial port or a
+  secret manager, and once more after logging in, before the first command or
+  file goes to it. A backup on login does the same.
 - **Another copy of the app that hangs while it saves an approval** holds
   this one up for a few seconds at most: what you were approving or taking back
   then fails, and the app says it could not get the lock.

@@ -187,6 +187,13 @@ pub(super) async fn run(
     let mut secret = (target.line.local_echo != LocalEcho::Off)
         .then(|| login_answer::SecretQuestion::new(answers.as_ref()));
     let mut login = answers.and_then(login_answer::LoginWatch::of);
+    // Whether the definition is approved, for what is typed to be hidden,
+    // if that could not be read now; it may be long after the login.
+    let unsettled = secret
+        .as_ref()
+        .and_then(login_answer::SecretQuestion::unsettled);
+    let settled = login_answer::settled(unsettled.cloned());
+    tokio::pin!(settled);
     let reason = loop {
         // Ended once done, and at a lock of the vault (#355).
         if login.as_ref().is_some_and(|watch| !watch.watching()) || link.login_locked() {
@@ -252,7 +259,24 @@ pub(super) async fn run(
                     }
                 }
             }
+            approved = &mut settled,
+                if secret.as_ref().is_some_and(|secret| secret.unsettled().is_some()) =>
+            {
+                if let Some(secret) = &mut secret {
+                    secret.settle(approved);
+                }
+            }
             answerable = login_answer::answerable(login.as_ref()), if login_due.is_some() => {
+                // Before the login goes on: its next question is hidden. One
+                // that goes on by the defaults, as nobody approved the
+                // definition, is answerable without any approval.
+                if let Some(secret) = &mut secret {
+                    match answerable {
+                        login_answer::Answerable::Yes => secret.settle(true),
+                        login_answer::Answerable::NeverApproved => secret.settle(false),
+                        _ => {}
+                    }
+                }
                 // Never an answer after a lock of the vault (#355), nor by
                 // a definition whose approval was taken back or cannot be
                 // read (#211).

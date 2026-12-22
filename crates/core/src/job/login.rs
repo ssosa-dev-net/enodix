@@ -34,6 +34,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
+use super::run::Allowed;
 use super::{given, BackupWork, EnableSecret, HostWork, PlannedHost, DEFAULT_COMMAND_TIMEOUT};
 use crate::approvals::{Approvals, LoginBackupKey};
 use crate::configs::{ConfigStore, GitOutcome, SaveOutcome};
@@ -504,6 +505,7 @@ impl WhenConnected for LoginBackup {
             if backup.locked(&session) {
                 return refused(&session);
             }
+            let mut allowed = Allowed::LoginBackup(backup.key.clone());
             if !backup.approved() {
                 let decision = backup.ask(&session).await;
                 // A lock while it asked: whatever the answer, it does not
@@ -515,6 +517,7 @@ impl WhenConnected for LoginBackup {
                     Some(LoginBackupDecision::Always) => {
                         if let Err(reason) = backup.approve() {
                             session.report_backup(LoginBackupOutcome::NotKept { reason });
+                            allowed = Allowed::ThisOnce;
                         }
                     }
                     Some(LoginBackupDecision::NotNow) => {
@@ -550,7 +553,7 @@ impl WhenConnected for LoginBackup {
                 (backup.store, backup.workspace),
                 backup.command_timeout,
                 session.logins_as_of(),
-                approvals,
+                (approvals, allowed),
             )
             .await;
             let outcome = match (result.backup, result.state) {

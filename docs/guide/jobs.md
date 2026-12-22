@@ -487,7 +487,9 @@ The approval is kept in the app's data folder, never in the workspace, and
 covers the definition exactly as you read it: when any command, pattern or
 name in it is changed in the workspace, it asks again. The same definition
 in another workspace needs no second approval. Built-in definitions need none. Preferences lists what
-you approved and [takes it back](sessions.md#taking-an-approval-back).
+you approved and [takes it back](sessions.md#taking-an-approval-back). Taken
+back while a job runs, the hosts still waiting for their turn are refused and
+nothing is sent to them.
 
 Saving in the **Platform definitions** tab approves the definition as you
 saved it, on this computer only, when you had read all of it: when it is a
