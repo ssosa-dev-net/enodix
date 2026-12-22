@@ -52,7 +52,8 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
+use regex_syntax::ast::{self, AssertionKind, Ast, Span};
 use serde::Serialize;
 use zeroize::Zeroize;
 
@@ -66,7 +67,8 @@ pub const SETTLE: Duration = Duration::from_millis(250);
 /// How long after the device's first output the session still answers.
 pub const MAX_TIME: Duration = Duration::from_secs(30);
 
-/// How much output the session watches at most, from the device's first.
+/// How much output the session watches at most, from the device's first,
+/// in bytes of UTF-8.
 pub const MAX_OUTPUT: usize = 32 * 1024;
 
 /// The username question when the platform sets none: `Username:`,
@@ -122,6 +124,9 @@ pub struct LoginAnswers {
     /// `None`: the profile logs in with a key or the agent, so only the
     /// username question is answered.
     password: Option<String>,
+    /// The password questions of the host's platform, approved or not:
+    /// they only hide what is typed ([`SecretQuestion`]).
+    hiding: Vec<String>,
     /// The session enters enable mode after the login it answered.
     enable: bool,
     /// The profile's enable secret, if it has one.
@@ -145,6 +150,7 @@ impl LoginAnswers {
             profile,
             username,
             password: password.filter(|password| !password.is_empty()),
+            hiding: Vec::new(),
             enable: false,
             enable_secret: None,
             managed_password: None,
@@ -226,6 +232,15 @@ impl LoginAnswers {
         } else {
             secret.zeroize();
         }
+        self
+    }
+
+    /// These answers, with the password `questions` of the host's platform,
+    /// whether or not the user approved its definition: at them the
+    /// session's own echo shows nothing typed. Nothing is ever answered,
+    /// nor sent, by them.
+    pub(crate) fn hiding_at(mut self, questions: Vec<String>) -> Self {
+        self.hiding = questions;
         self
     }
 
@@ -384,12 +399,115 @@ impl WholeLine {
         )
     }
 
+    /// `pattern` as what is typed is hidden by, never answered: it matches
+    /// at the end of a line too, after anything but a letter, a digit or
+    /// `_`, as a device may ask on the line of its prompt or of a refusal
+    /// (`Bad token. Token:`). One that matches nothing at all would do so
+    /// at the end of most lines, so it has to match the whole line. The
+    /// start of the line that it asks for (`^`, `\A`, wherever it stands in
+    /// the pattern) is not where the question starts, so it is not asked
+    /// for. `None` if it cannot be used.
+    ///
+    /// One from a definition nobody approved is `limited` to
+    /// [`MAX_HIDING_PATTERN`] and [`MAX_HIDING_SIZE`]: matching takes time
+    /// in proportion to the line (which is bounded too) and to the compiled
+    /// pattern (the regex crate never backtracks), so none can hold the
+    /// session up.
+    fn hiding(pattern: &str, limited: bool) -> Option<Self> {
+        if limited && pattern.len() > MAX_HIDING_PATTERN {
+            return None;
+        }
+        let compile = |pattern: &str| {
+            let mut builder = RegexBuilder::new(pattern);
+            if limited {
+                builder
+                    .size_limit(MAX_HIDING_SIZE)
+                    .dfa_size_limit(MAX_HIDING_SIZE);
+            }
+            builder.build().ok()
+        };
+        // On its own first, as in `new`.
+        let anchored = |before: &str, pattern: &str| {
+            compile(pattern)?;
+            compile(&format!(r"\A{before}(?:{pattern})\z"))
+        };
+        let whole = anchored("", pattern)?;
+        if whole.is_match("") {
+            return Some(Self(whole));
+        }
+        let anywhere = Some(pattern)
+            .map(|parsed| without_line_start(parsed).to_string())
+            .and_then(|pattern| anchored(r"(?:.*\W)?", &pattern));
+        Some(Self(anywhere.unwrap_or(whole)))
+    }
+
+    /// Whether what is typed after `line` is hidden, for one made with
+    /// [`Self::hiding`]: a pattern may ask for the blank after its question,
+    /// so the line counts as it is and without the blanks around it.
+    fn hides_after(&self, line: &str) -> bool {
+        let trimmed = line.trim_matches([' ', '\t']);
+        self.0.is_match(trimmed) || (trimmed != line && self.0.is_match(line))
+    }
+
     /// Whether the pattern matches all of `line` but the blanks around it.
     fn matches(&self, line: &str) -> bool {
         let line = line.trim_matches([' ', '\t']);
         self.0
             .find(line)
             .is_some_and(|found| found.start() == 0 && found.end() == line.len())
+    }
+}
+
+/// `pattern` without its assertions of the start of the text or of a line
+/// (`^`, `\A`): it matches where it did, and further on in a line too. They
+/// are cut out of it as it was written, and the rest stays as it is: written
+/// out again by the parser, it could lose a match (`(?:x+)?` becomes `x+?`).
+fn without_line_start(pattern: &str) -> String {
+    let mut rest = pattern.to_owned();
+    if let Ok(parsed) = ast::parse::Parser::new().parse(pattern) {
+        let Ok(starts) = ast::visit(&parsed, LineStarts::default());
+        for start in starts.iter().rev() {
+            rest.replace_range(start.start.offset..start.end.offset, "");
+        }
+    }
+    rest
+}
+
+/// Where a pattern asks for the start of the text or of a line, in order.
+#[derive(Default)]
+struct LineStarts(Vec<Span>);
+
+impl LineStarts {
+    /// Whether `ast` is such an assertion, repeated (`^*`) or not.
+    fn is_one(ast: &Ast) -> bool {
+        match ast {
+            Ast::Assertion(assertion) => matches!(
+                assertion.kind,
+                AssertionKind::StartLine | AssertionKind::StartText
+            ),
+            Ast::Repetition(repetition) => Self::is_one(&repetition.ast),
+            _ => false,
+        }
+    }
+}
+
+impl ast::Visitor for LineStarts {
+    type Output = Vec<Span>;
+    type Err = std::convert::Infallible;
+
+    fn finish(self) -> Result<Self::Output, Self::Err> {
+        Ok(self.0)
+    }
+
+    fn visit_pre(&mut self, ast: &Ast) -> Result<(), Self::Err> {
+        let span = ast.span();
+        // Not again what a repetition already found repeats.
+        let found = self.0.last();
+        let found = found.is_some_and(|last| span.start.offset < last.end.offset);
+        if !found && Self::is_one(ast) {
+            self.0.push(*span);
+        }
+        Ok(())
     }
 }
 
@@ -446,7 +564,7 @@ impl LoginWatch {
         self.stop();
     }
 
-    /// The device sent `bytes` (as received, before any conversion).
+    /// The device sent `bytes` (in UTF-8, as the terminal gets them).
     pub(super) fn output(&mut self, bytes: &[u8], now: Instant) {
         if self.done {
             return;
@@ -619,52 +737,113 @@ impl LoginWatch {
 /// question, and a device that never ends a line cannot make it grow.
 const MAX_QUESTION_LINE: usize = 1024;
 
+/// The longest pattern, in bytes, that a definition nobody approved may
+/// hide typed input with, and how large it may grow compiled, in bytes.
+const MAX_HIDING_PATTERN: usize = 1024;
+const MAX_HIDING_SIZE: usize = 256 * 1024;
+
 /// Whether the device's last line asks for a password (#357), so that the
 /// session's own echo (telnet's local echo) shows and logs nothing typed
 /// at it. The questions are the login watch's: the password question and
 /// the privilege password question of the host's login answers (their
-/// defaults otherwise), as whole lines, and any line ending in a colon
-/// shortly after `password`, `passphrase` or `passcode`. Stars a device echoes after the question
-/// do not end it.
+/// defaults otherwise), and any line ending in a colon shortly after
+/// `password`, `passphrase` or `passcode`; also those two of a platform's
+/// definition the user has not approved, which can do no more than hide
+/// (#456). Stars a device echoes after the question do not end it.
+///
+/// A device that leaves the echo to the client may end no line of its own
+/// after Enter: its question then follows what it wrote before on the same
+/// line (`r1> Token:`), while the terminal, which shows the session's echo
+/// of Enter, has it on a new one. So a question counts at the end of the
+/// line too ([`WholeLine::hiding`]), whatever was typed ahead of it, and
+/// what came since the last Enter is looked at by itself as well (#456).
 pub(super) struct SecretQuestion {
     questions: Vec<WholeLine>,
+    /// What the device wrote.
     text: PlainText,
+    /// The same since the last Enter sent.
+    since_enter: PlainText,
+    /// A question was asked when that Enter was sent. An empty Enter may
+    /// leave it unanswered, so it stands until the device writes something
+    /// else.
+    still_asked: bool,
 }
 
 impl SecretQuestion {
-    pub(super) fn new(patterns: Option<&LoginPatterns>) -> Self {
-        let mut questions = vec![
-            WholeLine::new(DEFAULT_PASSWORD_PROMPT, DEFAULT_PASSWORD_PROMPT),
-            WholeLine::new(
-                r"(?i).*\b(password|passphrase|passcode)\b.{0,60}:",
-                DEFAULT_PASSWORD_PROMPT,
-            ),
+    pub(super) fn new(answers: Option<&LoginAnswers>) -> Self {
+        let defaults = [
+            DEFAULT_PASSWORD_PROMPT,
+            r"(?i).*\b(password|passphrase|passcode)\b.{0,60}:",
         ];
-        if let Some(patterns) = patterns {
-            questions.push(WholeLine::new(&patterns.password, DEFAULT_PASSWORD_PROMPT));
-            if let Some(privilege) = &patterns.privilege_prompt {
-                questions.push(WholeLine::new(privilege, DEFAULT_PASSWORD_PROMPT));
-            }
+        let mut questions: Vec<WholeLine> = defaults
+            .iter()
+            .filter_map(|pattern| WholeLine::hiding(pattern, false))
+            .collect();
+        if let Some(answers) = answers {
+            let patterns = &answers.patterns;
+            let used = [Some(&patterns.password), patterns.privilege_prompt.as_ref()];
+            let used: Vec<&String> = used.into_iter().flatten().collect();
+            questions.extend(
+                used.iter()
+                    .filter_map(|pattern| WholeLine::hiding(pattern, false)),
+            );
+            questions.extend(
+                answers
+                    .hiding
+                    .iter()
+                    .filter(|pattern| !used.contains(pattern))
+                    .filter_map(|pattern| WholeLine::hiding(pattern, true)),
+            );
         }
         Self {
             questions,
             text: PlainText::new(),
+            since_enter: PlainText::new(),
+            still_asked: false,
         }
     }
 
-    /// The device sent `bytes` (as received).
+    /// The device sent `bytes` (in UTF-8, as the terminal gets them).
     pub(super) fn output(&mut self, bytes: &[u8]) {
-        self.text.push(bytes);
-        if self.text.current_line().len() > MAX_QUESTION_LINE {
-            self.text.clear_line();
+        for text in [&mut self.text, &mut self.since_enter] {
+            let completed = text.push(bytes);
+            if !completed.is_empty() {
+                self.still_asked = false;
+            }
+            if text.current_line_to_cursor().len() > MAX_QUESTION_LINE {
+                text.clear_line();
+            }
+        }
+    }
+
+    /// `bytes` were sent to the device: typed, or by the session itself
+    /// (a login answer, the anti-idle text).
+    pub(super) fn sent(&mut self, bytes: &[u8]) {
+        if bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+            self.still_asked = self.asked();
+            self.since_enter.clear_line();
         }
     }
 
     /// Whether the last line shown is a password question.
     pub(super) fn asked(&self) -> bool {
-        let line = self.text.current_line();
-        let line = line.trim_end_matches([' ', '\t', '*']);
-        !line.trim().is_empty() && self.questions.iter().any(|question| question.matches(line))
+        let blank = |line: &str| line.trim_matches([' ', '\t', '*']).is_empty();
+        let asks = |line: &str| {
+            // The stars a device echoes, and the blanks between them.
+            let stars = line.trim_end_matches([' ', '\t', '*']);
+            let question = match line[stars.len()..].find('*') {
+                Some(at) => &line[..stars.len() + at],
+                None => line,
+            };
+            !blank(question)
+                && self
+                    .questions
+                    .iter()
+                    .any(|pattern| pattern.hides_after(question))
+        };
+        let since = self.since_enter.current_line_to_cursor();
+        let whole = self.text.current_line_to_cursor();
+        (self.still_asked && blank(&since)) || asks(&since) || (whole != since && asks(&whole))
     }
 }
 
@@ -720,12 +899,235 @@ mod tests {
             question.output(output.as_bytes());
             assert_eq!(question.asked(), asked, "{output:?}");
         }
-        let mut platform = SecretQuestion::new(Some(&LoginPatterns {
+        let answers = |patterns: LoginPatterns| {
+            LoginAnswers::new("lab".into(), "admin".into(), None, patterns)
+        };
+        let mut platform = SecretQuestion::new(Some(&answers(LoginPatterns {
             privilege_prompt: Some("Secret word:".into()),
             ..LoginPatterns::default()
-        }));
+        })));
         platform.output(b"r1> enable\r\nSecret word: ");
         assert!(platform.asked());
+    }
+
+    /// What was asked when Enter went stands until the device writes
+    /// something else; after it, only what the device wrote since counts.
+    #[test]
+    fn a_question_after_an_enter_the_device_did_not_show_is_asked() {
+        let answers = LoginAnswers::new("lab".into(), "admin".into(), None, own_questions());
+        let mut question = SecretQuestion::new(Some(&answers));
+        question.output(b"r1> ");
+        question.sent(b"enable");
+        assert!(!question.asked());
+        for (sent, output, asked) in [
+            ("\r", "Token: ", true),
+            // An empty Enter, that the device does not answer; stars.
+            ("\r", "", true),
+            ("4711\r", "****", true),
+            ("", "\r\nr1# ", false),
+            ("show\r", "r1# ", false),
+            // The question cut in two.
+            ("\r", "Tok", false),
+            ("", "en: ", true),
+            ("4711\r", "r1# ", false),
+            ("\r", "\r\nPIN: ", true),
+            ("\r", "\r\n", false),
+        ] {
+            question.sent(sent.as_bytes());
+            question.output(output.as_bytes());
+            assert_eq!(question.asked(), asked, "{sent:?} {output:?}");
+        }
+    }
+
+    /// A question of the platform's own counts at the end of a line too,
+    /// whatever stands before it there, but not inside a word nor with
+    /// anything after it.
+    #[test]
+    fn an_own_question_at_the_end_of_a_line_is_asked() {
+        for (line, asked) in [
+            ("Bad token. Token: ", true),
+            ("Select: PIN: ", true),
+            ("r1>Token: ", true),
+            ("r1> Token: ***", true),
+            ("Contraseña ñPIN: ", false),
+            ("SPIN: ", false),
+            ("Token: expired", false),
+            ("Token: expired. r1> ", false),
+        ] {
+            let answers = LoginAnswers::new("lab".into(), "admin".into(), None, own_questions());
+            let mut question = SecretQuestion::new(Some(&answers));
+            question.output(line.as_bytes());
+            assert_eq!(question.asked(), asked, "{line:?}");
+        }
+        // One that asks for the start of the line; one that may be nothing
+        // is still a whole line, else it would hide what is typed at any
+        // prompt.
+        for (pattern, line, asked) in [
+            ("^Token:$", "Bad token. Token: ", true),
+            ("^Token:$", "r1> ", false),
+            ("(Token:)?", "r1> ", false),
+            ("(Token:)?", "Token: ", true),
+            // However that is written.
+            (r"(?i)^token:\s*$", "Bad token. Token: ", true),
+            ("(?m)^Token:", "Bad token. Token: ", true),
+            (r"\AToken:", "Bad token. Token: ", true),
+            ("^PIN:|^Token:", "Bad token. Token: ", true),
+            (r"(?:^|\s)Token:", "Bad token. Token: ", true),
+            ("^PIN:|^Token:", "Bad token. ", false),
+            ("^PIN:|^Token:", "SPIN: ", false),
+            // One that asks for the blank after it.
+            ("Token: $", "Token: ", true),
+            ("Token: $", "Bad token. Token: ", true),
+            ("^Token: $", "Token: ***", true),
+            ("Token: $", "r1> ", false),
+            // A repetition that may be left out, or repeats as a whole.
+            (r"^(?:[\w-]+)? ?Token:", "Token: ", true),
+            (r"^(?:[\w-]+)? ?Token:", "Bad token. r1 Token: ", true),
+            (r"^(?:\d{4})?PIN:", "PIN: ", true),
+            (r"^(?:\d{4})?PIN:", "SPIN: ", false),
+            (r"^PIN(?:\s+)?:", "PIN: ", true),
+            (r"^(?:[A-Z]+)?PIN:", "PIN: ", true),
+            (r"^(?:x{1,2})*PIN:", "Select: xxxPIN: ", true),
+            (r"^(?:(?:[a-z]+)?)*PIN:", "PIN: ", true),
+            (r"^(?:(?:\d{2}){2})?PIN:", "PIN: ", true),
+            (r"(?:\s+)?Token:", "Token: ", true),
+            // One group's name, wherever the pattern matches.
+            (r"^(?P<what>Token|PIN):", "Bad token. Token: ", true),
+            // Not far under the limits of a definition nobody approved.
+            (
+                r"(?i)^(\w+ )?(\w+ )?(\w+ )?(token|pin):",
+                "Bad token. token: ",
+                true,
+            ),
+            (r"^[\w.-]{1,4} token:", "Bad token. r1 token: ", true),
+            (r"^\w{1,4} token:", "Bad token. r1 token: ", true),
+            // The start of the line, asked for more than once or not.
+            (r"(?:^)?^+\A{2}PIN:", "Bad token. PIN: ", true),
+        ] {
+            for approved in [true, false] {
+                let mut patterns = LoginPatterns::default();
+                let mut hiding = Vec::new();
+                if approved {
+                    patterns.privilege_prompt = Some(pattern.into());
+                } else {
+                    hiding.push(pattern.into());
+                }
+                let answers = LoginAnswers::new("lab".into(), "admin".into(), None, patterns)
+                    .hiding_at(hiding);
+                let mut question = SecretQuestion::new(Some(&answers));
+                question.output(line.as_bytes());
+                assert_eq!(question.asked(), asked, "{pattern:?} {line:?}");
+            }
+        }
+        // Two Enters, sent before the device answered the first.
+        let answers = LoginAnswers::new("lab".into(), "admin".into(), None, own_questions());
+        let mut question = SecretQuestion::new(Some(&answers));
+        question.output(b"r1> ");
+        question.sent(b"show clock\r");
+        question.sent(b"enable\r");
+        question.output(b"\r\n12:00\r\nr1> ");
+        assert!(!question.asked());
+        question.output(b"Token: ");
+        assert!(question.asked());
+    }
+
+    /// However a pattern is put together, what is typed is hidden after every
+    /// line that it matches as it was written, and after that line's text
+    /// further on in a line too.
+    #[test]
+    fn a_question_without_its_start_of_the_line_matches_wherever_it_did() {
+        let repeats = ["", "?", "*", "+", "{2}", "+?"];
+        let mut parts = Vec::new();
+        for part in ["a", "^", r"\A", "[ab]", "^a", "a^b|b", "(?m:^)b"] {
+            for inner in repeats {
+                for outer in repeats {
+                    parts.push(format!("(?:(?:{part}){inner}){outer}"));
+                    parts.push(format!("(?:{part}{inner}){outer}"));
+                }
+            }
+        }
+        let lines = ["", "a", "b", "ab", "ba", "aa", "bb", "aab", "abab"];
+        let mut matched = 0;
+        for part in parts {
+            for pattern in [
+                format!("^{part}:"),
+                format!("{part}^:"),
+                format!("{part}|^a:"),
+            ] {
+                let whole = Regex::new(&format!(r"\A(?:{pattern})\z")).unwrap();
+                let hiding = WholeLine::hiding(&pattern, true).unwrap();
+                for line in lines {
+                    for line in [line.to_owned(), format!("{line}:")] {
+                        if !whole.is_match(&line) {
+                            continue;
+                        }
+                        matched += 1;
+                        assert!(hiding.hides_after(&line), "{pattern:?} {line:?}");
+                        if !whole.is_match("") {
+                            let further = format!("r1> {line}");
+                            assert!(hiding.hides_after(&further), "{pattern:?} {further:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(matched > 1000, "{matched}");
+    }
+
+    fn own_questions() -> LoginPatterns {
+        LoginPatterns {
+            password: "PIN:".into(),
+            privilege_prompt: Some("Token:".into()),
+            ..LoginPatterns::default()
+        }
+    }
+
+    /// Whatever a definition nobody approved gives for its questions, they
+    /// take a bounded time (some milliseconds in a release build), and one
+    /// that cannot be used is left out.
+    #[test]
+    fn a_hostile_question_cannot_hold_the_session_up() {
+        // No line repeats, so that a matcher cannot reuse what it learnt.
+        let line: String = (0..MAX_QUESTION_LINE)
+            .map(|at| ["a", "b"][at.wrapping_mul(2_654_435_761) >> 13 & 1])
+            .collect();
+        let asked_with = |pattern: String| {
+            let name: String = pattern.chars().take(40).collect();
+            let answers =
+                LoginAnswers::new("lab".into(), "admin".into(), None, LoginPatterns::default())
+                    .hiding_at(vec![pattern]);
+            let started = Instant::now();
+            let mut question = SecretQuestion::new(Some(&answers));
+            question.output(line.as_bytes());
+            let asked = question.asked();
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(2), "{name}: {took:?}");
+            asked
+        };
+        for usual in [
+            DEFAULT_USERNAME_PROMPT,
+            r"(?i)(enter |[\w.\-]+ )?(pin|pass ?code|token)\s*:",
+        ] {
+            assert!(WholeLine::hiding(usual, true).is_some(), "{usual}");
+        }
+        assert!(
+            asked_with(".*".into()),
+            "hiding everything is all it can do"
+        );
+        for pattern in [
+            // The slowest that fit, and the same too large.
+            "(?:[ab]?){1024}[cd]".to_owned(),
+            "(?i)(?:[ab]*a[ab]?){512}[cd]".into(),
+            "^(?:[ab]?){1024}[cd]|^PIN:".into(),
+            "(?:[ab]?){40000}[cd]".into(),
+            r"(?:(?:\w{99}){99}){99}|.*".into(),
+            format!("{}|.*", "a".repeat(100_000)),
+            format!("{}|.*", "(".repeat(50_000)),
+            // One that would close the group around it.
+            "PIN:)|(.*".into(),
+        ] {
+            assert!(!asked_with(pattern));
+        }
     }
 
     #[test]

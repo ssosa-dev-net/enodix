@@ -4047,6 +4047,16 @@ impl Link {
         self.flow.clone()
     }
 
+    /// What the device sent, in UTF-8 as the terminal gets it: what its
+    /// login and password questions are looked for in.
+    fn text_of<'a>(&self, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        if self.encoding == Encoding::Utf8 {
+            bytes.into()
+        } else {
+            self.encoding.decode(bytes).into()
+        }
+    }
+
     /// Passes on output read from the device. Returns `false` if nobody is
     /// listening any more.
     fn output(&mut self, bytes: Vec<u8>) -> bool {
