@@ -4,17 +4,73 @@
 //! hold [`exclusive`] while they measure, so that no other test shares the
 //! process meanwhile.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const MIB: u64 = 1024 * 1024;
+pub const KIB: u64 = 1024;
+pub const MIB: u64 = 1024 * KIB;
 
 /// Held while a test measures the process, so that the other tests of its
 /// file wait.
 pub async fn exclusive() -> tokio::sync::MutexGuard<'static, ()> {
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     ONE.lock().await
+}
+
+/// The system's allocator, counting the bytes the program holds: what it
+/// allocated and has not freed. [`resident`] also has the threads' stacks and
+/// what the allocator keeps of freed memory (glibc: an arena per thread), so
+/// it grows with the machine's processors (#479). Counts in a test binary
+/// that makes it its `#[global_allocator]`; elsewhere [`held`] stays 0.
+pub struct Counting;
+
+static HELD: AtomicU64 = AtomicU64::new(0);
+static MOST_HELD: AtomicU64 = AtomicU64::new(0);
+
+fn took(bytes: usize) {
+    let bytes = bytes as u64;
+    let held = HELD.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    MOST_HELD.fetch_max(held, Ordering::Relaxed);
+}
+
+fn gave_back(bytes: usize) {
+    HELD.fetch_sub(bytes as u64, Ordering::Relaxed);
+}
+
+// SAFETY: every call goes to the system's allocator as it came.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        took(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        took(layout.size());
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        took(size);
+        gave_back(layout.size());
+        unsafe { System.realloc(block, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        gave_back(layout.size());
+        unsafe { System.dealloc(block, layout) }
+    }
+}
+
+/// The bytes held now, as [`Counting`] counts them.
+pub fn held() -> u64 {
+    HELD.load(Ordering::Relaxed)
+}
+
+/// The most bytes held at once since the last call.
+pub fn most_held() -> u64 {
+    MOST_HELD.swap(held(), Ordering::Relaxed)
 }
 
 /// The process's resident memory, in bytes, where the platform tells.
