@@ -730,6 +730,53 @@ async fn a_guarded_command_split_across_sends_is_still_guarded() {
     }
 }
 
+// #446: IOS shows help at a `?` and leaves the line without it, so the
+// Enter runs `reload` wherever the sends are split.
+#[tokio::test]
+async fn a_help_question_mark_does_not_hide_a_script_s_guarded_command() {
+    let mut lab = Lab::new();
+    let (r1, _) = lab.open("r1", Some(Environment::Lab)).await;
+    let (_grant, run) = lab.run();
+    lab.granted(&run, &["r1"]).await;
+
+    // A line with a `?` that runs nothing guarded goes at once.
+    lab.scripts.send(&run, r1, "show ?", false).await.unwrap();
+    lab.scripts.send(&run, r1, "clock", true).await.unwrap();
+    assert!(lab.questions.try_recv().is_err(), "nobody was asked");
+
+    for sends in [
+        &["reload?"][..],
+        &["reload?", ""],
+        &["reload", "?", ""],
+        &["rel?", "oad"],
+        &["rel", "?oad"],
+        &["write ?", "er?", "ase"],
+    ] {
+        let (last, before) = sends.split_last().unwrap();
+        for part in before {
+            lab.scripts.send(&run, r1, part, false).await.unwrap();
+        }
+        let scripts = lab.scripts.clone();
+        let sending = run.clone();
+        let last = last.to_string();
+        let task = tokio::spawn(async move { scripts.send(&sending, r1, &last, true).await });
+        let question = asked(&mut lab, &task)
+            .await
+            .unwrap_or_else(|| panic!("{sends:?} went without a question"));
+        let ScriptAsk::Send { guarded, .. } = &question.ask else {
+            panic!("{question:?}");
+        };
+        assert_eq!(guarded.len(), 1, "{sends:?}: {guarded:?}");
+        assert_eq!(guarded[0].line, sends.concat().replace('?', ""));
+        assert!(lab.scripts.answer_question(question.id, false, &[]));
+        assert!(refusal(task.await.unwrap()).contains("said no"));
+        // The user clears the line the script left, and grants again.
+        lab.scripts.user_input(vec![r1], InputOrigin::Typed);
+        lab.scripts.user_wrote(&[r1], b"\x15");
+        lab.granted(&run, &["r1"]).await;
+    }
+}
+
 #[tokio::test]
 async fn snippet_steps_starting_take_the_session_back() {
     let mut lab = Lab::new();

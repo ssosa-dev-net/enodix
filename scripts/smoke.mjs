@@ -6426,9 +6426,26 @@ async function pythonSetup({ evaluate, fillForm, screenshot, step }) {
   await clickOn("[data-python=turn-off]");
   await untilStatus("Python off again", "notSet");
 
-  // The app's own environment: nothing is installed before "Install".
+  // The app's own environment: nothing is installed before "Install". What
+  // the tab says while it looks for a Python is gone in a moment, so it is
+  // noted as it shows.
+  await evaluate(`(() => {
+    window.smokeLookingFor = null;
+    window.smokeLooking = new MutationObserver(() => {
+      const said = document.querySelector("[data-view=python-setup][data-step=finding] p");
+      if (said) window.smokeLookingFor = said.textContent.trim();
+    });
+    window.smokeLooking.observe(document.body, { childList: true, subtree: true });
+  })()`);
   await clickOn("[data-python=set-up]");
   await until("the setup offer", async () => (await dialogStep()) === "offer");
+  const lookedFor = await evaluate(`(() => {
+    window.smokeLooking.disconnect();
+    return window.smokeLookingFor;
+  })()`);
+  // The oldest Python the core takes: 3.11 in the app for Windows on ARM.
+  if (!/^Looking for Python 3\.1[01] or newer…$/.test(lookedFor ?? ""))
+    fail(`what the setup says it looks for: ${json(lookedFor)}`);
   // A tab (#73): Preferences stays open beside it, and asking again shows
   // the same tab where it was.
   if (await evaluate(`!!document.querySelector("[data-dialog=python-setup]")`))
@@ -20238,6 +20255,35 @@ async function screensOf080({
   );
   await closeShown();
 
+  // Git Bash is listed by itself where Git for Windows is installed (#210).
+  if (shells.includes("git-bash")) {
+    await mouseClick(evaluate, ".slot.connect [data-quick-mode=local]");
+    await until("Git Bash among the shells", () =>
+      evaluate(
+        `!!document.querySelector(".slot.connect [name=local-shell] option[value=git-bash]")`,
+      ),
+    );
+    await evaluate(`(() => {
+      const select = document.querySelector(".slot.connect [name=local-shell]");
+      select.value = "git-bash";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await mouseClick(evaluate, ".slot.connect [data-open-local-shell]");
+    await until(
+      "Git Bash's prompt",
+      async () => /^\$ *$/m.test(await screen()),
+      40_000,
+    );
+    await type("echo git-$MSYSTEM-$((6*7))\r");
+    await until("Git Bash's output", async () =>
+      /^git-\w+-42\s*$/m.test(await screen()),
+    );
+    step("Git Bash was listed by itself, opened and ran a command");
+    await closeShown();
+  } else if (existsSync("C:/Program Files/Git/bin/bash.exe")) {
+    fail(`Git Bash is installed and not listed: ${JSON.stringify(shells)}`);
+  }
+
   // The palette's New local shell opens the default one (PowerShell).
   await mouseClick(evaluate, ".slot.connect [data-empty-pane=palette]");
   await until("the palette", () => exists("input[name=palette-query]"));
@@ -20259,6 +20305,78 @@ async function screensOf080({
     /^ps-ok\s*$/m.test(await screen()),
   );
   step("the palette's New local shell opened PowerShell, which ran a command");
+
+  // A shell of the user's own (#210): refused while its program is not
+  // there, then kept in this computer's preferences and in the palette.
+  const preferencesText = () =>
+    readFileSync(join(appData, "preferences.yaml"), "utf8");
+  const ownForm = `${PREFERENCES} [data-own-shell-form]`;
+  const saveOwn = async (fields) => {
+    await evaluate(`(() => {
+      for (const [name, value] of Object.entries(${JSON.stringify(fields)})) {
+        const input = document.querySelector(${JSON.stringify(ownForm)} + " [name=own-shell-" + name + "]");
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    })()`);
+    await mouseClick(evaluate, `${ownForm} button[type=submit]`);
+  };
+  await openPreferences(evaluate);
+  await mouseClick(evaluate, `${PREFERENCES} [data-own-shell-add]`);
+  await until("the own shell form", () => exists(ownForm));
+  await saveOwn({
+    name: "Smoke shell",
+    program: "no-such-program-210",
+    arguments: '/d /k "echo own shell ok"',
+  });
+  await until("the reason an own shell is refused", () =>
+    exists(`${ownForm} [data-own-shell-error]`),
+  );
+  if (preferencesText().includes("no-such-program-210")) {
+    fail("an own shell whose program is not there was saved");
+  }
+  await screenshot("own-shell-refused");
+  await saveOwn({ program: "cmd" });
+  const ownRow = `${PREFERENCES} [data-own-shell="Smoke shell"]`;
+  await until("the own shell listed", () => exists(ownRow));
+  if (!preferencesText().includes("echo own shell ok")) {
+    fail(`the own shell is not in the preferences: ${preferencesText()}`);
+  }
+  if (
+    !(await exists(
+      `${PREFERENCES} [name=preference-local-shell] option[value="own:Smoke shell"]`,
+    ))
+  ) {
+    fail("the own shell is not offered as the default local shell");
+  }
+  await screenshot("own-shell");
+  await closePreferences(evaluate);
+  await closeShown();
+
+  await mouseClick(evaluate, ".slot.connect [data-empty-pane=palette]");
+  await until("the palette", () => exists("input[name=palette-query]"));
+  await paletteChoose(
+    evaluate,
+    "smoke shell",
+    '[data-palette-command="local-shell:own:Smoke shell"]',
+  );
+  await until(
+    "the own shell's output",
+    async () => /^own shell ok\s*$/m.test(await screen()),
+    30_000,
+  );
+  await openPreferences(evaluate);
+  await until("the own shell's row", () => exists(ownRow));
+  await mouseClick(evaluate, `${ownRow} [data-own-shell-remove]`);
+  await until(
+    "the own shell removed",
+    async () =>
+      !(await exists(ownRow)) && !preferencesText().includes("Smoke shell"),
+  );
+  await closePreferences(evaluate);
+  step(
+    "a local shell of the user's own was refused without its program, kept in the preferences, opened from the palette with its arguments and removed",
+  );
   await closeShown();
 
   // ---- Port forwards (#21): a local forward to a port of the test's own

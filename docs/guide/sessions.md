@@ -648,7 +648,8 @@ more for a platform with `guarded_commands` in its platform definitions
 
 A host's anti-idle text (`anti_idle_send`) that runs one of these commands
 is never typed, and never asked about: the session sends only a keepalive
-the device does not show. Any other anti-idle text is typed only once you
+the device does not show. So is a text with a character the host's
+`encoding` cannot hold: it would reach the device as `?`, the help key. Any other anti-idle text is typed only once you
 approve it on this computer (see [Inventory](inventory.md)).
 
 Short forms count down to the shortest the app knows. On every host:
@@ -678,8 +679,12 @@ sends, each line whole. A line with control characters in it is read the
 ways the device may take them: as it is, each one as a blank, `^U` or
 `^C` clearing what came before, backspace or `^?` rubbing out a
 character, `^W` a word, each one dropped. Such a line is checked even
-without an Enter at its end, since some control keys run the line. It
-does not see:
+without an Enter at its end, since some control keys run the line. A line
+with a `?` in it is also read without it, on every host: Cisco IOS shows
+help at a `?` and keeps it out of the line, so `reload?` or `rel?oad` and
+Enter run `reload`. A line that begins with a `?` is also read without the
+key after it, which ends the long list of commands the device then shows
+(`?qreload`). It does not see:
 
 - what you type: keys are yours, and only a paste is checked;
 - a line pasted with no line break: it runs nothing until you press
@@ -687,6 +692,9 @@ does not see:
 - a command split over two pastes, or over two lines;
 - a line edited with keys that move the cursor (`^A`, an Escape and a
   letter) and then text typed in the middle;
+- any other key taken by a `--More--`, where the device stops when the help
+  of a `?` is longer than the screen: `write ?qerase` can run `write erase`,
+  and `qreload` on the line after a `?` can run `reload`;
 - a form shorter than the app's: each platform's shortest forms were
   checked on one release (cEOS 4.36.0.1F, FRR 10.2.1, cJunos Evolved
   25.4R1.13, SR Linux 24.10.1) or, for IOS and NX-OS, come from the
@@ -1125,11 +1133,13 @@ channel opens none of them.
 ## Local shell
 
 A local shell is a program on your computer in a terminal tab: on Windows
-PowerShell, Command Prompt (cmd) and each installed WSL distribution, on
-Linux your login shell (`$SHELL`) and the others `/etc/shells` lists. The
-**Local shell** preference picks the one a new tab opens; the quick connect
-form can pick another for one tab. It has the same search, copy and paste,
-font and scrollback as any session, and follows the pane's size.
+PowerShell, Command Prompt (cmd), Git Bash when Git for Windows is installed
+and each installed WSL distribution, on Linux your login shell (`$SHELL`) and
+the others `/etc/shells` lists. The **Local shell** preference picks the one a
+new tab opens; the quick connect form can pick another for one tab, and the
+palette has an entry for each (**New local shell: Git Bash**). It has the same
+search, copy and paste, font and scrollback as any session, and follows the
+pane's size.
 
 ![The quick connect form on its Local shell choice](../images/local-shell.png)
 
@@ -1151,6 +1161,60 @@ font and scrollback as any session, and follows the pane's size.
 - **When it ends.** Typing `exit` closes the session, which shows why and
   reconnects (Enter) by starting the shell again. Closing the tab ends the
   shell and what it started.
+
+### A shell of your own
+
+Any other program that runs in a terminal can be a local shell too: Nushell,
+an MSYS2 shell, a Python prompt. In **Preferences**, under **Local shell**,
+choose **Add your own…** and fill in:
+
+- **Program**: its full path, or its name if it is in a folder of the `PATH`.
+  A name is never looked up in the current folder, and a relative path is
+  refused. On Windows `.exe` can be left out, and quotes around a copied path
+  are fine.
+- **Arguments**: on one line, separated by spaces. An argument that holds a
+  space goes between quotes, `"…"` or `'…'`; to pass a quote on, put it between
+  quotes of the other kind. Nothing else is special: `\` stays `\`, and
+  `%PATH%`, `$HOME`, `~` and `*` reach the program as you wrote them, because no
+  shell reads the line.
+- **Name**: what the lists show. Left empty, the program's.
+
+For example, for a Python prompt of a virtual environment: program
+`C:\work\venv\Scripts\python.exe`, arguments `-I -i -c "import netaddr"`. The
+`-I` matters: see the workspace folder below.
+
+**Save** refuses a program that does not exist, that you may not run or, on
+Windows, that is no program (a `.ps1` or a `.txt`), and says why. After that the shell is listed after the computer's own ones in the
+**Local shell** preference (choose it there to make it the default), in quick
+connect and in the palette. **Edit** and **Remove** are beside it. If its
+program goes missing later, Preferences says so, and a tab that opens it closes
+with the reason.
+
+- **Kept on this computer only**, in `preferences.yaml` (`own_shells`). A
+  workspace cannot add one or say what one runs.
+- **It starts in the workspace folder**, like every local shell, and some
+  programs load files from the folder they start in by themselves, before you
+  type anything. If the workspace came from someone else, that is their code
+  running as you. Python is one: without `-I` (or `-P`, from Python 3.11 on) it
+  imports modules from that folder first, so a `netaddr.py` or a `readline.py`
+  there runs when the prompt opens. Check this for the program you add.
+- **Batch files** (`.bat`, `.cmd`) run through Windows' `cmd.exe`, which reads
+  their arguments again. One of `" % & | < > ^ !` or `/?` in an argument is
+  therefore refused, and so is one of those characters in the file's path;
+  `,` `;` and `=` outside quotes still part `%1` from `%2` in the batch file, as
+  they always do. A command given by name alone, in the batch file or in a
+  Command Prompt it leaves open, is not looked up in the current folder
+  (`NoDefaultCurrentDirectoryInExePath` is set): write `.\tool.cmd` for one that
+  is there.
+- **A script** that Windows does not run by itself (`.ps1`, `.py`) goes in the
+  arguments of the program that reads it: `pwsh`, with `-NoExit -File
+  "C:\my scripts\lab.ps1"`.
+- **A saved layout** remembers a shell of your own by its name. If you rename or
+  remove it, the tab says that the preferences no longer have it.
+- **An older version** of the app does not know these shells: it opens its first
+  one instead, and forgets yours when it saves its preferences.
+- **An entry written by hand** in `preferences.yaml` that the app cannot read as
+  a shell is not listed. It stays in the file for you to put right.
 
 ## Files over the console line
 

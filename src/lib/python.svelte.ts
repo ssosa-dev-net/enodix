@@ -51,6 +51,8 @@ export interface PythonView {
   environment: string;
   /** The app's wheel beside the program (null: not found). */
   wheel: string | null;
+  /** The oldest Python the setup of the app's environment takes here. */
+  setupMinimum: PythonVersion;
 }
 
 export interface Interpreter {

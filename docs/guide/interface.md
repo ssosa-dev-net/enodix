@@ -342,7 +342,7 @@ it, and the terminals in tabs and split panes.
   ([credentials.md](credentials.md)).
 - **Palette** (Ctrl+K): hosts, snippets (`>`), and every action that has
   no button of its own any more: each side view, fold the side view, new
-  host or folder, a new local shell, the imports (CSV, Nornir, SSH config,
+  host or folder, a new local shell (the default, or any one by name), the imports (CSV, Nornir, SSH config,
   SecureCRT, MobaXterm, PuTTY or KiTTY), Command window, TFTP server, SFTP server, FTP server, Lock
   or Unlock the vault, Save layout as… and each saved layout's Open and
   Delete, switch workspace, Preferences, platform definitions, highlight

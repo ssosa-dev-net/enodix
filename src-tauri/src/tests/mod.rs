@@ -17,6 +17,7 @@ mod app;
 mod ftp;
 mod layouts;
 mod paste;
+mod python;
 mod retention;
 mod schedules;
 mod scripts;
