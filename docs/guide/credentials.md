@@ -27,11 +27,10 @@ A profile has a name, a username and one way to log in:
 - **SSH agent**: use the keys of the SSH agent running on this computer
   (the one `SSH_AUTH_SOCK` names, or on Windows the OpenSSH agent or
   Pageant), and the certificates it holds. Nothing is stored and the
-  private keys never leave the agent. This is also how to use a hardware
-  security key (a YubiKey or another FIDO2 key, `ed25519-sk` or
-  `ecdsa-sk`): add it to the agent (`ssh-add -K`, or `ssh-add` with the
-  key file), and the agent asks you to touch the key when a device asks
-  for it. The app cannot read a `*_sk` key file itself.
+  private keys never leave the agent. A security key added to the agent
+  (`ssh-add` with its key file) works too, and then the agent asks for
+  the touch. To use its key file without an agent, see
+  [Security keys](#security-keys).
 
   An agent may hold more keys than a device lets you try (three, on many
   network devices), and each wrong try is a failed login in the device's
@@ -238,6 +237,72 @@ credential_profile: core-login
 The same setting works for a folder in its `_folder.yaml`. The name can be
 one you have not created yet, which is the next section.
 
+## Security keys
+
+A YubiKey or another FIDO2 security key can hold the key you log in with.
+`ssh-keygen -t ed25519-sk` (or `ecdsa-sk`) makes one: the file it writes,
+`id_ed25519_sk`, only works together with the security key it was made on.
+Choose **Private key** in the profile and give that file. A certificate
+beside it (`id_ed25519_sk-cert.pub`) is offered first, as for any key.
+
+When you connect and the device accepts the key, the pane says that it waits
+for you to touch the security key. A Files or Port forwards tab says the same
+in a line of its own, with **Cancel**.
+
+- **On Windows** (Windows 10 version 1903 or later) the Windows Security
+  window opens. It asks for the security key, its PIN if it needs one, and
+  the touch; the app never sees the PIN. On Windows 10, `ecdsa-sk` is the
+  safer choice: `ed25519-sk` has not been tried there.
+- **On Linux** the app uses the helper that comes with OpenSSH 8.2 or later,
+  `ssh-sk-helper` (part of the `openssh-client` package on Debian and
+  Ubuntu). If the security key needs its PIN, the app asks for it. The PIN
+  is used for that login only and is not kept.
+
+You have 100 seconds for each login: its turn, the PIN and the touch
+together. After that, or when you cancel, the login ends. A terminal then
+offers a password login for that connection.
+
+On Linux the security key itself may stop waiting for the touch sooner, some
+after 10 to 30 seconds. OpenSSH's helper then gives the same answer as for a
+missing or wrong PIN, so the app cannot tell which it was. It asks for the
+PIN, or, if you typed one already, says that the PIN was refused or the key
+not touched in time. If your security key has no PIN, cancel, connect again
+and touch it.
+
+Each login needs its own touch:
+
+- Hosts opened together ask one after the other, and each message names its
+  host. The wait for the ones before counts in the 100 seconds, so open a
+  few at a time.
+- A jump host whose profile uses a security key asks once, and the message
+  names the jump host. What you open through it after that goes over the
+  [shared connection](sessions.md#shared-connections-to-jump-hosts) and asks
+  for no touch there. With sharing off, each connection through it asks.
+- An automatic reconnect asks again. Sessions that come back through the same
+  jump host ask for one touch between them.
+- A device that only offers SCP opens a new connection for each transfer,
+  so each transfer asks.
+
+Where nobody can be asked, the key is not used:
+
+- **Jobs**, config backups and saved jobs leave the host out and say why. If
+  the key is a jump host's, the hosts behind it can run once you are logged in
+  to the jump host: open a session through it, or use **Log in to … now**
+  [in the job's list](jobs.md#hosts-behind-a-jump-host-that-asks), and touch
+  the key. If the key is the host's own, it stays out.
+  A backup on login still runs, over the session you just opened; if the
+  device allows no second channel there, it fails rather than ask for
+  another touch.
+- **Tunnels for scripts** never ask for a touch. Those of a script job that
+  the app started go through a jump host with a security key over the
+  connection the app has open; anywhere else (`enodix-cli` on its own, a
+  [schedule](jobs.md#schedules)) they do not go through it.
+- **Scripts and the Python bridge** cannot use the key file. Give those
+  hosts a profile with another login.
+
+A key made for something other than SSH (its application does not start with
+`ssh:`) is refused before anything connects.
+
 ## What you are asked at the first connection
 
 - **The host has a profile that exists here**: it just connects.
@@ -254,7 +319,8 @@ one you have not created yet, which is the next section.
 - **The profile uses the SSH agent and the agent does not work**: the
   window says why (no agent running, no keys, the device accepted none of
   the N keys tried, or the key the profile names is not in the agent) and
-  offers a password login for that connection.
+  offers a password login for that connection. It does the same when a
+  [security key](#security-keys) did not sign.
 
 The first time you reach a device you will also be asked about its host key:
 **Trust once**, or **Trust and remember**. Check the fingerprint with the
@@ -473,7 +539,8 @@ back** makes one worth nothing. The question
 protects your logins only with the vault on: with it off on Windows, any
 program of yours can read Credential Manager directly. Each request shows in a notice, and the Credentials view
 lists, under **Asked by programs**, what was asked lately, by which
-program, and whether it was given. If the app is not running, `enodix-cli` reads
+program, and whether it was given; also the tunnels the app opened for a job's
+script, and through which jump hosts. If the app is not running, `enodix-cli` reads
 Credential Manager itself, or asks for the master password on the terminal
 when the vault is on. Nothing is written to disk. See
 [the Python guide](../../python/README.md) for how to load the inventory with

@@ -4026,6 +4026,9 @@ async fn session_open(
                     .log_folder(Some(workspace))
                     .host_log(workspace, &id)
                     .map(|log| log.with_ticket(ticket.as_deref())),
+                // Its jump hosts log in through the app: the user is there
+                // to touch a security key (#124).
+                attended: true,
                 ..OpenOptions::default()
             };
             (Made::Quick(target), options, record)
@@ -4141,11 +4144,13 @@ fn quick_log(shell: &Shell, name: &str, ticket: Option<&str>) -> SessionLog {
 }
 
 /// A quick connection is always logged, and backs nothing up. Its
-/// terminal shows the login banner (#134).
+/// terminal shows the login banner (#134), and the user sits at it, to
+/// touch a security key (#124).
 fn quick_options(log: Option<SessionLog>) -> OpenOptions {
     OpenOptions {
         log,
         login_banner: true,
+        attended: true,
         ..OpenOptions::default()
     }
 }
@@ -4257,6 +4262,8 @@ fn host_options(
         own_forwards: true,
         // By hand, unless `session_open` says a layout brought it back.
         jumps: JumpUse::default(),
+        // The user sits at it, to touch a security key (#124).
+        attended: true,
     }
 }
 

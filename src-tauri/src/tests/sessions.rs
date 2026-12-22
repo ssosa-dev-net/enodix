@@ -1311,3 +1311,78 @@ fn a_local_shell_of_the_users_own_is_kept_listed_and_opened() {
     assert!(gone.as_str().unwrap().contains("no longer"), "{gone}");
     assert_eq!(ids(&app), computers);
 }
+
+/// Every terminal has the user at it, who can touch a security key (#124):
+/// a host's, a quick connection's, and the system ssh tab's, whose jump
+/// hosts the app logs in to. The key is the tests' software one.
+#[test]
+fn a_terminal_asks_for_the_touch_of_a_security_key() {
+    use super::support::security_key::{Does, SoftwareKey};
+    let server = block_on(TestSshServer::start());
+    let key = SoftwareKey::ed25519();
+    server.quirks().authorize(&key.public());
+    let (temp, root) = workspace(&[
+        (
+            "r1.yaml",
+            format!(
+                "address: 127.0.0.1\nport: {}\ncredential_profile: keyed\n",
+                server.port()
+            ),
+        ),
+        (
+            "old-r1.yaml",
+            "address: 10.0.0.7\njump_host: r1.yaml\n".to_owned(),
+        ),
+    ]);
+    let key_file = temp.path().join("id_ed25519_sk");
+    key.write(&key_file, None);
+    let app = TestApp::start();
+    open(&app, &root);
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "keyed",
+                "username": USERNAME,
+                "auth": { "kind": "private_key", "key_file": key_file, "passphrase": null },
+            },
+        }),
+    );
+    let host_target = json!({ "kind": "host", "id": host("r1.yaml") });
+    let quick = json!({
+        "kind": "quick",
+        "host": "127.0.0.1",
+        "port": server.port(),
+        "username": USERNAME,
+        "login": { "kind": "key", "keyFile": key_file },
+        "jumpHost": null,
+        "legacyCrypto": false,
+        "terminalType": "xterm-256color",
+    });
+    let system = json!({ "kind": "systemSsh", "id": host("old-r1.yaml") });
+    let trust = |session: &super::app::TestSession<'_>, decision: &str| {
+        let question = session.host_key_question();
+        app.call(
+            "session_decide_host_key",
+            json!({ "id": session.id, "question": question["id"], "decision": decision }),
+        );
+    };
+
+    let mut session = app.open_session(host_target);
+    trust(&session, "trustAndRemember");
+    session.connected();
+    session.output_showing("touch your security key (id_ed25519_sk) for 127.0.0.1");
+    session.close();
+
+    key.does(Does::Fails(
+        enodix_core::session::SecurityKeyFailure::Cancelled,
+    ));
+    for target in [quick, system] {
+        let session = app.open_session(target);
+        let closed = session.closed();
+        let reason = closed["reason"].as_str().unwrap_or_default();
+        assert!(reason.contains("the request was cancelled"), "{closed}");
+        app.workspace_answers();
+    }
+}

@@ -93,6 +93,9 @@ pub enum ForwardConnectionEvent {
     /// Something the login tells the user, that ends nothing. Never a
     /// secret.
     Notice { text: String },
+    /// What the login waits for before it can go on, in plain words (a
+    /// touch of the security key, #124); no `text` once that is over.
+    Waiting { text: Option<String> },
     /// Every forward as it is now, those not open included.
     Forwards { forwards: Vec<ForwardStatus> },
     /// Logged in, and each forward to open was started (its state says how
@@ -680,6 +683,9 @@ impl Run {
                     }
                     Some(OpeningEvent::Notice(text)) => {
                         self.asker.send(ForwardConnectionEvent::Notice { text });
+                    }
+                    Some(OpeningEvent::Waiting(text)) => {
+                        self.asker.send(ForwardConnectionEvent::Waiting { text });
                     }
                     Some(OpeningEvent::Opened(connection)) => break connection,
                     Some(OpeningEvent::Failed(error)) => return Err(Ended::Failed {

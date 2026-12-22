@@ -86,6 +86,9 @@ pub enum OpeningEvent {
     /// passphrase that could not be saved in the profile, #121). Never a
     /// secret.
     Notice(String),
+    /// What the login waits for before it can go on, in plain words (a
+    /// touch of the security key, #124), and `None` once that wait is over.
+    Waiting(Option<String>),
     /// Logged in. The last event.
     Opened(FileConnection),
     /// It could not be opened. The last event.
@@ -168,7 +171,9 @@ impl FileConnection {
 
     /// [`Self::open_gated`], whose device may also open channels for the
     /// remote forwards that `remote_forwards` requested of it (#126), and
-    /// which uses its jump hosts' connections as `jumps` says (#125).
+    /// which uses its jump hosts' connections as `jumps` says (#125). That
+    /// also says whether its logins may ask for a touch of a security key
+    /// (#124).
     pub(super) fn open_carrying(
         target: SshTarget,
         known_hosts: KnownHosts,
@@ -255,7 +260,7 @@ impl FileConnection {
                     opening.refuse_questions();
                     refused.get_or_insert(ConnectError::QuestionRefused(Box::new(prompt)));
                 }
-                OpeningEvent::Notice(_) => {}
+                OpeningEvent::Notice(_) | OpeningEvent::Waiting(_) => {}
                 OpeningEvent::Opened(connection) => return Ok(connection),
                 OpeningEvent::Failed(error) => {
                     return Err(refused.unwrap_or(ConnectError::Failed(error)))
@@ -394,6 +399,8 @@ pub(super) enum Asked {
     HostKey(HostKeyQuestion),
     Prompt(LoginPrompt),
     Notice(String),
+    /// What it waits for ([`OpeningEvent::Waiting`]).
+    Waiting(Option<String>),
 }
 
 impl From<Asked> for OpeningEvent {
@@ -402,6 +409,7 @@ impl From<Asked> for OpeningEvent {
             Asked::HostKey(question) => Self::HostKey(question),
             Asked::Prompt(prompt) => Self::Prompt(prompt),
             Asked::Notice(notice) => Self::Notice(notice),
+            Asked::Waiting(what) => Self::Waiting(what),
         }
     }
 }
@@ -452,6 +460,8 @@ impl Askers {
                 banners: None,
                 notices: Some(notices_tx),
                 ids,
+                // Whoever answers its questions can touch a security key.
+                attended: !jumps.unattended(),
                 jumps: jumps.clone(),
             },
             asker: HostKeyAsker {
@@ -500,11 +510,12 @@ impl AskedOf {
     }
 }
 
-/// The question a login's `event` is.
+/// The question a login's `event` is, or what it waits for.
 fn question(event: SessionEvent) -> Option<Asked> {
     match event {
         SessionEvent::HostKey(question) => Some(Asked::HostKey(question)),
         SessionEvent::Prompt(prompt) => Some(Asked::Prompt(prompt)),
+        SessionEvent::Waiting(what) => Some(Asked::Waiting(what)),
         _ => None,
     }
 }

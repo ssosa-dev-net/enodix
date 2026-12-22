@@ -2445,7 +2445,7 @@
 
   /**
    * For a session logging in with a profile: asks for a password instead,
-   * after the profile (its SSH agent) could not log in.
+   * after the profile (its SSH agent, or its security key) could not log in.
    */
   function passwordLogin(tab: TabId, session: OpenSession) {
     const login = session.profileLogin;
@@ -2456,7 +2456,7 @@
       view = {
         kind: "prompt",
         host: login.host,
-        // Only SSH sessions log in with an agent.
+        // Only SSH sessions log in with an agent or a key.
         protocol: "ssh",
         missingProfile: null,
         fallback: { reason, username: login.username },

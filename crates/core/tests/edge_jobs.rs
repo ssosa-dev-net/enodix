@@ -695,6 +695,11 @@ async fn a_table_line_ending_like_the_prompt_and_a_pause_do_not_end_the_command(
     );
 }
 
+/// How much later than the job the test may see an output on a busy machine:
+/// a wait measured here can look that much shorter than it was. Far below the
+/// difference between any two of the settles.
+const SEEN_LATE: Duration = Duration::from_millis(100);
+
 /// When the first output event holding `first` came, and the time from it
 /// to the first holding `then` (after it).
 fn gap(ran: &support::jobs::Ran, first: &str, then: &str) -> Duration {
@@ -754,7 +759,10 @@ async fn a_changed_prompt_counts_only_after_a_longer_settle() {
         ("rename edge-9", "echo unknown", job::PROMPT_DOUBT_SETTLE),
     ] {
         let waited = gap(&ran, typed, next);
-        assert!(waited >= settle, "{typed:?}: {next:?} after {waited:?}");
+        assert!(
+            waited + SEEN_LATE >= settle,
+            "{typed:?}: {next:?} after {waited:?}"
+        );
     }
 }
 
@@ -780,7 +788,10 @@ async fn the_privileged_prompt_counts_after_the_longer_settle() {
         "r1> enable\nPassword:\nr1# terminal length 0\nr1# show hostname\nr1\nr1#\n"
     );
     let waited = gap(&ran, "Password:", "terminal length 0");
-    assert!(waited >= job::PROMPT_CHANGE_SETTLE, "{waited:?}");
+    assert!(
+        waited + SEEN_LATE >= job::PROMPT_CHANGE_SETTLE,
+        "{waited:?}"
+    );
 }
 
 /// A two-line prompt (SR Linux's: `--{ running }--[  ]--`, then

@@ -35,6 +35,7 @@ mod recording;
 mod relay;
 mod relays;
 mod remote_approval;
+mod security_key;
 mod serial;
 mod shared_jumps;
 mod ssh;
@@ -112,10 +113,9 @@ pub use own_forward::{
     HostOwnForwards, OwnForward, OwnForwardError, OwnForwards, OwnTarget,
     FILE_NAME as OWN_FORWARDS_FILE,
 };
-pub(crate) use passphrase::login_needing_passphrase;
 pub use passphrase::{
-    forget_key_passphrases, hold_remembering, key_needing_passphrase, on_save_key_passphrase,
-    remembers_key_passphrases, resume_remembering, PASSPHRASE_ATTEMPTS,
+    forget_key_passphrases, hold_remembering, on_save_key_passphrase, remembers_key_passphrases,
+    resume_remembering, PASSPHRASE_ATTEMPTS,
 };
 pub(crate) use proxy::open_unattended as open_first_hop_unattended;
 pub use proxy::{
@@ -135,6 +135,11 @@ pub use relays::SessionRelays;
 pub use remote_approval::{
     ForwardQuestionKind, RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardKey,
     RemoteForwardQuestion,
+};
+pub(crate) use security_key::{login_needing_person, KeyNeeds};
+pub use security_key::{
+    use_authenticator, Authenticator, SecurityKeyFailure, SecurityKeyRequest, Signing, SshSkHelper,
+    TOUCH_LIMIT,
 };
 pub use serial::{
     PortNameRule, SerialLine, SerialParameters, SerialPortInfo, SerialPortKind, SerialPorts,
@@ -638,7 +643,8 @@ pub enum SshAuth {
     Password(String),
     /// Public-key authentication with the private key in `key_file`
     /// (OpenSSH, PEM or PuTTY format), decrypted with `passphrase` if it is
-    /// encrypted.
+    /// encrypted. An `ed25519-sk` or `ecdsa-sk` file is a security key's,
+    /// which signs once the user has touched it (#124).
     PrivateKey {
         key_file: PathBuf,
         passphrase: Option<String>,
@@ -1111,8 +1117,8 @@ pub struct LoginPrompt {
     pub device: Option<AskingDevice>,
     /// Where the answers go when they leave this computer (#345): the
     /// server being logged in to, for its own questions and for the login
-    /// the app asks for it alike. `None` for a key's passphrase, which
-    /// never leaves.
+    /// the app asks for it alike. `None` for a key's passphrase and a
+    /// security key's PIN (#124), which never leave.
     #[serde(rename = "sentTo")]
     pub sent_to: Option<AskingDevice>,
 }
@@ -1345,6 +1351,14 @@ pub enum OpenError {
     /// The private key to log in with could not be read or decrypted.
     #[error("cannot use the private key {file}: {reason}")]
     PrivateKey { file: String, reason: String },
+    /// The security key that the key file `file` belongs to gave no
+    /// signature, or was not asked for one (#124): the device was not sent
+    /// a login.
+    #[error("cannot use the security key file {file}: {failure}")]
+    SecurityKey {
+        file: String,
+        failure: SecurityKeyFailure,
+    },
     /// Logging in with the SSH agent did not work. The user can still log
     /// in another way, such as with a password.
     #[error("{0}")]
@@ -1693,13 +1707,24 @@ impl OpenError {
     /// Whether nothing of a login the user typed was sent anywhere, so that
     /// it can be kept to connect again (`kept_login.rs`). Beside what
     /// [`Self::allows_auto_reconnect`] says: a jump host's secret manager
-    /// gave nothing (#177), which happens before that hop is reached; a
-    /// person asked for that is not asked again by itself.
+    /// gave nothing (#177), which happens before that hop is reached, or a
+    /// security key did not sign (#124); a person asked for that is not
+    /// asked again by itself.
     pub(crate) fn nothing_was_sent(&self) -> bool {
         match self {
-            Self::SecretManager(_) => true,
+            Self::SecretManager(_) | Self::SecurityKey { .. } => true,
             Self::JumpHost { error, .. } => error.nothing_was_sent(),
             _ => self.allows_auto_reconnect(),
+        }
+    }
+
+    /// Whether the user turned down the touch a security key was to give
+    /// (#124), as they may decline a question.
+    pub(crate) fn touch_turned_down(&self) -> bool {
+        match self {
+            Self::SecurityKey { failure, .. } => *failure == SecurityKeyFailure::Cancelled,
+            Self::JumpHost { error, .. } => error.touch_turned_down(),
+            _ => false,
         }
     }
 }
@@ -1728,9 +1753,12 @@ impl CloseReason {
 
     /// Whether the session failed in a way that logging in with a password
     /// might get past: the SSH agent was not running or had no key the
-    /// server accepts.
+    /// server accepts, or the security key did not sign (#124).
     pub fn offers_password_login(&self) -> bool {
-        matches!(self, Self::Failed(OpenError::Agent(_)))
+        matches!(
+            self,
+            Self::Failed(OpenError::Agent(_) | OpenError::SecurityKey { .. })
+        )
     }
 
     /// The failed algorithm negotiation that ended the session, with the
@@ -1830,6 +1858,12 @@ pub struct OpenOptions {
     /// How it uses its jump hosts' connections (#125): by default, as one a
     /// person sits at.
     pub jumps: JumpUse,
+    /// Whether a person sits at the session, who can touch a security key
+    /// when its login (or a jump host's) needs one (#124). Off, as for
+    /// jobs, such a login fails ([`SecurityKeyFailure::NobodyToTouch`])
+    /// and no window of the system opens. Duplicates and reconnects keep
+    /// it.
+    pub attended: bool,
 }
 
 /// Something done each time a session connects, beside it.
@@ -3042,6 +3076,7 @@ impl SessionManager {
         // answered a card ends if the vault locks meanwhile (#355).
         let lock_gate = (entry.target.holds_stored_login() || login_answers.is_some())
             .then(|| LockGate::new(self.inner.locks.subscribe(), logins_as_of));
+        let attended = entry.options.attended;
         let when_connected = entry.options.when_connected.clone().map(|hook| {
             let manager = manager.clone();
             Box::new(move |events: &mpsc::UnboundedSender<SessionEvent>| {
@@ -3085,6 +3120,7 @@ impl SessionManager {
                 jumps,
                 used_again: Vec::new(),
                 carried_by: None,
+                attended,
             };
             link.state(SessionState::Connecting);
             let raw = matches!(target, SessionTarget::Raw(_));
@@ -4032,6 +4068,8 @@ struct Link {
     /// ssh client, behind jump hosts): resolves once it did, which closes
     /// the session; `None` from then on.
     carried_by: Option<Gone>,
+    /// [`OpenOptions::attended`].
+    attended: bool,
 }
 
 /// Resolves once what carries a session has ended.
@@ -4311,6 +4349,7 @@ impl Link {
             trying: None,
             automatic: self.automatic,
             jumps: self.jumps.clone(),
+            attended: self.attended && !self.jumps.unattended(),
         };
         let asker = HostKeyAsker {
             events: events.clone(),
@@ -4668,6 +4707,7 @@ pub(crate) async fn open_jump_chain_unattended(
         trying: None,
         automatic: false,
         jumps: jumps.clone(),
+        attended: false,
     };
     let asker = HostKeyAsker {
         events,
@@ -4755,6 +4795,9 @@ struct Prompter {
     /// How the connection uses its jump hosts' (#125), and whether anybody
     /// answers its questions.
     jumps: JumpAccess,
+    /// Somebody is there to touch a security key (#124,
+    /// [`OpenOptions::attended`]).
+    attended: bool,
 }
 
 /// Whether the session being opened waits for the user (to answer login
@@ -4835,6 +4878,18 @@ impl Prompter {
     /// The answers to the app's own `prompt`, exactly one per question;
     /// `None` if nobody is listening any more. A jump host's is named so.
     async fn ask(&mut self, mut prompt: LoginPrompt) -> Option<Vec<String>> {
+        prompt.sent_to = prompt.passphrase.is_none().then(|| self.asking());
+        self.ask_own(prompt).await
+    }
+
+    /// [`Self::ask`] for something that never leaves this computer (a
+    /// security key's PIN, #124): the prompt does not say where it is sent.
+    async fn ask_kept_here(&mut self, mut prompt: LoginPrompt) -> Option<Vec<String>> {
+        prompt.sent_to = None;
+        self.ask_own(prompt).await
+    }
+
+    async fn ask_own(&mut self, mut prompt: LoginPrompt) -> Option<Vec<String>> {
         if let Some(jump_host) = &self.jump_host {
             prompt.name = if prompt.name.is_empty() {
                 format!("Jump host {jump_host}")
@@ -4843,7 +4898,6 @@ impl Prompter {
             };
         }
         prompt.device = None;
-        prompt.sent_to = prompt.passphrase.is_none().then(|| self.asking());
         self.send(prompt).await
     }
 

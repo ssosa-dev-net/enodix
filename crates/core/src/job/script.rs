@@ -188,7 +188,8 @@ pub(super) fn spawn(
     let script = script.clone();
     let options = options.clone();
     let tunnels = options.tunnels.clone().map(|planner| {
-        let hosts = targets.hosts.iter().cloned();
+        let hosts = targets.hosts.iter();
+        let hosts = hosts.map(|host| (host.clone(), script.ways.get(host).cloned()));
         JobTunnels::new(planner, hosts, manager.clone(), &jumps)
     });
     let _ = runner.events.send(JobEvent::State {

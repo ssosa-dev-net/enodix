@@ -173,8 +173,9 @@ it, and the terminals in tabs and split panes.
   that is logged in to already, with how many of the job's hosts go over that
   connection, and one for each whose login would have to be answered, with how
   many hosts it leaves out and **Log in to … now**. Its host-key and login
-  questions appear over the job tab, **Cancel** gives it up, and the list is
-  then made again ([Jobs](jobs.md#hosts-behind-a-jump-host-that-asks)).
+  questions appear over the job tab, its line says when it waits for a touch of
+  your security key, **Cancel** gives it up, and the list is then made again
+  ([Jobs](jobs.md#hosts-behind-a-jump-host-that-asks)).
 - **Scheduled runs**: a run that `enodix-cli run` or `backup` made with
   `--scheduled <name>` (a schedule, or see [the headless binary](cli.md#on-a-schedule))
   names its schedule in the Jobs view's list and in its tab. One that ran
@@ -321,7 +322,8 @@ it, and the terminals in tabs and split panes.
   logging-failed and backup markers, paste confirmation (over the pane
   pasted in, with the host's line delay), host-key and login questions of
   a reconnect there, and the password login offered after the SSH agent
-  failed (the main window then asks for the password). Snippets from the
+  or a security key failed (the main window then asks for the password).
+  Snippets from the
   main window's Snippets view or palette go to the terminal you used last,
   whichever window it is in: the view names it, and its questions appear
   over that pane, in that window, which comes forward. Details on a moved
@@ -433,8 +435,13 @@ it, and the terminals in tabs and split panes.
   **Stop** (typing in the terminal stops it too, without sending the key).
   When they end, the bar says how (done, or where and why they stopped)
   until you dismiss it. See [Snippets](snippets.md).
+- **A login that waits for a touch of your security key** says so, naming
+  the host: a terminal in its pane and status line, a Files or Port
+  forwards tab in a line of its own with **Cancel**. See
+  [Security keys](credentials.md#security-keys).
 - **A connection that fails** says what happened and what to
-  check next, in the bar under the terminal (or the SSH agent's card):
+  check next, in the bar under the terminal (or the card for a login with
+  the SSH agent or a security key):
   the address for a name that does not resolve, the Port setting for a
   refused port, the username and password (and the Credentials view) for a
   refused login, the agent for an agent login; a jump host's failure

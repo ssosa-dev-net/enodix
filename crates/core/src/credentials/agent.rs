@@ -428,6 +428,8 @@ fn answer(
                 },
                 Err(error) => failed(error),
             },
+            // Asked with its own request ([`answer_tunnels`]).
+            AgentRequestKind::Tunnel => unreachable!("no store holds a tunnel"),
         }
     };
     access.answered(asker, kind, &scope, &name, &verdict, answer.hands_out());
@@ -545,20 +547,24 @@ async fn answer_tunnels(
     events: tokio::sync::mpsc::Sender<TunnelEvent>,
 ) -> (Answer, Option<OpenTunnels>) {
     let token = token.map(AgentToken::from_text);
-    let tunnels = match access.script_tunnels(asker, token.as_ref()) {
-        Ok(tunnels) => tunnels,
+    let (tunnels, asked) = match access.script_tunnels(asker, token.as_ref(), &hosts) {
+        Ok(admitted) => admitted,
         Err(message) => return (Answer::Refused { message }, None),
     };
     // What nobody reads in time is dropped, never piled up.
     let report = move |event| drop(events.try_send(event));
     match tunnels.open(hosts, ports, report).await {
-        Ok((status, open)) => (
-            Answer::Tunnels {
+        Ok((status, open)) => {
+            asked.opened(&tunnels, &status);
+            let answer = Answer::Tunnels {
                 tunnels: serde_json::to_value(status).unwrap_or_default(),
-            },
-            Some(open),
-        ),
-        Err(message) => (Answer::Refused { message }, None),
+            };
+            (answer, Some(open))
+        }
+        Err(message) => {
+            asked.refused(&message);
+            (Answer::Refused { message }, None)
+        }
     }
 }
 

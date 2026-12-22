@@ -47,6 +47,7 @@
 //! the chains.
 
 mod job;
+mod way;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -73,6 +74,7 @@ use crate::workspace::{HostId, Protocol, ResolvedHost, Workspace};
 
 pub use job::TunnelPlanner;
 pub(crate) use job::{JobTunnels, OpenTunnels};
+pub use way::Way;
 
 /// How much of one tunnel's output may wait for its reader by default.
 pub const DEFAULT_BUFFER_LIMIT: usize = 8 * 1024 * 1024;
@@ -115,12 +117,15 @@ pub struct TunnelRequest {
     /// The device's own connect timeout: how long the last jump host may
     /// take to reach it.
     pub connect_timeout: Duration,
+    /// How the workspace had it reached as this was planned: what a job
+    /// compares with the way it was planned with (#125).
+    pub way: Option<Way>,
 }
 
 /// What [`plan`] makes of a host behind jump hosts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Planned {
-    Ready(TunnelRequest),
+    Ready(Box<TunnelRequest>),
     /// It cannot be tunnelled, and why.
     Refused {
         host: HostId,
@@ -186,14 +191,14 @@ pub fn plan(
                 protocol.as_str()
             )),
             Err(error) => refused(format!("its jump hosts cannot be used: {error}")),
-            Ok(_) => match request(profiles, known_hosts, &host) {
+            Ok(_) => match request(workspace, profiles, known_hosts, &host) {
                 Ok(mut request) => {
                     request.ports = ports
                         .iter()
                         .copied()
                         .filter(|&p| p != request.port)
                         .collect();
-                    Planned::Ready(request)
+                    Planned::Ready(Box::new(request))
                 }
                 Err(reason) => refused(reason),
             },
@@ -223,6 +228,7 @@ pub fn behind_jump_hosts(workspace: &Workspace, ids: &[HostId]) -> Vec<HostId> {
 
 /// The tunnel to the SSH host `host`, behind a working chain or a proxy.
 fn request(
+    workspace: &Workspace,
     profiles: &Profiles<'_>,
     known_hosts: &KnownHosts,
     host: &ResolvedHost,
@@ -281,6 +287,7 @@ fn request(
         proxy: profiles.proxy(id).map_err(|error| error.to_string())?,
         host_keys,
         connect_timeout: target.connect_timeout,
+        way: Way::of(workspace, host),
     })
 }
 
@@ -576,7 +583,7 @@ impl Tunnels {
                         .collect(),
                 },
             });
-            let request = Arc::new(request);
+            let request: Arc<TunnelRequest> = Arc::from(request);
             for (device_port, _, listener) in listeners {
                 tasks.push(tokio::spawn(serve(
                     listener,

@@ -33,10 +33,11 @@ use super::shared_jumps::{
 };
 use super::PASSPHRASE_ATTEMPTS;
 use super::{
-    agent, passphrase, AgentError, AntiIdle, CloseReason, Command, ConnectStage, HostKeyAsker,
-    HostKeyDecision, HostKeyQuestion, JumpHost, Keepalive, KeyOwner, Link, LoginPrompt,
-    LoginQuestion, NegotiatedAlgorithms, OpenError, PassphraseAsk, Prompter, QuestionId,
-    SessionEvent, SessionState, SshAgent, SshAuth, SshTarget, TerminalSize, TerminalType,
+    agent, passphrase, security_key, AgentError, AntiIdle, CloseReason, Command, ConnectStage,
+    HostKeyAsker, HostKeyDecision, HostKeyQuestion, JumpHost, Keepalive, KeyOwner, Link,
+    LoginPrompt, LoginQuestion, NegotiatedAlgorithms, OpenError, PassphraseAsk, Prompter,
+    QuestionId, SessionEvent, SessionState, SshAgent, SshAuth, SshTarget, TerminalSize,
+    TerminalType,
 };
 use crate::known_hosts::{HostKey, HostKeyStatus, KnownHosts, KnownHostsError};
 use zeroize::Zeroize;
@@ -1344,7 +1345,11 @@ async fn finish<T>(sending: &mut Option<Pin<Box<dyn Future<Output = T> + Send + 
 enum Login<'a> {
     Password(&'a str),
     /// A key file, with the OpenSSH certificate beside it if there is one.
-    Key(Arc<PrivateKey>, Option<Box<Certificate>>),
+    Key(
+        Arc<PrivateKey>,
+        Option<Box<Certificate>>,
+        &'a std::path::Path,
+    ),
     /// The agents' keys in the order to try, and the key a profile named
     /// that no agent holds.
     Agent(Vec<agent::Agent>, Option<String>),
@@ -1394,7 +1399,7 @@ async fn login(auth: &SshAuth) -> Result<Login<'_>, OpenError> {
             let result = match outcome {
                 Ok(key) => {
                     let certificate = certificate_beside(key_file, &key).map(Box::new);
-                    Ok(Login::Key(Arc::new(key), certificate))
+                    Ok(Login::Key(Arc::new(key), certificate, key_file))
                 }
                 Err(russh::keys::Error::KeyIsEncrypted) if passphrase.is_none() => {
                     Ok(Login::Passphrase(key_file, owner.as_deref()))
@@ -1567,7 +1572,7 @@ async fn authenticate(
         Login::Passphrase(..) if !offered.contains(&MethodKind::PublicKey) => login,
         Login::Passphrase(key_file, owner) => {
             let (key, certificate) = ask_passphrase(key_file, owner, prompter).await?;
-            Login::Key(key, certificate)
+            Login::Key(key, certificate, key_file)
         }
         login => login,
     };
@@ -1617,7 +1622,18 @@ async fn authenticate(
                 partial_success: false,
             }
         }
-        Login::Key(key, certificate) => {
+        // The private half is in a security key, which signs (#124).
+        Login::Key(key, certificate, key_file) if security_key::is_security_key(&key) => {
+            ask_after_refusal = true;
+            let (result, identity) =
+                with_security_key(connection, username, key, certificate, key_file, prompter)
+                    .await?;
+            if !refused_outright(&result) {
+                *proved = Some(identity);
+            }
+            result
+        }
+        Login::Key(key, certificate, _) => {
             ask_after_refusal = true;
             let mut result = None;
             // The certificate first: a server that trusts its authority
@@ -1778,6 +1794,39 @@ async fn rsa_hash(
         .await
         .map_err(protocol)?
         .flatten())
+}
+
+/// Logs in with a security key's file (#124): the certificate beside it
+/// first, as for any key file, then the key alone. The security key is
+/// asked to sign only what the server has said it takes. One that does not
+/// sign ends the login: nothing else is tried, and nobody is asked for a
+/// second touch. Also gives what the last of the two proves (#125).
+async fn with_security_key(
+    connection: &mut Handle<Client>,
+    username: &str,
+    key: Arc<PrivateKey>,
+    certificate: Option<Box<Certificate>>,
+    key_file: &std::path::Path,
+    prompter: &mut Prompter,
+) -> Result<(AuthResult, Identity), OpenError> {
+    let public = key.public_key().clone();
+    let mut signer = security_key::KeySigner::new(key, key_file, prompter)?;
+    if let Some(certificate) = certificate {
+        let identity = Identity::of_certificate(&certificate);
+        let tried = connection
+            .authenticate_certificate_with(username, *certificate, None, &mut signer)
+            .await
+            .map_err(|error| signer.error(error))?;
+        if !refused_outright(&tried) {
+            return Ok((tried, identity));
+        }
+    }
+    let identity = Identity::of_key(public.clone());
+    let tried = connection
+        .authenticate_publickey_with(username, public, None, &mut signer)
+        .await
+        .map_err(|error| signer.error(error))?;
+    Ok((tried, identity))
 }
 
 /// Tries each key of each agent in turn. Unless a key is accepted, also
@@ -3168,6 +3217,7 @@ async fn connect_and_log_in(
     prompter: &mut Prompter,
     progress: &Progress,
 ) -> Result<Reached, OpenError> {
+    security_key::check(hop.auth, prompter.attended)?;
     let SshAuth::Managed(from) = hop.auth else {
         return log_in_with(hop.auth, hop, via, known_hosts, asker, prompter, progress).await;
     };

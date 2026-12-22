@@ -19,6 +19,8 @@ export class JumpLogin {
   hostKey = $state<HostKeyQuestion | null>(null);
   prompt = $state<LoginPrompt | null>(null);
   notice = $state<string | null>(null);
+  /** What it waits for now: a touch of the security key (#124). */
+  waitsFor = $state<string | null>(null);
   failure = $state<string | null>(null);
   /** Counts the logins: what an earlier one still says is dropped. */
   #current = 0;
@@ -75,6 +77,7 @@ export class JumpLogin {
     this.hostKey = null;
     this.prompt = null;
     this.notice = null;
+    this.waitsFor = null;
   }
 
   #heard(name: string, message: JumpLoginMessage) {
@@ -86,6 +89,8 @@ export class JumpLogin {
       this.prompt = message.prompt;
     } else if (message.kind === "notice") {
       this.notice = message.text;
+    } else if (message.kind === "waiting") {
+      this.waitsFor = message.text;
     } else if (message.kind === "loggedIn") {
       this.#over();
       this.#onLoggedIn();

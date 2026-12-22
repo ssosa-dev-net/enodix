@@ -99,6 +99,10 @@ pub enum BrowserEvent {
     /// passphrase that could not be saved in the profile (#121). The tab
     /// shows it. Never a secret.
     Notice { text: String },
+    /// What the login waits for before it can go on, in plain words (a
+    /// touch of the security key, #124); no `text` once that is over. After
+    /// `TransferOnly`, the login of a transfer's connection.
+    Waiting { text: Option<String> },
     /// Logged in, SFTP started, the starting folder listed. `notice` says
     /// why it is not the folder asked for, when it is not. `kept`: the
     /// login the user typed got in, and is kept to connect again
@@ -1678,6 +1682,7 @@ async fn run(
                 Some(OpeningEvent::HostKey(question)) => send(BrowserEvent::HostKey { question }),
                 Some(OpeningEvent::Prompt(prompt)) => send(BrowserEvent::Prompt { prompt }),
                 Some(OpeningEvent::Notice(text)) => send(BrowserEvent::Notice { text }),
+                Some(OpeningEvent::Waiting(text)) => send(BrowserEvent::Waiting { text }),
                 Some(OpeningEvent::Opened(connection)) => break connection,
                 Some(OpeningEvent::Failed(error)) => {
                     return send(failed(error.to_string(), error.nothing_was_sent()));
@@ -1853,12 +1858,18 @@ impl Connect for Asking {
     }
 }
 
+/// Why a transfer whose login needs the user ends once its tab is closed.
+const CLOSED_TAB: &str = "the tab that asked for this transfer was closed";
+
 /// The question a transfer's connection has open: when it goes without an
 /// answer (the transfer cancelled, the connection given up), the tab is
-/// told to take it off.
+/// told to take it off, and so it is about what the login waits for (a
+/// security key, #124).
 struct Open<'a> {
     events: &'a mpsc::UnboundedSender<BrowserEvent>,
     asking: &'a AtomicBool,
+    /// The tab was told that the login waits for something.
+    waiting: bool,
 }
 
 impl Open<'_> {
@@ -1870,12 +1881,20 @@ impl Open<'_> {
     fn answered(&self) {
         self.asking.store(false, Ordering::SeqCst);
     }
+
+    fn waits_for(&mut self, text: Option<String>) {
+        self.waiting = text.is_some();
+        let _ = self.events.send(BrowserEvent::Waiting { text });
+    }
 }
 
 impl Drop for Open<'_> {
     fn drop(&mut self) {
         if self.asking.swap(false, Ordering::SeqCst) {
             let _ = self.events.send(BrowserEvent::QuestionClosed);
+        }
+        if self.waiting {
+            let _ = self.events.send(BrowserEvent::Waiting { text: None });
         }
     }
 }
@@ -1945,9 +1964,10 @@ impl Asking {
                 }
             }
         }
-        let open = Open {
+        let mut open = Open {
             events: &self.events,
             asking: &self.asking,
+            waiting: false,
         };
         let mut opening = self.scp.connect();
         let mut attended = true;
@@ -1982,6 +2002,10 @@ impl Asking {
                     Some(OpeningEvent::Notice(text)) => {
                         let _ = self.events.send(BrowserEvent::Notice { text });
                     }
+                    Some(OpeningEvent::Waiting(Some(_))) if !attended => {
+                        return Err(ConnectFailure::Failed(CLOSED_TAB.into()));
+                    }
+                    Some(OpeningEvent::Waiting(text)) => open.waits_for(text),
                     Some(OpeningEvent::Opened(connection)) => {
                         if !connection.password_stands() {
                             self.password_refused();
@@ -1996,7 +2020,7 @@ impl Asking {
                             self.login_refused(&reason);
                         }
                         let no_more = matches!(error, crate::session::OpenError::ClosedBeforeLogin);
-                        return Err(if declined {
+                        return Err(if declined || error.touch_turned_down() {
                             ConnectFailure::Declined(reason)
                         } else if no_more {
                             ConnectFailure::Refused(reason)
@@ -2031,10 +2055,8 @@ impl Asking {
                     // The browser closed while this connected (closing
                     // cancels a transfer whose question is open): what is
                     // asked from now on is refused.
-                    None if self.asking.load(Ordering::SeqCst) => {
-                        return Err(ConnectFailure::Failed(
-                            "the tab that asked for this transfer was closed".into(),
-                        ));
+                    None if self.asking.load(Ordering::SeqCst) || open.waiting => {
+                        return Err(ConnectFailure::Failed(CLOSED_TAB.into()));
                     }
                     None => attended = false,
                 },

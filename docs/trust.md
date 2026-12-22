@@ -58,8 +58,8 @@ name](#the-move-from-the-former-name).
   you say otherwise. Nothing in a workspace or a job can start one.
 - A connection to a jump host stays logged in while something uses it, and 5
   minutes after unless you set another time or none. Until it closes, the app
-  goes through that jump host again without its password or code (see "Shared
-  connections to jump hosts" below).
+  goes through that jump host again without its password, its code or a touch
+  of your security key (see "Shared connections to jump hosts" below).
 - There is no telemetry, no account, no cloud service and no crash
   reporting.
 - The app cannot keep your logins from a program that runs as you: with
@@ -110,6 +110,20 @@ The workspace's YAML files hold only a profile's name
 (`credential_profile: core-login`). A private key stays in its own file
 where you keep it; the profile holds its path and its passphrase, never a
 copy of the key.
+
+The key file of a security key (`ed25519-sk`, `ecdsa-sk`) holds no key that
+can log in by itself: the security key signs each login, once you touch it.
+On Windows the app asks through the system's own Windows Security window
+(`webauthn.dll`), so it never sees the PIN. On Linux it starts OpenSSH's
+`ssh-sk-helper` from the system's folders, or the one that the environment
+variable `SSH_SK_HELPER` names with a full path, and gives it the key
+file's contents, the data to sign and the PIN if the security key needs
+one. You type that PIN in the app; it is used for that login, never sent to
+the device and never stored. The app asks for a signature only for a login
+you opened, only once the device has accepted the key, and only with a key
+made for SSH. Jobs and scripts' tunnels never ask. They can go over a
+connection to a jump host that you logged in to with a touch, while it is open
+(see "Shared connections to jump hosts" below).
 
 ### Windows Credential Manager (the default)
 
@@ -793,7 +807,11 @@ The app, not the script, decides what the agent gives out:
   by programs** what was asked lately. What was handed out stays listed
   however many requests that got nothing follow (they are kept apart, the
   same one counted once, and a connection that keeps getting nothing is
-  slowed down). A job's token shown from outside its job is shown too.
+  slowed down). A job's token shown from outside its job is shown too,
+  whether it was tried on a login or on
+  [tunnels](#tunnels-for-scripts). The list also has the tunnels the app
+  opened for a job's script: to which of its hosts, and through which jump
+  hosts.
 
 A script can still start a process outside its job: on Windows by having
 something else start it (WMI, the task scheduler, a service, a program
@@ -948,6 +966,7 @@ with other text, at most 1024 bytes at once).
 | A web link, a release's page           | You, with a click                                                     | Your web browser opens it, not the app                         |
 | A secret manager's client              | You, by using a profile whose secret is in one                        | Wherever that client connects (it runs as you): its own server or desktop app |
 | The SSH agent                          | You, with a profile that uses it                                      | The agent on this computer (a pipe or local socket, not the network) |
+| A security key                         | You, with a profile whose key file belongs to one                     | The security key plugged in to this computer, through Windows or OpenSSH's `ssh-sk-helper`, not the network |
 | Serial                                 | You                                                                   | The serial port (`COM3`, `/dev/ttyUSB0`), not the network      |
 
 Only the name of the first machine this computer connects to (the host,
@@ -1167,23 +1186,24 @@ jump host asks for a second factor.
 
 **What it lets the app do.** While such a connection is open, the app can open
 more connections through the jump host, to any address and port the jump host
-allows, **without a password, a code or a question to you**. That is so for
-the sessions, Files tabs and Port forwards you open, for the jobs you start
-and for the tunnels of the scripts you run. The jump host sees one login, and
-its own log names one login for what may be many devices. Each device still
-asks for its own login.
+allows, **without a password, a code, a touch of your security key or a
+question to you**. That is so for the sessions, Files tabs and Port forwards
+you open, for the jobs you start and for the tunnels of the scripts you run.
+The jump host sees one login, and its own log names one login for what may be
+many devices. Each device still asks for its own login.
 
 **What it lets others do.** Somebody at your unlocked computer can go through
-the jump host without its code while the connection is open. With sharing off
-they would need the code for a new session, though not for the ones you left
-open. Another program that runs as you cannot take the connection over: there
-is no control socket or file, as OpenSSH's `ControlMaster` has. It can,
-though, use a script's tunnel ports while they are open (below).
+the jump host without its code or your security key while the connection is
+open. With sharing off they would need them for a new session, though not for
+the ones you left open. Another program that runs as you cannot take the
+connection over: there is no control socket or file, as OpenSSH's
+`ControlMaster` has. It can, though, use a script's tunnel ports while they are
+open (below).
 
-**How long a one-time code lasts.** As long as the connection does. With a tab
-open all day, that is all day; the app never asks again on its own, and only
-the jump host can end it sooner. A connection that logged in with an SSH
-certificate takes nothing new once the certificate has ended; what is open
+**How long a one-time code or a touch lasts.** As long as the connection does.
+With a tab open all day, that is all day; the app never asks again on its own,
+and only the jump host can end it sooner. A connection that logged in with an
+SSH certificate takes nothing new once the certificate has ended; what is open
 goes on.
 
 **What is not kept.** Neither the password nor the code. To compare two logins
@@ -1279,14 +1299,26 @@ In a script job the app started, `enodix-cli tunnel` asks the app over the
 credential agent, and the app opens the ports, over its [shared
 connections](#shared-connections-to-jump-hosts). It does so only for a process
 of that job that shows the job's token, only for that job's hosts, and no
-longer than the job runs. Here a lock of the vault wipes the logins of the jump
-hosts and the proxy: what is connected goes on, and the app does not log in for
-the script again. Each new connection to a port over a shared connection looks
-again at the jump host's key, as a new session does. **A connection you logged in to with a one-time code
-can then stand behind a port that any program on this computer can connect
-to**, while the script runs. The script can ask for more ports of the job's
-hosts meanwhile. If that is too much, set sharing to never: a script job then
-skips the hosts behind a jump host that asks.
+longer than the job runs.
+
+It goes only the way each host had when the job's list was made: the same
+address and port, the same jump hosts with the same credential profiles, the
+same proxy. If the workspace says otherwise by then, because you edited it, a
+change was pulled or the script wrote to it, the tunnel is refused until you run
+the script again. So a script cannot name another jump host in the file of one
+of its hosts and go over a login that you made for something else, or that its
+job was not given.
+
+A lock of the vault wipes the logins of the jump hosts and the proxy that the app
+holds for these tunnels: what is connected goes on, and the app does not log in
+for the script again. Each new connection to a port over a shared connection
+looks again at the jump host's key, as a new session does.
+
+**A connection you logged in to with a one-time code or a touch can then stand
+behind a port that any program on this computer can connect to**, while the
+script runs. The script can ask for more ports of the job's hosts meanwhile. If
+that is too much, set sharing to never: a script job then skips the hosts behind
+a jump host that asks.
 
 ### A system ssh tab behind jump hosts
 

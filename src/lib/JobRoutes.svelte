@@ -2,9 +2,10 @@
   // The jump hosts of a planned job (#125): the ways that are logged in to
   // already, over which its hosts run, and the others, with "Log in now":
   // nobody answers a login while a job runs, so hosts are left out behind one
-  // that asks. One with a stored login may ask for a code on top, which
-  // nothing tells beforehand. The login opens the connection the job then
-  // uses; the tab plans again once it is there.
+  // that asks or that needs a touch of a security key. One with a stored
+  // login may ask for a code on top, which nothing tells beforehand. The
+  // login opens the connection the job then uses; the tab plans again once
+  // it is there.
   import type { JumpLogin } from "./jumpLogin.svelte";
   import { jumpText, type JobRoute } from "./jumps.svelte";
   import { visible } from "./visible";
@@ -25,6 +26,12 @@
     route.jumpHosts.length > 1
       ? ` (through ${visible(route.jumpHosts.slice(0, -1).join(", "))})`
       : "";
+  const sentence = (text: string) =>
+    `${text.charAt(0).toUpperCase()}${text.slice(1)}.`;
+  /** What the login under way says: first what it waits for. */
+  const said = $derived(
+    login.waitsFor !== null ? sentence(login.waitsFor) : login.notice,
+  );
   const hosts = (count: number) => (count === 1 ? "1 host" : `${count} hosts`);
 
   /** The ways worth a line: those the user can do something about, or
@@ -55,8 +62,8 @@
         {#if route.skipped > 0}
           {hosts(route.skipped)}
           {route.skipped === 1 ? "is" : "are"} left out: the login to the jump host
-          <strong>{visible(last(route))}</strong>{through(route)} asks something,
-          and nobody answers while a job runs.
+          <strong>{visible(last(route))}</strong>{through(route)} asks something or
+          needs a touch of a security key, and nobody answers while a job runs.
           {#if !route.canLogIn}
             Logins to jump hosts are not shared now (Preferences).
           {/if}
@@ -83,9 +90,7 @@
 {#if login.name !== null}
   <div class="route" role="status" data-job-jump-logging-in={login.name}>
     <p>
-      Logging in to {visible(login.name)}…{login.notice
-        ? ` ${visible(login.notice)}`
-        : ""}
+      Logging in to {visible(login.name)}…{said ? ` ${visible(said)}` : ""}
     </p>
     <button type="button" data-job-jump-cancel onclick={() => login.giveUp()}
       >Cancel</button

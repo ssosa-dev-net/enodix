@@ -323,6 +323,50 @@ describe("a job behind a jump host that asks", () => {
     expect(shell.called("job_plan")).toHaveLength(0);
   });
 
+  test("a jump host with a security key: what the login waits for shows until it is touched", async () => {
+    shell.answer("job_plan", () => plan(2, true));
+    openTab(plan(1, false));
+    await settle();
+    expect(text("[data-job-route=bastion]")).toContain("needs a touch");
+    logIn()!.click();
+    await settle();
+    const line = () => text("[data-job-jump-logging-in] p");
+    expect(line()).toBe("Logging in to bastion\u2026");
+    await say({
+      kind: "waiting",
+      text: "touch the security key of id_sk for bastion",
+    });
+    expect(line()).toBe(
+      "Logging in to bastion\u2026 Touch the security key of id_sk for bastion.",
+    );
+    expect(find("[data-job-jump-failure]")).toBeNull();
+    // Touched: the login goes on, and can still ask for a code.
+    await say({ kind: "waiting", text: null });
+    expect(line()).toBe("Logging in to bastion\u2026");
+    await say({ kind: "loggedIn" });
+    expect(shell.called("job_plan")).toHaveLength(1);
+    expect(start().disabled).toBe(false);
+  });
+
+  test("a touch not given says so, and nothing goes on waiting", async () => {
+    openTab(plan(1, false));
+    await settle();
+    logIn()!.click();
+    await settle();
+    await say({ kind: "waiting", text: "touch the security key" });
+    await say({ kind: "failed", reason: "not touched", cancelled: false });
+    expect(find("[data-job-jump-logging-in]")).toBeNull();
+    expect(text("[data-job-jump-failure]")).toBe(
+      "Could not log in to bastion: not touched",
+    );
+    // The next login does not begin with the last one's wait.
+    logIn()!.click();
+    await settle();
+    expect(text("[data-job-jump-logging-in] p")).toBe(
+      "Logging in to bastion\u2026",
+    );
+  });
+
   test("a login that opens during another planning plans once more after it", async () => {
     const first = pending<ShownPlan>();
     const answers = [first.promise, plan(3, true)];

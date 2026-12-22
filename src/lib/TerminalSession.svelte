@@ -3629,7 +3629,7 @@
             onpasswordlogin?.(reason);
           }}
         >
-          <h2>Could not log in with the SSH agent</h2>
+          <h2>Could not log in with the key</h2>
           <p>{reason}.</p>
           {#if status.advice}
             <p data-session-advice>{status.advice}</p>

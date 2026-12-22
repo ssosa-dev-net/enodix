@@ -166,6 +166,9 @@ export type JumpLoginMessage =
   | { kind: "hostKey"; question: HostKeyQuestion }
   | { kind: "prompt"; prompt: LoginPrompt }
   | { kind: "notice"; text: string }
+  /** What it waits for (a touch of the security key, #124), starting in
+   * lower case; null once that is over. */
+  | { kind: "waiting"; text: string | null }
   /** The last one: planning again counts the hosts behind it. */
   | { kind: "loggedIn" }
   /** The last one; `cancelled`: given up in the window. */

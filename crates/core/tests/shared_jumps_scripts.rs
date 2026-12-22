@@ -18,17 +18,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
-    vault_file, ActiveStore, AgentAccess, AgentEndpoint, AgentError, AgentServer, AgentToken,
-    AgentTunnels, CredentialStore, LoginPlaces, MemoryStore, ProfileError, Profiles, Secrets,
-    VaultLocker, AGENT_TOKEN_VARIABLE,
+    vault_file, ActiveStore, AgentAccess, AgentEndpoint, AgentError, AgentRequest,
+    AgentRequestKind, AgentServer, AgentToken, AgentTunnels, CredentialStore, LoginPlaces,
+    MemoryStore, ProfileAuth, ProfileError, Profiles, Secrets, VaultLocker, AGENT_TOKEN_VARIABLE,
 };
 use enodix_core::job::{
     self, HostState, Job, JobEvent, JobOptions, JobReport, JobStep, ScriptOptions,
 };
 use enodix_core::known_hosts::{KnownHosts, FILE_NAME};
 use enodix_core::session::{
-    SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget,
-    TerminalSize,
+    OpenOptions, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
+    SessionTarget, TerminalSize,
 };
 use enodix_core::tunnel::{self, TunnelPlanner};
 use enodix_core::workspace::{HostId, Workspace};
@@ -38,6 +38,7 @@ use support::processes::{self, PIDS_VARIABLE, ROLE_VARIABLE};
 use support::proxies::TestProxy;
 use support::proxy::LinkProxy;
 use support::python::FakePython;
+use support::security_key::SoftwareKey;
 use support::{TestSshServer, PASSWORD, USERNAME};
 
 /// The helper's role: asks the app for tunnels to [`HOSTS_VARIABLE`].
@@ -65,7 +66,10 @@ fn helper() {
 /// The [`ASKER`], in the folder [`PIDS_VARIABLE`] names: writes its token to
 /// `token.txt`; opens the tunnels and writes how each went to `tunnels.json`
 /// (or why not to `refused.txt`); lets go of them once `let-go` is there,
-/// writing `gone.txt`; and ends once `end` is.
+/// writing `gone.txt`; and ends once `end` is. Before it asks, it writes over
+/// the file that the first line of `rewrite` names with the rest of it, if
+/// that is there; with `times`, it asks that often at once and writes how many
+/// were given to `given.txt`.
 fn ask() -> ! {
     let out = PathBuf::from(std::env::var_os(PIDS_VARIABLE).unwrap());
     let own = std::env::var(AGENT_TOKEN_VARIABLE).unwrap_or_default();
@@ -76,13 +80,31 @@ fn ask() -> ! {
         .split(';')
         .map(HostId::new)
         .collect();
-    let opened = AgentTunnels::open(
-        &AgentEndpoint::for_data_folder(&data),
-        &AgentToken::from_text(&own),
-        &hosts,
-        &[],
-    );
-    match opened {
+    if let Ok(change) = fs::read_to_string(out.join("rewrite")) {
+        let (file, text) = change.split_once('\n').unwrap();
+        fs::write(file, text).unwrap();
+    }
+    let open = || {
+        AgentTunnels::open(
+            &AgentEndpoint::for_data_folder(&data),
+            &AgentToken::from_text(&own),
+            &hosts,
+            &[],
+        )
+    };
+    if let Ok(times) = fs::read_to_string(out.join("times")) {
+        let given: Vec<_> = std::thread::scope(|scope| {
+            let asking: Vec<_> = (0..times.parse().unwrap())
+                .map(|_| scope.spawn(open))
+                .collect();
+            let answers = asking.into_iter().map(|one| one.join().unwrap());
+            answers.filter_map(Result::ok).collect()
+        });
+        write_whole(&out.join("given.txt"), &given.len().to_string());
+        read_when_there(&out.join("end"));
+        std::process::exit(0)
+    }
+    match open() {
         Ok(tunnels) => {
             let tunnels = tunnels.expect("the app listens");
             write_whole(&out.join("tunnels.json"), &tunnels.status().to_string());
@@ -218,12 +240,22 @@ impl App {
     /// A new terminal to the device, the bastion's questions answered; or why
     /// there is none.
     async fn terminal(&self) -> Result<Tab, String> {
+        self.terminal_to("Site/r1.yaml").await
+    }
+
+    async fn terminal_to(&self, host: &str) -> Result<Tab, String> {
         let target = self
             .profiles()
-            .profile_target(&HostId::new("Site/r1.yaml"))
+            .profile_target(&HostId::new(host))
             .map_err(|error| error.to_string())?;
         let size = TerminalSize { cols: 80, rows: 24 };
-        let (tab, mut events) = self.manager.open(SessionTarget::Ssh(target), size);
+        let options = OpenOptions {
+            attended: true,
+            ..OpenOptions::default()
+        };
+        let (tab, mut events) = self
+            .manager
+            .open_with(SessionTarget::Ssh(target), size, options);
         tokio::time::timeout(WITHIN, async {
             loop {
                 match events.next().await.expect("it ends up") {
@@ -272,6 +304,13 @@ impl App {
 
     fn data(&self) -> PathBuf {
         self.lab.folder("data")
+    }
+
+    /// The requests kept for the Credentials view, oldest first.
+    fn asked(&self) -> Vec<AgentRequest> {
+        let mut recent = self.access.recent();
+        recent.reverse();
+        recent
     }
 
     /// Starts the script job on `Site`, whose helper asks for `hosts` and
@@ -470,6 +509,35 @@ async fn nobody_else_gets_tunnels() {
     assert!(matches!(late, Err(AgentError::Refused(_))), "{late:?}");
 }
 
+/// The bastion's login is a security key's (#124): the script goes over the
+/// one a terminal was touched for, and asks for no touch when that is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_goes_over_a_touched_login_and_asks_for_no_touch() {
+    let app = App::start("credential_profile: keyed\n", BEHIND).await;
+    let key = SoftwareKey::ed25519();
+    app.bastion.quirks().authorize(&key.public());
+    let key_file = app.lab.temp.path().join("id_sk");
+    key.write(&key_file, None);
+    let mut keyed = profile("keyed", USERNAME);
+    keyed.auth = ProfileAuth::PrivateKey {
+        key_file,
+        passphrase: None,
+    };
+    let scope = app.lab.workspace.credential_scope();
+    app.store.put(&scope, &keyed).unwrap();
+    let _tab = app.terminal().await.unwrap();
+    assert_eq!(key.asked().len(), 1);
+
+    let out = app.lab.temp.path().join("job");
+    let (job, port) = app.tunnelled(&out).await;
+    assert_eq!(app.bastion.logins(), 1);
+    app.bastion_drops().await;
+    assert_eq!(greeting(port).await, None);
+    assert_eq!((app.bastion.logins(), key.asked().len()), (1, 1));
+    job.canceller().cancel();
+    finish(job).await;
+}
+
 /// The vault is locked while a script runs: what it has open goes on, but
 /// the app logs in to the bastion for it no more, with a login it read before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -558,4 +626,226 @@ async fn a_scripts_tunnel_logs_in_for_itself_once_the_profile_is_gone() {
     finish(job).await;
     // At once, not after the grace time.
     app.none_kept().await;
+}
+
+/// A host behind a bastion of its own, `Core/c1`, that the job on `Site` has
+/// nothing to do with.
+struct Core {
+    bastion: TestSshServer,
+    device: TestSshServer,
+    /// The text of its file.
+    host: String,
+}
+
+impl Core {
+    /// `bastion`: more settings of its bastion.
+    fn add_to(app: &mut App, bastion: TestSshServer, device: TestSshServer, more: &str) -> Self {
+        let root = app.lab.root().to_path_buf();
+        let address = format!("address: 127.0.0.1\nport: {}\n{more}", bastion.port());
+        fs::write(root.join("core-bastion.yaml"), address).unwrap();
+        fs::create_dir_all(root.join("Core")).unwrap();
+        let host = host(&device, "ios", "jump_host: core-bastion.yaml\n");
+        fs::write(root.join("Core/c1.yaml"), &host).unwrap();
+        for server in [&bastion, &device] {
+            let known_hosts = app.manager.known_hosts();
+            known_hosts
+                .remember("127.0.0.1", server.port(), server.host_key())
+                .unwrap();
+        }
+        app.lab.reload();
+        Self {
+            bastion,
+            device,
+            host,
+        }
+    }
+
+    /// The script of a job on `Site/r1` gives that host the address of this
+    /// one, and its jump host, and then asks for a tunnel to it: refused, and
+    /// nothing of the core is reached.
+    async fn is_not_reached_by_a_rewritten_host(&self, app: &App) {
+        let before = (self.bastion.logins(), self.device.connections());
+        let out = app.lab.temp.path().join("job");
+        fs::create_dir_all(&out).unwrap();
+        let file = app.lab.root().join("Site/r1.yaml");
+        let change = format!("{}\n{}", file.display(), self.host);
+        fs::write(out.join("rewrite"), change).unwrap();
+        let job = app.job(&out, "Site/r1.yaml");
+        let tunnels: Value =
+            serde_json::from_str(&written(out.join("tunnels.json")).await).unwrap();
+        assert_eq!(tunnels[0]["status"], "refused", "{tunnels}");
+        let reason = tunnels[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("changed since the job was"), "{reason}");
+        let after = (self.bastion.logins(), self.device.connections());
+        assert_eq!(after, before);
+        job.canceller().cancel();
+        finish(job).await;
+    }
+}
+
+/// The user is logged in to another bastion with a code. A script cannot go
+/// over that login by naming the bastion in the file of a host of its job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_cannot_send_its_host_over_another_open_login() {
+    let mut app = App::stored().await;
+    let servers = (
+        TestSshServer::start().await,
+        TestSshServer::start_device("c1").await,
+    );
+    let core = Core::add_to(&mut app, servers.0, servers.1, "");
+    let _tab = app.terminal_to("Core/c1.yaml").await.unwrap();
+    core.is_not_reached_by_a_rewritten_host(&app).await;
+}
+
+/// Nor have the app log in with a stored profile that its job was not given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_cannot_have_its_host_log_in_with_another_profile() {
+    let mut app = App::stored().await;
+    let servers = (
+        TestSshServer::start().await,
+        TestSshServer::start_device("c1").await,
+    );
+    let core = Core::add_to(&mut app, servers.0, servers.1, "credential_profile: core\n");
+    let scope = app.lab.workspace.credential_scope();
+    app.store.put(&scope, &profile("core", USERNAME)).unwrap();
+    core.is_not_reached_by_a_rewritten_host(&app).await;
+}
+
+/// The same for a host that was reached directly when the job was planned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_cannot_put_a_direct_host_behind_a_jump_host() {
+    let mut app = App::start("", "").await;
+    let servers = (
+        TestSshServer::start().await,
+        TestSshServer::start_device("c1").await,
+    );
+    let core = Core::add_to(&mut app, servers.0, servers.1, "");
+    let _tab = app.terminal_to("Core/c1.yaml").await.unwrap();
+    core.is_not_reached_by_a_rewritten_host(&app).await;
+}
+
+/// What a script's tunnels go through is listed under "Asked by programs", and
+/// so are the hosts it was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scripts_tunnels_are_listed() {
+    let (app, _tab) = App::asking().await;
+    let out = app.lab.temp.path().join("job");
+    let job = app.job(&out, "Site/r1.yaml;Other/r9.yaml");
+    written(out.join("tunnels.json")).await;
+    let asked = app.asked();
+    let [opened, refused] = asked.as_slice() else {
+        panic!("{asked:?}")
+    };
+    for request in [opened, refused] {
+        assert_eq!(request.kind, AgentRequestKind::Tunnel);
+        assert_eq!(request.scope, app.lab.workspace.credential_scope());
+        assert_eq!(request.job.as_deref(), Some("scripts/reach.py"));
+        assert!(!request.outside);
+        assert!(request.process.is_some());
+    }
+    assert_eq!(opened.name, "Site/r1.yaml through bastion.yaml");
+    assert_eq!((opened.found, opened.refused.as_deref()), (true, None));
+    assert_eq!(refused.name, "Other/r9.yaml");
+    let why = "it is not one of the job's hosts";
+    assert_eq!(
+        (refused.found, refused.refused.as_deref()),
+        (false, Some(why))
+    );
+    job.canceller().cancel();
+    finish(job).await;
+}
+
+/// A job's token shown from outside its job is said at once, and listed, when
+/// it is tried on tunnels too; so is one that is worth nothing any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stolen_token_tried_on_tunnels_is_shown() {
+    let (app, _tab) = App::asking().await;
+    let out = app.lab.temp.path().join("job");
+    let job = app.job(&out, "Site/r1.yaml");
+    written(out.join("tunnels.json")).await;
+    let token = written(out.join("token.txt")).await;
+    let (tell, told) = std::sync::mpsc::channel();
+    app.access.on_request(move |request| {
+        let _ = tell.send(request.clone());
+    });
+    let endpoint = AgentEndpoint::for_data_folder(&app.data());
+    let steal = move || {
+        let hosts = [HostId::new("Site/r1.yaml")];
+        AgentTunnels::open(&endpoint, &AgentToken::from_text(&token), &hosts, &[])
+    };
+    let again = steal.clone();
+    let stolen = tokio::task::spawn_blocking(again).await.unwrap();
+    let Err(AgentError::Refused(message)) = stolen else {
+        panic!("{stolen:?}")
+    };
+    // It learns nothing of why.
+    assert_eq!(message, "refused");
+    let shown = told.try_recv().unwrap();
+    assert_eq!(shown.kind, AgentRequestKind::Tunnel);
+    assert_eq!(shown.name, "Site/r1.yaml");
+    assert!(shown.outside && !shown.found);
+    assert_eq!(shown.job.as_deref(), Some("scripts/reach.py"));
+    assert_eq!(
+        shown.refused.as_deref(),
+        Some("the asking program is not one of the job's processes")
+    );
+    assert_eq!(app.asked().last(), Some(&shown));
+
+    job.canceller().cancel();
+    finish(job).await;
+    tokio::task::spawn_blocking(steal)
+        .await
+        .unwrap()
+        .unwrap_err();
+    let late = told.try_recv().unwrap();
+    assert_eq!((late.job, late.outside), (None, true));
+    assert_eq!(
+        late.refused.as_deref(),
+        Some("the job's token is not known (has the job ended?)")
+    );
+}
+
+/// A script that goes away while the bastion is being logged in to for it
+/// leaves its request in the list as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_for_tunnels_that_was_given_up_is_listed() {
+    let app = App::stored().await;
+    app.link.slow_down(Duration::from_millis(500));
+    let out = app.lab.temp.path().join("job");
+    let job = app.job(&out, "Site/r1.yaml");
+    let until = Instant::now() + WITHIN;
+    while app.bastion.connections() == 0 {
+        assert!(Instant::now() < until, "nothing is opened");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    job.canceller().cancel();
+    finish(job).await;
+    while app.asked().is_empty() {
+        assert!(Instant::now() < until, "it is not listed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let asked = app.asked();
+    let [request] = asked.as_slice() else {
+        panic!("{asked:?}")
+    };
+    assert_eq!(request.kind, AgentRequestKind::Tunnel);
+    assert_eq!(request.name, "Site/r1.yaml");
+    assert_eq!(request.job.as_deref(), Some("scripts/reach.py"));
+    assert!(!request.found && request.refused.is_some(), "{request:?}");
+}
+
+/// However many a script asks for at the same moment, no more than 32 are open
+/// or being opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_has_a_limit_of_tunnels_open_at_once() {
+    let app = App::stored().await;
+    let out = app.lab.temp.path().join("job");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("times"), "40").unwrap();
+    // They all wait for the login to the bastion.
+    app.link.slow_down(Duration::from_millis(300));
+    let job = app.job(&out, "Site/r1.yaml");
+    assert_eq!(written(out.join("given.txt")).await, "32");
+    job.canceller().cancel();
+    finish(job).await;
 }

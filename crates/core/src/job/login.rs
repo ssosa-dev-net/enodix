@@ -295,7 +295,7 @@ impl LoginBackup {
             SessionLogin::Profile => profiles
                 .profile_target(id)
                 .ok()
-                .filter(|target| crate::session::login_needing_passphrase(&target.auth).is_none()),
+                .filter(|target| crate::session::login_needing_person(&target.auth).is_none()),
             SessionLogin::Typed => None,
         };
         let secrets = Arc::new(Mutex::new(Secrets {

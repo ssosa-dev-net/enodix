@@ -95,8 +95,9 @@ certificate through a tunnel; the script decides how to.
 In a script job that the app started, `tunnel` asks the app to open them, over
 the connections to jump hosts it has already
 ([shared connections](sessions.md#shared-connections-to-jump-hosts)), and only
-to the hosts of that job. The output is the same, so your script does not
-change. If the app cannot (an older one, or its workspace was switched
+to the hosts of that job, by the way they had when the job's list was made: a
+host whose address, jump hosts or proxy changed since is refused until you run
+the script again. The output is the same, so your script does not change. If the app cannot (an older one, or its workspace was switched
 meanwhile), the tunnels are opened by `enodix-cli` itself, as anywhere else,
 and standard error says so.
 

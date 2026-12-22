@@ -143,6 +143,11 @@ pub(super) enum JumpLoginMessage {
     Notice {
         text: String,
     },
+    /// What the login waits for (a touch of the security key, #124); no
+    /// `text` once that is over.
+    Waiting {
+        text: Option<String>,
+    },
     /// Planning again counts the hosts behind it. The last one.
     LoggedIn,
     /// Not logged in; `cancelled`: given up in the window. The last one.
@@ -162,6 +167,7 @@ impl From<JumpLoginEvent> for JumpLoginMessage {
                 prompt: Box::new(prompt),
             },
             JumpLoginEvent::Notice(text) => Self::Notice { text },
+            JumpLoginEvent::Waiting(text) => Self::Waiting { text },
             JumpLoginEvent::LoggedIn => Self::LoggedIn,
             JumpLoginEvent::Failed(error) => Self::Failed {
                 reason: error.to_string(),

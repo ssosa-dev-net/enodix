@@ -156,6 +156,7 @@ async function openTab(
     localEcho?: boolean;
     /** The record's break sequence (#136). */
     breakSequence?: string;
+    onpasswordlogin?: (reason: string) => void;
   } = {},
 ) {
   const answer = () => {
@@ -190,6 +191,7 @@ async function openTab(
       tab: 1,
       groupSize: props.groupSize ?? null,
       ongrouppaste: props.ongrouppaste ?? (() => {}),
+      onpasswordlogin: props.onpasswordlogin,
       title: "admin@edge-1",
       address: null,
       jumpHost: null,
@@ -661,6 +663,40 @@ describe("what a connecting session waits for (#413)", () => {
     await settle();
     expect(status().textContent).toBe("Connected");
     expect(status().dataset.sessionWaiting).toBeUndefined();
+  });
+});
+
+describe("a login with a security key's file (#124)", () => {
+  test("the status line says to touch the key", async () => {
+    const tab = await openTab();
+    await tab.answerOpen();
+    tab.events.waiting("touch your security key (id_ed25519_sk) for 10.0.0.7");
+    await settle();
+    expect(document.querySelector("[role=status]")!.textContent).toBe(
+      "Connecting: touch your security key (id_ed25519_sk) for 10.0.0.7…",
+    );
+  });
+
+  test("a key that did not sign offers a password, in words that fit it", async () => {
+    const asked: string[] = [];
+    const tab = await openTab({
+      onpasswordlogin: (reason) => void asked.push(reason),
+    });
+    await tab.answerOpen();
+    const reason =
+      "cannot use the security key file C:/keys/id_ed25519_sk: the request was cancelled";
+    tab.events.closed(reason, true);
+    await settle();
+    const card = document.querySelector<HTMLElement>(
+      "[data-password-fallback]",
+    )!;
+    expect(card.querySelector("h2")!.textContent).toBe(
+      "Could not log in with the key",
+    );
+    expect(card.textContent).toContain(`${reason}.`);
+    expect(card.textContent).not.toContain("SSH agent");
+    card.querySelector<HTMLButtonElement>("button[type=submit]")!.click();
+    expect(asked).toEqual([reason]);
   });
 });
 

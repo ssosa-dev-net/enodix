@@ -206,6 +206,33 @@ test("a forward stops and starts, and a failed one says why", async () => {
   expect(find("[data-forward-start=socks]")).not.toBeNull();
 });
 
+test("what the login waits for is shown while it does, and can be given up", async () => {
+  await show();
+  const waits = () => find<HTMLElement>("[data-waits-for]");
+  expect(waits()).toBeNull();
+  await send({
+    kind: "waiting",
+    text: "touch your security key (id_ed25519_sk) for 10.0.0.7",
+  });
+  expect(waits()!.textContent).toContain(
+    "Touch your security key (id_ed25519_sk) for 10.0.0.7.",
+  );
+  find("[data-waits-for-cancel]")!.click();
+  await settle();
+  expect(shell.called("host_forwards_cancel")).toHaveLength(1);
+  await send({ kind: "waiting", text: null });
+  expect(waits()).toBeNull();
+
+  // A login that ended takes it off, whatever it said last.
+  await send({ kind: "waiting", text: "touch your security key" });
+  await send({
+    kind: "failed",
+    reason: "the request was cancelled",
+    kept: true,
+  });
+  expect(waits()).toBeNull();
+});
+
 test("a lost connection says why and connects again only when asked", async () => {
   await show();
   await connected();

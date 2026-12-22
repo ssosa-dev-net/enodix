@@ -23,6 +23,9 @@ pub enum JumpLoginEvent {
     Prompt(LoginPrompt),
     /// Something the login tells the user. Never a secret.
     Notice(String),
+    /// What the login waits for, in plain words (a touch of the security
+    /// key, #124); `None` once that is over.
+    Waiting(Option<String>),
     /// Logged in: jobs may go over it. The last event.
     LoggedIn,
     /// Not logged in. The last event.
@@ -118,6 +121,7 @@ impl SessionManager {
                         Asked::HostKey(question) => JumpLoginEvent::HostKey(question),
                         Asked::Prompt(prompt) => JumpLoginEvent::Prompt(prompt),
                         Asked::Notice(notice) => JumpLoginEvent::Notice(notice),
+                        Asked::Waiting(what) => JumpLoginEvent::Waiting(what),
                     });
                 })
                 .await;

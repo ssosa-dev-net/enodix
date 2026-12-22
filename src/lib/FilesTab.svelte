@@ -77,6 +77,7 @@
   import NotEnoughSpace from "./NotEnoughSpace.svelte";
   import TransferVerification from "./TransferVerification.svelte";
   import VaultUnlockCard from "./VaultUnlockCard.svelte";
+  import WaitsFor from "./WaitsFor.svelte";
   import { profiles } from "./profiles.svelte";
   import { onVaultChanged } from "./vault";
   import {
@@ -221,6 +222,8 @@
   let space = $state<Space | null | undefined>(undefined);
   let path = $state("");
   let notice = $state<string | null>(null);
+  /** What the login waits for (a touch of the security key, #124). */
+  let waitsFor = $state<string | null>(null);
   let error = $state<string | null>(null);
   let busy = $state(false);
   /** The files of the listing chosen for Download, by name. */
@@ -430,7 +433,7 @@
     confirmed: AddressChange[] = [],
   ) {
     const before = browser;
-    const was = { generation, phase, hostKey, prompt, notice };
+    const was = { generation, phase, hostKey, prompt, notice, waitsFor };
     const meanwhile: BrowserEvent[] = [];
     held = { from: generation, events: meanwhile };
     browser = null;
@@ -445,6 +448,7 @@
     transferQuestion = null;
     error = null;
     notice = null;
+    waitsFor = null;
     phase = { kind: "connecting" };
     try {
       const id = await openFiles(
@@ -471,7 +475,7 @@
       // ask through the tab.
       held = null;
       browser = before;
-      ({ generation, phase, hostKey, prompt, notice } = was);
+      ({ generation, phase, hostKey, prompt, notice, waitsFor } = was);
       const { reason, confirm } = reconnectFailure(error);
       // Asked over the tab as it was, the file being edited included.
       moved = confirm;
@@ -516,6 +520,9 @@
         // The device may have lowered how many run at once.
         if (browser !== null) void readParallel(browser);
         break;
+      case "waiting":
+        waitsFor = event.text;
+        break;
       case "connected":
         kept = event.kept;
         show(event.listing);
@@ -548,6 +555,7 @@
         kept = event.kept;
         hostKey = null;
         prompt = null;
+        waitsFor = null;
         phase = { kind: "failed", reason: event.reason };
         break;
       case "lost":
@@ -1535,6 +1543,14 @@
     </div>
   {/if}
 
+  {#if waitsFor}
+    <WaitsFor
+      text={waitsFor}
+      oncancel={() => {
+        if (browser !== null) void cancelFiles(browser);
+      }}
+    />
+  {/if}
   {#if notice}
     <p class="note" data-files-notice>{notice}</p>
   {/if}

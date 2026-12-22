@@ -979,11 +979,11 @@ comes first, under a grey line naming the host.
 
 ### Shared connections to jump hosts
 
-The connection to a jump host is kept once it is logged in, and used again:
-the next session, Files tab, Port forwards tab, job or script tunnel through
-the same jump host goes over it, with no login and no one-time code to
-answer. Only the way to the device is shared. Each session still logs in to
-its device itself.
+The connection to a jump host is kept once it is logged in, and used again: the
+next session, Files tab, Port forwards tab, job or script tunnel through the
+same jump host goes over it, with no login, no one-time code to answer and no
+[security key](credentials.md#security-keys) to touch. Only the way to the
+device is shared. Each session still logs in to its device itself.
 
 It is used again only when everything about that login is the same, for every
 jump host on the way: the workspace and its folder, the jump host, its
@@ -997,7 +997,8 @@ command's approval and the key or certificate it logged in with.
   and since when in its tooltip, and a dim line in the terminal says so when
   the session did not log in to the jump host itself (its banner is then not
   shown again). The status line counts the connections. Two tabs opened at
-  once ask one login: the second waits for the first, and says so.
+  once ask one login: the second waits for the first, and says so. If you
+  cancel the first, the second asks for itself.
 - **How long.** As long as something uses it, and 5 minutes after. Change it in
   Preferences, **Share jump host logins**: never, only while something uses
   it, or 1 to 60 minutes after. A one-time code otherwise lasts as long as the
@@ -1009,7 +1010,8 @@ command's approval and the key or certificate it logged in with.
   host fail.
 - **When one is lost**, every session over it ends as a lost connection, naming
   the jump host. With **Reconnect automatically** they come back over one new
-  login.
+  login. If that needs a touch of a security key and nobody touches it, they
+  all say so, rather than ask one after the other.
 - **Locking the computer or the vault**, or switching workspace: no new session
   or job goes over it any more. Open sessions and running jobs go on, and it
   closes with the last of them.
@@ -1017,13 +1019,13 @@ command's approval and the key or certificate it logged in with.
   no longer trusted: open sessions go on, but nothing new goes over it, not
   even from a running job. The job's next hosts, or its script's tunnels, log
   in to the jump host again, with the login the job was started with, and fail
-  if the jump host asks for a code or its key is refused. That new connection
-  is the job's alone and ends with it. If a login must not be used again at
-  once, cancel the job as well.
-- **A jump host that allows only so many sessions on one connection**: when it is
-  full, the app logs in again, so a jump host that asks for a code asks for
-  another one. A job never answers, so its hosts that find no room fail with
-  that reason.
+  if the jump host asks for a code or a touch, or its key is refused. That new
+  connection is the job's alone and ends with it. If a login must not be used
+  again at once, cancel the job as well.
+- **A jump host that allows only so many sessions on one connection**: when it
+  is full, the app logs in again, so a jump host that asks for a code or a
+  touch asks for another one. A job never answers, so its hosts that find no
+  room fail with that reason.
 
 What a kept connection lets the app do, and what it lets somebody at your
 computer do, is in [the trust page](../trust.md#shared-connections-to-jump-hosts).

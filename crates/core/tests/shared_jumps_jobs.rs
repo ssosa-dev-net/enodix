@@ -108,7 +108,7 @@ async fn answered(login: &mut JumpLogin, answers: &[&[&str]]) -> JumpLoginEvent 
                     answers.iter().map(|answer| answer.to_string()).collect(),
                 );
             }
-            JumpLoginEvent::Notice(_) => {}
+            JumpLoginEvent::Notice(_) | JumpLoginEvent::Waiting(_) => {}
             event => return event,
         }
     }
@@ -811,6 +811,33 @@ async fn a_job_logs_in_for_itself_once_its_jump_hosts_profile_is_gone() {
         // At once, not after the grace time.
         eventually("it closes", || bastion.connections_alive() == 0).await;
     }
+}
+
+/// The profile is deleted while a job's first login is under way. That one is
+/// its host's alone; the others, which waited for it, share the next, made with
+/// the login the job was started with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosts_that_waited_share_one_login_with_a_profile_that_is_gone() {
+    let bastion = TestSshServer::start().await;
+    let device = TestSshServer::start_device("r1").await;
+    let lab = behind(stored(&bastion), &device, 8);
+    lab.put(profile("bastion", USERNAME));
+    let manager = support::manager();
+    let plan = plan(&lab, &manager);
+    bastion
+        .quirks()
+        .pause_at(Stage::Login, Duration::from_millis(500));
+    let options = JobOptions {
+        parallel: 8,
+        ..approved(&plan)
+    };
+    let job = job::start(&manager, plan, options).unwrap();
+    eventually("the login", || bastion.connections() == 1).await;
+    profiles(&lab, &manager).delete("bastion").unwrap();
+    let ran = support::jobs::follow(job, WITHIN, |_, _| {}).await;
+    all_done(&ran);
+    assert_eq!(bastion.logins(), 2);
+    eventually("it closes", || bastion.connections_alive() == 0).await;
 }
 
 /// A bastion with a stored login that carries three sessions for each

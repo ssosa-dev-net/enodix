@@ -15,6 +15,7 @@
   import LoginQuestions from "./LoginQuestions.svelte";
   import RemoteForwardCheck from "./RemoteForwardCheck.svelte";
   import VaultUnlockCard from "./VaultUnlockCard.svelte";
+  import WaitsFor from "./WaitsFor.svelte";
   import type { AddressChange, AddressChanges } from "./credentials";
   import {
     answerHostForwards,
@@ -91,6 +92,8 @@
 
   let forwards = $state<ForwardStatus[]>([]);
   let notice = $state<string | null>(null);
+  /** What the login waits for (a touch of the security key, #124). */
+  let waitsFor = $state<string | null>(null);
   let error = $state<string | null>(null);
 
   let forward = $state<{ question: RemoteForwardQuestion; key: number } | null>(
@@ -129,6 +132,7 @@
     hostKey = null;
     prompt = null;
     moved = null;
+    waitsFor = null;
   }
 
   /** Connects as the host logs in, with the forwards it has now; with the
@@ -169,6 +173,7 @@
     connection = null;
     generation += 1;
     const mine = generation;
+    waitsFor = null;
     phase = { kind: "connecting" };
     try {
       const id = await openHostForwards(
@@ -226,6 +231,9 @@
         break;
       case "notice":
         notice = event.text;
+        break;
+      case "waiting":
+        waitsFor = event.text;
         break;
       case "forwards":
         forwards = event.forwards;
@@ -386,6 +394,14 @@
     </div>
   {/if}
 
+  {#if waitsFor}
+    <WaitsFor
+      text={waitsFor}
+      oncancel={() => {
+        if (connection !== null) void cancelHostForwards(connection);
+      }}
+    />
+  {/if}
   {#if notice}
     <p class="note" data-forwards-notice>{notice}</p>
   {/if}

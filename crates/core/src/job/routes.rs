@@ -16,8 +16,8 @@ use serde::Serialize;
 use super::{JobPlan, SkipReason, StartError};
 use crate::credentials::{ProfileError, Profiles};
 use crate::session::{
-    login_needing_passphrase, open_way, sharing_pool, JobJumps, JumpHost, JumpLease, JumpLogin,
-    JumpUser, Proxy, SessionManager, SharedJumpUse, SharedJumps, SshAuth,
+    login_needing_person, open_way, sharing_pool, JobJumps, JumpHost, JumpLease, JumpLogin,
+    JumpUser, KeyNeeds, Proxy, SessionManager, SharedJumpUse, SharedJumps, SshAuth,
 };
 use crate::workspace::HostId;
 
@@ -59,6 +59,12 @@ pub(super) struct Routes {
 pub(super) enum WouldAsk {
     /// The login of this jump host, which has no stored profile.
     Login(String),
+    /// A touch of the security key (#124) whose file this is, for the login
+    /// of the jump host.
+    Touch {
+        jump_host: String,
+        key_file: std::path::PathBuf,
+    },
     /// The passphrase of this key file.
     Passphrase(std::path::PathBuf),
 }
@@ -102,6 +108,12 @@ impl Routes {
         asks.map_or(Ok(()), Err)
     }
 
+    /// `host` is left out whether or not its way is open: it is none of
+    /// those that logging in now would bring back.
+    pub(super) fn forget(&mut self, host: &HostId) {
+        self.of.remove(host);
+    }
+
     /// Adds the ways to `plan`, with how many of its hosts each has, and
     /// holds what it counts on.
     pub(super) fn finish(self, plan: &mut JobPlan) {
@@ -129,15 +141,26 @@ impl Routes {
 
 /// What the logins to `jump_hosts` would ask that nobody answers.
 fn would_ask(jump_hosts: &[JumpHost]) -> Option<WouldAsk> {
-    let asked = jump_hosts.iter().find(|jump| jump.auth == SshAuth::Prompt);
-    asked
-        .map(|jump| WouldAsk::Login(jump.name.clone()))
-        .or_else(|| {
-            jump_hosts
-                .iter()
-                .find_map(|jump| login_needing_passphrase(&jump.auth))
-                .map(WouldAsk::Passphrase)
-        })
+    if let Some(jump) = jump_hosts.iter().find(|jump| jump.auth == SshAuth::Prompt) {
+        return Some(WouldAsk::Login(jump.name.clone()));
+    }
+    // A touch before a passphrase, which can be given for good.
+    let mut passphrase = None;
+    for jump in jump_hosts {
+        match login_needing_person(&jump.auth) {
+            Some((key_file, KeyNeeds::Touch)) => {
+                return Some(WouldAsk::Touch {
+                    jump_host: jump.name.clone(),
+                    key_file,
+                })
+            }
+            Some((key_file, KeyNeeds::Passphrase)) => {
+                passphrase.get_or_insert(WouldAsk::Passphrase(key_file));
+            }
+            None => {}
+        }
+    }
+    passphrase
 }
 
 /// Whether a connection through `jump_hosts` made now would ask on the way.
@@ -150,6 +173,13 @@ impl From<WouldAsk> for SkipReason {
     fn from(asks: WouldAsk) -> Self {
         match asks {
             WouldAsk::Login(jump_host) => Self::JumpHostNeedsLogin { jump_host },
+            WouldAsk::Touch {
+                jump_host,
+                key_file,
+            } => Self::KeyNeedsTouch {
+                key_file: key_file.display().to_string(),
+                jump_host: Some(jump_host),
+            },
             WouldAsk::Passphrase(key_file) => Self::KeyNeedsPassphrase {
                 key_file: key_file.display().to_string(),
             },

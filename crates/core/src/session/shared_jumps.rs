@@ -33,7 +33,8 @@
 //! **Two at once.** One login at a time per way; the others wait and are
 //! told how it ended ([`Outcome`]). A login that asks a question where nobody
 //! is there to answer never passes for one that was cancelled: every host of
-//! a job would log in to be asked it.
+//! a job would log in to be asked it. A touch of a security key (#124) is
+//! such a question: one serves all who go over the connection.
 //!
 //! **Locks.** The pool's mutex is never held across an await, and nothing is
 //! dropped while it is held: a hop holds a lease on the hop before it, whose
@@ -57,8 +58,8 @@ use super::hop_channel::HopCut;
 use super::proxy_command::{CommandGuard, ProxyCommandKey};
 use super::ssh::{self, Client};
 use super::{
-    agent, JumpHost, NegotiatedAlgorithms, OpenError, Prompter, Proxy, SessionEvent, SshAgent,
-    SshAuth,
+    agent, JumpHost, NegotiatedAlgorithms, OpenError, Prompter, Proxy, SecurityKeyFailure,
+    SessionEvent, SshAgent, SshAuth,
 };
 use crate::known_hosts::KnownHosts;
 
@@ -540,7 +541,8 @@ pub(super) struct SharedHop {
     heard: Heard,
     /// One ping at a time, for all who are about to use it.
     ping: tokio::sync::Mutex<()>,
-    /// Somebody answered a question of its login: another would ask again.
+    /// Somebody answered a question of its login, or touched a security key
+    /// for it: another would ask again.
     asked: bool,
     /// It has opened a channel: it is not one that never opens any.
     carried: AtomicBool,
@@ -866,7 +868,8 @@ enum Outcome {
     /// the next one logs in.
     Over,
     /// It takes a person (a question, a host key, a secret manager to
-    /// unlock): one who has a person asks for itself.
+    /// unlock, a security key to touch): one who has a person asks for
+    /// itself.
     NeedsAPerson(OpenError),
     /// The login was refused, and would be again.
     Refused(OpenError),
@@ -1566,6 +1569,8 @@ pub(super) struct JumpAccess {
 struct Asked {
     /// A login question was asked, of a person or of nobody.
     login: bool,
+    /// A security key was asked to sign (#124).
+    touch: bool,
     /// Why it stopped, when nobody was there: what was asked, in words.
     unanswered: Option<String>,
 }
@@ -1636,6 +1641,12 @@ impl JumpAccess {
         if self.how.unattended {
             asked.unanswered.get_or_insert_with(why);
         }
+    }
+
+    /// Somebody is asked to touch a security key; where nobody is there to,
+    /// it is not asked for ([`super::SecurityKeyFailure::NobodyToTouch`]).
+    pub(super) fn touch_asked(&self) {
+        locked(&self.asked).touch = true;
     }
 
     /// A question about a host key (or a proxy command) is asked.
@@ -1910,7 +1921,16 @@ impl<'a> Way<'a> {
                     innermost(&error),
                     OpenError::SecretManagerUnanswered(_) | OpenError::SecretManager(_)
                 );
-                if !unattended && !(manager && self.access.automatic) {
+                // Nor is one that the app opened by itself: the person asked
+                // gave no touch, and every tab of a layout would open the
+                // system's window again.
+                let untouched = matches!(
+                    innermost(&error),
+                    OpenError::SecurityKey { failure, .. }
+                        if *failure != SecurityKeyFailure::NobodyToTouch
+                );
+                let by_itself = self.access.automatic || self.access.how.restored;
+                if !unattended && !(manager && self.access.automatic) && !(untouched && by_itself) {
                     return Ok(());
                 }
                 self.remember(key, &error);
@@ -2048,7 +2068,10 @@ impl Leading {
                     connect_timeout: jump.connect_timeout,
                     heard: logged_in.heard,
                     ping: tokio::sync::Mutex::new(()),
-                    asked: locked(&self.access.asked).login,
+                    asked: {
+                        let asked = locked(&self.access.asked);
+                        asked.login || asked.touch
+                    },
                     carried: AtomicBool::new(false),
                     opening: AtomicUsize::new(0),
                     closed_here: AtomicBool::new(false),
@@ -2076,12 +2099,17 @@ impl Leading {
                 Ok((self.pool.take(&mut state, hop, user), held))
             }
         };
+        // Held before those who wait are told: the job's other hosts find an
+        // outdated one nowhere else, and would log in again.
+        let kept = kept.map(|(lease, held)| {
+            if let (Some(job), Some(held)) = (&self.access.how.job, held) {
+                let before = locked(&job.0.held).insert(self.key, held);
+                drop(before);
+            }
+            lease
+        });
         self.end(Outcome::Over);
-        let (lease, held) = kept?;
-        if let (Some(job), Some(held)) = (&self.access.how.job, held) {
-            let before = locked(&job.0.held).insert(self.key, held);
-            drop(before);
-        }
+        let lease = kept?;
         self.pool.0.tell();
         Ok(lease)
     }
@@ -2125,9 +2153,19 @@ impl Leading {
             OpenError::SecretManager(failure) if failure.reason.nobody_answered() => {
                 Outcome::NeedsAPerson(error)
             }
+            OpenError::SecurityKey { failure, .. } if failure.takes_a_person() => {
+                Outcome::NeedsAPerson(error)
+            }
             // Refused what a person typed: the next one asks for itself.
             OpenError::PrivateKey { .. } if asked.login => Outcome::NeedsAPerson(error),
             _ if error_is_a_refusal(&error) && asked.login => Outcome::NeedsAPerson(error),
+            // It hung up on one who took long to touch the key; a signature
+            // it refuses, it refuses again.
+            OpenError::EndedDuringLogin(_) | OpenError::TimedOut { .. }
+                if error_is_a_refusal(&error) && asked.touch =>
+            {
+                Outcome::NeedsAPerson(error)
+            }
             _ if error_is_a_refusal(&error) => Outcome::Refused(error),
             _ => Outcome::Failed(error),
         }
@@ -2211,5 +2249,91 @@ impl Prompter {
                 let _ = self.events.send(SessionEvent::Waiting(text));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::ConnectStage;
+
+    /// One that logs in to `bastion`, opened as `how` says.
+    fn leading(how: JumpUse) -> Leading {
+        Leading {
+            pool: SharedJumps::new(),
+            id: 1,
+            key: HopKey([0; 32]),
+            way: Vec::new(),
+            name: "bastion".into(),
+            ended: watch::channel(None).0,
+            closed: watch::channel(false).1,
+            access: JumpAccess::new(how, false, None),
+            over: false,
+        }
+    }
+
+    fn at_the_bastion(error: OpenError) -> OpenError {
+        OpenError::JumpHost {
+            name: "bastion".into(),
+            error: Box::new(error),
+        }
+    }
+
+    fn unsigned(failure: SecurityKeyFailure) -> OpenError {
+        at_the_bastion(OpenError::SecurityKey {
+            file: "id_sk".into(),
+            failure,
+        })
+    }
+
+    /// One that nobody sits at fails before it connects, so a test cannot
+    /// make a tab wait for it in time: what the tab is told is looked at
+    /// here.
+    #[test]
+    fn a_login_nobody_could_touch_the_key_for_takes_a_person() {
+        let outcome =
+            leading(JumpUse::unattended()).outcome(&unsigned(SecurityKeyFailure::NobodyToTouch));
+        assert!(matches!(outcome, Outcome::NeedsAPerson(_)));
+    }
+
+    #[test]
+    fn a_touch_that_was_not_given_is_no_refused_login() {
+        for failure in [
+            SecurityKeyFailure::NotFound,
+            SecurityKeyFailure::PinRefused,
+            SecurityKeyFailure::Cancelled,
+            SecurityKeyFailure::TimedOut,
+        ] {
+            let outcome = leading(JumpUse::default()).outcome(&unsigned(failure));
+            assert!(matches!(outcome, Outcome::NeedsAPerson(_)));
+        }
+        // What every try would end with.
+        let outcome = leading(JumpUse::default())
+            .outcome(&unsigned(SecurityKeyFailure::Unavailable("none".into())));
+        assert!(matches!(outcome, Outcome::Failed(_)));
+    }
+
+    /// The jump host hung up while the user reached for the key; a signature
+    /// it did not take it would not take from the next one either.
+    #[test]
+    fn a_jump_host_that_hung_up_during_the_touch_did_not_refuse_the_login() {
+        let gone = || at_the_bastion(OpenError::EndedDuringLogin("closed".into()));
+        let late = || {
+            at_the_bastion(OpenError::TimedOut {
+                after: Duration::from_secs(1),
+                stage: ConnectStage::Login,
+            })
+        };
+        let refused = || at_the_bastion(OpenError::AuthenticationFailed);
+        let untouched = leading(JumpUse::default());
+        for error in [gone(), late(), refused()] {
+            assert!(matches!(untouched.outcome(&error), Outcome::Refused(_)));
+        }
+        let touched = leading(JumpUse::default());
+        touched.access.touch_asked();
+        for error in [gone(), late()] {
+            assert!(matches!(touched.outcome(&error), Outcome::NeedsAPerson(_)));
+        }
+        assert!(matches!(touched.outcome(&refused()), Outcome::Refused(_)));
     }
 }
