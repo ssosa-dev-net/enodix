@@ -722,6 +722,34 @@ rid of them). Without `--yes` it only says how many it would remove. The
 uninstaller runs it on Windows; on Linux, run it before you remove the
 package ([enodix on Linux](linux.md#remove-it)).
 
+## See the policy of the computer
+
+`enodix-cli policy` shows what an administrator has decided for everybody on
+this computer ([A policy for everybody on a computer](policy.md)):
+
+```
+Policy of this computer: C:\Program Files\enodix policy\policy.yaml
+  Outdated algorithms   forbidden
+  Update check          forbidden
+```
+
+Without a policy it says so, and which file it would be. The exit status is 0,
+or 1 when there is a policy that is not applied as it should be: the output says
+why. A setting this version does not know is listed, but is no reason for a 1.
+
+`enodix-cli policy --json` prints the same for a program: `set` (whether there
+is a policy), `file`, `fully_applied`, `settings` (each with `setting`, `title`
+and `rule`), `not_applied` (each with `kind`, `setting`, `line` and `what`),
+`notices` and `also_changeable_by`, with `"format": 1`.
+
+`enodix-cli policy check <file>` reads a policy file anywhere, before you roll
+it out, and names what is not in order. The exit status is 1 if anything is, a
+setting it does not know included. It does not check who can change the file.
+
+The policy holds for every command. When something is wrong with it, each command
+says so on standard error, as a warning, and goes on; its output and its exit
+status stay the same.
+
 ## The environment it reads
 
 - `ENODIX_DATA_DIR`: the data folder, in place of the per-user one, as for
@@ -742,6 +770,10 @@ package ([enodix on Linux](linux.md#remove-it)).
   your scripts' environment to point them at logins planted under another
   name, but does not stop it: it can still set `ENODIX_DATA_DIR` or, for
   the Python package, `ENODIX_CLI` (see [trust](../trust.md)).
+- `ENODIX_POLICY_FILE`: a file that stands for the computer's policy, for
+  enodix's own tests. It too is honoured only with `--test-run`, and ignored
+  with a warning without it. A policy the computer has goes first, so the
+  variable cannot take a rule away.
 
 ## Using it from Python
 

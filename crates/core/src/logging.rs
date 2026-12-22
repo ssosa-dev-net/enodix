@@ -1950,7 +1950,7 @@ fn moment(at: chrono::DateTime<chrono::Local>, zone: LogTimeZone) -> String {
 /// Text on one line: line breaks and other control characters (a host
 /// name can hold them) become spaces, so a name cannot start a line that
 /// looks like device output.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()

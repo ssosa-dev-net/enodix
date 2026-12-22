@@ -8,6 +8,12 @@
   import ForwardsSetting from "./ForwardsSetting.svelte";
   import IconButton from "./IconButton.svelte";
   import {
+    heldSetting,
+    heldSettingsOf,
+    policy,
+    type Held,
+  } from "./policy.svelte";
+  import {
     describeOrigin,
     inventory,
     isOwn,
@@ -993,6 +999,41 @@
     await refreshAsks(item.id);
   }
 
+  // What the organisation's policy decides here (#176): shown locked, with
+  // what holds and the core's note, which says it when the workspace says
+  // otherwise. What the workspace says stays in its files.
+  let heldHere = $state<Held[]>([]);
+  $effect(() => {
+    const decided = policy.view?.settings ?? [];
+    if (part !== "connection" || decided.length === 0) {
+      heldHere = [];
+      return;
+    }
+    const applying = Object.fromEntries(
+      decided.map(({ field }) => [
+        field,
+        settings[field as "legacy_crypto"] ??
+          effective?.[field as "legacy_crypto"]?.value ??
+          null,
+      ]),
+    );
+    let current = true;
+    heldSettingsOf(applying).then(
+      (held) => {
+        if (current) heldHere = held ?? [];
+      },
+      () => {},
+    );
+    return () => {
+      current = false;
+    };
+  });
+  /** Locked at once, with the general note until the core has said more. */
+  function heldAt(key: string): Held | null {
+    const held = heldSetting(key);
+    return held && (heldHere.find((each) => each.field === key) ?? held);
+  }
+
   /** The serial line matters when it is the protocol or a port is set. */
   const serialUsed = $derived(
     effective?.protocol.value === "serial" ||
@@ -1128,7 +1169,9 @@
   {@const applied = effective ? row.effective(effective) : null}
   {@const edited = saved !== undefined && row.own(saved) !== own}
   {@const error = errors[row.key]}
-  {@const inherits = own === "" && !overriding[row.key] && !error}
+  {@const held = heldAt(row.key)}
+  {@const inherits =
+    held === null && own === "" && !overriding[row.key] && !error}
   {@const warning =
     row.warns === true ||
     (row.key === "logging" &&
@@ -1137,6 +1180,7 @@
     [
       error ? errorId(row) : null,
       row.note && noteShown[row.key] ? `${uid}-note-${row.key}` : null,
+      held ? `${uid}-held-${row.key}` : null,
     ]
       .filter(Boolean)
       .join(" ") || undefined}
@@ -1180,7 +1224,16 @@
       {/if}
       <!-- Kept in the page when the setting is inherited (hidden). -->
       <span class="row" hidden={inherits}>
-        {#if row.input.kind === "choice"}
+        {#if held}
+          <select
+            id={controlId(row)}
+            name="setting-{row.key}"
+            disabled
+            aria-describedby={describedBy}
+          >
+            <option>{held.value ? "On" : "Off"}</option>
+          </select>
+        {:else if row.input.kind === "choice"}
           <select
             id={controlId(row)}
             name="setting-{row.key}"
@@ -1219,14 +1272,26 @@
               commit(row, event.currentTarget.value, event.currentTarget)}
           />
         {/if}
-        <IconButton
-          icon={X}
-          label="Clear {row.label}"
-          title="Use inherited value"
-          onclick={() => useInherited(row)}
-        />
+        {#if !held}
+          <IconButton
+            icon={X}
+            label="Clear {row.label}"
+            title="Use inherited value"
+            onclick={() => useInherited(row)}
+          />
+        {/if}
       </span>
     </div>
+    {#if held}
+      <p
+        class="note"
+        id="{uid}-held-{row.key}"
+        data-held={held.setting}
+        data-held-overrides={held.overrides || undefined}
+      >
+        {held.note}
+      </p>
+    {/if}
     {#if error}
       <p
         class="error"

@@ -12,6 +12,7 @@ use enodix_core::launch::{
     Launch, CREDENTIAL_STORE_VARIABLE, DATA_DIR_VARIABLE, SMOKE_ARGUMENT, UPDATE_ENDPOINT_VARIABLE,
     WEB_LINKS_TO_VARIABLE,
 };
+use enodix_core::policy::POLICY_FILE_VARIABLE;
 use enodix_core::update::UpdateSource;
 
 /// The launch with `arguments` and the variables `set`, nothing else.
@@ -24,21 +25,27 @@ fn launch(arguments: &[&str], set: &[(&str, &str)]) -> Launch {
 }
 
 /// Every variable a test run sets, as the smoke test sets them.
-const ALL: [(&str, &str); 4] = [
+const ALL: [(&str, &str); 5] = [
     (DATA_DIR_VARIABLE, "data"),
     (CREDENTIAL_STORE_VARIABLE, "memory"),
     (WEB_LINKS_TO_VARIABLE, "links.txt"),
+    (POLICY_FILE_VARIABLE, "policy.yaml"),
     (UPDATE_ENDPOINT_VARIABLE, "http://127.0.0.1:9/latest.json"),
 ];
 
 #[test]
-fn without_smoke_the_credential_store_and_web_links_are_ignored_with_a_warning() {
+fn without_smoke_what_a_test_run_sets_is_ignored_with_a_warning() {
     let started = launch(&[], &ALL);
 
     assert!(!started.smoke);
     assert_eq!(started.credential_store, None);
     assert_eq!(started.web_links_to, None);
-    for name in [CREDENTIAL_STORE_VARIABLE, WEB_LINKS_TO_VARIABLE] {
+    assert_eq!(started.policy_file, None);
+    for name in [
+        CREDENTIAL_STORE_VARIABLE,
+        WEB_LINKS_TO_VARIABLE,
+        POLICY_FILE_VARIABLE,
+    ] {
         assert!(
             started
                 .warnings
@@ -54,7 +61,7 @@ fn without_smoke_the_credential_store_and_web_links_are_ignored_with_a_warning()
         started.update_endpoint.as_deref(),
         Some("http://127.0.0.1:9/latest.json")
     );
-    assert_eq!(started.warnings.len(), 2, "{:?}", started.warnings);
+    assert_eq!(started.warnings.len(), 3, "{:?}", started.warnings);
 }
 
 #[test]
@@ -65,6 +72,7 @@ fn with_smoke_every_variable_is_honoured() {
     assert_eq!(started.data_folder, Some(PathBuf::from("data")));
     assert_eq!(started.credential_store.as_deref(), Some("memory"));
     assert_eq!(started.web_links_to, Some(PathBuf::from("links.txt")));
+    assert_eq!(started.policy_file, Some(PathBuf::from("policy.yaml")));
     assert_eq!(
         started.update_endpoint.as_deref(),
         Some("http://127.0.0.1:9/latest.json")

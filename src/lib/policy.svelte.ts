@@ -1,0 +1,107 @@
+// The administrator's policy (#176), as the core reads and enforces it
+// (`enodix_core::policy`). The interface only shows it: which controls it
+// decides (locked, with what holds and a note), what is wrong with it, and
+// the "Set by your organisation" part of Preferences. Nothing here can
+// change it, and what it decides is never saved as the user's own choice.
+
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type { Settings } from "./workspace";
+
+export type PolicySetting = "legacy_crypto" | "update_check";
+export type PolicyRule = "forbidden" | "required";
+
+/** One of the user's or a workspace's settings that the policy decides. */
+export interface Held {
+  /** The field of `Preferences` or `Settings`. */
+  field: string;
+  setting: PolicySetting;
+  /** What holds. */
+  value: boolean;
+  /** The user or the workspace chose something else. */
+  overrides: boolean;
+  /** Shown beside the locked control. */
+  note: string;
+}
+
+export interface PolicyReport {
+  /** There is a policy; without one the rest is empty. */
+  set: boolean;
+  file: string | null;
+  settings: {
+    setting: PolicySetting;
+    title: string;
+    rule: PolicyRule;
+    explanation: string;
+  }[];
+  /** What stands in the file and does not count as written. */
+  notApplied: {
+    kind: "unknownKey" | "wrongValue" | "notYaml";
+    key: string | null;
+    line: number | null;
+    what: string;
+  }[];
+  fullyApplied: boolean;
+  /** What everybody is told for as long as it is so, in whole sentences. */
+  notices: string[];
+  /** Other accounts that can change the file, which is normal. */
+  alsoChangeableBy: string[];
+  /** When the file was last read, in milliseconds since 1970 (a failed
+   * attempt does not count). */
+  readAtMs: number | null;
+}
+
+export interface PolicyView {
+  report: PolicyReport;
+  preferences: Held[];
+  settings: Held[];
+}
+
+/** The policy as this window last heard; null until the shell answers. */
+export const policy = $state<{ view: PolicyView | null }>({ view: null });
+
+let latest = 0;
+
+/** Asks for the policy again (its time of reading, too). */
+export async function refreshPolicy() {
+  const mine = ++latest;
+  try {
+    const view = (await invoke<PolicyView | null>("policy_get")) ?? null;
+    if (mine === latest) policy.view = view;
+  } catch {
+    // Kept as it was: the core enforces it whatever is shown.
+  }
+}
+
+/** Follows the policy in this window, as long as it is there. */
+export async function followPolicy() {
+  // Listening first: a change while the answer is on its way is not missed.
+  await listen("policy-changed", () => void refreshPolicy()).catch(() => {});
+  await refreshPolicy();
+}
+
+/** The preference `field`, if the policy decides it. */
+export function heldPreference(field: string): Held | null {
+  return policy.view?.preferences.find((held) => held.field === field) ?? null;
+}
+
+/** The setting `field` of hosts and folders, if the policy decides it. */
+export function heldSetting(field: string): Held | null {
+  return policy.view?.settings.find((held) => held.field === field) ?? null;
+}
+
+/** What the policy decides of a host or folder to which `settings` apply
+ * (those it might decide), with the note that fits them. */
+export function heldSettingsOf(
+  settings: Partial<Settings>,
+): Promise<Held[] | null> {
+  return invoke<Held[] | null>("policy_held_settings", { settings });
+}
+
+/** What the policy says of `setting`; null leaves it to the user. */
+export function policyRule(setting: PolicySetting): PolicyRule | null {
+  return (
+    policy.view?.report.settings.find((each) => each.setting === setting)
+      ?.rule ?? null
+  );
+}

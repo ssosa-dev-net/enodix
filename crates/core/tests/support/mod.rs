@@ -144,6 +144,7 @@ use std::time::Duration;
 use std::sync::OnceLock;
 
 use enodix_core::known_hosts::KnownHosts;
+use enodix_core::policy::{Place, Reading};
 use enodix_core::session::{
     HostKeyQuestion, Keepalive, LoginPrompt, NegotiatedAlgorithms, OutputOptions, SessionEvent,
     SessionEvents, SessionManager, SessionState, SshAuth, SshTarget, TerminalType,
@@ -357,9 +358,29 @@ pub fn dsa_host_key() -> PathBuf {
 /// Every connection of the harness is made with them, so from here on no
 /// login of this process can reach a real security key (#124).
 pub fn known_hosts() -> KnownHosts {
+    no_policy_here();
     security_key::install();
     static KNOWN_HOSTS: OnceLock<KnownHosts> = OnceLock::new();
     KNOWN_HOSTS.get_or_init(KnownHosts::in_memory).clone()
+}
+
+/// Stops the tests on a computer with a policy of its own (#176), with a
+/// reason, rather than let them fail one by one: with outdated algorithms
+/// forbidden, say, no old device is reached. [`known_hosts`] calls it; a
+/// test of something else a policy can forbid calls it itself.
+pub fn no_policy_here() {
+    static ABSENT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let policy = ABSENT.get_or_init(|| {
+        let place = Place::of_this_computer().ok()?;
+        let absent = matches!(place.read(), Reading::Absent { .. });
+        (!absent).then(|| place.file().to_path_buf())
+    });
+    if let Some(file) = policy {
+        panic!(
+            "this computer has a policy ({}): the tests need one without",
+            file.display()
+        );
+    }
 }
 
 /// A session manager that trusts every test server's host key.
@@ -510,6 +531,8 @@ pub struct ServerQuirks {
     /// The fingerprint of every public key a client tried to log in with,
     /// in order (a certificate's: the key it certifies).
     keys_tried: Mutex<Vec<String>>,
+    /// The algorithm each of those signed with.
+    signatures: Mutex<Vec<String>>,
     /// The security keys [`Self::authorize`] lists.
     security_keys: Mutex<Vec<PublicKey>>,
     /// [`ASKED_USERNAME`]'s question, and every answer given to it.
@@ -585,6 +608,11 @@ impl ServerQuirks {
     /// The fingerprints of the keys clients tried to log in with, in order.
     pub fn keys_tried(&self) -> Vec<String> {
         self.keys_tried.lock().unwrap().clone()
+    }
+
+    /// What the keys tried signed with (`ssh-rsa` is RSA with SHA-1).
+    pub fn signatures(&self) -> Vec<String> {
+        self.signatures.lock().unwrap().clone()
     }
 
     /// How many keyboard-interactive logins clients started.
@@ -2957,6 +2985,11 @@ impl Handler for ScriptedShell {
             .lock()
             .unwrap()
             .push(key.public_key.fingerprint(Default::default()).to_string());
+        self.quirks
+            .signatures
+            .lock()
+            .unwrap()
+            .push(key.algorithm.to_string());
         let known = self
             .authorized_keys
             .iter()

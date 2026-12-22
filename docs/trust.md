@@ -1306,6 +1306,10 @@ system's certificate authorities).
 - It runs once at start, and only if **Check for a new version at start**
   is on (Preferences; kept as `check_for_updates` in `preferences.yaml`).
   **Check now** runs it when you ask, whatever the setting.
+- An administrator can decide it for everybody on a computer
+  ([A policy for everybody on a computer](guide/policy.md)). Forbidden, the app
+  never asks the release server, not with **Check now** either, and installs
+  no update. Required, it asks once at each start and the setting is locked.
 - Releases since 0.6.0 know the address of `latest.json` on the project's
   GitHub releases page
   (`https://github.com/ssosa-dev-net/enodix/releases/latest/download/latest.json`).
@@ -2026,8 +2030,9 @@ taken as its first and use the logins without asking.
   `ENODIX_DATA_DIR` (a data folder of its own) and `ENODIX_UPDATE_ENDPOINT`
   (HTTPS or this computer only) unless it is started with `--smoke`, the
   test runs' switch: only then does it honour `ENODIX_CREDENTIAL_STORE`
-  (credentials in memory, or no keychain) and `ENODIX_WEB_LINKS_TO` (web
-  links written to a file, not opened), and every window shows a banner
+  (credentials in memory, or no keychain), `ENODIX_WEB_LINKS_TO` (web
+  links written to a file, not opened) and `ENODIX_POLICY_FILE` (a file that
+  stands for the computer's policy), and every window shows a banner
   saying it is a test run for as long as it runs. A variable set without
   `--smoke` is ignored, with a warning printed on standard error, which a
   Windows release build does not show: the banner's absence is what says
@@ -2048,6 +2053,12 @@ taken as its first and use the logins without asking.
   narrows what a run reads; the app checks `ENODIX_AGENT_TOKEN` itself).
   The vault keeps the passwords encrypted on disk, not
   from a program that runs while it is unlocked.
+- **Getting round your organisation's policy.** A
+  [policy](guide/policy.md) decides settings of the installed program. It is no
+  boundary against the person who uses the computer, who can run another
+  program, an older enodix or a changed one. `ENODIX_POLICY_FILE` cannot take
+  a rule away: it is honoured only in a test run (`--smoke`, or `--test-run`
+  for `enodix-cli`) and only on a computer with no policy of its own.
 - **Plain files.** Session logs, job results and config backups are as
   readable as any file of yours: on a shared or synced disk, in a backup,
   on a roaming profile's server. So is a workspace in a shared folder or a

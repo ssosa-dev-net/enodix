@@ -200,6 +200,11 @@ export interface NegotiationFailure {
   /** The size in bits of the group-exchange group the device sent and the
    * session refused (#83); null for a failure of another kind. */
   refusedGroupSize: number | null;
+  /** The organisation's policy allows no outdated algorithms (#176):
+   * neither Legacy crypto nor the system's ssh is a way to it. */
+  notAllowed: boolean;
+  /** Outdated algorithms would reach it, were they allowed. */
+  needsOutdated: boolean;
 }
 
 /** The algorithms one connection of a session agreed on. */

@@ -4,6 +4,7 @@
 // portable copy, or one a system package installed, only says it exists.
 
 import { invoke } from "@tauri-apps/api/core";
+import type { PolicyRule } from "./policy.svelte";
 
 export type InstallKind = "installed" | "package" | "portable";
 
@@ -25,6 +26,8 @@ export interface UpdateOffer {
 
 export type UpdateStatus =
   | { kind: "disabled" }
+  /** The organisation's policy allows no check (#176). */
+  | { kind: "forbidden"; reason: string }
   | { kind: "notConfigured" }
   | { kind: "upToDate"; current: string }
   | ({ kind: "available" } & UpdateOffer)
@@ -49,27 +52,50 @@ export function shownOffer(): (UpdateOffer & { kind: "available" }) | null {
   return updates.dismissed === status.version ? null : status;
 }
 
+let latest = 0;
+
+/** What the organisation's policy says of the check (#176) when it was last
+ * looked at; unset until the first look. */
+let ruled: PolicyRule | null | undefined;
+
 async function check(command: string) {
+  const mine = ++latest;
   updates.busy = true;
   updates.error = null;
+  let status: UpdateStatus;
   try {
-    updates.status = await invoke<UpdateStatus>(command);
+    status = await invoke<UpdateStatus>(command);
   } catch (error) {
-    updates.status = { kind: "failed", reason: String(error) };
-  } finally {
-    updates.busy = false;
+    status = { kind: "failed", reason: String(error) };
   }
+  // A check asked for since says more: one a policy forbids (#176)
+  // answers before one that was on its way to the server.
+  if (mine !== latest) return;
+  updates.status = status;
+  updates.busy = false;
 }
 
 /** At start: learns about the build, then checks if the user allows it
  * (the core makes no connection otherwise). */
 export async function startUpdates() {
+  ruled = undefined;
   try {
     updates.build = await invoke<UpdateBuild>("update_build");
   } catch {
     // Without it the preferences only show less.
   }
   await check("update_check_automatic");
+}
+
+/** Told what the policy says of the check, now and after each change of
+ * the policy: once that is another rule, the check at start is asked for
+ * again. The core then takes back an offer, makes the check that is now
+ * required, or does as the user chose. */
+export function updateRuleIs(rule: PolicyRule | null) {
+  const before = ruled;
+  ruled = rule;
+  if (before !== undefined && before !== rule)
+    void check("update_check_automatic");
 }
 
 /** A check the user asked for. */
@@ -107,6 +133,8 @@ export function describeStatus(status: UpdateStatus | null): string {
       return "";
     case "disabled":
       return "Not checked at start.";
+    case "forbidden":
+      return status.reason;
     case "notConfigured":
       return "This build has no release server to ask.";
     case "upToDate":

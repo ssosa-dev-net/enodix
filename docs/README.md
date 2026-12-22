@@ -17,6 +17,7 @@ workspace, add a host and connect, in about ten minutes.
 | [Files](guide/files.md)                       | SFTP and SCP, the Files tab, sending a file to many devices                    |
 | [Credentials](guide/credentials.md)           | Credential profiles, named secrets, the vault and Windows Credential Manager   |
 | [Legacy crypto](guide/legacy-crypto.md)       | Reaching old devices that only speak outdated SSH algorithms                    |
+| [A policy for everybody on a computer](guide/policy.md) | What an administrator can decide for all users, and where the file goes |
 | [The window and shortcuts](guide/interface.md) | The window, panes and tabs, the palette, keyboard shortcuts           |
 | [The headless `enodix-cli`](guide/cli.md)     | Running jobs and backups from a shell or a scheduler, NetBox sync              |
 | [Linux](guide/linux.md)                       | The Linux packages and what is known about them                                |

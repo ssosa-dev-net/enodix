@@ -40,6 +40,7 @@ use super::{
     TerminalType,
 };
 use crate::known_hosts::{HostKey, HostKeyStatus, KnownHosts, KnownHostsError};
+use crate::policy::{self, LegacyCrypto};
 use zeroize::Zeroize;
 
 /// How many keepalives a jump host's connection lets go unanswered before
@@ -2298,6 +2299,7 @@ struct Hop<'a> {
     port: u16,
     username: &'a str,
     auth: &'a SshAuth,
+    /// What the workspace says; the policy has the last word (`log_in_with`).
     legacy_crypto: bool,
     connect_timeout: Duration,
     /// How often the open connection sends a keepalive, and how many may
@@ -3270,6 +3272,8 @@ async fn log_in_with(
     progress: &Progress,
 ) -> Result<Reached, OpenError> {
     let login = login(auth).await?;
+    // Asked here, where every connection to every SSH server passes.
+    let legacy_crypto = policy::in_force().legacy_crypto(hop.legacy_crypto);
     let unreadable = |error: KnownHostsError| OpenError::KnownHosts(error.to_string());
     let authorities = known_hosts
         .certificate_authorities(hop.host, hop.port)
@@ -3277,7 +3281,7 @@ async fn log_in_with(
     let revoked = known_hosts
         .revoked(hop.host, hop.port)
         .map_err(unreadable)?;
-    let mut preferred = algorithms::preferred(hop.legacy_crypto);
+    let mut preferred = algorithms::preferred(legacy_crypto);
     // The key types already trusted first. Only a preference: the check of
     // the key presented still decides, and reports a damaged entry.
     let stored = known_hosts.trusted(hop.host, hop.port).unwrap_or_default();
@@ -3294,7 +3298,7 @@ async fn log_in_with(
         // timeouts); none at all when the setting is off (#111).
         keepalive_interval: hop.keepalive.interval(hop.connect_timeout),
         keepalive_max: hop.keepalive_max as usize,
-        gex: algorithms::group_exchange(hop.legacy_crypto),
+        gex: algorithms::group_exchange(legacy_crypto),
         ..client::Config::default()
     });
     let negotiated = Arc::default();
@@ -3378,12 +3382,12 @@ async fn log_in_with(
             }
             Err(ClientError::Ssh(russh::Error::IO(error))) => Err(handshake_broke(&error)),
             Err(ClientError::Ssh(russh::Error::NoCommonAlgo { kind, theirs, .. })) => Err(
-                negotiation_failure(kind, theirs, &first_bytes.take(), hop.legacy_crypto),
+                negotiation_failure(kind, theirs, &first_bytes.take(), legacy_crypto),
             ),
             // A group exchange whose group was refused, or another fault.
             Err(ClientError::Ssh(russh::Error::KexInit)) => Err(algorithms::refused_group(
                 &first_bytes.take(),
-                hop.legacy_crypto,
+                legacy_crypto,
             )
             .map_or_else(|| protocol(russh::Error::KexInit), OpenError::Negotiation)),
             Err(ClientError::Ssh(russh::Error::WrongServerSig)) => Err(OpenError::HostKeySignature),
@@ -3487,7 +3491,7 @@ fn negotiation_failure(
     kind: russh::AlgorithmKind,
     theirs: Vec<String>,
     first_bytes: &[u8],
-    legacy_crypto: bool,
+    legacy_crypto: LegacyCrypto,
 ) -> OpenError {
     let kind = match kind {
         russh::AlgorithmKind::Kex => AlgorithmKind::KeyExchange,

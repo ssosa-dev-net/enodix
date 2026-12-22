@@ -12,7 +12,8 @@
 //!   ([`crate::update::UpdateSource::new`]): anything else is ignored, with
 //!   a warning, and the built-in release server is asked. The release key's
 //!   signature check and the version check stay as they are;
-//! - [`CREDENTIAL_STORE_VARIABLE`] and [`WEB_LINKS_TO_VARIABLE`] only when
+//! - [`CREDENTIAL_STORE_VARIABLE`], [`WEB_LINKS_TO_VARIABLE`] and
+//!   [`POLICY_FILE_VARIABLE`] (#176) only when
 //!   the app is started with [`SMOKE_ARGUMENT`], the test runs' switch,
 //!   which the window shows in a banner for the whole run. Without it they
 //!   are ignored, with a warning.
@@ -23,11 +24,13 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+use crate::policy::POLICY_FILE_VARIABLE;
 use crate::update::UpdateSource;
 
 /// The argument that marks a test run (the smoke test, the figures under
-/// load): only then are [`CREDENTIAL_STORE_VARIABLE`] and
-/// [`WEB_LINKS_TO_VARIABLE`] honoured, and the window says so.
+/// load): only then are [`CREDENTIAL_STORE_VARIABLE`],
+/// [`WEB_LINKS_TO_VARIABLE`] and [`POLICY_FILE_VARIABLE`] honoured, and the
+/// window says so.
 pub const SMOKE_ARGUMENT: &str = "--smoke";
 
 /// The data folder in place of the per-user one: a portable install, a
@@ -57,6 +60,9 @@ pub struct Launch {
     pub credential_store: Option<String>,
     /// [`WEB_LINKS_TO_VARIABLE`], in a test run only.
     pub web_links_to: Option<PathBuf>,
+    /// [`POLICY_FILE_VARIABLE`], in a test run only: for
+    /// [`crate::policy::start_test_run`].
+    pub policy_file: Option<PathBuf>,
     /// [`UPDATE_ENDPOINT_VARIABLE`], when it is an address the release
     /// server may have.
     pub update_endpoint: Option<String>,
@@ -92,6 +98,7 @@ impl Launch {
         let credential_store =
             test_only(CREDENTIAL_STORE_VARIABLE).map(|value| value.to_string_lossy().into_owned());
         let web_links_to = test_only(WEB_LINKS_TO_VARIABLE).map(PathBuf::from);
+        let policy_file = test_only(POLICY_FILE_VARIABLE).map(PathBuf::from);
         let update_endpoint = variable(UPDATE_ENDPOINT_VARIABLE).and_then(|value| {
             let text = value.to_string_lossy().into_owned();
             match UpdateSource::new(&text) {
@@ -111,6 +118,7 @@ impl Launch {
             data_folder: variable(DATA_DIR_VARIABLE).map(PathBuf::from),
             credential_store,
             web_links_to,
+            policy_file,
             update_endpoint,
             warnings,
         }

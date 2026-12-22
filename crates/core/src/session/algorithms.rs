@@ -19,6 +19,8 @@ use russh::client::GexParams;
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKey};
 use russh::{cipher, kex, mac, Preferred};
 
+use crate::policy::LegacyCrypto;
+
 /// One side's algorithms, per kind, as named on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -188,8 +190,13 @@ const MODERN_MACS: &[mac::Name] = &[
 
 const LEGACY_MACS: &[mac::Name] = &[mac::HMAC_SHA1_ETM, mac::HMAC_SHA1];
 
-/// What a session offers to the device, legacy algorithms included or not.
-pub(super) fn preferred(legacy_crypto: bool) -> Preferred {
+/// What a session offers to the device, legacy algorithms included or not:
+/// asked of the policy (#176), so that nothing connects without it.
+pub(super) fn preferred(legacy_crypto: LegacyCrypto) -> Preferred {
+    lists(legacy_crypto.is_on())
+}
+
+fn lists(legacy_crypto: bool) -> Preferred {
     fn list<T: Clone>(modern: &[T], legacy: &[T], legacy_crypto: bool) -> Vec<T> {
         let mut all = modern.to_vec();
         if legacy_crypto {
@@ -220,7 +227,11 @@ const LEGACY_GROUP_PREFERRED: usize = 3072;
 /// often have only 2048-bit moduli, and an old processor asked for 8192
 /// bits can take longer than the connect timeout. 2048 is the library's
 /// floor: a smaller group is refused even then.
-pub(super) fn group_exchange(legacy_crypto: bool) -> GexParams {
+pub(super) fn group_exchange(legacy_crypto: LegacyCrypto) -> GexParams {
+    group_sizes(legacy_crypto.is_on())
+}
+
+fn group_sizes(legacy_crypto: bool) -> GexParams {
     if !legacy_crypto {
         return GexParams::default();
     }
@@ -230,7 +241,7 @@ pub(super) fn group_exchange(legacy_crypto: bool) -> GexParams {
 
 /// Whether a session takes a group of `size` bits.
 fn takes_group(legacy_crypto: bool, size: usize) -> bool {
-    let sizes = group_exchange(legacy_crypto);
+    let sizes = group_sizes(legacy_crypto);
     (sizes.min_group_size()..=sizes.max_group_size()).contains(&size)
 }
 
@@ -261,9 +272,9 @@ pub(super) fn prefer_stored_key_types(preferred: &mut Preferred, stored: &[Publi
 
 /// The algorithms a session offers to the device, in order of preference:
 /// modern ones only with the legacy-crypto switch off, and then the
-/// [`LEGACY_ALGORITHMS`] with it on.
+/// [`LEGACY_ALGORITHMS`] with it on. What a policy says (#176) is not in it.
 pub fn offered_algorithms(legacy_crypto: bool) -> AlgorithmLists {
-    let preferred = preferred(legacy_crypto);
+    let preferred = lists(legacy_crypto);
     AlgorithmLists {
         key_exchange: preferred
             .kex
@@ -327,8 +338,11 @@ pub struct NegotiationFailure {
     /// What the device offered (its client-to-server lists for cipher and
     /// MAC).
     pub offered: AlgorithmLists,
-    /// Whether the session had the legacy-crypto switch on.
+    /// Whether the session had the legacy-crypto switch on (and was let).
     pub legacy_crypto: bool,
+    /// The organisation's policy does not allow outdated algorithms (#176):
+    /// neither the switch nor the system's ssh is a way to this device.
+    pub not_allowed: bool,
     /// The size in bits of the Diffie-Hellman group the device sent in a
     /// group exchange, when the session refused it as too small or too
     /// large ([`group_exchange`]); `None` for a failure of another kind.
@@ -336,11 +350,16 @@ pub struct NegotiationFailure {
 }
 
 impl NegotiationFailure {
-    pub(super) fn new(kind: AlgorithmKind, offered: AlgorithmLists, legacy_crypto: bool) -> Self {
+    pub(super) fn new(
+        kind: AlgorithmKind,
+        offered: AlgorithmLists,
+        legacy_crypto: LegacyCrypto,
+    ) -> Self {
         Self {
             kind,
             offered,
-            legacy_crypto,
+            legacy_crypto: legacy_crypto.is_on(),
+            not_allowed: legacy_crypto.is_forbidden(),
             refused_group_size: None,
         }
     }
@@ -356,9 +375,30 @@ impl NegotiationFailure {
     }
 
     /// Whether turning the legacy-crypto switch on would let the session
-    /// agree with the device.
+    /// agree with the device: never where the policy does not allow it.
     pub fn legacy_crypto_would_help(&self) -> bool {
-        !self.legacy_crypto && self.unsupported_even_with_legacy_crypto().is_none()
+        !self.legacy_crypto
+            && !self.not_allowed
+            && self.unsupported_even_with_legacy_crypto().is_none()
+    }
+
+    /// Whether the device could be reached with outdated algorithms, were
+    /// they allowed: this program's, or others the system's ssh may have.
+    pub fn needs_outdated_algorithms(&self) -> bool {
+        let Some(kind) = self.unsupported_even_with_legacy_crypto() else {
+            return true;
+        };
+        let offered = match kind {
+            // A group of a size no switch changes.
+            AlgorithmKind::KeyExchange if self.refused_group_size.is_some() => return false,
+            AlgorithmKind::KeyExchange => &self.offered.key_exchange,
+            AlgorithmKind::HostKey => &self.offered.host_key,
+            AlgorithmKind::Cipher => &self.offered.cipher,
+            AlgorithmKind::Mac => &self.offered.mac,
+        };
+        offered
+            .iter()
+            .any(|name| UNSUPPORTED_ALGORITHMS.contains(&name.as_str()))
     }
 }
 
@@ -373,6 +413,9 @@ impl fmt::Display for NegotiationFailure {
     }
 }
 
+/// Ends the message where the policy leaves nothing to turn on.
+const NOT_ALLOWED: &str = "; it needs outdated algorithms, which your organisation does not allow";
+
 impl NegotiationFailure {
     /// [`Self::refused_group_size`], as the SSH library counts sizes.
     fn refused_group_bits(&self) -> Option<usize> {
@@ -381,7 +424,7 @@ impl NegotiationFailure {
     }
 
     fn fmt_refused_group(&self, f: &mut fmt::Formatter<'_>, size: usize) -> fmt::Result {
-        let sizes = group_exchange(self.legacy_crypto);
+        let sizes = group_sizes(self.legacy_crypto);
         write!(
             f,
             "the device sent a {size}-bit group for the key exchange, and the session takes \
@@ -392,7 +435,13 @@ impl NegotiationFailure {
         } else {
             write!(f, "at most {} bits", sizes.max_group_size())?;
         }
-        if self.legacy_crypto_would_help() {
+        if self.not_allowed {
+            f.write_str(if self.needs_outdated_algorithms() {
+                NOT_ALLOWED
+            } else {
+                ""
+            })
+        } else if self.legacy_crypto_would_help() {
             write!(
                 f,
                 "; turning on legacy crypto for this host would help (it takes groups of \
@@ -407,12 +456,14 @@ impl NegotiationFailure {
 
     fn fmt_no_common_algorithm(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "no {} algorithm in common with the device", self.kind)?;
-        if self.legacy_crypto_would_help() {
+        if self.not_allowed && self.needs_outdated_algorithms() {
+            f.write_str(NOT_ALLOWED)?;
+        } else if self.legacy_crypto_would_help() {
             f.write_str("; turning on legacy crypto for this host would help")?;
         } else if let Some(kind) = self.unsupported_even_with_legacy_crypto() {
             if self.legacy_crypto {
                 write!(f, ", even with legacy crypto on")?;
-            } else {
+            } else if !self.not_allowed {
                 write!(f, "; legacy crypto would not help")?;
             }
             write!(f, " (none of the device's {kind} algorithms is supported)")?;
@@ -528,10 +579,13 @@ const KEX_DH_GEX_GROUP: u8 = 31;
 /// which is unencrypted until the key exchange ends; `None` otherwise. The
 /// SSH library ends such an exchange with a bare "key exchange init
 /// failed".
-pub(super) fn refused_group(bytes: &[u8], legacy_crypto: bool) -> Option<NegotiationFailure> {
+pub(super) fn refused_group(
+    bytes: &[u8],
+    legacy_crypto: LegacyCrypto,
+) -> Option<NegotiationFailure> {
     let offered = parse_offer(bytes)?;
     // The client's first choice that the device offers, as SSH chooses.
-    let agreed = offered_algorithms(legacy_crypto)
+    let agreed = offered_algorithms(legacy_crypto.is_on())
         .key_exchange
         .into_iter()
         .find(|name| offered.key_exchange.contains(name))?;
@@ -552,7 +606,7 @@ pub(super) fn refused_group(bytes: &[u8], legacy_crypto: bool) -> Option<Negotia
     let length = usize::try_from(u32::from_be_bytes(group.get(1..5)?.try_into().ok()?)).ok()?;
     let prime = group.get(5..length.checked_add(5)?)?;
     let size = prime.iter().skip_while(|&&byte| byte == 0).count() * 8;
-    if takes_group(legacy_crypto, size) {
+    if takes_group(legacy_crypto.is_on(), size) {
         return None;
     }
     Some(NegotiationFailure {

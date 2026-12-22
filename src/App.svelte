@@ -123,7 +123,9 @@
   import SecretLookupsNotice from "./lib/SecretLookupsNotice.svelte";
   import AgentQuestionCard from "./lib/AgentQuestionCard.svelte";
   import ScriptSessionCards from "./lib/ScriptSessionCards.svelte";
-  import { startUpdates } from "./lib/updates.svelte";
+  import { startUpdates, updateRuleIs } from "./lib/updates.svelte";
+  import { followPolicy, policy, policyRule } from "./lib/policy.svelte";
+  import PolicyNotice from "./lib/PolicyNotice.svelte";
   import { lockVault, vaultStatus } from "./lib/vault";
   import WorkspacesDialog from "./lib/WorkspacesDialog.svelte";
   import TftpPanel from "./lib/TftpPanel.svelte";
@@ -1923,6 +1925,12 @@
   // Where a session can move: Open in window offers each session window.
   trackSessionWindows();
   void startUpdates();
+  // The organisation's policy (#176): what it locks and what is wrong with
+  // it shows here within a minute; the update check follows it at once.
+  void followPolicy();
+  $effect(() => {
+    if (policy.view) updateRuleIs(policyRule("update_check"));
+  });
   // Python features stay off until an interpreter is chosen and works.
   void refreshPython();
 
@@ -3425,6 +3433,7 @@
 {/if}
 
 <BottomNotices>
+  <PolicyNotice />
   <ScriptSessionCards />
   {#if lockFailure}
     <JobNotice role="alert" data-vault-lock-failure>

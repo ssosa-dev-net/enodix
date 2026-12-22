@@ -16,6 +16,7 @@ import {
 } from "./jobs";
 import { FILTER_MATCHES, filterCondition } from "./filterEditor";
 import { kindOf } from "./jobTabs.svelte";
+import { heldSetting } from "./policy.svelte";
 import { openJobTab, openView } from "./views";
 import * as api from "./workspace";
 import type {
@@ -1393,6 +1394,8 @@ export function editSettingOf(ids: string[]) {
     confirm: "Review the files",
     onconfirm: ({ setting, value }) =>
       inDialog(async () => {
+        const held = heldSetting(setting);
+        if (held) throw new Error(`${held.note}. It cannot be changed here.`);
         const edit: api.SettingEdit = {
           setting: setting as api.ImportSetting,
           value: value.trim() === "" ? null : value.trim(),

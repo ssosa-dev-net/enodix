@@ -38,14 +38,24 @@
         ? "groups smaller than 2048 bits are refused"
         : "groups larger than 8192 bits are refused",
   );
-  const advice = $derived(
-    failure.legacyCryptoWouldHelp
-      ? `${group === null ? "" : "The session takes groups of 3072 bits or more; with Legacy crypto on, 2048 too. "}Turning on Legacy crypto would help: set it in the settings of ${
-          failure.jumpHost ? `the jump host ${failure.jumpHost}` : "this host"
-        } (or of its folder) and connect again.`
+  // The core says the same in the reason under the terminal (#176).
+  const notAllowed = $derived(
+    failure.needsOutdated
+      ? "It needs outdated algorithms, which your organisation does not allow."
       : failure.unsupported
-        ? `${failure.legacyCrypto ? "Even with legacy crypto on, " : "Legacy crypto would not help: "}${unsupportedWhy}. ${reachAnyway}`
+        ? `${unsupportedWhy.charAt(0).toUpperCase()}${unsupportedWhy.slice(1)}.`
         : "",
+  );
+  const advice = $derived(
+    failure.notAllowed
+      ? notAllowed
+      : failure.legacyCryptoWouldHelp
+        ? `${group === null ? "" : "The session takes groups of 3072 bits or more; with Legacy crypto on, 2048 too. "}Turning on Legacy crypto would help: set it in the settings of ${
+            failure.jumpHost ? `the jump host ${failure.jumpHost}` : "this host"
+          } (or of its folder) and connect again.`
+        : failure.unsupported
+          ? `${failure.legacyCrypto ? "Even with legacy crypto on, " : "Legacy crypto would not help: "}${unsupportedWhy}. ${reachAnyway}`
+          : "",
   );
 </script>
 
@@ -53,11 +63,13 @@
   <section
     class="card"
     role="alert"
-    data-negotiation-failure={failure.legacyCryptoWouldHelp
-      ? "legacy-would-help"
-      : failure.unsupported
-        ? "unsupported"
-        : "no-advice"}
+    data-negotiation-failure={failure.notAllowed && failure.needsOutdated
+      ? "not-allowed"
+      : failure.legacyCryptoWouldHelp
+        ? "legacy-would-help"
+        : failure.unsupported
+          ? "unsupported"
+          : "no-advice"}
   >
     <h2 data-refused-group={group ?? undefined}>{heading}</h2>
     {#if advice}
@@ -77,8 +89,10 @@
     </dl>
     <div class="actions">
       <!-- Not for a jump host: the system ssh goes through the app's own
-           connections to the jump hosts (#129), which fail the same way. -->
-      {#if onsystemssh && failure.unsupported && !failure.jumpHost}
+           connections to the jump hosts (#129), which fail the same way.
+           Nor where outdated algorithms are not allowed (#176): the core
+           refuses that tab too. -->
+      {#if onsystemssh && failure.unsupported && !failure.jumpHost && !failure.notAllowed}
         <button
           data-system-ssh
           title="Opens a local shell running the system's ssh with the outdated algorithms allowed. The app checks its host key, and logs it as any session."

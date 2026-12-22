@@ -61,6 +61,7 @@ use tokio::sync::{mpsc, watch};
 use crate::credentials::{ManagedSecret, SecretFailure, SecretValue};
 use crate::known_hosts::{HostKey, KnownHosts};
 use crate::logging::{LogDetails, LogFailure, LogNotes, LogReporter, Logger, SessionLog};
+use crate::policy::Forbidden;
 pub use crate::workspace::{Encoding, EnterSends, LocalEcho, TerminalType};
 pub use agent::{list_agent_keys, AgentKey};
 pub(crate) use agent_approval::KEPT_KEYS;
@@ -1469,6 +1470,10 @@ pub enum OpenError {
     /// session was asked for (#125): nothing logs in to it again by itself.
     #[error("you closed the shared connection to the jump host {name}")]
     JumpHostClosed { name: String },
+    /// The organisation's policy does not allow it (#176): nothing was
+    /// started.
+    #[error("{0}")]
+    Forbidden(Forbidden),
 }
 
 /// The step of opening a session at which the device (or the jump host

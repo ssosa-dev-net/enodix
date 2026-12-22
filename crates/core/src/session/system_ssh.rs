@@ -890,6 +890,10 @@ pub(super) async fn run(
     known_hosts: KnownHosts,
     link: &mut Link,
 ) -> CloseReason {
+    let allowed = match crate::policy::in_force().outdated_client() {
+        Ok(allowed) => allowed,
+        Err(forbidden) => return CloseReason::Failed(OpenError::Forbidden(forbidden)),
+    };
     if target.client.is_none() {
         target.client = kept_client_algorithms(Some(&target.program));
     }
@@ -914,7 +918,7 @@ pub(super) async fn run(
         link.report(super::SessionEvent::Waiting(None));
         target.client = Some(asked);
     }
-    let prepared = match prepare(&target, &known_hosts, link).await {
+    let prepared = match prepare(&target, &known_hosts, link, allowed).await {
         Ok(prepared) => prepared,
         Err(reason) => return reason,
     };
@@ -1108,6 +1112,7 @@ async fn prepare(
     target: &SystemSshTarget,
     known_hosts: &KnownHosts,
     link: &mut Link,
+    _allowed: crate::policy::OutdatedClient,
 ) -> Result<Prepared, CloseReason> {
     let failed = |reason: String| CloseReason::Failed(OpenError::KnownHosts(reason));
     // The client by its full path, found on the `PATH` (never in the
