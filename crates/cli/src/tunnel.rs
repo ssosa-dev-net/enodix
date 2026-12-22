@@ -7,7 +7,9 @@
 //! with the jump hosts' stored logins (from the running app, the keychain
 //! or the vault, as for `credentials`, whose master password may be asked
 //! on the terminal) and the app's known host keys; no host-key or login
-//! question is asked. One JSON line on stdout says, per host behind jump
+//! question is asked. A script job's process asks the running app first, with
+//! its job's token (#125): the app opens the tunnels over the connections to
+//! jump hosts it shares, so that nothing logs in again. One JSON line on stdout says, per host behind jump
 //! hosts, where its tunnel listens (`127.0.0.1` and a port) with the
 //! device's trusted host keys, or why it is not tunnelled. Each `--port`
 //! is a device port tunnelled too, for every host: a listening entry then
@@ -18,7 +20,7 @@
 use std::io::Read;
 
 use enodix_core::approvals::Approvals;
-use enodix_core::credentials::{LoginPlaces, Profiles};
+use enodix_core::credentials::{AgentEndpoint, AgentToken, AgentTunnels, LoginPlaces, Profiles};
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::tunnel::{self, TunnelOptions, TunnelPlan, Tunnels};
 use enodix_core::workspace::HostId;
@@ -34,6 +36,9 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
     let (workspace, exported) = scoped_export(&args)?;
     let ids: Vec<HostId> = exported.hosts.into_iter().map(|host| host.id).collect();
     let behind = tunnel::behind_jump_hosts(&workspace, &ids);
+    if let Some(tunnels) = from_the_app(&behind, &ports)? {
+        return serve_from_the_app(tunnels);
+    }
     let known_hosts = KnownHosts::in_data_folder(&data_folder()?);
     // No store is opened (no master password asked) when nothing is behind
     // a jump host.
@@ -77,12 +82,48 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
     }
     print(&format!("{line}\n"))?;
 
-    // Until whoever started it lets go of stdin.
+    until_let_go();
+    drop(tunnels);
+    runtime.shutdown_background();
+    Ok(())
+}
+
+/// Waits until whoever started it lets go of stdin.
+fn until_let_go() {
     let mut sink = [0u8; 256];
     let mut stdin = std::io::stdin().lock();
     while matches!(stdin.read(&mut sink), Ok(n) if n > 0) {}
-    drop(tunnels);
-    runtime.shutdown_background();
+}
+
+/// The tunnels the running app opens for the script job this process is of
+/// (#125); `None` outside one, or if the app opens none, which are then
+/// opened here.
+fn from_the_app(hosts: &[HostId], ports: &[u16]) -> Result<Option<AgentTunnels>, Failure> {
+    let Some(token) = AgentToken::from_environment().filter(|_| !hosts.is_empty()) else {
+        return Ok(None);
+    };
+    let endpoint = AgentEndpoint::for_data_folder(&data_folder()?);
+    Ok(
+        AgentTunnels::open(&endpoint, &token, hosts, ports).unwrap_or_else(|error| {
+            // An older app does not know the request.
+            eprintln!("{NAME}: tunnel: not opened by the app, so opened here: {error}");
+            None
+        }),
+    )
+}
+
+/// Prints where the app's tunnels listen, and keeps them open until stdin
+/// ends: they end with this process's connection to the app.
+fn serve_from_the_app(mut tunnels: AgentTunnels) -> Result<(), Failure> {
+    let line = serde_json::json!({ "format": FORMAT, "tunnels": tunnels.status() });
+    print(&format!("{line}\n"))?;
+    std::thread::spawn(move || {
+        while let Some(event) = tunnels.next_event() {
+            eprintln!("{NAME}: tunnel: {event}");
+        }
+        eprintln!("{NAME}: tunnel: the app closed the tunnels");
+    });
+    until_let_go();
     Ok(())
 }
 

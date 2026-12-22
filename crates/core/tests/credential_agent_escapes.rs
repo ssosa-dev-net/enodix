@@ -604,6 +604,7 @@ impl Lab {
                 cli: None,
                 environment,
                 agent: Some(self.access.clone()),
+                tunnels: None,
             }),
             ..JobOptions::default()
         };

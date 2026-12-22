@@ -630,6 +630,7 @@ async fn a_jump_hosts_key_names_the_jump_host() {
             auth: key_auth(&site.file),
             legacy_crypto: false,
             connect_timeout: WAIT,
+            owner: None,
         }],
         ..router.target()
     };
@@ -673,8 +674,9 @@ async fn a_scripts_tunnel_does_not_ask_for_a_touch() {
 async fn jobs_leave_out_a_host_whose_login_needs_a_touch() {
     let site = Site::new(SoftwareKey::ed25519()).await;
     let router = TestSshServer::start().await;
-    let expected = SkipReason::KeyNeedsTouch {
+    let expected = |id: &str| SkipReason::KeyNeedsTouch {
         key_file: site.file.display().to_string(),
+        jump_host: (id != "bastion.yaml").then(|| "bastion.yaml".into()),
     };
     let local = TempDir::new().unwrap();
     let config = local.path().join("config.txt");
@@ -703,7 +705,7 @@ async fn jobs_leave_out_a_host_whose_login_needs_a_touch() {
             };
             let plan = lab.plan(&target, step);
             assert!(plan.hosts.is_empty(), "{id}: {:?}", plan.hosts);
-            assert_eq!(plan.skipped[0].reason, expected, "{id}");
+            assert_eq!(plan.skipped[0].reason, expected(id), "{id}");
             assert!(
                 plan.skipped[0].message.contains("needs a touch"),
                 "{}",

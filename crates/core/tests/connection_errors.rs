@@ -184,6 +184,7 @@ async fn a_jump_host_failure_says_which_kind_it_was() {
             auth: SshAuth::Password(PASSWORD.into()),
             legacy_crypto: false,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            owner: None,
         }],
         ..device.target()
     };

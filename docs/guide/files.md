@@ -34,7 +34,9 @@ host's credential profile, its jump hosts, its legacy-crypto setting and
 timeouts. Nothing is asked when the profile is stored and the keys are
 trusted. A host with no stored profile asks for the username and password
 in the tab; an unknown or changed host key is asked there too, with the
-same choices as in a terminal. An open terminal on the same device is not
+same choices as in a terminal. A jump host the app is connected to already
+is not logged in to again
+([shared connections](sessions.md#shared-connections-to-jump-hosts)). An open terminal on the same device is not
 touched by a transfer.
 
 ### A device with SFTP

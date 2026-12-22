@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::time::Duration;
 
 use enodix_core::preferences::{
     normalize_chord, reserved_key, Bell, ColorScheme, FontZoom, Preferences, SideView, Theme,
     DEFAULT_FONT_SIZE, DEFAULT_LEFT_PANEL_WIDTH, MAX_FONT_SIZE, MAX_PANEL_WIDTH, MAX_SCROLLBACK,
     MIN_FONT_SIZE, MIN_PANEL_WIDTH, RESERVED_KEYS,
 };
-use enodix_core::session::{join_arguments, split_arguments, OwnShell};
+use enodix_core::session::{join_arguments, split_arguments, JumpSharing, OwnShell};
 use tempfile::TempDir;
 
 #[test]
@@ -436,6 +437,9 @@ right_panel_hidden: true
             // A file written before #96's second part locks with the
             // computer: the default.
             vault_lock_with_computer: true,
+            // And one written before #125 shares jump hosts.
+            share_jump_hosts: true,
+            jump_host_grace_minutes: 5,
             reconnect_restored_tabs: false,
             bell: Bell::Mark,
             left_panel_width: 512,
@@ -458,6 +462,38 @@ right_panel_hidden: true
             keymap_resolved: BTreeMap::new(),
         }
     );
+}
+
+/// Connections to jump hosts are shared for five minutes as it starts; the
+/// choice is kept, an hour at most (#125).
+#[test]
+fn how_jump_hosts_are_shared_is_remembered() {
+    let data = TempDir::new().unwrap();
+    let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+    let start = Preferences::load(data.path()).jump_sharing();
+    assert_eq!(start, JumpSharing::default());
+    assert!(start.enabled);
+    assert_eq!(start.grace, minutes(5));
+    assert_eq!(start.longest, minutes(12 * 60));
+
+    for (share, kept, enabled, grace) in [
+        (true, 0, true, minutes(0)),
+        (true, 30, true, minutes(30)),
+        (true, 1000, true, minutes(60)),
+        (false, 30, false, minutes(0)),
+    ] {
+        Preferences {
+            share_jump_hosts: share,
+            jump_host_grace_minutes: kept,
+            ..Preferences::default()
+        }
+        .save(data.path())
+        .unwrap();
+        let sharing = Preferences::load(data.path()).jump_sharing();
+        assert_eq!((sharing.enabled, sharing.grace), (enabled, grace));
+        assert_eq!(sharing.longest, start.longest);
+    }
+    assert_eq!(Preferences::load(data.path()).jump_host_grace_minutes, 30);
 }
 
 #[test]

@@ -310,9 +310,15 @@ export async function pickKeyFile(): Promise<string | null> {
 export interface AgentRequest {
   /** When, in milliseconds since 1970. */
   atMs: number;
-  kind: "profile" | "secret";
+  /** `tunnel`: a job's script asked for tunnels to its hosts (#125).
+   * `session`: a script asked for, or uses, a session open in the app
+   * (#484). */
+  kind: "profile" | "secret" | "tunnel" | "session";
   /** The workspace's credential scope it was asked in. */
   scope: string;
+  /** The profile's or the secret's; for tunnels, the hosts and what they
+   * were opened through; for sessions, their hosts, empty when the app
+   * knows no such session. */
   name: string;
   /** The asking program's file, if the system says. */
   program: string | null;
@@ -330,12 +336,20 @@ export interface AgentRequest {
   /** How many times: the same requests that handed nothing out are kept
    * as one. */
   count: number;
+  /** What a script did so far in the session it was let into (empty for
+   * every other request). */
+  uses: ("read" | "typed")[];
 }
 
 /** What the request got, for the user. */
 export function outcome(request: AgentRequest): string {
   if (request.refused !== null) return `refused: ${request.refused}`;
-  return request.found ? "given" : "nothing there";
+  if (!request.found) return "nothing there";
+  if (request.kind === "session") {
+    const done = request.uses.join(" and ");
+    return done ? `let in, it ${done} there` : "let in";
+  }
+  return request.kind === "tunnel" ? "opened" : "given";
 }
 
 /** The event the shell sends for each request the agent is asked. */
@@ -368,7 +382,14 @@ export function programName(request: AgentRequest): string {
 
 /** What was asked, for the user: `the profile lab`. */
 export function askedFor(request: AgentRequest): string {
-  return `the ${request.kind === "profile" ? "profile" : "secret"} ${visible(request.name)}`;
+  if (request.kind === "session" && !request.name) return "an open session";
+  const what = {
+    profile: "the profile",
+    secret: "the secret",
+    tunnel: "tunnels to",
+    session: "an open session to",
+  }[request.kind];
+  return `${what} ${visible(request.name)}`;
 }
 
 /** A question about a program outside every job (#95): it gets nothing

@@ -42,7 +42,6 @@ use std::time::{Duration, Instant};
 
 use russh::keys::PublicKey;
 use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
 
 use super::local;
 use super::ssh::{open_jump_chain, JumpConnections};
@@ -919,11 +918,32 @@ pub(super) async fn run(
         Ok(prepared) => prepared,
         Err(reason) => return reason,
     };
-    let reason = local::run(prepared.command.clone(), link).await;
+    // The client does not see its way end: it would wait on its terminal.
+    link.carried_by = prepared
+        .route
+        .as_ref()
+        .map(|route| Box::pin(until_lost(std::sync::Arc::downgrade(&route.chain))) as super::Gone);
+    let mut reason = local::run(prepared.command.clone(), link).await;
+    let lost = link.carried_by.is_none();
+    if let Some(route) = &prepared.route {
+        if lost || matches!(reason, CloseReason::LocalExited { .. }) {
+            reason = route.chain.why_ended().await.unwrap_or(reason);
+        }
+    }
     // The client has ended (`local::run` waits for it): the file goes, and
     // so do the tunnel and the jump hosts' connections.
     drop(prepared);
     reason
+}
+
+/// How often the jump hosts' connections of a session are looked at.
+const ROUTE_POLL: Duration = Duration::from_millis(200);
+
+/// Resolves once a jump host's connection of `chain` has ended.
+async fn until_lost(chain: std::sync::Weak<JumpConnections>) {
+    while chain.upgrade().is_some_and(|chain| chain.lost().is_none()) {
+        tokio::time::sleep(ROUTE_POLL).await;
+    }
 }
 
 /// What the session's client is started with, and what must last while
@@ -933,7 +953,7 @@ struct Prepared {
     /// The port the client connects to, for a host behind jump hosts.
     _tunnel: Option<OneConnection>,
     /// The jump hosts' connections the tunnel goes through.
-    _route: Option<Route>,
+    route: Option<Route>,
     /// Holds the session's known-hosts file.
     _folder: PrivateFolder,
 }
@@ -941,7 +961,7 @@ struct Prepared {
 /// The way to a device behind jump hosts: the app's connections to them,
 /// and where the last one is to connect.
 struct Route {
-    chain: JumpConnections,
+    chain: std::sync::Arc<JumpConnections>,
     host: String,
     port: u16,
     timeout: Duration,
@@ -970,8 +990,11 @@ impl Route {
             ) => connected,
             () = link.close_requested(&replies) => return Err(CloseReason::ClosedLocally),
         };
+        let chain = connected.map_err(super::ssh::failed_to_open)?;
+        let (shared, used_again) = chain.shared();
+        link.goes_through(shared, used_again);
         Ok(Self {
-            chain: connected.map_err(CloseReason::Failed)?,
+            chain: std::sync::Arc::new(chain),
             host: target.host.host.clone(),
             port: target.host.port,
             timeout: jumps.connect_timeout,
@@ -1005,24 +1028,36 @@ impl Route {
 /// it either. Dropping it stops all of it.
 struct OneConnection {
     port: u16,
-    task: JoinHandle<()>,
+    /// Dropped with it, which ends its task: the channel to the device is
+    /// closed first, as others may use the jump host's connection (#125).
+    _carrying: tokio::sync::oneshot::Sender<()>,
 }
 
 impl OneConnection {
     async fn listen(channel: russh::Channel<russh::client::Msg>) -> io::Result<Self> {
         let listener = TcpListener::from_std(loopback_listener()?)?;
         let port = listener.local_addr()?.port();
-        let task = tokio::spawn(async move {
-            let Ok((socket, _)) = listener.accept().await else {
+        let (carrying, mut dropped) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let accepted = tokio::select! {
+                accepted = listener.accept() => accepted.ok(),
+                _ = &mut dropped => None,
+            };
+            let Some((socket, _)) = accepted else {
+                let _ = channel.close().await;
                 return;
             };
             // One connection: nothing more is accepted, but the port is
             // held until it ends (anything else connecting waits in the
             // backlog and is reset then).
-            let _ = crate::tunnel::pump(socket, channel, crate::tunnel::DEFAULT_BUFFER_LIMIT).await;
+            let limit = crate::tunnel::DEFAULT_BUFFER_LIMIT;
+            let _ = crate::tunnel::pump_until(socket, channel, limit, dropped).await;
             drop(listener);
         });
-        Ok(Self { port, task })
+        Ok(Self {
+            port,
+            _carrying: carrying,
+        })
     }
 }
 
@@ -1064,12 +1099,6 @@ pub(crate) fn exclusive_address_use(socket: &socket2::Socket) -> io::Result<()> 
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-impl Drop for OneConnection {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
 }
 
 /// The private folder holding the session's known-hosts file, the command
@@ -1318,7 +1347,7 @@ async fn prepare(
     Ok(Prepared {
         command,
         _tunnel: tunnel,
-        _route: route,
+        route,
         _folder: folder,
     })
 }

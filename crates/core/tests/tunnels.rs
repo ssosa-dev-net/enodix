@@ -1226,3 +1226,80 @@ async fn a_device_key_revoked_after_it_was_trusted_is_refused_as_revoked() {
         "{reason}"
     );
 }
+
+/// What a job compares to tell that a host is still reached as it was when the
+/// job was planned (#125): everything on the way that the workspace says, and
+/// nothing else.
+#[test]
+fn a_changed_way_is_another_way() {
+    let device = "address: 192.0.2.1\njump_host: site.yaml\n";
+    let files = [
+        ("core.yaml", "address: 192.0.2.8\ncredential_profile: lab\n"),
+        (
+            "other.yaml",
+            "address: 192.0.2.8\ncredential_profile: lab\n",
+        ),
+        ("site.yaml", "address: 192.0.2.9\njump_host: core.yaml\n"),
+        ("r1.yaml", device),
+    ];
+    let mut all = vec![("_folder.yaml", "credential_profile: lab\n".to_owned())];
+    all.extend(files.map(|(path, text)| (path, text.to_owned())));
+    let (temp, mut ws) = workspace(&all);
+    ws.ensure_id().unwrap();
+    let known_hosts = KnownHosts::in_data_folder(temp.path());
+    let key =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    for (address, port) in [("192.0.2.1", 22), ("192.0.2.2", 22), ("192.0.2.1", 830)] {
+        known_hosts
+            .remember(address, port, key.public_key())
+            .unwrap();
+    }
+    let store = MemoryStore::new();
+    for name in ["lab", "more"] {
+        store
+            .put(&ws.credential_scope(), &profile(name, USERNAME))
+            .unwrap();
+    }
+    // The way to r1 with `text` in place of what `file` says.
+    let way = |file: &str, text: &str| {
+        for (path, own) in files {
+            let text = if path == file { text } else { own };
+            fs::write(ws.root().join(path), text).unwrap();
+        }
+        let ws = Workspace::open(ws.root()).unwrap();
+        assert!(ws.problems().is_empty(), "{:?}", ws.problems());
+        let profiles = Profiles::new(&store, &ws);
+        let plan = tunnel::plan(&ws, &profiles, &known_hosts, &ids(&["r1.yaml"]), &[]);
+        let [Planned::Ready(request)] = plan.hosts.as_slice() else {
+            panic!("{file}: {:?}", plan.hosts)
+        };
+        request.way.clone().expect("it is not reached directly")
+    };
+    let core = files[0].1;
+    let site = files[2].1;
+    let planned = way("", "");
+    for (file, text) in [
+        ("r1.yaml", format!("{device}notes: moved to rack 4\n")),
+        ("r1.yaml", format!("{device}connect_timeout: 7\n")),
+        ("core.yaml", format!("{core}tags: [bastion]\n")),
+    ] {
+        assert_eq!(way(file, &text), planned, "{file}: {text}");
+    }
+    for (file, text) in [
+        ("r1.yaml", device.replace("2.1", "2.2")),
+        ("r1.yaml", format!("{device}port: 830\n")),
+        ("r1.yaml", device.replace("site", "core")),
+        ("site.yaml", site.replace("core", "other")),
+        ("site.yaml", site.replace("2.9", "2.7")),
+        ("site.yaml", format!("{site}credential_profile: more\n")),
+        ("core.yaml", format!("{core}port: 2222\n")),
+        ("core.yaml", format!("{core}legacy_crypto: true\n")),
+        (
+            "core.yaml",
+            format!("{core}proxy: socks5://192.0.2.3:1080\n"),
+        ),
+        ("core.yaml", format!("{core}proxy_command: nc %h %p\n")),
+    ] {
+        assert_ne!(way(file, &text), planned, "{file}: {text}");
+    }
+}

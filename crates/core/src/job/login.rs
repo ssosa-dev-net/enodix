@@ -40,7 +40,7 @@ use crate::approvals::{Approvals, LoginBackupKey};
 use crate::configs::{ConfigStore, GitOutcome, SaveOutcome};
 use crate::credentials::{HostLogin, Profiles};
 use crate::platform::PlatformInUse;
-use crate::session::{ConnectedSession, SessionId, SshAuth, SshTarget, WhenConnected};
+use crate::session::{ConnectedSession, SessionId, SshTarget, WhenConnected};
 use crate::workspace::{HostId, Protocol, Workspace};
 
 /// How often a backup waiting for its question's answer looks whether its
@@ -288,13 +288,14 @@ impl LoginBackup {
         let enable_secret = profile
             .as_deref()
             .and_then(|profile| EnableSecret::of(profiles, profile).ok().flatten());
-        // A second connection asks nothing: none if any hop would ask.
+        // A second connection asks nothing: none if the device's login
+        // would. Whether a jump host's would is looked at when it runs: the
+        // first session through one has just logged in to it (#125).
         let target = match login {
             SessionLogin::Profile => profiles
                 .profile_target(id)
                 .ok()
-                .filter(|target| target.jump_hosts.iter().all(|j| j.auth != SshAuth::Prompt))
-                .filter(|target| crate::session::key_needing_person(target).is_none()),
+                .filter(|target| crate::session::login_needing_person(&target.auth).is_none()),
             SessionLogin::Typed => None,
         };
         let secrets = Arc::new(Mutex::new(Secrets {

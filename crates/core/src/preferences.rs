@@ -20,7 +20,10 @@ use serde_norway::{Mapping, Value};
 
 use crate::credentials::SecretManager;
 use crate::keymap::{self, KeyAction, ResolvedKey};
-use crate::session::{own_name, read_own_shells, OwnShell};
+use crate::session::{
+    own_name, read_own_shells, JumpSharing, OwnShell, DEFAULT_JUMP_GRACE_MINUTES,
+    MAX_JUMP_GRACE_MINUTES,
+};
 
 /// The preferences file's name inside the data folder.
 const FILE_NAME: &str = "preferences.yaml";
@@ -309,6 +312,14 @@ pub struct Preferences {
     /// or asleep is one the user has walked away from. The shell watches
     /// the system; the core only locks (`VaultLocker::computer_locked`).
     pub vault_lock_with_computer: bool,
+    /// A connection to a jump host, once logged in to, is used again by
+    /// later sessions, jobs and tunnels through it with the same login
+    /// (#125). A preference, not a workspace's setting: a shared workspace
+    /// does not say how long somebody's way through a bastion stays open.
+    pub share_jump_hosts: bool,
+    /// Minutes such a connection is kept after its last use,
+    /// `0..=MAX_JUMP_GRACE_MINUTES`; 0: it closes with its last use.
+    pub jump_host_grace_minutes: u32,
     /// The side view the rail shows (`left_panel_width` is its width and
     /// `left_panel_hidden` whether it is folded away).
     pub side_view: SideView,
@@ -400,6 +411,8 @@ impl Default for Preferences {
             check_for_updates: true,
             vault_lock_minutes: 0,
             vault_lock_with_computer: true,
+            share_jump_hosts: true,
+            jump_host_grace_minutes: DEFAULT_JUMP_GRACE_MINUTES,
             side_view: SideView::Hosts,
             left_panel_width: DEFAULT_LEFT_PANEL_WIDTH,
             left_panel_hidden: false,
@@ -462,6 +475,10 @@ impl Preferences {
                 .unwrap_or(defaults.vault_lock_minutes),
             vault_lock_with_computer: read(&mapping, "vault_lock_with_computer")
                 .unwrap_or(defaults.vault_lock_with_computer),
+            share_jump_hosts: read(&mapping, "share_jump_hosts")
+                .unwrap_or(defaults.share_jump_hosts),
+            jump_host_grace_minutes: read_number(&mapping, "jump_host_grace_minutes", u32::MAX)
+                .unwrap_or(defaults.jump_host_grace_minutes),
             side_view: read(&mapping, "side_view").unwrap_or(defaults.side_view),
             left_panel_width: read_number(&mapping, "left_panel_width", u16::MAX)
                 .unwrap_or(defaults.left_panel_width),
@@ -551,6 +568,11 @@ impl Preferences {
             "vault_lock_with_computer",
             preferences.vault_lock_with_computer.into(),
         );
+        put("share_jump_hosts", preferences.share_jump_hosts.into());
+        put(
+            "jump_host_grace_minutes",
+            preferences.jump_host_grace_minutes.into(),
+        );
         put(
             "side_view",
             serde_norway::to_value(preferences.side_view).map_err(io::Error::other)?,
@@ -620,6 +642,16 @@ impl Preferences {
         fs::rename(&temporary, data_folder.join(FILE_NAME))
     }
 
+    /// How connections to jump hosts are shared
+    /// ([`crate::session::SharedJumps::set_sharing`]).
+    pub fn jump_sharing(&self) -> JumpSharing {
+        if self.share_jump_hosts {
+            JumpSharing::for_minutes(self.jump_host_grace_minutes)
+        } else {
+            JumpSharing::never()
+        }
+    }
+
     /// The same preferences with every value in its allowed range: the font
     /// size and scrollback clamped, the font family trimmed (empty → the
     /// default).
@@ -629,6 +661,7 @@ impl Preferences {
         self.vault_lock_minutes = self
             .vault_lock_minutes
             .min(crate::credentials::MAX_IDLE_LOCK_MINUTES);
+        self.jump_host_grace_minutes = self.jump_host_grace_minutes.min(MAX_JUMP_GRACE_MINUTES);
         self.left_panel_width = self
             .left_panel_width
             .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);

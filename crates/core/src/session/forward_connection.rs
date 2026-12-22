@@ -670,7 +670,7 @@ impl Run {
             std::mem::take(&mut self.moves),
             self.lock_gate.clone(),
             Some(Arc::downgrade(&self.forwards)),
-            true,
+            super::JumpUse::default(),
         );
         let mut connection = loop {
             tokio::select! {

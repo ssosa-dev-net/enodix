@@ -92,6 +92,19 @@ device listens there: a connection to a closed port is closed, with the
 reason on standard error. The app does not check a device's TLS
 certificate through a tunnel; the script decides how to.
 
+In a script job that the app started, `tunnel` asks the app to open them, over
+the connections to jump hosts it has already
+([shared connections](sessions.md#shared-connections-to-jump-hosts)), and only
+to the hosts of that job, by the way they had when the job's list was made: a
+host whose address, jump hosts or proxy changed since is refused until you run
+the script again. The output is the same, so your script does not change. If the app cannot (an older one, or its workspace was switched
+meanwhile), the tunnels are opened by `enodix-cli` itself, as anywhere else,
+and standard error says so.
+
+`run` and `backup` log in to a jump host once for all the hosts of the run,
+unless Preferences says never to share. Nothing is shared between two runs, or
+with the app.
+
 ## Keep the inventory in step with NetBox or Nautobot
 
 `enodix-cli netbox` reads the devices of a NetBox (or, with `--nautobot`, a

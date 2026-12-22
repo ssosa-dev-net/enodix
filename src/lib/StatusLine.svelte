@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Link from "@lucide/svelte/icons/link";
   import Lock from "@lucide/svelte/icons/lock";
   import LockOpen from "@lucide/svelte/icons/lock-open";
   import KeyRound from "@lucide/svelte/icons/key-round";
@@ -7,6 +8,12 @@
   import { followFtp, ftp, ftpListening, stopFtp } from "./ftp.svelte";
   import { followSftp, sftp, stopSftp } from "./sftp.svelte";
   import { followTftp, listening, stopTftp, tftp } from "./tftp.svelte";
+  import {
+    askToCloseJumps,
+    followSharedJumps,
+    jumpText,
+    sharedJumps,
+  } from "./jumps.svelte";
   import type { LayoutEdit } from "./layout";
   import type { VaultStatus } from "./vault";
 
@@ -58,6 +65,8 @@
     missing:
       "The vault was on, but its file is gone: saved logins wait until it is back or the vault is turned off",
   };
+
+  $effect(() => void followSharedJumps());
 </script>
 
 <footer class="status-line" data-status-line>
@@ -96,6 +105,20 @@
       groupRevision={layout.groupRevision}
       {onedit}
     />
+  {/if}
+  {#if sharedJumps.list.length > 0}
+    <button
+      type="button"
+      class="item shared"
+      data-status-shared-jumps={sharedJumps.list.length}
+      title={`Logged in and shared by tabs, jobs and tunnels: ${sharedJumps.list.map(jumpText).join("; ")}. Click to close.`}
+      onclick={() => void askToCloseJumps().catch(() => {})}
+    >
+      <Link size={12} aria-hidden="true" />
+      {sharedJumps.list.length === 1
+        ? "1 shared connection"
+        : `${sharedJumps.list.length} shared connections`}
+    </button>
   {/if}
   <ServerStatusItem
     marker="tftp"
@@ -157,6 +180,20 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
+  }
+
+  .shared {
+    height: 18px;
+    padding: 0 var(--space-1);
+    border: none;
+    background: none;
+    font: inherit;
+    color: inherit;
+    cursor: pointer;
+  }
+
+  .shared:hover {
+    text-decoration: underline;
   }
 
   .action {

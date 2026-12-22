@@ -7,6 +7,7 @@
   import PanelLeft from "@lucide/svelte/icons/panel-left";
   import ServerPlus from "@lucide/svelte/icons/server-plus";
   import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import Unlink from "@lucide/svelte/icons/unlink";
   import X from "@lucide/svelte/icons/x";
   import ActivityRail, {
     SIDE_VIEW_ICONS,
@@ -101,6 +102,8 @@
   import TerminalSession from "./lib/TerminalSession.svelte";
   import SessionMenu, { type SessionAction } from "./lib/SessionMenu.svelte";
   import StatusLine from "./lib/StatusLine.svelte";
+  import ConfirmCloseJumps from "./lib/ConfirmCloseJumps.svelte";
+  import { askToCloseJumps, closingJumps } from "./lib/jumps.svelte";
   import ButtonBar from "./lib/ButtonBar.svelte";
   import CommandBar, { type Reach } from "./lib/CommandBar.svelte";
   import {
@@ -1027,6 +1030,8 @@
     const session = sessions[tab];
     if (!session?.restored) return;
     session.restored = undefined;
+    if (session.source.kind === "target")
+      session.source = { ...session.source, restored: true };
     if (session.hostId && session.source.kind === "target") {
       const { target } = session.source;
       if (throughJumpHost(target)) {
@@ -1171,6 +1176,14 @@
   let vaultAsked = $state(false);
   /** Why the vault could not be locked, shown in a notice. */
   let lockFailure = $state<string | null>(null);
+
+  /** Asks whether to close the shared connections to jump hosts (#125). */
+  function askAboutJumps() {
+    askToCloseJumps().catch(
+      (error) =>
+        (inventory.editError = `The shared connections could not be read: ${error}`),
+    );
+  }
 
   /** Locks the vault now (#96): open sessions stay connected. */
   function lockTheVault() {
@@ -1826,6 +1839,15 @@
       detail: "Serve a folder to old devices for a while, not encrypted",
       icon: Server,
       run: () => (ftpPanel = true),
+    },
+    {
+      id: "close-shared-jumps",
+      label: "Close shared connections",
+      words:
+        "close shared connections jump host bastion log out logout disconnect",
+      detail: "Asks first, saying what goes over them",
+      icon: Unlink,
+      run: askAboutJumps,
     },
     {
       id: "switch-workspace",
@@ -2807,6 +2829,7 @@
       tftpPanel ||
       sftpPanel ||
       ftpPanel ||
+      closingJumps.asked !== null ||
       switching ||
       adopting ||
       quitting ||
@@ -3515,6 +3538,8 @@
     }}
   />
 {/if}
+
+<ConfirmCloseJumps ondone={() => requestKeys()} />
 
 {#if tftpPanel}
   <TftpPanel

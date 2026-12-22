@@ -38,8 +38,9 @@ it, and the terminals in tabs and split panes.
   before the answer. The Credentials view lists the yeses that still hold,
   each with **Take back**.
 - **Credential request notice** (bottom right): a program that is not a
-  job of the app asked for a login or a secret; it names the program and
-  what it got. **Dismiss** hides it.
+  job of the app asked for a login or a secret, or showed a job's token to
+  ask for tunnels or an open session; it names the program and what it
+  got. **Dismiss** hides it.
 - **Script session cards** (bottom right, in the bottom notices): a script
   job asks to drive sessions you have open. The card names the job, when
   its run started, and the open sessions it may have (those of the job's
@@ -122,7 +123,7 @@ it, and the terminals in tabs and split panes.
   opens the steps as a new unsaved snippet in a snippet tab, and
   **Discard** (see [Snippets](snippets.md#record-the-steps-from-a-session)). While an SSH session forwards ports, its header
   shows **Forwarding n**; clicking it lists every open forward of every
-  session, each with **Stop**, your own marked **(yours)** (see [Port forwards](sessions.md#port-forwards)); before a port forward of a workspace host first opens (local, dynamic or remote), the session's pane asks whether to open it. Forwards are added, changed and removed in the host editor's **Port forwards**, and your own (kept on this computer only) under **Your forwards, on this computer** (see [Port forwards](inventory.md#port-forwards)). With back up on login, the header says **Back up?** while the backup asks its first question (a bar under the terminal names the lines it would send), **Backing up** while it runs out of sight, then **Backed up** or **Not backed up** (see [Back up on login](config-backups.md#back-up-on-login)). A telnet or serial session that answered the device's login questions from the credential profile says **Login answered**, or **Login and enable answered** once it entered privileged mode with the profile's enable secret (see [Sessions](sessions.md)). An empty pane offers the palette and quick
+  session, each with **Stop**, your own marked **(yours)** (see [Port forwards](sessions.md#port-forwards)); before a port forward of a workspace host first opens (local, dynamic or remote), the session's pane asks whether to open it. Forwards are added, changed and removed in the host editor's **Port forwards**, and your own (kept on this computer only) under **Your forwards, on this computer** (see [Port forwards](inventory.md#port-forwards)). With back up on login, the header says **Back up?** while the backup asks its first question (a bar under the terminal names the lines it would send), **Backing up** while it runs out of sight, then **Backed up** or **Not backed up** (see [Back up on login](config-backups.md#back-up-on-login)). A telnet or serial session that answered the device's login questions from the credential profile says **Login answered**, or **Login and enable answered** once it entered privileged mode with the profile's enable secret (see [Sessions](sessions.md)). A session that goes over a [shared connection to a jump host](sessions.md#shared-connections-to-jump-hosts) says **shared connection** after the jump host's name, and its menu has **Close shared connections…**. An empty pane offers the palette and quick
   connect (SSH with a password, a key file or the agent, Telnet, serial or a local shell on your own computer; so the **+**
   button of a pane reaches a local shell too). In a narrow pane at the window's top-right, the pane's
   buttons (new connection, multi-send, split right and down, close pane)
@@ -172,6 +173,13 @@ it, and the terminals in tabs and split panes.
   there); one whose folder can't be found or holds another workspace
   offers **Run it here**.
   See [Schedules](jobs.md#schedules).
+- **Jump hosts in a pre-flight**: above the list, a line for each jump host
+  that is logged in to already, with how many of the job's hosts go over that
+  connection, and one for each whose login would have to be answered, with how
+  many hosts it leaves out and **Log in to … now**. Its host-key and login
+  questions appear over the job tab, its line says when it waits for a touch of
+  your security key, **Cancel** gives it up, and the list is then made again
+  ([Jobs](jobs.md#hosts-behind-a-jump-host-that-asks)).
 - **Scheduled runs**: a run that `enodix-cli run` or `backup` made with
   `--scheduled <name>` (a schedule, or see [the headless binary](cli.md#on-a-schedule))
   names its schedule in the Jobs view's list and in its tab. One that ran
@@ -327,7 +335,10 @@ it, and the terminals in tabs and split panes.
 - **Status line** (foot of the window): the vault's state with **Lock**
   or **Unlock** beside it (main window only), **Multi-send: n
   sessions, m production** while the multi-send group has members (in every
-  window; it opens the list of members with Leave and End group), **TFTP
+  window; it opens the list of members with Leave and End group), **n shared
+  connections** while the app holds logged-in connections to jump hosts (in
+  every window; the tooltip lists them, a click asks whether to close them),
+  **TFTP
   address:port · n min** with **Stop** for as long as a TFTP server
   listens (in every window; in the main window a click opens its panel, see
   [Files on a device](files.md#a-tftp-server-for-devices-that-fetch-files)),
@@ -366,7 +377,7 @@ it, and the terminals in tabs and split panes.
   no button of its own any more: each side view, fold the side view, new
   host or folder, a new local shell (the default, or any one by name), the imports (CSV, Nornir, SSH config,
   SecureCRT, MobaXterm, PuTTY or KiTTY), Command window, TFTP server, SFTP server, FTP server, Lock
-  or Unlock the vault, Save layout as… and each saved layout's Open and
+  or Unlock the vault, Close shared connections, Save layout as… and each saved layout's Open and
   Delete, switch workspace, Preferences, platform definitions, highlight
   rules, Python setup.
 - **Questions**: those about one terminal (host key, a telnet device's TLS certificate, login questions, the

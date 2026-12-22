@@ -95,6 +95,7 @@ fn jump_host(name: &str, server: &TestSshServer) -> JumpHost {
         auth: target.auth,
         legacy_crypto: false,
         connect_timeout: target.connect_timeout,
+        owner: None,
     }
 }
 
