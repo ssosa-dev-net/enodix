@@ -1157,3 +1157,222 @@ fn each_platform_guards_the_shortest_forms_its_lab_device_takes() {
     assert_eq!(matched(&bare, "no router bg"), None);
     assert_eq!(matched(&bare, "cl b *"), None);
 }
+
+// --- #446: the help question mark ---
+
+/// The command a line sent as written matches, if any, and how the guard
+/// names the line.
+fn asked_about(guard: &CommandGuard, line: &str) -> Option<(String, String)> {
+    let hit = guard.check([line]).into_iter().next()?;
+    Some((hit.command, hit.line))
+}
+
+// On IOS `?` shows help at once and leaves the line without it, so
+// `reload?` and Enter run `reload`. Read that way on every host: one more
+// question does no harm, and a session can end on another device than its
+// host says.
+#[test]
+fn a_help_question_mark_does_not_hide_a_guarded_command() {
+    let (_temp, workspace) = workspace(
+        "mine:\n  prompt: '>'\n",
+        &[
+            ("bare.yaml", None),
+            ("ios.yaml", Some("ios")),
+            ("eos.yaml", Some("eos")),
+            ("junos.yaml", Some("junos")),
+            ("own.yaml", Some("mine")),
+        ],
+    );
+    for host in [
+        "bare.yaml",
+        "ios.yaml",
+        "eos.yaml",
+        "junos.yaml",
+        "own.yaml",
+    ] {
+        let guard = guard_of(&workspace, host);
+        for (line, run) in [
+            ("reload?", "reload"),
+            ("?reload", "reload"),
+            ("rel?oad", "reload"),
+            ("r?e?l?o?a?d???", "reload"),
+            ("do rel?oad", "do reload"),
+            ("show clock; rel?oad", "show clock; reload"),
+            ("write ?erase", "write erase"),
+            ("wr? e?", "wr e"),
+            ("write ? erase", "write  erase"),
+            ("request system? reb?oot", "request system reboot"),
+            // With the control characters a line editor takes (#375),
+            // before the help or after it.
+            ("show ver\x15rel?oad", "reload"),
+            ("rel?x\x08oad", "reload"),
+            ("reloadx?\x08", "reload"),
+        ] {
+            let Some((_, named)) = asked_about(&guard, line) else {
+                panic!("{line:?} passed on {host}");
+            };
+            assert_eq!(named, run, "{line:?} on {host}");
+        }
+    }
+}
+
+// A `?` on an empty line lists every command, more than a screen holds:
+// the device stops at `--More--`, where blanks show the next screens and
+// the next key ends the list, and what follows is a new line (#446).
+#[test]
+fn a_key_that_ends_the_help_of_an_empty_line_does_not_hide_a_guarded_command() {
+    let guard = CommandGuard::everywhere();
+    for (line, run) in [
+        ("?qreload", "reload"),
+        ("? qreload", "reload"),
+        (" ?  qreload in 5", "reload in 5"),
+        ("?Qwrite erase", "write erase"),
+        ("?qrel?oad", "reload"),
+        ("?q?qreload", "reload"),
+        ("show ver\x15?qreload", "reload"),
+        ("?q\x15reload", "reload"),
+    ] {
+        let Some((_, named)) = asked_about(&guard, line) else {
+            panic!("{line:?} passed");
+        };
+        assert_eq!(named, run, "{line:?}");
+    }
+    // The line keeps what stands before its `?`: this one is
+    // `show reload`. And a pager's key alone is no command.
+    for line in ["show ?qreload", "?q", "? ", "?qshow reload", "?"] {
+        assert_eq!(asked_about(&guard, line), None, "{line:?}");
+    }
+}
+
+// The question names the line as the device runs it, also when the line
+// matches as written.
+#[test]
+fn a_line_that_matches_with_its_question_mark_is_named_without_it() {
+    let guard = CommandGuard::everywhere();
+    for (line, named) in [
+        ("reload i?n 5", "reload in 5"),
+        ("reload in 5?", "reload in 5"),
+        ("write erase ?", "write erase"),
+        // `reload cancel` is left alone, so this is the line as written.
+        // It still asks: a device whose help stops at `--More--` takes
+        // the `c` as its answer and runs `reload ancel`.
+        ("reload ?cancel", "reload ?cancel"),
+    ] {
+        let (_, read) = asked_about(&guard, line).unwrap();
+        assert_eq!(read, named, "{line:?}");
+    }
+}
+
+// Every shipped command, from its shortest form, with the question mark
+// after it, before it, after each of its words and inside its first.
+#[test]
+fn every_shipped_command_is_still_caught_with_a_question_mark_in_it() {
+    let listed = built_in_platforms();
+    let mut lists = vec![(None, EVERYWHERE)];
+    lists.extend(
+        BUILT_IN_PLATFORMS
+            .iter()
+            .map(|platform| (Some(platform.name), platform.guarded_commands)),
+    );
+    for (platform, commands) in lists {
+        let guard = CommandGuard::for_platform(platform, &listed);
+        for command in commands.iter().copied() {
+            let line = shortest_line(command);
+            for variant in [
+                format!("{line}?"),
+                format!("?{line}"),
+                format!("{}?", line.replace(' ', "? ")),
+                format!("{}?{}", &line[..1], &line[1..]),
+            ] {
+                assert!(
+                    asked_about(&guard, &variant).is_some(),
+                    "{platform:?}: {variant:?} passed"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_ordinary_line_with_a_question_mark_sends_without_a_question() {
+    let (_temp, workspace) = workspace(
+        "",
+        &[
+            ("bare.yaml", None),
+            ("ios.yaml", Some("ios")),
+            ("junos.yaml", Some("junos")),
+        ],
+    );
+    let gate = PasteGate::new();
+    for host in ["bare.yaml", "ios.yaml", "junos.yaml"] {
+        let guard = guard_of(&workspace, host);
+        for line in [
+            "?",
+            "show ?",
+            "show rel?oad",
+            "wr?ite memory",
+            "sh?ow ip int br",
+            "ls file?.txt",
+            "copy http://192.0.2.1/a?b=reload flash:",
+            // The device runs `reload cancel`.
+            "reload? cancel",
+        ] {
+            assert_eq!(asked_about(&guard, line), None, "{line:?} on {host}");
+            let planned = gate.plan(
+                R1,
+                &format!("{line}\n"),
+                now(LAB, guard.clone()),
+                PasteRules::default(),
+            );
+            assert!(planned.plan.guarded.is_empty(), "{line:?} on {host}");
+            assert!(!planned.plan.confirm, "{line:?} asked on {host}");
+        }
+    }
+}
+
+#[test]
+fn a_paste_a_group_paste_and_steps_ask_about_a_command_with_a_question_mark() {
+    let gate = PasteGate::new();
+    let guard = CommandGuard::everywhere();
+    let rules = PasteRules {
+        guard_outside_production: true,
+        ..PasteRules::OFF
+    };
+    let planned = gate.plan(R1, "show clock\nreload?\n", now(LAB, guard.clone()), rules);
+    assert!(planned.plan.confirm);
+    assert_eq!(planned.plan.guarded.len(), 1);
+    let hit = &planned.plan.guarded[0];
+    assert_eq!((hit.number, hit.line.as_str()), (2, "reload"));
+    assert_eq!(
+        gate.pasted(
+            Some(&planned.token),
+            R1,
+            b"reload?\r",
+            None,
+            now(LAB, guard.clone())
+        ),
+        Err(PasteRefused::NotApproved)
+    );
+    // Its Enter is what runs it: with none, nothing to ask.
+    let no_enter = gate.plan(R1, "reload?", now(LAB, guard.clone()), rules);
+    assert!(!no_enter.plan.confirm);
+
+    let group = gate.plan_group(
+        &[
+            (R1, Some("rel?oad\n"), now(LAB, guard.clone())),
+            (R2, Some("show clock\n"), now(LAB, guard.clone())),
+        ],
+        rules,
+        1,
+    );
+    assert!(group.plan.confirm);
+    assert_eq!(group.plan.members[0].guarded.len(), 1);
+    assert!(group.plan.members[1].guarded.is_empty());
+
+    let steps = Steps::new(vec![Step::send("show clock"), Step::send("{{command}}?")])
+        .fill(&Variables::from_iter([("command", "reload")]), None)
+        .unwrap();
+    let hits = steps.guarded(&guard);
+    assert_eq!(hits.len(), 1);
+    assert_eq!((hits[0].number, hits[0].line.as_str()), (2, "reload"));
+}

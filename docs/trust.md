@@ -30,6 +30,15 @@ name](#the-move-from-the-former-name).
   the app. The app gives it only the workspace folder and the headless
   binary's path (`ENODIX_WORKSPACE`, `ENODIX_CLI`) and its own data
   folder (`ENODIX_DATA_DIR`), and writes no log of it unless you ask.
+  Which program that is, and with which arguments, comes from the shells
+  the computer has or from your own preferences, never from a workspace;
+  a program given by name is looked up on the `PATH` only, not in the
+  current folder. The shell does start in the workspace folder, though,
+  and some programs load files from the folder they start in by
+  themselves: Python imports modules from there unless it is given `-I`
+  or `-P`. With a workspace from someone else, a shell of your own that
+  does so runs their code. For a batch file the app turns off
+  `cmd.exe`'s habit of looking for commands in the current folder first.
   The update check is the one connection it makes on its own; unsigned
   pre-releases and builds of your own have no release server and check
   nothing. One exception existed up to 0.4.1: if Windows is signed in to
@@ -1642,7 +1651,9 @@ check imports nothing before it has taken that folder off Python's path.
   tab. A text that runs a command the command guard holds (`reload`,
   `write erase`, what the host's platform adds) is never sent and never
   asked about, also when control characters stand in it (a NUL after it,
-  a line cleared with Ctrl-U or erased with backspace before it). While
+  a line cleared with Ctrl-U or erased with backspace before it), nor is
+  one with a character the host's encoding cannot hold, which would reach
+  the device as `?`, the help key. While
   the card waits, the session waits too; opening many such hosts at once
   shows one card per tab. That covers SSH, telnet and raw TCP sessions alike, a raw port
   on this computer included. What a
