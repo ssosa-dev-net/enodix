@@ -1752,9 +1752,13 @@ check imports nothing before it has taken that folder off Python's path.
   tab. A text that runs a command the command guard holds (`reload`,
   `write erase`, what the host's platform adds) is never sent and never
   asked about, also when control characters stand in it (a NUL after it,
-  a line cleared with Ctrl-U or erased with backspace before it), nor is
-  one with a character the host's encoding cannot hold, which would reach
-  the device as `?`, the help key. While
+  a line cleared with Ctrl-U or erased with backspace before it) or when
+  it makes the command only as it is typed again (`load`, Enter, `re`). Nor
+  is one with a key that brings back earlier text (the up and down arrows,
+  `^P`, `^N`, `^R`, `^Y`, `^_`, a shell's Escape with `p`, `n`, `<`, `.` or
+  `_`): what it runs cannot be read from it. A shell's `!!`, which does the
+  same, is not looked for. Nor is one with a character the host's encoding
+  cannot hold, which would reach the device as `?`, the help key. While
   the card waits, the session waits too; opening many such hosts at once
   shows one card per tab. That covers SSH, telnet and raw TCP sessions alike, a raw port
   on this computer included. What a
