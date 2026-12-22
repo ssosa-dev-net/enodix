@@ -17782,7 +17782,16 @@ async function inputOrigins({
     );
   })()`);
   await until("the paste, as pasted", found("pasted", /pasted-34/));
+  // Recorded as it starts: Ctrl+C before it is sent would stop the paste,
+  // and the keys typed meanwhile would be dropped.
+  const screen = () => screenOf(evaluate, SHOWN_SESSION);
+  await until("the paste echoed", async () =>
+    (await screen()).includes("pasted-34"),
+  );
   await ctrlC();
+  await until("the prompt after Ctrl+C", async () =>
+    /pasted-34\^C\s*test-ssh\$\s*$/.test(await screen()),
+  );
   step("pasted text counts as the user's input");
 
   await type("mouse on\r");

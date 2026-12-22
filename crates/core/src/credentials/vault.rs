@@ -1241,11 +1241,47 @@ pub enum VaultStatus {
 /// How emptying the keychain went.
 enum Emptied {
     All,
-    /// A removal failed; what was removed is back: the keychain is as it
-    /// was.
+    /// A removal failed; the keychain was listed and has every entry.
     Restored(StoreError),
-    /// A removal failed and some removed entries could not be put back.
+    /// A removal failed and some removed entries could not be put back, or
+    /// the keychain does not say what it still has.
     NotRestored(StoreError),
+}
+
+/// Whether two profiles are one entry of a store: the same scope and name.
+fn same_profile(a: &ScopedProfile, b: &ScopedProfile) -> bool {
+    key(&a.scope, &a.profile.name) == key(&b.scope, &b.profile.name)
+}
+
+/// [`same_profile`] for named secrets.
+fn same_secret(a: &ScopedSecret, b: &ScopedSecret) -> bool {
+    key(&a.scope, &a.name) == key(&b.scope, &b.name)
+}
+
+/// Whether `all` has each of `some`, with the same value.
+fn holds(all: &StoreContents, some: &StoreContents) -> bool {
+    some.profiles
+        .iter()
+        .all(|entry| all.profiles.contains(entry))
+        && some.secrets.iter().all(|entry| all.secrets.contains(entry))
+}
+
+/// The entries of `contents` that `there` has none of the same name for.
+fn missing_from(there: &StoreContents, contents: &StoreContents) -> Wiping {
+    Wiping(StoreContents {
+        profiles: contents
+            .profiles
+            .iter()
+            .filter(|entry| !there.profiles.iter().any(|kept| same_profile(kept, entry)))
+            .cloned()
+            .collect(),
+        secrets: contents
+            .secrets
+            .iter()
+            .filter(|entry| !there.secrets.iter().any(|kept| same_secret(kept, entry)))
+            .cloned()
+            .collect(),
+    })
 }
 
 // One per store, kept in place behind its lock: the unlocked vault's size
@@ -1696,13 +1732,51 @@ impl ActiveStore {
             }
         })?;
         *vault.body() = fresh;
-        for entry in &copies.0.profiles {
+        Self::remove_moved(keychain, &copies.0)
+    }
+
+    /// Removes `moved`, which the vault holds, from `keychain` and lists it
+    /// again: it must be empty (a delete that says done is not taken at its
+    /// word). Where a removal can be undone a moment later (Windows, #464)
+    /// what came back is removed again, for a bounded time; an entry that
+    /// is not one of `moved` never is: another program saved it meanwhile,
+    /// and the vault does not have it.
+    fn remove_moved(
+        keychain: &dyn CredentialStore,
+        moved: &StoreContents,
+    ) -> Result<(), StoreError> {
+        let mut removal = super::Removal::from(keychain);
+        let mut left = Wiping(moved.clone());
+        let mut refused = None;
+        loop {
+            let ours = holds(moved, &left.0);
+            if !ours || !removal.again(left.0.profiles.len() + left.0.secrets.len()) {
+                return refused.map_or_else(|| super::left_over(&left.0), Err);
+            }
+            refused = Self::remove_each(keychain, &left.0).err();
+            if let (Some(error), false) = (&refused, removal.retries()) {
+                return Err(error.clone());
+            }
+            removal.settle();
+            left = Wiping(keychain.contents()?);
+            if left.0.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Removes each of `entries` up to the first that is refused.
+    fn remove_each(
+        keychain: &dyn CredentialStore,
+        entries: &StoreContents,
+    ) -> Result<(), StoreError> {
+        for entry in &entries.profiles {
             keychain.delete(&entry.scope, &entry.profile.name)?;
         }
-        for entry in &copies.0.secrets {
+        for entry in &entries.secrets {
             keychain.delete_secret(&entry.scope, &entry.name)?;
         }
-        super::left_over(&Wiping(keychain.contents()?).0)
+        Ok(())
     }
 
     /// Turns the vault on: creates it with `password` (typed twice, the
@@ -1763,7 +1837,7 @@ impl ActiveStore {
             Emptied::NotRestored(error) => {
                 *state = State::Unlocked(vault);
                 return Err(VaultError::Store(StoreError(format!(
-                    "cannot remove every profile and secret from the keychain ({error}), nor put back those removed; the vault, which holds them all, is kept and in use, and some are still in the keychain too"
+                    "cannot remove every profile and secret from the keychain ({error}), nor make sure that those removed are back; the vault, which holds them all, is kept and in use, and some may still be in the keychain too"
                 ))));
             }
         }
@@ -1771,41 +1845,46 @@ impl ActiveStore {
         Ok(())
     }
 
-    /// Removes `contents` from `keychain` and lists it again: it must be
-    /// empty (a delete that says done is not taken at its word). On a
-    /// failure puts back what was already removed, so that the keychain is
-    /// complete again.
+    /// Removes `contents` from `keychain` ([`remove_moved`](Self::remove_moved)).
+    /// On a failure puts back what is not there any more, so that the
+    /// keychain is complete again ([`put_back`](Self::put_back)).
     fn empty_keychain(keychain: &dyn CredentialStore, contents: &StoreContents) -> Emptied {
-        let mut removed = Wiping::default();
-        let mut remove = || -> Result<(), StoreError> {
-            for entry in &contents.profiles {
-                keychain.delete(&entry.scope, &entry.profile.name)?;
-                removed.0.profiles.push(entry.clone());
-            }
-            for entry in &contents.secrets {
-                keychain.delete_secret(&entry.scope, &entry.name)?;
-                removed.0.secrets.push(entry.clone());
-            }
-            super::left_over(&Wiping(keychain.contents()?).0)
+        match Self::remove_moved(keychain, contents) {
+            Ok(()) => Emptied::All,
+            Err(error) if Self::put_back(keychain, contents) => Emptied::Restored(error),
+            Err(error) => Emptied::NotRestored(error),
+        }
+    }
+
+    /// Puts each of `contents` that `keychain` does not list back into it,
+    /// whatever its removal said, and lists it again once a change that is
+    /// undone shows; whether every one is there. An entry that is there is
+    /// left as it is: it came back, or another program saved it. Ends at the
+    /// first call that fails: one that hangs takes seconds, and the vault is
+    /// kept then, with everything.
+    fn put_back(keychain: &dyn CredentialStore, contents: &StoreContents) -> bool {
+        if contents.is_empty() {
+            return true;
+        }
+        let Ok(there) = keychain.contents().map(Wiping) else {
+            return false;
         };
-        let Err(error) = remove() else {
-            return Emptied::All;
+        let gone = missing_from(&there.0, contents);
+        if gone.0.is_empty() {
+            return true;
+        }
+        let put = || {
+            for entry in &gone.0.profiles {
+                keychain.put(&entry.scope, &entry.profile)?;
+            }
+            for entry in &gone.0.secrets {
+                keychain.put_secret(&entry.scope, &entry.name, &entry.value)?;
+            }
+            std::thread::sleep(keychain.settles_within());
+            keychain.contents().map(Wiping)
         };
-        let removed = &removed.0;
-        let mut restored = true;
-        for entry in &removed.profiles {
-            restored &= keychain.put(&entry.scope, &entry.profile).is_ok();
-        }
-        for entry in &removed.secrets {
-            restored &= keychain
-                .put_secret(&entry.scope, &entry.name, &entry.value)
-                .is_ok();
-        }
-        if restored {
-            Emptied::Restored(error)
-        } else {
-            Emptied::NotRestored(error)
-        }
+        // Those put back as they were put, not an older value of theirs.
+        put().is_ok_and(|now| missing_from(&now.0, contents).0.is_empty() && holds(&now.0, &gone.0))
     }
 
     /// Changes the master password of the unlocked vault: `current` must
@@ -1899,9 +1978,11 @@ impl ActiveStore {
         result
     }
 
-    /// Puts `contents` into the keychain and reads them back. Notes, for
-    /// each entry before putting it, the keychain's own of that name
-    /// (from `before`) in `undo`, or the entry in `added` if it had none.
+    /// Puts `contents` into the keychain and reads them back, once a change
+    /// that is undone shows ([`CredentialStore::settles_within`]): the vault
+    /// file goes after this. Notes, for each entry before putting it, the
+    /// keychain's own of that name (from `before`) in `undo`, or the entry
+    /// in `added` if it had none.
     fn fill_keychain(
         keychain: &dyn CredentialStore,
         contents: &StoreContents,
@@ -1909,11 +1990,6 @@ impl ActiveStore {
         undo: &mut StoreContents,
         added: &mut StoreContents,
     ) -> Result<(), StoreError> {
-        let same_profile = |a: &ScopedProfile, b: &ScopedProfile| {
-            key(&a.scope, &a.profile.name) == key(&b.scope, &b.profile.name)
-        };
-        let same_secret =
-            |a: &ScopedSecret, b: &ScopedSecret| key(&a.scope, &a.name) == key(&b.scope, &b.name);
         for entry in &contents.profiles {
             match before.profiles.iter().find(|old| same_profile(old, entry)) {
                 Some(old) => undo.profiles.push(old.clone()),
@@ -1928,16 +2004,9 @@ impl ActiveStore {
             }
             keychain.put_secret(&entry.scope, &entry.name, &entry.value)?;
         }
+        std::thread::sleep(keychain.settles_within());
         let now = Wiping(keychain.contents()?);
-        let all_there = contents
-            .profiles
-            .iter()
-            .all(|entry| now.0.profiles.contains(entry))
-            && contents
-                .secrets
-                .iter()
-                .all(|entry| now.0.secrets.contains(entry));
-        if !all_there {
+        if !holds(&now.0, contents) {
             return Err(StoreError(
                 "what was read back from the keychain differs from what was written".into(),
             ));

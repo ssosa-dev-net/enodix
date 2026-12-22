@@ -991,6 +991,54 @@ fn clear_keychain_removes_the_saved_logins_under_every_name() {
     assert_eq!(other.0.contents().unwrap().sorted(), contents().sorted());
 }
 
+/// A name that cannot be emptied does not keep the others from it, and
+/// each is named with how many entries stay.
+#[cfg(windows)]
+#[test]
+fn clear_keychain_goes_on_after_a_name_it_cannot_empty() {
+    use enodix_core::credentials::KeychainStore;
+    use keychain_support::UndeletableEntry;
+
+    /// Removes everything under its prefix when dropped.
+    struct Cleanup(KeychainStore);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.0.remove_all();
+        }
+    }
+
+    keychain_support::sweep_leftovers();
+    let setup = Setup::new();
+    let prefix = &setup.keychain_prefix;
+    let former_prefixes = [format!("{prefix}.app"), format!("{prefix}.first")];
+    let current = Cleanup(KeychainStore::new(prefix.clone()));
+    let formers = former_prefixes
+        .each_ref()
+        .map(|prefix| Cleanup(KeychainStore::new(prefix.clone())));
+    fill(&current.0);
+    fill(&formers[0].0);
+    let _stay = [
+        UndeletableEntry::written(prefix),
+        UndeletableEntry::written(&former_prefixes[1]),
+    ];
+
+    let mut command = setup.command(&["clear-keychain", "--yes"]);
+    command.env("ENODIX_FORMER_KEYCHAIN_PREFIXES", former_prefixes.join(","));
+    without_terminal(&mut command);
+    let output = command.output().expect("the binary starts");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    for name in [prefix, &former_prefixes[1]] {
+        let said =
+            format!("under {name}: 1 profile and 0 secrets are still there after being removed");
+        assert!(stderr(&output).contains(&said), "{}", stderr(&output));
+    }
+    assert!(formers[0].0.contents().unwrap().is_empty());
+    assert_eq!(current.0.count_all().unwrap().profiles, 1);
+    assert_eq!(current.0.count_all().unwrap().secrets, 0);
+}
+
 /// Without `ENODIX_DATA_DIR` the binary finds the data as the app does,
 /// under the system's per-user folders (here a temporary folder given as
 /// them): under a former identifier (#185, each in turn) while the app has
