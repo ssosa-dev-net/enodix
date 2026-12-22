@@ -30,6 +30,15 @@ name](#the-move-from-the-former-name).
   the app. The app gives it only the workspace folder and the headless
   binary's path (`ENODIX_WORKSPACE`, `ENODIX_CLI`) and its own data
   folder (`ENODIX_DATA_DIR`), and writes no log of it unless you ask.
+  Which program that is, and with which arguments, comes from the shells
+  the computer has or from your own preferences, never from a workspace;
+  a program given by name is looked up on the `PATH` only, not in the
+  current folder. The shell does start in the workspace folder, though,
+  and some programs load files from the folder they start in by
+  themselves: Python imports modules from there unless it is given `-I`
+  or `-P`. With a workspace from someone else, a shell of your own that
+  does so runs their code. For a batch file the app turns off
+  `cmd.exe`'s habit of looking for commands in the current folder first.
   The update check is the one connection it makes on its own; unsigned
   pre-releases and builds of your own have no release server and check
   nothing. One exception existed up to 0.4.1: if Windows is signed in to
@@ -335,7 +344,7 @@ or off.
   Files tabs stay connected: their devices are not logged out. A
   reconnect that needs a stored login (the host's profile, or a jump
   host's) asks for the master password first; one whose password you
-  typed asks for it again; a quick connection asks for its password
+  typed asks for it again, and so does a Port forwards tab; a quick connection asks for its password
   again. **Unlock** in the status line types the master password again.
   A session, job plan or Files tab whose login was being read when the
   lock came is refused rather than kept, and a backup on login waiting
@@ -808,6 +817,7 @@ with other text, at most 1024 bytes at once).
 | A proxy (a host's `proxy` setting)     | You, by opening a session, a Files tab, a job or a tunnel to a host that sets it | The proxy, which connects onwards to the host (or its first jump host) |
 | A proxy command (`proxy_command`)      | You, by opening a session, a Files tab, a job or a tunnel to a host that sets it, once you approved the command on this computer | Wherever the program you approved connects (it runs as you) |
 | Back up on login                       | You, by logging in to a host that has it                              | The same device (a second channel or connection)               |
+| A Port forwards tab                    | You, with **Port forwards** on a host                                 | The host over SSH, on a connection that opens no shell; its forwards as below |
 | A Files tab, a file job                | You                                                                   | The host over SSH (SFTP, or SCP)                               |
 | A job (snippet, config backup)         | You, with **Start**                                                   | Each host of the job                                           |
 | A saved job or backup without the window | You, with `enodix-cli run` or `backup`, or a scheduled task you set up | Each host of the job                                         |
@@ -815,9 +825,9 @@ with other text, at most 1024 bytes at once).
 | A script job, **Fill in from devices** | You, with **Start**                                                   | Whatever the script connects to (your code)                    |
 | A tunnel for a script                  | A script, through `enodix-cli tunnel`                                | Listens on `127.0.0.1`; reaches the device through the jump hosts, proxy or proxy command |
 | A system ssh tab behind jump hosts     | You, with **Open with the system ssh**                                | Each jump host in turn; a port on `127.0.0.1` that takes one connection, to the device through the last one |
-| A port forward                         | You, by approving it in the session's pane (for the session, or always) | Listens on a loopback address only (`127.0.0.1` unless it names another); reaches what the device reaches |
+| A port forward                         | You, by approving it in the session's pane or the Port forwards tab (for the session or tab, or always) | Listens on a loopback address only (`127.0.0.1` unless it names another); reaches what the device reaches |
 | Agent forwarding                       | You, with a host whose agent forwarding is on, once approved          | The device can ask your SSH agent to sign through the session   |
-| A remote port forward (`R`)            | You, by approving it in the session's pane (for the session, or always) | The device listens; each connection it takes reaches the service the forward names, as this computer reaches it |
+| A remote port forward (`R`)            | You, by approving it in the session's pane or the Port forwards tab (for the session or tab, or always) | The device listens; each connection it takes reaches the service the forward names, as this computer reaches it |
 | The TFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (UDP, port 69 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address** |
 | The SFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (TCP, port 22 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address**; a device logs in with the user name and password made for that start |
 | The Python setup                       | You, after confirming its list                                        | The package index, only for libraries you ticked               |
@@ -1149,6 +1159,20 @@ computer, for the session or always (kept in the app's data folder, never
 in the workspace, for that forward of that host at that address only). The
 app accepts only the connections the device sends for a forward it asked
 for and refuses any other, and closes them all with the session.
+
+**Port forwards** on a host opens the same forwards in a tab of their own,
+over a connection that asks the device for no shell. It asks no less than a
+terminal does: the same questions before anything listens or reaches the
+device, the same kept approvals (an "always" said in either counts in both),
+the same host-key check, login and limits. A login you typed in the tab is
+kept in memory while the tab is open, for **Connect again**: it goes to a new
+address only once you confirm that, as in a terminal, and it is dropped once
+a device may have refused it, also when that device then let you in with
+another answer (a passcode, a new password). The tab never forwards your SSH
+agent. Only you open it: no port opens because the app started or a layout
+was brought back, and a lost connection closes every port and is not made
+again until you ask. The ports close with the tab, when you switch
+workspace and with the app.
 
 ### The TFTP server
 
@@ -1574,12 +1598,13 @@ taken as its first and use the logins without asking.
   or its time limit ends (see [The TFTP server](#the-tftp-server) and
   [The SFTP server](#the-sftp-server)); nothing else can start them. The other listening sockets are the
   credential agent's pipe (on Linux its socket; your account only), a
-  script's tunnel ports, the port forwards of open sessions and the
+  script's tunnel ports, the port forwards of open sessions and Port
+  forwards tabs, and the
   one-connection port of a system ssh tab behind jump hosts (all on
   `127.0.0.1`; a forward may use another loopback address or `::1`).
 - It does not forward X11 to devices. It forwards ports from a device back
   to this computer (`ssh -R`) only for a remote forward you approved on this
-  computer, in the session's pane before it logs in. It forwards your SSH agent only to a host whose
+  computer, in the session's pane or the Port forwards tab before it logs in. It forwards your SSH agent only to a host whose
   **Agent forwarding** setting asks for it (off by default) and only once
   you have said yes on this computer, in the session's pane before it logs
   in: for that session, or always for that host at that address. It shows
@@ -1638,7 +1663,7 @@ taken as its first and use the logins without asking.
   approved that exact program and arguments on this computer (see
   [Proxy commands](#proxy-commands)). Its port forwards only ask: a local
   or dynamic one would open a port on this computer that any program on it
-  can use while a session to the host is open, a remote one would let the
+  can use while a session or a Port forwards tab to the host is open, a remote one would let the
   device reach a service through this computer, and each opens only once
   you say so on this computer. Its **Agent forwarding** setting
   only asks: a session to such a host asks you before the login whether to
@@ -1736,7 +1761,8 @@ taken as its first and use the logins without asking.
   goes where you typed it; reconnecting by hand later with the same typed
   password asks first when the address changed. Confirming keeps only the
   address you were shown: if the workspace changes again before you
-  click, nothing is kept. `enodix-cli` hands a script no password whose
+  click, nothing is kept. A yes for a typed password is none for the
+  host's profile, which goes on waiting for its own. `enodix-cli` hands a script no password whose
   host moved, and its tunnels refuse such a jump host. A workspace that
   writes the id of another workspace you use reaches that workspace's
   profiles only once you approve its folder (see "Where logins are kept").
@@ -1770,7 +1796,7 @@ taken as its first and use the logins without asking.
   changed key is expected: compare the fingerprint the panel shows. A
   device that only speaks legacy SSH algorithms cannot use it.
 - **Tunnel and forward ports.** While a script's tunnel runs, or a
-  session's port forward is open, anyone on this computer can use its ports
+  session's or a Port forwards tab's forward is open, anyone on this computer can use its ports
   (see above). A system ssh tab behind jump hosts listens for one
   connection only, for the moment before its client connects (see above).
 - **A device or jump host you trusted wrongly.** The first connection

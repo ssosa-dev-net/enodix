@@ -8,6 +8,7 @@
 // (title, icon), a loader in `viewLoaders.ts`, and a branch in `App.svelte`'s
 // view slot that renders it through `Lazy` (#81).
 
+import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
 import Archive from "@lucide/svelte/icons/archive";
 import ClipboardCheck from "@lucide/svelte/icons/clipboard-check";
 import Cpu from "@lucide/svelte/icons/cpu";
@@ -76,6 +77,12 @@ export const VIEWS: Record<ViewName, ViewInfo> = {
   /** A host's files over SFTP (#103; subject: the host; one per host,
    * main window only). */
   files: { title: (host) => `Files ${hostName(host)}`, icon: FolderOpen },
+  /** A host's port forwards without a terminal (#126; subject: the host;
+   * one per host, main window only). */
+  forwards: {
+    title: (host) => `Forwards ${hostName(host)}`,
+    icon: ArrowRightLeft,
+  },
   /** The host editor (#10): subject null follows the selected host;
    * a host's id keeps the tab on that host (pinned). */
   host: {

@@ -198,6 +198,7 @@ async function closePreferences(evaluate) {
  * host's header that holds each action, by the action's own marker. */
 const HOST_MENU_OF = {
   "data-open-files": "open",
+  "data-open-forwards": "open",
   "data-open-logs": "open",
   "data-open-config-history": "open",
   "data-host-run-snippet": "run",
@@ -19956,6 +19957,121 @@ async function screensOf080({
     );
   };
 
+  // ---- The same host's forwards without a terminal (#126), from its
+  // context menu: a tab of their own that asks what the terminal asked
+  // (nothing was remembered), opens no session, carries both, stops and
+  // starts one, and closes every port with the tab. Then the palette's
+  // action, which brings the open tab forward, and a host with none.
+  const forwardsWithoutTerminal = async ({ forwarding, targetPort }) => {
+    const id = "Lab/fwd-r1.yaml";
+    const tab = `.slot.view [data-view=forwards][data-host="${id}"]`;
+    const inTab = (selector) => `${tab} ${selector}`;
+    const card = (name) => inTab(`[data-remote-question=${name}]`);
+    const refused = (port) =>
+      readFromPort(port).then(
+        () => false,
+        (error) => error.code === "ECONNREFUSED",
+      );
+    const fromMenu = async (row) => {
+      await mouseClick(evaluate, row, { button: "right" });
+      await until("Port forwards in the context menu", () =>
+        exists("[role=menu] [data-menu=port-forwards]"),
+      );
+      await mouseClick(evaluate, "[role=menu] [data-menu=port-forwards]");
+    };
+    const rowText = (name) => text(inTab(`[data-forward-row=${name}]`));
+
+    await fromMenu(forwarding.row);
+    for (const name of ["web", "proxy"]) {
+      await until(`the question about ${name} over the tab`, () =>
+        exists(`${card(name)} [data-decision=openThisSession]:not(:disabled)`),
+      );
+      if (name === "web") {
+        if (!(await refused(FORWARD_PORT)))
+          fail("the tab's forward listened before it was approved");
+        await screenshot("forwards-tab-question");
+      }
+      await mouseClick(
+        evaluate,
+        `${card(name)} [data-decision=openThisSession]`,
+      );
+    }
+    await until("both forwards open in the tab", () =>
+      exists(
+        `${tab}[data-forwards-state=connected]:has([data-forward-row=web][data-forward-state=listening]):has([data-forward-row=proxy][data-forward-state=listening])`,
+      ),
+    );
+    if (await exists("[data-forwards-marker]"))
+      fail("forwards without a terminal opened a session");
+    const proxyPort = Number(
+      /SOCKS5 proxy on 127\.0\.0\.1:(\d+)/.exec(await rowText("proxy"))?.[1] ??
+        0,
+    );
+    if (!proxyPort) fail(`the tab lists ${await rowText("proxy")}`);
+    if ((await readFromPort(FORWARD_PORT)) !== "forward-target-ok\n")
+      fail("the tab's local forward did not reach its target");
+    if (
+      (await readThroughSocks(proxyPort, targetPort)) !== "forward-target-ok\n"
+    )
+      fail("the tab's SOCKS proxy did not reach its target");
+    await screenshot("forwards-tab");
+    step(
+      "a host's forwards opened in a tab without a terminal, after the terminal's questions, and both carried data",
+    );
+
+    await mouseClick(evaluate, inTab("[data-forward-stop=web]"));
+    await until("Start offered for the stopped forward", () =>
+      exists(inTab("[data-forward-start=web]")),
+    );
+    await until("the stopped forward's port closed", () =>
+      refused(FORWARD_PORT),
+    );
+    await mouseClick(evaluate, inTab("[data-forward-start=web]"));
+    await until("the forward open again", () =>
+      exists(inTab("[data-forward-stop=web]")),
+    );
+    if ((await readFromPort(FORWARD_PORT)) !== "forward-target-ok\n")
+      fail("the forward started again did not reach its target");
+
+    // The palette names the selected host, and shows the tab it has.
+    await mouseClick(evaluate, forwarding.row);
+    await pressKey(evaluate, "k", "KeyK", 2);
+    await until("the palette", () => exists("input[name=palette-query]"));
+    await paletteChoose(
+      evaluate,
+      "port forwards",
+      '[data-palette-command="port-forwards"]',
+    );
+    await until(
+      "the palette closed",
+      async () => !(await exists("input[name=palette-query]")),
+    );
+    const tabs = await evaluate(
+      `document.querySelectorAll(${JSON.stringify(tab)}).length`,
+    );
+    if (tabs !== 1) fail(`the host has ${tabs} Port forwards tabs`);
+
+    await closeTabOf(evaluate, tab);
+    for (const port of [FORWARD_PORT, proxyPort])
+      await until(`port ${port} closed with the tab`, () => refused(port));
+    step(
+      "one forward stopped and started again; the palette showed the same tab; closing it closed both ports",
+    );
+
+    const none = await labHost("fwd-none");
+    await fromMenu(none.row);
+    const noneTab =
+      '.slot.view [data-view=forwards][data-host="Lab/fwd-none.yaml"]';
+    await until("the host with no forwards said so", () =>
+      exists(
+        `${noneTab}[data-forwards-state=none] [data-forwards-action=edit-host]`,
+      ),
+    );
+    await closeTabOf(evaluate, noneTab);
+    await removeHost(none);
+    step("a host with no forwards says so and offers its editor");
+  };
+
   // ---- Local shell (#22), from quick connect's third mode.
   await until("the connect view", () => exists(".slot.connect"));
   await mouseClick(evaluate, ".slot.connect [data-quick-mode=local]");
@@ -20030,6 +20146,35 @@ async function screensOf080({
   );
   await closeShown();
 
+  // Git Bash is listed by itself where Git for Windows is installed (#210).
+  if (shells.includes("git-bash")) {
+    await mouseClick(evaluate, ".slot.connect [data-quick-mode=local]");
+    await until("Git Bash among the shells", () =>
+      evaluate(
+        `!!document.querySelector(".slot.connect [name=local-shell] option[value=git-bash]")`,
+      ),
+    );
+    await evaluate(`(() => {
+      const select = document.querySelector(".slot.connect [name=local-shell]");
+      select.value = "git-bash";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await mouseClick(evaluate, ".slot.connect [data-open-local-shell]");
+    await until(
+      "Git Bash's prompt",
+      async () => /^\$ *$/m.test(await screen()),
+      40_000,
+    );
+    await type("echo git-$MSYSTEM-$((6*7))\r");
+    await until("Git Bash's output", async () =>
+      /^git-\w+-42\s*$/m.test(await screen()),
+    );
+    step("Git Bash was listed by itself, opened and ran a command");
+    await closeShown();
+  } else if (existsSync("C:/Program Files/Git/bin/bash.exe")) {
+    fail(`Git Bash is installed and not listed: ${JSON.stringify(shells)}`);
+  }
+
   // The palette's New local shell opens the default one (PowerShell).
   await mouseClick(evaluate, ".slot.connect [data-empty-pane=palette]");
   await until("the palette", () => exists("input[name=palette-query]"));
@@ -20051,6 +20196,78 @@ async function screensOf080({
     /^ps-ok\s*$/m.test(await screen()),
   );
   step("the palette's New local shell opened PowerShell, which ran a command");
+
+  // A shell of the user's own (#210): refused while its program is not
+  // there, then kept in this computer's preferences and in the palette.
+  const preferencesText = () =>
+    readFileSync(join(appData, "preferences.yaml"), "utf8");
+  const ownForm = `${PREFERENCES} [data-own-shell-form]`;
+  const saveOwn = async (fields) => {
+    await evaluate(`(() => {
+      for (const [name, value] of Object.entries(${JSON.stringify(fields)})) {
+        const input = document.querySelector(${JSON.stringify(ownForm)} + " [name=own-shell-" + name + "]");
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    })()`);
+    await mouseClick(evaluate, `${ownForm} button[type=submit]`);
+  };
+  await openPreferences(evaluate);
+  await mouseClick(evaluate, `${PREFERENCES} [data-own-shell-add]`);
+  await until("the own shell form", () => exists(ownForm));
+  await saveOwn({
+    name: "Smoke shell",
+    program: "no-such-program-210",
+    arguments: '/d /k "echo own shell ok"',
+  });
+  await until("the reason an own shell is refused", () =>
+    exists(`${ownForm} [data-own-shell-error]`),
+  );
+  if (preferencesText().includes("no-such-program-210")) {
+    fail("an own shell whose program is not there was saved");
+  }
+  await screenshot("own-shell-refused");
+  await saveOwn({ program: "cmd" });
+  const ownRow = `${PREFERENCES} [data-own-shell="Smoke shell"]`;
+  await until("the own shell listed", () => exists(ownRow));
+  if (!preferencesText().includes("echo own shell ok")) {
+    fail(`the own shell is not in the preferences: ${preferencesText()}`);
+  }
+  if (
+    !(await exists(
+      `${PREFERENCES} [name=preference-local-shell] option[value="own:Smoke shell"]`,
+    ))
+  ) {
+    fail("the own shell is not offered as the default local shell");
+  }
+  await screenshot("own-shell");
+  await closePreferences(evaluate);
+  await closeShown();
+
+  await mouseClick(evaluate, ".slot.connect [data-empty-pane=palette]");
+  await until("the palette", () => exists("input[name=palette-query]"));
+  await paletteChoose(
+    evaluate,
+    "smoke shell",
+    '[data-palette-command="local-shell:own:Smoke shell"]',
+  );
+  await until(
+    "the own shell's output",
+    async () => /^own shell ok\s*$/m.test(await screen()),
+    30_000,
+  );
+  await openPreferences(evaluate);
+  await until("the own shell's row", () => exists(ownRow));
+  await mouseClick(evaluate, `${ownRow} [data-own-shell-remove]`);
+  await until(
+    "the own shell removed",
+    async () =>
+      !(await exists(ownRow)) && !preferencesText().includes("Smoke shell"),
+  );
+  await closePreferences(evaluate);
+  step(
+    "a local shell of the user's own was refused without its program, kept in the preferences, opened from the palette with its arguments and removed",
+  );
   await closeShown();
 
   // ---- Port forwards (#21): a local forward to a port of the test's own
@@ -20143,6 +20360,7 @@ async function screensOf080({
       ),
     );
     step("Stop closed one forward; closing the session closed the other");
+    await forwardsWithoutTerminal({ forwarding, targetPort });
     await removeHost(forwarding);
   } finally {
     target.close();

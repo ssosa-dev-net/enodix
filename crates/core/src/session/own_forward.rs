@@ -204,6 +204,39 @@ pub(super) struct SessionForward {
     pub(super) unasked: bool,
 }
 
+impl SessionForward {
+    /// The forward `name` kept as `text`; `None` if it no longer reads as
+    /// one.
+    fn read(name: &str, text: &str, unasked: bool) -> Option<Self> {
+        let forward = ForwardSetting::new(name, text).port_forward()?.ok()?;
+        Some(Self { forward, unasked })
+    }
+}
+
+/// One of the forwards a connection to a host opens.
+pub(super) struct HostForward {
+    pub(super) forward: PortForward,
+    /// `None`: the workspace's. `Some`: the user's own, and whether it
+    /// opens without asking.
+    pub(super) own: Option<bool>,
+}
+
+/// The forwards a connection to a host opens, in the order listed: the
+/// `workspace`'s, then the user's `own`, each in place of a workspace one of
+/// the same name.
+pub(super) fn with_own(workspace: Vec<PortForward>, own: Vec<SessionForward>) -> Vec<HostForward> {
+    let mut forwards: Vec<HostForward> = workspace
+        .into_iter()
+        .filter(|theirs| !own.iter().any(|mine| mine.forward.name == theirs.name))
+        .map(|forward| HostForward { forward, own: None })
+        .collect();
+    forwards.extend(own.into_iter().map(|mine| HostForward {
+        forward: mine.forward,
+        own: Some(mine.unasked),
+    }));
+    forwards
+}
+
 impl OwnForwards {
     /// The forwards kept in `data_folder` (the per-user application data
     /// folder). The file is created when the first one is added.
@@ -325,6 +358,17 @@ impl OwnForwards {
         })
     }
 
+    /// The user's own forwards a connection to `host` would open, as
+    /// [`Self::for_session`] gives them to one.
+    pub(super) fn planned(
+        &self,
+        workspace: &Workspace,
+        host: &HostId,
+    ) -> Result<Vec<SessionForward>, OwnForwardError> {
+        let (place, now) = where_is(workspace, host)?;
+        Ok(self.usable(&place, &now))
+    }
+
     /// The user's own forwards for a session to `origin`'s host, which
     /// connects to `address` and `port`. None when the file cannot be
     /// read, or for a forward kept that no longer reads as one.
@@ -339,25 +383,23 @@ impl OwnForwards {
             folder: resolved_path(origin.workspace()),
             host: origin.host().to_string(),
         };
-        let Ok(kept) = self.read() else {
-            return Vec::new();
-        };
         let now = OwnTarget {
             address: address.to_owned(),
             port,
             route: origin.route().to_owned(),
         };
-        kept.of(&place)
+        self.usable(&place, &now)
+    }
+
+    /// The forwards kept for `place` that a connection reaching it as `now`
+    /// opens.
+    fn usable(&self, place: &Place, now: &OwnTarget) -> Vec<SessionForward> {
+        let Ok(kept) = self.read() else {
+            return Vec::new();
+        };
+        kept.of(place)
             .iter()
-            .filter_map(|kept| {
-                match ForwardSetting::new(&kept.name, &kept.forward).port_forward() {
-                    Some(Ok(forward)) => Some(SessionForward {
-                        forward,
-                        unasked: kept.target == now,
-                    }),
-                    _ => None,
-                }
-            })
+            .filter_map(|kept| SessionForward::read(&kept.name, &kept.forward, kept.target == *now))
             .collect()
     }
 

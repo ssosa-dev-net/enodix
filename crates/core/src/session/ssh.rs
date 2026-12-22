@@ -61,10 +61,11 @@ struct Client {
     /// The agent the server may reach back to, when the session forwards
     /// one; without one, the server's agent channels are refused.
     forward_agent: Option<SshAgent>,
-    /// The remote port forwards (#126) of the terminal session this is the
-    /// device's connection of: the only `forwarded-tcpip` channels its
-    /// server may open are for one of those it requested. `None` (a jump
-    /// host, a file connection): every such channel is refused.
+    /// The remote port forwards (#126) of the terminal session, or of the
+    /// connection without one, this is the device's connection of: the only
+    /// `forwarded-tcpip` channels its server may open are for one of those
+    /// it requested. `None` (a jump host, a file connection): every such
+    /// channel is refused.
     remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
     /// The certificate authorities trusted for this host (`@cert-authority`
     /// lines of the known hosts): host certificates are asked for only when
@@ -608,8 +609,8 @@ pub(super) async fn run(
     }
 }
 
-/// A terminal session's connection to the device, for its forwards to open
-/// channels on.
+/// A terminal session's connection to the device, or one without a
+/// terminal, for its forwards to open channels on.
 #[derive(Clone)]
 pub(super) struct DeviceConnection {
     connection: Arc<Handle<Client>>,
@@ -1382,21 +1383,22 @@ fn certificate_beside(key_file: &std::path::Path, key: &PrivateKey) -> Option<Ce
 /// Keyboard-interactive questions go to the user through `prompter`,
 /// except one lone hidden password question, which gets the target's
 /// password; a round of keyboard-interactive that asked the user nothing
-/// leaves the first refusal as the news.
+/// leaves the first refusal as the news. Once in, says whether the login's
+/// password is good for another login ([`OwnPassword`]).
 async fn authenticate(
     connection: &mut Handle<Client>,
     username: &str,
     login: Login<'_>,
     prompter: &mut Prompter,
     ended: &EndedWhy,
-) -> Result<(), OpenError> {
+) -> Result<OwnPassword, OpenError> {
     // Learn which methods the server takes (some let anyone in).
     let offered = match connection
         .authenticate_none(username)
         .await
         .map_err(protocol)?
     {
-        AuthResult::Success => return Ok(()),
+        AuthResult::Success => return Ok(OwnPassword::Stands),
         AuthResult::Failure {
             remaining_methods, ..
         } => remaining_methods,
@@ -1495,7 +1497,7 @@ async fn authenticate(
         }
     };
     let (remaining, partial_success) = match result {
-        AuthResult::Success => return Ok(()),
+        AuthResult::Success => return Ok(OwnPassword::Stands),
         AuthResult::Failure {
             remaining_methods,
             partial_success,
@@ -1524,7 +1526,12 @@ async fn authenticate(
             interactive => interactive?,
         };
         match interactive {
-            Interactive::LoggedIn => return Ok(()),
+            // In all the same, by other answers: the password sent first was
+            // refused, and would be again.
+            Interactive::LoggedIn(_) if password_tried && !partial_success => {
+                return Ok(OwnPassword::NotAgain)
+            }
+            Interactive::LoggedIn(password) => return Ok(password),
             Interactive::Refused { asked_user: true } => {
                 return Err(OpenError::AuthenticationFailed)
             }
@@ -1541,14 +1548,14 @@ async fn authenticate(
             .await
             .map_err(protocol)?
         {
-            AuthResult::Success => Ok(()),
+            AuthResult::Success => Ok(OwnPassword::Stands),
             AuthResult::Failure {
                 remaining_methods,
                 partial_success: true,
             } if remaining_methods.contains(&MethodKind::KeyboardInteractive) => {
                 // A third step (a code, say).
                 match keyboard_interactive(connection, username, None, prompter).await? {
-                    Interactive::LoggedIn => Ok(()),
+                    Interactive::LoggedIn(password) => Ok(password),
                     Interactive::Refused { .. } => Err(OpenError::AuthenticationFailed),
                 }
             }
@@ -1682,9 +1689,20 @@ async fn with_agents(
     Ok((last, Some(error)))
 }
 
+/// Whether the password a login was made with may be sent again for another
+/// one: sending one the device refused costs a failed attempt each time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwnPassword {
+    /// It was accepted (maybe as a first step), or never asked for.
+    Stands,
+    /// The device refused it and took other answers, or asked the user for
+    /// a password too: a new one for an expired one, or that one again.
+    NotAgain,
+}
+
 /// How keyboard-interactive authentication ended.
 enum Interactive {
-    LoggedIn,
+    LoggedIn(OwnPassword),
     /// Refused, after asking the user something or not.
     Refused {
         asked_user: bool,
@@ -1698,13 +1716,14 @@ async fn keyboard_interactive(
     prompter: &mut Prompter,
 ) -> Result<Interactive, OpenError> {
     let mut asked_user = false;
+    let mut own = OwnPassword::Stands;
     let mut reply = connection
         .authenticate_keyboard_interactive_start(username, None)
         .await
         .map_err(protocol)?;
     loop {
         let answers = match reply {
-            KeyboardInteractiveAuthResponse::Success => return Ok(Interactive::LoggedIn),
+            KeyboardInteractiveAuthResponse::Success => return Ok(Interactive::LoggedIn(own)),
             KeyboardInteractiveAuthResponse::Failure { .. } => {
                 return Ok(Interactive::Refused { asked_user })
             }
@@ -1734,6 +1753,11 @@ async fn keyboard_interactive(
                 prompts,
             } => {
                 asked_user = true;
+                let said = [name.as_str(), instructions.as_str()];
+                let texts = prompts.iter().map(|prompt| prompt.prompt.as_str());
+                if said.into_iter().chain(texts).any(names_a_password) {
+                    own = OwnPassword::NotAgain;
+                }
                 let prompt = LoginPrompt {
                     id: QuestionId::default(),
                     name,
@@ -1793,6 +1817,15 @@ const PASSWORD_WORDS: &[&str] = &[
     "비밀번호",
 ];
 
+/// Whether a device's `text` speaks of a password, a one-time one aside.
+fn names_a_password(text: &str) -> bool {
+    let text = text.to_lowercase();
+    PASSWORD_WORDS.iter().any(|word| text.contains(word))
+        && !["one-time", "one time", "otp"]
+            .iter()
+            .any(|once| text.contains(once))
+}
+
 /// Whether `text` asks for `username`'s own password and nothing else. The
 /// whole question must be one of a few shapes (the trailing colon, spaces
 /// and case aside): the bare word, "enter (your) password",
@@ -1847,12 +1880,13 @@ fn forwarded_agent(target: &SshTarget) -> Option<SshAgent> {
 /// A hop connected and logged in: its connection, what it agreed on, the
 /// proxy command that carries it (if one does), and the address its
 /// socket is connected to when this computer connects straight to it
-/// (#352).
+/// (#352), and what became of its password.
 type Reached = (
     Handle<Client>,
     NegotiatedAlgorithms,
     CommandGuard,
     Option<std::net::IpAddr>,
+    OwnPassword,
 );
 
 /// One SSH server on the way to the device: a jump host or the target.
@@ -1873,8 +1907,8 @@ struct Hop<'a> {
     followed: Option<Followed>,
     /// The agent the device may use, when the session forwards one.
     forward_agent: Option<SshAgent>,
-    /// The terminal session's forwards, whose remote ones the device may
-    /// open channels for (#126).
+    /// The connection's forwards, whose remote ones the device may open
+    /// channels for (#126).
     remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
     /// The proxy this computer's TCP connection to the hop goes through
     /// (#127): only ever the first hop's.
@@ -1890,13 +1924,15 @@ struct Via<'a> {
 /// A logged-in connection to the device, with its jump connections (in
 /// connect order) and what each agreed on, jump hosts first, and the proxy
 /// command that carries the first hop, and the device's address when this
-/// computer connects straight to it (#352).
+/// computer connects straight to it (#352), and what became of the password
+/// the device was logged in to with.
 type Device = (
     Handle<Client>,
     Vec<Handle<Client>>,
     Vec<NegotiatedAlgorithms>,
     CommandGuard,
     Option<std::net::IpAddr>,
+    OwnPassword,
 );
 
 /// Connects to each jump host in turn, each through the one before, then
@@ -1946,7 +1982,7 @@ async fn connect_device(
     };
     let through = last_via(&target.jump_hosts, &jumps);
     let connected = connect(hop, through, &known_hosts, &asker, prompter).await;
-    let (connection, agreed, own, address) = match connected {
+    let (connection, agreed, own, address, password) = match connected {
         Ok(connected) => connected,
         Err(error) => return Err(blame_jump_hosts(&target.jump_hosts, &jumps, error).await),
     };
@@ -1954,7 +1990,7 @@ async fn connect_device(
     if guard.is_none() {
         guard = own;
     }
-    Ok((connection, jumps, algorithms, guard, address))
+    Ok((connection, jumps, algorithms, guard, address, password))
 }
 
 /// Why reaching the hop after `jumps` failed with `error`: a jump host's
@@ -2055,7 +2091,7 @@ async fn open_shell(
     prompter: &mut Prompter,
     remote_forwards: std::sync::Weak<forward::Forwards>,
 ) -> Result<Shell, OpenError> {
-    let (connection, jumps, algorithms, proxy_command, address) = connect_device(
+    let (connection, jumps, algorithms, proxy_command, address, _) = connect_device(
         target,
         known_hosts,
         asker,
@@ -2126,7 +2162,7 @@ async fn connect_jumps(
         let through = last_via(jump_hosts, &jumps);
         prompter.jump_host = Some(jump.name.clone());
         let connected = connect(hop, through, known_hosts, asker, prompter).await;
-        let (connection, agreed, own, _) = match connected {
+        let (connection, agreed, own, ..) = match connected {
             Ok(connected) => connected,
             Err(error) => {
                 let own = OpenError::JumpHost {
@@ -2553,14 +2589,14 @@ async fn connect_and_log_in(
         }
         login => (hop.username, login),
     };
-    authenticate(&mut connection, username, login, prompter, &ended)
+    let password = authenticate(&mut connection, username, login, prompter, &ended)
         .await
         .map_err(|error| match error {
             // A request that could not be sent or answered (#118).
             OpenError::Protocol(_) if connection.is_closed() => ended_during_login(&ended),
             error => error,
         })?;
-    Ok((connection, agreed, guard, address))
+    Ok((connection, agreed, guard, address, password))
 }
 
 /// Why a connection ended, once it has (told by its handler).
@@ -2789,11 +2825,12 @@ async fn close(connection: &Handle<Client>, jumps: &[Handle<Client>]) -> CloseRe
 }
 
 /// A connection to the device, through its jump hosts, that is logged in
-/// and has opened no channel: a file connection's.
+/// and has opened no channel: a file connection's, or one for forwards
+/// alone.
 pub(super) struct Connected {
     /// The device's connection first, then the jump hosts', the nearest
     /// first: the order they are closed in.
-    connections: Vec<Handle<Client>>,
+    connections: Vec<Arc<Handle<Client>>>,
     /// The jump hosts' names, in connect order.
     jump_names: Vec<String>,
     /// What each hop agreed on, jump hosts first.
@@ -2804,18 +2841,22 @@ pub(super) struct Connected {
     channels_ended: ChannelsEnded,
     /// The device's connect timeout: the wait for a channel.
     pub(super) connect_timeout: Duration,
+    /// What became of the password it logged in with on the device.
+    pub(super) own_password: OwnPassword,
     /// The proxy command that carries the first hop, if one does: ended
     /// with the connection (#127).
     _proxy_command: CommandGuard,
 }
 
 /// [`open_shell`] without the shell: [`connect_device`], watching why the
-/// device's connection ends.
+/// device's connection ends. The device may open channels for the remote
+/// forwards of `remote_forwards`, if given.
 pub(super) async fn open_connection(
     target: &SshTarget,
     known_hosts: KnownHosts,
     asker: HostKeyAsker,
     prompter: &mut Prompter,
+    remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
 ) -> Result<Connected, OpenError> {
     let (ended_tx, ended) = watch::channel(None);
     let channels_ended = ChannelsEnded::default();
@@ -2823,10 +2864,17 @@ pub(super) async fn open_connection(
         ended: ended_tx,
         channels_ended: channels_ended.clone(),
     };
-    let (connection, jumps, algorithms, proxy_command, _) =
-        connect_device(target, known_hosts, asker, prompter, Some(followed), None).await?;
-    let mut connections = vec![connection];
-    connections.extend(jumps.into_iter().rev());
+    let (connection, jumps, algorithms, proxy_command, _, own_password) = connect_device(
+        target,
+        known_hosts,
+        asker,
+        prompter,
+        Some(followed),
+        remote_forwards,
+    )
+    .await?;
+    let mut connections = vec![Arc::new(connection)];
+    connections.extend(jumps.into_iter().rev().map(Arc::new));
     Ok(Connected {
         connections,
         jump_names: target.jump_hosts.iter().map(|j| j.name.clone()).collect(),
@@ -2834,6 +2882,7 @@ pub(super) async fn open_connection(
         ended,
         channels_ended,
         connect_timeout: target.connect_timeout,
+        own_password,
         _proxy_command: proxy_command,
     })
 }
@@ -2938,6 +2987,14 @@ impl Connected {
                 stage: ConnectStage::Channel,
             }
             .to_string()),
+        }
+    }
+
+    /// The device's connection, for forwards to open channels on.
+    pub(super) fn device(&self) -> DeviceConnection {
+        DeviceConnection {
+            connection: self.connections[0].clone(),
+            timeout: self.connect_timeout,
         }
     }
 
