@@ -835,6 +835,12 @@ fn a_text_that_runs_a_guarded_command_only_when_repeated_is_guarded() {
         // configuration mode.
         "load\u{f}re",
         "load\u{1a}re",
+        // Keypad Enter, also in one interval, and cut in two by it.
+        "load\u{1b}OMre",
+        "\u{1b}OMreload\r",
+        "show clock\u{1b}OMreload\r",
+        "show clock\u{1b}OMreload\u{1b}OM",
+        "OMreload\r\u{1b}",
     ] {
         let checked = AntiIdleText::new(text).guarded_by(&guard);
         assert!(checked.guarded().is_some(), "{text:?}");
@@ -852,12 +858,75 @@ fn a_text_that_runs_a_guarded_command_only_when_repeated_is_guarded() {
         "\u{15}show clock\r",
         "load\r",
         "load\rre\r",
+        "\u{1b}OM",
+        "show clock\u{1b}OM",
     ] {
-        assert_eq!(
-            AntiIdleText::new(text).guarded_by(&guard).guarded(),
-            None,
-            "{text:?}"
-        );
+        let checked = AntiIdleText::new(text).guarded_by(&guard);
+        assert_eq!(checked.guarded(), None, "{text:?}");
+        assert!(!checked.brings_back_text(), "{text:?}");
+    }
+}
+
+/// What a key that brings back earlier text puts on the line cannot be read
+/// from the text: `re` run by one interval comes back with Ctrl-P in the
+/// next, `load` is typed after it, and Enter runs `reload`.
+#[test]
+fn a_text_with_a_key_that_brings_back_earlier_text_is_found() {
+    for text in [
+        "\u{10}load\rre\r",
+        "re\r\u{10}load\r",
+        "load\u{15}re\u{19}\r",
+        "re\r\u{10}\u{10}\u{e}load\r",
+        "\u{12}rel\r",
+        "re\u{17}\u{1f}load\r",
+        "re\r\u{1b}[Aload\r",
+        "re\r\u{1b}OAload\r",
+        "re\r\u{1b}[1;5Aload\r",
+        "\u{1b}[B",
+        "\u{1b}OB",
+        "re\r\u{1b}pload\r",
+        "show re\r\u{1b}.load\r",
+        // Whole only when typed again.
+        "[Aload\rre\r\u{1b}",
+    ] {
+        assert!(AntiIdleText::new(text).brings_back_text(), "{text:?}");
+    }
+    for text in [
+        " ",
+        "\0",
+        " \u{8}",
+        "\u{c}",
+        "\u{15}show clock\r",
+        "\u{1b}",
+        "\u{1b}[C\u{1b}[D",
+        "\u{1b}OC",
+        "[A",
+        "show interface Ap1\r",
+    ] {
+        assert!(!AntiIdleText::new(text).brings_back_text(), "{text:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_that_brings_back_earlier_text_is_never_typed_nor_asked_about() {
+    for text in ["\u{10}load\rre\r", "\u{1b}[A\r", "load\u{1b}OMre"] {
+        let device = RawDevice::sending(Vec::new()).await;
+        let send = AntiIdleText::new(text).guarded_by(&CommandGuard::everywhere());
+        let target = TelnetTarget {
+            anti_idle: Some(AntiIdle {
+                every: Duration::from_millis(200),
+                send: Some(send),
+            }),
+            ..device.telnet_target()
+        };
+        // Even approved.
+        let (manager, _) = approving(&[text]);
+        let (_id, mut events) = manager.open(SessionTarget::Raw(target), SIZE);
+        assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+        // With no question, which would come here.
+        assert_eq!(next_state(&mut events).await, SessionState::Connected);
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(device.received(), b"", "{text:?}");
     }
 }
 

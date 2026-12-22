@@ -81,7 +81,12 @@
 //! it guards Linux shells too, so a device may accept a shorter form on a
 //! host with no platform. A line edited with keys that move
 //! the cursor and then text typed in the middle (a line with control
-//! characters is otherwise read as the device may run it, #375).
+//! characters is otherwise read as the device may run it, #375). Text
+//! brought back by a key or by a shell's history: `^P` or an arrow brings
+//! back a line, `^Y` what `^U` cut, `!!` the last command, and what is
+//! typed after it completes the command (an anti-idle text with such a key
+//! is never sent, `AntiIdleText::brings_back_text`; `!!` is not looked
+//! for, #462).
 //! Keys that a pager takes anywhere else: when the help a `?` shows is
 //! longer than the screen, the device stops at `--More--` and the next keys
 //! (an Enter among them) answer it instead of going into the line, so
@@ -492,14 +497,33 @@ impl CommandGuard {
 /// not read again for each. Past it a tab is taken out, which only asks.
 const LEFT_ALONE_WITHIN: usize = 1000;
 
+/// How many times [`without_tabs`] looks for such a command in one line.
+/// Past them a tab is taken out too.
+const LEFT_ALONE_LOOKS: usize = 64;
+
 /// `line` with its tabs taken out, but for those after a command that is
 /// left alone, which are blanks: `reload cancel`, a tab and a comment is
 /// still `reload cancel`.
 fn without_tabs(line: &str) -> String {
     let mut joined = String::with_capacity(line.len());
+    let mut looks = 0;
+    // Whether what is joined ends in such a command; `None` until looked.
+    // Tabs in a row and blanks do not change it, so they need no new look.
+    let mut left_alone = Some(false);
     for (index, piece) in line.split('\t').enumerate() {
-        if index > 0 && joined.len() <= LEFT_ALONE_WITHIN && ends_left_alone(&joined) {
-            joined.push(' ');
+        if index > 0 {
+            let blank = *left_alone.get_or_insert_with(|| {
+                looks += 1;
+                looks <= LEFT_ALONE_LOOKS
+                    && joined.len() <= LEFT_ALONE_WITHIN
+                    && ends_left_alone(&joined)
+            });
+            if blank && !joined.ends_with(' ') {
+                joined.push(' ');
+            }
+        }
+        if !piece.trim().is_empty() {
+            left_alone = None;
         }
         joined.push_str(piece);
     }
@@ -662,8 +686,14 @@ fn parts(line: &str) -> Vec<(&str, bool)> {
     parts
 }
 
+/// [`Word::takes`] for a word of the app's own lists (well written, in
+/// lower case), with nothing allocated: it is asked for every word that
+/// runs another command, however long a line of them is.
 fn takes(word: &str, given: &str) -> bool {
-    Word::parse(word).is_ok_and(|word| word.takes(given))
+    let (least, rest) = word.split_once('[').unwrap_or((word, ""));
+    given
+        .strip_prefix(least)
+        .is_some_and(|more| rest.trim_end_matches(']').starts_with(more))
 }
 
 /// The words of the command `part` (lower case) runs: see the module for

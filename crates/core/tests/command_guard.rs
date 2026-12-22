@@ -1591,3 +1591,24 @@ fn a_paste_and_a_group_paste_ask_about_a_command_with_a_tab_in_it() {
     assert_eq!(group.plan.members[0].guarded.len(), 1);
     assert!(group.plan.members[1].guarded.is_empty());
 }
+
+// A pasted line can hold any number of tabs, and the plan is made while the
+// window waits: a run of tabs, or a tab in every word after a long row of
+// words that run another command, costs no more than the line's length.
+#[test]
+fn many_tabs_in_a_line_do_not_hold_the_window() {
+    let guard = CommandGuard::everywhere();
+    let wrappers = "env ".repeat(248);
+    let started = std::time::Instant::now();
+    let run_of_tabs = format!("{wrappers}re{}load", "\t".repeat(100_000));
+    assert!(asked_about(&guard, &run_of_tabs).is_some());
+    let no_wrappers = format!("re{}load", "\t".repeat(1_000_000));
+    assert!(asked_about(&guard, &no_wrappers).is_some());
+    // The same after a command that is left alone.
+    let left_alone = format!("reload cancel{}! done", "\t".repeat(100_000));
+    assert_eq!(asked_about(&guard, &left_alone), None);
+    let many_lines = format!("{}re\tload\n", "env \t".repeat(198)).repeat(200);
+    assert_eq!(guard.check(many_lines.lines()).len(), 200);
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+}

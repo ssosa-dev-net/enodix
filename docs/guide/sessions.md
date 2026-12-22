@@ -650,10 +650,13 @@ A host's anti-idle text (`anti_idle_send`) that runs one of these commands
 is never typed, and never asked about: the session sends only a keepalive
 the device does not show. The text is typed again at every interval, so it
 is read as it joins up: `"load\rre"` leaves `re` on the line, and the next
-time completes `reload`. Never typed either is a text with a character the
-host's `encoding` cannot hold: it would reach the device as `?`, the help
-key. Any other anti-idle text is typed only once you approve it on this
-computer (see [Inventory](inventory.md)).
+time completes `reload`. Never typed either is a text with a key that
+brings back earlier text, as what it runs cannot be read from it: the up
+and down arrows, `^P`, `^N` and `^R` (the history), `^Y` and `^_` (what was
+cut or undone), and a shell's Escape with `p`, `n`, `<`, `.` or `_`. Nor is
+a text with a character the host's `encoding` cannot hold: it would reach
+the device as `?`, the help key. Any other anti-idle text is typed only once
+you approve it on this computer (see [Inventory](inventory.md)).
 
 Short forms count down to the shortest the app knows. On every host:
 `rel`, `wr e`, `era start`, `req sys reb`, `form`. Each platform's own
@@ -700,6 +703,11 @@ tabs, unless the first cells of a row join up into one of these commands
 - a command split over two pastes, or over two lines;
 - a line edited with keys that move the cursor (`^A`, an Escape and a
   letter) and then text typed in the middle;
+- text brought back by a key or by a shell's history: after a line `re`,
+  `^P` or the up arrow and then `load` runs `reload`, and so does `!!load`
+  in bash. A paste with such a key asks because of its control characters,
+  but the card does not name the command. The text of a key you mapped does
+  not ask for them outside production;
 - any other key taken by a `--More--`, where the device stops when the help
   of a `?` is longer than the screen: `write ?qerase` can run `write erase`,
   and `qreload` on the line after a `?` can run `reload`;
