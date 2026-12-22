@@ -3,8 +3,8 @@
 `enodix-cli.exe` is a command-line companion to the app, for scripts and
 automation. It has no window and does not need the app running. It prints
 your inventory as JSON, hands out stored logins, opens tunnels through
-jump hosts, runs saved jobs and config backups, and lets a script job
-drive the sessions you grant it. It is installed beside `enodix.exe` (and is in the portable
+jump hosts, runs saved jobs and config backups, checks the session logs, and
+lets a script job drive the sessions you grant it. It is installed beside `enodix.exe` (and is in the portable
 zip); on Linux the packages put `enodix-cli` on the `PATH`.
 
 ## Export the inventory
@@ -619,6 +619,49 @@ what waits, read it, and confirm it, by hand or with the digest you read:
 enodix-cli logins list ~/inventory
 enodix-cli logins accept ~/inventory     # asks
 ```
+
+## Check the session logs
+
+`enodix-cli logs check` compares a folder of session logs with the record of
+hashes the app keeps beside them
+([Sessions](sessions.md#checking-that-the-logs-were-not-changed) says what
+that proves and what it does not):
+
+```sh
+enodix-cli logs check                       # the folder the app logs to
+enodix-cli logs check /mnt/archive/logs     # another one, or a copy
+enodix-cli logs check --expect 3f9c...e1    # with a hash kept elsewhere
+```
+
+Without a folder it takes the one in Preferences, or the app's own; a folder a
+workspace suggests has to be named. It only reads, and needs no running app.
+It prints a line for each log that is `missing`, `changed`, `added` or
+`unreadable` and for each place where the `record` does not hold together, the
+logs that were never finished, how many are from before the record began, and
+the hash of the record's last entry.
+`--expect` takes such a hash (64 hexadecimal digits) from an earlier check: it
+must still be in the record. With it, a line names each log that was there by
+that entry and that later entries say was `deleted` (with the date and its
+hash; those deleted before that entry are listed too, without the words "after
+the entry with the hash given"), `moved` with its host or `finished`: look at them, as anyone who can
+write the folder can add such an entry. The logs started since are counted.
+That the hash is still there says nothing by itself; the last line says what
+follows from it and the rest together.
+
+`--json` prints one object instead: `format` (1), `passed`, `folder`, `days`
+and `entries` (of the record), `unchanged` (a count), `findings` (each with
+`kind`, `file` and `detail`), `unfinished` and `earlier` (file names),
+`deleted` (each log deleted by age, as the record says: `file`, `at` and
+`sha256`, null if the log was never finished), `last` (`file`, `at`,
+`hash`), `keptFound` (whether the `--expect` hash was
+found; null without one) and `sinceKept` (what the entries after it say of
+the logs: `moved`, each with `from`, `file` and `at`, and `deleted`,
+`finished` and `started`, which are file names; null if there is none).
+
+It ends with status 0 when everything is as recorded, 1 when something is not
+or the folder has no record, and 2 for a command line it does not understand.
+Unfinished logs and files from before the record began do not change the
+status.
 
 ## Remove every saved login
 

@@ -1,0 +1,948 @@
+//! The record of the session logs (#154): what was written, as a chain of
+//! hashes, one file per day in [`RECORD_FOLDER`] below the log folder.
+//!
+//! Each line of a day's file (`2026-12-22.jsonl`) is one JSON object: the
+//! logs there were before the record (from before this version), a log
+//! was started, a log was finished (its size and the SHA-256 of what was
+//! written to it), logs moved with their host, the keep-for-days setting
+//! deleted one. Each line holds the SHA-256 of the line before it, and the
+//! first line of a day that of the last line of the day before, so a line
+//! that was changed, removed or put in shows ([`super::check`]).
+//!
+//! **What it proves, and what it does not.** The chain is not signed: there
+//! is no secret in it, and whoever can write the log folder can change a log
+//! and write a whole new chain that fits. It finds accidents, and changes
+//! by someone who did not rewrite the chain. It proves that nothing recorded
+//! up to a line was changed only to someone who kept that line's hash where
+//! the one who changed it could not reach.
+//!
+//! **Never in the session's way.** A log's thread only queues what to
+//! record. One thread per log folder writes it, several entries at a time,
+//! and ends when nothing waits. When the folder cannot be written, the
+//! entries wait (at most [`WAITING_LIMIT`]; what does not fit is counted and
+//! the count recorded), it is tried again with growing pauses, and the day's
+//! activity says so once.
+//!
+//! **Several sessions and several copies of the app** (or computers, on a
+//! share) write to the same files: each append is under the system's lock on
+//! [`LOCK_FILE`], and goes on from the last line as the file has it then. A
+//! line a crash cut short has no line end: the next append removes it, and
+//! records that it did. An append goes to the newest day's file even if this
+//! computer's clock says an earlier day, so a finished day never changes.
+//!
+//! **What a line says of a log** is said by whoever did it, as it was done:
+//! the name as the disk had it then ([`on_disk`]) and the time. Neither is
+//! looked up when the line is written, as that can be much later. A log has
+//! an id, which its started and its finished line hold: another copy of the
+//! app may have moved it meanwhile. How the lines are read is in
+//! [`super::ledger`].
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::ledger::fold;
+use crate::activity::ActivityLog;
+
+/// The folder below the log folder that holds the record.
+pub const RECORD_FOLDER: &str = "integrity";
+
+/// The file every writer of the record locks.
+pub const LOCK_FILE: &str = ".lock";
+
+/// The longest line of a record that is read; the app writes none near it.
+const LONGEST_LINE: u64 = 1 << 20;
+
+/// How many entries of one log folder may wait to be written.
+const WAITING_LIMIT: usize = 20_000;
+
+/// How many entries are written at once.
+const BATCH: usize = 512;
+
+/// How many logs one line names that were there before the record began.
+const EARLIER_A_LINE: usize = 100;
+
+/// How often it is looked, as a record begins, until the logs stand still.
+const LOOKS: usize = 10;
+
+/// How long one try to write waits for another writer's lock.
+const LOCK_LIMIT: Duration = Duration::from_secs(10);
+
+/// The longest pause between two tries to write.
+const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+
+/// What one line of the record says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum Entry {
+    /// The first line of a day's file; `after` is the file before it, whose
+    /// last line's hash this line holds.
+    Begin { after: Option<String> },
+    /// Logs that were there already when the record began: only right after
+    /// the [`Entry::Begin`] that follows no other day. What they held is not
+    /// known. Both lines hold when it was looked what is there, which can be
+    /// after what the lines that follow say ([`look`]).
+    Earlier { files: Vec<String> },
+    /// A log was started; `id` is its own.
+    Started {
+        file: String,
+        #[serde(default)]
+        id: String,
+    },
+    /// The log `id` was finished: its size, and the SHA-256 of what the app
+    /// wrote to it. `file` is what who wrote it called it, which another copy
+    /// of the app may have changed. `read_back`: a write or the closing had
+    /// failed, so the hash is of the file as it was found right after.
+    Finished {
+        file: String,
+        #[serde(default)]
+        id: String,
+        size: u64,
+        sha256: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        read_back: bool,
+    },
+    /// The file or folder `from` is `file` now (its host moved).
+    Moved { from: String, file: String },
+    /// The app deleted a log, for `why`.
+    Deleted { file: String, why: String },
+    /// The `bytes` of a line a crash cut short were removed from the end of
+    /// `record`.
+    Repaired { record: String, bytes: u64 },
+    /// So many entries did not fit in the queue while the folder could not
+    /// be written.
+    Lost { entries: usize },
+}
+
+/// A line of the record: the entry, when, and the hash of the line before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Line {
+    pub(crate) prev: Option<String>,
+    pub(crate) at: String,
+    #[serde(flatten)]
+    pub(crate) entry: Entry,
+}
+
+/// What a log's thread hands in.
+#[derive(Debug, Clone)]
+pub(super) enum Event {
+    Entry(Entry),
+    /// A log that ended after a failed write: hashed as it is on the disk,
+    /// on the record's own thread.
+    ReadBack {
+        file: String,
+        id: String,
+    },
+}
+
+/// SHA-256 in hex.
+pub(super) fn hex(digest: impl AsRef<[u8]>) -> String {
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// `path` as the record names it: below `root`, its parts joined with `/`.
+/// `None` for one that is not below `root`.
+pub(super) fn record_name(root: &Path, path: &Path) -> Option<String> {
+    let parts: Option<Vec<String>> = path
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|part| match part {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    parts
+        .filter(|parts| !parts.is_empty())
+        .map(|parts| parts.join("/"))
+}
+
+/// A whole line of a record, without its line end.
+pub(super) enum RecordLine {
+    Line(Vec<u8>),
+    /// One far longer than any the app writes, so someone put it there: not
+    /// held in memory.
+    TooLong {
+        hash: String,
+    },
+}
+
+/// The next whole line of a record; `None` at the end, or at a line that has
+/// no end yet.
+pub(super) fn next_line(record: &mut impl BufRead) -> io::Result<Option<RecordLine>> {
+    let mut line = Vec::new();
+    record
+        .by_ref()
+        .take(LONGEST_LINE)
+        .read_until(b'\n', &mut line)?;
+    if line.pop_if(|byte| *byte == b'\n').is_some() {
+        return Ok(Some(RecordLine::Line(line)));
+    }
+    if (line.len() as u64) < LONGEST_LINE {
+        return Ok(None);
+    }
+    let mut hash = Sha256::new_with_prefix(&line);
+    loop {
+        let bytes = record.fill_buf()?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let end = bytes.iter().position(|byte| *byte == b'\n');
+        let rest = end.unwrap_or(bytes.len());
+        hash.update(&bytes[..rest]);
+        record.consume(rest + usize::from(end.is_some()));
+        if end.is_some() {
+            let hash = hex(hash.finalize());
+            return Ok(Some(RecordLine::TooLong { hash }));
+        }
+    }
+}
+
+/// The whole lines of the record's file `name` in `folder`. Those written
+/// meanwhile are not there: the app may be removing a line that a crash cut
+/// short right now, and the start of that and the end of the next, read one
+/// after the other, would be a line that never was.
+pub(super) fn whole_lines(folder: &Path, name: &str) -> io::Result<BufReader<io::Take<File>>> {
+    let mut file = open_no_link(&folder.join(name), Access::Read)?;
+    let mut end = file.metadata()?.len();
+    let mut bytes = Vec::new();
+    while end > 0 {
+        let start = end.saturating_sub(64 << 10);
+        file.seek(SeekFrom::Start(start))?;
+        bytes.clear();
+        (&mut file).take(end - start).read_to_end(&mut bytes)?;
+        if let Some(last) = bytes.iter().rposition(|byte| *byte == b'\n') {
+            end = start + last as u64 + 1;
+            break;
+        }
+        end = start;
+    }
+    file.rewind()?;
+    Ok(BufReader::new(file.take(end)))
+}
+
+/// `folder`, below `root`, with its parts spelled as the disk has them: where
+/// the system ignores the case of letters, a folder keeps the spelling it was
+/// made with, however its host is typed later. One that is not there, or that
+/// a link leads to, stays as it is.
+pub(super) fn on_disk(root: &Path, folder: &Path) -> PathBuf {
+    let spelled = || {
+        let below = folder.strip_prefix(root).ok()?;
+        let there = fs::canonicalize(folder).ok()?;
+        let there = there.strip_prefix(fs::canonicalize(root).ok()?).ok()?;
+        let same = fold(&there.to_string_lossy()) == fold(&below.to_string_lossy());
+        same.then(|| root.join(there))
+    };
+    spelled().unwrap_or_else(|| folder.to_path_buf())
+}
+
+/// Whether the system ignores the case of letters in the names below the log
+/// folder `root`: the record's folder, the only one of its name, is found by
+/// another spelling too.
+pub(super) fn ignores_case(root: &Path) -> bool {
+    let is_there = |name: &str| fs::symlink_metadata(root.join(name)).is_ok();
+    let named = fs::read_dir(root).into_iter().flatten().flatten();
+    let named = named.filter(|entry| fold(&entry.file_name().to_string_lossy()) == RECORD_FOLDER);
+    is_there(RECORD_FOLDER) && is_there(&RECORD_FOLDER.to_uppercase()) && named.count() == 1
+}
+
+/// The size and SHA-256 of the file at `path`.
+pub(super) fn hash_file(path: &Path) -> io::Result<(u64, String)> {
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let size = io::copy(&mut file, &mut HashWriter(&mut hash))?;
+    Ok((size, hex(hash.finalize())))
+}
+
+struct HashWriter<'a>(&'a mut Sha256);
+
+impl Write for HashWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The recorders of this process, one per log folder.
+static RECORDERS: Mutex<BTreeMap<PathBuf, Arc<Recorder>>> = Mutex::new(BTreeMap::new());
+
+/// What waits to be recorded for one log folder.
+struct Recorder {
+    root: PathBuf,
+    waiting: Mutex<Waiting>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Waiting {
+    events: VecDeque<(chrono::DateTime<chrono::Local>, Event)>,
+    /// Entries that did not fit.
+    lost: usize,
+    /// The thread is there; it ends when nothing waits.
+    running: bool,
+    /// The day's activity was told that the record cannot be written.
+    told: bool,
+    activity: Option<ActivityLog>,
+}
+
+/// Queues `events`, each with when it happened, for the record of the log
+/// folder `root`; never waits for the disk. `activity` is told, once, if they
+/// cannot be written.
+pub(super) fn record(
+    root: &Path,
+    events: Vec<(chrono::DateTime<chrono::Local>, Event)>,
+    activity: Option<&ActivityLog>,
+) {
+    if events.is_empty() {
+        return;
+    }
+    let recorder = recorder(root);
+    let mut waiting = recorder.lock();
+    if let Some(activity) = activity {
+        waiting.activity = Some(activity.clone());
+    }
+    let mut lost = false;
+    for (at, event) in events {
+        if waiting.events.len() >= WAITING_LIMIT {
+            waiting.lost += 1;
+            lost = true;
+        } else {
+            waiting.events.push_back((at, event));
+        }
+    }
+    if lost {
+        // Told here too: the thread may be in a write that never returns.
+        tell(
+            root,
+            &mut waiting,
+            "too many entries wait for the log folder to answer",
+        );
+    }
+    if !waiting.running {
+        waiting.running = true;
+        let theirs = recorder.clone();
+        let started = thread::Builder::new()
+            .name("log record".into())
+            .spawn(move || theirs.run());
+        if let Err(error) = started {
+            waiting.running = false;
+            tell(root, &mut waiting, &error.to_string());
+        }
+    }
+}
+
+/// Waits at most `limit` until everything handed in for the log folder
+/// `root` is in its record; whether it is.
+pub fn wait_until_recorded(root: &Path, limit: Duration) -> bool {
+    recorder(root).wait(Instant::now() + limit)
+}
+
+/// [`wait_until_recorded`] for every log folder of this process.
+pub(super) fn wait_until_all_recorded(deadline: Instant) -> bool {
+    let all: Vec<_> = RECORDERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .cloned()
+        .collect();
+    let mut done = true;
+    for recorder in all {
+        done &= recorder.wait(deadline);
+    }
+    done
+}
+
+fn recorder(root: &Path) -> Arc<Recorder> {
+    RECORDERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(root.to_path_buf())
+        .or_insert_with(|| {
+            Arc::new(Recorder {
+                root: root.to_path_buf(),
+                waiting: Mutex::default(),
+                changed: Condvar::new(),
+            })
+        })
+        .clone()
+}
+
+/// Lists in the day's activity that the record cannot be written, once
+/// until it can again.
+fn tell(root: &Path, waiting: &mut Waiting, reason: &str) {
+    if std::mem::replace(&mut waiting.told, true) {
+        return;
+    }
+    let Some(activity) = waiting.activity.clone() else {
+        return;
+    };
+    let (folder, reason) = (root.join(RECORD_FOLDER), reason.to_owned());
+    // The list may be on a slow disk too.
+    thread::spawn(move || {
+        if let Err(error) = activity.logs_not_recorded(&folder, &reason) {
+            eprintln!("the day's activity could not be written: {error}");
+        }
+    });
+}
+
+impl Recorder {
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait(&self, deadline: Instant) -> bool {
+        let mut waiting = self.lock();
+        while !waiting.events.is_empty() || waiting.lost > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            waiting = self
+                .changed
+                .wait_timeout(waiting, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+
+    fn run(&self) {
+        let mut pause = Duration::from_secs(1);
+        let mut unsure = None;
+        loop {
+            let (events, lost) = {
+                let mut waiting = self.lock();
+                if waiting.events.is_empty() && waiting.lost == 0 {
+                    waiting.running = false;
+                    return;
+                }
+                let events: Vec<_> = waiting.events.iter().take(BATCH).cloned().collect();
+                (events, waiting.lost)
+            };
+            let mut done = Done::default();
+            let appended = self.append(&events, lost, &mut unsure, &mut done);
+            {
+                // What is in the record is never written again, whatever
+                // happened after it.
+                let mut waiting = self.lock();
+                waiting.events.drain(..done.events);
+                waiting.lost -= done.lost;
+            }
+            match appended {
+                Ok(()) => {
+                    let mut waiting = self.lock();
+                    waiting.told = false;
+                    drop(waiting);
+                    self.changed.notify_all();
+                    pause = Duration::from_secs(1);
+                }
+                Err(error) => {
+                    tell(&self.root, &mut self.lock(), &error.to_string());
+                    thread::sleep(pause);
+                    pause = (pause * 2).min(LONGEST_PAUSE);
+                }
+            }
+        }
+    }
+
+    /// Writes `events` (and that `lost` others did not fit) at the end of
+    /// the record, under its lock. `done` gets how many of them are there
+    /// now, on an error too. `unsure` holds, from one try to the next, the
+    /// lines of a write that failed and may be there all the same.
+    fn append(
+        &self,
+        events: &[(chrono::DateTime<chrono::Local>, Event)],
+        lost: usize,
+        unsure: &mut Option<Unsure>,
+        done: &mut Done,
+    ) -> io::Result<()> {
+        let mut entries: Vec<(chrono::DateTime<chrono::Local>, Entry, Done)> = Vec::new();
+        // Before the lock: hashing a file takes a while.
+        for (n, (at, event)) in events.iter().enumerate() {
+            let when_in = Done {
+                events: n + 1,
+                lost: 0,
+            };
+            match event {
+                Event::Entry(entry) => entries.push((*at, entry.clone(), when_in)),
+                // One that cannot be read stays "started": it cannot be
+                // vouched for.
+                Event::ReadBack { file, id } => {
+                    if let Ok((size, sha256)) = hash_file(&self.root.join(file)) {
+                        entries.push((
+                            *at,
+                            Entry::Finished {
+                                file: file.clone(),
+                                id: id.clone(),
+                                size,
+                                sha256,
+                                read_back: true,
+                            },
+                            when_in,
+                        ));
+                    }
+                }
+            }
+        }
+        let all = Done {
+            events: events.len(),
+            lost,
+        };
+        if lost > 0 {
+            entries.push((chrono::Local::now(), Entry::Lost { entries: lost }, all));
+        }
+        let folder = self.root.join(RECORD_FOLDER);
+        crate::private::make_folders(&folder)?;
+        let _lock = lock(&folder)?;
+        if let Some(tried) = unsure {
+            let there = tried.there(&folder)?;
+            let last = there.checked_sub(1).map(|last| tried.lines[last].done);
+            *unsure = None;
+            if let Some(last) = last {
+                // The rest with the next batch.
+                *done = last;
+                return Ok(());
+            }
+        }
+        let started: BTreeSet<String> = entries
+            .iter()
+            .filter_map(|(_, entry, _)| match entry {
+                Entry::Started { file, .. } => Some(file.clone()),
+                _ => None,
+            })
+            .collect();
+        let earlier = || {
+            let (at, mut there) = look(&self.root);
+            // The logs that begin the record are no older ones. But if there
+            // are others, one may have the name of one of these by now: they
+            // are named too, last, and the lines that follow say which is
+            // which.
+            there.sort_by_key(|name| started.contains(name));
+            if there.first().is_some_and(|name| started.contains(name)) {
+                there.clear();
+            }
+            (at, there)
+        };
+        let mut record = OpenRecord::newest(&folder, &earlier)?;
+        for (at, entry, when_in) in entries {
+            let day = at.format("%Y-%m-%d").to_string();
+            let start_new = match &record {
+                None => true,
+                Some(open) => open.day() < day.as_str(),
+            };
+            if start_new {
+                let before = match record.take() {
+                    Some(mut open) => {
+                        open.write(done, unsure)?;
+                        Some((open.name.clone(), open.last.clone()))
+                    }
+                    None => None,
+                };
+                record = Some(OpenRecord::begin(&folder, &day, at, before, &earlier)?);
+            }
+            let open = record.as_mut().expect("a file is open");
+            open.push(at, entry, when_in);
+        }
+        if let Some(mut open) = record {
+            open.write(done, unsure)?;
+        }
+        *done = all;
+        Ok(())
+    }
+}
+
+/// How much of a batch is in the record: its first `events`, and that so
+/// many entries were `lost`.
+#[derive(Debug, Clone, Copy, Default)]
+struct Done {
+    events: usize,
+    lost: usize,
+}
+
+/// A line added to the record, and how much of the batch is done with it.
+struct Added {
+    text: String,
+    done: Done,
+}
+
+/// Lines whose writing failed. They may be in the record: a share that goes
+/// away can take them, and then neither confirm them nor take them back.
+struct Unsure {
+    /// The record's file.
+    record: String,
+    /// Where in it they were to go.
+    at: u64,
+    lines: Vec<Added>,
+}
+
+impl Unsure {
+    /// How many of the lines, from the first on, are in the record in
+    /// `folder`.
+    fn there(&self, folder: &Path) -> io::Result<usize> {
+        let mut file = match open_no_link(&folder.join(&self.record), Access::Read) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        file.seek(SeekFrom::Start(self.at))?;
+        let mut file = BufReader::new(file);
+        let mut there = 0;
+        for line in &self.lines {
+            let mut bytes = vec![0; line.text.len() + 1];
+            match file.read_exact(&mut bytes) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(error) => return Err(error),
+            }
+            if bytes.strip_suffix(b"\n") != Some(line.text.as_bytes()) {
+                break;
+            }
+            there += 1;
+        }
+        Ok(there)
+    }
+}
+
+/// The lock on the record, held while it lives.
+struct RecordLock(File);
+
+impl Drop for RecordLock {
+    fn drop(&mut self) {
+        // Closing the file lets go too; Windows may take a moment for that.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(folder: &Path) -> io::Result<RecordLock> {
+    let file = open_no_link(&folder.join(LOCK_FILE), Access::Create)?;
+    let deadline = Instant::now() + LOCK_LIMIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(RecordLock(file)),
+            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "another copy of the app holds the lock of the record",
+                ))
+            }
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// What a file is opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    /// Read and write.
+    Write,
+    /// Read and write, made if it is not there.
+    Create,
+}
+
+/// Opens `path`, never through a link: the log folder may be one others can
+/// write, and a link planted there must not have the app write into
+/// another file of the user's.
+fn open_no_link(path: &Path, access: Access) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(access != Access::Read)
+        .create(access == Access::Create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = crate::private::new_file(&mut options).open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a plain file",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// The day a file of the record is for, from its name; `None` for any other
+/// file.
+pub(super) fn day_of_record(name: &str) -> Option<&str> {
+    let day = name.strip_suffix(".jsonl")?;
+    (day.len() == 10 && chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok()).then_some(day)
+}
+
+/// The record's files in `folder`, oldest first.
+pub(super) fn record_files(folder: &Path) -> io::Result<Vec<String>> {
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        if let Ok(name) = entry?.file_name().into_string() {
+            if day_of_record(&name).is_some() {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The logs below `root`, and when they were there by those names. The app
+/// may be moving some right now: nothing did while this looked, unless they
+/// never stand still.
+fn look(root: &Path) -> (chrono::DateTime<chrono::Local>, Vec<String>) {
+    // The record's times are in milliseconds: none that happens before or
+    // after has the one between.
+    let moment = || thread::sleep(Duration::from_millis(2));
+    let mut before = super::check::names(root);
+    let mut tries = 0;
+    loop {
+        moment();
+        let at = chrono::Local::now();
+        moment();
+        let there = super::check::names(root);
+        tries += 1;
+        if there == before || tries == LOOKS {
+            return (at, there);
+        }
+        before = there;
+    }
+}
+
+/// What [`look`] gives.
+type Earlier<'a> = &'a dyn Fn() -> (chrono::DateTime<chrono::Local>, Vec<String>);
+
+/// A day's file, open to be added to.
+struct OpenRecord {
+    name: String,
+    file: File,
+    /// Where its whole lines end, on the disk.
+    end: u64,
+    /// The hash of its last line, those in `lines` included.
+    last: Option<String>,
+    /// The lines to write.
+    lines: Vec<Added>,
+}
+
+impl OpenRecord {
+    fn day(&self) -> &str {
+        day_of_record(&self.name).unwrap_or_default()
+    }
+
+    /// The newest file of the record in `folder`, what a crash left at its
+    /// end removed; `None` if there is none.
+    fn newest(folder: &Path, earlier: Earlier) -> io::Result<Option<Self>> {
+        let mut names = record_files(folder)?;
+        let Some(name) = names.pop() else {
+            return Ok(None);
+        };
+        let now = chrono::Local::now();
+        let mut open = Self::open(folder, &name, Access::Write)?;
+        let mut cut = open.cut()?;
+        if open.last.is_none() {
+            // Not even its first line is whole: begun again, after the file
+            // before it.
+            let before = match names.pop() {
+                Some(name) => {
+                    let mut before = Self::open(folder, &name, Access::Write)?;
+                    cut = before.cut()?.or(cut);
+                    Some((name, before.last))
+                }
+                None => None,
+            };
+            open.push_begin(now, before, earlier);
+        } else if names.is_empty() {
+            open.push_rest_of_beginning(folder, earlier)?;
+        }
+        if let Some((record, bytes)) = cut {
+            open.push(now, Entry::Repaired { record, bytes }, Done::default());
+        }
+        Ok(Some(open))
+    }
+
+    /// A new file for `day`, after the file and last line in `before`.
+    fn begin(
+        folder: &Path,
+        day: &str,
+        at: chrono::DateTime<chrono::Local>,
+        before: Option<(String, Option<String>)>,
+        earlier: Earlier,
+    ) -> io::Result<Self> {
+        let mut open = Self::open(folder, &format!("{day}.jsonl"), Access::Create)?;
+        open.push_begin(at, before, earlier);
+        Ok(open)
+    }
+
+    /// The first line of the file, and, if there is no day `before`, the
+    /// logs that are there already.
+    fn push_begin(
+        &mut self,
+        at: chrono::DateTime<chrono::Local>,
+        before: Option<(String, Option<String>)>,
+        earlier: Earlier,
+    ) {
+        // Not of the batch: what was done before it is known by then.
+        if let Some((name, last)) = before {
+            self.last = last;
+            self.push(at, Entry::Begin { after: Some(name) }, Done::default());
+            return;
+        }
+        self.last = None;
+        let (at, there) = earlier();
+        self.push(at, Entry::Begin { after: None }, Done::default());
+        self.push_earlier(at, &there);
+    }
+
+    fn push_earlier(&mut self, at: chrono::DateTime<chrono::Local>, files: &[String]) {
+        for files in files.chunks(EARLIER_A_LINE) {
+            let files = files.to_vec();
+            self.push(at, Entry::Earlier { files }, Done::default());
+        }
+    }
+
+    /// Goes on with the first lines of a record's first file, if a crash left
+    /// only (some of) those: the logs that are there and not named yet.
+    fn push_rest_of_beginning(&mut self, folder: &Path, earlier: Earlier) -> io::Result<()> {
+        let mut lines = whole_lines(folder, &self.name)?;
+        let mut named = BTreeSet::new();
+        while let Some(line) = next_line(&mut lines)? {
+            let entry = match line {
+                RecordLine::Line(line) => serde_json::from_slice::<Line>(&line).ok(),
+                RecordLine::TooLong { .. } => None,
+            };
+            match entry.map(|line| line.entry) {
+                Some(Entry::Begin { .. }) => {}
+                Some(Entry::Earlier { files }) => named.extend(files),
+                _ => return Ok(()),
+            }
+        }
+        let (at, mut files) = earlier();
+        files.retain(|file| !named.contains(file));
+        self.push_earlier(at, &files);
+        Ok(())
+    }
+
+    /// Opens the file and reads it through, for its last line's hash. The
+    /// lines are hashed as they are, never read for their meaning: a line
+    /// someone spoiled stays, for the check to find.
+    fn open(folder: &Path, name: &str, access: Access) -> io::Result<Self> {
+        let file = open_no_link(&folder.join(name), access)?;
+        let mut reader = BufReader::new(&file);
+        let (mut end, mut at) = (0u64, 0u64);
+        let mut last = None;
+        let mut hash = Sha256::new();
+        loop {
+            let bytes = reader.fill_buf()?;
+            if bytes.is_empty() {
+                break;
+            }
+            let (used, ended) = match bytes.iter().position(|byte| *byte == b'\n') {
+                Some(line_end) => {
+                    hash.update(&bytes[..line_end]);
+                    (line_end + 1, true)
+                }
+                None => {
+                    hash.update(bytes);
+                    (bytes.len(), false)
+                }
+            };
+            reader.consume(used);
+            at += used as u64;
+            if ended {
+                last = Some(hex(std::mem::take(&mut hash).finalize()));
+                end = at;
+            }
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            file,
+            end,
+            last,
+            lines: Vec::new(),
+        })
+    }
+
+    /// Removes the line at the end that has no line end; its file and size.
+    fn cut(&mut self) -> io::Result<Option<(String, u64)>> {
+        let size = self.file.metadata()?.len();
+        if size <= self.end {
+            return Ok(None);
+        }
+        self.file.set_len(self.end)?;
+        Ok(Some((self.name.clone(), size - self.end)))
+    }
+
+    fn push(&mut self, at: chrono::DateTime<chrono::Local>, entry: Entry, done: Done) {
+        let line = Line {
+            prev: self.last.take(),
+            at: at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            entry,
+        };
+        let text = serde_json::to_string(&line).expect("a line is plain data");
+        self.last = Some(hex(Sha256::digest(text.as_bytes())));
+        self.lines.push(Added { text, done });
+    }
+
+    /// Writes the lines added since, all or (if the disk allows) none:
+    /// `done` with them, or they are `unsure`.
+    fn write(&mut self, done: &mut Done, unsure: &mut Option<Unsure>) -> io::Result<()> {
+        let mut lines = std::mem::take(&mut self.lines);
+        let Some(last) = lines.last() else {
+            return Ok(());
+        };
+        let last = last.done;
+        let text: String = lines
+            .iter()
+            .flat_map(|line| [line.text.as_str(), "\n"])
+            .collect();
+        self.file.seek(SeekFrom::Start(self.end))?;
+        let written = self
+            .file
+            .write_all(text.as_bytes())
+            .and_then(|()| self.file.sync_data());
+        if let Err(error) = written {
+            let _ = self.file.set_len(self.end);
+            for line in &mut lines {
+                // What is done already is not in the next batch.
+                line.done.events = line.done.events.saturating_sub(done.events);
+            }
+            *unsure = Some(Unsure {
+                record: self.name.clone(),
+                at: self.end,
+                lines,
+            });
+            return Err(error);
+        }
+        self.end += text.len() as u64;
+        *done = last;
+        Ok(())
+    }
+}

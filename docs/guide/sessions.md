@@ -919,8 +919,8 @@ on which computer the app ran as when it did something, so that operators
 sharing a workspace can tell their work apart. They are plain files in your
 own folders (`run.yaml`, the `.activity` day files, the logs), which you and
 any script job you run can change or delete, so they do not prove to anyone
-else what happened. Making logs tamper-evident and collecting them elsewhere
-is planned separately.
+else what happened. The record below shows whether a log was changed since it
+was written, within the limits it describes.
 
 **Log timestamps** puts the time before each line; **Log time zone**
 (`log_time_zone`) chooses how: **Local time** (as before),
@@ -936,6 +936,109 @@ the terminal has the last of the output, as much as its scrollback holds
 Logging is on by default. Turn it off for a host, or for a folder of hosts, with the
 **Logging** setting. If a log cannot be written, the session carries on and
 its header shows **Not logging**.
+
+### Checking that the logs were not changed
+
+The app keeps a record of the logs it writes, in the folder `integrity` of
+the log folder: a file per day (`2026-12-22.jsonl`), one line for each log
+started, finished (its size and the SHA-256 of what was written), moved with
+its host, or deleted by **Keep logs (days)**. Each line holds the hash of the
+line before it, and the first line of a day that of the last line of the day
+before: a chain. A record that begins in a folder with logs in it (from before
+this version) first names those.
+
+**Preferences → Session logs → Check the logs** compares every log in the log
+folder with the record. So does
+[`enodix-cli logs check`](cli.md#check-the-session-logs), on any folder,
+which can be a copy or one that is read only. They name:
+
+- each log that is **missing**, **changed** (a byte is enough) or **added** (a
+  file the app has no record of, a note you saved there included). Only
+  `workspaces` and `quick connect` are looked through, the two folders logs
+  go to: anything else in the log folder is not mentioned;
+- how many logs **Keep logs (days)** deleted, as the record says. Each counts,
+  also when a later log has its name;
+- each place where the **record** itself does not hold together: a line
+  changed, removed or put in, a day's file missing;
+- the logs they cannot vouch for: those **never finished** (still open, or the
+  app crashed or was ended before it could close them), and those from
+  **before the record began**, of which it has only the names. A file's date
+  counts for nothing, as anyone can set it: one the record does not name is
+  **added**, however old it says it is.
+
+What it proves, and what it does not:
+
+- The record is not signed, and nothing in it is secret. Whoever can write
+  the log folder can change a log and write a new record that fits it, and
+  the check then finds nothing. By itself it shows accidents, and changes by
+  someone who left the record alone.
+- The check prints the hash of the record's last line. Keep it where someone
+  who can write the log folder cannot change it (a ticket, a mail, a
+  colleague's notebook), and give it to a later check
+  (`enodix-cli logs check --expect <hash>`). If the record still has that
+  line and the check passes, no log finished before that line was changed
+  since, and none was taken away but those the check names as deleted.
+- The lines after the one you kept can be the app's, or those of anyone who
+  can write the folder. So with `--expect` the check names each log that was
+  there by then and that those lines say something of. It is **deleted** (by
+  **Keep logs (days)**, with its date and the hash of what it held), **moved**
+  (its host was renamed: the name it had and the one it has), or **finished**
+  (it was open by then, or from before the record began, so the kept line does
+  not vouch for what it holds). Look at that list: someone who removes or
+  renames a log can add such a line for it, and only you know whether a host
+  was renamed. Those three are all that such lines can explain. One line
+  explains the deletion of one log, never of a folder with what is in it, and
+  any other log that is not there as it was makes the check fail. So does a
+  line the app never writes, such as one that moves a log to the name it
+  has. Logs **started** since are counted, and `--json` names them:
+  the hash does not cover them, and one can be a file somebody put there with
+  the lines for it. Lines cut off the end after the kept one are not noticed.
+- It says nothing about what happened before a log was finished, about who
+  changed a log, or that the device really said what the log holds.
+
+Details:
+
+- Several sessions, several copies of the app, and several computers logging
+  to one share write the same record, one at a time, under a lock on
+  `integrity/.lock`. The share must support file locks; if it does not, the
+  logs are written and the record is not, and **Today** in the Jobs view says
+  so.
+- The record never holds a session or its log up. If its folder cannot be
+  written for a while, the entries wait in memory (up to 20,000, after which
+  the record says how many it lost), it is tried again at least every minute,
+  and **Today** says so once. Entries still waiting when the app closes, or
+  is ended, are lost: the check then tells those logs as never finished or as
+  added, and one that was renamed or deleted by then as missing.
+- As the app closes it finishes the logs of the sessions still open, for at
+  most 3 seconds.
+- A line a crash cut short is removed when the next one is written, and the
+  record says so; the check does not take it for a change.
+- If the computer's clock is set back, the record goes on in its newest day's
+  file: a finished day is never written again.
+- The app never deletes the record's files. They take about 600 bytes per
+  log. If you delete old ones, the check says that the day before the first
+  one left is missing.
+- Move or rename logs only in the app (renaming the host): moved by hand, they
+  are told as missing in one place and added in the other. Each log has an id
+  in the record: if another copy of the app renames a host while a session of
+  this one is logged there, the check still finds the log where it went.
+- The record names a log as the disk does. Where the system ignores the case
+  of letters (Windows does), a folder keeps the spelling it was made with, so
+  the logs of a host typed as `SW1` can be in `sw1`, and the check ignores the
+  case too. Elsewhere `SW1` and `sw1` are two hosts with two folders. Check a
+  log folder on a system that treats names as the one that wrote it does.
+- Each line of the record says when the thing happened, which can be a while
+  before it was written. The check goes through them in that order; the first
+  lines say when it was looked which logs were there. Where the times cannot
+  be right (the clock was set back), it goes by the order of the lines. That
+  does not always help: computers that log to one share should agree on the
+  time. If they do not, or the clock is set back, and a name is used again
+  soon after its log was renamed or deleted, the check can take one log for
+  the other and tell it as missing or changed. The times are in milliseconds:
+  two copies of the app that rename and delete one log in the very same one
+  can have the same effect.
+- Job results and config backups have no such record. The config backups' git
+  store, if you use it, has git's own chain of hashes.
 
 ## Keyword highlighting
 

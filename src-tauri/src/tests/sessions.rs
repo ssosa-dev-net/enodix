@@ -87,6 +87,13 @@ fn an_ssh_host_opens_asks_for_its_key_and_logs_in_with_its_profile() {
     session.output_showing(&format!("{COLS}x{ROWS}"));
     app.workspace_answers();
     session.close();
+    session.closed();
+
+    // Its log is in the record beside the logs, as it was written (#154).
+    let check = app.call("logs_check", json!({}));
+    assert_eq!(check["passed"], true, "{check}");
+    assert_eq!(check["unchanged"], 1, "{check}");
+    app.workspace_answers();
 }
 
 /// Send break over SSH (#136): the first call answers the question and

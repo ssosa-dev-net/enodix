@@ -2597,6 +2597,10 @@ async fn telnet_login_answered(
     while let Some(folder) = folders.pop() {
         for entry in fs::read_dir(&folder).map_err(|error| error.to_string())? {
             let path = entry.map_err(|error| error.to_string())?.path();
+            if path.ends_with(enodix_core::logging::RECORD_FOLDER) {
+                // The record of the logs, not one of them (#154).
+                continue;
+            }
             if path.is_dir() {
                 folders.push(path);
             } else {
@@ -2927,6 +2931,10 @@ async fn telnet_enable_answered(
     while let Some(folder) = folders.pop() {
         for entry in fs::read_dir(&folder).map_err(|error| error.to_string())? {
             let path = entry.map_err(|error| error.to_string())?.path();
+            if path.ends_with(enodix_core::logging::RECORD_FOLDER) {
+                // The record of the logs, not one of them (#154).
+                continue;
+            }
             if path.is_dir() {
                 folders.push(path);
             } else {

@@ -6,6 +6,7 @@
 //! not the file being written. A person's notes or a file saved there by
 //! hand stay, whatever their age.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,17 +16,23 @@ use super::LogNameTemplate;
 /// named, text logs and raw logs alike, whose last write is more than
 /// `days` days before `now`. `open` are the names being written, by this
 /// log and every other live one in the folder. A file
-/// that cannot be deleted stays.
+/// that cannot be deleted stays. Returns the names of the ones deleted, and
+/// when each was.
 pub(super) fn clean_up(
     folder: &Path,
     template: &LogNameTemplate,
     days: u32,
-    now: chrono::DateTime<chrono::Local>,
+    now: impl Fn() -> chrono::DateTime<chrono::Local>,
     open: &[String],
-) {
-    for path in past(folder, template, days, now, open) {
-        let _ = fs::remove_file(path);
+) -> Vec<(OsString, chrono::DateTime<chrono::Local>)> {
+    let mut deleted = Vec::new();
+    for path in past(folder, template, days, now(), open) {
+        let at = now();
+        if fs::remove_file(&path).is_ok() {
+            deleted.extend(path.file_name().map(|name| (name.to_owned(), at)));
+        }
     }
+    deleted
 }
 
 /// The files [`clean_up`] would delete now (#357 counts them for the

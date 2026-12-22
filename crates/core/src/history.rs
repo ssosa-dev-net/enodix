@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::configs::ConfigStore;
-use crate::logging::LogFolder;
+use crate::logging::{LogFolder, MovedFile};
 use crate::session::{SessionId, SessionManager, SessionRecords};
 use crate::workspace::{HostId, HostMove, Workspace};
 
@@ -89,11 +89,15 @@ pub fn carry(
     for moved in moves {
         let from = logs.folder_of(workspace, &moved.from);
         let to = logs.folder_of(workspace, &moved.to);
-        let result = move_files(&from, &to, &logs_root, || {
+        let was = logs.on_disk(&from);
+        let mut files = Vec::new();
+        let result = move_files(&from, &to, &logs_root, &mut files, || {
             if let Some(sessions) = sessions {
                 sessions.manager.move_logs(&from, &to);
             }
         });
+        // So that the check looks for them where they are now (#154).
+        logs.record_moves(&from, &was, &to, &files);
         if let Err(reason) = result {
             stayed(moved, HistoryKind::SessionLogs, from, reason);
         }
@@ -106,7 +110,9 @@ pub fn carry(
                 continue;
             };
             let result = match configs.host_folder(id, &moved.to) {
-                Ok(to) => configs.while_not_saving(|| move_files(&from, &to, &configs_root, || {})),
+                Ok(to) => configs.while_not_saving(|| {
+                    move_files(&from, &to, &configs_root, &mut Vec::new(), || {})
+                }),
                 Err(error) if files_in(&from).is_ok_and(|files| !files.is_empty()) => {
                     Err(error.to_string())
                 }
@@ -128,8 +134,15 @@ pub fn carry(
 /// Moves the files (not the folders) of the folder `from` into `to`, then
 /// removes `from` and its parents below `root` that are left empty.
 /// Refused, moving nothing, when `to` already holds files; `before` runs
-/// once it is known that the files will be moved.
-fn move_files(from: &Path, to: &Path, root: &Path, before: impl FnOnce()) -> Result<(), String> {
+/// once it is known that the files will be moved. `moved` gets what moved,
+/// from where to where: each file, or the folder when it moved whole.
+fn move_files(
+    from: &Path,
+    to: &Path,
+    root: &Path,
+    moved: &mut Vec<MovedFile>,
+    before: impl FnOnce(),
+) -> Result<(), String> {
     let files = match files_in(from) {
         Ok(files) => files,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -142,7 +155,7 @@ fn move_files(from: &Path, to: &Path, root: &Path, before: impl FnOnce()) -> Res
         // Only the case of a name changed, on a system that ignores it: the
         // folder is found under either name. Give it the new one if it can.
         before();
-        let _ = fs::rename(from, to);
+        moved.extend(MovedFile::rename(from.to_path_buf(), to.to_path_buf()));
         return Ok(());
     }
     match files_in(to) {
@@ -163,8 +176,9 @@ fn move_files(from: &Path, to: &Path, root: &Path, before: impl FnOnce()) -> Res
     let mut failed = Vec::new();
     let mut move_all = |files: Vec<std::ffi::OsString>| {
         for file in files {
-            if let Err(error) = fs::rename(from.join(&file), to.join(&file)) {
-                failed.push(format!("{} ({error})", file.to_string_lossy()));
+            match MovedFile::rename(from.join(&file), to.join(&file)) {
+                Ok(file) => moved.push(file),
+                Err(error) => failed.push(format!("{} ({error})", file.to_string_lossy())),
             }
         }
     };

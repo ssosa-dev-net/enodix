@@ -6,8 +6,10 @@
   import { inventory } from "./inventory.svelte";
   import {
     approveLogFolder,
+    checkLogs,
     logSettings,
     previewLogFileName,
+    type LogCheck,
     type LogNamePreview,
     type LogSettings,
   } from "./logs";
@@ -91,6 +93,26 @@
     await reload();
   }
 
+  // The logs against the record beside them (#154).
+  const SHOWN = 20;
+  let checking = $state(false);
+  let checked = $state<LogCheck | null>(null);
+  let checkFailed = $state<string | null>(null);
+
+  async function checkNow() {
+    checking = true;
+    checked = null;
+    checkFailed = null;
+    try {
+      checked = await checkLogs();
+    } catch (error) {
+      checkFailed = String(error);
+    }
+    checking = false;
+  }
+
+  const logs = (count: number) => (count === 1 ? "1 log" : `${count} logs`);
+
   const suggestion = $derived(settings?.root.suggestion ?? null);
   const source = $derived(
     settings?.root.source === "preference"
@@ -100,6 +122,15 @@
         : "the app's own folder",
   );
 </script>
+
+{#snippet more(count: number)}
+  {#if count > SHOWN}
+    <p class="hint">
+      And {count - SHOWN} more: the command line's
+      <code>logs check</code> lists them all.
+    </p>
+  {/if}
+{/snippet}
 
 <section class="logs" data-log-settings>
   <h3>Session logs</h3>
@@ -155,6 +186,95 @@
       Logs go to <code>{settings.root.folder}</code> ({source}), in a folder per
       workspace and host.
     </p>
+    <div class="check">
+      <button
+        type="button"
+        disabled={checking}
+        title="Compares each log with the hashes the app wrote down beside them. Reads every log in the folder."
+        data-log-check-run
+        onclick={() => void checkNow()}
+        >{checking ? "Checking…" : "Check the logs"}</button
+      >
+      {#if checkFailed}
+        <p class="problem" role="alert" data-log-check="failed">
+          {checkFailed}
+        </p>
+      {:else if checked && checked.days === 0}
+        <p class="hint" role="status" data-log-check="none">
+          Nothing was logged to {checked.folder} with a record yet, so there is nothing
+          to check.
+        </p>
+      {:else if checked}
+        <div
+          role="status"
+          data-log-check={checked.passed ? "passed" : "differs"}
+        >
+          {#if checked.passed}
+            <p>
+              {logs(checked.unchanged)} unchanged since written, and the record holds
+              together.
+            </p>
+          {:else}
+            <p class="problem">
+              {checked.findings.length === 1
+                ? "1 thing is"
+                : `${checked.findings.length} things are`} not as recorded; {logs(
+                checked.unchanged,
+              )} unchanged.
+            </p>
+            <ul>
+              {#each checked.findings.slice(0, SHOWN) as finding, index (index)}
+                <li data-log-check-finding={finding.kind}>
+                  <strong>{finding.kind}</strong>
+                  <code>{visible(finding.file)}</code>: {visible(
+                    finding.detail,
+                  )}.
+                </li>
+              {/each}
+            </ul>
+            {@render more(checked.findings.length)}
+          {/if}
+          {#if checked.unfinished.length > 0}
+            <div class="hint" data-log-check-uncovered>
+              <p>
+                Not checked: {logs(checked.unfinished.length)} with no end recorded
+                (open now, or cut short by a crash).
+              </p>
+              <ul>
+                {#each checked.unfinished.slice(0, SHOWN) as name (name)}
+                  <li><code>{visible(name)}</code></li>
+                {/each}
+              </ul>
+              {@render more(checked.unfinished.length)}
+            </div>
+          {/if}
+          {#if checked.earlier.length > 0}
+            <p class="hint" data-log-check-earlier>
+              Not checked: {logs(checked.earlier.length)} from before the record began,
+              which it only names.
+            </p>
+          {/if}
+          {#if checked.deleted.length > 0}
+            <p class="hint">
+              {logs(checked.deleted.length)} deleted by the app by age (Keep logs),
+              as the record says.
+            </p>
+          {/if}
+          {#if checked.last}
+            <p class="hint" data-log-check-last>
+              The record has {checked.entries === 1
+                ? "1 entry"
+                : `${checked.entries} entries`} of {checked.days === 1
+                ? "1 day"
+                : `${checked.days} days`}. It is not signed, so this does not
+              find a change by someone who rewrote it too. Keep its last hash
+              (in {checked.last.file}) somewhere else to check against later:
+              <code>{checked.last.hash}</code>
+            </p>
+          {/if}
+        </div>
+      {/if}
+    </div>
     {#if settings.root.problem}
       <p class="problem" role="alert" data-log-folder-problem>
         {settings.root.problem}.
@@ -249,6 +369,19 @@
 
   .problem {
     color: var(--danger);
+  }
+
+  .check {
+    display: grid;
+    gap: var(--space-2);
+    justify-items: start;
+  }
+
+  .check ul {
+    margin: var(--space-1) 0;
+    padding-left: var(--space-4);
+    line-height: 1.5;
+    overflow-wrap: anywhere;
   }
 
   .suggestion {

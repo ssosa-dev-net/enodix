@@ -21,7 +21,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{workspace_name, LogFolder, WORKSPACES};
+use super::{workspace_name, LogFolder, MovedFile, WORKSPACES};
 use crate::workspace::Workspace;
 
 /// What [`LogFolder::migrate_workspace_logs`] did.
@@ -70,10 +70,13 @@ impl LogFolder {
         }
         let mut left = 0;
         let mut why = String::new();
-        if let Err(error) = merge(&old, &new, &mut left) {
+        let mut moved = Vec::new();
+        let was = self.on_disk(&old);
+        if let Err(error) = merge(&old, &new, &mut left, &mut moved) {
             why = error.to_string();
             left = left.max(1);
         }
+        self.record_moves(&old, &was, &new, &moved);
         if left > 0 {
             if why.is_empty() {
                 why = "a file of that name is already there".into();
@@ -90,14 +93,16 @@ impl LogFolder {
 
 /// Moves what is in `from` into `to` (created if needed), file by file,
 /// leaving what would overwrite something, and removes the folders it
-/// emptied. Counts what stayed in `left`.
-fn merge(from: &Path, to: &Path, left: &mut usize) -> io::Result<()> {
+/// emptied. Counts what stayed in `left`, and lists what moved (a folder
+/// that moved whole, or a file) in `moved`.
+fn merge(from: &Path, to: &Path, left: &mut usize, moved: &mut Vec<MovedFile>) -> io::Result<()> {
     // Whole folder, when nothing is in its way: one rename.
     if !to.exists() {
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
-        if fs::rename(from, to).is_ok() {
+        if let Ok(whole) = MovedFile::rename(from.to_path_buf(), to.to_path_buf()) {
+            moved.push(whole);
             return Ok(());
         }
     }
@@ -106,11 +111,11 @@ fn merge(from: &Path, to: &Path, left: &mut usize) -> io::Result<()> {
         let entry = entry?;
         let target = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
-            merge(&entry.path(), &target, left)?;
+            merge(&entry.path(), &target, left, moved)?;
         } else if target.exists() {
             *left += 1;
         } else {
-            fs::rename(entry.path(), &target)?;
+            moved.push(MovedFile::rename(entry.path(), target)?);
         }
     }
     // Only if empty now.

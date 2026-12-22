@@ -153,6 +153,10 @@ fn files_below(folder: &Path) -> Vec<PathBuf> {
     };
     for entry in entries {
         let path = entry.unwrap().path();
+        if path.ends_with(enodix_core::logging::RECORD_FOLDER) {
+            // The record of the logs, not one of them (#154).
+            continue;
+        }
         if path.is_dir() {
             found.extend(files_below(&path));
         } else {

@@ -8,13 +8,14 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::TimeZone;
 use enodix_core::approvals::{Approvals, KeptApprovals};
 use enodix_core::history::{self};
 use enodix_core::logging::{
-    approve_suggestion, choose_root, LogFolder, LogNameTemplate, LogRootSource, Migrated,
-    NameValues,
+    approve_suggestion, choose_root, wait_until_recorded, LogFolder, LogNameTemplate,
+    LogRootSource, Migrated, NameValues,
 };
 use enodix_core::session::{
     AgentApprovals, CloseReason, RemoteForwardApprovals, SessionEvents, SessionState,
@@ -225,6 +226,10 @@ fn files_below(folder: &Path) -> Vec<PathBuf> {
         };
         for entry in entries {
             let path = entry.unwrap().path();
+            if path.ends_with(enodix_core::logging::RECORD_FOLDER) {
+                // The record of the logs, not one of them (#154).
+                continue;
+            }
             if path.is_dir() {
                 walk(&path, found);
             } else {
@@ -801,6 +806,9 @@ async fn a_suggested_folder_taken_back_is_not_used_by_the_tab_s_next_connection(
             while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
             assert_eq!(logs_in(&below(&suggested)), 1);
             assert_eq!(logs_in(&below(&default)), count);
+        }
+        for folder in [&suggested, &default] {
+            assert!(wait_until_recorded(folder, Duration::from_secs(60)));
         }
         fs::remove_dir_all(&suggested).unwrap();
     }

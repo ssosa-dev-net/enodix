@@ -36,6 +36,39 @@ export interface LogNamePreview {
   error: string | null;
 }
 
+/** One thing the check of the logs found (#154). */
+export interface LogFinding {
+  kind: "record" | "missing" | "changed" | "added" | "unreadable";
+  /** The log, below the log folder, or the record's file. */
+  file: string;
+  /** What is wrong, in a sentence without its full stop. */
+  detail: string;
+}
+
+/** The logs compared with the record beside them (#154). */
+export interface LogCheck {
+  folder: string;
+  passed: boolean;
+  /** The days the record has; 0: there is no record. */
+  days: number;
+  entries: number;
+  unchanged: number;
+  findings: LogFinding[];
+  /** Never finished: still being written, or the app stopped before. */
+  unfinished: string[];
+  /** Deleted by the app by age, as the record says; `sha256` is null for one
+   * that was never finished. */
+  deleted: { file: string; at: string; sha256: string | null }[];
+  /** There when the record began: it only names them. */
+  earlier: string[];
+  last: { file: string; at: string | null; hash: string } | null;
+}
+
+/** Checks the folder logs go to now; reads every log, so it takes a while. */
+export function checkLogs(): Promise<LogCheck> {
+  return invoke<LogCheck>("logs_check");
+}
+
 export function logSettings(): Promise<LogSettings> {
   return invoke<LogSettings>("log_settings");
 }
