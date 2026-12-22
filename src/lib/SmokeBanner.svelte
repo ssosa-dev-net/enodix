@@ -1,7 +1,7 @@
 <!--
   The banner of a run started with `--smoke` (#98): only such a run honours
   the test variables (credentials kept in memory or no keychain, web links
-  written to a file), so every window says so for the whole run. It never
+  written to a file, a policy file of the test's), so every window says so for the whole run. It never
   takes a click: what is under it stays usable.
 -->
 <script lang="ts">
@@ -9,7 +9,8 @@
 </script>
 
 <div class="smoke-banner" role="status" data-smoke-banner>
-  Test run (--smoke): credentials and web links follow the test's settings
+  Test run (--smoke): credentials, web links and the policy follow the test's
+  settings
 </div>
 
 <style>

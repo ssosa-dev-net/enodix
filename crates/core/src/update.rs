@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::{Host, Url};
 
+use crate::policy::{self, Forbidden, UpdatePermit};
 use crate::preferences::Preferences;
 use crate::workspace::web_url;
 
@@ -199,6 +200,9 @@ pub enum InstallRefused {
     NotifyOnly,
     #[error("this build cannot install updates (it was not made by the release script)")]
     NoUpdater,
+    /// The organisation's policy (#176).
+    #[error("{0}")]
+    Forbidden(Forbidden),
 }
 
 /// Why a build's updater configuration may not install updates.
@@ -291,6 +295,11 @@ pub fn updater_config_installs(config: &serde_json::Value) -> Result<(), Updater
 pub enum UpdateStatus {
     /// The automatic check is turned off: nothing was asked.
     Disabled,
+    /// The organisation's policy allows no check (#176): nothing was asked.
+    /// `reason` is a whole sentence.
+    Forbidden {
+        reason: String,
+    },
     /// This build knows no release server (a development build).
     NotConfigured,
     UpToDate {
@@ -301,6 +310,14 @@ pub enum UpdateStatus {
     Failed {
         reason: String,
     },
+}
+
+impl From<Forbidden> for UpdateStatus {
+    fn from(forbidden: Forbidden) -> Self {
+        Self::Forbidden {
+            reason: forbidden.to_string(),
+        }
+    }
 }
 
 /// Checks the release server for a release newer than the running one, and
@@ -356,8 +373,13 @@ impl UpdateChecker {
     }
 
     /// The offer the shell may install once the user agreed:
-    /// `updater_present` says whether the build has the Tauri updater.
+    /// `updater_present` says whether the build has the Tauri updater. The
+    /// shell asks this before the updater's own request, so that a policy
+    /// that came after the offer counts (#176).
     pub fn installable(&self, updater_present: bool) -> Result<UpdateOffer, InstallRefused> {
+        policy::in_force()
+            .updates()
+            .map_err(InstallRefused::Forbidden)?;
         let offer = self
             .offer
             .lock()
@@ -382,21 +404,33 @@ impl UpdateChecker {
     }
 
     /// The check the app makes on its own (at start): none at all, and no
-    /// connection, when the user turned it off.
+    /// connection, when the user turned it off, unless the policy requires
+    /// it (#176).
     pub async fn automatic(&self, preferences: &Preferences) -> UpdateStatus {
-        if !preferences.check_for_updates {
-            return UpdateStatus::Disabled;
+        match policy::in_force().updates() {
+            Err(forbidden) => forbidden.into(),
+            Ok(permit) if permit.required || preferences.check_for_updates => {
+                self.check(permit).await
+            }
+            Ok(_) => UpdateStatus::Disabled,
         }
-        self.check_now().await
     }
 
-    /// A check the user asked for, whatever the preference.
+    /// A check the user asked for, whatever the preference; none when the
+    /// policy forbids it (#176).
     pub async fn check_now(&self) -> UpdateStatus {
+        match policy::in_force().updates() {
+            Err(forbidden) => forbidden.into(),
+            Ok(permit) => self.check(permit).await,
+        }
+    }
+
+    async fn check(&self, permit: UpdatePermit) -> UpdateStatus {
         let Some(source) = &self.source else {
             return UpdateStatus::NotConfigured;
         };
         let status = match self
-            .fetch(source)
+            .fetch(source, permit)
             .await
             .and_then(|body| self.status_from_manifest(&body))
         {
@@ -410,7 +444,11 @@ impl UpdateChecker {
         status
     }
 
-    async fn fetch(&self, source: &UpdateSource) -> Result<Vec<u8>, String> {
+    async fn fetch(
+        &self,
+        source: &UpdateSource,
+        _allowed: UpdatePermit,
+    ) -> Result<Vec<u8>, String> {
         install_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(self.timeout)

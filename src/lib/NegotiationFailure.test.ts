@@ -34,6 +34,8 @@ function show(failure: Partial<Failure>) {
         legacyCryptoWouldHelp: false,
         unsupported: null,
         refusedGroupSize: null,
+        notAllowed: false,
+        needsOutdated: false,
         ...failure,
       },
       ondismiss: () => {},
@@ -98,5 +100,28 @@ describe("a refused key-exchange group", () => {
     expect(advice()).toContain(
       "none of the MAC algorithms it offers is supported",
     );
+  });
+});
+
+describe("under a policy that allows no outdated algorithms (#176)", () => {
+  test("neither legacy crypto nor the system ssh is offered", () => {
+    // What the core sends: the switch would not help, as it is not allowed.
+    show({ notAllowed: true, needsOutdated: true, unsupported: "mac" });
+    expect(card()?.getAttribute("data-negotiation-failure")).toBe(
+      "not-allowed",
+    );
+    expect(advice()).toBe(
+      "It needs outdated algorithms, which your organisation does not allow.",
+    );
+    expect(systemSsh()).toBeNull();
+  });
+
+  test("a device with nothing outdated is not blamed on the policy", () => {
+    show({ notAllowed: true, kind: "mac", unsupported: "mac" });
+    expect(card()?.getAttribute("data-negotiation-failure")).toBe(
+      "unsupported",
+    );
+    expect(advice()).toBe("None of the MAC algorithms it offers is supported.");
+    expect(systemSsh()).toBeNull();
   });
 });

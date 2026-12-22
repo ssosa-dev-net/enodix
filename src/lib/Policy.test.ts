@@ -1,0 +1,397 @@
+// The administrator's policy as the window shows it (#176): "Set by your
+// organisation" in Preferences, the controls it locks and the notice that
+// stays. What a policy means and does is the core's (`tests/policy.rs`,
+// `tests/policy_enforcement.rs`); this checks what is shown of its answer,
+// and that nothing it decides is saved as the user's own.
+
+import { flushSync, mount, unmount, type Component } from "svelte";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { editSettingOf, inventory } from "./inventory.svelte";
+import {
+  followPolicy,
+  policy,
+  type PolicyReport,
+  type PolicyRule,
+  type PolicyView,
+} from "./policy.svelte";
+import PolicyNotice from "./PolicyNotice.svelte";
+import { preferences } from "./preferences.svelte";
+import PreferencesView from "./PreferencesView.svelte";
+import QuickConnect from "./QuickConnect.svelte";
+import SettingsPanel from "./SettingsPanel.svelte";
+import { updates } from "./updates.svelte";
+import type { EffectiveSettings, Settings } from "./workspace";
+import { fakeShell, settle, type FakeShell } from "../test/shell";
+
+const FILE = "C:\\Program Files\\enodix policy\\policy.yaml";
+const NOTE = "Set by your organisation";
+const TURNED_ON =
+  "This workspace turns it on; your organisation does not allow it";
+
+const NO_REPORT: PolicyReport = {
+  set: false,
+  file: null,
+  settings: [],
+  notApplied: [],
+  fullyApplied: true,
+  notices: [],
+  alsoChangeableBy: [],
+  readAtMs: 1_797_000_000_000,
+};
+const NONE: PolicyView = { report: NO_REPORT, preferences: [], settings: [] };
+
+/** The shell's answer for a policy with these rules. */
+function view(
+  rules: { legacy?: PolicyRule; updates?: PolicyRule },
+  report: Partial<PolicyReport> = {},
+): PolicyView {
+  const settings: PolicyReport["settings"] = [];
+  if (rules.legacy)
+    settings.push({
+      setting: "legacy_crypto",
+      title: "Outdated algorithms",
+      rule: rules.legacy,
+      explanation: "SSH connections use modern algorithms only.",
+    });
+  if (rules.updates)
+    settings.push({
+      setting: "update_check",
+      title: "Update check",
+      rule: rules.updates,
+      explanation: "About the check.",
+    });
+  const required = rules.updates === "required";
+  return {
+    report: { ...NO_REPORT, set: true, file: FILE, settings, ...report },
+    preferences: rules.updates
+      ? [
+          {
+            field: "checkForUpdates",
+            setting: "update_check",
+            value: required,
+            overrides: !required,
+            note: NOTE,
+          },
+        ]
+      : [],
+    settings: rules.legacy
+      ? [
+          {
+            field: "legacy_crypto",
+            setting: "legacy_crypto",
+            value: false,
+            overrides: false,
+            note: NOTE,
+          },
+        ]
+      : [],
+  };
+}
+
+let shell: FakeShell;
+let mounted: ReturnType<typeof mount>[] = [];
+
+beforeEach(() => {
+  shell = fakeShell();
+  shell.answer("preferences_save", (args) => args.preferences);
+  shell.answer("serial_ports", () => []);
+  // As the core notes it (`Policy::held_settings`).
+  shell.answer("policy_held_settings", ({ settings }) => {
+    const on = (settings as Partial<Settings>).legacy_crypto === true;
+    return (policy.view?.settings ?? []).map((held) => ({
+      ...held,
+      overrides: on,
+      note: on ? TURNED_ON : NOTE,
+    }));
+  });
+  preferences.current.checkForUpdates = true;
+});
+
+afterEach(async () => {
+  for (const component of mounted) await unmount(component);
+  mounted = [];
+  document.body.innerHTML = "";
+  policy.view = null;
+  updates.build = null;
+  updates.status = null;
+  inventory.dialog = null;
+});
+
+/** The policy the shell answers from now on, as this window has it. */
+async function under(answer: PolicyView) {
+  shell.answer("policy_get", () => answer);
+  await followPolicy();
+}
+
+async function show<P extends Record<string, unknown>>(
+  component: Component<P>,
+  props: P,
+) {
+  mounted.push(mount(component, { target: document.body, props }));
+  await settle();
+  flushSync();
+}
+
+const find = <E extends HTMLElement = HTMLElement>(selector: string) =>
+  document.querySelector<E>(selector);
+const text = (selector: string) =>
+  find(selector)?.textContent?.replace(/\s+/g, " ").trim() ?? "";
+const input = (name: string) => find<HTMLInputElement>(`[name="${name}"]`)!;
+
+// ---- Preferences ----
+
+test("without a policy Preferences is as it always was", async () => {
+  await under(NONE);
+  await show(PreferencesView, {});
+  expect(find("[data-policy]")).toBeNull();
+  expect(find("[data-held]")).toBeNull();
+  const check = input("preference-check-for-updates");
+  expect([check.checked, check.disabled]).toEqual([true, false]);
+  expect(find<HTMLButtonElement>("[data-update-check-now]")!.disabled).toBe(
+    false,
+  );
+});
+
+test("Preferences lists what the organisation has set and where from", async () => {
+  await under(
+    view(
+      { legacy: "forbidden", updates: "required" },
+      {
+        notApplied: [
+          {
+            kind: "unknownKey",
+            key: "legacy_cripto",
+            line: 5,
+            what: "unknown setting",
+          },
+        ],
+        alsoChangeableBy: ["CORP\\Server Admins"],
+      },
+    ),
+  );
+  await show(PreferencesView, {});
+  expect(text("[data-policy=applied] h3")).toBe(NOTE);
+  expect(text("[data-policy-setting=legacy_crypto]")).toContain("forbidden");
+  expect(text("[data-policy-setting=update_check]")).toContain("required");
+  expect(text("[data-policy-not-applied=unknownKey]")).toBe(
+    "legacy_cripto unknown setting (line 5)",
+  );
+  expect(text("[data-policy-changeable-by]")).toContain("CORP\\Server Admins");
+  expect(text("[data-policy-file]")).toBe(FILE);
+  expect(find("[data-policy-problem]")).toBeNull();
+});
+
+test("a policy that is not in order says why in Preferences", async () => {
+  const notice = "Your organisation's policy has a mistake.";
+  await under(view({}, { fullyApplied: false, notices: [notice] }));
+  await show(PreferencesView, {});
+  expect(text("[data-policy=not-applied] [data-policy-problem]")).toBe(notice);
+  expect(text("[data-policy]")).toContain("decides nothing");
+});
+
+test("a forbidden update check is locked off, and the user's own choice is kept", async () => {
+  await under(view({ updates: "forbidden" }));
+  updates.status = {
+    kind: "forbidden",
+    reason: "Your organisation installs updates of this program.",
+  };
+  await show(PreferencesView, {});
+  const check = input("preference-check-for-updates");
+  expect([check.checked, check.disabled]).toEqual([false, true]);
+  expect(text("[data-held=update_check]")).toBe(NOTE);
+  expect(check.getAttribute("aria-describedby")).toBe(
+    find("[data-held=update_check]")!.id,
+  );
+  expect(find<HTMLButtonElement>("[data-update-check-now]")!.disabled).toBe(
+    true,
+  );
+  expect(text("[data-update-status=forbidden]")).toContain(
+    "Your organisation installs updates",
+  );
+
+  // Another preference saved: the policy's value does not go with it.
+  input("preference-highlighting").click();
+  await settle();
+  const saved = shell.called("preferences_save").at(-1)!.args
+    .preferences as typeof preferences.current;
+  expect(saved.checkForUpdates).toBe(true);
+
+  // The policy goes: the user's choice counts and shows again.
+  shell.answer("policy_get", () => NONE);
+  await shell.emit("policy-changed", null);
+  await settle();
+  flushSync();
+  expect([check.checked, check.disabled]).toEqual([true, false]);
+  expect(find("[data-policy]")).toBeNull();
+});
+
+test("a required update check is locked on, and can be made at once", async () => {
+  preferences.current.checkForUpdates = false;
+  await under(view({ updates: "required" }));
+  await show(PreferencesView, {});
+  const check = input("preference-check-for-updates");
+  expect([check.checked, check.disabled]).toEqual([true, true]);
+  expect(find<HTMLButtonElement>("[data-update-check-now]")!.disabled).toBe(
+    false,
+  );
+  expect(preferences.current.checkForUpdates).toBe(false);
+});
+
+// ---- Legacy crypto ----
+
+test("quick connect shows legacy crypto locked off", async () => {
+  await under(view({ legacy: "forbidden" }));
+  const onconnect = vi.fn();
+  await show(QuickConnect, {
+    name: "enodix",
+    onconnect,
+    onserial: () => {},
+    onlocal: () => {},
+  });
+  const box = input("legacy-crypto");
+  expect([box.checked, box.disabled]).toEqual([false, true]);
+  expect(text("[data-held=legacy_crypto]")).toBe(NOTE);
+  find("form")!.dispatchEvent(new SubmitEvent("submit", { cancelable: true }));
+  expect(onconnect.mock.calls[0][0]).toMatchObject({ legacyCrypto: false });
+});
+
+test("a choice made in quick connect before the policy came does not count", async () => {
+  await under(NONE);
+  const onconnect = vi.fn();
+  await show(QuickConnect, {
+    name: "enodix",
+    onconnect,
+    onserial: () => {},
+    onlocal: () => {},
+  });
+  input("legacy-crypto").click();
+  flushSync();
+  policy.view = view({ legacy: "forbidden" });
+  flushSync();
+  expect(input("legacy-crypto").checked).toBe(false);
+  find("form")!.dispatchEvent(new SubmitEvent("submit", { cancelable: true }));
+  expect(onconnect.mock.calls[0][0]).toMatchObject({ legacyCrypto: false });
+});
+
+/** `fields` over settings in which nothing else is set. */
+function nothingElse<T extends object>(fields: object): T {
+  return new Proxy({ ...fields } as T, {
+    get: (target, key) =>
+      key in target
+        ? target[key as keyof T]
+        : key === "then"
+          ? undefined
+          : null,
+  });
+}
+const lists = {
+  web_links: [],
+  forwards: [],
+  buttons: [],
+  tags: [],
+  serial: nothingElse({}),
+};
+
+async function settingsOf(own: Partial<Settings>, applied: object) {
+  const onchange = vi.fn(async () => {});
+  await show(SettingsPanel, {
+    item: { kind: "host" as const, id: "r1.yaml" },
+    settings: nothingElse<Settings>({ ...lists, ...own }),
+    effective: nothingElse<EffectiveSettings>({
+      ...lists,
+      protocol: { value: "ssh", origin: { kind: "default" } },
+      ...applied,
+    }),
+    hostIds: [],
+    part: "connection" as const,
+    onchange,
+  });
+  return onchange;
+}
+
+test("a host's legacy crypto is locked, saying that the workspace turns it on", async () => {
+  await under(view({ legacy: "forbidden" }));
+  await settingsOf(
+    {},
+    {
+      legacy_crypto: {
+        value: true,
+        origin: { kind: "folder", path: "Old" },
+      },
+    },
+  );
+  const row = "[data-setting=legacy_crypto]";
+  const select = find<HTMLSelectElement>(`${row} select`)!;
+  expect(select.disabled).toBe(true);
+  expect(select.selectedOptions[0].textContent).toBe("Off");
+  expect(text(`${row} [data-held]`)).toBe(TURNED_ON);
+  expect(find(`${row} button`)).toBeNull();
+  // Any other setting is edited as before.
+  expect(find("[data-override=agent_forwarding]")).not.toBeNull();
+});
+
+test("a host that leaves legacy crypto off is locked with the plain note", async () => {
+  await under(view({ legacy: "forbidden" }));
+  await settingsOf(
+    {},
+    { legacy_crypto: { value: false, origin: { kind: "default" } } },
+  );
+  expect(text("[data-setting=legacy_crypto] [data-held]")).toBe(NOTE);
+});
+
+test("without a rule for it a host's legacy crypto is edited as before", async () => {
+  await under(view({ updates: "forbidden" }));
+  await settingsOf({ legacy_crypto: true }, {});
+  const select = input("setting-legacy_crypto") as unknown as HTMLSelectElement;
+  expect([select.disabled, select.value]).toEqual([false, "on"]);
+  expect(find("[data-setting=legacy_crypto] [data-held]")).toBeNull();
+});
+
+test("legacy crypto is not written to many hosts at once either", async () => {
+  await under(view({ legacy: "forbidden" }));
+  editSettingOf(["r1.yaml", "r2.yaml"]);
+  const refused = await inventory.dialog!.onconfirm({
+    setting: "legacy_crypto",
+    value: "on",
+  });
+  expect(refused).toContain(NOTE);
+  expect(shell.called("setting_plan")).toHaveLength(0);
+});
+
+// ---- The notice ----
+
+test("what is wrong with the policy stays, and folds out of the way", async () => {
+  const wrong = "Your organisation's policy has a mistake. (line 4: a tab)";
+  await under(view({}, { fullyApplied: false, notices: [wrong] }));
+  await show(PolicyNotice, {});
+  expect(text("[data-policy-notice-text]")).toBe(wrong);
+
+  // Folded it still says that there is something; there is no way to
+  // dismiss it.
+  expect(document.querySelectorAll("[data-policy-notice] button")).toHaveLength(
+    1,
+  );
+  const fold = find<HTMLButtonElement>("[data-policy-notice-fold]")!;
+  fold.click();
+  flushSync();
+  expect(find("[data-policy-notice]")).not.toBeNull();
+  expect(find("[data-policy-notice-text]")!.parentElement!.hidden).toBe(true);
+  expect(fold.getAttribute("aria-expanded")).toBe("false");
+
+  // Another one shows itself.
+  shell.answer("policy_get", () =>
+    view({}, { fullyApplied: false, notices: ["Something else."] }),
+  );
+  await shell.emit("policy-changed", null);
+  await settle();
+  flushSync();
+  expect(text("[data-policy-notice-text]")).toBe("Something else.");
+  expect(find("[data-policy-notice-text]")!.parentElement!.hidden).toBe(false);
+
+  // Solved: it goes.
+  shell.answer("policy_get", () => view({ legacy: "forbidden" }));
+  await shell.emit("policy-changed", null);
+  await settle();
+  flushSync();
+  expect(find("[data-policy-notice]")).toBeNull();
+});

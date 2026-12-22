@@ -2,6 +2,7 @@
   import Search from "@lucide/svelte/icons/search";
   import SerialPortList from "./SerialPortList.svelte";
   import { pickKeyFile } from "./credentials";
+  import { heldSetting } from "./policy.svelte";
   import {
     DEFAULT_SERIAL_PARAMETERS,
     type QuickConnectTarget,
@@ -36,6 +37,7 @@
     onpalette,
     jumpHosts = [],
   }: Props = $props();
+  const uid = $props.id();
 
   let mode = $state<"ssh" | "telnet" | "serial" | "local">("ssh");
 
@@ -66,6 +68,8 @@
   /** The id of the jump host picked; empty: none. */
   let jumpHost = $state("");
   let legacyCrypto = $state(false);
+  /** Decided by the organisation's policy (#176): shown locked. */
+  const heldLegacy = $derived(heldSetting("legacy_crypto"));
   let terminalType = $state<TerminalType>("xterm-256color");
 
   const TERMINAL_TYPES: TerminalType[] = [
@@ -106,7 +110,7 @@
             ? { kind: "key", keyFile: keyFile.trim() }
             : { kind: "agent" },
       jumpHost: jumpHost || null,
-      legacyCrypto,
+      legacyCrypto: heldLegacy?.value ?? legacyCrypto,
       terminalType,
     });
   }
@@ -303,10 +307,20 @@
         <input
           name="legacy-crypto"
           type="checkbox"
-          bind:checked={legacyCrypto}
+          bind:checked={
+            () => heldLegacy?.value ?? legacyCrypto,
+            (value) => (legacyCrypto = value)
+          }
+          disabled={heldLegacy !== null}
+          aria-describedby={heldLegacy ? `${uid}-held-legacy` : undefined}
         />
         Legacy crypto (for old equipment)
       </label>
+      {#if heldLegacy}
+        <small id="{uid}-held-legacy" data-held={heldLegacy.setting}
+          >{heldLegacy.note}</small
+        >
+      {/if}
 
       <button type="submit">Connect</button>
     </form>

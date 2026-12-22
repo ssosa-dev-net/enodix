@@ -23,6 +23,7 @@ mod credentials;
 mod jobs;
 mod logs;
 mod netbox;
+mod policy;
 mod schedules;
 mod sessions;
 mod tunnel;
@@ -64,6 +65,8 @@ Usage:
   {NAME} session read <session>
   {NAME} session expect <session> <pattern> [--timeout <seconds>]
   {NAME} logs check [<log folder>] [--copy] [--expect <hash>] [--json]
+  {NAME} policy [--json]
+  {NAME} policy check <file>
   {NAME} clear-keychain --yes
   {NAME} unregister-schedules --yes
   {NAME} [--test-run] [--approval-from-stdin] <command> <arguments>
@@ -223,6 +226,15 @@ logs        check reads a folder of session logs (without one, the folder
             finished are not missing. Exit status 0: all as
             recorded; 1: something is not, or there is no record. --json
             prints {{\"format\": 1, \"passed\": ..., \"findings\": [...], ...}}.
+policy      prints what an administrator has decided for everybody who uses
+            this computer, what of the policy file is not applied and why, and
+            who else can change it (--json: as JSON). Exit status 1 when the
+            policy is not applied as it should be; a setting this version does
+            not know is named and is no failure. Any other command says what is
+            wrong with the policy on stderr and goes on.
+            check reads a policy file anywhere, before it is rolled out:
+            status 1 for anything wrong with it, an unknown setting too. It
+            does not check who can change the file.
 clear-keychain
             removes every credential profile and named secret {PRODUCT}
             keeps in the system keychain, of every workspace, and says how
@@ -271,7 +283,8 @@ order), marks a run of {PRODUCT}'s own tests: only then are
 ENODIX_KEYCHAIN_PREFIX and ENODIX_FORMER_KEYCHAIN_PREFIXES (keychain entries
 under another name than {PRODUCT}'s) honoured, and stderr says a test prefix
 is in use. Set without it, they are ignored, with a warning on stderr, and
-clear-keychain refuses to run (status 2). In a test run,
+clear-keychain refuses to run (status 2). ENODIX_POLICY_FILE (a policy file,
+for a computer that has no policy) is honoured in a test run only too. In one,
 unregister-schedules removes the task files a test wrote in the data
 folder's test-scheduled-tasks folder, never a task of the system's
 scheduler. ENODIX_DATA_DIR (another data folder) is always honoured.
@@ -341,6 +354,16 @@ fn run(args: &[String]) -> Result<(), Failure> {
     for line in test_variables.said() {
         eprintln!("{NAME}: {line}");
     }
+    // The administrator's policy (#176). The core asks it by itself; here it
+    // is said what is wrong with it, but where nothing is done or the
+    // command says it.
+    policy::start(test_run);
+    if !matches!(
+        args.first().map(String::as_str),
+        None | Some("--help" | "-h" | "help" | "--version" | "-V" | "policy")
+    ) {
+        policy::say_notices();
+    }
     command(args, test_run)
 }
 
@@ -362,6 +385,7 @@ fn command(args: &[String], test_run: bool) -> Result<(), Failure> {
         Some("proxy-login") => approvals::proxy_login(&args[1..]),
         Some("session") => sessions::run(&args[1..]),
         Some("logs") => logs::run(&args[1..]),
+        Some("policy") => policy::run(&args[1..]),
         Some(other) => Err(Failure::Usage(format!("unknown command {other:?}"))),
     }
 }

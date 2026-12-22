@@ -32,8 +32,10 @@
   import { openView } from "./views";
   import { pickWorkspaceFolder } from "./workspace";
   import { checkNow, describeStatus, updates } from "./updates.svelte";
+  import { heldPreference, policyRule } from "./policy.svelte";
   import ApprovalsSection from "./ApprovalsSection.svelte";
   import LogSettings from "./LogSettings.svelte";
+  import PolicySection from "./PolicySection.svelte";
   import VaultSection from "./VaultSection.svelte";
   import PythonSection from "./PythonSection.svelte";
   import SecretManagersSection from "./SecretManagersSection.svelte";
@@ -43,6 +45,9 @@
     $props();
 
   const current = $derived(preferences.current);
+  /** The update check as the organisation's policy decides it (#176):
+   * shown locked, and never saved as the user's own choice. */
+  const heldCheck = $derived(heldPreference("checkForUpdates"));
   /** The times offered, and one set by hand in the file. */
   const graceOffered = $derived(
     [...new Set([...GRACE_MINUTES, current.jumpHostGraceMinutes])].sort(
@@ -846,7 +851,9 @@
           <input
             type="checkbox"
             name="preference-check-for-updates"
-            checked={current.checkForUpdates}
+            checked={heldCheck?.value ?? current.checkForUpdates}
+            disabled={heldCheck !== null}
+            aria-describedby={heldCheck ? "held-check-for-updates" : undefined}
             onchange={(event) =>
               changePreferences({
                 checkForUpdates: event.currentTarget.checked,
@@ -857,10 +864,22 @@
         <button
           type="button"
           data-update-check-now
-          disabled={updates.busy || updates.build?.configured === false}
+          disabled={updates.busy ||
+            updates.build?.configured === false ||
+            policyRule("update_check") === "forbidden"}
           onclick={() => void checkNow()}>Check now</button
         >
       </span>
+      {#if heldCheck}
+        <span></span>
+        <p
+          class="status"
+          id="held-check-for-updates"
+          data-held={heldCheck.setting}
+        >
+          {heldCheck.note}
+        </p>
+      {/if}
       <span></span>
       <p class="status" data-update-status={updates.status?.kind}>
         {#if updates.build}
@@ -877,6 +896,8 @@
     {#if preferences.error}
       <p class="error" role="alert">{preferences.error}</p>
     {/if}
+
+    <PolicySection {shown} {active} />
 
     <LogSettings />
 

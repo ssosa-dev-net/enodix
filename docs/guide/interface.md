@@ -56,8 +56,8 @@ it, and the terminals in tabs and split panes.
   key, or that paste, is not sent), as do a break and a snippet's steps,
   and the grant ends with the script or the session's connection. Like the other
   question cards, these take no answer for a moment after they appear.
-- **Bottom notices** (bottom right, over the status line): a job still
-  running, a window not answering, the update card, the credential request
+- **Bottom notices** (bottom right, over the status line): what is wrong
+  with your organisation's policy, a job still running, a window not answering, the update card, the credential request
   notice, the script session cards, the vault card and the restore bar's
   card are laid out in one
   column, one above the other, so none covers another at any window width.
@@ -149,6 +149,11 @@ it, and the terminals in tabs and split panes.
   Preferences also holds **Approvals on this computer**: what you allowed
   for good, each with **Take back**, and **Take all back…**
   ([Taking an approval back](sessions.md#taking-an-approval-back)).
+  On a computer with a [policy](policy.md), Preferences has a section **Set
+  by your organisation** with what it decides. What it decides is locked where
+  you would set it, with a note beside it: **Legacy crypto** in the settings
+  of a host or folder and in a quick connection, and **Check for a new version
+  at start** with **Check now**.
   In a snippet or backup job, a host reached over telnet is marked
   **telnet (unencrypted)** (or **raw TCP (unencrypted)**) in its
   row; a host on a serial console names its port and whether the job logs
@@ -354,6 +359,10 @@ it, and the terminals in tabs and split panes.
   when the vault file just unlocked is older than the one this computer
   last saw (**Use this file as it is**, **Not now**). It blocks nothing;
   Preferences, Security says the same about a missing file.
+- **Policy notice** (bottom right, among the bottom notices): something is
+  wrong with your organisation's [policy](policy.md), and what it says about
+  it is for your administrator. It stays until the policy is put right;
+  **Show less** folds it to its title. It blocks nothing.
 - **Folder approval card** (bottom right, among the bottom notices): when
   the open workspace's id was approved for its stored profiles at another
   folder on this computer (a copy, or another workspace writing the same

@@ -447,6 +447,9 @@ const goneWorkspace = join(userData, "gone-workspace");
 // Where the app writes the web links it would open in the browser (the
 // smoke test never starts a browser).
 const openedLinks = join(userData, "opened-links.txt");
+// Stands for the computer's policy (#176) in every copy of the app. Neither
+// the file nor its folder is there but while `organisationPolicy` runs.
+const policyFile = join(userData, "policy", "policy.yaml");
 /** The folder the test SSH server serves over SFTP, as `/` (#103). */
 const sftpFolder = join(userData, "sftp");
 /** The folder the SCP-only server serves, as `/` (#106). */
@@ -2033,8 +2036,8 @@ function startApp(env = {}) {
   netLogs.copies += 1;
   const browserArguments = `--remote-debugging-port=${DEVTOOLS_PORT} ${netLogArguments(netLogs.file)}`;
   if (process.env.SMOKE_WEBVIEW2_POLICY) webviewPolicy(browserArguments);
-  // --smoke: only a test run honours the credential store and web links
-  // variables below, and its windows say so in a banner (#98).
+  // --smoke: only a test run honours the credential store, web links and
+  // policy variables below, and its windows say so in a banner (#98).
   const app = spawn(join(APP_FOLDER, "enodix.exe"), ["--smoke"], {
     stdio: "inherit",
     env: {
@@ -2047,6 +2050,8 @@ function startApp(env = {}) {
       ENODIX_CREDENTIAL_STORE: "memory",
       // Web links are recorded, not opened in the browser.
       ENODIX_WEB_LINKS_TO: openedLinks,
+      // It can only add rules: a policy of the computer's own goes first.
+      ENODIX_POLICY_FILE: policyFile,
       // Agent profiles use the test server's agent.
       SSH_AUTH_SOCK: AGENT_PIPE,
       // The update check asks the smoke's own release server.
@@ -2064,8 +2069,9 @@ function startApp(env = {}) {
 
 /**
  * The test run's banner (#98): the app is started with `--smoke` (only
- * then does it honour ENODIX_CREDENTIAL_STORE and ENODIX_WEB_LINKS_TO), and
- * the window says so for the whole run, in a banner that takes no click.
+ * then does it honour ENODIX_CREDENTIAL_STORE, ENODIX_WEB_LINKS_TO and
+ * ENODIX_POLICY_FILE), and the window says so for the whole run, in a
+ * banner that takes no click.
  */
 async function smokeRunBanner({ evaluate, step }) {
   await until("the test run's banner", () =>
@@ -4167,6 +4173,16 @@ async function main() {
     decideHostKey,
     status,
     screen,
+    screenshot,
+    step,
+  });
+
+  await organisationPolicy({
+    evaluate,
+    text,
+    click,
+    fillForm,
+    doubleClick,
     screenshot,
     step,
   });
@@ -20497,6 +20513,184 @@ async function legacyCrypto({
     "the old device gone from the tree",
     async () => !(await exists(hostRow)),
   );
+}
+
+/**
+ * An administrator's policy (#176): while its file says so, outdated
+ * algorithms and the update check are locked in the window, a host that
+ * turns Legacy crypto on fails to negotiate and is offered no way round, and
+ * a mistake in the file stays on screen. The file is gone again, and nothing
+ * locked, before the next step.
+ */
+async function organisationPolicy({
+  evaluate,
+  text,
+  click,
+  fillForm,
+  doubleClick,
+  screenshot,
+  step,
+}) {
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
+  const disabled = (selector) =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(selector)})?.disabled ?? null`,
+    );
+  const hostRow = 'nav [data-host="Lab/policy-switch.yaml"]';
+  const hostFile = join(workspace, "Lab", "policy-switch.yaml");
+  const hostText = `name: policy-switch\naddress: 127.0.0.1\nport: ${OLD_DEVICE_PORT}\nlegacy_crypto: true\n`;
+  const legacy = `${HOST_EDITOR} [name=setting-legacy_crypto]`;
+  const legacyHeld = `${HOST_EDITOR} [data-setting=legacy_crypto] [data-held=legacy_crypto]`;
+  const checkBox = "[name=preference-check-for-updates]";
+  const notice = "[data-policy-notice]";
+  const report = async () => (await invokeShell(evaluate, "policy_get")).report;
+
+  if ((await report()).set) {
+    fail("this computer has a policy of its own: the smoke test needs none");
+  }
+  writeFileSync(hostFile, hostText);
+  await until("the policy's host in the tree", () => exists(hostRow));
+  // The host's settings, in its editor tab: the side panel only sums it up.
+  const showHost = async () => {
+    await mouseClick(evaluate, hostRow);
+    await showDetails(evaluate);
+    await until("the policy's host in the side panel", async () =>
+      (await text(".side h2")).includes("policy-switch"),
+    );
+    await openHostEditor(evaluate);
+  };
+  await showHost();
+  await until(
+    "Legacy crypto free to change without a policy",
+    async () => (await disabled(legacy)) === false,
+  );
+
+  try {
+    mkdirSync(dirname(policyFile), { recursive: true });
+    writeFileSync(
+      policyFile,
+      "legacy_crypto: forbidden\nupdate_check: forbidden\n",
+    );
+
+    // The host's own setting is locked, and says who turns it on.
+    await until(
+      "Legacy crypto locked in the host's settings",
+      async () =>
+        (await disabled(legacy)) === true &&
+        (await exists(`${legacyHeld}[data-held-overrides]`)),
+    );
+    const note = await text(legacyHeld);
+    if (!note.includes("your organisation does not allow it")) {
+      fail(`the locked setting says: ${note}`);
+    }
+    if (await exists(notice)) {
+      fail(`a policy that is in order shows a notice: ${await text(notice)}`);
+    }
+    await screenshot("policy-host-setting");
+    await closeHostEditor(evaluate);
+    step("a policy locked Legacy crypto in the settings of a host");
+
+    // The session is offered modern algorithms only, and no way round.
+    await doubleClick(hostRow);
+    await until("the login prompt under the policy", async () =>
+      (await exists("main input[name=password]"))
+        ? (await text("main")).includes(`127.0.0.1:${OLD_DEVICE_PORT}`)
+        : false,
+    );
+    await fillForm({ username: USERNAME, password: PASSWORD }, "main form");
+    const card = `${SHOWN_SESSION} [data-negotiation-failure]`;
+    await until("the failed negotiation under the policy", () => exists(card));
+    const failure = await text(card);
+    if (
+      !(await exists(`${card}[data-negotiation-failure=not-allowed]`)) ||
+      !failure.includes("your organisation does not allow") ||
+      failure.includes("Turning on Legacy crypto would help") ||
+      (await exists(`${card} [data-system-ssh]`))
+    ) {
+      fail(`the failure under the policy: ${failure}`);
+    }
+    await screenshot("policy-negotiation-failure");
+    await click("New connection");
+    if (readFileSync(hostFile, "utf8") !== hostText) {
+      fail("the policy changed the host's file");
+    }
+    step("under the policy, an old device was refused with no way round");
+
+    // Preferences say what is decided, and lock it.
+    await openPreferences(evaluate);
+    await until("the policy in the preferences", () =>
+      exists(`${PREFERENCES} [data-policy=applied]`),
+    );
+    for (const setting of ["legacy_crypto", "update_check"]) {
+      if (
+        !(await exists(
+          `${PREFERENCES} [data-policy-setting=${setting}][data-policy-rule=forbidden]`,
+        ))
+      ) {
+        fail(`the preferences do not list ${setting} as forbidden`);
+      }
+    }
+    if (
+      (await disabled(checkBox)) !== true ||
+      (await disabled("[data-update-check-now]")) !== true ||
+      !(await exists(`${PREFERENCES} [data-held=update_check]`))
+    ) {
+      fail("the update check is not locked in the preferences");
+    }
+    await screenshot("policy-preferences");
+    await closePreferences(evaluate);
+    await showHost();
+    step("the preferences listed the policy and locked the update check");
+
+    // A mistake: a notice that stays, and the other rules go on.
+    writeFileSync(
+      policyFile,
+      "legacy_crypto: forbidden\nupdate_check: sometimes\n",
+    );
+    const said = await until("the notice of the policy's mistake", async () =>
+      (await exists(notice)) ? text(`${notice} [data-policy-notice-text]`) : "",
+    );
+    if (!said.includes("has a mistake") || !said.includes("update_check")) {
+      fail(`the notice of the policy's mistake: ${said}`);
+    }
+    if ((await disabled(legacy)) !== true) {
+      fail("a mistake in one line of the policy let go of another");
+    }
+    await screenshot("policy-notice");
+    await mouseClick(evaluate, "[data-policy-notice-fold]");
+    await until("the notice folded, not gone", () =>
+      evaluate(`(() => {
+        const fold = document.querySelector("[data-policy-notice-fold]");
+        const said = document.querySelector("[data-policy-notice-text]");
+        return fold?.getAttribute("aria-expanded") === "false" && !said.checkVisibility();
+      })()`),
+    );
+    step("a mistake in the policy stayed on screen, and folds away");
+  } finally {
+    // With its folder: a copy that starts later finds neither.
+    rmSync(dirname(policyFile), { recursive: true, force: true });
+  }
+
+  await until(
+    "no policy any more",
+    async () =>
+      !(await report()).set &&
+      !(await exists(notice)) &&
+      (await disabled(legacy)) === false,
+  );
+  await closeHostEditor(evaluate);
+  // The next part starts there; the editor's tab left its neighbour shown.
+  if (!(await exists(".slot.connect"))) await click("New connection");
+  await until("the connect view after the policy", () =>
+    exists(".slot.connect"),
+  );
+  rmSync(hostFile);
+  await until(
+    "the policy's host gone from the tree",
+    async () => !(await exists(hostRow)),
+  );
+  step("without its file, the policy let go of everything");
 }
 
 /** Every file below `folder` (paths relative to it), without reading any. */

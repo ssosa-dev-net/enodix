@@ -39,6 +39,7 @@ fn manifest(version: &str) -> String {
 }
 
 fn checker(server: &TestHttpServer, current: &str, kind: InstallKind) -> UpdateChecker {
+    support::no_policy_here();
     let source = UpdateSource::new(&server.url("/latest.json")).unwrap();
     UpdateChecker::new(Some(source), current, kind).unwrap()
 }
@@ -380,6 +381,7 @@ fn the_check_is_on_by_default_and_remembered_when_turned_off() {
 
 #[tokio::test]
 async fn a_build_without_a_release_server_never_checks() {
+    support::no_policy_here();
     let checker = UpdateChecker::new(None, "0.1.0", InstallKind::Installed).unwrap();
 
     assert_eq!(
@@ -447,6 +449,7 @@ async fn a_server_that_never_answers_times_out() {
 
 #[tokio::test]
 async fn an_unreachable_server_is_reported() {
+    support::no_policy_here();
     let port = support::closed_port().await;
     let source = UpdateSource::new(&format!("http://127.0.0.1:{port}/latest.json")).unwrap();
     let checker = UpdateChecker::new(Some(source), "0.1.0", InstallKind::Installed).unwrap();

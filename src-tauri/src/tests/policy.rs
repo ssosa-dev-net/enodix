@@ -1,0 +1,188 @@
+//! The administrator's policy (#176) as the window learns of it: `policy_get`
+//! and `policy-changed`, what the update commands answer under it, and the
+//! failure of a session that needs what it forbids. What a policy does is
+//! the core's (`crates/core/tests/policy.rs`, `policy_enforcement.rs`).
+//!
+//! The policy is the process's, so each test runs in one of its own, under a
+//! test run's policy file ([`alone`]).
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+
+use enodix_core::launch::Launch;
+use enodix_core::policy::{start_test_run, Place, Reading};
+use russh::{kex, Preferred};
+use serde_json::{json, Value};
+use tauri::async_runtime::block_on;
+use tempfile::TempDir;
+
+use super::app::TestApp;
+use super::support::http::TestHttpServer;
+use super::support::{TestSshServer, PASSWORD, USERNAME};
+use crate::policy::POLICY_CHANGED_EVENT;
+
+/// Set in the process a test runs in alone.
+const ALONE: &str = "ENODIX_TEST_ALONE";
+
+/// The file is read every second, and a rule that is gone is looked for
+/// twice.
+const SOON: Duration = Duration::from_secs(30);
+
+const NO_UPDATES: &str = "Your organisation installs updates of this program.";
+
+/// Runs `test` (this module's, by name) in a process of its own, where
+/// `body` runs.
+fn alone(test: &str, body: impl FnOnce(&TestPolicy)) {
+    if std::env::var(ALONE).as_deref() == Ok(test) {
+        return body(&TestPolicy::none_yet());
+    }
+    let run = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("tests::policy::{test}"), "--nocapture"])
+        .env(ALONE, test)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && said.contains("1 passed"),
+        "{said}\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+/// The file that stands for this computer's policy.
+struct TestPolicy {
+    _folder: TempDir,
+    file: PathBuf,
+}
+
+impl TestPolicy {
+    /// Read from now on; there is no file yet.
+    fn none_yet() -> Self {
+        let own = Place::of_this_computer().unwrap().read();
+        assert!(
+            matches!(own, Reading::Absent { .. }),
+            "this computer has a policy: the tests need one without"
+        );
+        let folder = TempDir::new().unwrap();
+        let file = folder.path().join("policy.yaml");
+        start_test_run(file.clone());
+        Self {
+            _folder: folder,
+            file,
+        }
+    }
+
+    /// The file says `text`, and the app has told its windows.
+    fn becomes(&self, text: &str, told: &Receiver<()>) {
+        fs::write(&self.file, text).unwrap();
+        told.recv_timeout(SOON).expect("the windows are told");
+    }
+}
+
+#[test]
+fn the_window_is_told_what_the_policy_decides() {
+    alone(
+        "the_window_is_told_what_the_policy_decides",
+        |policy: &TestPolicy| {
+            let server = block_on(TestHttpServer::serving(r#"{"version": "99.0.0"}"#));
+            let endpoint = server.url("/latest.json");
+            let app = TestApp::with_launch(|launch: &mut Launch| {
+                launch.update_endpoint = Some(endpoint);
+            });
+            let told = app.hears(POLICY_CHANGED_EVENT);
+            let get = || app.call("policy_get", json!({}));
+            let legacy =
+                |settings: Value| app.call("policy_held_settings", json!({ "settings": settings }));
+
+            // None: nothing is locked, and the update is offered.
+            let none = get();
+            assert_eq!(none["report"]["set"], false);
+            assert_eq!(
+                (&none["preferences"], &none["settings"]),
+                (&json!([]), &json!([]))
+            );
+            assert_eq!(legacy(json!({ "legacy_crypto": true })), json!([]));
+            let offered = app.call("update_check_now", json!({}));
+            assert_eq!(offered["kind"], "available");
+            let asked = server.requests().len();
+
+            policy.becomes("legacy_crypto: forbidden\nupdate_check: forbidden\n", &told);
+            let view = get();
+            assert_eq!(view["report"]["set"], true);
+            assert_eq!(view["report"]["settings"][0]["setting"], "legacy_crypto");
+            assert!(view["report"]["readAtMs"].is_u64());
+            let locked = &view["preferences"][0];
+            assert_eq!(locked["field"], "checkForUpdates");
+            assert_eq!(
+                (&locked["value"], &locked["overrides"]),
+                (&json!(false), &json!(true))
+            );
+            assert_eq!(view["settings"][0]["field"], "legacy_crypto");
+            assert_eq!(view["settings"][0]["note"], "Set by your organisation");
+            // The one that is on says who turns it on.
+            let on = legacy(json!({ "legacy_crypto": true }));
+            assert_eq!(on[0]["overrides"], true);
+            assert_ne!(on[0]["note"], view["settings"][0]["note"]);
+
+            // The offer from before is not installed, and nobody is asked.
+            assert_eq!(
+                app.invoke("update_install", json!({})),
+                Err(Value::String(NO_UPDATES.into()))
+            );
+            for check in ["update_check_now", "update_check_automatic"] {
+                let answer = app.call(check, json!({}));
+                assert_eq!(answer, json!({ "kind": "forbidden", "reason": NO_UPDATES }));
+            }
+            assert_eq!(server.requests().len(), asked);
+
+            // The user's own choice is kept.
+            assert_eq!(
+                app.call("preferences_get", json!({}))["checkForUpdates"],
+                true
+            );
+
+            policy.becomes("", &told);
+            assert_eq!(get()["preferences"], json!([]));
+        },
+    );
+}
+
+#[test]
+fn a_device_that_needs_outdated_algorithms_says_they_are_not_allowed() {
+    alone(
+        "a_device_that_needs_outdated_algorithms_says_they_are_not_allowed",
+        |policy: &TestPolicy| {
+            let device = block_on(TestSshServer::start_with_algorithms(Preferred {
+                kex: vec![kex::DH_G14_SHA1].into(),
+                ..Preferred::default()
+            }));
+            let app = TestApp::start();
+            let told = app.hears(POLICY_CHANGED_EVENT);
+            let fails = || {
+                let session = app.open_session(json!({
+                    "kind": "quick",
+                    "host": "127.0.0.1",
+                    "port": device.port(),
+                    "username": USERNAME,
+                    "login": { "kind": "password", "password": PASSWORD },
+                    "jumpHost": null,
+                    "legacyCrypto": false,
+                    "terminalType": "xterm-256color",
+                }));
+                session.closed()["negotiation"].clone()
+            };
+            let failure = fails();
+            assert_eq!(failure["legacyCryptoWouldHelp"], true);
+            assert_eq!(failure["notAllowed"], false);
+
+            policy.becomes("legacy_crypto: forbidden\n", &told);
+            let failure = fails();
+            assert_eq!(failure["legacyCryptoWouldHelp"], false);
+            assert_eq!(failure["notAllowed"], true);
+            assert_eq!(failure["needsOutdated"], true);
+        },
+    );
+}

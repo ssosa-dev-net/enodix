@@ -89,9 +89,11 @@ uuid = { version = "1", features = ["v4"] }
 # run record name (Security, SystemInformation, #363); the
 # job object that holds a Python process with the processes it starts; the
 # types of the security key dialog (WindowsWebServices; its library is
-# loaded when it is needed) and the window to show it over (#124).
+# loaded when it is needed) and the window to show it over (#124); the
+# policy file opened and read so that nobody can hold it up (#176: Wdk,
+# Memory, Debug), and the folder it is in (Shell).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Networking_WindowsWebServices", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Networking_WindowsWebServices", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # Ending a Python process with the processes it started (its process group).
 [target.'cfg(unix)'.dependencies]
@@ -169,7 +171,8 @@ secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
 
 # The in-process stand-in for Pageant needs Pageant's pipe name; the
 # transfer memory test reads the process's working set; the TCP keepalive
-# test reads the socket's options back.
+# test reads the socket's options back; the policy test (#176) locks a file
+# and holds an oplock on it (FileSystem, IO, Ioctl).
 [target.'cfg(windows)'.dev-dependencies]
 sha2 = "0.11"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }

@@ -31,6 +31,7 @@ mod names;
 pub mod opener;
 pub mod paste;
 pub mod platform;
+pub mod policy;
 pub mod preferences;
 pub mod private;
 mod process;

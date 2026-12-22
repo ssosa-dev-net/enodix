@@ -197,6 +197,8 @@ is reached with the [Legacy crypto](docs/guide/legacy-crypto.md) setting.
 - [The window and shortcuts](docs/guide/interface.md),
   [the headless `enodix-cli`](docs/guide/cli.md),
   [Python and Nornir](python/README.md)
+- [Install, update and uninstall](docs/guide/install.md),
+  [a policy for everybody on a computer](docs/guide/policy.md)
 - [Where enodix keeps your passwords, and what it connects to](docs/trust.md)
 - [What changed in each release](CHANGELOG.md) and
   [what comes next](ROADMAP.md)

@@ -115,6 +115,7 @@ mod group;
 mod jumps;
 mod page_watch;
 mod paste_wait;
+mod policy;
 mod python;
 mod recording;
 mod schedules;
@@ -947,6 +948,11 @@ struct NegotiationMessage {
     /// The size in bits of a group-exchange group the session refused
     /// (#83); `None` for a failure of another kind.
     refused_group_size: Option<u32>,
+    /// The organisation's policy allows no outdated algorithms (#176):
+    /// neither the switch nor the system's ssh is offered.
+    not_allowed: bool,
+    /// Outdated algorithms would reach it, were they allowed.
+    needs_outdated: bool,
 }
 
 impl From<SessionState> for StateMessage {
@@ -968,6 +974,8 @@ impl From<SessionState> for StateMessage {
                         legacy_crypto_would_help: failure.legacy_crypto_would_help(),
                         unsupported: failure.unsupported_even_with_legacy_crypto(),
                         refused_group_size: failure.refused_group_size,
+                        not_allowed: failure.not_allowed,
+                        needs_outdated: failure.needs_outdated_algorithms(),
                     }
                 }),
                 advice: reason.advice(),
@@ -6630,7 +6638,8 @@ fn update_build(updates: State<'_, Updates>) -> UpdateBuild {
 }
 
 /// The check the app makes on its own, once at start: nothing (and no
-/// connection) when the user turned it off.
+/// connection) when the user turned it off or the policy forbids it. Asked
+/// again when what the policy says of it changes (#176).
 #[tauri::command]
 async fn update_check_automatic(
     preferred: State<'_, UserPreferences>,
@@ -6647,7 +6656,8 @@ async fn update_check_now(updates: State<'_, Updates>) -> Result<UpdateStatus, S
 }
 
 /// Installs the release last offered, after the user agreed, if the core
-/// allows it (an installed copy with the updater), and only the version
+/// allows it (an installed copy with the updater, and no policy against it:
+/// asked before the updater's own request), and only the version
 /// offered. The updater asks the same release server, checks the
 /// download's signature against the release key, starts the installer and
 /// ends the app.
@@ -6901,6 +6911,13 @@ pub fn run() {
     for warning in &launch.warnings {
         eprintln!("{warning}");
     }
+    // The administrator's policy (#176): read from here on, on a thread of
+    // its own, so that the first decision need not wait for it. The core
+    // asks it by itself.
+    match &launch.policy_file {
+        Some(file) => enodix_core::policy::start_test_run(file.clone()),
+        None => enodix_core::policy::start(),
+    }
     // The only place the app looks for the secret managers' clients on the
     // user's own `PATH`: the tests say where theirs are, and a test run
     // (`--smoke`) uses only those its preferences name.
@@ -6986,6 +7003,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
         credential_store,
         web_links_to,
         update_endpoint,
+        // Started in `run`.
+        policy_file: _,
         warnings: _,
     } = launch;
     builder
@@ -7361,6 +7380,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let shared_jumps = app.state::<SessionManager>().shared_jumps();
             shared_jumps.set_sharing(preferences.jump_sharing());
             jumps::tell_windows(app.handle().clone(), shared_jumps.clone());
+            policy::tell_windows(app.handle().clone());
             app.manage(UserPreferences(Mutex::new(preferences)));
             app.manage(VaultLock(locker.clone()));
             // The computer locking or going to sleep (#96): the core locks
@@ -7834,6 +7854,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             group::group_paste_send,
             group::group_paste_check,
             group::session_safety,
+            policy::policy_get,
+            policy::policy_held_settings,
             update_build,
             update_check_automatic,
             update_check_now,

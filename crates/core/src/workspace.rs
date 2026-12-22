@@ -52,7 +52,7 @@ use crate::template::{MissingVariables, Variables};
 
 mod bulk;
 mod buttons;
-mod depth;
+pub(crate) mod depth;
 mod filters;
 mod highlights;
 mod identity;

@@ -1373,6 +1373,7 @@ impl SharedJumps {
     /// may be shared.
     fn keys(&self, jump_hosts: &[JumpHost], proxy: Option<&Proxy>) -> Vec<HopKey> {
         use hmac::{KeyInit, Mac};
+        let policy = crate::policy::in_force();
         let mut keys: Vec<HopKey> = Vec::with_capacity(jump_hosts.len());
         for jump in jump_hosts {
             let Some(owner) = jump.owner.as_ref().filter(|owner| owner.pool == *self) else {
@@ -1414,7 +1415,10 @@ impl SharedJumps {
             field(&jump.port.to_le_bytes());
             field(jump.username.as_bytes());
             field(owner.profile.as_deref().unwrap_or("\0none").as_bytes());
-            field(&[u8::from(jump.legacy_crypto)]);
+            // As it holds now: once a policy forbids outdated algorithms, a
+            // connection logged in to with them is not used by anybody new
+            // (#176).
+            field(&[u8::from(policy.legacy_crypto(jump.legacy_crypto).is_on())]);
             match &jump.auth {
                 SshAuth::Password(password) => {
                     field(b"password");

@@ -5,7 +5,14 @@ considered safe. The **Legacy crypto** setting (`legacy_crypto: true` in a
 host file or a folder's `_folder.yaml`, or "Legacy crypto" in the side
 panel) lets a session reach such equipment. It is off by default and is
 inherited like the other settings. A jump host uses its own setting, not
-the setting of the host it leads to. Quick connections never use it.
+the setting of the host it leads to. A quick connection has a box of its own
+for it.
+
+Your organisation can forbid outdated algorithms for everybody on a
+computer ([A policy for everybody on a computer](policy.md)). The switch is
+then locked, a workspace that turns it on changes nothing, and the tab with
+the system's ssh client is closed too. A device that needs outdated
+algorithms is refused, and its message says why.
 
 ![A session's message when it cannot agree on algorithms with a device](../images/legacy-crypto.png)
 
@@ -32,7 +39,10 @@ With the switch **on**, a session also offers these, after the modern ones
 
 `ssh-rsa` host keys count as legacy, as in OpenSSH since 8.8: a device that
 can only sign with SHA-1 needs the switch. RSA _login_ keys are not
-affected: they sign with SHA-2 when the device supports it.
+affected: they sign with SHA-2 when the device supports it, and with SHA-1
+when it does not, whether the switch is on or off and also where your
+organisation forbids outdated algorithms. Use an Ed25519 or ECDSA login key
+to rule SHA-1 out.
 
 A session that uses any of these algorithms shows a **Legacy crypto**
 marker in its header; hovering over it lists the algorithms, per jump host

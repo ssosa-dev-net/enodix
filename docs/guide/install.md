@@ -178,6 +178,9 @@ a Python setup you confirmed, **Check now**; web links open in your
 browser). The setting is kept per user in the app's data folder
 (`preferences.yaml`, key `check_for_updates`).
 
+An administrator can forbid the update check, or require it, for everybody on
+a computer: see [below](#a-policy-for-everybody-on-a-computer).
+
 The app sends no telemetry and has no crash reporting. The update check is a
 plain request for the release manifest (`latest.json`) and sends nothing
 about you, your machine or your inventory (the server sees your address,
@@ -200,6 +203,16 @@ A running enodix or `enodix-cli.exe` is closed without asking in silent
 and passive mode. A silent uninstall (`uninstall.exe /S`) never deletes your
 data or saved logins. It returns at once, while a copy of it carries on from
 the temp folder for a few seconds.
+
+## A policy for everybody on a computer
+
+An administrator can forbid outdated SSH algorithms, and forbid or require the
+update check, for everybody who uses the computer. It takes one small file:
+`C:\Program Files\enodix policy\policy.yaml` on Windows,
+`/etc/enodix/policy.yaml` on Linux. It counts for the installed app, the
+portable copy and `enodix-cli` alike. The installer neither writes nor removes
+it. [A policy for everybody on a computer](policy.md) says what it can and
+cannot hold, and how to check a file before you roll it out.
 
 ## Uninstall
 
