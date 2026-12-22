@@ -36,6 +36,7 @@ use super::{FetchedFile, HostResult, HostState, JobEvent, JobPlan, JobReport, Pl
 use super::{PlannedHost, HOST_VAULT_LOCKED};
 use crate::files::{hash_file, Outcome, Partial, Transfer, Transfers};
 use crate::known_hosts::KnownHosts;
+use crate::session::{JobJumps, JumpUse};
 use crate::workspace::HostId;
 
 /// Where and what a host fetches.
@@ -242,12 +243,14 @@ fn land(work: &FetchWork, name: &str, overwrite: bool) -> Result<Landing, String
 }
 
 /// Runs the planned fetch job, reporting on `events`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn(
     plan: JobPlan,
     logins: Arc<JobLogins>,
     overwrite: bool,
     parallel: usize,
     known_hosts: KnownHosts,
+    jumps: &JobJumps,
     events: mpsc::UnboundedSender<JobEvent>,
     cancel: watch::Receiver<bool>,
 ) {
@@ -271,6 +274,7 @@ pub(super) fn spawn(
                 events: events.clone(),
                 transfers: transfers.clone(),
                 known_hosts: known_hosts.clone(),
+                jumps: JumpUse::of_job(jumps),
                 overwrite,
                 output: String::new(),
             };
@@ -313,6 +317,8 @@ struct Fetcher {
     events: mpsc::UnboundedSender<JobEvent>,
     transfers: Transfers,
     known_hosts: KnownHosts,
+    /// How its connections use their jump hosts' (#125).
+    jumps: JumpUse,
     overwrite: bool,
     /// What happened, for the user: the host's output.
     output: String,
@@ -340,7 +346,7 @@ impl Fetcher {
         }
         self.state(HostState::Connecting);
         let opened = tokio::select! {
-            opened = open_link(&host, &logins, &self.known_hosts, "fetching") => opened,
+            opened = open_link(&host, &logins, (&self.known_hosts, &self.jumps), "fetching") => opened,
             () = cancelled(&mut cancel) => Err(HostState::Cancelled),
         };
         let (state, fetched) = match opened {

@@ -84,6 +84,7 @@ mod kept;
 mod live;
 mod login;
 pub mod results;
+mod routes;
 mod run;
 mod running;
 pub mod script;
@@ -104,10 +105,12 @@ use crate::guard::{CommandGuard, GuardHit};
 use crate::known_hosts::KnownHosts;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformInUse};
 use crate::session::{
-    HostOrigin, HostWay, JumpHost, SerialTarget, SessionTarget, SshAuth, SshTarget, TelnetTarget,
+    login_needing_person, HostOrigin, HostWay, JumpHost, KeyNeeds, SerialTarget, SessionTarget,
+    SshAuth, SshTarget, TelnetTarget,
 };
 use crate::steps::StepsPlan;
 use crate::template::{Template, Variables};
+use crate::tunnel::Way;
 use crate::workspace::{
     EffectiveSettings, Environment, ExpandError, Folder, HostId, Protocol, ResolvedHost, SavedJob,
     ScriptError, Workspace,
@@ -121,6 +124,8 @@ pub use login::{
     LoginBackup, LoginBackupDecision, LoginBackupGate, LoginBackupOutcome, LoginBackupQuestion,
     NotAsking, SessionLogin, BACKUP_VAULT_LOCKED,
 };
+pub use routes::{JobRoute, LogInError};
+use routes::{PlanJumps, Routes};
 pub use run::{
     check, console_left_logged_in, console_may_be_logged_in, output_cut, start, FetchedFile,
     HostResult, HostState, Job, JobCanceller, JobEvent, JobOptions, JobReport, SentFile,
@@ -259,6 +264,12 @@ pub struct JobPlan {
     pub default_parallel: usize,
     /// What the job sets for itself ([`JobPlan::with_settings`], #157).
     pub settings: JobSettings,
+    /// The ways through jump hosts its hosts are reached by (#125), in the
+    /// order they were found; `[]` when all are reached directly.
+    pub routes: Vec<JobRoute>,
+    /// Keeps the open ones it counts on.
+    #[serde(skip)]
+    jumps: PlanJumps,
 }
 
 /// The local file a file job sends, as planned.
@@ -301,6 +312,9 @@ struct PlannedScript {
     /// The credential profiles the job's token gives out: its hosts' and
     /// their jump hosts' (#95).
     profiles: Vec<String>,
+    /// How its hosts are reached, those not reached directly: the only ways
+    /// the app opens tunnels by for it (#125).
+    ways: BTreeMap<HostId, Way>,
 }
 
 /// What the interpreter of a script step runs.
@@ -723,6 +737,8 @@ impl JobPlan {
         for host in &mut self.hosts {
             host.work.forget_logins();
         }
+        // Nor does it hold a way in: the job it started does.
+        self.jumps = PlanJumps::default();
     }
 
     /// Whether any host still holds a login to run with (a target, an
@@ -1475,11 +1491,17 @@ pub enum SkipReason {
     /// Opening the host in a terminal asks, and can remember the answer.
     #[error("its private key {key_file} is encrypted and no passphrase is stored or given in this run of the app, and a job cannot ask for one")]
     KeyNeedsPassphrase { key_file: String },
-    /// Its login (or a jump host's) uses the file of a security key (#124),
-    /// which signs only once it is touched. Also one made without that
-    /// (`no-touch-required`): Windows asks for the touch all the same.
-    #[error("its login uses the security key file {key_file}, which needs a touch each time, and a job cannot ask for one")]
-    KeyNeedsTouch { key_file: String },
+    /// Its login uses the file of a security key (#124), which signs only
+    /// once it is touched; or `jump_host`'s does, and the app is not logged
+    /// in to that one already (#125). Also a key made without the touch
+    /// (`no-touch-required`): Windows asks for it all the same.
+    #[error("{}", key_needs_touch(.key_file, .jump_host))]
+    KeyNeedsTouch {
+        key_file: String,
+        /// The jump host whose login it is; `None`: the host's own.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        jump_host: Option<String>,
+    },
     /// Sending a file with no destination typed, and its platform gives
     /// no file folder.
     #[error("{}", no_destination(.platform))]
@@ -1569,6 +1591,16 @@ fn no_destination(platform: &Option<String>) -> String {
             format!("its platform {platform} has no file folder, and no destination was typed")
         }
     }
+}
+
+fn key_needs_touch(key_file: &str, jump_host: &Option<String>) -> String {
+    let login = match jump_host {
+        None => "its login".to_owned(),
+        Some(jump_host) => format!("the login to its jump host {jump_host}"),
+    };
+    format!(
+        "{login} uses the security key file {key_file}, which needs a touch each time, and a job cannot ask for one"
+    )
 }
 
 /// `names` as written in a template: `{{site}}, {{rack}}`.
@@ -1669,6 +1701,7 @@ fn plan_hosts(
             run: ScriptRun::File(workspace.script_file(path)?),
             scope: workspace.credential_scope(),
             profiles: Vec::new(),
+            ways: BTreeMap::new(),
         }),
         JobStep::Enrich => Some(PlannedScript {
             root: workspace.root().to_path_buf(),
@@ -1676,6 +1709,7 @@ fn plan_hosts(
             run: ScriptRun::Module(crate::enrich::ENRICH_MODULE),
             scope: workspace.credential_scope(),
             profiles: Vec::new(),
+            ways: BTreeMap::new(),
         }),
         _ => None,
     };
@@ -1704,7 +1738,10 @@ fn plan_hosts(
         file,
         unapproved_platforms: Vec::new(),
         settings: JobSettings::default(),
+        routes: Vec::new(),
+        jumps: PlanJumps::default(),
     };
+    let mut routes = Routes::default();
     for id in target_hosts(workspace, target)? {
         let Some(host) = workspace.resolve_host(&id) else {
             plan.skipped.push(SkippedHost {
@@ -1716,17 +1753,17 @@ fn plan_hosts(
             continue;
         };
         let runs = match step {
-            JobStep::Script { .. } => script_runnable(workspace, profiles, &host),
-            JobStep::Enrich => enrich_runnable(workspace, profiles, &host),
+            JobStep::Script { .. } => script_runnable(workspace, profiles, &host, &mut routes),
+            JobStep::Enrich => enrich_runnable(workspace, profiles, &host, &mut routes),
             JobStep::SendFile { destination, .. } => {
                 let name = plan.file.as_ref().map_or("", |file| file.name.as_str());
-                file_runnable(workspace, profiles, &host, destination, name)
+                file_runnable(workspace, profiles, &host, &mut routes, destination, name)
             }
             JobStep::FetchFile { path, .. } => {
                 let folder = fetch_folder.as_deref().expect("a fetch plans its folder");
-                fetch_runnable(workspace, profiles, &host, path, folder)
+                fetch_runnable(workspace, profiles, &host, &mut routes, path, folder)
             }
-            _ => runnable(workspace, profiles, &host, step),
+            _ => runnable(workspace, profiles, &host, &mut routes, step),
         };
         let guard = workspace.command_guard(&id);
         match runs {
@@ -1789,8 +1826,10 @@ fn plan_hosts(
         }
     }
 
+    routes.finish(&mut plan);
     if let Some(script) = &mut plan.script {
         script.profiles = script_profiles(workspace, &plan.hosts);
+        script.ways = script_ways(workspace, &plan.hosts);
     }
     if let Some(folder) = &fetch_folder {
         fetch::assign_folders(folder, &mut plan.hosts);
@@ -2042,6 +2081,7 @@ fn runnable(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
     host: &ResolvedHost,
+    routes: &mut Routes,
     step: &JobStep,
 ) -> Result<(HostWork, String), SkipReason> {
     let id = &host.host.id;
@@ -2109,16 +2149,8 @@ fn runnable(
             profiles.jump_hosts(id).map_err(SkipReason::from)?
         }
     };
-    if let Some(jump) = jump_hosts.iter().find(|j| j.auth == SshAuth::Prompt) {
-        return Err(SkipReason::JumpHostNeedsLogin {
-            jump_host: jump.name.clone(),
-        });
-    }
+    way_in(profiles, host, routes, &jump_hosts)?;
     let (target, console, keys) = if let Some(way) = console_way {
-        // Only the jump hosts have keys of their own to unlock.
-        let mut hops = host.ssh_target_with(String::new(), SshAuth::Prompt);
-        hops.jump_hosts = jump_hosts;
-        no_person_needed(&hops)?;
         let console = console_session(profiles, id, way, listed)?;
         let keys = match &console.target {
             ConsoleTarget::Telnet(telnet) => KeyPlace::of_jumps(&telnet.jump_hosts),
@@ -2127,7 +2159,7 @@ fn runnable(
         (None, Some(console), keys)
     } else {
         let target = profiles.profile_target(id).map_err(SkipReason::from)?;
-        no_person_needed(&target)?;
+        no_person_needed(&target.auth)?;
         let keys = KeyPlace::of(&target);
         (Some(target), None, keys)
     };
@@ -2224,6 +2256,7 @@ fn script_runnable(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
     host: &ResolvedHost,
+    routes: &mut Routes,
 ) -> Result<(HostWork, String), SkipReason> {
     if let Some(profile) = &host.settings.credential_profile {
         let name = &profile.value;
@@ -2233,7 +2266,7 @@ fn script_runnable(
             });
         }
     }
-    let keys = tunnelled(workspace, profiles, host)?;
+    let keys = tunnelled(workspace, profiles, host, routes)?;
     let work = HostWork {
         keys,
         target: None,
@@ -2279,6 +2312,7 @@ fn enrich_runnable(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
     host: &ResolvedHost,
+    routes: &mut Routes,
 ) -> Result<(HostWork, String), SkipReason> {
     let id = &host.host.id;
     let protocol = host.settings.protocol.value;
@@ -2303,7 +2337,7 @@ fn enrich_runnable(
             return Err(SkipReason::NoProfile)
         }
     };
-    let mut keys = tunnelled(workspace, profiles, host)?;
+    let mut keys = tunnelled(workspace, profiles, host, routes)?;
     if keys.is_empty() {
         // Reached directly, the script checks the device's key against the
         // app's and refuses an untrusted one (enodix.enrich), as a tunnel
@@ -2365,7 +2399,11 @@ fn local_file(path: &str) -> Result<PlannedFile, PlanError> {
 /// The credential profile a file job logs in to `host` with, or why it
 /// cannot: it is not reached over SSH, has no stored profile, or sits
 /// behind a jump host that would ask for a login.
-fn file_login(profiles: &Profiles<'_>, host: &ResolvedHost) -> Result<String, SkipReason> {
+fn file_login(
+    profiles: &Profiles<'_>,
+    host: &ResolvedHost,
+    routes: &mut Routes,
+) -> Result<String, SkipReason> {
     let id = &host.host.id;
     let protocol = host.settings.protocol.value;
     if protocol != Protocol::Ssh {
@@ -2383,11 +2421,7 @@ fn file_login(profiles: &Profiles<'_>, host: &ResolvedHost) -> Result<String, Sk
         }
     };
     let jump_hosts = profiles.jump_hosts(id).map_err(SkipReason::from)?;
-    if let Some(jump) = jump_hosts.iter().find(|j| j.auth == SshAuth::Prompt) {
-        return Err(SkipReason::JumpHostNeedsLogin {
-            jump_host: jump.name.clone(),
-        });
-    }
+    way_in(profiles, host, routes, &jump_hosts)?;
     Ok(profile)
 }
 
@@ -2399,11 +2433,12 @@ fn fetch_runnable(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
     host: &ResolvedHost,
+    routes: &mut Routes,
     path: &str,
     folder: &std::path::Path,
 ) -> Result<(HostWork, String), SkipReason> {
     let id = &host.host.id;
-    let profile = file_login(profiles, host)?;
+    let profile = file_login(profiles, host, routes)?;
     let remote = Template::parse(path.trim())
         .fill(&host.variables())
         .map_err(|missing| SkipReason::DestinationVariables {
@@ -2417,7 +2452,7 @@ fn fetch_runnable(
     let definition = listed.map(|listed| listed.definition.clone());
     let platform = host.settings.platform.as_ref().map(|p| p.value.clone());
     let target = profiles.profile_target(id).map_err(SkipReason::from)?;
-    no_person_needed(&target)?;
+    no_person_needed(&target.auth)?;
     let work = HostWork {
         keys: KeyPlace::of(&target),
         target: Some(target),
@@ -2459,11 +2494,12 @@ fn file_runnable(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
     host: &ResolvedHost,
+    routes: &mut Routes,
     destination: &str,
     name: &str,
 ) -> Result<(HostWork, String), SkipReason> {
     let id = &host.host.id;
-    let profile = file_login(profiles, host)?;
+    let profile = file_login(profiles, host, routes)?;
     let listed = workspace.host_platform_listed(id);
     let definition = listed.map(|listed| listed.definition.clone());
     let platform = host.settings.platform.as_ref().map(|p| p.value.clone());
@@ -2499,7 +2535,7 @@ fn file_runnable(
             })?
     };
     let target = profiles.profile_target(id).map_err(SkipReason::from)?;
-    no_person_needed(&target)?;
+    no_person_needed(&target.auth)?;
     let work = HostWork {
         keys: KeyPlace::of(&target),
         target: Some(target),
@@ -2538,6 +2574,7 @@ fn tunnelled(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
     host: &ResolvedHost,
+    routes: &mut Routes,
 ) -> Result<Vec<KeyPlace>, SkipReason> {
     let protocol = host.settings.protocol.value;
     if protocol == Protocol::Serial {
@@ -2560,31 +2597,71 @@ fn tunnelled(
     let jump_hosts = profiles
         .jump_hosts(&host.host.id)
         .map_err(SkipReason::from)?;
-    match jump_hosts.iter().find(|jump| jump.auth == SshAuth::Prompt) {
-        Some(jump) => Err(SkipReason::BehindJumpHost {
-            jump_host: jump.name.clone(),
-        }),
-        None => {
-            // As `tunnel::plan` looks the device's key up.
-            let mut target = host.ssh_target_with(String::new(), SshAuth::Prompt);
-            target.jump_hosts = jump_hosts.clone();
-            // The tunnel cannot ask for a hop's key passphrase either.
-            no_person_needed(&target)?;
-            Ok(KeyPlace::of(&target))
-        }
-    }
+    ways_through(profiles, host, routes, &jump_hosts).map_err(|reason| match reason {
+        SkipReason::JumpHostNeedsLogin { jump_host } => SkipReason::BehindJumpHost { jump_host },
+        reason => reason,
+    })?;
+    // As `tunnel::plan` looks the device's key up.
+    let mut target = host.ssh_target_with(String::new(), SshAuth::Prompt);
+    target.jump_hosts = jump_hosts;
+    Ok(KeyPlace::of(&target))
 }
 
-/// Leaves out a host whose login to `target` (or to a jump host) needs a
-/// person each time: to type a passphrase or touch a security key.
-fn no_person_needed(target: &crate::session::SshTarget) -> Result<(), SkipReason> {
-    use crate::session::KeyNeeds;
-    let Some((key_file, needs)) = crate::session::key_needing_person(target) else {
+/// Notes the way of `host` through `jump_hosts` in `routes`; refused if a
+/// jump host on it would ask what a job cannot answer, and its connection is
+/// not open already (#125).
+fn ways_through(
+    profiles: &Profiles<'_>,
+    host: &ResolvedHost,
+    routes: &mut Routes,
+    jump_hosts: &[JumpHost],
+) -> Result<(), SkipReason> {
+    // A proxy that cannot be had fails the host where its target is worked
+    // out, saying so.
+    let proxy = match jump_hosts {
+        [] => None,
+        _ => profiles.proxy_of(host).ok().flatten(),
+    };
+    Ok(routes.through(&host.host.id, jump_hosts, proxy.as_ref())?)
+}
+
+/// [`ways_through`], for a job that logs in to the host itself: one whose
+/// own login needs a touch is left out for that, as logging in to its jump
+/// hosts would not bring it back.
+fn way_in(
+    profiles: &Profiles<'_>,
+    host: &ResolvedHost,
+    routes: &mut Routes,
+    jump_hosts: &[JumpHost],
+) -> Result<(), SkipReason> {
+    let Err(reason) = ways_through(profiles, host, routes, jump_hosts) else {
+        return Ok(());
+    };
+    let id = &host.host.id;
+    if host.settings.protocol.value == Protocol::Ssh {
+        let own = profiles.profile_target(id).ok();
+        let own = own.and_then(|target| no_person_needed(&target.auth).err());
+        if let Some(own @ SkipReason::KeyNeedsTouch { .. }) = own {
+            routes.forget(id);
+            return Err(own);
+        }
+    }
+    Err(reason)
+}
+
+/// Leaves out a host whose own login needs a person each time: to type a
+/// passphrase or touch a security key. Its jump hosts' are looked at with
+/// its way ([`ways_through`]).
+fn no_person_needed(auth: &SshAuth) -> Result<(), SkipReason> {
+    let Some((key_file, needs)) = login_needing_person(auth) else {
         return Ok(());
     };
     let key_file = key_file.display().to_string();
     Err(match needs {
-        KeyNeeds::Touch => SkipReason::KeyNeedsTouch { key_file },
+        KeyNeeds::Touch => SkipReason::KeyNeedsTouch {
+            key_file,
+            jump_host: None,
+        },
         KeyNeeds::Passphrase => SkipReason::KeyNeedsPassphrase { key_file },
     })
 }
@@ -2607,6 +2684,17 @@ fn script_profiles(workspace: &Workspace, hosts: &[PlannedHost]) -> Vec<String> 
         }
     }
     profiles
+}
+
+/// How a script job's hosts are reached through jump hosts or a proxy.
+fn script_ways(workspace: &Workspace, hosts: &[PlannedHost]) -> BTreeMap<HostId, Way> {
+    hosts
+        .iter()
+        .filter_map(|planned| {
+            let host = workspace.resolve_host(&planned.id)?;
+            Some((planned.id.clone(), Way::of(workspace, &host)?))
+        })
+        .collect()
 }
 
 /// Why a host is left out when its login cannot be had.

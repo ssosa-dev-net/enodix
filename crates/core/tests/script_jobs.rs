@@ -122,6 +122,7 @@ fn options(interpreter: &Path) -> JobOptions {
             cli: Some("C:/somewhere/enodix-cli.exe".into()),
             environment: vec![("ENODIX_TEST_EXTRA".into(), "extra-value".into())],
             agent: None,
+            tunnels: None,
         }),
         ..JobOptions::default()
     }

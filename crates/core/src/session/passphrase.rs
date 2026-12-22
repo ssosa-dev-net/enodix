@@ -16,7 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use russh::keys::load_secret_key;
 use zeroize::Zeroize;
 
-use super::{KeyOwner, SshAuth, SshTarget};
+use super::{KeyOwner, SshAuth};
 
 /// How many passphrases a login asks for before it gives up.
 pub const PASSPHRASE_ATTEMPTS: u32 = 3;
@@ -181,23 +181,21 @@ fn encrypted(key_file: &Path) -> bool {
     )
 }
 
-/// The key file `target` (or one of its jump hosts) logs in with that is
-/// encrypted, has no passphrase stored and none given in this run of the
-/// app: a login that would have to ask.
-pub(super) fn key_needing_passphrase(target: &SshTarget) -> Option<PathBuf> {
-    std::iter::once(&target.auth)
-        .chain(target.jump_hosts.iter().map(|jump| &jump.auth))
-        .find_map(|auth| match auth {
-            SshAuth::PrivateKey {
-                key_file,
-                passphrase,
-                ..
-            } if passphrase.as_deref().is_none_or(str::is_empty)
-                && !has_remembered(key_file)
-                && encrypted(key_file) =>
-            {
-                Some(key_file.clone())
-            }
-            _ => None,
-        })
+/// The key file `auth` logs in with, if it is encrypted, has no passphrase
+/// stored and none given in this run of the app: a login that would have to
+/// ask.
+pub(super) fn login_needing_passphrase(auth: &SshAuth) -> Option<PathBuf> {
+    match auth {
+        SshAuth::PrivateKey {
+            key_file,
+            passphrase,
+            ..
+        } if passphrase.as_deref().is_none_or(str::is_empty)
+            && !has_remembered(key_file)
+            && encrypted(key_file) =>
+        {
+            Some(key_file.clone())
+        }
+        _ => None,
+    }
 }

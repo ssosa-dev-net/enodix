@@ -78,7 +78,7 @@ use enodix_core::session::{
     TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus, Transport,
     TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
 };
-use enodix_core::session::{BreakPlan, BreakQuestion};
+use enodix_core::session::{BreakPlan, BreakQuestion, JumpUse, SharedJumps};
 use enodix_core::steps::{Recordings, StepRuns};
 use enodix_core::template::Variables;
 use enodix_core::update::{InstallKind, UpdateChecker, UpdateSource, UpdateStatus};
@@ -111,6 +111,7 @@ mod files;
 mod forwards;
 mod ftp;
 mod group;
+mod jumps;
 mod page_watch;
 mod paste_wait;
 mod python;
@@ -306,6 +307,8 @@ struct Shell {
     /// Who is asked for the secrets a profile keeps in a secret manager
     /// (#177).
     secret_lookups: SecretLookups,
+    /// The connections to jump hosts its sessions share (#125).
+    jumps: SharedJumps,
     workspace: Mutex<Option<Workspace>>,
     /// Reports changes to the open workspace's files; replaced with it.
     watcher: Mutex<Option<WorkspaceWatcher>>,
@@ -316,6 +319,13 @@ impl Shell {
     /// logins went before and the folders approved for them (#93). Locks
     /// nothing.
     fn profiles<'a>(&'a self, workspace: &'a Workspace) -> Profiles<'a> {
+        self.profiles_apart(workspace)
+            .with_shared_jumps(&self.jumps)
+    }
+
+    /// The same for what another process will run (a schedule): it has no
+    /// share in this app's connections to jump hosts (#125).
+    fn profiles_apart<'a>(&'a self, workspace: &'a Workspace) -> Profiles<'a> {
         Profiles::new(&*self.credentials, workspace)
             .with_places(self.places.clone())
             .with_approvals(self.approvals.clone())
@@ -434,7 +444,11 @@ impl Shell {
             }
         }
         answer_for(app, &workspace, &self.places);
-        *self.workspace() = Some(workspace);
+        let before = self.workspace().replace(workspace);
+        // Another's connections to jump hosts take nothing new (#125).
+        if let Some(before) = before.filter(|before| !same_folder(before.root(), &root)) {
+            self.jumps.workspace_closed(before.root());
+        }
         {
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
@@ -3394,6 +3408,8 @@ async fn job_start(
                 .map_err(|error| error.to_string())??;
             // The job's processes get its token for its hosts' logins.
             options.agent = Some(agent.0.clone());
+            // Its tunnels go over the app's own connections (#125).
+            options.tunnels = Some(jumps::tunnel_planner(&app, root.clone()));
             Some(options)
         }
         _ => None,
@@ -3878,6 +3894,7 @@ async fn session_open(
     python: State<'_, Arc<python::PythonSetup>>,
     preferred: State<'_, UserPreferences>,
     ticket: Option<String>,
+    restored: Option<bool>,
 ) -> Result<Opened, String> {
     let window = calling_window(&window)?;
     // A tab a restored layout made opens no session until the core has
@@ -3887,7 +3904,7 @@ async fn session_open(
         .map_err(|error| error.to_string())?;
     // A lock while the login is worked out keeps nothing of it (#96).
     let logins_as_of = manager.logins_generation();
-    let (made, options, record) = match target {
+    let (made, mut options, record) = match target {
         ConnectTarget::Quick {
             host,
             port,
@@ -4057,6 +4074,11 @@ async fn session_open(
             ticket.as_deref(),
         )?,
     };
+    // The app opens a layout's tabs, many at once: they do not each try a
+    // login their jump host has just refused (#125).
+    if restored.unwrap_or_default() {
+        options.jumps = JumpUse::restored();
+    }
     let (encrypted, transport) = match &made {
         Made::Quick(target) | Made::Host(HostSession { target, .. }) => {
             (target.encrypted(), target.transport())
@@ -4238,6 +4260,8 @@ fn host_options(
         // A terminal opens the user's own forwards of the host, kept on
         // this computer (#126; the core reads and checks them).
         own_forwards: true,
+        // By hand, unless `session_open` says a layout brought it back.
+        jumps: JumpUse::default(),
         // The user sits at it, to touch a security key (#124).
         attended: true,
     }
@@ -4675,6 +4699,14 @@ impl Consumer for Channels {
             SessionEvent::Waiting(what) => self.state.send(StateMessage::Connecting {
                 waiting: Some(what),
             }),
+            SessionEvent::SharedJumps(shared) => {
+                let message = jumps::SessionJumps {
+                    id: self.session.0,
+                    jumps: shared,
+                };
+                let _ = self.app.emit(jumps::SESSION_JUMPS_EVENT, message);
+                Ok(())
+            }
             SessionEvent::LoginAnswered(answered) => {
                 let message = LoginAnsweredMessage {
                     id: self.session.0,
@@ -5122,6 +5154,8 @@ fn layout_reset(
     }
     // Nor a Port forwards tab (#126): their ports close.
     port_forwards.connections.close_all();
+    // Nor a pre-flight whose jump hosts are being logged in to (#125).
+    app.state::<jumps::JumpLogins>().give_up_all();
     let view = {
         let mut windows = tabs.lock();
         windows.reset(window).map_err(|error| error.to_string())?;
@@ -6220,6 +6254,9 @@ fn adopt_preferences(
     if let Some(lock) = app.try_state::<VaultLock>() {
         lock.0.set_lock_with_computer(next.vault_lock_with_computer);
     }
+    if next.jump_sharing() != current.jump_sharing() {
+        shell.jumps.set_sharing(next.jump_sharing());
+    }
     if next.secret_manager_programs != current.secret_manager_programs {
         app.state::<secret_managers::ManagerClients>().adopt(&next);
     }
@@ -7171,6 +7208,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 known_hosts,
             });
             app.manage(tabs);
+            app.manage(jumps::JumpLogins::default());
             // The paste plans given out and not yet sent (#116).
             app.manage(PasteGate::new());
             app.manage(PasteStops::default());
@@ -7238,6 +7276,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             access.set_secret_lookups(&secret_lookups);
             locker.watch_secret_lookups(&secret_lookups);
             app.manage(clients);
+            let shared_jumps = app.state::<SessionManager>().shared_jumps();
+            shared_jumps.set_sharing(preferences.jump_sharing());
+            jumps::tell_windows(app.handle().clone(), shared_jumps.clone());
             app.manage(UserPreferences(Mutex::new(preferences)));
             app.manage(VaultLock(locker.clone()));
             // The computer locking or going to sleep (#96): the core locks
@@ -7322,6 +7363,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     .with_activity(activity.clone()),
                 credentials,
                 secret_lookups,
+                jumps: shared_jumps,
                 workspace: Mutex::new(None),
                 watcher: Mutex::new(None),
             });
@@ -7391,6 +7433,13 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             forwards::host_forwards_start,
             forwards::host_forwards_stop,
             forwards::host_forwards_close,
+            jumps::shared_jumps_list,
+            jumps::shared_jumps_in_use,
+            jumps::shared_jumps_close,
+            jumps::job_jumps_log_in,
+            jumps::job_jumps_answer,
+            jumps::job_jumps_decide_host_key,
+            jumps::job_jumps_cancel,
             files::files_open,
             files::files_answer,
             files::files_decide_host_key,
@@ -7727,6 +7776,8 @@ fn end_with_the_app(app: &AppHandle) {
     if left > 0 {
         eprintln!("{left} job(s) had not ended when the app closed");
     }
+    // After the jobs that use them.
+    jumps::close_on_exit(app);
     if let Some(setup) = setup {
         if !setup.wait(until.saturating_duration_since(std::time::Instant::now())) {
             eprintln!("the Python setup had not stopped when the app closed");

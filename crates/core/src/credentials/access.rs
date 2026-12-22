@@ -42,7 +42,7 @@
 //! is new. The agent also slows down a connection that keeps getting
 //! nothing ([`REFUSALS_BEFORE_DELAY`], [`REFUSAL_DELAY`]).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -53,7 +53,8 @@ use serde::Serialize;
 use super::SecretLookups;
 use crate::names;
 use crate::script_sessions::ScriptRun;
-use crate::workspace::Workspace;
+use crate::tunnel::{JobTunnels, TunnelState, TunnelStatus};
+use crate::workspace::{HostId, Workspace};
 
 /// The variable a job's processes find their token in.
 pub const AGENT_TOKEN_VARIABLE: &str = "ENODIX_AGENT_TOKEN";
@@ -221,6 +222,8 @@ impl fmt::Debug for AgentToken {
 pub enum AgentRequestKind {
     Profile,
     Secret,
+    /// Tunnels to hosts of a script job (#125).
+    Tunnel,
 }
 
 /// One request the agent was asked (or several the same, refused), as the
@@ -234,7 +237,8 @@ pub struct AgentRequest {
     pub kind: AgentRequestKind,
     /// The workspace's credential scope it was asked in.
     pub scope: String,
-    /// The profile's or the secret's name, as asked.
+    /// The profile's or the secret's name, as asked; for tunnels, the hosts
+    /// (the first few of many), and what they were opened through.
     pub name: String,
     /// The asking program's file, if the system says.
     pub program: Option<String>,
@@ -374,6 +378,8 @@ struct Grant {
     /// until the grant ends (#177). `None` until the folders no client is
     /// run from are known ([`JobGrant::keep_clients_out_of`]).
     lookups: Option<SecretLookups>,
+    /// What opens tunnels for its script (#125), if the app does.
+    tunnels: Option<JobTunnels>,
 }
 
 impl Grant {
@@ -388,7 +394,7 @@ impl Grant {
             return Some("the job's token is for another workspace".into());
         }
         match kind {
-            AgentRequestKind::Secret => None,
+            AgentRequestKind::Secret | AgentRequestKind::Tunnel => None,
             AgentRequestKind::Profile if self.profiles.contains(&names::folded(name.trim())) => {
                 None
             }
@@ -765,6 +771,7 @@ impl AgentAccess {
                     .collect(),
                 held: Held::NotStarted,
                 lookups: None,
+                tunnels: None,
             },
         );
         drop(state);
@@ -805,6 +812,58 @@ impl AgentAccess {
             grant.root.clone(),
             grant.started_ms,
         ))
+    }
+
+    /// What opens tunnels to `hosts` for the script run `asker` belongs to,
+    /// proven by `token` as for its sessions ([`Self::script_run`]). The
+    /// request is kept and reported, as a login's is ([`Self::check`]):
+    /// refused at once, else once it is known how each host went.
+    pub(crate) fn script_tunnels<'a>(
+        &'a self,
+        asker: &'a Asker,
+        token: Option<&AgentToken>,
+        hosts: &[HostId],
+    ) -> Result<(JobTunnels, TunnelsAsked<'a>), String> {
+        let run = self.script_run(asker, token).and_then(|run| {
+            token
+                .and_then(|token| self.lock().grants.get(token)?.tunnels.clone())
+                .map(|tunnels| (run, tunnels))
+                .ok_or_else(|| "this app opens no tunnels for the script".to_string())
+        });
+        let asked = |scope: &str, job: Option<String>, outside: bool| TunnelsAsked {
+            access: self,
+            asker,
+            scope: scope.to_string(),
+            verdict: Verdict {
+                job,
+                outside,
+                approval: None,
+            },
+            hosts: hosts.to_vec(),
+        };
+        match run {
+            Ok((run, tunnels)) => Ok((tunnels, asked(run.scope(), Some(run.job().into()), false))),
+            Err(message) => {
+                // Whose token it is, and why it is worth nothing, for the
+                // user: the asker is told less.
+                let (scope, (job, outside, decision)) = {
+                    let state = self.lock();
+                    let own = state.grants.values().find(|grant| grant.has(asker));
+                    let shown = token.and_then(|token| state.grants.get(token));
+                    let scope = own.or(shown).map_or("", |grant| &grant.scope).to_string();
+                    let kind = AgentRequestKind::Tunnel;
+                    let decided = decide(&state, asker, token, None, kind, &scope, "");
+                    (scope, decided)
+                };
+                let why = match decision {
+                    Decision::Refuse(why) => why,
+                    _ if outside => "it showed no job's token".into(),
+                    _ => message.clone(),
+                };
+                asked(&scope, job, outside).refused(&why);
+                Err(message)
+            }
+        }
     }
 
     /// Whether `asker`, showing `token` and `approval`, may have the
@@ -1015,6 +1074,87 @@ impl AgentAccess {
     }
 }
 
+/// A script's request for tunnels (#125), kept in the list of what was asked
+/// ([`AgentAccess::recent`]) however it ends.
+pub(crate) struct TunnelsAsked<'a> {
+    access: &'a AgentAccess,
+    asker: &'a Asker,
+    scope: String,
+    verdict: Verdict,
+    /// Those nothing was kept about yet.
+    hosts: Vec<HostId>,
+}
+
+impl TunnelsAsked<'_> {
+    /// How each host went: one entry for all that go through the same jump
+    /// hosts, and one for all refused for the same reason.
+    pub(crate) fn opened(mut self, tunnels: &JobTunnels, status: &[TunnelStatus]) {
+        self.hosts.clear();
+        let mut opened: BTreeMap<String, Vec<HostId>> = BTreeMap::new();
+        let mut refused: BTreeMap<&str, Vec<HostId>> = BTreeMap::new();
+        for TunnelStatus { host, state } in status {
+            let hosts = match state {
+                TunnelState::Listening { .. } => opened
+                    .entry(tunnels.through(host).unwrap_or_default())
+                    .or_default(),
+                TunnelState::Refused { reason } => refused.entry(reason).or_default(),
+            };
+            hosts.push(host.clone());
+        }
+        for (through, hosts) in opened {
+            self.keep(&format!("{} through {through}", named(&hosts)), None);
+        }
+        for (reason, hosts) in refused {
+            self.keep(&named(&hosts), Some(reason));
+        }
+    }
+
+    /// None was opened: `why`.
+    pub(crate) fn refused(mut self, why: &str) {
+        let hosts = std::mem::take(&mut self.hosts);
+        if !hosts.is_empty() {
+            self.keep(&named(&hosts), Some(why));
+        }
+    }
+
+    fn keep(&self, name: &str, refused: Option<&str>) {
+        let found = refused.is_none();
+        self.access.record(
+            self.asker,
+            AgentRequestKind::Tunnel,
+            &self.scope,
+            name,
+            &self.verdict,
+            refused.map(str::to_string),
+            found,
+        );
+    }
+}
+
+impl Drop for TunnelsAsked<'_> {
+    /// The asker went away while they were being opened: a jump host may
+    /// have been logged in to by then.
+    fn drop(&mut self) {
+        if !self.hosts.is_empty() {
+            self.keep(
+                &named(&self.hosts),
+                Some("it went away before they were open"),
+            );
+        }
+    }
+}
+
+/// `hosts` for the user, the first few of many.
+fn named(hosts: &[HostId]) -> String {
+    const NAMED: usize = 3;
+    let names: Vec<&str> = hosts.iter().take(NAMED).map(HostId::as_str).collect();
+    let more = hosts.len().saturating_sub(NAMED);
+    match more {
+        0 => names.join(", "),
+        more => format!("{} and {more} more", names.join(", ")),
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1174,6 +1314,13 @@ impl JobGrant {
         }
     }
 
+    /// The job's script may ask for `tunnels` (#125).
+    pub(crate) fn offer_tunnels(&self, tunnels: JobTunnels) {
+        if let Some(grant) = self.access.lock().grants.get_mut(&self.token) {
+            grant.tunnels = Some(tunnels);
+        }
+    }
+
     /// The script run this grant is for (#161), as its processes are
     /// recognised by [`crate::script_sessions::ScriptSessions`]: what the
     /// app tells a script's requests by, and what a test drives sessions
@@ -1206,8 +1353,13 @@ impl JobGrant {
 impl Drop for JobGrant {
     fn drop(&mut self) {
         let grant = self.access.lock().grants.remove(&self.token);
-        if let Some(lookups) = grant.and_then(|grant| grant.lookups) {
-            lookups.end();
+        if let Some(grant) = grant {
+            if let Some(lookups) = grant.lookups {
+                lookups.end();
+            }
+            if let Some(tunnels) = grant.tunnels {
+                tunnels.end();
+            }
         }
         if let Some(ended) = self
             .access

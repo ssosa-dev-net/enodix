@@ -977,6 +977,64 @@ host-key check and **Legacy crypto** setting, and then to the device.
 A failure on the way says which jump host it was. A banner a jump host sends
 comes first, under a grey line naming the host.
 
+### Shared connections to jump hosts
+
+The connection to a jump host is kept once it is logged in, and used again: the
+next session, Files tab, Port forwards tab, job or script tunnel through the
+same jump host goes over it, with no login, no one-time code to answer and no
+[security key](credentials.md#security-keys) to touch. Only the way to the
+device is shared. Each session still logs in to its device itself.
+
+It is used again only when everything about that login is the same, for every
+jump host on the way: the workspace and its folder, the jump host, its
+address, port, username and credential profile with what is stored in it, its
+**Legacy crypto** setting and the proxy. A jump host whose key you trusted
+**once**, or whose proxy command you allowed for one session, is that
+session's alone. Each time, the app looks again at the host key, the proxy
+command's approval and the key or certificate it logged in with.
+
+- **What you see.** The header says **shared connection**, with who logged in
+  and since when in its tooltip, and a dim line in the terminal says so when
+  the session did not log in to the jump host itself (its banner is then not
+  shown again). The status line counts the connections. Two tabs opened at
+  once ask one login: the second waits for the first, and says so. If you
+  cancel the first, the second asks for itself.
+- **How long.** As long as something uses it, and 5 minutes after. Change it in
+  Preferences, **Share jump host logins**: never, only while something uses
+  it, or 1 to 60 minutes after.
+- **12 hours at most.** A login serves new sessions for 12 hours, however much
+  the connection is used. The next session after that logs in again, and
+  answers the code or touches the key again. Nothing that is open is cut off:
+  the old connection closes with its last session, and a job that was running
+  goes on over it to its other hosts.
+- **Closing them.** **Close shared connections** is in the palette, in the menu
+  of a session that uses one, and behind the status line's count. It asks
+  first, saying how many tabs, tunnels and jobs use them. Those sessions end
+  and do not reconnect by themselves; a running job's hosts behind that jump
+  host fail.
+- **When one is lost**, every session over it ends as a lost connection, naming
+  the jump host. With **Reconnect automatically** they come back over one new
+  login. If that needs a touch of a security key and nobody touches it, they
+  all say so, rather than ask one after the other.
+- **Locking the computer or the vault**, or switching workspace: no new session
+  or job goes over it any more. Open sessions and running jobs go on, and it
+  closes with the last of them.
+- **Changing or deleting the profile** it logged in with, or a host key that is
+  no longer trusted: open sessions go on, but nothing new goes over it, not
+  even from a running job. The job's next hosts, or its script's tunnels, log
+  in to the jump host again, with the login the job was started with, and fail
+  if the jump host asks for a code or a touch, or its key is refused. That new
+  connection is the job's alone and ends with it. If a login must not be used
+  again at once, cancel the job as well.
+- **A jump host that allows only so many sessions on one connection**: when it
+  is full, the app logs in again, so a jump host that asks for a code or a
+  touch asks for another one. A job never answers, so its hosts that find no
+  room fail with that reason.
+
+What a kept connection lets the app do, and what it lets somebody at your
+computer do, is in [the trust page](../trust.md#shared-connections-to-jump-hosts).
+If your jump host has to see a login for each session, choose never.
+
 ## Proxies
 
 Some hosts can only be reached through a proxy: a corporate web proxy, or a

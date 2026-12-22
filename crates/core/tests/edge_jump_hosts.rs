@@ -56,6 +56,7 @@ impl Chain {
             auth: SshAuth::Password(PASSWORD.into()),
             legacy_crypto: false,
             connect_timeout: SHORT,
+            owner: None,
         }
     }
 
@@ -75,6 +76,25 @@ async fn open(manager: &SessionManager, target: SshTarget) -> (SessionId, Sessio
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
     output_ending_with(&mut events, PROMPT).await;
     (id, events)
+}
+
+/// The connection was lost, and the reason names a jump host of the chain
+/// when one was (#125): the one that went, or one beyond it, which its
+/// going takes along and which may be missed first. `silent`: the device's
+/// own connection may be missed first too, and names none.
+fn assert_lost_at(reason: &CloseReason, hop: usize, silent: bool) {
+    assert!(reason.allows_auto_reconnect(), "{reason:?}");
+    match reason {
+        CloseReason::JumpHostLost { name } => {
+            let named = HOPS.iter().position(|known| known == name).unwrap();
+            assert!(named >= hop, "{name} was named, {} went", HOPS[hop]);
+        }
+        // Only the device's own connection has no jump host to name.
+        reason => {
+            assert_eq!(*reason, CloseReason::ConnectionLost);
+            assert!(silent || hop == HOPS.len() - 1, "{} went", HOPS[hop]);
+        }
+    }
 }
 
 /// Opens a session through the chain and checks it works.
@@ -98,7 +118,7 @@ async fn a_hop_of_the_chain_going_silent_during_a_session_ends_it_as_lost_in_bou
         let started = Instant::now();
         let (_, reason) = output_until_closed(&mut events, NOTICED).await;
 
-        assert_eq!(reason, CloseReason::ConnectionLost, "{}", HOPS[hop]);
+        assert_lost_at(&reason, hop, true);
         eprintln!(
             "{} silent: noticed after {:?}",
             HOPS[hop],
@@ -118,7 +138,7 @@ async fn a_hop_of_the_chain_dropping_during_a_session_ends_it_as_lost() {
         chain.links[hop].cut();
         let (_, reason) = output_until_closed(&mut events, NOTICED).await;
 
-        assert_eq!(reason, CloseReason::ConnectionLost, "{}", HOPS[hop]);
+        assert_lost_at(&reason, hop, false);
     })
     .await;
 }
@@ -292,10 +312,10 @@ async fn sessions_through_one_jump_host_all_end_when_it_goes_and_not_before() {
     chain.links[0].stall();
     for (_, events) in &mut sessions {
         let (_, reason) = output_until_closed(events, NOTICED).await;
-        assert_eq!(reason, CloseReason::ConnectionLost);
+        assert_lost_at(&reason, 0, true);
     }
     let (_, reason) = output_until_closed(&mut second_events, NOTICED).await;
-    assert_eq!(reason, CloseReason::ConnectionLost);
+    assert_lost_at(&reason, 0, true);
 }
 
 /// Plays `case` for each hop of the chain at once (each on a chain of its

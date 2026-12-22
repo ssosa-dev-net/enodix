@@ -99,6 +99,8 @@ pub struct Reported {
     pub login_answered: Option<super::LoginAnswered>,
     /// What the connecting session waits for (#413), until the next state.
     pub waiting: Option<String>,
+    /// The shared connections to jump hosts it goes over (#125).
+    pub shared_jumps: Vec<super::SharedJumpUse>,
 }
 
 impl Reported {
@@ -110,6 +112,7 @@ impl Reported {
                 self.waiting = None;
             }
             SessionEvent::Waiting(what) => self.waiting = what.clone(),
+            SessionEvent::SharedJumps(shared) => self.shared_jumps = shared.clone(),
             SessionEvent::Algorithms(algorithms) => self.algorithms = Some(algorithms.clone()),
             SessionEvent::LogFailed(failure) => self.log_failure = Some(failure.clone()),
             SessionEvent::Backup(outcome) => self.backup = Some(outcome.clone()),

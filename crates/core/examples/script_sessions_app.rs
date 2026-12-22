@@ -259,6 +259,7 @@ async fn main() {
             cli: std::env::var_os("ENODIX_CLI").map(PathBuf::from),
             environment: vec![(OsString::from("ENODIX_DATA_DIR"), OsString::from(data))],
             agent: Some(access.clone()),
+            tunnels: None,
         }),
         ..JobOptions::default()
     };

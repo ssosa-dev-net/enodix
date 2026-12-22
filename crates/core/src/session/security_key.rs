@@ -16,7 +16,7 @@
 //!
 //! Nothing is asked of a security key when nobody is there to touch it
 //! ([`super::OpenOptions::attended`]): jobs leave such hosts out when they
-//! are planned ([`key_needing_person`]).
+//! are planned ([`login_needing_person`]).
 
 #[cfg(any(windows, test))]
 mod answer;
@@ -45,7 +45,6 @@ pub use helper::SshSkHelper;
 
 use super::{
     passphrase, LoginPrompt, LoginQuestion, OpenError, Prompter, QuestionId, SessionEvent, SshAuth,
-    SshTarget,
 };
 
 /// How long one login may wait for its security key, from the first
@@ -99,6 +98,23 @@ pub enum SecurityKeyFailure {
     Unavailable(String),
     #[error("{0}")]
     Failed(String),
+}
+
+impl SecurityKeyFailure {
+    /// Whether another try with a person there may end otherwise (#125): one
+    /// who waited for this login then asks for the touch itself. Otherwise
+    /// the same comes of every try.
+    pub(super) fn takes_a_person(&self) -> bool {
+        match self {
+            Self::NobodyToTouch
+            | Self::NotFound
+            | Self::PinNeeded
+            | Self::PinRefused
+            | Self::Cancelled
+            | Self::TimedOut => true,
+            Self::NotForSsh { .. } | Self::Unavailable(_) | Self::Failed(_) => false,
+        }
+    }
 }
 
 /// One signature asked of a security key.
@@ -229,7 +245,7 @@ fn key_file_of(auth: &SshAuth) -> Option<&Path> {
 
 /// What a login with a key file needs a person for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyNeeds {
+pub(crate) enum KeyNeeds {
     /// To touch the security key.
     Touch,
     /// To type the passphrase: the file is encrypted, with none stored and
@@ -237,16 +253,14 @@ pub enum KeyNeeds {
     Passphrase,
 }
 
-/// The key file `target` (or one of its jump hosts) logs in with that needs
-/// a person each time, and what for. Jobs leave such a host out.
-pub fn key_needing_person(target: &SshTarget) -> Option<(PathBuf, KeyNeeds)> {
-    std::iter::once(&target.auth)
-        .chain(target.jump_hosts.iter().map(|jump| &jump.auth))
-        .filter_map(key_file_of)
-        .find(|key_file| application_of(key_file).is_some())
+/// The key file `auth` logs in with, if it needs a person each time, and
+/// what for (a touch before a passphrase: nothing stored spares it).
+pub(crate) fn login_needing_person(auth: &SshAuth) -> Option<(PathBuf, KeyNeeds)> {
+    key_file_of(auth)
+        .filter(|key_file| application_of(key_file).is_some())
         .map(|key_file| (key_file.to_owned(), KeyNeeds::Touch))
         .or_else(|| {
-            passphrase::key_needing_passphrase(target)
+            passphrase::login_needing_passphrase(auth)
                 .map(|key_file| (key_file, KeyNeeds::Passphrase))
         })
 }
@@ -429,6 +443,7 @@ impl<'a> KeySigner<'a> {
             }
             self.told = true;
             let said = Waiting::for_(self.prompter, what);
+            self.prompter.jumps.touch_asked();
             let signing = self.authenticator.sign(SecurityKeyRequest {
                 key: Arc::clone(&self.key),
                 data: data.to_vec(),
@@ -538,7 +553,7 @@ impl russh::Signer for KeySigner<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{QuestionIds, UserWait};
+    use crate::session::{JumpAccess, QuestionIds, UserWait};
 
     /// Never answers, and says when it was given up.
     struct Untouched(Arc<std::sync::atomic::AtomicBool>);
@@ -584,6 +599,7 @@ mod tests {
             password_refused: Arc::default(),
             trying: None,
             automatic: false,
+            jumps: JumpAccess::for_plan(),
             attended: true,
         };
         let mut signer = KeySigner {

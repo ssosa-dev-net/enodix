@@ -1891,6 +1891,7 @@ async fn second_channel(run: &LabRun, device: &Device) -> Result<String, String>
         break_sequence: None,
         forward_agent_without_asking: false,
         own_forwards: false,
+        jumps: Default::default(),
         attended: false,
     };
     let target = run.ssh_target(device)?;
@@ -2243,6 +2244,7 @@ async fn login_banner(run: &LabRun, device: &Device) -> Result<String, String> {
             break_sequence: None,
             forward_agent_without_asking: false,
             own_forwards: false,
+            jumps: Default::default(),
             attended: false,
         };
         let which = if shown {
@@ -3082,6 +3084,7 @@ impl<'a> Conversation<'a> {
             break_sequence: None,
             forward_agent_without_asking: false,
             own_forwards: false,
+            jumps: Default::default(),
             attended: false,
         };
         Self::connect_with(manager, target, options, timeout, password).await
@@ -3172,6 +3175,7 @@ impl<'a> Conversation<'a> {
                 | SessionEvent::ZmodemOfferClosed
                 | SessionEvent::LoginAnswered(_)
                 | SessionEvent::Waiting(_)
+                | SessionEvent::SharedJumps(_)
                 | SessionEvent::AgentForwarding(_)
                 | SessionEvent::RemoteForward(_) => {}
                 SessionEvent::Output(bytes) => session.received.extend_from_slice(&bytes),

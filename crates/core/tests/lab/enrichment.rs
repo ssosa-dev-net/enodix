@@ -98,6 +98,7 @@ pub async fn check(lab: &Lab) -> Result<Checked, String> {
                 ("PYTHONPATH".into(), scripts::package().into()),
             ],
             agent: None,
+            tunnels: None,
         }),
         ..JobOptions::default()
     };

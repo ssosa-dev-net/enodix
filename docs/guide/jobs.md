@@ -63,14 +63,17 @@ A host is skipped when:
   does not know its prompt;
 - it has no credential profile, or its profile is not set up on this
   computer (a job cannot ask you for a login);
-- a jump host on its way has no stored credential profile;
+- a jump host on its way has no stored credential profile, and the app is not
+  connected to it now (see
+  [below](#hosts-behind-a-jump-host-that-asks));
 - its private key is encrypted and no passphrase is stored or was given in
   this run of the app (a job cannot ask for one: connect to the host in a
   terminal and tick **Remember until the app closes**, or save it in the
   profile);
-- its login, or a jump host's, uses the key file of a
+- its login uses the key file of a
   [security key](credentials.md#security-keys), which needs a touch each
-  time;
+  time; or a jump host's does, and the app is not connected to it now (see
+  [below](#hosts-behind-a-jump-host-that-asks));
 - the platform has no show-config command (for a config backup);
 - for a file, it has no destination: no folder was typed and its platform
   has no file folder (or its platform definition is refused, which the
@@ -93,6 +96,45 @@ host's), the host stays in the list with a warning: the job will refuse it.
 Connect to it once in a terminal and choose **Trust and remember**, and the
 warning goes. A key that has changed is not noticed here; the run refuses
 it.
+
+### Hosts behind a jump host that asks
+
+Nobody answers a login while a job runs. A host behind a jump host with no
+stored profile, with a key whose passphrase would be asked, or with a security
+key that needs a touch, is therefore skipped, unless the app is logged in to
+that jump host already: the job then goes over the [shared
+connection](sessions.md#shared-connections-to-jump-hosts), and the list says
+which one, who logged in and when.
+
+Otherwise the list offers **Log in to … now**. You answer the host key, the
+password or the code in the job's tab, or touch the security key when the tab
+says so, the list is made again, and the hosts behind it run. A host whose own
+login needs a touch stays out. A jump host with any other stored profile needs
+none of this: the job logs in to it by itself, once for all its hosts. If it
+asks for a one-time code on top of the stored password, which the app cannot
+know beforehand, the hosts behind it fail with that reason; the list offers
+**Log in to … now** for such a jump host too.
+
+The list holds the connections it counts on for ten minutes. If one is gone when
+you start, nothing is started and the tab offers **Plan again**: a run is never
+smaller than the list you read. A running job keeps its connections until it
+ends, also when you lock the computer and when the login turns 12 hours old. It
+leaves one whose profile you change or delete, or whose host key is no longer
+trusted, and logs in again if it can ([shared
+connections](sessions.md#shared-connections-to-jump-hosts)). **Close shared
+connections** does end them: the hosts it is on and those it has not reached yet
+behind that jump host fail.
+
+With sharing off (Preferences, **Share jump host logins**: never), each host
+logs in to its jump hosts itself, and nothing can be logged in to beforehand.
+A [schedule](#schedules) never counts on an open connection.
+
+A script's tunnels go on over an open connection after the vault is locked, but
+the app does not log in to a jump host or a proxy for them again. If the
+connection is lost meanwhile, the script's next connection fails, saying the
+vault was locked: unlock it and run the script again. Nor does the app open a
+tunnel to a host whose address, jump hosts or proxy changed after the list was
+made: run the script again for the new way.
 
 **Hosts at once** sets how many devices run in parallel: 10 to start with,
 from 1 to 50.

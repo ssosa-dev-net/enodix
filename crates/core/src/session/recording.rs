@@ -9,6 +9,8 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use super::shared_jumps::Heard;
+
 /// How many bytes are kept: the version line and the key-exchange init
 /// fit in a few kilobytes; the limit is a packet's maximum size and more.
 const KEPT: usize = 64 * 1024;
@@ -61,11 +63,24 @@ impl FirstBytes {
 pub(super) struct Recording<S> {
     inner: S,
     first: FirstBytes,
+    heard: Option<Heard>,
 }
 
 impl<S> Recording<S> {
     pub(super) fn new(inner: S, first: FirstBytes) -> Self {
-        Self { inner, first }
+        Self {
+            inner,
+            first,
+            heard: None,
+        }
+    }
+
+    /// Noting in `heard` when something was last read (#125).
+    pub(super) fn telling(self, heard: Heard) -> Self {
+        Self {
+            heard: Some(heard),
+            ..self
+        }
     }
 }
 
@@ -78,6 +93,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for Recording<S> {
         let before = buf.filled().len();
         let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = polled {
+            if let Some(heard) = self.heard.as_ref().filter(|_| buf.filled().len() > before) {
+                heard.note();
+            }
             let mut kept = self.first.0.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(kept) = kept.as_mut() {
                 let room = KEPT.saturating_sub(kept.len());

@@ -56,6 +56,11 @@ name](#the-move-from-the-former-name).
   which you start by hand for one folder, on one address, for a limited
   time, and which answers only the devices of your open sessions unless
   you say otherwise. Nothing in a workspace or a job can start one.
+- A connection to a jump host stays logged in while something uses it, and 5
+  minutes after unless you set another time or none. Until then, and for 12
+  hours after its login at most, the app goes through that jump host again
+  without its password, its code or a touch of your security key (see "Shared
+  connections to jump hosts" below).
 - There is no telemetry, no account, no cloud service and no crash
   reporting.
 - The app cannot keep your logins from a program that runs as you: with
@@ -117,7 +122,9 @@ file's contents, the data to sign and the PIN if the security key needs
 one. You type that PIN in the app; it is used for that login, never sent to
 the device and never stored. The app asks for a signature only for a login
 you opened, only once the device has accepted the key, and only with a key
-made for SSH. Jobs and scripts' tunnels never ask.
+made for SSH. Jobs and scripts' tunnels never ask. They can go over a
+connection to a jump host that you logged in to with a touch, while it is open
+(see "Shared connections to jump hosts" below).
 
 ### Windows Credential Manager (the default)
 
@@ -381,7 +388,10 @@ or off.
   connected to; the logins of its hosts still waiting their turn (passwords,
   key passphrases, enable secrets, telnet and serial login answers) are
   wiped, and those hosts fail without connecting, saying the vault was
-  locked: run the job again once it is unlocked.
+  locked: run the job again once it is unlocked. The logins the app keeps
+  for the tunnels of a running script (jump hosts' and a proxy's) are wiped
+  too: the tunnels go on over what is connected, and once that is lost their
+  next connection fails, saying the vault was locked.
 - **Copies wiped as they are let go:** every copy of a profile, a
   secret or a login the app makes in memory (each lookup's, the
   Credentials view's list, a session's target, a jump host's) is
@@ -402,9 +412,16 @@ or off.
     already connected to. Such a host keeps its own copy of its login
     (an enable secret it has still to type included) until it finishes;
     that copy is wiped then.
-  - `enodix-cli tunnel` chains run in their own process: a chain opened
-    before the lock keeps the logins it read from the credential agent
-    until it ends. Only new requests are refused.
+  - A [shared connection to a jump host](#shared-connections-to-jump-hosts)
+    that something uses stays open until its last session or job ends. No
+    new session or job goes over it, but a job that was running goes on
+    over it to the rest of its hosts, and so do its script's tunnels: any
+    program that connects to their ports still reaches those devices.
+  - `enodix-cli tunnel` started outside a script job (or in one, when it
+    says on standard error that the app could not open the tunnels) logs in
+    in its own process: a chain opened before the lock keeps the logins it
+    read from the credential agent until it ends. Only new requests are
+    refused.
   - Locking with the computer needs the system to say so. Windows tells the
     app when your session locks, when its console or remote desktop
     connection is taken away (switching user, a remote session
@@ -791,7 +808,11 @@ The app, not the script, decides what the agent gives out:
   by programs** what was asked lately. What was handed out stays listed
   however many requests that got nothing follow (they are kept apart, the
   same one counted once, and a connection that keeps getting nothing is
-  slowed down). A job's token shown from outside its job is shown too.
+  slowed down). A job's token shown from outside its job is shown too,
+  whether it was tried on a login or on
+  [tunnels](#tunnels-for-scripts). The list also has the tunnels the app
+  opened for a job's script: to which of its hosts, and through which jump
+  hosts.
 
 A script can still start a process outside its job: on Windows by having
 something else start it (WMI, the task scheduler, a service, a program
@@ -924,7 +945,7 @@ with other text, at most 1024 bytes at once).
 | The update check                       | The app at start, if **Check for a new version at start** is on; you, with **Check now** | The release server's `latest.json`  |
 | Installing an update                   | You, with **Install and restart**                                     | The release server                                             |
 | An SSH, telnet or raw TCP session (telnet over TLS too) | You                                                  | The host's address and port                                    |
-| A jump host                            | You, by opening a session through it                                  | Each jump host in turn; the device through the last one        |
+| A jump host                            | You, by opening a session through it, or with **Log in to … now** in a job's list; kept and [used again](#shared-connections-to-jump-hosts) | Each jump host in turn; the device through the last one        |
 | A proxy (a host's `proxy` setting)     | You, by opening a session, a Files tab, a job or a tunnel to a host that sets it | The proxy, which connects onwards to the host (or its first jump host) |
 | A proxy command (`proxy_command`)      | You, by opening a session, a Files tab, a job or a tunnel to a host that sets it, once you approved the command on this computer | Wherever the program you approved connects (it runs as you) |
 | Back up on login                       | You, by logging in to a host that has it                              | The same device (a second channel or connection)               |
@@ -1157,6 +1178,71 @@ and the host key is checked as always, so the command cannot read or
 change the session unnoticed. Telnet and raw TCP through it stay in the
 clear.
 
+### Shared connections to jump hosts
+
+The app keeps a logged-in connection to a jump host and uses it again, on by
+default, for as long as something uses it and 5 minutes after (Preferences,
+**Share jump host logins**, from never to 60 minutes after). Read this if your
+jump host asks for a second factor.
+
+**What it lets the app do.** While such a connection is open, and for 12 hours
+after its login at most (longer only for a job that is running then), the app
+can open more connections through the jump host, to any address and port the
+jump host allows, **without a password, a code, a touch of your security key or
+a question to you**. That is so for the sessions, Files tabs and Port forwards
+you open, for the jobs you start and for the tunnels of the scripts you run. The
+jump host sees one login, and its own log names one login for what may be many
+devices. Each device still asks for its own login.
+
+**What it lets others do.** Somebody at your unlocked computer can go through
+the jump host without its code or your security key while the connection is
+open. With sharing off they would need them for a new session, though not for
+the ones you left open. Another program that runs as you cannot take the
+connection over: there is no control socket or file, as OpenSSH's
+`ControlMaster` has. It can, though, use a script's tunnel ports while they are
+open (below).
+
+**How long a one-time code or a touch lasts.** As long as the connection does,
+and 12 hours at most, however much it is used. After that nothing new goes over
+it, nor over a connection to a jump host behind it: the next session logs in
+again, and is asked again. This limit cannot be changed. It does not cut
+anything off: sessions already open go on until you close them, and a job that
+was running then, with its script's tunnels, may still open connections to its
+devices over it until it ends. A connection that logged in with an SSH
+certificate takes nothing new once the certificate has ended; what is open goes
+on.
+
+**What is not kept.** Neither the password nor the code. To compare two logins
+the app keeps a keyed hash made with a random key of that run of the app, in
+memory only.
+
+**What is never shared.** A jump host whose key was trusted once, a proxy
+command allowed for one session, a login of another workspace or folder, and
+anything that differs in address, port, username, profile, stored login,
+legacy algorithms or proxy. Agent forwarding and remote forwards are refused
+on such a connection, so what goes over it cannot reach what else does. If the
+host key is no longer trusted, or is revoked, nothing new uses it: no session,
+no host of a running job, and no new connection to a script's open tunnel.
+
+**What ends it.** Its time (12 hours after the login at most, once nothing uses
+it any more), **Close shared connections**, closing the app, and the jump host.
+Locking the computer, letting it sleep, locking the vault or switching workspace
+stops new use at once, also when the vault is off; sessions and jobs already on
+it go on until they end, and a running job or its script's tunnels may still
+open connections to that job's devices over it. Locking the computer does not
+close what is open: use **Close shared connections** for that.
+
+**Changing or deleting its profile** stops new use for running jobs and scripts
+too; only what is open goes on. But a running job was started with a copy of
+its logins, for jump hosts as for devices, and goes on using that copy until it
+ends: its next hosts, or its script's tunnels, log in to the jump host again
+with the login you changed or deleted. That connection is the job's alone and
+closes with it. To stop a login from being used at once, cancel the job too, or
+lock the vault, which wipes these copies.
+
+The connections are the app's alone. A scheduled run and `enodix-cli` have
+their own, for one run each.
+
 ### The update check
 
 It is the only connection the app makes on its own. It is one HTTPS GET of
@@ -1213,7 +1299,37 @@ user on a shared computer (a jump box with several people logged in). The
 device still asks for its own login on its SSH port; a service you named
 with `--port` (an HTTPS API, say) is reached as if from the last jump host.
 The tunnel ends when the script that started it ends. The jump hosts'
-logins stay in the tunnel's memory meanwhile.
+logins stay in the tunnel's memory meanwhile, also after a lock of the vault.
+
+In a script job the app started, `enodix-cli tunnel` asks the app over the
+credential agent, and the app opens the ports, over its [shared
+connections](#shared-connections-to-jump-hosts). It does so only for a process
+of that job that shows the job's token, only for that job's hosts, and no
+longer than the job runs.
+
+It goes only the way each host had when the job's list was made: the same
+address and port, the same jump hosts with the same credential profiles, the
+same proxy. If the workspace says otherwise by then, because you edited it, a
+change was pulled or the script wrote to it, the tunnel is refused until you run
+the script again. So a script cannot name another jump host in the file of one
+of its hosts and go over a login that you made for something else, or that its
+job was not given.
+
+If the app opens none of the tunnels, because the job's workspace is not the open
+one any more, say, `enodix-cli` says so on standard error and opens them itself,
+as outside the app: by the way the workspace has then, with the profiles of the
+job only, and never over a shared connection.
+
+A lock of the vault wipes the logins of the jump hosts and the proxy that the app
+holds for these tunnels: what is connected goes on, and the app does not log in
+for the script again. Each new connection to a port over a shared connection
+looks again at the jump host's key, as a new session does.
+
+**A connection you logged in to with a one-time code or a touch can then stand
+behind a port that any program on this computer can connect to**, while the
+script runs. The script can ask for more ports of the job's hosts meanwhile. If
+that is too much, set sharing to never: a script job then skips the hosts behind
+a jump host that asks.
 
 ### A system ssh tab behind jump hosts
 
