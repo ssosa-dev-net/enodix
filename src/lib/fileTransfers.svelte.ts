@@ -1,19 +1,26 @@
 // How many transfers each host's Files tab has running or waiting (#106),
 // so that closing the tab, switching workspace or closing the app asks
-// first. Each FilesTab keeps its own host's count.
+// first. Each FilesTab keeps its own under a `key` of its own, so that a tab
+// closing takes nothing from another whose host was given its id (#463).
 
-const active = $state<Record<string, number>>({});
+let tabs = 0;
 
-/** Sets `host`'s count (0 forgets it). */
-export function setActiveTransfers(host: string, count: number) {
-  if (count > 0) active[host] = count;
-  else delete active[host];
+/** The key a new Files tab counts under. */
+export const filesTabKey = () => `files-${++tabs}`;
+
+const active = $state<Record<string, { host: string; count: number }>>({});
+
+/** Sets the count of `host`'s tab `key` (0 forgets it). */
+export function setActiveTransfers(host: string, count: number, key = host) {
+  if (count > 0) active[key] = { host, count };
+  else delete active[key];
 }
 
 /** `host`'s running and waiting transfers, or every host's. */
 export function activeTransfers(host?: string): number {
-  if (host !== undefined) return active[host] ?? 0;
-  return Object.values(active).reduce((sum, count) => sum + count, 0);
+  return Object.values(active)
+    .filter((tab) => host === undefined || tab.host === host)
+    .reduce((sum, tab) => sum + tab.count, 0);
 }
 
 /** "1 transfer", "3 transfers". */
@@ -23,12 +30,12 @@ export function transfersText(count: number): string {
 
 // Hosts whose Files tab holds text edited and not saved (#167), so that
 // closing the tab asks first.
-const unsaved = $state<Record<string, boolean>>({});
+const unsaved = $state<Record<string, string>>({});
 
-/** Sets whether `host`'s Files tab has unsaved edits. */
-export function setUnsavedEdit(host: string, dirty: boolean) {
-  if (dirty) unsaved[host] = true;
-  else delete unsaved[host];
+/** Sets whether `host`'s Files tab `key` has unsaved edits. */
+export function setUnsavedEdit(host: string, dirty: boolean, key = host) {
+  if (dirty) unsaved[key] = host;
+  else delete unsaved[key];
 }
 
 /** How many hosts' Files tabs have unsaved edits. */
@@ -45,5 +52,5 @@ export function unsavedEditsText(count: number): string {
 
 /** Whether `host`'s Files tab has unsaved edits. */
 export function unsavedEdit(host: string): boolean {
-  return unsaved[host] === true;
+  return Object.values(unsaved).includes(host);
 }

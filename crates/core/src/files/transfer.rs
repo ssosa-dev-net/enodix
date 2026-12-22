@@ -906,8 +906,35 @@ struct State {
     /// The latest failed or cancelled transfers, for [`Transfers::resume`]
     /// and the answer to why SCP cannot.
     ended: VecDeque<(TransferId, Ended)>,
-    /// Kept parts being removed, per host ([`Transfers::busy`]).
-    discarding: HashMap<String, usize>,
+    /// The host of each kept part being removed ([`Transfers::busy`]), by a
+    /// number of its own, so that it follows a host that is renamed.
+    discarding: HashMap<u64, String>,
+    /// The last such number.
+    discarded: u64,
+    /// The last [`Host::generation`] given, to any host.
+    generation: u64,
+}
+
+impl State {
+    fn next_generation(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
+    /// The host the transfer `id` runs under: its id now, which is not the
+    /// one it started under once the host was renamed (#463).
+    fn runs_under(&mut self, id: TransferId) -> Option<(&String, &mut Host)> {
+        self.hosts
+            .iter_mut()
+            .find(|(_, host)| host.running.iter().any(|running| running.id == id))
+    }
+
+    /// The id now of the host of `moves` that was `host`.
+    fn follow(moves: &HashMap<&str, &str>, host: &mut String) {
+        if let Some(to) = moves.get(host.as_str()) {
+            *host = (*to).to_owned();
+        }
+    }
 }
 
 /// How many ended transfers the engine remembers.
@@ -994,8 +1021,8 @@ pub enum ResumeError {
 #[derive(Default)]
 struct Host {
     link: Option<Link>,
-    /// Counts the links given, so that a transfer that lost the old one
-    /// does not drop a new one.
+    /// Which link it holds, counted over every host, so that a transfer
+    /// that lost another one does not drop this one.
     generation: u64,
     waiting: VecDeque<Queued>,
     running: Vec<Running>,
@@ -1008,9 +1035,6 @@ struct Host {
     notices: Vec<(u64, Notice)>,
     /// What the running uploads still need of the device's room.
     claims: Arc<Claims>,
-    /// Counts the closings, so that a transfer that ends after its host was
-    /// closed removes the part it kept instead of recording it.
-    closes: u64,
 }
 
 struct Queued {
@@ -1110,6 +1134,9 @@ struct Running {
     /// Whether a stop keeps the partial file ([`Transfer::keep_part`]);
     /// closing the host clears it, so that nothing is left behind.
     keep: Arc<AtomicBool>,
+    /// Its host was closed while it runs: it removes the part it kept
+    /// instead of recording it.
+    closed: bool,
 }
 
 impl Transfers {
@@ -1122,9 +1149,10 @@ impl Transfers {
     pub fn connect(&self, host: &str, link: Link) {
         {
             let mut state = self.state.lock().unwrap();
+            let generation = state.next_generation();
             let entry = state.hosts.entry(host.to_owned()).or_default();
             entry.link = Some(link);
-            entry.generation += 1;
+            entry.generation = generation;
         }
         self.pump(host);
     }
@@ -1323,16 +1351,17 @@ impl Transfers {
     pub fn close(&self, host: &str) {
         let (ids, gone) = {
             let mut state = self.state.lock().unwrap();
+            let generation = state.next_generation();
             let Some(entry) = state.hosts.get_mut(host) else {
                 return;
             };
             let link = entry.link.take();
-            entry.generation += 1;
-            entry.closes += 1;
+            entry.generation = generation;
             entry.told = false;
             entry.notices.clear();
-            for running in &entry.running {
+            for running in &mut entry.running {
                 running.keep.store(false, Ordering::Release);
+                running.closed = true;
             }
             let ids: Vec<TransferId> = entry
                 .running
@@ -1369,7 +1398,7 @@ impl Transfers {
     /// (#167).
     pub fn discarding(&self, host: &str) -> bool {
         let state = self.state.lock().unwrap();
-        state.discarding.get(host).is_some_and(|n| *n > 0)
+        state.discarding.values().any(|held| held == host)
     }
 
     /// Whether `host` still has a transfer running or kept parts being
@@ -1380,7 +1409,7 @@ impl Transfers {
             .hosts
             .get(host)
             .is_some_and(|entry| !entry.running.is_empty())
-            || state.discarding.get(host).is_some_and(|n| *n > 0)
+            || state.discarding.values().any(|held| held == host)
     }
 
     /// Removes the parts the ended transfers `gone` kept: local ones at
@@ -1389,7 +1418,7 @@ impl Transfers {
     /// Never called with the state locked.
     fn discard(&self, gone: Vec<(Ended, Option<Link>)>) {
         // The link is held until the part is removed: it may own the connection.
-        let mut remote: Vec<(String, Link, String)> = Vec::new();
+        let mut parts: Vec<(String, Link, String)> = Vec::new();
         for (ended, link) in gone {
             let Some(part) = ended.part else { continue };
             match ended.transfer.direction {
@@ -1400,35 +1429,79 @@ impl Transfers {
                     if let Some(link) = link
                         .filter(|link| matches!(link.inner, LinkInner::Sftp { .. }) && !link.lost())
                     {
-                        remote.push((ended.host, link, part));
+                        parts.push((ended.host, link, part));
                     }
                 }
             }
         }
-        if remote.is_empty() {
+        if parts.is_empty() {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        {
+        let remote: Vec<(u64, Link, String)> = {
             let mut state = self.state.lock().unwrap();
-            for (host, _, _) in &remote {
-                *state.discarding.entry(host.clone()).or_default() += 1;
-            }
-        }
+            parts
+                .into_iter()
+                .map(|(host, link, part)| {
+                    state.discarded += 1;
+                    let number = state.discarded;
+                    state.discarding.insert(number, host);
+                    (number, link, part)
+                })
+                .collect()
+        };
         let engine = self.clone();
         runtime.spawn(async move {
-            for (host, link, part) in remote {
+            for (number, link, part) in remote {
                 if let LinkInner::Sftp { sftp, .. } = &link.inner {
                     let _ = remove_remote(sftp, &part).await;
                 }
-                let mut state = engine.state.lock().unwrap();
-                if let Some(n) = state.discarding.get_mut(&host) {
-                    *n = n.saturating_sub(1);
-                }
+                engine.state.lock().unwrap().discarding.remove(&number);
             }
         });
+    }
+
+    /// The hosts of `moves` (old id to new) were renamed or moved (#463):
+    /// everything of theirs is under the new id from now on, in the same
+    /// order and over the same link: what runs, what waits, the ended ones
+    /// that can go on, and the limit and notices. A new id that is taken
+    /// must have been closed first ([`Transfers::close`]): what it still
+    /// runs, on its way out, ends beside the moved host's own, and nothing
+    /// else of it stays. All the moves are made at once, so that a folder's
+    /// hosts, or two that change places, do not meet. Within a Tokio runtime
+    /// what waits and may run starts: a transfer that ended just before asks
+    /// for the next one by the old id, where nothing waits any more.
+    pub(crate) fn move_hosts(&self, moves: &HashMap<&str, &str>) {
+        self.move_state(moves);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            for to in moves.values() {
+                self.pump(to);
+            }
+        }
+    }
+
+    /// [`Transfers::move_hosts`], but for starting what waits.
+    fn move_state(&self, moves: &HashMap<&str, &str>) {
+        let mut state = self.state.lock().unwrap();
+        let moved: Vec<(&str, Host)> = moves
+            .iter()
+            .filter_map(|(from, to)| Some((*to, state.hosts.remove(*from)?)))
+            .collect();
+        for (to, mut host) in moved {
+            if let Some(gone) = state.hosts.remove(to) {
+                host.running.extend(gone.running);
+                host.running.sort_by_key(|running| running.id);
+            }
+            state.hosts.insert(to.to_owned(), host);
+        }
+        for (_, ended) in &mut state.ended {
+            State::follow(moves, &mut ended.host);
+        }
+        for host in state.discarding.values_mut() {
+            State::follow(moves, host);
+        }
     }
 
     /// The browser whose link is `gone` (if it had one) closed (#348): if
@@ -1441,6 +1514,7 @@ impl Transfers {
     pub(crate) fn hand_over(&self, host: &str, gone: Option<&Link>, others: Vec<Link>) {
         let handed = {
             let mut state = self.state.lock().unwrap();
+            let generation = state.next_generation();
             let Some(entry) = state.hosts.get_mut(host) else {
                 return;
             };
@@ -1452,7 +1526,7 @@ impl Transfers {
                 return;
             }
             entry.link = others.into_iter().find(|link| !link.lost());
-            entry.generation += 1;
+            entry.generation = generation;
             entry.link.is_some()
         };
         if handed {
@@ -1609,10 +1683,10 @@ impl Transfers {
             status: queued.status.subscribe(),
             cancel: cancel.clone(),
             keep: keep.clone(),
+            closed: false,
         });
         let claims = entry.claims.clone();
         let generation = entry.generation;
-        let closes = entry.closes;
         let engine = self.clone();
         let host = host.to_owned();
         tokio::spawn(async move {
@@ -1620,7 +1694,6 @@ impl Transfers {
             // and the next one starts (#347).
             let mut guard = RunGuard {
                 engine: engine.clone(),
-                host: host.clone(),
                 id: queued.id,
                 claims: claims.clone(),
                 armed: true,
@@ -1647,14 +1720,20 @@ impl Transfers {
             let refused =
                 matches!(&outcome, Outcome::Failed { error, .. } if error.channel_refused());
             let mut leftovers: Vec<(Ended, Option<Link>)> = Vec::new();
-            {
+            let host = {
                 let mut state = engine.state.lock().unwrap();
                 let mut closed = false;
                 let mut others = 0;
-                if let Some(entry) = state.hosts.get_mut(&host) {
+                // The host's id now: it may have been renamed meanwhile.
+                let mut host = host;
+                if let Some((under, entry)) = state.runs_under(queued.id) {
+                    host = under.clone();
+                    closed = entry
+                        .running
+                        .iter()
+                        .any(|running| running.id == queued.id && running.closed);
                     entry.running.retain(|running| running.id != queued.id);
                     others = entry.running.len();
-                    closed = entry.closes != closes;
                     // A refusal while others run keeps the link: it is the
                     // device's limit, not a lost connection.
                     if gone && !(refused && others > 0) && entry.generation == generation {
@@ -1777,7 +1856,8 @@ impl Transfers {
                 // outcome sees the next transfer started (or the host
                 // waiting for a link).
                 queued.status.send_replace(Status::Finished(outcome));
-            }
+                host
+            };
             guard.armed = false;
             engine.discard(leftovers);
             engine.pump(&host);
@@ -1792,7 +1872,6 @@ impl Transfers {
 /// Its watch then ends with "the transfer ended without an outcome".
 struct RunGuard {
     engine: Transfers,
-    host: String,
     id: TransferId,
     claims: Arc<Claims>,
     armed: bool,
@@ -1808,20 +1887,21 @@ impl Drop for RunGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|claim| claim.id != self.id);
-        {
+        let host = {
             let mut state = self
                 .engine
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = state.hosts.get_mut(&self.host) {
-                entry.running.retain(|running| running.id != self.id);
-            }
-        }
+            let Some((host, entry)) = state.runs_under(self.id) else {
+                return;
+            };
+            entry.running.retain(|running| running.id != self.id);
+            host.clone()
+        };
         // Starting the next one spawns: only within a runtime.
         if tokio::runtime::Handle::try_current().is_ok() {
             let engine = self.engine.clone();
-            let host = self.host.clone();
             // Not under an unwinding panic's frames: a task of its own.
             tokio::spawn(async move { engine.pump(&host) });
         }

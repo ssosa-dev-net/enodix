@@ -11,6 +11,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { Layout, TabId } from "./layout";
 import type { SessionRecord } from "./session";
+import type { HostMove, WorkspaceView } from "./workspace";
 
 const RUN_WINDOW_PREFIX = "run-";
 const CONFIG_WINDOW_PREFIX = "config-";
@@ -142,6 +143,24 @@ export function onTabArrived(
   return getCurrentWebviewWindow().listen<{ tab: TabId }>(
     "session-tab-arrived",
     (event) => handler(event.payload.tab),
+  );
+}
+
+/** Hosts were renamed or moved: the workspace with their new ids, and this
+ * window's layout, whose Files tabs follow them. */
+export interface HostsMoved {
+  workspace: WorkspaceView;
+  moves: HostMove[];
+  layout: Layout | null;
+}
+
+/** Calls `handler` in a session window when hosts were renamed or moved in
+ * the main one (#463). */
+export function onHostsMovedElsewhere(
+  handler: (moved: HostsMoved) => void,
+): Promise<UnlistenFn> {
+  return getCurrentWebviewWindow().listen<HostsMoved>("hosts-moved", (event) =>
+    handler(event.payload),
   );
 }
 

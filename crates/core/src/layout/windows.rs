@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use super::{Layout, LayoutError, PaneId, TabId, TabKind, FILES_VIEW};
 use crate::paste::PasteSafety;
 use crate::session::{MultiSendSessions, SessionId, Transport};
+use crate::workspace::HostMove;
 
 /// Where input in a terminal came from (#34), which decides which sessions
 /// it reaches (#123); as the interface names it.
@@ -998,6 +999,38 @@ impl Windows {
                 closed.push(member.window);
             } else if !changed.contains(&member.window) {
                 changed.push(member.window);
+            }
+        }
+        (closed, changed)
+    }
+
+    /// The Files tabs of the session windows follow the hosts of `moves`,
+    /// which were renamed or moved (#463: [`Layout::move_files`]). A session
+    /// window left without a tab (its only one was that of a deleted host
+    /// whose id was taken) closes: those are returned first, then the
+    /// windows whose tabs changed and stay. The main page moves its own.
+    pub fn move_session_window_files(
+        &mut self,
+        moves: &[HostMove],
+    ) -> (Vec<WindowId>, Vec<WindowId>) {
+        let mut closed = Vec::new();
+        let mut changed = Vec::new();
+        for window in self.windows() {
+            if window == WindowId::MAIN {
+                continue;
+            }
+            let Some(mut layout) = self.layout_mut(window) else {
+                continue;
+            };
+            let moved = layout.move_files(moves);
+            drop(layout);
+            if !moved {
+                continue;
+            }
+            if self.emptied(window) && self.close_window(window).is_ok() {
+                closed.push(window);
+            } else {
+                changed.push(window);
             }
         }
         (closed, changed)

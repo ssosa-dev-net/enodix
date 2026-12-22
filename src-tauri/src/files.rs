@@ -71,9 +71,13 @@ pub(super) async fn files_open(
             None => Ok(profiles.host_session(&host, HostWay::Ssh { typed })?),
         })
     })??;
+    // Held until the browser is there, so that a rename finds it (#463).
+    let guard = shell.workspace();
+    let workspace = guard.as_ref();
+    if workspace.is_none_or(|workspace| workspace.host(&host).is_none()) {
+        return Err(String::from("the host was renamed or removed: connect again").into());
+    }
     let (start, platform, check) = {
-        let workspace = shell.workspace();
-        let workspace = workspace.as_ref();
         let start = folder.or_else(|| {
             workspace.and_then(|workspace| workspace.host_file_folder(&host).map(str::to_owned))
         });
@@ -94,6 +98,7 @@ pub(super) async fn files_open(
         .open_session(session, files.known_hosts.clone(), settings, as_of, before)
         .map_err(|error| error.to_string())?;
     files.browsers.set_owner(id, owner.0);
+    drop(guard);
     tauri::async_runtime::spawn(async move {
         while let Some(event) = events.recv().await {
             if on_event.send(event).is_err() {
@@ -139,8 +144,9 @@ pub(super) fn files_close(files: State<'_, FileTabs>, id: BrowserId) {
     files.browsers.close(id);
 }
 
-/// The host's Files tab closed: its browsers close, its transfers are
-/// cancelled.
+/// The host's Files tab closed, whose last browser was `browser`: its
+/// browsers close, its transfers are cancelled. The core goes by the browser
+/// where the host was renamed, or its id given to another, meanwhile (#463).
 /// (Async: the core lets a cancelled upload remove its partial file over
 /// the closing connection, on the runtime.)
 #[tauri::command]
@@ -148,9 +154,10 @@ pub(super) async fn files_close_host(
     window: WebviewWindow,
     files: State<'_, FileTabs>,
     host: HostId,
+    browser: BrowserId,
 ) -> Result<(), String> {
     let owner = calling_window(&window)?;
-    files.browsers.close_host_of(host.as_str(), owner.0);
+    files.browsers.close_tab(host.as_str(), owner.0, browser);
     Ok(())
 }
 
