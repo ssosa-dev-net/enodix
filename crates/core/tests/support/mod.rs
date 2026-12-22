@@ -486,6 +486,9 @@ pub struct ServerQuirks {
     /// logins started, over all connections.
     password_attempts: AtomicUsize,
     interactive_attempts: AtomicUsize,
+    /// The password method refuses everyone
+    /// ([`Self::refuse_password_method`]).
+    refuse_password_method: AtomicBool,
     /// The fingerprint of every public key a client tried to log in with,
     /// in order (a certificate's: the key it certifies).
     keys_tried: Mutex<Vec<String>>,
@@ -532,6 +535,13 @@ impl ServerQuirks {
     /// How many times a client tried the password method.
     pub fn password_attempts(&self) -> usize {
         self.password_attempts.load(Ordering::SeqCst)
+    }
+
+    /// From now on, the password method refuses everyone, as once a
+    /// password was changed: [`USERNAME`] gets in no more, and
+    /// [`OTP_USERNAME`] only over keyboard-interactive.
+    pub fn refuse_password_method(&self) {
+        self.refuse_password_method.store(true, Ordering::SeqCst);
     }
 
     /// The fingerprints of the keys clients tried to log in with, in order.
@@ -2722,6 +2732,9 @@ impl Handler for ScriptedShell {
         self.quirks.password_attempts.fetch_add(1, Ordering::SeqCst);
         if user == STALLING_USERNAME {
             return std::future::pending().await;
+        }
+        if self.quirks.refuse_password_method.load(Ordering::SeqCst) {
+            return Ok(Auth::reject());
         }
         if user == USERNAME && password == PASSWORD {
             Ok(Auth::Accept)

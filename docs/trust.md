@@ -338,14 +338,15 @@ or off.
   sessions keep for their reconnects (telnet and serial login answers
   and the backup on login included), those of the job pre-flights on
   screen (starting one says the vault was locked, and it is planned
-  again), and those of Files tabs on devices with SCP only (the tab says
-  the vault is locked and offers **Unlock**). From then on the credential
+  again), those of Files tabs on devices with SCP only (the tab says
+  the vault is locked and offers **Unlock**), and those you typed in a
+  Files or Port forwards tab. From then on the credential
   agent answers that the vault is locked. Open sessions and open SFTP
   Files tabs stay connected: their devices are not logged out. A
   reconnect that needs a stored login (the host's profile, or a jump
   host's) asks for the master password first; one whose password you
-  typed asks for it again, and so does a Port forwards tab; a quick connection asks for its password
-  again. **Unlock** in the status line types the master password again.
+  typed asks for it again, and so do a Files tab and a Port forwards tab; a
+  quick connection asks for its password again. **Unlock** in the status line types the master password again.
   A session, job plan or Files tab whose login was being read when the
   lock came is refused rather than kept, and a backup on login waiting
   for your answer does not run: it says the vault is locked. A session
@@ -1173,6 +1174,13 @@ agent. Only you open it: no port opens because the app started or a layout
 was brought back, and a lost connection closes every port and is not made
 again until you ask. The ports close with the tab, when you switch
 workspace and with the app.
+
+A login you typed in a **Files** tab is kept the same way: in memory while
+the tab is open, for **Reconnect** and, on a device with SCP only, for each
+transfer. It goes to a new address only once you confirm that, and it is
+dropped once a device may have refused it, at the first connection or at a
+transfer. Closing the tab drops it too: a transfer that was logging in with
+it may finish, and no other starts to.
 
 ### The TFTP server
 

@@ -14,6 +14,7 @@ mod support;
 
 mod agent;
 mod app;
+mod files;
 mod forwards;
 mod layouts;
 mod paste;

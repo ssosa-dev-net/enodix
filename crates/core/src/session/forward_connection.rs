@@ -31,12 +31,11 @@
 //! settings turn them off.
 //!
 //! A login the user typed is kept beside it until it is closed, so that
-//! connecting again need not ask for it: worked out as a terminal's
-//! reconnect by hand is ([`Reconnection::work_out_confirmed`]), so it goes
-//! to another address only once the user says yes
-//! ([`ForwardConnections::again`]). It is dropped, and asked for again, once
-//! a device may have refused it: also when that device then took another
-//! answer (a passcode, a new password for an expired one).
+//! connecting again need not ask for it, by the rule it shares with the
+//! Files tab (`kept_login.rs`): it goes to another address only once the
+//! user says yes ([`ForwardConnections::again`]). It is dropped, and asked
+//! for again, once a device may have refused it: also when that device then
+//! took another answer (a passcode, a new password for an expired one).
 //!
 //! Locking the vault does to it what it does to a Files tab: one waiting
 //! for the user with a stored login ends, one logging in does not go on,
@@ -56,7 +55,8 @@ use tokio::task::JoinHandle;
 
 use super::connection::{FileConnection, Lost, OpeningEvent};
 use super::forward::{self, ForwardState, ForwardStatus, Forwards, PortForward};
-use super::origin::{HostOrigin, HostSession, ReconnectRefused, Reconnection};
+use super::kept_login::KeptLogin;
+use super::origin::{HostSession, ReconnectRefused};
 use super::own_forward::{with_own, HostForward, OwnForwardError, OwnForwards};
 use super::remote_approval::{
     settle_all, AskForward, Gate, HostForwards, RemoteForwardApprovals, RemoteForwardDecision,
@@ -151,19 +151,10 @@ struct Slot {
     typed: KeptLogin,
 }
 
-/// How a connection with a login the user typed was asked for, the login
-/// included (wiped when dropped); `None` with a stored profile, or once
-/// the login was let go.
-type KeptLogin = Arc<Mutex<Option<HostOrigin>>>;
-
-fn kept(typed: &KeptLogin) -> MutexGuard<'_, Option<HostOrigin>> {
-    typed.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// Lets go of the login `typed` once the vault locks; never ends.
 async fn forget_at_lock(locks: LockGate, typed: KeptLogin) -> Infallible {
     locks.lock().await;
-    kept(&typed).take();
+    typed.let_go();
     std::future::pending().await
 }
 
@@ -233,7 +224,7 @@ impl ForwardConnections {
 
     /// The session that connects again as `id` did, with the login the user
     /// typed for it, by the rule of a terminal's reconnect by hand
-    /// ([`Reconnection::work_out_confirmed`], `confirmed` as there): refused
+    /// ([`super::Reconnection::work_out_confirmed`], `confirmed` as there): refused
     /// with [`ReconnectRefused::AddressToConfirm`] while the host is at
     /// another address than the login was typed for, and `id` stays as it
     /// is. Give it to [`Self::open`]. `None`: no typed login is kept.
@@ -243,15 +234,8 @@ impl ForwardConnections {
         profiles: &Profiles<'_>,
         confirmed: &[AddressChange],
     ) -> Option<Result<HostSession, ReconnectRefused>> {
-        let origin = kept(&self.slots().get(&id)?.typed).clone()?;
-        let worked_out = Reconnection::work_out_confirmed(&origin, Some(profiles), confirmed);
-        Some(worked_out.and_then(|reconnection| match reconnection {
-            Reconnection::Again(session) => Ok(session),
-            // Of a workspace no longer open, whose tabs are closed.
-            Reconnection::AsMade { .. } => Err(ReconnectRefused::Gone {
-                name: origin.name().to_owned(),
-            }),
-        }))
+        let typed = self.slots().get(&id)?.typed.clone();
+        typed.again(profiles, confirmed)
     }
 
     /// The hosts of `moves` in the workspace at `root` have new ids: the
@@ -259,9 +243,7 @@ impl ForwardConnections {
     /// ([`SessionManager::move_hosts`]).
     pub fn move_hosts(&self, root: &Path, moves: &[HostMove]) {
         for slot in self.slots().values() {
-            if let Some(origin) = kept(&slot.typed).as_mut() {
-                origin.follow(root, moves);
-            }
+            slot.typed.follow(root, moves);
         }
     }
 
@@ -326,9 +308,7 @@ impl ForwardConnections {
             let _ = events_tx.send(ForwardConnectionEvent::Notice { text });
         }
         let moves = session.origin.address_moves().to_vec();
-        let typed: KeptLogin = Arc::new(Mutex::new(
-            session.origin.is_typed().then_some(session.origin),
-        ));
+        let typed = KeptLogin::of(session.origin);
         let mut forgetting = Box::pin(forget_at_lock(locks.clone(), typed.clone()));
         let run = Run {
             moves,
@@ -369,27 +349,23 @@ impl ForwardConnections {
             forwards.end().await;
             let event = match ended {
                 None => {
-                    kept(&login).take();
+                    login.let_go();
                     return;
                 }
-                Some(Ended::Failed { reason, unsent }) => {
-                    let mut login = kept(&login);
-                    if !unsent {
-                        login.take();
-                    }
-                    let kept = login.is_some();
-                    ForwardConnectionEvent::Failed { reason, kept }
-                }
+                Some(Ended::Failed { reason, unsent }) => ForwardConnectionEvent::Failed {
+                    reason,
+                    kept: login.after_failure(unsent),
+                },
                 Some(Ended::Lost(lost)) => ForwardConnectionEvent::Lost {
                     reason: lost.to_string(),
                     forwards: listed.into_iter().map(not_listening).collect(),
-                    kept: kept(&login).is_some(),
+                    kept: login.is_kept(),
                 },
             };
             let _ = events_tx.send(event);
             drop(events_tx);
             // What is kept to connect again goes at a lock, or once closed.
-            if kept(&login).is_some() {
+            if login.is_kept() {
                 tokio::select! {
                     _ = &mut closed => {}
                     never = &mut forgetting => match never {},
@@ -653,7 +629,7 @@ impl Run {
             lost = connection.lost() => return Ended::Lost(lost),
             () = self.forwards.start(opening) => {}
         }
-        let kept = kept(&self.typed).is_some();
+        let kept = self.typed.is_kept();
         self.asker.send(ForwardConnectionEvent::Connected { kept });
         tokio::select! {
             lost = connection.lost() => Ended::Lost(lost),
@@ -725,9 +701,7 @@ impl Run {
             connection.close().await;
             return Err(Ended::failed(LOCKED_MEANWHILE));
         }
-        if !connection.password_stands() {
-            kept(&self.typed).take();
-        }
+        self.typed.after_login(&connection);
         connection.forget_login();
         Ok(connection)
     }

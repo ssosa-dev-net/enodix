@@ -32,6 +32,11 @@
   // one-time code, a host key trusted once) comes as the browser's events
   // and is asked over the tab with the same components; Cancel fails that
   // transfer alone.
+  //
+  // A login typed here is kept by the core, not the page, to connect again
+  // (#453): it goes to a new address only once the terminal's address card
+  // is answered, and is typed again once a device refused it. The folder
+  // shown and a file being edited stay through both questions.
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -47,11 +52,14 @@
   import PanelLeft from "@lucide/svelte/icons/panel-left";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import Upload from "@lucide/svelte/icons/upload";
+  import AddressCheck from "./AddressCheck.svelte";
   import SyncDialog from "./SyncDialog.svelte";
   import CopyButton from "./CopyButton.svelte";
   import HostKeyCheck from "./HostKeyCheck.svelte";
   import LoginQuestions from "./LoginQuestions.svelte";
+  import type { AddressChange, AddressChanges } from "./credentials";
   import {
+    acceptForTab,
     loginForm,
     loginToType,
     typedLogin,
@@ -132,10 +140,11 @@
     type FolderRun,
   } from "./folderRun";
   import { hostSafety, inventory } from "./inventory.svelte";
-  import type {
-    HostKeyDecision,
-    HostKeyQuestion,
-    LoginPrompt,
+  import {
+    reconnectFailure,
+    type HostKeyDecision,
+    type HostKeyQuestion,
+    type LoginPrompt,
   } from "./session";
   import { findHost, resolveSettings } from "./workspace";
 
@@ -173,10 +182,16 @@
   let browser = $state<number | null>(null);
   /** Counts browsers opened, so a closed one's late events are dropped. */
   let generation = 0;
-  /** The login typed for this tab once it got in, kept for Reconnect. */
-  let typed: TypedLogin | null = null;
-  /** The login being tried. */
-  let trying: TypedLogin | null = null;
+  /** What the browser `from` says while the shell is asked for the next one:
+   * shown if it stays, as when a new address must be confirmed first. */
+  let held: { from: number; events: BrowserEvent[] } | null = null;
+  /** The core keeps the login typed for the last browser, to connect
+   * again without asking. */
+  let kept = false;
+  /** The username typed last, filled in when the login is asked again. */
+  let username = $state("");
+  /** The folder the next browser starts in, while its login is asked. */
+  let startIn: string | null = null;
   /** The vault is locked (#96): a new login waits for the master password. */
   const vaultLocked = $derived(profiles.vault === "locked");
   /** The master password is asked, to connect again. */
@@ -187,6 +202,8 @@
 
   let hostKey = $state<{ question: HostKeyQuestion; key: number } | null>(null);
   let prompt = $state<{ prompt: LoginPrompt; key: number } | null>(null);
+  /** The kept login would go to a new address: asked first (#93). */
+  let moved = $state<AddressChanges | null>(null);
   let questions = 0;
 
   let listing = $state<Listing | null>(null);
@@ -304,11 +321,11 @@
 
   onMount(() => {
     void start(null);
-    // A lock drops the login typed here too, as the core drops its own.
+    // The core drops the login typed here at a lock.
     void onVaultChanged((status) => {
       if (status !== "locked") return;
-      typed = null;
-      trying = null;
+      kept = false;
+      moved = null;
     }).then((unlisten) => {
       if (destroyed) unlisten();
       else unlistenVault = unlisten;
@@ -363,9 +380,11 @@
     "a raw port does not speak it. Set the host's protocol to SSH, with its SSH port, to use files.";
 
   /** Connects as the host logs in, starting in `folder` (else where the
-   * host's platform puts files). A typed login is kept for reconnects. */
+   * host's platform puts files); with the login typed before, while the
+   * core keeps it. */
   async function start(folder: string | null) {
-    if (typed) return open(typed, folder);
+    startIn = folder;
+    if (kept) return open(null, folder);
     phase = { kind: "starting" };
     // A raw TCP port speaks neither SFTP nor SCP (#133): say so at once,
     // rather than ask for a login that cannot be used.
@@ -391,17 +410,23 @@
     else void open(null, folder);
   }
 
-  /** Opens a new browser (closing the last), starting in `folder`. The
-   * host's waiting transfers go on through it. */
-  async function open(credentials: TypedLogin | null, folder: string | null) {
-    const old = browser;
+  /** Opens a new browser in place of the last one, if there was one,
+   * starting in `folder`. The host's waiting transfers go on through it. */
+  async function open(
+    credentials: TypedLogin | null,
+    folder: string | null,
+    confirmed: AddressChange[] = [],
+  ) {
+    const before = browser;
+    const was = { generation, phase, hostKey, prompt, notice };
+    const meanwhile: BrowserEvent[] = [];
+    held = { from: generation, events: meanwhile };
     browser = null;
-    if (old !== null) void closeFiles(old);
     generation += 1;
     const mine = generation;
-    trying = credentials;
     hostKey = null;
     prompt = null;
+    moved = null;
     naming = null;
     permissioning = null;
     confirming = null;
@@ -411,17 +436,58 @@
     phase = { kind: "connecting" };
     opened.add(host);
     try {
-      const id = await openFiles(host, credentials, folder, (event) => {
-        if (mine === generation) onevent(event);
-      });
+      const id = await openFiles(
+        host,
+        credentials,
+        folder,
+        before,
+        confirmed,
+        (event) => {
+          if (mine === generation) onevent(event);
+          else if (mine === held?.from) held.events.push(event);
+        },
+      );
       if (mine === generation) {
+        held = null;
         browser = id;
         if (!keepTimes) void setKeepTimes(id, false);
         if (keepTimesScp) void setKeepTimesScp(id, true);
       } else void closeFiles(id);
+    } catch (error) {
+      if (mine !== generation) return;
+      // The last browser was not replaced: over SCP its transfers still
+      // ask through the tab.
+      held = null;
+      browser = before;
+      ({ generation, phase, hostKey, prompt, notice } = was);
+      const { reason, confirm } = reconnectFailure(error);
+      // Asked over the tab as it was, the file being edited included.
+      moved = confirm;
+      for (const event of meanwhile) onevent(event);
+      if (!confirm) {
+        kept = false;
+        phase = { kind: "failed", reason };
+      }
+    }
+  }
+
+  function logIn(answers: string[]) {
+    const login = typedLogin(answers);
+    username = login.username;
+    void open(login, startIn);
+  }
+
+  /** The user said yes to the new addresses `asked`: connects there with
+   * the login typed before. */
+  async function confirmAddress(asked: AddressChanges) {
+    const mine = generation;
+    moved = null;
+    try {
+      await acceptForTab(asked);
+      if (mine === generation) void open(null, startIn, asked.changes);
     } catch (reason) {
       if (mine === generation)
-        phase = { kind: "failed", reason: String(reason) };
+        error = `The new address could not be kept: ${reason}`;
     }
   }
 
@@ -439,7 +505,7 @@
         if (browser !== null) void readParallel(browser);
         break;
       case "connected":
-        typed = trying;
+        kept = event.kept;
         show(event.listing);
         // What the login said stays beside why the folder is not the one
         // asked for.
@@ -448,7 +514,7 @@
         phase = { kind: "connected" };
         break;
       case "transferOnly":
-        typed = trying;
+        kept = event.kept;
         if (!fetchInto && downloadFolder) fetchInto = downloadFolder;
         // The send's path starts as the platform's file folder (a chosen
         // file adds its name); a path typed by hand stays.
@@ -467,13 +533,15 @@
         };
         break;
       case "failed":
-        // A typed login that did not get in is asked again next time.
-        if (!typed) trying = null;
+        kept = event.kept;
         hostKey = null;
         prompt = null;
         phase = { kind: "failed", reason: event.reason };
         break;
       case "lost":
+        kept = event.kept;
+        // Nothing is left to send to a new address.
+        if (!kept) moved = null;
         naming = null;
         confirming = null;
         transferQuestion = null;
@@ -1148,7 +1216,7 @@
     return (
       !!element &&
       root.contains(element) &&
-      !root.querySelector(".backdrop, [data-files-login]")
+      !root.querySelector(".backdrop, [data-files-login], [data-address-check]")
     );
   }
 
@@ -2059,14 +2127,23 @@
     <div data-files-login>
       <LoginQuestions
         prompt={loginForm(name, phase.why)}
+        filled={[username]}
         ready={true}
-        onanswer={(answers) => void open(typedLogin(answers), null)}
+        onanswer={logIn}
         oncancel={() =>
           (phase = { kind: "failed", reason: "no login was given" })}
       />
     </div>
   {/if}
-  {#if hostKey}
+  {#if moved}
+    {@const asked = moved}
+    <AddressCheck
+      changes={asked.changes}
+      ongo={() => void confirmAddress(asked)}
+      onstop={() => (moved = null)}
+    />
+  {/if}
+  {#if hostKey && !moved}
     {#key hostKey.key}
       <HostKeyCheck
         question={hostKey.question}
@@ -2075,7 +2152,7 @@
       />
     {/key}
   {/if}
-  {#if prompt}
+  {#if prompt && !moved}
     {#key prompt.key}
       <LoginQuestions
         prompt={prompt.prompt}

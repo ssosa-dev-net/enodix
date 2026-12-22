@@ -1512,11 +1512,17 @@ async fn authenticate(
     if (partial_success || ask_after_refusal)
         && remaining.contains(&MethodKind::KeyboardInteractive)
     {
+        if password_tried && !partial_success {
+            prompter.refused_password();
+        }
         // An accepted password is not offered again: a password question
         // after it is a second factor's, for the user.
-        let password_for_prompt = password_for_prompt.filter(|_| !partial_success);
-        let interactive =
-            keyboard_interactive(connection, username, password_for_prompt, prompter).await;
+        let own = match password_for_prompt {
+            Some(_) if partial_success => PasswordSoFar::Accepted,
+            Some(password) => PasswordSoFar::NotSent(password),
+            None => PasswordSoFar::None,
+        };
+        let interactive = keyboard_interactive(connection, username, own, prompter).await;
         let interactive = match interactive {
             // A device that allows few attempts hangs up on the second
             // method: the refused password is still the news.
@@ -1554,7 +1560,9 @@ async fn authenticate(
                 partial_success: true,
             } if remaining_methods.contains(&MethodKind::KeyboardInteractive) => {
                 // A third step (a code, say).
-                match keyboard_interactive(connection, username, None, prompter).await? {
+                match keyboard_interactive(connection, username, PasswordSoFar::None, prompter)
+                    .await?
+                {
                     Interactive::LoggedIn(password) => Ok(password),
                     Interactive::Refused { .. } => Err(OpenError::AuthenticationFailed),
                 }
@@ -1695,9 +1703,39 @@ async fn with_agents(
 pub(super) enum OwnPassword {
     /// It was accepted (maybe as a first step), or never asked for.
     Stands,
-    /// The device refused it and took other answers, or asked the user for
-    /// a password too: a new one for an expired one, or that one again.
+    /// The device refused it and took other answers, or may have: sent over
+    /// keyboard-interactive, it was followed by a question for a password,
+    /// maybe that one again. Or it had a new one set.
     NotAgain,
+}
+
+/// What became of the login's own password when keyboard-interactive
+/// starts, or goes on.
+#[derive(Clone, Copy)]
+enum PasswordSoFar<'a> {
+    /// The login has none (a key, an agent).
+    None,
+    /// Not sent over keyboard-interactive: it answers the question for it.
+    NotSent(&'a str),
+    /// The password method accepted it, as a first step.
+    Accepted,
+    /// It answered a question; whether it was right, only what follows says.
+    Sent,
+}
+
+impl PasswordSoFar<'_> {
+    /// Whether the device's `text`, beside a question for the user, says
+    /// that the password may not be sent again. One not sent was not
+    /// refused, whatever the device calls what it asks for ("TACACS+
+    /// password"); one accepted stands beside a second factor's ("Token
+    /// password"), until a new one is set.
+    fn is_doubted_by(self, text: &str) -> bool {
+        match self {
+            Self::None | Self::NotSent(_) => false,
+            Self::Accepted => names_a_password(text) && speaks_of_a_new_one(text),
+            Self::Sent => names_a_password(text),
+        }
+    }
 }
 
 /// How keyboard-interactive authentication ended.
@@ -1712,7 +1750,7 @@ enum Interactive {
 async fn keyboard_interactive(
     connection: &mut Handle<Client>,
     username: &str,
-    mut password: Option<&str>,
+    mut password: PasswordSoFar<'_>,
     prompter: &mut Prompter,
 ) -> Result<Interactive, OpenError> {
     let mut asked_user = false;
@@ -1722,6 +1760,10 @@ async fn keyboard_interactive(
         .await
         .map_err(protocol)?;
     loop {
+        let to_send = match password {
+            PasswordSoFar::NotSent(password) => Some(password),
+            _ => None,
+        };
         let answers = match reply {
             KeyboardInteractiveAuthResponse::Success => return Ok(Interactive::LoggedIn(own)),
             KeyboardInteractiveAuthResponse::Failure { .. } => {
@@ -1732,9 +1774,10 @@ async fn keyboard_interactive(
                 Vec::new()
             }
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. }
-                if password.is_some() && asks_only_for_password(&prompts, username) =>
+                if to_send.is_some() && asks_only_for_password(&prompts, username) =>
             {
-                vec![password.take().unwrap_or_default().to_owned()]
+                password = PasswordSoFar::Sent;
+                vec![to_send.unwrap_or_default().to_owned()]
             }
             // More than a card can show beside the line naming the host
             // (#345): no device needs that many in one round.
@@ -1755,8 +1798,13 @@ async fn keyboard_interactive(
                 asked_user = true;
                 let said = [name.as_str(), instructions.as_str()];
                 let texts = prompts.iter().map(|prompt| prompt.prompt.as_str());
-                if said.into_iter().chain(texts).any(names_a_password) {
+                if said
+                    .into_iter()
+                    .chain(texts)
+                    .any(|text| password.is_doubted_by(text))
+                {
                     own = OwnPassword::NotAgain;
+                    prompter.refused_password();
                 }
                 let prompt = LoginPrompt {
                     id: QuestionId::default(),
@@ -1824,6 +1872,16 @@ fn names_a_password(text: &str) -> bool {
         && !["one-time", "one time", "otp"]
             .iter()
             .any(|once| text.contains(once))
+}
+
+/// Whether a device's `text` about a password speaks of a new one, or of
+/// one that expired. In English, as authentication servers and PAM write it:
+/// one set in other words is found out by the next login, which is refused.
+fn speaks_of_a_new_one(text: &str) -> bool {
+    let text = text.to_lowercase();
+    ["new", "expire", "chang"]
+        .iter()
+        .any(|word| text.contains(word))
 }
 
 /// Whether `text` asks for `username`'s own password and nothing else. The

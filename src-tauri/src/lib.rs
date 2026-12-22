@@ -1173,9 +1173,13 @@ fn relocate<T>(
             records: &records,
         }),
     );
-    // The Port forwards tabs connect again to the new ids too (#126).
+    // The Port forwards and Files tabs connect again to the new ids too
+    // (#126, #453).
     app.state::<forwards::ForwardTabs>()
         .connections
+        .move_hosts(workspace.root(), &moved.hosts);
+    app.state::<files::FileTabs>()
+        .browsers
         .move_hosts(workspace.root(), &moved.hosts);
     let sessions_moved = !carried.sessions.is_empty();
     let relocated = Relocated {

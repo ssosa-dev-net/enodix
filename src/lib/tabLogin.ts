@@ -1,8 +1,15 @@
 // The login of a tab that connects to a host by itself (Files, Port
 // forwards): whether the host's stored profile logs in, or a username and
-// password are typed in the tab, and the form that asks for them.
+// password are typed in the tab, the form that asks for them, and the yes to
+// a new address for them. The core keeps a typed login to connect again
+// (`kept_login.rs`); the page knows only that it does.
 
-import { addressChangeText, hostLogin } from "./credentials";
+import {
+  acceptLoginAddress,
+  addressChangeText,
+  hostLogin,
+  type AddressChanges,
+} from "./credentials";
 import type { LoginPrompt } from "./session";
 
 /** A login typed in the tab. */
@@ -51,3 +58,12 @@ export const typedLogin = ([username, password]: string[]): TypedLogin => ({
   username: username ?? "",
   password: password ?? "",
 });
+
+/** The user said yes to the addresses `asked` for connecting again with a
+ * typed login. The yes to the typed one is for this connection only (it is
+ * given to it as `confirmed`); a jump host's stored one is kept, as from a
+ * terminal. */
+export async function acceptForTab(asked: AddressChanges) {
+  if (asked.changes.some((change) => change.profile))
+    await acceptLoginAddress(asked);
+}

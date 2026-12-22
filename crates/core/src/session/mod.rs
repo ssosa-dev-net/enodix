@@ -16,6 +16,7 @@ mod encoding;
 mod forward;
 mod forward_connection;
 mod input;
+pub(crate) mod kept_login;
 mod local;
 mod login_answer;
 mod modem;
@@ -410,7 +411,7 @@ impl SshAuth {
 
     /// Its secret wiped and dropped: a password becomes asking for it, a
     /// passphrase none.
-    fn forget_secret(&mut self) {
+    pub(crate) fn forget_secret(&mut self) {
         self.wipe();
         match self {
             Self::Password(_) => *self = Self::Prompt,
@@ -3847,6 +3848,7 @@ impl Link {
             banners: None,
             notices: None,
             ids,
+            password_refused: Arc::default(),
         };
         let asker = HostKeyAsker {
             events: events.clone(),
@@ -4159,6 +4161,7 @@ pub(crate) async fn open_jump_chain_unattended(
         banners: None,
         notices: None,
         ids,
+        password_refused: Arc::default(),
     };
     let asker = HostKeyAsker {
         events,
@@ -4234,6 +4237,9 @@ struct Prompter {
     notices: Option<mpsc::UnboundedSender<String>>,
     /// Gives each prompt its id; shared with the session's host-key asker.
     ids: QuestionIds,
+    /// Set once the device (no jump host) refused the login's own password,
+    /// or may have, while its login goes on (`ssh::OwnPassword::NotAgain`).
+    password_refused: Arc<AtomicBool>,
 }
 
 /// Whether the session being opened waits for the user (to answer login
@@ -4281,6 +4287,14 @@ impl UserWait {
 }
 
 impl Prompter {
+    /// The server being logged in to does not take the login's own
+    /// password; a jump host's is another login's.
+    fn refused_password(&self) {
+        if self.jump_host.is_none() {
+            self.password_refused.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Tells the user something in the pane, in the dim style of the login
     /// banners. Never given a secret.
     fn notice(&self, text: &str) {

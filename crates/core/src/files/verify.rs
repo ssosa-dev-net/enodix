@@ -386,7 +386,7 @@ async fn run_over(
                     format!("could not connect to run the command: {reason}")
                 }
                 ConnectFailure::Declined(reason) => reason,
-                ConnectFailure::Refused(reason) => {
+                ConnectFailure::Refused(reason) | ConnectFailure::NoLogin(reason) => {
                     format!("could not connect to run the command: {reason}")
                 }
             })?;
