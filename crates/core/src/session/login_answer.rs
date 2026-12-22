@@ -305,6 +305,12 @@ impl LoginAnswers {
         }
     }
 
+    /// Whether the patterns are those of a definition not known to be
+    /// approved: the approvals could not be read so far.
+    fn maybe_unapproved(&self) -> bool {
+        self.approval.is_some() && !self.seen_approved
+    }
+
     /// These answers by the default patterns and without entering enable
     /// mode, as for a definition that is not approved.
     fn by_the_defaults(mut self) -> Self {
@@ -471,6 +477,11 @@ pub(super) struct LoginWatch {
     pending: Option<(Question, Instant)>,
     answered: LoginAnswered,
     done: bool,
+    /// The patterns are held to the limits of a definition nobody approved
+    /// ([`compiled`]), as its approval could not be read yet.
+    limited: bool,
+    /// A default stands in for one of them that is over those limits.
+    stands_in: bool,
 }
 
 /// A pattern that must match a whole line, blanks around it aside.
@@ -482,15 +493,16 @@ impl WholeLine {
     /// balanced) is put inside the anchors, so that it cannot close the
     /// group around it and match anything (`Password:)|(.*`).
     fn new(pattern: &str, fallback: &str) -> Self {
-        let anchored = |pattern: &str| {
-            Regex::new(pattern)?;
-            Regex::new(&format!(r"\A(?:{pattern})\z"))
-        };
-        Self(
-            anchored(pattern)
-                .or_else(|_| anchored(fallback))
-                .expect("the default patterns compile"),
-        )
+        Self::whole(pattern, false)
+            .or_else(|| Self::whole(fallback, false))
+            .expect("the default patterns compile")
+    }
+
+    /// `pattern` for a whole line; `None` if it cannot be used, or is
+    /// `limited` ([`compiled`]) and over the limits.
+    fn whole(pattern: &str, limited: bool) -> Option<Self> {
+        compiled(pattern, limited)?;
+        compiled(&format!(r"\A(?:{pattern})\z"), limited).map(Self)
     }
 
     /// `pattern` as what is typed is hidden by, never answered: it matches
@@ -500,40 +512,24 @@ impl WholeLine {
     /// at the end of most lines, so it has to match the whole line. The
     /// start of the line that it asks for (`^`, `\A`, wherever it stands in
     /// the pattern) is not where the question starts, so it is not asked
-    /// for. `None` if it cannot be used.
-    ///
-    /// One from a definition nobody approved is `limited` to
-    /// [`MAX_HIDING_PATTERN`] and [`MAX_HIDING_SIZE`]: matching takes time
-    /// in proportion to the line (which is bounded too) and to the compiled
-    /// pattern (the regex crate never backtracks), so none can hold the
-    /// session up.
+    /// for. `None` if it cannot be used. One from a definition nobody
+    /// approved is `limited` ([`compiled`]).
     fn hiding(pattern: &str, limited: bool) -> Option<Self> {
-        if limited && pattern.len() > MAX_HIDING_PATTERN {
+        if limited && pattern.len() > MAX_UNAPPROVED_PATTERN {
             return None;
         }
-        let compile = |pattern: &str| {
-            let mut builder = RegexBuilder::new(pattern);
-            if limited {
-                builder
-                    .size_limit(MAX_HIDING_SIZE)
-                    .dfa_size_limit(MAX_HIDING_SIZE);
-            }
-            builder.build().ok()
-        };
-        // On its own first, as in `new`.
-        let anchored = |before: &str, pattern: &str| {
-            compile(pattern)?;
-            compile(&format!(r"\A{before}(?:{pattern})\z"))
-        };
-        let whole = anchored("", pattern)?;
-        if whole.is_match("") {
-            return Some(Self(whole));
+        let whole = Self::whole(pattern, limited)?;
+        if whole.0.is_match("") {
+            return Some(whole);
         }
         let anywhere = regex_syntax::parse(pattern)
             .ok()
             .map(|parsed| without_line_start(parsed).to_string())
-            .and_then(|pattern| anchored(r"(?:.*\W)?", &pattern));
-        Some(Self(anywhere.unwrap_or(whole)))
+            .and_then(|pattern| {
+                compiled(&pattern, limited)?;
+                compiled(&format!(r"\A(?:.*\W)?(?:{pattern})\z"), limited)
+            });
+        Some(anywhere.map_or(whole, Self))
     }
 
     /// Whether what is typed after `line` is hidden, for one made with
@@ -551,6 +547,22 @@ impl WholeLine {
             .find(line)
             .is_some_and(|found| found.start() == 0 && found.end() == line.len())
     }
+}
+
+/// `pattern` compiled, if it can be used. One from a definition that nobody
+/// approved, or that is not known to be approved, is `limited` in size
+/// ([`MAX_UNAPPROVED_SIZE`], and [`MAX_UNAPPROVED_PATTERN`] as written):
+/// matching takes time in proportion to the line (held to
+/// [`MAX_QUESTION_LINE`] for such a pattern) and to the compiled pattern
+/// (the regex crate never backtracks), so none can hold the session up.
+fn compiled(pattern: &str, limited: bool) -> Option<Regex> {
+    let mut builder = RegexBuilder::new(pattern);
+    if limited {
+        builder
+            .size_limit(MAX_UNAPPROVED_SIZE)
+            .dfa_size_limit(MAX_UNAPPROVED_SIZE);
+    }
+    builder.build().ok()
 }
 
 /// `pattern` without its assertions of the start of the text or of a line
@@ -587,10 +599,23 @@ impl LoginWatch {
 
     pub(super) fn new(answers: LoginAnswers) -> Self {
         let patterns = &answers.patterns;
-        let username = WholeLine::new(&patterns.username, DEFAULT_USERNAME_PROMPT);
-        let password = WholeLine::new(&patterns.password, DEFAULT_PASSWORD_PROMPT);
-        let prompt = WholeLine::new(&patterns.prompt, DEFAULT_PROMPT);
-        let privilege = WholeLine::new(
+        let limited = answers.maybe_unapproved();
+        let mut stands_in = false;
+        let mut whole_line = |pattern: &str, fallback: &str| {
+            if !limited {
+                return WholeLine::new(pattern, fallback);
+            }
+            let within = pattern.len() <= MAX_UNAPPROVED_PATTERN;
+            let used = within.then(|| WholeLine::whole(pattern, true)).flatten();
+            used.unwrap_or_else(|| {
+                stands_in = true;
+                WholeLine::new(fallback, fallback)
+            })
+        };
+        let username = whole_line(&patterns.username, DEFAULT_USERNAME_PROMPT);
+        let password = whole_line(&patterns.password, DEFAULT_PASSWORD_PROMPT);
+        let prompt = whole_line(&patterns.prompt, DEFAULT_PROMPT);
+        let privilege = whole_line(
             patterns
                 .privilege_prompt
                 .as_deref()
@@ -616,7 +641,20 @@ impl LoginWatch {
             pending: None,
             answered,
             done: false,
+            limited,
+            stands_in,
         }
+    }
+
+    /// Goes on by `answers`, from the last line shown: nothing was answered
+    /// yet.
+    fn start_over(&mut self, answers: LoginAnswers, now: Instant) {
+        let mut watch = Self::new(answers);
+        watch.text = std::mem::take(&mut self.text);
+        watch.started = self.started;
+        watch.seen = self.seen;
+        watch.look(now);
+        *self = watch;
     }
 
     /// Whether the watch still looks at the output.
@@ -663,7 +701,7 @@ impl LoginWatch {
     /// Looks for a question, or the end of the watch, in the last line.
     fn look(&mut self, now: Instant) {
         let line = self.text.current_line();
-        if line.trim().is_empty() {
+        if line.trim().is_empty() || (self.limited && line.len() > MAX_QUESTION_LINE) {
             return;
         }
         match self.stage {
@@ -733,14 +771,16 @@ impl LoginWatch {
     /// question it waits on ([`answerable`]).
     pub(super) fn found(&mut self, answerable: &Answerable, now: Instant) {
         match answerable {
-            Answerable::Yes => self.answers.seen_approved = true,
+            Answerable::Yes => {
+                self.answers.seen_approved = true;
+                if self.stands_in {
+                    // Its own patterns now, whatever their size.
+                    self.start_over(self.answers.clone(), now);
+                }
+                self.limited = false;
+            }
             Answerable::NeverApproved => {
-                let mut watch = Self::new(self.answers.clone().by_the_defaults());
-                watch.text = std::mem::take(&mut self.text);
-                watch.started = self.started;
-                watch.seen = self.seen;
-                watch.look(now);
-                *self = watch;
+                self.start_over(self.answers.clone().by_the_defaults(), now);
             }
             Answerable::TakenBack | Answerable::Unreadable(_) => self.stop(),
         }
@@ -828,14 +868,16 @@ impl LoginWatch {
     }
 }
 
-/// The longest last line [`SecretQuestion`] keeps: a longer one is no
-/// question, and a device that never ends a line cannot make it grow.
+/// The longest last line [`SecretQuestion`] keeps, and that a limited
+/// pattern ([`compiled`]) is matched against: a longer one is no question,
+/// and a device that never ends a line cannot make it grow.
 const MAX_QUESTION_LINE: usize = 1024;
 
-/// The longest pattern, in bytes, that a definition nobody approved may
-/// hide typed input with, and how large it may grow compiled, in bytes.
-const MAX_HIDING_PATTERN: usize = 1024;
-const MAX_HIDING_SIZE: usize = 256 * 1024;
+/// The longest pattern, in bytes, that is used of a definition nobody
+/// approved (to hide typed input) or that is not known to be approved, and
+/// how large it may grow compiled, in bytes.
+const MAX_UNAPPROVED_PATTERN: usize = 1024;
+const MAX_UNAPPROVED_SIZE: usize = 256 * 1024;
 
 /// Whether the device's last line asks for a password (#357), so that the
 /// session's own echo (telnet's local echo) shows and logs nothing typed
@@ -844,7 +886,9 @@ const MAX_HIDING_SIZE: usize = 256 * 1024;
 /// defaults otherwise), and any line ending in a colon shortly after
 /// `password`, `passphrase` or `passcode`; also those two of a platform's
 /// definition the user has not approved, which can do no more than hide
-/// (#456). Stars a device echoes after the question do not end it.
+/// (#456). Its patterns are limited for that ([`compiled`]), as are those of
+/// one whose approval could not be read yet (#211). Stars a device echoes
+/// after the question do not end it.
 ///
 /// A device that leaves the echo to the client may end no line of its own
 /// after Enter: its question then follows what it wrote before on the same
@@ -878,9 +922,10 @@ impl SecretQuestion {
             let patterns = &answers.patterns;
             let used = [Some(&patterns.password), patterns.privilege_prompt.as_ref()];
             let used: Vec<&String> = used.into_iter().flatten().collect();
+            let limited = answers.maybe_unapproved();
             questions.extend(
                 used.iter()
-                    .filter_map(|pattern| WholeLine::hiding(pattern, false)),
+                    .filter_map(|pattern| WholeLine::hiding(pattern, limited)),
             );
             questions.extend(
                 answers
@@ -1214,7 +1259,13 @@ mod tests {
             asked_with(".*".into()),
             "hiding everything is all it can do"
         );
-        for pattern in [
+        for pattern in hostile_patterns() {
+            assert!(!asked_with(pattern));
+        }
+    }
+
+    fn hostile_patterns() -> Vec<String> {
+        vec![
             // The slowest that fit, and the same too large.
             "(?:[ab]?){1024}[cd]".to_owned(),
             "(?i)(?:[ab]*a[ab]?){512}[cd]".into(),
@@ -1225,9 +1276,87 @@ mod tests {
             format!("{}|.*", "(".repeat(50_000)),
             // One that would close the group around it.
             "PIN:)|(.*".into(),
-        ] {
-            assert!(!asked_with(pattern));
+        ]
+    }
+
+    /// Answers by a workspace's definition whose approval could not be read
+    /// as the session was worked out.
+    fn maybe_approved(patterns: LoginPatterns) -> LoginAnswers {
+        let definition = crate::platform::built_in_platform("ios")
+            .unwrap()
+            .definition();
+        let platform = crate::platform::PlatformInUse {
+            digest: definition.digest(),
+            definition,
+            source: crate::platform::PlatformSource::Workspace,
+            built_in: None,
+        };
+        let approvals = crate::approvals::Approvals::in_memory();
+        LoginAnswers::new(
+            "lab".into(),
+            "admin".into(),
+            Some("secret".into()),
+            patterns,
+        )
+        .under(Some(PlatformApproval::new(platform, approvals)))
+    }
+
+    /// While the approvals cannot be read, a definition may be one nobody
+    /// approved: its patterns are held to the same limits (#211, #456), and
+    /// the default takes the place of one over them.
+    #[test]
+    fn a_hostile_pattern_not_known_to_be_approved_cannot_hold_the_session_up() {
+        let line: String = (0..MAX_QUESTION_LINE)
+            .map(|at| ["a", "b"][at.wrapping_mul(2_654_435_761) >> 13 & 1])
+            .collect();
+        for pattern in hostile_patterns() {
+            let name: String = pattern.chars().take(40).collect();
+            let answers = maybe_approved(LoginPatterns {
+                username: pattern.clone(),
+                password: pattern.clone(),
+                prompt: pattern.clone(),
+                privilege_command: Some("enable".into()),
+                privilege_prompt: Some(pattern),
+            });
+            let now = Instant::now();
+            let mut question = SecretQuestion::new(Some(&answers));
+            question.output(line.as_bytes());
+            assert!(!question.asked(), "{name}");
+            let mut watch = LoginWatch::new(answers);
+            for _ in 0..8 {
+                // Never a line that long, with one that may be hostile.
+                watch.output(line.as_bytes(), now);
+            }
+            assert!(watch.deadline().is_none(), "{name}");
+            assert!(watch.watching(), "{name}");
+            let took = now.elapsed();
+            assert!(took < Duration::from_secs(4), "{name}: {took:?}");
         }
+    }
+
+    /// A long pattern that turns out to be approved is what the login is
+    /// answered by, not the default that stood in for it.
+    #[test]
+    fn a_pattern_over_the_limits_counts_once_it_is_known_to_be_approved() {
+        let long = format!("{}|Operator:", "x".repeat(MAX_UNAPPROVED_PATTERN));
+        let watch = || {
+            LoginWatch::new(maybe_approved(LoginPatterns {
+                username: long.clone(),
+                ..LoginPatterns::default()
+            }))
+        };
+        let now = Instant::now();
+        let mut usual = watch();
+        usual.output(b"Username: ", now);
+        assert!(usual.deadline().is_some());
+        usual.found(&Answerable::Yes, now + SETTLE);
+        assert!(settled(&mut usual, now + SETTLE).is_none());
+
+        let mut own = watch();
+        own.output(b"Username: ", now);
+        own.found(&Answerable::Yes, now + SETTLE);
+        own.output(b"\r\nOperator: ", now + SETTLE);
+        assert_eq!(settled(&mut own, now + SETTLE).as_deref(), Some("admin\r"));
     }
 
     #[test]

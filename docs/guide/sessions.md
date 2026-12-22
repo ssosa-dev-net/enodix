@@ -1513,7 +1513,8 @@ set on a folder like the others:
   from the workspace and you have not approved it on this computer: hiding
   what you type is then all it does, but a pattern that matches too much
   hides more than passwords, commands included. One that is very long or
-  slow to match is left out until you approve the definition. Any other
+  slow to match is left out until you approve the definition, and while the
+  approvals kept on this computer cannot be read. Any other
   secret you type is shown and logged as typed, and so is a password the
   device asks for in other words, or one you type before the question is
   there. In `auto`, a device (or someone in the middle) that never offers to

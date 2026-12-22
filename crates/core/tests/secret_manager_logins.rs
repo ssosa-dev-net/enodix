@@ -9,7 +9,7 @@
 mod support;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -499,11 +499,7 @@ fn on_a_definition_of_its_own(server: &TestTelnetServer) -> (Managed, PathBuf) {
 
 impl Managed {
     /// [`Self::open`] over telnet, with the approvals kept in `file`.
-    fn open_approved(
-        &self,
-        manager: &SessionManager,
-        file: &PathBuf,
-    ) -> (SessionId, SessionEvents) {
+    fn open_approved(&self, manager: &SessionManager, file: &Path) -> (SessionId, SessionEvents) {
         let session = self
             .profiles()
             .with_approvals(Approvals::in_data_folder(file.parent().unwrap()))
