@@ -3379,9 +3379,9 @@ impl SessionManager {
         self.send(id, Command::CancelTransfer)
     }
 
-    /// Answers the question `question` the ZMODEM receive on session `id`
+    /// Answers the question `question` the receive on session `id`
     /// asks ([`TransferStatus::question`], #351): `yes` takes more, no
-    /// stops (more files) or skips the file (a larger one). Dropped unless
+    /// stops, or with ZMODEM skips a file that is larger. Dropped unless
     /// that question is the one waiting: a second click, or one made
     /// before the next question showed, never answers it.
     pub fn answer_transfer(

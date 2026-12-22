@@ -152,6 +152,7 @@ pub struct TestTelnetServer {
     binary_mode: Arc<Mutex<BinaryMode>>,
     binary: Arc<Mutex<(bool, bool)>>,
     transfers: Arc<Record>,
+    before_breaks: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestTelnetServer {
@@ -238,6 +239,8 @@ impl TestTelnetServer {
         let binary = Arc::<Mutex<(bool, bool)>>::default();
         let transfers = Arc::<Record>::default();
         let files = (binary_mode.clone(), binary.clone(), transfers.clone());
+        let before_breaks = Arc::<Mutex<Vec<String>>>::default();
+        let broken = before_breaks.clone();
         let handshakes = Arc::<AtomicUsize>::default();
         let shaken = handshakes.clone();
         let task = tokio::spawn(async move {
@@ -251,6 +254,7 @@ impl TestTelnetServer {
                     binary_mode: files.0.clone(),
                     binary: files.1.clone(),
                     transfers: files.2.clone(),
+                    before_breaks: broken.clone(),
                 };
                 let banner = banner.clone();
                 match tls.clone() {
@@ -281,7 +285,14 @@ impl TestTelnetServer {
             binary_mode,
             binary,
             transfers,
+            before_breaks,
         }
+    }
+
+    /// For each `IAC BRK`, on every connection, the last eight bytes of
+    /// data the client sent before it: where in what it typed it stands.
+    pub fn before_breaks(&self) -> Vec<String> {
+        self.before_breaks.lock().unwrap().clone()
     }
 
     /// From now on, what the server makes of a request for BINARY.
@@ -394,6 +405,9 @@ struct Device {
     terminal_type: String,
     /// How many `IAC BRK` came.
     breaks: usize,
+    /// The data the client sent, and where in it each break came.
+    heard: Vec<u8>,
+    before_breaks: Arc<Mutex<Vec<String>>>,
     /// Set while a flood runs; dropping it stops the flood.
     flood: Option<tokio::sync::oneshot::Sender<()>>,
     mode: EchoMode,
@@ -434,6 +448,7 @@ struct Counters {
     binary_mode: Arc<Mutex<BinaryMode>>,
     binary: Arc<Mutex<(bool, bool)>>,
     transfers: Arc<Record>,
+    before_breaks: Arc<Mutex<Vec<String>>>,
 }
 
 async fn serve(
@@ -451,6 +466,7 @@ async fn serve(
         binary_mode,
         binary,
         transfers,
+        before_breaks,
     } = counters;
     // Agreed for each connection.
     *binary.lock().unwrap() = (false, false);
@@ -470,6 +486,8 @@ async fn serve(
         rows: 0,
         terminal_type: String::new(),
         breaks: 0,
+        heard: Vec::new(),
+        before_breaks,
         flood: None,
         mode,
         asks,
@@ -523,7 +541,11 @@ async fn serve(
             match device.receive(byte).await {
                 Ok(true) => {}
                 // `exit`, or the client went away.
-                Ok(false) | Err(()) => return,
+                Ok(false) | Err(()) => {
+                    // What came for a program before that still reaches it.
+                    let _ = device.hand_on().await;
+                    return;
+                }
             }
         }
         if device.hand_on().await.is_err() {
@@ -578,6 +600,9 @@ impl Device {
     /// Takes one byte from the client; `false` once the connection should
     /// close.
     async fn receive(&mut self, byte: u8) -> Result<bool, ()> {
+        if matches!(self.parse, Parse::Data | Parse::Cr) && byte != IAC {
+            self.heard.push(byte);
+        }
         match self.parse {
             Parse::Data => self.data(byte).await,
             Parse::Cr => {
@@ -596,7 +621,14 @@ impl Device {
                         return Ok(true);
                     }
                     IAC => return self.character(IAC).await,
-                    BRK => self.breaks += 1,
+                    BRK => {
+                        self.breaks += 1;
+                        let last = &self.heard[self.heard.len().saturating_sub(8)..];
+                        self.before_breaks
+                            .lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(last).into_owned());
+                    }
                     NOP => {
                         self.nops.fetch_add(1, Ordering::SeqCst);
                     }
