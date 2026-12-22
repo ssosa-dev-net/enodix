@@ -51,7 +51,12 @@
   import CopyButton from "./CopyButton.svelte";
   import HostKeyCheck from "./HostKeyCheck.svelte";
   import LoginQuestions from "./LoginQuestions.svelte";
-  import { addressChangeText, hostLogin } from "./credentials";
+  import {
+    loginForm,
+    loginToType,
+    typedLogin,
+    type TypedLogin,
+  } from "./tabLogin";
   import { setActiveTransfers, setUnsavedEdit } from "./fileTransfers.svelte";
   import FileEditor from "./FileEditor.svelte";
   import FreeSpace from "./FreeSpace.svelte";
@@ -169,9 +174,9 @@
   /** Counts browsers opened, so a closed one's late events are dropped. */
   let generation = 0;
   /** The login typed for this tab once it got in, kept for Reconnect. */
-  let typed: { username: string; password: string } | null = null;
+  let typed: TypedLogin | null = null;
   /** The login being tried. */
-  let trying: { username: string; password: string } | null = null;
+  let trying: TypedLogin | null = null;
   /** The vault is locked (#96): a new login waits for the master password. */
   const vaultLocked = $derived(profiles.vault === "locked");
   /** The master password is asked, to connect again. */
@@ -292,20 +297,6 @@
   let fetchRemote = $state("");
   let fetchInto = $state("");
 
-  /** The tab's own login form (`typedLogin`), not a question of the core:
-   * its id, 0, is never one the core gives (they start at 1). */
-  const LOGIN_PROMPT: LoginPrompt = {
-    id: 0,
-    name: "",
-    instructions: "",
-    questions: [
-      { text: "Username", echo: true },
-      { text: "Password", echo: false },
-    ],
-    // The app's own question (#345).
-    device: null,
-  };
-
   let unlistenDrops: (() => void) | null = null;
   let unlistenVault: (() => void) | null = null;
   let destroyed = false;
@@ -389,32 +380,20 @@
     } catch {
       // The connection says more if the host is unusable.
     }
-    let login;
+    let asked;
     try {
-      login = await hostLogin(host, "ssh");
+      asked = await loginToType(host);
     } catch (reason) {
       phase = { kind: "failed", reason: String(reason) };
       return;
     }
-    if (login.kind === "profile") void open(null, folder);
-    else
-      phase = {
-        kind: "credentials",
-        why:
-          login.kind === "notSetUp"
-            ? `The profile ${login.profile} is not set up on this computer.`
-            : login.kind === "moved"
-              ? `${login.changes.map(addressChangeText).join("; ")}: its stored password is not sent to a new address from here. Type the login, or connect to it from the Hosts view to confirm the address.`
-              : null,
-      };
+    if (asked) phase = { kind: "credentials", why: asked.why };
+    else void open(null, folder);
   }
 
   /** Opens a new browser (closing the last), starting in `folder`. The
    * host's waiting transfers go on through it. */
-  async function open(
-    credentials: { username: string; password: string } | null,
-    folder: string | null,
-  ) {
+  async function open(credentials: TypedLogin | null, folder: string | null) {
     const old = browser;
     browser = null;
     if (old !== null) void closeFiles(old);
@@ -589,10 +568,6 @@
   function cancelPrompt() {
     if (browser !== null) void cancelFiles(browser);
     prompt = null;
-  }
-
-  function typedLogin([username, password]: string[]) {
-    void open({ username: username ?? "", password: password ?? "" }, null);
   }
 
   /** Runs `action` (one at a time), showing its failure; a new listing it
@@ -2083,14 +2058,9 @@
   {#if phase.kind === "credentials"}
     <div data-files-login>
       <LoginQuestions
-        prompt={{
-          ...LOGIN_PROMPT,
-          name: `Log in to ${name}`,
-          sentTo: { host: name },
-          instructions: phase.why ?? "",
-        }}
+        prompt={loginForm(name, phase.why)}
         ready={true}
-        onanswer={typedLogin}
+        onanswer={(answers) => void open(typedLogin(answers), null)}
         oncancel={() =>
           (phase = { kind: "failed", reason: "no login was given" })}
       />

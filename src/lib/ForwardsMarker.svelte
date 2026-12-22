@@ -4,9 +4,7 @@
   import { onMount } from "svelte";
   import Button from "./Button.svelte";
   import {
-    connectionsText,
-    forwardAddress,
-    forwardTarget,
+    forwardText,
     forwards,
     forwardsOf,
     followForwards,
@@ -40,25 +38,8 @@
     ),
   );
 
-  function describe(status: ForwardStatus): string {
-    if (status.state === "listening") {
-      const where = forwardAddress(status);
-      const target = forwardTarget(status.spec);
-      const to = target ? `${target.host} port ${target.port}` : "";
-      const connections = connectionsText(status);
-      const kind = status.spec.startsWith("D")
-        ? `SOCKS5 proxy on ${where}`
-        : status.spec.startsWith("R")
-          ? `The device's ${where} reaches ${to} from this computer` +
-            (connections ? ` (${connections})` : "")
-          : `${where} reaches ${to}`;
-      return status.lastFailure
-        ? `${kind}. Last failure: ${status.lastFailure}`
-        : kind;
-    }
-    if (status.state === "failed") return `Not open: ${status.reason}`;
-    return "Stopped (opens again when the session reconnects)";
-  }
+  const describe = (status: ForwardStatus) =>
+    forwardText(status, "Stopped (opens again when the session reconnects)");
 
   let markerTitle = $derived(
     own.map((f) => `${f.name} (${f.spec}): ${describe(f)}`).join("\n") +

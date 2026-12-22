@@ -1,8 +1,9 @@
 <script lang="ts">
   // A stored password that would go to another address than it last went
   // to on this computer (#93), or to a host new here, with another profile,
-  // another way or in clear (#343): asked in the pane, before anything is
-  // sent.
+  // another way or in clear (#343), or a password typed for the host at
+  // another address (a change with no profile): asked in the pane, before
+  // anything is sent.
   // Stop is the safe answer and has the focus; nothing goes until "Send it
   // there", which keeps the new address for the next logins.
   import { onMount } from "svelte";
@@ -36,16 +37,20 @@
   const names = (proxy: boolean) => [
     ...new Set(
       changes
-        .filter((each) => (each.way === "proxy") === proxy)
+        .filter((each) => each.profile && (each.way === "proxy") === proxy)
         .map((each) => each.profile),
     ),
   ];
-  // What would be sent: profiles' passwords, and proxy logins (#344).
+  // What would be sent: a typed password, profiles' passwords, and proxy
+  // logins (#344).
   const sent = $derived(
     [
+      ...(changes.some((each) => !each.profile)
+        ? ["the password you typed"]
+        : []),
       ...(names(false).length > 0
         ? [
-            `The stored password of the credential profile ${names(false).join(", ")}`,
+            `the stored password of the credential profile ${names(false).join(", ")}`,
           ]
         : []),
       ...(names(true).length > 0

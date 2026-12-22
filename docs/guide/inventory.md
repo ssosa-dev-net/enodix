@@ -197,7 +197,9 @@ the first address and port (its loopback address without one; `*` for every
 address), and each connection it takes there reaches the host and port as
 this computer reaches them (this computer, `127.0.0.1`, without a host).
 Every forward written in the workspace asks you on this computer before it
-opens (see [Port forwards](sessions.md#port-forwards)). Port `0`
+opens (see [Port forwards](sessions.md#port-forwards)). A session to the host opens
+them, or a tab of their own
+[without a terminal](sessions.md#port-forwards-without-a-terminal). Port `0`
 takes any free port. Forwards merge by name down the folders, as web links do;
 `name: "off"` drops one set further up.
 

@@ -14,6 +14,7 @@ mod support;
 
 mod agent;
 mod app;
+mod forwards;
 mod layouts;
 mod paste;
 mod python;

@@ -149,6 +149,7 @@
     openCsvImport,
     openDetails,
     openFiles,
+    openForwards,
     openNornirImport,
     openSessionImport,
     openSshConfigImport,
@@ -591,6 +592,7 @@
           if (
             (item.view !== "configs" &&
               item.view !== "files" &&
+              item.view !== "forwards" &&
               item.view !== "host") ||
             item.subject === null
           )
@@ -1198,6 +1200,23 @@
         : [],
   );
 
+  /** What the palette does with the selected host, beside editing it: its
+   * port forwards without a terminal (#126). */
+  const hostActions = $derived.by<PaletteAction[]>(() => {
+    const host = selectedHost();
+    if (!host) return [];
+    return [
+      {
+        id: "port-forwards",
+        label: `Port forwards of ${host.name}`,
+        words: "tunnel ssh socks proxy listen without terminal host",
+        detail: "Open them in a tab, without a terminal",
+        icon: VIEWS.forwards.icon,
+        run: () => openForwards(host.id),
+      },
+    ];
+  });
+
   /** The palette's entries for kept layouts. */
   const layoutActions = $derived<PaletteAction[]>(
     inventory.workspace
@@ -1314,9 +1333,11 @@
           name,
           title: name,
           role: null,
-          // A host's Files tab is coloured as its sessions are (#103).
+          // A host's Files and Port forwards tabs are coloured as its
+          // sessions are (#103, #126).
           environment:
-            shows.view === "files" && shows.subject
+            (shows.view === "files" || shows.view === "forwards") &&
+            shows.subject
               ? (hostSafety(shows.subject)?.environment ?? null)
               : null,
           state: "connected",
@@ -1501,7 +1522,7 @@
     void edit({ kind: "closeTab", tab });
   }
 
-  // Job, run, config history, Files, host editor, import and fill-in
+  // Job, run, config history, Files, Port forwards, host editor, import and fill-in
   // review tabs belong to the workspace they were opened in (host ids, run
   // ids and folders mean nothing elsewhere): switching closes them. Their
   // jobs go on running.
@@ -1516,6 +1537,7 @@
             item.view === "run" ||
             item.view === "configs" ||
             item.view === "files" ||
+            item.view === "forwards" ||
             item.view === "host" ||
             item.view === "snippet" ||
             item.view === "csv-import" ||
@@ -3032,6 +3054,11 @@
               />
             {:else if item.view === "files" && item.subject && inventory.workspace}
               <Lazy load={views.loadFilesTab} props={{ host: item.subject }} />
+            {:else if item.view === "forwards" && item.subject && inventory.workspace}
+              <Lazy
+                load={views.loadForwardsTab}
+                props={{ host: item.subject }}
+              />
             {:else if item.view === "csv-import" && inventory.workspace}
               <Lazy
                 load={views.loadCsvImport}
@@ -3333,6 +3360,7 @@
     target={snippetTarget}
     actions={[
       ...paletteActions,
+      ...hostActions,
       ...shellActions,
       ...vaultActions,
       ...layoutActions,

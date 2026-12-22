@@ -15,7 +15,8 @@ export type ForwardStatus = {
   /** Why the last connection through it could not be carried, if one. */
   lastFailure: string | null;
   /**
-   * A listening remote forward's connections open now (at most 16, #349);
+   * The connections it carries now, while it listens: a remote forward's
+   * (at most 16, #349), and any forward's opened without a terminal (#126);
    * absent for the others.
    */
   connections?: number;
@@ -98,13 +99,32 @@ export function forwardAddress(status: ForwardStatus): string | null {
 }
 
 /**
- * How many connections a remote forward carries now, in words (`2
- * connections open`); `null` when the core did not say (not a listening
- * remote forward).
+ * How many connections a forward carries now, in words (`2 connections
+ * open`); `null` when the core did not say.
  */
 export function connectionsText(status: ForwardStatus): string | null {
   if (status.connections === undefined) return null;
   return status.connections === 1
     ? "1 connection open"
     : `${status.connections} connections open`;
+}
+
+/** What a forward does now, in words; `stopped` is what to say of one that
+ * is not open. */
+export function forwardText(status: ForwardStatus, stopped: string): string {
+  if (status.state === "stopped") return stopped;
+  if (status.state === "failed") return `Not open: ${status.reason}`;
+  const where = forwardAddress(status);
+  const target = forwardTarget(status.spec);
+  const to = target ? `${target.host} port ${target.port}` : "";
+  const connections = connectionsText(status);
+  const kind =
+    (status.spec.startsWith("D")
+      ? `SOCKS5 proxy on ${where}`
+      : status.spec.startsWith("R")
+        ? `The device's ${where} reaches ${to} from this computer`
+        : `${where} reaches ${to}`) + (connections ? ` (${connections})` : "");
+  return status.lastFailure
+    ? `${kind}. Last failure: ${status.lastFailure}`
+    : kind;
 }

@@ -68,14 +68,14 @@ use enodix_core::session::{
     list_agent_keys, local_environment, local_shell_for, local_shells, local_start_folder,
     system_ssh_target_asking, AgentApprovals, AgentForwardingDecision, AgentForwardingQuestion,
     AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone, ConsumerKey,
-    ForwardStatus, HostKeyDecision, HostKeyQuestion, HostOwnForwards, HostSession, HostWay,
-    LoginAnswered, LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, OwnForwards,
-    OwnShell, OwnTarget, QuestionId, ReconnectRefused, Reconnection, RemoteForwardApprovals,
-    RemoteForwardDecision, RemoteForwardQuestion, SerialParameters, SerialPortInfo, SerialPorts,
-    SerialTarget, SessionEvent, SessionId, SessionManager, SessionRecord, SessionRecords,
-    SessionRelays, SessionState, SessionTarget, SshAgent, TerminalSize, TerminalType,
-    TransferDirection, TransferRequest, TransferStatus, Transport, TypedLogin, WhenConnected,
-    SYSTEM_SSH_WARNING,
+    ForwardConnections, ForwardStatus, HostKeyDecision, HostKeyQuestion, HostOwnForwards,
+    HostSession, HostWay, LoginAnswered, LoginPrompt, NegotiatedAlgorithms, OpenOptions,
+    OutputOptions, OwnForwards, OwnShell, OwnTarget, QuestionId, ReconnectRefused, Reconnection,
+    RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion, SerialParameters,
+    SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId, SessionManager,
+    SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget, SshAgent,
+    TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus, Transport,
+    TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
 };
 use enodix_core::steps::{Recordings, StepRuns};
 use enodix_core::template::Variables;
@@ -105,6 +105,7 @@ pub(crate) type WebviewWindow = tauri::WebviewWindow<Runtime>;
 
 mod computer_lock;
 mod files;
+mod forwards;
 mod group;
 mod page_watch;
 mod paste_wait;
@@ -1172,6 +1173,10 @@ fn relocate<T>(
             records: &records,
         }),
     );
+    // The Port forwards tabs connect again to the new ids too (#126).
+    app.state::<forwards::ForwardTabs>()
+        .connections
+        .move_hosts(workspace.root(), &moved.hosts);
     let sessions_moved = !carried.sessions.is_empty();
     let relocated = Relocated {
         workspace: WorkspaceView::from(&*workspace),
@@ -4689,6 +4694,20 @@ impl From<String> for ReconnectFailure {
     }
 }
 
+impl From<ReconnectRefused> for ReconnectFailure {
+    fn from(refused: ReconnectRefused) -> Self {
+        Self {
+            reason: refused.to_string(),
+            advice: refused.advice(),
+            locked: matches!(refused, ReconnectRefused::VaultLocked { .. }),
+            confirm: match refused {
+                ReconnectRefused::AddressToConfirm(changes) => Some(changes),
+                _ => None,
+            },
+        }
+    }
+}
+
 /// Opens a session that has closed again, in place, the same id. A
 /// session to a workspace host works its target out again from the host's
 /// settings and credential profile as they are now (#130, the core's
@@ -4748,17 +4767,7 @@ async fn session_reconnect(
                 )
             };
             match worked_out {
-                Err(refused) => {
-                    return Err(ReconnectFailure {
-                        reason: refused.to_string(),
-                        advice: refused.advice(),
-                        confirm: match &refused {
-                            ReconnectRefused::AddressToConfirm(changes) => Some(changes.clone()),
-                            _ => None,
-                        },
-                        locked: matches!(refused, ReconnectRefused::VaultLocked { .. }),
-                    })
-                }
+                Err(refused) => return Err(refused.into()),
                 Ok(Reconnection::AsMade { note }) => Some((None, note)),
                 Ok(Reconnection::Again(host)) => {
                     // Its Backspace and Delete keys are the host's now (#100).
@@ -5030,6 +5039,7 @@ fn layout_reset(
     window: WebviewWindow,
     tabs: State<'_, Tabs>,
     files: State<'_, files::FileTabs>,
+    port_forwards: State<'_, forwards::ForwardTabs>,
     records: State<'_, SessionRecords>,
 ) -> Result<WindowView, String> {
     let window = calling_window(&window)?;
@@ -5042,6 +5052,8 @@ fn layout_reset(
         let _runtime = tauri::async_runtime::handle().inner().enter();
         files.browsers.close_owner(WindowId::MAIN.0);
     }
+    // Nor a Port forwards tab (#126): their ports close.
+    port_forwards.connections.close_all();
     let view = {
         let mut windows = tabs.lock();
         windows.reset(window).map_err(|error| error.to_string())?;
@@ -5142,6 +5154,7 @@ fn layout_restore(
     shell: State<'_, Shell>,
     tabs: State<'_, Tabs>,
     files: State<'_, files::FileTabs>,
+    port_forwards: State<'_, forwards::ForwardTabs>,
     records: State<'_, SessionRecords>,
     preferred: State<'_, UserPreferences>,
     source: LayoutSource,
@@ -5175,6 +5188,8 @@ fn layout_restore(
         let _runtime = tauri::async_runtime::handle().inner().enter();
         files.browsers.close_owner(WindowId::MAIN.0);
     }
+    // Its Port forwards tabs too (#126).
+    port_forwards.connections.close_all();
     let (restored, released, layout) = {
         let mut windows = tabs.lock();
         let restored = windows
@@ -6984,6 +6999,11 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     configs.1.forget_logins();
                 }
             });
+            // The Port forwards tabs (#126): the sessions' own approvals,
+            // host keys and vault locks.
+            app.manage(forwards::ForwardTabs {
+                connections: ForwardConnections::new(&manager),
+            });
             app.manage(manager);
             // A key's passphrase the user chose to save in the profile (#121)
             // goes where the profile's secrets go.
@@ -7206,6 +7226,11 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             if window.label() == MAIN_WINDOW {
                 // The Files tabs' connections go with their window.
                 window.state::<files::FileTabs>().browsers.close_all();
+                // And every port opened without a terminal (#126).
+                window
+                    .state::<forwards::ForwardTabs>()
+                    .connections
+                    .close_all();
                 close_detached(window.app_handle());
             } else {
                 // Its Files tabs' connections go with it (#167).
@@ -7219,6 +7244,15 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             }
         })
         .invoke_handler(tauri::generate_handler![
+            forwards::host_forwards_planned,
+            forwards::host_forwards_open,
+            forwards::host_forwards_answer,
+            forwards::host_forwards_decide_host_key,
+            forwards::host_forwards_decide,
+            forwards::host_forwards_cancel,
+            forwards::host_forwards_start,
+            forwards::host_forwards_stop,
+            forwards::host_forwards_close,
             files::files_open,
             files::files_answer,
             files::files_decide_host_key,
