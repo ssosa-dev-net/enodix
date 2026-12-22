@@ -13,10 +13,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use enodix_core::session::{
-    ModemProtocol, OutputOptions, SerialParameters, SerialTarget, SessionEvent, SessionEvents,
-    SessionId, SessionManager, SessionState, SessionTarget, TerminalSize, TransferAction,
-    TransferDirection, TransferError, TransferRequest, TransferState, TransferStatus,
-    TransferTimeouts,
+    ModemProtocol, OutputOptions, ReceiveLimits, SerialParameters, SerialTarget, SessionEvent,
+    SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, TerminalSize,
+    TransferAction, TransferDirection, TransferError, TransferQuestion, TransferRequest,
+    TransferState, TransferStatus, TransferTimeouts,
 };
 use support::modem::{DropByte, Ended, Faults, ModemDevice, Role, Seen, CAN, EOT, NAK, SUB};
 use support::serial::{VirtualDevice, VirtualSerialPorts};
@@ -928,6 +928,242 @@ async fn an_xmodem_receive_replaces_a_file_only_once_it_completes() {
     terminal_is_back(&mut console).await;
 }
 
+/// Starts a receive with `limits`.
+async fn receive_limited(
+    console: &Console,
+    protocol: ModemProtocol,
+    to: PathBuf,
+    limits: ReceiveLimits,
+) -> Result<(), TransferError> {
+    let request = TransferRequest {
+        protocol,
+        action: TransferAction::Receive(to),
+        timeouts: TransferTimeouts::default(),
+        resume: false,
+        limits,
+    };
+    console.manager.start_transfer(console.id, request).await
+}
+
+/// The next status that asks the user something.
+async fn until_asked(events: &mut SessionEvents) -> TransferStatus {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match events.next().await {
+                Some(SessionEvent::Transfer(status)) => {
+                    assert!(!status.state.ended(), "ended unasked: {status:?}");
+                    if status.question.is_some() {
+                        return status;
+                    }
+                }
+                Some(SessionEvent::Output(bytes)) => events.acknowledge(bytes.len()),
+                other => panic!("expected the transfer's progress, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("nothing was asked")
+}
+
+/// An XMODEM sender says no size: past the total the transfer ends, and the
+/// file already there stays as it was (#351, #136).
+#[tokio::test]
+async fn an_xmodem_receive_past_its_total_ends_and_keeps_nothing() {
+    let mut console = console().await;
+    let to = console.folder.path().join("startup-config");
+    fs::write(&to, b"mine").unwrap();
+    let limits = ReceiveLimits {
+        bytes: 5 * 1024,
+        ..ReceiveLimits::default()
+    };
+    for (length, whole) in [(5 * 1024, true), (5 * 1024 + 1, false)] {
+        fs::write(&to, b"mine").unwrap();
+        let data = contents(length, 21);
+        let device = ModemDevice::spawn(
+            &console.device,
+            Role::SendXmodem {
+                data: data.clone(),
+                large: true,
+            },
+            Faults::default(),
+        );
+        receive_limited(&console, ModemProtocol::Xmodem1k, to.clone(), limits)
+            .await
+            .unwrap();
+        let reported = until_ended(&mut console.events).await;
+        let seen = device.await.unwrap();
+        assert_eq!(files_in(&console), ["startup-config"]);
+        if whole {
+            assert_eq!(reported.last().state, TransferState::Done);
+            assert_eq!(fs::read(&to).unwrap(), data);
+        } else {
+            let TransferState::Failed { reason } = &reported.last().state else {
+                panic!("{:?}", reported.last());
+            };
+            assert!(reason.contains("more than the 5120 bytes"), "{reason}");
+            assert_eq!(seen.ended, Ended::CancelledBySession);
+            assert_eq!(fs::read(&to).unwrap(), b"mine");
+        }
+        terminal_is_back(&mut console).await;
+    }
+}
+
+/// A YMODEM batch past its number of files is held and asked about, as
+/// ZMODEM's (#351): the header the device says again meanwhile changes
+/// nothing. Yes takes as many again, no ends the transfer there.
+#[tokio::test]
+async fn a_ymodem_receive_asks_before_taking_more_files() {
+    let limits = ReceiveLimits {
+        files: 2,
+        ..ReceiveLimits::default()
+    };
+    for yes in [true, false] {
+        let mut console = console().await;
+        let device = ModemDevice::spawn(
+            &console.device,
+            Role::SendYmodem {
+                files: vec![
+                    ("a.txt".into(), b"a".to_vec()),
+                    ("../b.txt".into(), b"b".to_vec()),
+                    ("c.txt".into(), b"c".to_vec()),
+                    ("d.txt".into(), b"d".to_vec()),
+                ],
+            },
+            Faults {
+                resend_header: Some((Duration::from_millis(200), 3)),
+                ..Faults::default()
+            },
+        );
+        let folder = console.folder.path().to_path_buf();
+        receive_limited(&console, ModemProtocol::Ymodem, folder, limits)
+            .await
+            .unwrap();
+        let asked = until_asked(&mut console.events).await;
+        let Some(TransferQuestion::MoreFiles { id, files: 2 }) = asked.question else {
+            panic!("{asked:?}");
+        };
+        assert_eq!((asked.files_done, asked.files_skipped), (1, 1));
+        // The device says its header three times more meanwhile.
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(files_in(&console), ["a.txt"]);
+        console
+            .manager
+            .answer_transfer(console.id, id, yes)
+            .unwrap();
+        let reported = until_ended(&mut console.events).await;
+        let last = reported.last();
+        let seen = device.await.unwrap();
+        assert_eq!(last.question, None);
+        if yes {
+            assert_eq!(last.state, TransferState::Done, "{last:?}");
+            assert_eq!(files_in(&console), ["a.txt", "c.txt", "d.txt"]);
+            assert_eq!(last.limits.map(|limits| limits.files), Some(4));
+            assert_eq!(seen.ended, Ended::Done(Vec::new()));
+        } else {
+            assert_eq!(last.state, TransferState::Cancelled { by_device: false });
+            assert_eq!(files_in(&console), ["a.txt"]);
+            assert_eq!(seen.ended, Ended::CancelledBySession);
+        }
+        terminal_is_back(&mut console).await;
+    }
+}
+
+/// A YMODEM file the device says is larger than what is left of the total
+/// is asked about; YMODEM cannot skip one, so no ends the transfer.
+#[tokio::test]
+async fn a_ymodem_file_larger_than_the_total_left_is_asked_about() {
+    let limits = ReceiveLimits {
+        bytes: 5000,
+        ..ReceiveLimits::default()
+    };
+    let (small, big) = (contents(3000, 22), contents(4000, 23));
+    for yes in [true, false] {
+        let mut console = console().await;
+        let device = ModemDevice::spawn(
+            &console.device,
+            Role::SendYmodem {
+                files: vec![
+                    ("small.bin".into(), small.clone()),
+                    ("big.bin".into(), big.clone()),
+                ],
+            },
+            Faults::default(),
+        );
+        let folder = console.folder.path().to_path_buf();
+        receive_limited(&console, ModemProtocol::Ymodem, folder.clone(), limits)
+            .await
+            .unwrap();
+        let asked = until_asked(&mut console.events).await;
+        let Some(TransferQuestion::Larger {
+            id,
+            file,
+            size: Some(4000),
+            left: 2000,
+        }) = asked.question
+        else {
+            panic!("{asked:?}");
+        };
+        assert_eq!(file, "big.bin");
+        console
+            .manager
+            .answer_transfer(console.id, id, yes)
+            .unwrap();
+        let reported = until_ended(&mut console.events).await;
+        let last = reported.last();
+        device.await.unwrap();
+        if yes {
+            assert_eq!(last.state, TransferState::Done, "{last:?}");
+            assert_eq!(fs::read(folder.join("big.bin")).unwrap(), big);
+            assert_eq!(last.limits.map(|limits| limits.bytes), Some(12_000));
+        } else {
+            assert_eq!(last.state, TransferState::Cancelled { by_device: false });
+            assert_eq!(files_in(&console), ["small.bin"]);
+        }
+        terminal_is_back(&mut console).await;
+    }
+}
+
+/// Without the room to keep free on the disk nothing is written: XMODEM
+/// does not start, YMODEM ends at the file's header.
+#[tokio::test]
+async fn a_disk_without_the_room_takes_no_file() {
+    let mut console = console().await;
+    let limits = ReceiveLimits {
+        keep_free: u64::MAX,
+        ..ReceiveLimits::default()
+    };
+    let to = console.folder.path().join("image.bin");
+    let refused = receive_limited(&console, ModemProtocol::Xmodem1k, to, limits).await;
+    let Err(TransferError::File { reason, .. }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(reason.contains("not enough free space"), "{reason}");
+    assert!(files_in(&console).is_empty());
+
+    let device = ModemDevice::spawn(
+        &console.device,
+        Role::SendYmodem {
+            files: vec![("vlan.dat".into(), contents(100, 24))],
+        },
+        Faults::default(),
+    );
+    let folder = console.folder.path().to_path_buf();
+    receive_limited(&console, ModemProtocol::Ymodem, folder, limits)
+        .await
+        .unwrap();
+    let reported = until_ended(&mut console.events).await;
+    let TransferState::Failed { reason } = &reported.last().state else {
+        panic!("{:?}", reported.last());
+    };
+    assert!(
+        reason.starts_with("vlan.dat: not enough free space"),
+        "{reason}"
+    );
+    assert_eq!(device.await.unwrap().ended, Ended::CancelledBySession);
+    assert!(files_in(&console).is_empty());
+    terminal_is_back(&mut console).await;
+}
+
 #[tokio::test]
 async fn a_ymodem_file_shorter_than_its_size_is_not_kept() {
     let mut console = console().await;
@@ -1236,29 +1472,4 @@ async fn a_receive_refused_while_another_runs_leaves_no_file_behind() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(names, [".first.bin.part"]);
-}
-
-#[tokio::test]
-async fn telnet_sessions_do_not_transfer_files() {
-    let server = support::telnet::TestTelnetServer::start().await;
-    let manager = support::manager();
-    let (id, mut events) = manager.open(SessionTarget::Telnet(server.target()), SIZE);
-    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
-    assert_eq!(next_state(&mut events).await, SessionState::Connected);
-    let folder = tempfile::tempdir().unwrap();
-    assert_eq!(
-        manager
-            .start_transfer(
-                id,
-                TransferRequest {
-                    protocol: ModemProtocol::Xmodem,
-                    action: TransferAction::Receive(folder.path().join("x")),
-                    timeouts: QUICK,
-                    resume: false,
-                    limits: enodix_core::session::ReceiveLimits::default(),
-                },
-            )
-            .await,
-        Err(TransferError::Unsupported)
-    );
 }

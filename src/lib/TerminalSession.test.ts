@@ -3830,18 +3830,14 @@ describe("a ZMODEM offer (#135)", () => {
       shell.calls.filter((call) => call.command === "session_transfer_start");
     expect(started()).toEqual([]);
 
-    // Yes opens the form, set for ZMODEM and the only protocol over SSH;
-    // nothing is received until the user starts it there.
+    // Yes opens the form, set for ZMODEM; nothing is received until the user starts it there.
     offer()!.querySelector<HTMLButtonElement>("[data-zmodem-accept]")!.click();
     await settle();
     expect(offer()).toBeNull();
     expect(form()?.dataset.modemForm).toBe("receive");
-    const protocols = [
-      ...form()!.querySelectorAll<HTMLOptionElement>(
-        "[data-modem-protocol] option",
-      ),
-    ].map((option) => option.value);
-    expect(protocols).toEqual(["zmodem"]);
+    expect(
+      form()!.querySelector<HTMLSelectElement>("[data-modem-protocol]")?.value,
+    ).toBe("zmodem");
     expect(form()!.querySelector("[data-modem-resume]")).not.toBeNull();
     expect(started()).toEqual([]);
   });
@@ -3908,6 +3904,52 @@ describe("a ZMODEM offer (#135)", () => {
     expect(
       shell.calls.filter((call) => call.command === "session_zmodem_refuse"),
     ).toEqual([]);
+  });
+});
+
+// Behind a console server the same transfers run as on a serial line (#136).
+describe("a file transfer from the session's menu", () => {
+  const entries = (tab: Awaited<ReturnType<typeof openTab>>) =>
+    tab.terminal
+      .actions()
+      .filter((action) => action.id.endsWith("-file"))
+      .map((action) => action.id);
+
+  for (const [transport, usual] of [
+    ["serial", "xmodem1k"],
+    ["telnet", "xmodem1k"],
+    ["raw", "xmodem1k"],
+    ["ssh", "zmodem"],
+  ]) {
+    test(`on a ${transport} session offers every protocol, ${usual} first`, async () => {
+      const tab = await openTab({ transport });
+      expect(entries(tab)).toEqual([]);
+      await tab.connect();
+      expect(entries(tab)).toEqual(["send-file", "receive-file"]);
+
+      tab.terminal
+        .actions()
+        .find((action) => action.id === "send-file")!
+        .run();
+      await settle();
+      const choice = document.querySelector<HTMLSelectElement>(
+        "[data-modem-form=send] [data-modem-protocol]",
+      )!;
+      expect(choice.value).toBe(usual);
+      expect([...choice.options].map((option) => option.value)).toEqual([
+        "xmodem1k",
+        "xmodemCrc",
+        "xmodem",
+        "ymodem",
+        "zmodem",
+      ]);
+    });
+  }
+
+  test("is not offered in a local shell", async () => {
+    const tab = await openTab({ transport: "local" });
+    await tab.connect();
+    expect(entries(tab)).toEqual([]);
   });
 });
 
@@ -4007,6 +4049,33 @@ describe("a ZMODEM receive's question", () => {
     expect(
       document.querySelector("[data-transfer-text]")?.textContent,
     ).toContain("(file 3 of 4)");
+  });
+
+  test("YMODEM, which cannot skip a file, offers to stop instead (#136)", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    const larger = {
+      question: {
+        kind: "larger",
+        id: 9,
+        file: "big.bin",
+        size: 4096,
+        left: 1024,
+      },
+    };
+    const no = () =>
+      question()
+        ?.querySelector("[data-transfer-answer=no]")
+        ?.textContent?.trim();
+    await shell.emit("session-transfer", { id: ID, status: status(larger) });
+    await settle();
+    expect(no()).toBe("Skip it");
+    await shell.emit("session-transfer", {
+      id: ID,
+      status: status({ ...larger, protocol: "ymodem" }),
+    });
+    await settle();
+    expect(no()).toBe("Stop here");
   });
 
   test("the end counts every skipped file, past those listed", async () => {

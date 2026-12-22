@@ -20,7 +20,9 @@ use enodix_core::session::{
     TransferAction, TransferError, TransferRequest, TransferTimeouts, Transport,
 };
 use enodix_core::workspace::{Encoding, EnterSends, HostId, LocalEcho, Workspace};
+use support::modem::{Ended, Faults, ModemDevice, Role, ACK, EOT, NAK, SUB};
 use support::raw::{RawDevice, DO, ECHO, IAC, WILL};
+use support::transfer_programs::awkward;
 use support::{next_state, output_ending_with, WAIT};
 use tempfile::TempDir;
 
@@ -91,27 +93,77 @@ async fn a_raw_session_carries_the_bytes_as_they_are_without_negotiating() {
     while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
 }
 
-/// No file transfer over raw TCP (#135): its session is the telnet one,
-/// which holds none.
+/// A raw TCP port of a console server passes every byte (#136): nothing is
+/// agreed and nothing doubled, so the modem peer reads the socket itself.
 #[tokio::test]
-async fn a_raw_session_takes_no_file_transfer() {
-    let (device, manager, id, _events) = raw_session(b"$ ", LineOptions::default()).await;
+async fn a_raw_session_carries_a_file_transfer_as_it_is() {
+    let data = awkward(5000);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut target = RawDevice::sending(Vec::new()).await.telnet_target();
+    target.port = listener.local_addr().unwrap().port();
+    let back = Role::SendXmodem {
+        data: data.clone(),
+        large: true,
+    };
+    let peer = tokio::task::spawn_blocking(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let again = socket.try_clone().unwrap();
+        let took = ModemDevice::play(socket, Role::ReceiveXmodem, Faults::default());
+        ModemDevice::play(again, back, Faults::default());
+        took
+    });
+
+    let manager = support::manager();
+    let (id, mut events) = open(&manager, SessionTarget::Raw(target)).await;
     let folder = tempfile::tempdir().unwrap();
-    let refused = manager
-        .start_transfer(
-            id,
-            TransferRequest {
-                protocol: ModemProtocol::Zmodem,
-                action: TransferAction::Receive(folder.path().into()),
-                timeouts: TransferTimeouts::default(),
-                resume: false,
-                limits: enodix_core::session::ReceiveLimits::default(),
-            },
-        )
-        .await;
-    assert_eq!(refused, Err(TransferError::Unsupported));
-    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
-    assert_eq!(device.received(), Vec::<u8>::new());
+    let (from, to) = (folder.path().join("a.bin"), folder.path().join("b.bin"));
+    fs::write(&from, &data).unwrap();
+    for action in [
+        TransferAction::Send(vec![from]),
+        TransferAction::Receive(to.clone()),
+    ] {
+        let request = TransferRequest {
+            protocol: ModemProtocol::Xmodem1k,
+            action,
+            timeouts: TransferTimeouts::default(),
+            resume: false,
+            limits: enodix_core::session::ReceiveLimits::default(),
+        };
+        manager.start_transfer(id, request.clone()).await.unwrap();
+        if let TransferAction::Send(_) = request.action {
+            let second = manager.start_transfer(id, request).await;
+            assert_eq!(second, Err(TransferError::Running));
+        }
+        let ended = tokio::time::timeout(WAIT * 2, async {
+            loop {
+                match events.next().await {
+                    Some(enodix_core::session::SessionEvent::Transfer(status))
+                        if status.state != enodix_core::session::TransferState::Waiting
+                            && status.state != enodix_core::session::TransferState::Running =>
+                    {
+                        return status.state;
+                    }
+                    Some(enodix_core::session::SessionEvent::Output(bytes)) => {
+                        events.acknowledge(bytes.len());
+                    }
+                    Some(_) => {}
+                    None => panic!("the session ended"),
+                }
+            }
+        });
+        assert_eq!(
+            ended.await.unwrap(),
+            enodix_core::session::TransferState::Done
+        );
+    }
+    assert!(fs::read(&to).unwrap() == data, "the file changed");
+    let took = tokio::time::timeout(WAIT, peer).await.unwrap().unwrap();
+    let mut padded = data;
+    padded.resize(5120, SUB);
+    match took.ended {
+        Ended::Done(files) => assert!(files[0].1 == padded, "the device's file changed"),
+        other => panic!("the device's receive ended {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -291,99 +343,141 @@ async fn own_questions_in(
     password: Option<&str>,
     steps: &[(&str, &str)],
 ) -> Told {
-    let (definition, approved) = definition;
-    let (temp, mut workspace) = workspace(&[
-        ("_platforms.yaml", definition.into()),
-        (
-            "r1.yaml",
-            format!(
-                "address: 127.0.0.1\nport: {}\nprotocol: telnet\nlocal_echo: on\n\
-                 platform: mine\ncredential_profile: lab\nanswer_login: true\n",
-                device.port()
-            ),
-        ),
-    ]);
-    workspace.ensure_id().unwrap();
-    let store = MemoryStore::new();
-    let profile = CredentialProfile {
-        name: "lab".into(),
-        username: "admin".into(),
-        auth: match password {
-            Some(password) => ProfileAuth::Password {
-                password: password.into(),
-            },
-            None => ProfileAuth::Agent {
-                key: None,
-                only_this_key: false,
-            },
-        },
-        enable_secret: None,
-    };
-    store.put(&workspace.credential_scope(), &profile).unwrap();
-    let data = temp.path().join("data");
-    let approvals = Approvals::in_data_folder(&data);
-    if approved != Definition::NotApproved {
-        approvals
-            .approve_platform(workspace.platform("mine").unwrap())
-            .unwrap();
-    }
-    if approved == Definition::Unreadable {
-        fs::write(data.join("approvals.json"), "{").unwrap();
-    }
-    let r1 = HostId::new("r1.yaml");
-    let session = Profiles::new(&store, &workspace)
-        .with_approvals(approvals)
-        .host_session(&r1, HostWay::Telnet)
-        .unwrap();
-    if approved == Definition::TakenBack {
-        let taken = KeptApprovals::in_data_folder(&data).take_back_all();
-        assert_eq!(taken.taken, 1);
-    }
-    let logs = LogFolder::new(temp.path().join("logs"));
-    let log = logs.host_log(&workspace, &r1).unwrap();
-    let folder = log.folder();
-    let options = OpenOptions {
-        log: Some(log),
-        encoding,
-        ..OpenOptions::default()
-    };
-    let manager = support::manager();
-    let (id, mut events) = manager.open_host(session, SIZE, options);
-    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
-    assert_eq!(next_state(&mut events).await, SessionState::Connected);
-
-    let mut shown = Vec::new();
-    for (typed, until) in steps.iter().chain(&[("show\r", "\r\n")]) {
-        if !typed.is_empty() {
-            manager.write(id, typed.as_bytes().to_vec()).unwrap();
-        }
-        let from = shown.len();
-        let read = async {
-            while !shown[from..].ends_with(until.as_bytes()) {
-                match events.next().await {
-                    Some(SessionEvent::Output(bytes)) => {
-                        events.acknowledge(bytes.len());
-                        shown.extend_from_slice(&bytes);
-                    }
-                    Some(SessionEvent::LoginAnswered(_)) => {}
-                    other => panic!("expected output, got {other:?}"),
-                }
-            }
-        };
-        let read = tokio::time::timeout(WAIT, read).await;
-        assert!(read.is_ok(), "no {until:?} after typing {typed:?}");
-    }
-    manager.close(id).unwrap();
-    while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
-
-    let mut logged = String::new();
-    for entry in fs::read_dir(folder).unwrap() {
-        logged.push_str(&fs::read_to_string(entry.unwrap().path()).unwrap());
-    }
+    let tab = OwnTab::open(encoding, device.port(), definition, password).await;
+    let (shown, logged) = tab.typing(steps).await;
     Told {
-        shown: String::from_utf8_lossy(&shown).into_owned(),
+        shown,
         logged,
         received: String::from_utf8_lossy(&device.received()).into_owned(),
+    }
+}
+
+/// The open session of [`own_questions`].
+struct OwnTab {
+    manager: SessionManager,
+    id: SessionId,
+    events: SessionEvents,
+    shown: Vec<u8>,
+    logs: std::path::PathBuf,
+    _temp: TempDir,
+}
+
+impl OwnTab {
+    async fn open(
+        encoding: Encoding,
+        port: u16,
+        definition: (&str, Definition),
+        password: Option<&str>,
+    ) -> Self {
+        let (definition, approved) = definition;
+        let (temp, mut workspace) = workspace(&[
+            ("_platforms.yaml", definition.into()),
+            (
+                "r1.yaml",
+                format!(
+                    "address: 127.0.0.1\nport: {}\nprotocol: telnet\nlocal_echo: on\n\
+                 platform: mine\ncredential_profile: lab\nanswer_login: true\n",
+                    port
+                ),
+            ),
+        ]);
+        workspace.ensure_id().unwrap();
+        let store = MemoryStore::new();
+        let profile = CredentialProfile {
+            name: "lab".into(),
+            username: "admin".into(),
+            auth: match password {
+                Some(password) => ProfileAuth::Password {
+                    password: password.into(),
+                },
+                None => ProfileAuth::Agent {
+                    key: None,
+                    only_this_key: false,
+                },
+            },
+            enable_secret: None,
+        };
+        store.put(&workspace.credential_scope(), &profile).unwrap();
+        let data = temp.path().join("data");
+        let approvals = Approvals::in_data_folder(&data);
+        if approved != Definition::NotApproved {
+            approvals
+                .approve_platform(workspace.platform("mine").unwrap())
+                .unwrap();
+        }
+        if approved == Definition::Unreadable {
+            fs::write(data.join("approvals.json"), "{").unwrap();
+        }
+        let r1 = HostId::new("r1.yaml");
+        let session = Profiles::new(&store, &workspace)
+            .with_approvals(approvals)
+            .host_session(&r1, HostWay::Telnet)
+            .unwrap();
+        if approved == Definition::TakenBack {
+            let taken = KeptApprovals::in_data_folder(&data).take_back_all();
+            assert_eq!(taken.taken, 1);
+        }
+        let logs = LogFolder::new(temp.path().join("logs"));
+        let log = logs.host_log(&workspace, &r1).unwrap();
+        let folder = log.folder();
+        let options = OpenOptions {
+            log: Some(log),
+            encoding,
+            ..OpenOptions::default()
+        };
+        let manager = support::manager();
+        let (id, mut events) = manager.open_host(session, SIZE, options);
+        assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+        assert_eq!(next_state(&mut events).await, SessionState::Connected);
+        Self {
+            manager,
+            id,
+            events,
+            shown: Vec::new(),
+            logs: folder,
+            _temp: temp,
+        }
+    }
+
+    /// Types each of `steps`, then `show`, and closes: what was shown and
+    /// logged.
+    async fn typing(self, steps: &[(&str, &str)]) -> (String, String) {
+        let Self {
+            manager,
+            id,
+            mut events,
+            mut shown,
+            logs: folder,
+            _temp,
+        } = self;
+        for (typed, until) in steps.iter().chain(&[("show\r", "\r\n")]) {
+            if !typed.is_empty() {
+                manager.write(id, typed.as_bytes().to_vec()).unwrap();
+            }
+            let from = shown.len();
+            let read = async {
+                while !shown[from..].ends_with(until.as_bytes()) {
+                    match events.next().await {
+                        Some(SessionEvent::Output(bytes)) => {
+                            events.acknowledge(bytes.len());
+                            shown.extend_from_slice(&bytes);
+                        }
+                        Some(SessionEvent::LoginAnswered(_)) => {}
+                        other => panic!("expected output, got {other:?}"),
+                    }
+                }
+            };
+            let read = tokio::time::timeout(WAIT, read).await;
+            assert!(read.is_ok(), "no {until:?} after typing {typed:?}");
+        }
+        manager.close(id).unwrap();
+        while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
+
+        let mut logged = String::new();
+        for entry in fs::read_dir(folder).unwrap() {
+            logged.push_str(&fs::read_to_string(entry.unwrap().path()).unwrap());
+        }
+        (String::from_utf8_lossy(&shown).into_owned(), logged)
     }
 }
 
@@ -539,6 +633,90 @@ async fn local_echo_hides_what_is_typed_at_a_question_in_the_hosts_encoding() {
             told.shows_the_command(&case);
         }
     }
+}
+
+/// The same at a question that comes with the last byte of a file transfer
+/// (#136): what the device says after it is read in the host's encoding too.
+#[tokio::test]
+async fn local_echo_hides_what_is_typed_at_a_question_right_after_a_file_transfer() {
+    use std::io::{Read, Write};
+    const DONE: &str = "Contraseña: ";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let device = tokio::task::spawn_blocking(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut all = Vec::new();
+        let mut until = |socket: &mut std::net::TcpStream, end: &[u8]| {
+            let mut heard = Vec::new();
+            while !heard.windows(end.len()).any(|bytes| bytes == end) {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                heard.push(byte[0]);
+            }
+            all.extend_from_slice(&heard);
+        };
+        const BINARY: u8 = 0;
+        const SUPPRESS_GO_AHEAD: u8 = 3;
+        socket.write_all(&[IAC, WILL, SUPPRESS_GO_AHEAD]).unwrap();
+        socket.write_all(b"\r\nr1> ").unwrap();
+        until(&mut socket, &[IAC, WILL, BINARY]);
+        socket
+            .write_all(&[IAC, WILL, BINARY, IAC, DO, BINARY])
+            .unwrap();
+        // Its first word is the transfer's only once that runs.
+        std::thread::sleep(Duration::from_millis(300));
+        socket.write_all(&[NAK]).unwrap();
+        // One block of XMODEM with a checksum, and the end.
+        until(&mut socket, &[SUB; 100]);
+        std::thread::sleep(Duration::from_millis(100));
+        socket.write_all(&[ACK]).unwrap();
+        until(&mut socket, &[EOT]);
+        socket
+            .write_all(&[&[ACK][..], b"\r\nContrase\xf1a: "].concat())
+            .unwrap();
+        until(&mut socket, b"0815\r\n");
+        socket.write_all(b"\r\nr1> ").unwrap();
+        until(&mut socket, b"show\r\n");
+        // Open until the session closes it.
+        let _ = socket.read_to_end(&mut all);
+        String::from_utf8_lossy(&all).into_owned()
+    });
+    let definition = OWN_QUESTIONS.replace("PIN:", "Contraseña:");
+    let definition = (definition.as_str(), Definition::Approved);
+    let mut tab = OwnTab::open(Encoding::Iso8859_1, port, definition, Some("stored")).await;
+    let greeting = output_ending_with(&mut tab.events, b"r1> ").await;
+    tab.shown.extend(greeting);
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a.txt");
+    fs::write(&file, "aaaaaaaaaa").unwrap();
+    let request = TransferRequest {
+        protocol: ModemProtocol::Xmodem,
+        action: TransferAction::Send(vec![file]),
+        timeouts: TransferTimeouts::default(),
+        resume: false,
+        limits: enodix_core::session::ReceiveLimits::default(),
+    };
+    tab.manager.start_transfer(tab.id, request).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while !tab.shown.ends_with(DONE.as_bytes()) {
+            let event = tab.events.next().await.expect("the session goes on");
+            if let SessionEvent::Output(bytes) = event {
+                tab.events.acknowledge(bytes.len());
+                tab.shown.extend(bytes);
+            }
+        }
+    })
+    .await
+    .expect("the question after the transfer");
+    let (shown, logged) = tab.typing(&[("0815\r", "r1> ")]).await;
+    let received = tokio::time::timeout(WAIT, device).await.unwrap().unwrap();
+    let told = Told {
+        shown,
+        logged,
+        received,
+    };
+    told.kept_out("0815", "after a transfer");
+    told.shows_the_command("after a transfer");
 }
 
 /// A definition from the workspace that nobody approved on this computer

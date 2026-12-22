@@ -834,7 +834,7 @@ pub enum SessionEvent {
     Transfer(TransferStatus),
     /// The device started ZMODEM's `sz` (the app would
     /// [`TransferDirection::Receive`]) or `rz` (it would
-    /// [`TransferDirection::Send`]) on a serial or SSH session with no
+    /// [`TransferDirection::Send`]) on a session with no
     /// transfer running: its whole announcement, with a right CRC, came in
     /// the output (#135). Only an offer: nothing happens until the user
     /// starts the transfer ([`SessionManager::start_transfer`]) or turns
@@ -3463,13 +3463,16 @@ impl SessionManager {
             .map_err(|_| SessionError::NotFound)
     }
 
-    /// Starts sending or receiving files with XMODEM or YMODEM on the
-    /// connected serial session `id` (#47), or with ZMODEM on a serial or
-    /// SSH session (#135). Its files are opened (or the file to receive
+    /// Starts sending or receiving files with XMODEM, YMODEM (#47) or
+    /// ZMODEM (#135) on the connected session `id`: a serial line, or an
+    /// SSH, telnet or raw TCP session, as to a console server (#136). On
+    /// telnet the device is asked to pass the bytes unchanged (BINARY,
+    /// RFC 856) and the transfer fails, saying so, if it does not agree.
+    /// Its files are opened (or the file to receive
     /// into created) before it returns: a problem with them is the error.
     /// From then on, until it ends, the device's output goes to the
     /// transfer and input written to the session waits; progress arrives
-    /// as [`SessionEvent::Transfer`]. Other sessions refuse
+    /// as [`SessionEvent::Transfer`]. A local shell refuses
     /// ([`TransferError::Unsupported`]), and so does a session running a
     /// transfer already.
     ///
@@ -3481,26 +3484,23 @@ impl SessionManager {
         id: SessionId,
         request: TransferRequest,
     ) -> Result<(), TransferError> {
-        let commands = {
+        let (commands, transport) = {
             let sessions = self.inner.sessions();
             let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
-            let supported = match entry.target.transport() {
-                Transport::Serial => true,
-                Transport::Ssh => request.protocol == ModemProtocol::Zmodem,
-                // Raw TCP (#133) is binary-clean but runs in the telnet
-                // loop, which holds no transfer: refused as telnet is.
-                Transport::Telnet | Transport::Raw | Transport::Local => false,
-            };
-            if !supported {
+            let transport = entry.target.transport();
+            if transport == Transport::Local {
                 return Err(TransferError::Unsupported);
             }
             let session = open_session(&sessions, id)?;
             if !session.connected.load(Ordering::Acquire) {
                 return Err(SessionError::NotConnected.into());
             }
-            session.commands.clone()
+            (session.commands.clone(), transport)
         };
-        let transfer = modem::Transfer::new(request)?;
+        let mut transfer = modem::Transfer::new(request)?;
+        if transport == Transport::Ssh {
+            transfer = transfer.over_ssh();
+        }
         let (reply, started) = tokio::sync::oneshot::channel();
         commands
             .send(Command::Transfer {
@@ -3518,9 +3518,9 @@ impl SessionManager {
         self.send(id, Command::CancelTransfer)
     }
 
-    /// Answers the question `question` the ZMODEM receive on session `id`
+    /// Answers the question `question` the receive on session `id`
     /// asks ([`TransferStatus::question`], #351): `yes` takes more, no
-    /// stops (more files) or skips the file (a larger one). Dropped unless
+    /// stops, or with ZMODEM skips a file that is larger. Dropped unless
     /// that question is the one waiting: a second click, or one made
     /// before the next question showed, never answers it.
     pub fn answer_transfer(
@@ -3728,8 +3728,7 @@ enum Command {
         forward_agent: bool,
         reply: tokio::sync::oneshot::Sender<Result<ssh::OpenedChannel, OpenError>>,
     },
-    /// A file transfer: XMODEM and YMODEM on a serial line, ZMODEM there
-    /// and on SSH; other transports drop the reply.
+    /// A file transfer; a local shell drops the reply.
     Transfer {
         transfer: Box<modem::Transfer>,
         reply: tokio::sync::oneshot::Sender<Result<(), TransferError>>,

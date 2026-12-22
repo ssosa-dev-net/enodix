@@ -857,7 +857,7 @@ async fn pump(
     // An anti-idle string waiting for its turn: it goes after what the user
     // wrote, and whether it may go is asked right before (#111).
     let mut idle_text: Option<Vec<u8>> = None;
-    // A ZMODEM transfer (#135): while it runs, the shell's output is its,
+    // A file transfer (#135, #136): while it runs, the shell's output is its,
     // and what the user types waits in `held`.
     let mut transfer: Option<Box<modem::Transfer>> = None;
     // A transfer asked for while input was still going out: it starts once
@@ -903,14 +903,14 @@ async fn pump(
                 gone = !transfer_step(&mut transfer, &mut held, &mut unsent, link);
             }
             if gone {
-                break ended_here(&outgoing, second).await;
+                break Ended::Here;
             }
         }
         if transfer.is_none() && !parked.is_empty() {
             // The transfer ended: what came after it is the terminal's.
             parked_bytes = 0;
             if !parked.drain(..).all(|bytes| link.output(bytes)) {
-                break ended_here(&outgoing, second).await;
+                break Ended::Here;
             }
         }
         let deadline = transfer
@@ -1047,7 +1047,7 @@ async fn pump(
                         unsent.push_back(super::Input::free(modem::cancel_sequence()));
                     }
                 }
-                Command::Close => break ended_here(&outgoing, second).await,
+                Command::Close => break Ended::Here,
             },
             // Output is read only while the consumer is less than a window
             // behind (flow control); commands are taken regardless.
@@ -1068,14 +1068,14 @@ async fn pump(
                         if parked_bytes > PARKED_MOST {
                             running.give_up(
                                 "the device sent far more than it took in: \
-                                 it may not be a ZMODEM program",
+                                 it may not be running a file transfer",
                             );
                         }
                     }
                     None => {
                         let offer = offers.output(&data, std::time::Instant::now());
                         if !link.output(data.to_vec()) {
-                            break ended_here(&outgoing, second).await;
+                            break Ended::Here;
                         }
                         if offers.take_closed() {
                             link.report(SessionEvent::ZmodemOfferClosed);
@@ -1088,7 +1088,7 @@ async fn pump(
                 // Never part of a transfer's stream.
                 Some(ChannelMsg::ExtendedData { data, .. }) => {
                     if !link.output(data.to_vec()) {
-                        break ended_here(&outgoing, second).await;
+                        break Ended::Here;
                     }
                 }
                 Some(ChannelMsg::ExitStatus { exit_status: status }) => exit_status = Some(status),
@@ -1115,7 +1115,7 @@ async fn pump(
             }
         }
         if !transfer_step(&mut transfer, &mut held, &mut unsent, link) {
-            break ended_here(&outgoing, second).await;
+            break Ended::Here;
         }
     };
     // A transfer cut short by the channel's end: a file half received goes
@@ -1124,11 +1124,48 @@ async fn pump(
         transfer = starting.take();
     }
     if let Some(running) = &mut transfer {
-        running.cancel();
+        running.cut_short(&match &ended {
+            Ended::Here => CloseReason::ClosedLocally,
+            Ended::Exited(exit_status) => CloseReason::RemoteExited {
+                exit_status: *exit_status,
+            },
+            Ended::There(reason) => reason.clone(),
+        });
+        let last = running.take_output();
         let _ = transfer_step(&mut transfer, &mut held, &mut unsent, link);
+        if matches!(ended, Ended::Here) {
+            // Closed from this side: the device is told to stop, after the
+            // block going out, as telnet and serial sessions do. Behind a
+            // console server its line outlives the session. What was typed
+            // meanwhile is not sent.
+            let _ = tokio::time::timeout(CLOSE_FLUSH, async {
+                if sending.is_some() {
+                    let _ = finish(&mut sending).await;
+                }
+                let _ = outgoing.data_bytes(last).await;
+                // The device answers once it has read that far: a
+                // connection dropped with its data unread is reset, and
+                // the cancel lost with it.
+                if let Some(connection) = connection {
+                    tokio::select! {
+                        _ = connection.send_ping() => {}
+                        () = async { while incoming.wait().await.is_some() {} } => {}
+                    }
+                }
+            })
+            .await;
+        }
     }
-    ended
+    drop(sending);
+    match ended {
+        Ended::Here => ended_here(&outgoing, second).await,
+        ended => ended,
+    }
 }
+
+/// How long a session closed from this side during a transfer waits for the
+/// device to take the cancel.
+const CLOSE_FLUSH: Duration = Duration::from_secs(2);
 
 /// What a running transfer keeps of the device's data while it waits for
 /// its own to go out (#135).

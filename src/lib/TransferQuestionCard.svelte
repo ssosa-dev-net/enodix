@@ -1,16 +1,18 @@
 <script lang="ts">
   import { cardHold } from "./cardHold.svelte";
   import { sizeText } from "./files";
-  import type { TransferQuestion } from "./modem";
+  import type { ModemProtocol, TransferQuestion } from "./modem";
 
   interface Props {
     /** The question; a new question needs a new component (`{#key}`). */
     question: TransferQuestion;
+    /** YMODEM cannot skip a file: no ends the transfer. */
+    protocol: ModemProtocol;
     /** The answer, naming the question it answers. */
     onanswer: (question: number, yes: boolean) => void;
   }
 
-  let { question, onanswer }: Props = $props();
+  let { question, protocol, onanswer }: Props = $props();
   // No answer for a moment after the question appears (#351): the second
   // click of a double-click on the question before lands nowhere.
   const hold = cardHold();
@@ -44,7 +46,9 @@
     data-transfer-answer="no"
     disabled={hold.held}
     onclick={() => onanswer(question.id, false)}
-    >{question.kind === "moreFiles" ? "Stop here" : "Skip it"}</button
+    >{question.kind === "moreFiles" || protocol === "ymodem"
+      ? "Stop here"
+      : "Skip it"}</button
   >
 </div>
 

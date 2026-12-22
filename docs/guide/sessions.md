@@ -1283,11 +1283,13 @@ with the reason.
 
 ## Files over the console line
 
-A serial session can send a file to the device, or receive one from it, with
+A session can send a file to the device, or receive one from it, with
 XMODEM, YMODEM or ZMODEM: the way to load an image into a router's ROMMON or
 a switch's boot loader when the network is not up yet. **Send file…** and
-**Receive file…** are in the session's menu while it is connected. An SSH
-session speaks ZMODEM too (see [ZMODEM](#zmodem) below).
+**Receive file…** are in the session's menu while it is connected. They work
+on a serial session, and on a telnet, raw TCP or SSH session, such as one to
+a console server's port (see [Through a console
+server](#through-a-console-server) below). A local shell has neither.
 
 1. Pick the protocol. **XMODEM-1K** (1 KiB blocks with a CRC) is what most
    boot loaders take; **XMODEM-CRC** and **XMODEM** (128-byte blocks, with a
@@ -1335,14 +1337,59 @@ and what you typed meanwhile goes out then.
   file that exists replaces it only once the transfer completes (it is
   written as `.<name>.part` beside it meanwhile). A YMODEM file that ends
   before the size its header gave is not kept.
-- Kermit is not supported, nor transfers over telnet. Over SSH only ZMODEM
-  runs (the [Files tab](files.md) moves files on SSH hosts without it).
+- **How much a device may write.** XMODEM sends no size: past 1 GiB the
+  transfer ends and nothing of the file is kept. A YMODEM receive takes up
+  to 100 files and 1 GiB, then asks as a ZMODEM one does (see "How much a
+  device may write" below); YMODEM cannot skip a file, so the answer that
+  takes no more, *Stop here*, ends the transfer, and the files that came
+  whole stay. Without the file's size (up to 64 MiB for one of no stated
+  size) and 16 MiB beside it free on the disk, an XMODEM receive does not
+  start and a YMODEM one ends at that file. Either ends when a file that
+  grows leaves less than 16 MiB free.
+- Kermit is not supported. On an SSH host with SFTP or SCP the
+  [Files tab](files.md) is the quicker way.
+
+### Through a console server
+
+A file goes through only if every byte reaches the device's console line as
+it was sent. What that takes depends on how the console server gives you the
+port:
+
+- **Raw TCP** changes nothing, and is the best choice where the console
+  server has a raw port ([Raw TCP](#raw-tcp-and-line-options)).
+- **Telnet** changes some bytes unless both sides agree to its BINARY
+  option. The session asks for it, both ways, when you press **Start**, and
+  ends it when the transfer does, so Enter works as before. If the console
+  server refuses, or does not answer within 10 seconds, the transfer ends
+  with that reason before anything of the file is sent: use its raw port or
+  SSH. A port that has sent no telnet command at all is asked nothing (it
+  would pass the question on to the device); the bar says to open it as a
+  raw TCP session.
+- **SSH** itself changes nothing, but the console server may put a terminal
+  (PTY) of its own between you and the line, which can turn Enter's CR into
+  LF or act on Ctrl+C. The app cannot see that. When a transfer fails with
+  damaged or unanswered blocks and not one through, the message says to look
+  there: ask for a raw or binary port in the console server's settings, or
+  use its raw TCP port. ZMODEM needs an unchanged path too: it escapes only
+  flow control (XON, XOFF) and its own escape byte, not CR or Ctrl+C. It is
+  chosen first on SSH sessions because `sz` and `rz` run mostly on the host
+  you log in to, where they set the terminal to pass every byte; run on a
+  device behind the console server, they cannot set the console server's.
+
+The console server's own escape character (`Ctrl+]`, `~` after an Enter)
+may also stand in the file: turn it off for the port if transfers stop at
+the same place. While a transfer runs, the app still checks that a quiet
+telnet connection is alive, which puts nothing in the file, but types no
+anti-idle text, answers no login question, and holds a break as it holds
+what you type. If the connection drops, the transfer ends and the bar says
+so. If you close the session, the device is told to stop first, as its
+console line stays up behind the console server.
 
 ### ZMODEM
 
 ZMODEM is what `sz` (send) and `rz` (receive) speak, from lrzsz, on
-Linux-based network devices, servers and many terminal servers. It works on
-serial and SSH sessions, sends any number of files with their names and
+Linux-based network devices, servers and many terminal servers. It sends
+any number of files with their names and
 sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
 
 - **The device starts it.** Type `sz config.txt` on the device to get a
@@ -1401,8 +1448,7 @@ sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
   on with, otherwise it is removed, and the bar lists it among the
   skipped files. The bar counts every skipped file, and names the first
   hundred.
-- **Limits.** Files of up to 4 GiB (ZMODEM's own). Not over telnet or
-  raw TCP sessions.
+- **Limits.** Files of up to 4 GiB (ZMODEM's own).
 
 ## Agent forwarding
 
