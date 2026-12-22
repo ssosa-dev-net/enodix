@@ -1,3 +1,10 @@
+Security
+
+- An anti-idle text with a key that moves the cursor or edits inside the
+  line is never sent, nor asked about, when its letters could make a guarded
+  command: `load`, `^A` and `re` run `reload` on a device that edits its
+  command line as Emacs does. The same goes for a break sequence [136].
+
 New
 
 - **Send break** works over SSH and raw TCP to a console server: set the

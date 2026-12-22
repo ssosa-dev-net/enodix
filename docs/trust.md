@@ -1928,7 +1928,12 @@ taken as its first and use the logins without asking.
   is one with a key that brings back earlier text (the up and down arrows,
   `^P`, `^N`, `^R`, `^Y`, `^_`, a shell's Escape with `p`, `n`, `<`, `.` or
   `_`): what it runs cannot be read from it. A shell's `!!`, which does the
-  same, is not looked for. Nor is one with a character the host's encoding
+  same, is not looked for, nor are the keys of a shell set to `vi`. Nor is
+  one with a key that moves the cursor or edits inside the line (`^A`, `^B`,
+  `^D`, `^E`, `^F`, `^K`, `^T`, `^X`, or Escape, with which the arrows, Home,
+  End, Delete and a shell's word keys begin) on a line that has every letter
+  of such a command, in whatever order: `load`, `^A` and `re` run `reload`.
+  Nor is one with a character the host's encoding
   cannot hold, which would reach the device as `?`, the help key. Its break
   sequence (`break_sequence`), which **Send break** types into an SSH or raw
   TCP session, is held to the same rules and approved apart from anti-idle

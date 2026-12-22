@@ -79,9 +79,13 @@
 //! #354); another release or model may take shorter ones. [`EVERYWHERE`]
 //! keeps longer forms, as
 //! it guards Linux shells too, so a device may accept a shorter form on a
-//! host with no platform. A line edited with keys that move
+//! host with no platform. A pasted line edited with keys that move
 //! the cursor and then text typed in the middle (a line with control
-//! characters is otherwise read as the device may run it, #375). Text
+//! characters is otherwise read as the device may run it, #375); an
+//! anti-idle text or a break sequence with such a key is never sent when
+//! its letters could make a guarded command (`AntiIdleText::guarded_by`),
+//! but the keys of a shell set to `vi` that bring back text (Escape, `k`)
+//! are not looked for there. Text
 //! brought back by a key or by a shell's history: `^P` or an arrow brings
 //! back a line, `^Y` what `^U` cut, `!!` the last command, and what is
 //! typed after it completes the command (an anti-idle text with such a key
@@ -431,6 +435,20 @@ impl CommandGuard {
         })
     }
 
+    /// The first command that the characters of `typed` could spell in its
+    /// shortest form, whatever their order and however often each is used:
+    /// what a line could run once its cursor moved, when nobody can say
+    /// where the letters went. A command of more than one word needs a
+    /// blank too.
+    pub(crate) fn spelled_with(&self, typed: &str) -> Option<&GuardedCommand> {
+        let letters: std::collections::HashSet<char> = typed.to_lowercase().chars().collect();
+        let blank = letters.iter().any(|letter| letter.is_whitespace());
+        self.commands.iter().find(|command| {
+            let mut least = command.words.iter().flat_map(|word| word.least.chars());
+            (blank || command.words.len() == 1) && least.all(|letter| letters.contains(&letter))
+        })
+    }
+
     /// Each of `lines` that runs a guarded command, numbered from 1 in the
     /// order given. A line with control characters in it is read as the
     /// device may run it ([`readings`], #375): `^U` (or `^C`) then
@@ -600,7 +618,7 @@ fn past_pager(line: &str) -> &str {
 ///   which it ends or clears the line, Escape included).
 ///
 /// What cannot be read (keys that move the cursor, then text typed in
-/// the middle) is not caught: the guard's limits say so.
+/// the middle) is not caught here: the guard's limits say so.
 fn control_readings(line: &str) -> Vec<String> {
     let control = |c: char| crate::paste::is_control(c);
     if !line.chars().any(control) {

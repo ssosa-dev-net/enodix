@@ -655,7 +655,12 @@ is read as it joins up: `"load\rre"` leaves `re` on the line, and the next
 time completes `reload`. Never typed either is a text with a key that
 brings back earlier text, as what it runs cannot be read from it: the up
 and down arrows, `^P`, `^N` and `^R` (the history), `^Y` and `^_` (what was
-cut or undone), and a shell's Escape with `p`, `n`, `<`, `.` or `_`. Nor is
+cut or undone), and a shell's Escape with `p`, `n`, `<`, `.` or `_`. The
+same goes for a key that moves the cursor or edits inside the line (`^A`,
+`^B`, `^D`, `^E`, `^F`, `^K`, `^T`, `^X`, or Escape, which begins the arrows,
+Home, End and Delete) when the letters on its line could make one of these
+commands in any order: `load`, `^A` and `re` run `reload`. `^A` and `b`, as a
+console server may take them, make none. Nor is
 a text with a character the host's `encoding` cannot hold: it would reach
 the device as `?`, the help key. Any other anti-idle text is typed only once
 you approve it on this computer (see [Inventory](inventory.md)).
@@ -1596,7 +1601,8 @@ A sequence is never sent, and the terminal says why, when an anti-idle text
 would not be (see
 [Commands that take a device down](#commands-that-take-a-device-down)): when
 it runs a guarded command, also only once it is typed again; when it holds a
-key that brings back earlier text; or when the host's `encoding` cannot hold
+key that brings back earlier text, or one that moves the cursor and the
+letters of a guarded command; or when the host's `encoding` cannot hold
 it. Nor is it sent when it makes a guarded command together with the host's
 anti-idle text (`re`, with an anti-idle text of `load` and Enter).
 

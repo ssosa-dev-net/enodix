@@ -116,6 +116,9 @@ pub struct AntiIdleText {
     text: String,
     production: bool,
     guarded: Option<String>,
+    /// The guarded command it could make by moving the cursor
+    /// ([`rearranged_in`]).
+    rearranged: Option<String>,
     /// The approvals of this computer: in memory only unless given; a
     /// terminal session uses its manager's.
     pub(crate) approvals: Approvals,
@@ -128,6 +131,7 @@ impl PartialEq for AntiIdleText {
         self.text == other.text
             && self.production == other.production
             && self.guarded == other.guarded
+            && self.rearranged == other.rearranged
     }
 }
 
@@ -141,6 +145,7 @@ impl AntiIdleText {
             text: text.into(),
             production: false,
             guarded: None,
+            rearranged: None,
             approvals: Approvals::in_memory(),
             answers: TabAnswers::default(),
         }
@@ -165,9 +170,16 @@ impl AntiIdleText {
     /// the next time completes `reload`. Two in a row hold every line the
     /// text itself makes, as each Enter in it begins a new one. What a key
     /// brings back from before is not in it: [`Self::brings_back_text`].
+    ///
+    /// Nor can the line be read once a key moved the cursor in it: `load`,
+    /// Ctrl-A, `re` runs `reload`. A text with such a key is refused when
+    /// the letters on its line could make a guarded command, whatever the
+    /// order ([`Self::refusal`]); a console server's own escape (Ctrl-A,
+    /// `b`) has too few of them.
     pub fn guarded_by(mut self, guard: &CommandGuard) -> Self {
-        self.guarded =
-            guarded_in(&self.text, guard).or_else(|| guarded_in(&self.text.repeat(2), guard));
+        let again = self.text.repeat(2);
+        self.guarded = guarded_in(&self.text, guard).or_else(|| guarded_in(&again, guard));
+        self.rearranged = rearranged_in(&again, guard);
         self
     }
 
@@ -201,32 +213,26 @@ impl AntiIdleText {
     /// never sent.
     pub fn brings_back_text(&self) -> bool {
         // Twice over, as a key may be whole only where the text joins up.
-        let typed = self.text.repeat(2);
-        typed.contains(BRING_BACK)
-            || typed
-                .match_indices('\u{1b}')
-                .any(|(at, escape)| escape_brings_back(&typed[at + escape.len()..]))
+        brings_back_in(&self.text.repeat(2))
     }
 
     /// Why the text is never sent nor asked about on a session that writes
     /// in `encoding`, if it is not: it runs a guarded command
-    /// ([`Self::guarded`]); it holds a key that brings back earlier text
+    /// ([`Self::guarded`]), or could by a key that moves the cursor
+    /// ([`Self::guarded_by`]); it holds a key that brings back earlier text
     /// ([`Self::brings_back_text`]), so what it runs cannot be read from
     /// it; or a character the encoding lacks, which would go out as `?`,
     /// the help key, unseen by the guard (#446). Every refusal is here, for
     /// what the session types while idle and for a break sequence (#136)
     /// alike. Worded to follow "not sent:".
     pub fn refusal(&self, encoding: Encoding) -> Option<String> {
-        if let Some(command) = self.guarded() {
-            return Some(format!(
-                "it runs {command}, a command that is guarded on this host"
-            ));
-        }
-        if self.brings_back_text() {
-            return Some(
-                "it holds a key that brings back earlier text, so what it runs cannot be known"
-                    .into(),
-            );
+        let unsafe_to_type = Self::unsafe_as(
+            self.guarded(),
+            self.rearranged.as_deref(),
+            self.brings_back_text(),
+        );
+        if unsafe_to_type.is_some() {
+            return unsafe_to_type;
         }
         let missing = encoding.unencodable(&self.text);
         (!missing.is_empty()).then(|| {
@@ -234,6 +240,29 @@ impl AntiIdleText {
                 "the host's encoding cannot hold {}",
                 crate::paste::shown_characters(&missing)
             )
+        })
+    }
+
+    /// Why what is typed may not be: the guarded command it runs, the one
+    /// it could make by moving the cursor, or a key that brings back text.
+    fn unsafe_as(
+        guarded: Option<&str>,
+        rearranged: Option<&str>,
+        brings_back: bool,
+    ) -> Option<String> {
+        if let Some(command) = guarded {
+            return Some(format!(
+                "it runs {command}, a command that is guarded on this host"
+            ));
+        }
+        if let Some(command) = rearranged {
+            return Some(format!(
+                "it holds a key that moves the cursor or edits the line, so it could run \
+                 {command}, a command that is guarded on this host"
+            ));
+        }
+        brings_back.then(|| {
+            "it holds a key that brings back earlier text, so what it runs cannot be known".into()
         })
     }
 
@@ -487,6 +516,39 @@ fn escape_brings_back(after: &str) -> bool {
         Some(key) => matches!(key, 'p' | 'P' | 'n' | 'N' | '<' | '.' | '_'),
         None => false,
     }
+}
+
+/// Whether `typed` holds a key that brings back earlier text
+/// ([`AntiIdleText::brings_back_text`]).
+fn brings_back_in(typed: &str) -> bool {
+    typed.contains(BRING_BACK)
+        || typed
+            .match_indices('\u{1b}')
+            .any(|(at, escape)| escape_brings_back(&typed[at + escape.len()..]))
+}
+
+/// The keys that move the cursor, or take or swap characters where it is,
+/// as Emacs-style line editors have them: Ctrl-A, Ctrl-B, Ctrl-D, Ctrl-E,
+/// Ctrl-F, Ctrl-K, Ctrl-T, Ctrl-X; Escape, which begins the arrows, Home,
+/// End, Delete and the word keys (`b`, `f`, `d`); and the one-character
+/// forms of `Escape [` and `Escape O`. Backspace, DEL, Ctrl-W and Ctrl-U are
+/// not here: at the end of the line, where the cursor is without one of
+/// these, [`line_edited`] follows them exactly.
+const MOVES_OR_EDITS: &[char] = &[
+    '\u{1}', '\u{2}', '\u{4}', '\u{5}', '\u{6}', '\u{b}', '\u{14}', '\u{18}', '\u{1b}', '\u{8f}',
+    '\u{9b}',
+];
+
+/// The guarded command that a line of `typed` could make once a key in it
+/// moved the cursor or edited it ([`MOVES_OR_EDITS`]): where the letters
+/// land depends on the device's editor, so the line is not followed. It is
+/// enough that it has every letter of the command, in any order and number.
+fn rearranged_in(typed: &str, guard: &CommandGuard) -> Option<String> {
+    typed
+        .split(['\r', '\n'])
+        .filter(|line| line.contains(MOVES_OR_EDITS))
+        .find_map(|line| guard.spelled_with(line))
+        .map(|command| command.command.clone())
 }
 
 /// The guarded command that `typed` runs, if any
