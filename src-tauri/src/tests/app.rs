@@ -468,8 +468,19 @@ impl TestSession<'_> {
     /// does: with new channels, read from then on. Returns what
     /// `session_reconnect` answered, or its refusal.
     pub fn reconnect(&mut self) -> Result<Value, Value> {
+        self.reconnect_as(false)
+    }
+
+    /// [`Self::reconnect`] as the countdown of the automatic reconnect does
+    /// it (#24).
+    pub fn reconnect_by_itself(&mut self) -> Result<Value, Value> {
+        self.reconnect_as(true)
+    }
+
+    fn reconnect_as(&mut self, automatic: bool) -> Result<Value, Value> {
         let (mut args, channels) = self.app.session_channels();
         args["id"] = json!(self.id);
+        args["automatic"] = json!(automatic);
         let reconnected = self.app.invoke("session_reconnect", args)?;
         self.consumer = reconnected["consumer"]
             .as_u64()

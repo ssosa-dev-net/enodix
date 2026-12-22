@@ -186,10 +186,18 @@ know:
   counts as you being there: the client has 60 seconds, and while the app is
   open the app asks, with its card.
 - A session that drops and reconnects asks the manager again, which may
-  show you its prompt. It asks before it tries the device, so with
-  **Reconnect automatically** a device that is still down can bring up
-  several prompts. If the manager gives nothing, the session stays closed
-  until you reconnect it.
+  show you its prompt. With **Reconnect automatically** it asks only once the
+  device answers, so you get no prompt while the device is still down. If the
+  manager then gives nothing, the session stays closed until you reconnect
+  it. A first connection and a reconnect by hand ask at once. Two cases still
+  ask while the device is down:
+  - The login of a jump host is in the manager too. The app cannot tell
+    whether the device behind it is up without logging in to the jump host,
+    so tries more than 30 seconds apart can each ask for the jump host's
+    login. If nobody answers in time, the tries go on, whether the 60 seconds
+    run out or the manager itself stops waiting first. If you turn the
+    request down or click **Stop**, they end.
+  - A serial console: nothing shows whether the device behind the port is up.
 - A device with SCP only logs in again for each transfer, so its manager
   may ask again when transfers are more than 30 seconds apart.
 

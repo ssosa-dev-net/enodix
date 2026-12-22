@@ -4775,6 +4775,7 @@ async fn session_reconnect(
     // handled after its close, ends here (#353 follow-up).
     stops.done(id);
     let failed = |error: enodix_core::session::SessionError| error.to_string();
+    let automatic = automatic.unwrap_or(false);
     // Read before the login is: a lock meanwhile refuses to keep it (#96).
     let logins_as_of = manager.logins_generation();
     // A quick connection has no origin: it reconnects as made.
@@ -4785,7 +4786,7 @@ async fn session_reconnect(
             let guard = shell.workspace();
             let open = guard.as_ref().map(|workspace| shell.profiles(workspace));
             // The automatic reconnect follows no address change (#93).
-            let worked_out = if automatic.unwrap_or(false) {
+            let worked_out = if automatic {
                 Reconnection::work_out_automatically(&origin, open.as_ref())
             } else {
                 // The address changes the user just said yes to.
@@ -4815,13 +4816,27 @@ async fn session_reconnect(
             }
         }
     };
+    // The automatic one asks a secret manager only once the device answers
+    // (#468).
+    let as_made = || {
+        if automatic {
+            manager.reconnect_automatically(session, size.into())
+        } else {
+            manager.reconnect(session, size.into())
+        }
+    };
     let (events, note) = match worked_out {
-        Some((Some((host, options)), note)) => (
-            manager.reconnect_host_as_of(session, host, size.into(), options, logins_as_of),
-            Some(note),
-        ),
-        Some((None, note)) => (manager.reconnect(session, size.into()), Some(note)),
-        None => (manager.reconnect(session, size.into()), None),
+        Some((Some((host, options)), note)) => {
+            let reconnect = if automatic {
+                SessionManager::reconnect_host_automatically_as_of
+            } else {
+                SessionManager::reconnect_host_as_of
+            };
+            let events = reconnect(&manager, session, host, size.into(), options, logins_as_of);
+            (events, Some(note))
+        }
+        Some((None, note)) => (as_made(), Some(note)),
+        None => (as_made(), None),
     };
     let events = events.map_err(|error| match error {
         enodix_core::session::SessionError::VaultLocked => ReconnectFailure {

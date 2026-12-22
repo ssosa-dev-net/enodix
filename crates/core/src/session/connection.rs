@@ -183,6 +183,8 @@ impl FileConnection {
         let mut prompter = Prompter {
             password_refused: password_refused.clone(),
             trying: None,
+            // Its reconnects are the user's.
+            automatic: false,
             events: asked_tx.clone(),
             answers,
             jump_host: None,

@@ -485,7 +485,18 @@ were tested with a stand-in program, not with the real clients.
 - **When.** Only when a login needs the secret: opening a session or a Files
   tab, a job's host when it connects, a script or a program that was given
   the login, a tunnel. Never at start, when a profile is saved or listed, or
-  before you have confirmed a new or changed address.
+  before you have confirmed a new or changed address. A session that
+  reconnects by itself (`auto_reconnect`) first checks that the device
+  answers, unless the secret is still held: it connects to the place the
+  login would go, by the same way (jump hosts, proxy or proxy command). Over
+  SSH it sends the version line that starts every SSH connection, waits for
+  the device's and closes the connection before the client is run. No login
+  goes to the device over it, and the device's host key is not checked on it,
+  only on the connection that logs in. Over telnet it sends nothing until it
+  has the secret. If the client gives it within 5 seconds, that connection is
+  the one that logs in; otherwise it is closed and a new one is made. A jump
+  host is logged in to first, and a proxy that asks for a login gets it, as
+  on any connection.
 - **How long.** 60 seconds, or 30 in a scheduled run; then the client and
   everything it started are ended, as when you click **Stop**. One client
   of a manager runs at a time.

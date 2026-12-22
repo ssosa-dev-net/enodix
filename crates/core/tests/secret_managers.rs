@@ -383,6 +383,7 @@ fn a_failure_says_what_to_do_and_never_what_the_client_wrote() {
         (op(), "[ERROR] could not read secret 'op://lab/core/password': \"core\" isn't an item in the \"lab\" vault", "it has nothing at op://lab/core/password"),
         (op(), "[ERROR] You are not currently signed in. Please run `op signin --help`", "not signed in"),
         (op(), "[ERROR] error initializing client: authorization prompt dismissed, please try again", "turned down"),
+        (op(), "[ERROR] error initializing client: authorization timeout", "nobody answered it in time"),
         (op(), "[ERROR] More than one item matches \"core\".", "more than one item fits"),
         (bw(), "You are not logged in.", "bw login"),
         (bw(), "Vault is locked.", "bw unlock"),
@@ -399,6 +400,7 @@ fn a_failure_says_what_to_do_and_never_what_the_client_wrote() {
         (entry(), "gpg: public key decryption failed: Bad passphrase\ngpg: decryption failed: No secret key", "the passphrase of the key of its store was wrong"),
         (entry(), "gpg: public key decryption failed: No passphrase given\ngpg: decryption failed: No secret key", "the passphrase of the key of its store was wrong"),
         (entry(), "gpg: public key decryption failed: Operation cancelled\ngpg: decryption failed: No secret key", "turned down"),
+        (entry(), "gpg: public key decryption failed: Timeout\ngpg: decryption failed: Timeout", "nobody answered it in time"),
         (op(), "panic: something new", "ended with the code 1"),
     ];
     for (reference, stderr, says) in cases {

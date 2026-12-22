@@ -543,12 +543,10 @@ fn meaning(reference: &SecretReference, error: &[u8]) -> Option<FailureReason> {
                 "invalid secret reference",
             ]) {
                 nothing
-            } else if says(&[
-                "authorization prompt dismissed",
-                "authorization denied",
-                "authorization timeout",
-            ]) {
+            } else if says(&["authorization prompt dismissed", "authorization denied"]) {
                 Some(FailureReason::Declined)
+            } else if says(&["authorization timeout"]) {
+                Some(FailureReason::Unanswered)
             } else if says(&[
                 "not currently signed in",
                 "not signed in",
@@ -614,11 +612,12 @@ fn meaning(reference: &SecretReference, error: &[u8]) -> Option<FailureReason> {
             // key", so that line alone says nothing of why.
             } else if says(&["operation cancelled", "operation fully cancelled"]) {
                 Some(FailureReason::Declined)
+            } else if says(&["decryption failed: timeout"]) {
+                Some(FailureReason::Unanswered)
             } else if says(&[
                 "no pinentry",
                 "no agent running",
                 "inappropriate ioctl for device",
-                "decryption failed: timeout",
             ]) {
                 Some(FailureReason::Locked)
             } else if says(&["bad passphrase", "no passphrase given"]) {
