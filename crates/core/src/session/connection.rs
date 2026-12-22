@@ -80,6 +80,9 @@ pub enum OpeningEvent {
     /// passphrase that could not be saved in the profile, #121). Never a
     /// secret.
     Notice(String),
+    /// What the login waits for before it can go on, in plain words (a
+    /// touch of the security key, #124), and `None` once that wait is over.
+    Waiting(Option<String>),
     /// Logged in. The last event.
     Opened(FileConnection),
     /// It could not be opened. The last event.
@@ -157,17 +160,20 @@ impl FileConnection {
         moves: Vec<crate::credentials::AddressChange>,
         gate: Option<LockGate>,
     ) -> Opening {
-        Self::open_carrying(target, known_hosts, moves, gate, None)
+        Self::open_carrying(target, known_hosts, moves, gate, None, true)
     }
 
     /// [`Self::open_gated`], whose device may also open channels for the
-    /// remote forwards that `remote_forwards` requested of it (#126).
+    /// remote forwards that `remote_forwards` requested of it (#126), and
+    /// whose login may ask for a touch of a security key if `attended`
+    /// (#124).
     pub(super) fn open_carrying(
         target: SshTarget,
         known_hosts: KnownHosts,
         moves: Vec<crate::credentials::AddressChange>,
         gate: Option<LockGate>,
         remote_forwards: Option<std::sync::Weak<Forwards>>,
+        attended: bool,
     ) -> Opening {
         let (events_tx, events) = mpsc::unbounded_channel();
         let (asked_tx, mut asked) = mpsc::unbounded_channel();
@@ -185,6 +191,7 @@ impl FileConnection {
             trying: None,
             // Its reconnects are the user's.
             automatic: false,
+            attended,
             events: asked_tx.clone(),
             answers,
             jump_host: None,
@@ -219,6 +226,7 @@ impl FileConnection {
                             let event = match event {
                                 SessionEvent::HostKey(question) => OpeningEvent::HostKey(question),
                                 SessionEvent::Prompt(prompt) => OpeningEvent::Prompt(prompt),
+                                SessionEvent::Waiting(what) => OpeningEvent::Waiting(what),
                                 _ => continue,
                             };
                             let _ = events_tx.send(event);
@@ -231,6 +239,11 @@ impl FileConnection {
                 }
             };
             // What was told as the login ended goes before its outcome.
+            while let Ok(event) = asked.try_recv() {
+                if let SessionEvent::Waiting(what) = event {
+                    let _ = events_tx.send(OpeningEvent::Waiting(what));
+                }
+            }
             while let Ok(notice) = notices.try_recv() {
                 let _ = events_tx.send(OpeningEvent::Notice(notice));
             }
@@ -264,7 +277,7 @@ impl FileConnection {
         target: SshTarget,
         known_hosts: KnownHosts,
     ) -> Result<Self, ConnectError> {
-        let mut opening = Self::open(target, known_hosts);
+        let mut opening = Self::open_carrying(target, known_hosts, Vec::new(), None, None, false);
         let mut refused = None;
         while let Some(event) = opening.next().await {
             match event {
@@ -276,7 +289,7 @@ impl FileConnection {
                     opening.refuse_questions();
                     refused.get_or_insert(ConnectError::QuestionRefused(Box::new(prompt)));
                 }
-                OpeningEvent::Notice(_) => {}
+                OpeningEvent::Notice(_) | OpeningEvent::Waiting(_) => {}
                 OpeningEvent::Opened(connection) => return Ok(connection),
                 OpeningEvent::Failed(error) => {
                     return Err(refused.unwrap_or(ConnectError::Failed(error)))

@@ -122,6 +122,7 @@ pub mod raw;
 pub mod schedule;
 pub mod scp;
 pub mod secret_managers;
+pub mod security_key;
 pub mod serial;
 pub mod sftp;
 pub mod sftp_device;
@@ -352,7 +353,11 @@ pub fn dsa_host_key() -> PathBuf {
 }
 
 /// The host keys of every test server started in this process.
+///
+/// Every connection of the harness is made with them, so from here on no
+/// login of this process can reach a real security key (#124).
 pub fn known_hosts() -> KnownHosts {
+    security_key::install();
     static KNOWN_HOSTS: OnceLock<KnownHosts> = OnceLock::new();
     KNOWN_HOSTS.get_or_init(KnownHosts::in_memory).clone()
 }
@@ -497,6 +502,8 @@ pub struct ServerQuirks {
     /// The fingerprint of every public key a client tried to log in with,
     /// in order (a certificate's: the key it certifies).
     keys_tried: Mutex<Vec<String>>,
+    /// The security keys [`Self::authorize`] lists.
+    security_keys: Mutex<Vec<PublicKey>>,
     /// [`ASKED_USERNAME`]'s question, and every answer given to it.
     first_question: Mutex<Option<(String, bool)>>,
     /// The name and instructions of that question ([`Self::ask_first_titled`]).
@@ -526,6 +533,12 @@ pub struct GroupSizes {
 }
 
 impl ServerQuirks {
+    /// Whether `key` is one that [`Self::authorize`] lists.
+    fn authorizes(&self, key: &PublicKey) -> bool {
+        let keys = self.security_keys.lock().unwrap();
+        keys.iter().any(|known| known.key_data() == key.key_data())
+    }
+
     /// What each `sz` or `rz` run in a shell saw, once it ended (#135).
     pub fn zmodem_seen(&self) -> Vec<zmodem::ZSeen> {
         self.transfers.zmodem()
@@ -553,6 +566,12 @@ impl ServerQuirks {
     /// [`OTP_USERNAME`] only over keyboard-interactive.
     pub fn refuse_password_method(&self) {
         self.refuse_password_method.store(true, Ordering::SeqCst);
+    }
+
+    /// From now on, `key` (a security key's, #124) logs [`USERNAME`] in,
+    /// and is [`KEY_THEN_PASSWORD_USERNAME`]'s first step.
+    pub fn authorize(&self, key: &PublicKey) {
+        self.security_keys.lock().unwrap().push(key.clone());
     }
 
     /// The fingerprints of the keys clients tried to log in with, in order.
@@ -2853,6 +2872,26 @@ impl Handler for ScriptedShell {
         Ok(auth)
     }
 
+    /// A key the server does not know is refused before the client signs
+    /// with it, as OpenSSH does: for security keys (#124), where that
+    /// decides whether the user has to touch one. Others are refused once
+    /// they have signed.
+    async fn auth_publickey_offered(
+        &mut self,
+        user: &str,
+        offer: russh::server::PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        let key = offer.public_key.key_data();
+        let unknown = (key.sk_ed25519().is_some() || key.sk_ecdsa_p256().is_some())
+            && ![SECURITY_KEY_USERNAME, CERT_USERNAME].contains(&user)
+            && !self.quirks.authorizes(offer.public_key);
+        Ok(if unknown {
+            Auth::reject()
+        } else {
+            Auth::Accept
+        })
+    }
+
     async fn auth_publickey(
         &mut self,
         user: &str,
@@ -2867,7 +2906,8 @@ impl Handler for ScriptedShell {
         let known = self
             .authorized_keys
             .iter()
-            .any(|authorized| authorized.key_data() == key.public_key.key_data());
+            .any(|authorized| authorized.key_data() == key.public_key.key_data())
+            || self.quirks.authorizes(key.public_key);
         // russh has checked the signature before asking, so a security key
         // here has signed as one.
         let security_key = key.public_key.key_data().sk_ed25519().is_some_and(|sk| {

@@ -517,6 +517,59 @@ async fn a_typed_login_on_a_device_refusing_a_second_channel_gives_up_and_says_w
     terminal_answers(&manager, id, &mut events, &server, &mut seen).await;
 }
 
+/// A security key's file (#124) backs up over the session's connection as
+/// any login does; a second connection would ask for another touch, so
+/// there is none.
+#[tokio::test]
+async fn a_backup_never_asks_for_a_second_touch_of_a_security_key() {
+    use support::security_key::SoftwareKey;
+    for second_channel in [true, false] {
+        let server = TestSshServer::start_device("r1").await;
+        if !second_channel {
+            server.refuse_second_channel();
+        }
+        let site = Site::new(&server);
+        let key = SoftwareKey::ed25519();
+        server.quirks().authorize(&key.public());
+        let key_file = site.temp.path().join("id_ed25519_sk");
+        key.write(&key_file, None);
+        let keyed = CredentialProfile {
+            name: "lab".into(),
+            username: USERNAME.into(),
+            auth: ProfileAuth::PrivateKey {
+                key_file,
+                passphrase: None,
+            },
+            enable_secret: None,
+        };
+        let scope = site.workspace.credential_scope();
+        site.store.put(&scope, &keyed).unwrap();
+        let manager = support::manager();
+        let backup = site
+            .backup(SessionLogin::Profile)
+            .expect("the backup applies");
+        let (_id, mut events) = manager.open_with(
+            SessionTarget::Ssh(site.target(SessionLogin::Profile)),
+            SIZE,
+            OpenOptions {
+                when_connected: Some(Arc::new(backup)),
+                attended: true,
+                ..OpenOptions::default()
+            },
+        );
+        let mut seen = Seen::default();
+        connected(&mut events, &server, &mut seen).await;
+        let outcome = backup_outcome(&mut events, &mut seen).await;
+        assert_eq!(
+            matches!(outcome, LoginBackupOutcome::Saved { .. }),
+            second_channel,
+            "{outcome:?}"
+        );
+        assert_eq!(key.asked().len(), 1);
+        assert_eq!(server.connections(), 1);
+    }
+}
+
 #[tokio::test]
 async fn a_typed_login_still_backs_up_over_a_second_channel() {
     let server = TestSshServer::start_device("r1").await;

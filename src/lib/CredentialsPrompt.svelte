@@ -77,8 +77,8 @@
     {:else}
       {#if fallback}
         <p class="notice" role="alert">
-          Logging in with the SSH agent did not work: {fallback.reason}. Log in
-          with a password instead.
+          Logging in with the key did not work: {fallback.reason}. Log in with a
+          password instead.
         </p>
       {/if}
       <form onsubmit={submit}>

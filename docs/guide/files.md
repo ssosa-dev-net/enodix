@@ -268,7 +268,8 @@ that no connection is held.
 So the tab keeps the login for the next file. Locking the vault drops it:
 the tab then says the vault is locked and offers **Unlock**, and it logs in
 again once the master password is typed. A login you typed in the tab is
-asked again.
+asked again. A profile with a [security key](credentials.md#security-keys)
+asks for a touch for each file.
 
 SCP puts the path on a command line (`scp -t <path>`), which a device may
 hand to a shell (Linux, FRR, the shells of EOS and Junos, a Windows

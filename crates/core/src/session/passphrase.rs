@@ -183,8 +183,8 @@ fn encrypted(key_file: &Path) -> bool {
 
 /// The key file `target` (or one of its jump hosts) logs in with that is
 /// encrypted, has no passphrase stored and none given in this run of the
-/// app: a login that would have to ask. Jobs leave such a host out.
-pub fn key_needing_passphrase(target: &SshTarget) -> Option<PathBuf> {
+/// app: a login that would have to ask.
+pub(super) fn key_needing_passphrase(target: &SshTarget) -> Option<PathBuf> {
     std::iter::once(&target.auth)
         .chain(target.jump_hosts.iter().map(|jump| &jump.auth))
         .find_map(|auth| match auth {

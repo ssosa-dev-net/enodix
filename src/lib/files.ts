@@ -51,6 +51,9 @@ export type BrowserEvent =
   /** Something the login tells the user that ends nothing (a key
    * passphrase that could not be saved in the profile). */
   | { kind: "notice"; text: string }
+  /** What the login waits for (a touch of the security key), null once
+   * that is over. Also for a transfer's own login, over SCP. */
+  | { kind: "waiting"; text: string | null }
   /** `kept`: the core kept the login typed for it, to connect again. */
   | {
       kind: "connected";

@@ -1891,6 +1891,7 @@ async fn second_channel(run: &LabRun, device: &Device) -> Result<String, String>
         break_sequence: None,
         forward_agent_without_asking: false,
         own_forwards: false,
+        attended: false,
     };
     let target = run.ssh_target(device)?;
     let password = match &target.auth {
@@ -2242,6 +2243,7 @@ async fn login_banner(run: &LabRun, device: &Device) -> Result<String, String> {
             break_sequence: None,
             forward_agent_without_asking: false,
             own_forwards: false,
+            attended: false,
         };
         let which = if shown {
             "with login_banner"
@@ -3080,6 +3082,7 @@ impl<'a> Conversation<'a> {
             break_sequence: None,
             forward_agent_without_asking: false,
             own_forwards: false,
+            attended: false,
         };
         Self::connect_with(manager, target, options, timeout, password).await
     }
