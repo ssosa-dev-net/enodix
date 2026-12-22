@@ -18,7 +18,7 @@
 
 import { spawnSync } from "node:child_process";
 
-import { ROOT, syncIntoWsl, wsl, WSL_FOLDER } from "./wsl.mjs";
+import { quoted, ROOT, syncIntoWsl, wsl, WSL_FOLDER } from "./wsl.mjs";
 
 const CRATES = ["-p", "enodix-core", "-p", "enodix-cli"];
 // The keychain tests need a Secret Service (#97): with gnome-keyring-daemon
@@ -39,6 +39,10 @@ const WITH_KEYRING =
   `dbus-run-session -- sh -c ` +
   `'echo -n throwaway | ${KEYRING} --unlock --components=secrets >/dev/null && ${TESTS}'; ` +
   `else echo "test:linux: no gnome-keyring-daemon: the keychain tests are skipped"; ${TESTS}; fi`;
+// Each check is a shell of its own, on both systems, and fails when that
+// shell does. Never joined into one line under `set -e`, which passes over a
+// command that fails before the last of an `A && B` list, such as TESTS
+// without a keyring (#471).
 const CHECKS = [
   `cargo clippy ${CRATES.join(" ")} --all-targets -- -D warnings`,
   WITH_KEYRING,
@@ -60,7 +64,8 @@ if (process.platform === "linux") {
   for (const check of CHECKS) run("sh", ["-c", check], { cwd: ROOT });
 } else if (process.platform === "win32") {
   syncIntoWsl((message) => console.log(`test:linux: ${message}`), fail);
-  wsl(`set -e; cd ${WSL_FOLDER}; ${CHECKS.join("; ")}`, fail);
+  for (const check of CHECKS)
+    wsl(`cd ${WSL_FOLDER} && sh -c ${quoted(check)}`, fail);
 } else {
   fail(`not written for ${process.platform} yet`);
 }
