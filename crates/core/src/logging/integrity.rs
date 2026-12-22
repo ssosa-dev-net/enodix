@@ -44,7 +44,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -157,12 +157,67 @@ pub(super) enum Event {
     Entry(Entry),
     /// A log that ended after a failed write: hashed as it is on the disk,
     /// on the record's own thread, and through the handle it was written
-    /// with. `file` is the name it was started with.
+    /// with ([`read_back`]), so nothing is written to it any more. `file` is
+    /// the name it was started with, `identity` which file it was then.
     ReadBack {
         file: String,
         id: String,
         open: Arc<File>,
+        identity: Option<Identity>,
     },
+}
+
+/// Which file of the disk one is, whatever its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Identity {
+    volume: u64,
+    /// The file's number there. A later file can get it once this one is
+    /// deleted, so when it was made counts too.
+    number: u64,
+    made: SystemTime,
+}
+
+impl Identity {
+    /// `None` where the system does not say all of it.
+    pub(super) fn of(file: &File) -> Option<Self> {
+        let made = file.metadata().ok()?.created().ok()?;
+        let (volume, number) = number_of(file).ok()?;
+        // Some shares have no numbers.
+        (number != 0).then_some(Self {
+            volume,
+            number,
+            made,
+        })
+    }
+}
+
+/// The volume of `file`, and its number there.
+#[cfg(unix)]
+fn number_of(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn number_of(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    // SAFETY: the structure is plain data, filled in by the call; the handle
+    // is open for as long as `file` lives.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let number = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((u64::from(info.dwVolumeSerialNumber), number))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn number_of(_: &File) -> io::Result<(u64, u64)> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// SHA-256 in hex.
@@ -317,6 +372,25 @@ fn hash_of(mut file: &File) -> io::Result<(u64, String)> {
     let mut hash = Sha256::new();
     let size = io::copy(&mut file, &mut HashWriter(&mut hash))?;
     Ok((size, hex(hash.finalize())))
+}
+
+/// The size and SHA-256 of the log `open`, which was started as `file` below
+/// `root`. The handle is dead for good once a share was away for longer than
+/// its server waits: then the file of that name is read, if it is the very
+/// same one. Another log can have the name by now.
+fn read_back(
+    root: &Path,
+    file: &str,
+    open: &File,
+    identity: Option<Identity>,
+) -> io::Result<(u64, String)> {
+    hash_of(open).or_else(|error| {
+        let named = open_no_link(&root.join(file), Access::Read)?;
+        if identity.is_none() || Identity::of(&named) != identity {
+            return Err(error);
+        }
+        hash_of(&named)
+    })
 }
 
 struct HashWriter<'a>(&'a mut Sha256);
@@ -548,8 +622,13 @@ impl Recorder {
                 Event::Entry(entry) => entries.push((*at, entry.clone(), when_in)),
                 // One that cannot be read stays "started": it cannot be
                 // vouched for.
-                Event::ReadBack { file, id, open } => {
-                    if let Ok((size, sha256)) = hash_of(open) {
+                Event::ReadBack {
+                    file,
+                    id,
+                    open,
+                    identity,
+                } => {
+                    if let Ok((size, sha256)) = read_back(&self.root, file, open, *identity) {
                         entries.push((
                             *at,
                             Entry::Finished {
@@ -1044,5 +1123,55 @@ impl OpenRecord {
         self.end += text.len() as u64;
         progress.add(&self.name, lines);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{open_part, LogDetails, LogFolder};
+    use super::*;
+
+    /// A handle that nothing can be read through, as one is on a share that
+    /// was away for long.
+    fn dead(path: &Path) -> File {
+        OpenOptions::new().write(true).open(path).unwrap()
+    }
+
+    #[test]
+    fn a_log_whose_handle_is_dead_is_read_by_its_name() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let log = LogFolder::new(temp.path()).quick_log("r1");
+        let now = chrono::Local::now();
+        let mut opened = open_part(&log, &LogDetails::default(), now, 1).unwrap();
+        opened.text.write(b"what the device said\n").unwrap();
+        // A write failed, and the share is back only now.
+        opened.text.hash = None;
+        opened.text.file = dead(&log.folder().join(&opened.name));
+        opened.text.record_end(&log, now);
+        assert!(wait_until_recorded(temp.path(), Duration::from_secs(30)));
+        let check = super::super::check_logs(temp.path(), None).unwrap();
+        assert!(check.passed, "{check:?}");
+        assert_eq!((check.unchanged, check.unfinished.len()), (1, 0));
+    }
+
+    #[test]
+    fn another_file_is_never_read_for_a_log_whose_handle_is_dead() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("r1.log");
+        fs::write(&path, "one").unwrap();
+        let open = dead(&path);
+        let identity = Identity::of(&open);
+        assert!(identity.is_some());
+        let read = |identity| read_back(temp.path(), "r1.log", &open, identity);
+        assert_eq!(read(identity).unwrap(), (3, hex(Sha256::digest("one"))));
+        // Nobody knows which file it was.
+        assert!(read(None).is_err());
+
+        // It moved with its host, and another log has the name: one that even
+        // holds the same.
+        fs::rename(&path, temp.path().join("core-1.log")).unwrap();
+        assert!(read(identity).is_err());
+        fs::write(&path, "one").unwrap();
+        assert!(read(identity).is_err());
     }
 }
