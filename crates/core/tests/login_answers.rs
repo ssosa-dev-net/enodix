@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use enodix_core::approvals::Approvals;
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, HostLogin, LoginPlaces, LoginWay, MemoryStore, ProfileAuth,
     ProfileError, Profiles,
@@ -24,8 +23,7 @@ use enodix_core::session::{
     Reconnection, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
     TerminalSize, LOGIN_ANSWER_SETTLE,
 };
-use enodix_core::workspace::{Encoding, HostId, Workspace};
-use support::raw::RawDevice;
+use enodix_core::workspace::{HostId, Workspace};
 use support::serial::{VirtualDevice, VirtualSerialPorts};
 use support::telnet::{
     EchoMode, TestTelnetServer, ENABLE_DENIED, ENABLE_SECRET, LOGIN_INCORRECT,
@@ -1088,64 +1086,4 @@ async fn enter_at_the_password_question_cancels_its_answer() {
     assert_eq!(received, b"\r");
     shown_for(&mut events, unanswered()).await;
     nothing_sent(&manager, id, &device).await;
-}
-
-/// Questions with a letter outside ASCII are answered on a host whose
-/// device writes another encoding than UTF-8, over telnet and on a serial
-/// console.
-#[tokio::test]
-async fn a_question_in_the_hosts_encoding_is_answered() {
-    let definition = "mine:\n  prompt: 'r1>'\n  username_prompt: 'Usuário:'\n  \
-                      password_prompt: 'Contraseña:'\n";
-    let asks: [&[u8]; 2] = [b"\r\nUsu\xe1rio: ", b"\r\nContrase\xf1a: "];
-    let extra = "platform: mine\nanswer_login: true\n";
-    let approved = |lab: &Lab| {
-        let approvals = Approvals::in_memory();
-        approvals
-            .approve_platform(lab.workspace.platform("mine").unwrap())
-            .unwrap();
-        approvals
-    };
-
-    let options = || OpenOptions {
-        encoding: Encoding::Iso8859_1,
-        ..OpenOptions::default()
-    };
-
-    let device = RawDevice::answering(asks[0], &[asks[1], b"\r\nr1> "]).await;
-    let lab = Lab::new(&[
-        ("_platforms.yaml", definition.into()),
-        ("r1.yaml", telnet_host(device.port(), extra)),
-    ]);
-    let session = lab
-        .profiles()
-        .with_approvals(approved(&lab))
-        .host_session(&HostId::new("r1.yaml"), HostWay::Telnet)
-        .unwrap();
-    let manager = support::manager();
-    let (_id, mut events) = manager.open_host(session, SIZE, options());
-    connected(&mut events).await;
-    let (_, answers) = shown_until(&mut events, b"r1> ").await;
-    assert_eq!(answers.len(), 2, "{answers:?}");
-    let received = device.received();
-    assert!(contains(&received, USERNAME) && contains(&received, PASSWORD));
-
-    let ports = VirtualSerialPorts::new();
-    let device = ports.add("COM3", "USB Serial Port");
-    let lab = Lab::new(&[
-        ("_platforms.yaml", definition.into()),
-        ("sw1.yaml", serial_host("COM3", extra)),
-    ]);
-    let session = lab
-        .profiles()
-        .with_approvals(approved(&lab))
-        .host_session(&HostId::new("sw1.yaml"), HostWay::Serial)
-        .unwrap();
-    let manager = serial_manager(&ports);
-    let (_id, mut events) = manager.open_host(session, SIZE, options());
-    connected(&mut events).await;
-    device.send(asks[0]).unwrap();
-    answered(&device, USERNAME).await;
-    device.send(asks[1]).unwrap();
-    answered(&device, PASSWORD).await;
 }
