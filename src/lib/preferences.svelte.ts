@@ -83,6 +83,12 @@ export interface Preferences {
   /** How log files are named (#151), a template of text and `{fields}`;
    * empty: `{date}_{time}`. */
   logFileName: string;
+  /** A folder each finished session log is copied to (#154), a full path;
+   * empty: none. */
+  logCopyFolder: string;
+  /** A syslog server each line of a session log is sent to (#154),
+   * `tls://host:port`, `tcp://...` or `udp://...`; empty: none. */
+  logSyslog: string;
   /** The git store commits configurations with secrets masked (#163). */
   configGitMaskSecrets: boolean;
   /** A configuration saved or copied out of the history is masked (#163). */
@@ -158,6 +164,8 @@ export const preferences = $state({
     secretManagerPrograms: {},
     logFolder: "",
     logFileName: "",
+    logCopyFolder: "",
+    logSyslog: "",
     configGitMaskSecrets: true,
     configExportMaskSecrets: false,
     colorScheme: "default",

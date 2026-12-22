@@ -49,6 +49,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::copies::LogCopies;
 use super::ledger::fold;
 use crate::activity::ActivityLog;
 
@@ -268,6 +269,7 @@ pub(super) enum RecordLine {
     /// One far longer than any the app writes, so someone put it there: not
     /// held in memory.
     TooLong {
+        length: u64,
         hash: String,
     },
 }
@@ -286,6 +288,7 @@ pub(super) fn next_line(record: &mut impl BufRead) -> io::Result<Option<RecordLi
     if (line.len() as u64) < LONGEST_LINE {
         return Ok(None);
     }
+    let mut length = line.len() as u64;
     let mut hash = Sha256::new_with_prefix(&line);
     loop {
         let bytes = record.fill_buf()?;
@@ -295,19 +298,25 @@ pub(super) fn next_line(record: &mut impl BufRead) -> io::Result<Option<RecordLi
         let end = bytes.iter().position(|byte| *byte == b'\n');
         let rest = end.unwrap_or(bytes.len());
         hash.update(&bytes[..rest]);
+        length += rest as u64;
         record.consume(rest + usize::from(end.is_some()));
         if end.is_some() {
             let hash = hex(hash.finalize());
-            return Ok(Some(RecordLine::TooLong { hash }));
+            return Ok(Some(RecordLine::TooLong { length, hash }));
         }
     }
 }
 
-/// The whole lines of the record's file `name` in `folder`. Those written
-/// meanwhile are not there: the app may be removing a line that a crash cut
-/// short right now, and the start of that and the end of the next, read one
-/// after the other, would be a line that never was.
-pub(super) fn whole_lines(folder: &Path, name: &str) -> io::Result<BufReader<io::Take<File>>> {
+/// The whole lines of the record's file `name` in `folder`, from the place
+/// `from` on, and where they end. Those written meanwhile are not there: the
+/// app may be removing a line that a crash cut short right now, and the start
+/// of that and the end of the next, read one after the other, would be a line
+/// that never was.
+pub(super) fn whole_lines(
+    folder: &Path,
+    name: &str,
+    from: u64,
+) -> io::Result<(BufReader<io::Take<File>>, u64)> {
     let mut file = open_no_link(&folder.join(name), Access::Read)?;
     let mut end = file.metadata()?.len();
     let mut bytes = Vec::new();
@@ -322,8 +331,8 @@ pub(super) fn whole_lines(folder: &Path, name: &str) -> io::Result<BufReader<io:
         }
         end = start;
     }
-    file.rewind()?;
-    Ok(BufReader::new(file.take(end)))
+    file.seek(SeekFrom::Start(from))?;
+    Ok((BufReader::new(file.take(end.saturating_sub(from))), end))
 }
 
 /// `folder`, below `root`, with its parts spelled as the disk has them: where
@@ -416,25 +425,32 @@ struct Waiting {
     running: bool,
     /// The day's activity was told that the record cannot be written.
     told: bool,
-    activity: Option<ActivityLog>,
+    to: Outside,
+}
+
+/// Who hears of the record: the day's activity when it cannot be written,
+/// and the copies, sent by the app `app`, of what is.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Outside {
+    pub(super) activity: Option<ActivityLog>,
+    pub(super) copies: LogCopies,
+    pub(super) app: String,
 }
 
 /// Queues `events`, each with when it happened, for the record of the log
-/// folder `root`; never waits for the disk. `activity` is told, once, if they
-/// cannot be written.
+/// folder `root`; never waits for the disk. The activity in `to` is told,
+/// once, if they cannot be written, and the copies there of what was.
 pub(super) fn record(
     root: &Path,
     events: Vec<(chrono::DateTime<chrono::Local>, Event)>,
-    activity: Option<&ActivityLog>,
+    to: Outside,
 ) {
     if events.is_empty() {
         return;
     }
     let recorder = recorder(root);
     let mut waiting = recorder.lock();
-    if let Some(activity) = activity {
-        waiting.activity = Some(activity.clone());
-    }
+    waiting.to = to;
     let mut lost = false;
     for (at, event) in events {
         if waiting.events.len() >= WAITING_LIMIT {
@@ -507,7 +523,7 @@ fn tell(root: &Path, waiting: &mut Waiting, reason: &str) {
     if std::mem::replace(&mut waiting.told, true) {
         return;
     }
-    let Some(activity) = waiting.activity.clone() else {
+    let Some(activity) = waiting.to.activity.clone() else {
         return;
     };
     let (folder, reason) = (root.join(RECORD_FOLDER), reason.to_owned());
@@ -553,14 +569,19 @@ impl Recorder {
                 let events: Vec<_> = waiting.events.iter().take(BATCH).cloned().collect();
                 (events, waiting.lost)
             };
-            let mut done = Done::default();
-            let appended = self.append(&events, lost, &mut unsure, &mut done);
+            let mut progress = Progress::default();
+            let appended = self.append(&events, lost, &mut unsure, &mut progress);
+            if !progress.written.is_empty() {
+                let to = self.lock().to.clone();
+                // Before anyone waiting for the record goes on.
+                to.copies.recorded(&self.root, &to.app, &progress.written);
+            }
             {
                 // What is in the record is never written again, whatever
                 // happened after it.
                 let mut waiting = self.lock();
-                waiting.events.drain(..done.events);
-                waiting.lost -= done.lost;
+                waiting.events.drain(..progress.done.events);
+                waiting.lost -= progress.done.lost;
             }
             match appended {
                 Ok(()) => {
@@ -580,15 +601,15 @@ impl Recorder {
     }
 
     /// Writes `events` (and that `lost` others did not fit) at the end of
-    /// the record, under its lock. `done` gets how many of them are there
-    /// now, on an error too. `unsure` holds, from one try to the next, the
-    /// lines of a write that failed and may be there all the same.
+    /// the record, under its lock. `progress` gets how many of them are
+    /// there now, on an error too. `unsure` holds, from one try to the next,
+    /// the lines of a write that failed and may be there all the same.
     fn append(
         &self,
         events: &[(chrono::DateTime<chrono::Local>, Event)],
         lost: usize,
         unsure: &mut Option<Unsure>,
-        done: &mut Done,
+        progress: &mut Progress,
     ) -> io::Result<()> {
         let mut entries: Vec<(chrono::DateTime<chrono::Local>, Entry, Done)> = Vec::new();
         // Before the lock: hashing a file takes a while.
@@ -635,11 +656,13 @@ impl Recorder {
         let _lock = lock(&folder)?;
         if let Some(tried) = unsure {
             let there = tried.there(&folder)?;
-            let last = there.checked_sub(1).map(|last| tried.lines[last].done);
+            let mut lines = std::mem::take(&mut tried.lines);
+            lines.truncate(there);
+            let record = std::mem::take(&mut tried.record);
             *unsure = None;
-            if let Some(last) = last {
+            if there > 0 {
                 // The rest with the next batch.
-                *done = last;
+                progress.add(&record, lines);
                 return Ok(());
             }
         }
@@ -672,7 +695,7 @@ impl Recorder {
             if start_new {
                 let before = match record.take() {
                     Some(mut open) => {
-                        open.write(done, unsure)?;
+                        open.write(progress, unsure)?;
                         Some((open.name.clone(), open.last.clone()))
                     }
                     None => None,
@@ -683,9 +706,9 @@ impl Recorder {
             open.push(at, entry, when_in);
         }
         if let Some(mut open) = record {
-            open.write(done, unsure)?;
+            open.write(progress, unsure)?;
         }
-        *done = all;
+        progress.done = all;
         Ok(())
     }
 }
@@ -698,9 +721,34 @@ struct Done {
     lost: usize,
 }
 
+/// What of a batch is in the record now.
+#[derive(Default)]
+struct Progress {
+    done: Done,
+    /// The lines, for the copies.
+    written: Vec<Written>,
+}
+
+impl Progress {
+    /// The lines `lines` are in `record`.
+    fn add(&mut self, record: &str, lines: Vec<Added>) {
+        for line in lines {
+            // The line a day begins with is of no batch.
+            self.done.events = self.done.events.max(line.done.events);
+            self.done.lost = self.done.lost.max(line.done.lost);
+            self.written.push(Written {
+                record: record.to_owned(),
+                hash: line.hash,
+                text: line.text,
+            });
+        }
+    }
+}
+
 /// A line added to the record, and how much of the batch is done with it.
 struct Added {
     text: String,
+    hash: String,
     done: Done,
 }
 
@@ -743,7 +791,7 @@ impl Unsure {
 }
 
 /// The lock on the record, held while it lives.
-struct RecordLock(File);
+pub(super) struct RecordLock(File);
 
 impl Drop for RecordLock {
     fn drop(&mut self) {
@@ -752,7 +800,9 @@ impl Drop for RecordLock {
     }
 }
 
-fn lock(folder: &Path) -> io::Result<RecordLock> {
+/// Takes the lock on the record in `folder`; [`io::ErrorKind::WouldBlock`]
+/// if another holds it for long.
+pub(super) fn lock(folder: &Path) -> io::Result<RecordLock> {
     let file = open_no_link(&folder.join(LOCK_FILE), Access::Create)?;
     let deadline = Instant::now() + LOCK_LIMIT;
     loop {
@@ -761,7 +811,7 @@ fn lock(folder: &Path) -> io::Result<RecordLock> {
             Err(TryLockError::Error(error)) => return Err(error),
             Err(TryLockError::WouldBlock) if Instant::now() >= deadline => {
                 return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
+                    io::ErrorKind::WouldBlock,
                     "another copy of the app holds the lock of the record",
                 ))
             }
@@ -772,7 +822,7 @@ fn lock(folder: &Path) -> io::Result<RecordLock> {
 
 /// What a file is opened for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Access {
+pub(super) enum Access {
     Read,
     /// Read and write.
     Write,
@@ -781,9 +831,9 @@ enum Access {
 }
 
 /// Opens `path`, never through a link: the log folder may be one others can
-/// write, and a link planted there must not have the app write into
-/// another file of the user's.
-fn open_no_link(path: &Path, access: Access) -> io::Result<File> {
+/// write, and a link planted there must not have the app write into, or
+/// copy, another file of the user's.
+pub(super) fn open_no_link(path: &Path, access: Access) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -872,6 +922,15 @@ struct OpenRecord {
     lines: Vec<Added>,
 }
 
+/// A line that is in the record now.
+#[derive(Debug, Clone)]
+pub(super) struct Written {
+    /// The record's file.
+    pub(super) record: String,
+    pub(super) hash: String,
+    pub(super) text: String,
+}
+
 impl OpenRecord {
     fn day(&self) -> &str {
         day_of_record(&self.name).unwrap_or_default()
@@ -951,7 +1010,7 @@ impl OpenRecord {
     /// Goes on with the first lines of a record's first file, if a crash left
     /// only (some of) those: the logs that are there and not named yet.
     fn push_rest_of_beginning(&mut self, folder: &Path, earlier: Earlier) -> io::Result<()> {
-        let mut lines = whole_lines(folder, &self.name)?;
+        let (mut lines, _) = whole_lines(folder, &self.name, 0)?;
         let mut named = BTreeSet::new();
         while let Some(line) = next_line(&mut lines)? {
             let entry = match line {
@@ -1027,18 +1086,18 @@ impl OpenRecord {
             entry,
         };
         let text = serde_json::to_string(&line).expect("a line is plain data");
-        self.last = Some(hex(Sha256::digest(text.as_bytes())));
-        self.lines.push(Added { text, done });
+        let hash = hex(Sha256::digest(text.as_bytes()));
+        self.last = Some(hash.clone());
+        self.lines.push(Added { text, hash, done });
     }
 
     /// Writes the lines added since, all or (if the disk allows) none:
-    /// `done` with them, or they are `unsure`.
-    fn write(&mut self, done: &mut Done, unsure: &mut Option<Unsure>) -> io::Result<()> {
+    /// they are in `progress` then, or else `unsure`.
+    fn write(&mut self, progress: &mut Progress, unsure: &mut Option<Unsure>) -> io::Result<()> {
         let mut lines = std::mem::take(&mut self.lines);
-        let Some(last) = lines.last() else {
+        if lines.is_empty() {
             return Ok(());
-        };
-        let last = last.done;
+        }
         let text: String = lines
             .iter()
             .flat_map(|line| [line.text.as_str(), "\n"])
@@ -1052,7 +1111,7 @@ impl OpenRecord {
             let _ = self.file.set_len(self.end);
             for line in &mut lines {
                 // What is done already is not in the next batch.
-                line.done.events = line.done.events.saturating_sub(done.events);
+                line.done.events = line.done.events.saturating_sub(progress.done.events);
             }
             *unsure = Some(Unsure {
                 record: self.name.clone(),
@@ -1062,7 +1121,7 @@ impl OpenRecord {
             return Err(error);
         }
         self.end += text.len() as u64;
-        *done = last;
+        progress.add(&self.name, lines);
         Ok(())
     }
 }

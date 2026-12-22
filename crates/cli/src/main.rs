@@ -63,7 +63,7 @@ Usage:
   {NAME} session send <session> [--no-enter] [<text> | -]
   {NAME} session read <session>
   {NAME} session expect <session> <pattern> [--timeout <seconds>]
-  {NAME} logs check [<log folder>] [--expect <hash>] [--json]
+  {NAME} logs check [<log folder>] [--copy] [--expect <hash>] [--json]
   {NAME} clear-keychain --yes
   {NAME} unregister-schedules --yes
   {NAME} [--test-run] [--approval-from-stdin] <command> <arguments>
@@ -218,7 +218,9 @@ logs        check reads a folder of session logs (without one, the folder
             the record's last entry. The record is not signed: who can write
             the folder can change a log and write a record that fits. Keep
             that hash somewhere they cannot reach, and give it later with
-            --expect: it must still be in the record. Exit status 0: all as
+            --expect: it must still be in the record. --copy: the folder is
+            one {PRODUCT} copies logs to, where logs that were never
+            finished are not missing. Exit status 0: all as
             recorded; 1: something is not, or there is no record. --json
             prints {{\"format\": 1, \"passed\": ..., \"findings\": [...], ...}}.
 clear-keychain

@@ -4,7 +4,7 @@
 // template the core refuses says why and is not saved.
 
 import { flushSync, mount, unmount } from "svelte";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import LogSettingsSection from "./LogSettings.svelte";
 import type { LogSettings } from "./logs";
 import { preferences } from "./preferences.svelte";
@@ -26,6 +26,8 @@ const BASE: LogSettings = {
     ["ticket", "asked when the session opens"],
   ],
   defaultTemplate: "{date}_{time}",
+  copies: { folder: null, syslog: null },
+  copiesProblem: null,
 };
 
 async function start(settings: LogSettings) {
@@ -49,6 +51,9 @@ async function start(settings: LogSettings) {
 beforeEach(() => {
   preferences.current.logFolder = "";
   preferences.current.logFileName = "";
+  preferences.current.logCopyFolder = "";
+  preferences.current.logSyslog = "";
+  preferences.error = null;
 });
 
 afterEach(() => {
@@ -163,12 +168,15 @@ test("an approved suggestion is said, and one that cannot be used says why", asy
 
 const CHECKED = {
   folder: BASE.defaultFolder,
+  copy: false,
   passed: true,
   days: 2,
   entries: 9,
   unchanged: 3,
   findings: [],
   unfinished: [],
+  notCopied: [],
+  numbered: [],
   deleted: [],
   earlier: [],
   last: { file: "2026-12-22.jsonl", at: null, hash: "ab".repeat(32) },
@@ -201,6 +209,22 @@ test("the logs are checked on request, and the last hash is shown to keep", asyn
   expect(text("[data-log-check-last]")).toContain("2026-12-22.jsonl");
   expect(text("[data-log-check-last]")).toContain("ab".repeat(32));
   expect(text("[data-log-check-last]")).toContain("not signed");
+});
+
+test("a check of a copy names what was never copied", async () => {
+  await start(BASE);
+  shell.answer("logs_check", () => ({
+    ...CHECKED,
+    copy: true,
+    notCopied: ["quick connect/r1/open.log"],
+    earlier: ["b.log"],
+  }));
+  await runCheck();
+  expect(text("[data-log-check-not-copied]")).toContain(
+    "quick connect/r1/open.log",
+  );
+  expect(text("[data-log-check-earlier]")).toContain("Not copied: 1 log");
+  expect(document.querySelector("[data-log-check-uncovered]")).toBeNull();
 });
 
 test("what is not as recorded is named, hidden characters written out", async () => {
@@ -246,4 +270,87 @@ test("a folder that cannot be checked, or has no record yet, says so", async () 
   });
   await runCheck();
   expect(text("[data-log-check=failed]")).toContain("access denied");
+});
+
+test("the places for copies are saved, and how copying goes is said", async () => {
+  let settings = BASE;
+  await start(BASE);
+  shell.answer("log_settings", () => settings);
+  expect(document.querySelector("[data-log-copy-warning]")).toBeNull();
+  settings = {
+    ...BASE,
+    copies: {
+      folder: {
+        target: "S:\\logs",
+        warning: null,
+        problem: "the network path was not found",
+        leftOut: "quick connect/r1/a.log: it cannot be read (and 2 more)",
+        lost: 0,
+      },
+      syslog: {
+        target: "udp://10.0.0.9:514",
+        warning: "UDP is not encrypted",
+        problem: null,
+        leftOut: null,
+        lost: 12,
+      },
+    },
+  };
+  await change(input("preference-log-copy-folder"), " S:\\logs ");
+  await change(input("preference-log-syslog"), "udp://10.0.0.9");
+  const saved = shell.called("preferences_save").at(-1)!.args.preferences;
+  expect(saved).toMatchObject({
+    logCopyFolder: "S:\\logs",
+    logSyslog: "udp://10.0.0.9",
+  });
+  expect(text("[data-log-copy-problem=folder]")).toContain(
+    "the network path was not found",
+  );
+  expect(text("[data-log-copy-left-out=folder]")).toContain(
+    "quick connect/r1/a.log: it cannot be read (and 2 more)",
+  );
+  expect(document.querySelector("[data-log-copy-problem=syslog]")).toBeNull();
+  expect(text("[data-log-copy-warning=syslog]")).toContain("not encrypted");
+  expect(text("[data-log-copy-lost=syslog]")).toContain("12 lines were");
+});
+
+test("while it is open, only how copying goes is asked for again", async () => {
+  // The settings are read from the workspace, which can be on a share that
+  // does not answer.
+  const target = { warning: null, problem: null, leftOut: null, lost: 0 };
+  const syslog = { ...target, target: "tls://logs.example.com:6514" };
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    preferences.current.logSyslog = "tls://logs.example.com";
+    await start({ ...BASE, copies: { folder: null, syslog } });
+    const read = shell.called("log_settings").length;
+    shell.answer("log_copy_status", () => ({
+      folder: null,
+      syslog: { ...syslog, problem: "the server closed the connection" },
+    }));
+    expect(document.querySelector("[data-log-copy-problem]")).toBeNull();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await settle();
+    expect(text("[data-log-copy-problem=syslog]")).toContain(
+      "the server closed the connection",
+    );
+    expect(shell.called("log_copy_status").length).toBeGreaterThan(1);
+    expect(shell.called("log_settings").length).toBe(read);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a place the core refuses is said beside the field and not kept", async () => {
+  await start(BASE);
+  shell.answer("preferences_save", () => {
+    throw new Error("copies is not a full path");
+  });
+  shell.answer("preferences_get", () => ({
+    ...preferences.current,
+    logCopyFolder: "",
+  }));
+  await change(input("preference-log-copy-folder"), "copies");
+  expect(text("[data-log-copy-refused]")).toContain("not a full path");
+  expect(input("preference-log-copy-folder").value).toBe("");
 });

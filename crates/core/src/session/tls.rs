@@ -182,19 +182,42 @@ struct SystemRoots {
 /// to the user's decision, and the question says why.
 fn system_roots() -> &'static SystemRoots {
     static SYSTEM: OnceLock<SystemRoots> = OnceLock::new();
-    SYSTEM.get_or_init(|| {
-        let found = rustls_native_certs::load_native_certs();
-        let mut roots = RootCertStore::empty();
-        roots.add_parsable_certificates(found.certs);
-        let problem = roots.is_empty().then(|| match found.errors.first() {
-            Some(error) => format!("could not be read ({error})"),
-            None => "is empty".to_owned(),
-        });
-        SystemRoots {
-            roots: Arc::new(roots),
-            problem,
-        }
-    })
+    SYSTEM.get_or_init(read_system_roots)
+}
+
+fn read_system_roots() -> SystemRoots {
+    let found = rustls_native_certs::load_native_certs();
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(found.certs);
+    let problem = roots.is_empty().then(|| match found.errors.first() {
+        Some(error) => format!("could not be read ({error})"),
+        None => "is empty".to_owned(),
+    });
+    SystemRoots {
+        roots: Arc::new(roots),
+        problem,
+    }
+}
+
+/// A TLS client that takes only a certificate one of the system's
+/// authorities vouches for, for the name asked for (the syslog server of
+/// the session logs, #154): nobody is there to be asked about another. The
+/// authorities are read each time (a blocking call): one that was added since
+/// counts without a new start of the app.
+pub(crate) fn system_client_config() -> Result<Arc<ClientConfig>, String> {
+    let system = read_system_roots();
+    if let Some(problem) = &system.problem {
+        return Err(format!(
+            "this computer's list of trusted certificate authorities {problem}"
+        ));
+    }
+    let config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|error| error.to_string())?
+            .with_root_certificates(system.roots)
+            .with_no_client_auth();
+    Ok(Arc::new(config))
 }
 
 /// Refuses a CA file on a network share before anything touches it:

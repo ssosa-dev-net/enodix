@@ -3961,6 +3961,37 @@ async function main() {
       `the logs do not match their record: ${await text(`${PREFERENCES} [data-log-check]`)}`,
     );
   }
+  // Copies of the logs (#154): a folder, and a syslog server of this script.
+  // A folder that is no full path is refused beside the field.
+  const logCopies = join(userData, "log-copies");
+  mkdirSync(logCopies);
+  let syslogGot = "";
+  const syslogServer = createTcpServer((socket) => {
+    socket.on("error", () => {});
+    socket.on("data", (chunk) => (syslogGot += chunk.toString("utf8")));
+  });
+  await new Promise((resolve) => syslogServer.listen(0, "127.0.0.1", resolve));
+  const copyField = `document.querySelector("${PREFERENCES} [name=preference-log-copy-folder]").value`;
+  await setPreference("preference-log-copy-folder", "log-copies");
+  await until("the refused folder for copies", async () =>
+    (await text(`${PREFERENCES} [data-log-copy-refused]`)).includes(
+      "not a full path",
+    ),
+  );
+  if ((await evaluate(copyField)) !== "") {
+    fail("a refused folder for copies of the logs stayed in the field");
+  }
+  await setPreference("preference-log-copy-folder", logCopies);
+  await setPreference(
+    "preference-log-syslog",
+    `tcp://127.0.0.1:${syslogServer.address().port}`,
+  );
+  await until("the warning that TCP is not encrypted", async () =>
+    (await text(`${PREFERENCES} [data-log-copy-warning=syslog]`)).includes(
+      "not encrypted",
+    ),
+  );
+  await screenshot("log-copies");
   await setPreference("preference-log-file-name", "{nothing}");
   await until("the refused template's reason", async () =>
     (await text(`${PREFERENCES} [data-log-name-error]`)).includes("{nothing}"),
@@ -3999,7 +4030,41 @@ async function main() {
     (await status()).startsWith("Closed"),
   );
   await closeTabOf(evaluate, SHOWN_SESSION);
+  // The log is in the copy, and its lines and the record's reached syslog.
+  await until(
+    "the copy of the log",
+    () =>
+      readdirSync(logCopies, { recursive: true }).some((file) =>
+        file.endsWith("CHG77_smoke-r1.log"),
+      ),
+    60_000,
+  );
+  await until(
+    "the log's lines at the syslog server",
+    () =>
+      / LOG - \S.*CHG77_smoke-r1\.log: /.test(syslogGot) &&
+      / RECORD - \S+ [0-9a-f]{64} \{.*"finished".*CHG77_smoke-r1/.test(
+        syslogGot,
+      ),
+    60_000,
+  );
   await openPreferences(evaluate);
+  if (
+    await evaluate(
+      `!!document.querySelector("${PREFERENCES} [data-log-copy-problem]")`,
+    )
+  ) {
+    fail(
+      `copying the logs has a problem: ${await text(`${PREFERENCES} [data-log-copy-problem]`)}`,
+    );
+  }
+  await setPreference("preference-log-copy-folder", "");
+  await setPreference("preference-log-syslog", "");
+  await until(
+    "the copies turned off",
+    () => !/log-copies|tcp:/.test(readFileSync(preferencesFile, "utf8")),
+  );
+  syslogServer.close();
   await setPreference("preference-log-file-name", "");
   await until(
     "the file name template back to the default",
@@ -4007,7 +4072,7 @@ async function main() {
   );
   await closePreferences(evaluate);
   step(
-    "the log file name template was set in the preferences, a bad one refused, and the ticket was asked over the pane before the session opened",
+    "the log file name template was set in the preferences, a bad one refused, the ticket was asked over the pane before the session opened, and the log was copied to a folder and a syslog server",
   );
 
   // Each host shows its role's icon and colour in the tree, and so does its

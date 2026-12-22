@@ -93,6 +93,7 @@ pub fn records(root: &Path) -> Vec<PathBuf> {
         .filter(|path| {
             path.extension()
                 .is_some_and(|extension| extension == "jsonl")
+                && !path.ends_with("to-copy.jsonl")
         })
         .collect();
     files.sort();
@@ -178,7 +179,13 @@ pub struct World {
 }
 
 impl World {
-    pub async fn new(seed: u64) -> Self {
+    /// A new one, with `logs` applied to each app's log folder. `writers`:
+    /// how many there are for the record, one for both apps or two.
+    pub async fn new(
+        seed: u64,
+        writers: usize,
+        mut logs: impl FnMut(LogFolder) -> LogFolder,
+    ) -> Self {
         let mut rng = StdRng::seed_from_u64(seed);
         let temp = TempDir::new().unwrap();
         let root = temp.path().join("logs");
@@ -202,12 +209,18 @@ impl World {
         }
         // One folder by two names: each has a writer of its own, which only
         // the lock on the file keeps from the other's, as in two processes.
-        let apps = [root.clone(), root.join("..").join("logs")]
+        let other = match writers {
+            1 => root.clone(),
+            _ => root.join("..").join("logs"),
+        };
+        let apps = [root.clone(), other]
             .into_iter()
             .map(|root| App {
                 manager: support::manager(),
-                logs: LogFolder::new(root)
-                    .with_name_template(LogNameTemplate::parse(template).unwrap()),
+                logs: logs(
+                    LogFolder::new(root)
+                        .with_name_template(LogNameTemplate::parse(template).unwrap()),
+                ),
             })
             .collect();
         Self {
@@ -227,6 +240,11 @@ impl World {
 
     pub fn path(&self) -> &Path {
         self.temp.path()
+    }
+
+    /// The log folder, as each copy of the app has it.
+    pub fn logs(&self) -> impl Iterator<Item = &LogFolder> {
+        self.apps.iter().map(|app| &app.logs)
     }
 
     pub fn rng(&mut self) -> &mut StdRng {
@@ -561,18 +579,18 @@ pub struct Tampered {
     /// Only the check failing will do.
     must_fail: bool,
     case_counts: bool,
+    /// Another log holds the same as the one it was done to.
+    twin: bool,
 }
 
 impl Tampered {
     /// Whether `check` found it, or names each file it was done to among
     /// those it cannot vouch for or the record tells something of.
     pub fn is_told(&self, check: &LogCheck) -> bool {
-        if !check.passed {
-            return true;
-        }
-        if self.must_fail {
-            return false;
-        }
+        !check.passed || (!self.must_fail && self.is_named(check))
+    }
+
+    fn is_named(&self, check: &LogCheck) -> bool {
         let mut told = BTreeSet::new();
         told.extend(&check.unfinished);
         told.extend(&check.earlier);
@@ -586,6 +604,29 @@ impl Tampered {
         let same = |a: &str, b: &str| a == b || (!self.case_counts && a.eq_ignore_ascii_case(b));
         let is_told = |name: &String| told.iter().any(|told| same(told, name));
         self.files.iter().all(|names| names.iter().any(is_told))
+    }
+
+    /// [`Tampered::is_told`] for a copy, which `before` had checked.
+    pub fn is_told_in_copy(&self, check: &LogCheck, before: &LogCheck) -> bool {
+        self.is_told(check)
+            // One the app deleted is listed as such once its copy is gone.
+            || check.deleted.len() > before.deleted.len()
+            // One file is the copy of all that hold the same.
+            || (self.twin && !self.forged.is_empty() && self.is_named(check))
+            || self.only_numbers(check)
+    }
+
+    /// Whether all it did was to change the number that a copy of a log got
+    /// because its name was taken: `x.log` and `x.log (2)`. One that is not
+    /// the app's is named.
+    fn only_numbers(&self, check: &LogCheck) -> bool {
+        let names = self.files.iter().flatten();
+        let logs: BTreeSet<_> = names.map(|file| file.split(" (").next()).collect();
+        let is_named = || {
+            let new = self.what.split_once("renamed to ").map(|(_, new)| new);
+            new.is_some_and(|new| check.numbered.iter().any(|name| name == new))
+        };
+        logs.len() == 1 && (self.what.contains("swapped with") || is_named())
     }
 }
 
@@ -658,6 +699,10 @@ pub fn tamper(rng: &mut StdRng, root: &Path, kept: &str, before: &LogCheck) -> O
         forged: Vec::new(),
         must_fail: false,
         case_counts: case_counts(root),
+        twin: {
+            let mut others = files.iter().filter(|other| **other != file);
+            others.any(|other| fs::read(root.join(other)).unwrap() == bytes)
+        },
     };
     match rng.random_range(0..7) {
         0 => {

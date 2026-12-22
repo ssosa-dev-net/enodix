@@ -4,6 +4,7 @@
   // suggest a folder; logs go there only after this user's yes.
   import { approvalChanges, approvalsChanged } from "./approvals.svelte";
   import { inventory } from "./inventory.svelte";
+  import LogCopies from "./LogCopies.svelte";
   import {
     approveLogFolder,
     checkLogs,
@@ -248,10 +249,26 @@
               {@render more(checked.unfinished.length)}
             </div>
           {/if}
+          {#if checked.notCopied.length > 0}
+            <div class="hint" data-log-check-not-copied>
+              <p>
+                Not copied, as they were never finished: {logs(
+                  checked.notCopied.length,
+                )}.
+              </p>
+              <ul>
+                {#each checked.notCopied.slice(0, SHOWN) as name (name)}
+                  <li><code>{visible(name)}</code></li>
+                {/each}
+              </ul>
+              {@render more(checked.notCopied.length)}
+            </div>
+          {/if}
           {#if checked.earlier.length > 0}
             <p class="hint" data-log-check-earlier>
-              Not checked: {logs(checked.earlier.length)} from before the record began,
-              which it only names.
+              {checked.copy ? "Not copied" : "Not checked"}: {logs(
+                checked.earlier.length,
+              )} from before the record began, which it only names.
             </p>
           {/if}
           {#if checked.deleted.length > 0}
@@ -309,6 +326,7 @@
       {/if}
     {/if}
   {/if}
+  <LogCopies {settings} {reload} />
   {#if failed}
     <p class="problem" role="alert" data-log-settings-error>{failed}</p>
   {/if}

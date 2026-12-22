@@ -43,6 +43,7 @@ mod system_ssh;
 pub(crate) use proxy_command::{device_name, is_network_path};
 #[cfg(windows)]
 pub(crate) use system_ssh::exclusive_address_use;
+pub(crate) use tls::system_client_config as system_tls_config;
 mod tcp;
 mod telnet;
 mod tls;
