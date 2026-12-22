@@ -619,9 +619,11 @@ fn the_guard_reads_a_mapped_line_as_the_device_runs_it() {
         ("F8", send("\\ereload\\r")),
         ("F9", send("show ver^Wreload\\r")),
         ("F10", send("rel?oad\\r")),
+        // Between two keys that run the line (#470).
+        ("F11", send("x^Oreload^Oy\\r")),
     ]);
     let gate = PasteGate::new();
-    for chord in ["F5", "F6", "F7", "F8", "F9", "F10"] {
+    for chord in ["F5", "F6", "F7", "F8", "F9", "F10", "F11"] {
         let planned = gate.plan_mapped(
             SessionId(1),
             &mapped(&preferences, chord),

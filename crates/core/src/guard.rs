@@ -61,6 +61,16 @@
 //! word before it is whole: `clear ip bgp * soft`, a tab and `in` ask
 //! nothing.
 //!
+//! Where the word is the start of one command only, a tab completes it:
+//! `rebo`, a tab and Enter run `reboot` in a Linux shell (#470). So a word
+//! of a command that is guarded in full only (`reboot`, `poweroff`, `halt`,
+//! `systemctl reboot`, a workspace's own) also counts from its first three
+//! letters when a tab ends the command, and with its last one or two
+//! letters left out when more follows the tab ([`Word::completed_from`]).
+//!
+//! A line with control characters in it is read the ways a device may take
+//! them ([`control_readings`], #375, #470).
+//!
 //! Some lines that begin as one of the app's guarded commands are left
 //! alone: `reload cancel` (it stops a scheduled reload), a `clear` with the
 //! word `soft` in it, not as a VRF's name (a soft BGP reset keeps the
@@ -107,7 +117,11 @@
 //! a name: `/sbin/re?oot` runs `/sbin/reboot`, and so do `/sbin/reb*` and
 //! `/sbin/re[b]oot` (#462). A line in which one tab separates words and
 //! another does nothing inside a word (`configure`, a tab, `re`, a tab,
-//! `place`): all of its tabs are read as blanks, or none.
+//! `place`): all of its tabs are read as blanks, or none. A tab that
+//! completes a word written shorter than that (`pow`, a tab, `-f`), or one
+//! of the words that run another (`sud`, a tab, `reboot`).
+
+use std::collections::HashSet;
 
 use serde::Serialize;
 
@@ -234,6 +248,56 @@ impl Word {
     fn takes(&self, given: &str) -> bool {
         self.full.is_empty() || (given.len() >= self.least.len() && self.full.starts_with(given))
     }
+
+    /// Whether a tab after `given` (lower case) may complete it to this
+    /// word (#470), for a word that is guarded in full only: one with short
+    /// forms is taken by a parser that needs no tab. From
+    /// [`COMPLETED_FROM`] letters on where the tab ends the command
+    /// (`rebo`, a tab, Enter); where more follows it, only when the last
+    /// two letters at most are left out, so that the cells of a table
+    /// (`power`, a tab, `ok`) ask nothing.
+    fn completed_from(&self, given: &str, tab: impl FnOnce() -> Tab) -> bool {
+        let short = self.full.len().saturating_sub(given.len());
+        self.least == self.full
+            && short > 0
+            && given.len() >= COMPLETED_FROM
+            && self.full.starts_with(given)
+            && match tab() {
+                Tab::Last => true,
+                Tab::Inside => given.len() > COMPLETED_FROM && short <= 2,
+                Tab::None => false,
+            }
+    }
+}
+
+/// How many letters a word has at least when a tab completes it to a
+/// guarded one ([`Word::completed_from`]).
+const COMPLETED_FROM: usize = 3;
+
+/// Whether a tab comes right after a word.
+enum Tab {
+    None,
+    /// Something follows it in the command.
+    Inside,
+    /// Nothing but blanks follows it.
+    Last,
+}
+
+impl Tab {
+    /// The tab after `word`, a slice of `part`.
+    fn after(word: &str, part: &str) -> Self {
+        let end = word.as_ptr() as usize + word.len() - part.as_ptr() as usize;
+        match part.get(end..) {
+            Some(after) if after.starts_with('\t') => {
+                if after.trim_start().is_empty() {
+                    Self::Last
+                } else {
+                    Self::Inside
+                }
+            }
+            _ => Self::None,
+        }
+    }
 }
 
 /// A command the guard asks about.
@@ -281,14 +345,13 @@ impl GuardedCommand {
         })
     }
 
-    /// Whether `words` (lower case) begin with this command.
-    fn matches(&self, words: &[&str]) -> bool {
+    /// Whether `words` (lower case, slices of `part`) begin with this
+    /// command, or a tab in `part` may complete them to it.
+    fn matches(&self, words: &[&str], part: &str) -> bool {
         words.len() >= self.words.len()
-            && self
-                .words
-                .iter()
-                .zip(words)
-                .all(|(word, given)| word.takes(given))
+            && self.words.iter().zip(words).all(|(word, given)| {
+                word.takes(given) || word.completed_from(given, || Tab::after(given, part))
+            })
     }
 }
 
@@ -455,11 +518,25 @@ impl CommandGuard {
     pub fn matching(&self, line: &str) -> Option<&GuardedCommand> {
         let line = line.to_lowercase();
         parts(&line).into_iter().find_map(|(part, piped)| {
+            // Most parts end here, before anything is allocated for them.
+            let first = bare(part.split_whitespace().next()?);
+            if !runs_another(first)
+                && !self
+                    .commands
+                    .iter()
+                    .any(|command| command.words[0].full.starts_with(first))
+            {
+                return None;
+            }
             let words = command_words(part)?;
+            let mut matching = self
+                .commands
+                .iter()
+                .filter(|command| command.matches(&words, part))
+                .peekable();
+            matching.peek()?;
             let left_alone = left_alone(&words, piped);
-            self.commands.iter().find(|command| {
-                (command.source == GuardSource::Workspace || !left_alone) && command.matches(&words)
-            })
+            matching.find(|command| command.source == GuardSource::Workspace || !left_alone)
         })
     }
 
@@ -467,12 +544,21 @@ impl CommandGuard {
     /// shortest form, whatever their order and however often each is used:
     /// what a line could run once its cursor moved, when nobody can say
     /// where the letters went. A command of more than one word needs a
-    /// blank too.
+    /// blank too. With a tab in it, a word guarded in full needs only the
+    /// letters from which a tab may complete it ([`Word::completed_from`]).
     pub(crate) fn spelled_with(&self, typed: &str) -> Option<&GuardedCommand> {
-        let letters: std::collections::HashSet<char> = typed.to_lowercase().chars().collect();
+        let letters: HashSet<char> = typed.to_lowercase().chars().collect();
         let blank = letters.iter().any(|letter| letter.is_whitespace());
+        let tab = letters.contains(&'\t');
         self.commands.iter().find(|command| {
-            let mut least = command.words.iter().flat_map(|word| word.least.chars());
+            let mut least = command.words.iter().flat_map(|word| {
+                let completed = tab && word.least == word.full;
+                word.least.chars().take(if completed {
+                    COMPLETED_FROM
+                } else {
+                    usize::MAX
+                })
+            });
             (blank || command.words.len() == 1) && least.all(|letter| letters.contains(&letter))
         })
     }
@@ -512,9 +598,9 @@ impl CommandGuard {
     /// The first of the [`readings`] of `line` that runs a guarded command,
     /// and the command.
     fn first_match(&self, line: &str) -> Option<(String, &GuardedCommand)> {
-        readings(line)
-            .into_iter()
-            .find_map(|read| Some((read.clone(), self.matching(&read)?)))
+        readings(line, &mut |read| {
+            Some((read.to_string(), self.matching(read)?))
+        })
     }
 
     /// [`Self::first_match`] of `line` without its tabs (#462), if it has
@@ -585,35 +671,31 @@ fn ends_left_alone(line: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The ways a device may read `line`, its tabs as blanks (without them:
-/// [`CommandGuard::first_match_without_tabs`]): [`control_readings`], and,
-/// when it has a `?` in it, the same with every `?` removed (#446), since
-/// IOS shows help at a `?` and keeps it out of the line. It is removed both from the
-/// line before it is read and from what is read, as devices may differ in
-/// whether a control character acts on the `?`: `reloadx?` and a
-/// backspace runs `reload` where the `?` never was in the line. These come
-/// first, so that a hit names the line as run. Last, what is left once a
-/// pager took its key ([`past_pager`]).
+/// What `read` makes of the first of the ways a device may read `line` for
+/// which it gives something. Its tabs are blanks here (without them:
+/// [`CommandGuard::first_match_without_tabs`]). The ways are the
+/// [`control_readings`], and, when the line has a `?` in it, the same with
+/// every `?` removed (#446), since IOS shows help at a `?` and keeps it out
+/// of the line. It is removed both from what is read and from the line
+/// before it is read, as devices may differ in whether a control character
+/// acts on the `?`: `reloadx?` and a backspace runs `reload` where the `?`
+/// never was in the line. These come first, so that a hit names the line as
+/// run. Last, what is left once a pager took its key ([`past_pager`]).
 ///
 /// A reading that is left alone (`reload cancel`) does not take back a hit
 /// of another: `reload ?cancel` asks, as a pager may take its `c`.
-fn readings(line: &str) -> Vec<String> {
-    let as_written = control_readings(line);
+///
+/// Each reading is made, looked at and dropped before the next, so a long
+/// line is never held more than a few times over.
+fn readings<T>(line: &str, read: &mut dyn FnMut(&str) -> Option<T>) -> Option<T> {
     if !line.contains('?') {
-        return as_written;
+        return control_readings(line, read);
     }
     let without = |line: &str| line.replace('?', "");
-    let mut readings: Vec<String> = as_written.iter().map(|read| without(read)).collect();
-    readings.extend(control_readings(&without(line)));
-    let paged: Vec<String> = as_written
-        .iter()
-        .map(|read| without(past_pager(read)))
-        .collect();
-    readings.extend(as_written);
-    readings.extend(paged);
-    let mut seen = std::collections::HashSet::new();
-    readings.retain(|reading| seen.insert(reading.clone()));
-    readings
+    control_readings(line, &mut |reading| read(&without(reading)))
+        .or_else(|| control_readings(&without(line), read))
+        .or_else(|| control_readings(line, read))
+        .or_else(|| control_readings(line, &mut |reading| read(&without(past_pager(reading)))))
 }
 
 /// What is left of `line` after each `?` that begins it, with the keys the
@@ -629,74 +711,113 @@ fn past_pager(line: &str) -> &str {
     rest
 }
 
-/// The ways a device may take the control characters in `line` (#375). A
-/// line with none is read as it is. One with some is read every way a
-/// command line could take them, so that the guard sees what runs
-/// whichever way the device edits the line:
+/// How many bytes [`control_readings`] reads in all of what follows the
+/// control characters of a line, before it reads only the first
+/// [`AFTER_CONTROL`] after each: a line of ordinary length is read whole
+/// after each, a file pasted by mistake (#470) in a fixed number of passes.
+const AFTER_CONTROLS: usize = 256 * 1024;
+
+/// How many bytes are always read after a control character: a command,
+/// with words such as `sudo` and their options before it.
+const AFTER_CONTROL: usize = 256;
+
+/// The control characters that run the line as Enter does: `^O` in
+/// readline, `^Z` in IOS configuration mode.
+const RUNS_LINE: [char; 2] = ['\u{f}', '\u{1a}'];
+
+/// What `read` makes of the first of the ways a device may take the
+/// control characters in `line` (#375) for which it gives something. A line
+/// with none is read as it is. One with some is read every way a command
+/// line could take them, so that the guard sees what runs whichever way the
+/// device edits the line:
 ///
 /// - as it is (vertical tab and form feed separate words, as blanks do);
 /// - each control character as a blank;
-/// - edited: `^U` and `^C` drop what came before them (kill the line,
-///   abandon it), `^H` and DEL rub out a character, `^W` a word, Escape
-///   goes with the character after it (a meta key), any other control
-///   character is dropped;
+/// - [`edited`];
 /// - each control character dropped and nothing else (a device that takes
 ///   them as nothing);
+/// - each line that `^O` and `^Z` run, [`edited`] (#470: `x`, `^O`,
+///   `reload`, `^O`, `y`);
 /// - what follows each control character, the rest dropped (a device on
-///   which it ends or clears the line, Escape included).
+///   which it ends or clears the line, Escape included), in a very long
+///   line only its beginning ([`AFTER_CONTROLS`]);
+/// - each piece between two control characters.
 ///
 /// What cannot be read (keys that move the cursor, then text typed in
 /// the middle) is not caught here: the guard's limits say so.
-fn control_readings(line: &str) -> Vec<String> {
-    let control = |c: char| crate::paste::is_control(c);
-    if !line.chars().any(control) {
-        return vec![line.to_string()];
+fn control_readings<T>(line: &str, read: &mut dyn FnMut(&str) -> Option<T>) -> Option<T> {
+    let control = crate::paste::is_control;
+    if !line.contains(control) {
+        return read(line);
     }
+    let dropped = line.replace(control, "");
+    let whole = read(line)
+        .or_else(|| read(&line.replace(control, " ")))
+        .or_else(|| edited(line, &[]).iter().find_map(|line| read(line)))
+        .or_else(|| read(&dropped))
+        .or_else(|| {
+            let ran = line.contains(RUNS_LINE).then(|| edited(line, &RUNS_LINE))?;
+            ran.iter().find_map(|line| read(line))
+        });
+    if whole.is_some() {
+        return whole;
+    }
+    // Text that comes again and again in a line is read once.
+    let mut seen = HashSet::new();
+    let mut at = 0;
+    let mut budget = AFTER_CONTROLS;
+    for piece in line.split_inclusive(control) {
+        let Some(last) = piece.chars().next_back().filter(|&c| control(c)) else {
+            break;
+        };
+        at += piece.len() - last.len_utf8();
+        let mut end = dropped.len().min(at + budget.max(AFTER_CONTROL));
+        while !dropped.is_char_boundary(end) {
+            end -= 1;
+        }
+        let rest = &dropped[at..end];
+        budget = budget.saturating_sub(rest.len());
+        if seen.insert(rest) {
+            if let Some(found) = read(rest) {
+                return Some(found);
+            }
+        }
+    }
+    line.split(control)
+        .filter(|&piece| seen.insert(piece))
+        .find_map(read)
+}
+
+/// `line` as a line editor leaves it: `^U` and `^C` drop what came before
+/// them (kill the line, abandon it), `^H` and DEL rub out a character, `^W`
+/// a word, Escape goes with the character after it (a meta key), any other
+/// control character is dropped. One of `ends` ends the line and begins
+/// another; without them there is one.
+fn edited(line: &str, ends: &[char]) -> Vec<String> {
+    let mut lines = Vec::new();
     let mut edited = String::new();
     let mut characters = line.chars();
     while let Some(c) = characters.next() {
         match c {
+            c if ends.contains(&c) => lines.push(std::mem::take(&mut edited)),
             '\u{15}' | '\u{3}' => edited.clear(),
             '\u{8}' | '\u{7f}' => {
                 edited.pop();
             }
             '\u{17}' => {
-                while edited.ends_with([' ', '\t']) {
-                    edited.pop();
-                }
-                while edited
-                    .chars()
-                    .last()
-                    .is_some_and(|c| !matches!(c, ' ' | '\t'))
-                {
-                    edited.pop();
-                }
+                let blank = [' ', '\t'];
+                edited.truncate(edited.trim_end_matches(blank).len());
+                edited.truncate(edited.rfind(blank).map_or(0, |at| at + 1));
             }
             '\u{1b}' => {
                 characters.next();
             }
-            c if control(c) => {}
+            c if crate::paste::is_control(c) => {}
             c => edited.push(c),
         }
     }
-    let mut readings = vec![
-        line.to_string(),
-        line.chars()
-            .map(|c| if control(c) { ' ' } else { c })
-            .collect(),
-        edited,
-        line.chars().filter(|&c| !control(c)).collect(),
-    ];
-    for (at, c) in line.char_indices() {
-        if control(c) {
-            let rest: String = line[at + c.len_utf8()..]
-                .chars()
-                .filter(|&c| !control(c))
-                .collect();
-            readings.push(rest);
-        }
-    }
-    readings
+    lines.push(edited);
+    lines
 }
 
 /// The parts of `line` cut at `;`, `&` and `|`, each with whether a single
@@ -742,36 +863,48 @@ fn takes(word: &str, given: &str) -> bool {
         .is_some_and(|more| rest.trim_end_matches(']').starts_with(more))
 }
 
+/// `word` without a leading `\` and its path.
+fn bare(word: &str) -> &str {
+    let word = word.trim_start_matches('\\');
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// Whether `word`, [`bare`], runs the command after it.
+fn runs_another(word: &str) -> bool {
+    RUNS_ANOTHER.iter().any(|wrapper| takes(wrapper, word))
+}
+
 /// The words of the command `part` (lower case) runs: see the module for
 /// what is dropped. `None` when it has none.
 fn command_words(part: &str) -> Option<Vec<&str>> {
     let mut words: Vec<&str> = part.split_whitespace().collect();
+    // Where the command begins: nothing is taken out of `words` until the
+    // end, as a line can hold any number of words that run another.
+    let mut start = 0;
     loop {
-        let first = words.first()?.trim_start_matches('\\');
-        let first = first.rsplit('/').next().unwrap_or(first);
+        let first = bare(words.get(start)?);
         if first.is_empty() {
             // `/` alone: no command to find.
-            return Some(words);
-        }
-        words[0] = first;
-        let runs_another = RUNS_ANOTHER.iter().any(|word| takes(word, first));
-        if !runs_another || words.len() == 1 {
             break;
         }
-        words.remove(0);
+        words[start] = first;
+        if !runs_another(first) || start + 1 == words.len() {
+            break;
+        }
+        start += 1;
         // The wrapper's own options and settings, never its last word.
-        while words.len() > 1 {
-            let next = words[0];
+        while start + 1 < words.len() {
+            let next = words[start];
             if first == "sudo" && SUDO_VALUES.contains(&next) {
-                let value = 2.min(words.len() - 1);
-                words.drain(..value);
+                start = (start + 2).min(words.len() - 1);
             } else if next.starts_with('-') || (first == "env" && next.contains('=')) {
-                words.remove(0);
+                start += 1;
             } else {
                 break;
             }
         }
     }
+    words.drain(..start);
     if words[0] == "systemctl" {
         let mut first = true;
         words.retain(|word| std::mem::take(&mut first) || !word.starts_with('-'));
@@ -793,8 +926,14 @@ fn left_alone(words: &[&str], piped: bool) -> bool {
     (piped && takes("form[at]", first))
         || (takes("c[lear]", first) && soft_reset())
         || NOT_GUARDED.iter().any(|command| {
-            GuardedCommand::parse(command, GuardSource::Everywhere)
-                .is_ok_and(|command| command.matches(words))
+            GuardedCommand::parse(command, GuardSource::Everywhere).is_ok_and(|command| {
+                command.words.len() <= words.len()
+                    && command
+                        .words
+                        .iter()
+                        .zip(words)
+                        .all(|(word, given)| word.takes(given))
+            })
         })
 }
 

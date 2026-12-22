@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use enodix_core::approvals::Approvals;
 use enodix_core::guard::{asks, CommandGuard, GuardSource, GuardedCommand, EVERYWHERE};
-use enodix_core::paste::{PasteGate, PasteRefused, PasteRules, PasteSafety, SessionNow};
+use enodix_core::paste::{
+    plan_guarded_paste, PasteGate, PasteRefused, PasteRules, PasteSafety, SessionNow,
+};
 use enodix_core::platform::{built_in_platforms, PlatformInUse, BUILT_IN_PLATFORMS};
 use enodix_core::session::SessionId;
 use enodix_core::steps::{Permission, StartError, Step, StepRuns, Steps};
@@ -1660,4 +1662,163 @@ fn many_tabs_in_a_line_do_not_hold_the_window() {
     assert_eq!(guard.check(many_lines.lines()).len(), 200);
     let took = started.elapsed();
     assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+}
+
+// --- #470: a line full of control characters, a command between two of
+// them, and a tab that completes a word ---
+
+// `^O` runs the line in readline and `^Z` in IOS configuration mode, so
+// what stands between two of them is a command of its own.
+#[test]
+fn a_command_between_two_control_characters_is_guarded() {
+    let guard = CommandGuard::everywhere();
+    for (line, run) in [
+        ("x\x0freload\x0fy", "reload"),
+        ("x\x0freload in 5\x0fy", "reload in 5"),
+        ("x\x0fhalt\x0fy\x0fz", "halt"),
+        ("x\x0f\x0fwrite erase\x1ay", "write erase"),
+        // A key that does nothing or rubs out, in the line that runs.
+        ("x\x0fre\x00load\x0fy", "reload"),
+        ("x\x0frelx\x08oad\x0fy", "reload"),
+        // The first line runs too, whatever is left alone after it.
+        ("reload\x0fcancel", "reload"),
+        // With IOS's help and a tab that does nothing.
+        ("x\x0frel?oad\x0fy", "reload"),
+        ("x\x0f?qreload\x0fy", "reload"),
+        ("x\x0fre\tload\x0fy", "reload"),
+    ] {
+        let Some((_, named)) = asked_about(&guard, line) else {
+            panic!("{line:?} passed");
+        };
+        assert_eq!(named, run, "{line:?}");
+    }
+    for line in ["x\x0fshow reload\x0fy", "x\x0fshow ver\x0fy", "\x01\x01b"] {
+        assert_eq!(asked_about(&guard, line), None, "{line:?}");
+    }
+
+    // Named in a paste (a key the user mapped: `user_keymap.rs`).
+    let rules = PasteRules {
+        guard_outside_production: true,
+        ..PasteRules::OFF
+    };
+    let plan = plan_guarded_paste("x\x0freload\x0fy", &LAB, rules, &guard);
+    assert!(plan.confirm);
+    assert_eq!(plan.guarded.len(), 1, "{:?}", plan.guarded);
+    assert_eq!(plan.guarded[0].line, "reload");
+}
+
+// A binary file pasted by mistake: a megabyte on one line, much of it
+// control characters. The window waits for the plan.
+#[test]
+fn a_line_full_of_control_characters_does_not_hold_the_window() {
+    const MEGABYTE: usize = 1_000_000;
+    let guard = CommandGuard::everywhere();
+    let full_of = |piece: &str| piece.repeat(MEGABYTE / piece.len());
+    // Bytes in no order, as a program file has them.
+    let mut state = 1_u32;
+    let noise: String = std::iter::repeat_with(|| {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        char::from((state >> 16) as u8 & 0x7f)
+    })
+    .filter(|c| !matches!(c, '\r' | '\n'))
+    .take(MEGABYTE)
+    .collect();
+    let mut numbered = String::new();
+    while numbered.len() < MEGABYTE {
+        numbered.push_str(&format!("do {}\x01", numbered.len()));
+    }
+    for (name, line) in [
+        ("a letter and ^A", full_of("a\x01")),
+        ("^A alone", full_of("\x01")),
+        ("^A and a tab", full_of("a\x01\t")),
+        ("^A and a question mark", full_of("?\x01")),
+        ("all three", full_of("r?\x01\t")),
+        ("^O", full_of("a\x0f")),
+        ("words that run another command", full_of("do \x01")),
+        ("the same, each another", numbered),
+        ("commands cut short", full_of("re \x01")),
+        ("blanks and ^W", full_of("a \x17")),
+        ("noise", noise),
+        // With no control character in it.
+        ("words alone", full_of("do ")),
+        ("parts", full_of("a;")),
+    ] {
+        let started = std::time::Instant::now();
+        let hit = asked_about(&guard, &line);
+        let took = started.elapsed();
+        eprintln!("{name}: {took:?}");
+        // Noise this long has a word such as `er` in it somewhere.
+        assert!(hit.is_none() || name == "noise", "{name}: {hit:?}");
+        // Without optimisation and beside other tests; the figure of a
+        // release build is in the pull request.
+        assert!(
+            took < std::time::Duration::from_secs(20),
+            "{name}: {took:?}"
+        );
+        // What runs at its end is still seen.
+        let last = format!("{line}\x15reload");
+        assert!(asked_about(&guard, &last).is_some(), "{name}");
+    }
+}
+
+// In a Linux shell a tab completes the word when it is the start of one
+// command only: `rebo`, a tab and Enter run `reboot`.
+#[test]
+fn a_tab_that_completes_a_guarded_command_is_guarded() {
+    let guard = CommandGuard::everywhere();
+    for (line, command) in [
+        ("rebo\t", "reboot"),
+        ("reb\t", "reboot"),
+        ("reb\t\t ", "reboot"),
+        ("powero\t", "poweroff"),
+        ("hal\t", "halt"),
+        ("sudo rebo\t", "reboot"),
+        ("/sbin/rebo\t", "reboot"),
+        ("sync; rebo\t", "reboot"),
+        ("rebo\t; exit", "reboot"),
+        ("rebo\t-f", "reboot"),
+        ("systemctl rebo\t", "systemctl reboot"),
+        ("systemc\treboot", "systemctl reboot"),
+        ("systemc\trebo\t", "systemctl reboot"),
+        ("systemctl isolate reb\t", "systemctl isolate reboot.target"),
+        ("shutdow\tnow", "shutdown <when>"),
+        ("show ver\x15rebo\t", "reboot"),
+        ("x\x0frebo\t\x0fy", "reboot"),
+    ] {
+        assert_eq!(
+            asked_about(&guard, line)
+                .map(|(command, _)| command)
+                .as_deref(),
+            Some(command),
+            "{line:?}"
+        );
+    }
+    for line in [
+        // No tab, so it completes nothing; too short; not the command.
+        "rebo",
+        "re\t",
+        "rebo now\t",
+        "echo rebo\t",
+        "reboo-notes\t",
+        // Rows of a table.
+        "power\tok",
+        "power\t-5",
+        "system\treboot",
+        "hal\t9000",
+        "tel\t0",
+        "ini\t6",
+    ] {
+        assert_eq!(asked_about(&guard, line), None, "{line:?}");
+    }
+    let rules = PasteRules {
+        guard_outside_production: true,
+        ..PasteRules::OFF
+    };
+    let gate = PasteGate::new();
+    assert!(
+        gate.plan(R1, "rebo\t\n", now(LAB, guard.clone()), rules)
+            .plan
+            .confirm
+    );
+    assert!(!gate.plan(R1, "rebo\t", now(LAB, guard), rules).plan.confirm);
 }
