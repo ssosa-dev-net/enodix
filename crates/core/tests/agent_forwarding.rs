@@ -17,6 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use enodix_core::approvals::KeptApprovals;
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::Profiles;
 use enodix_core::job::{
@@ -627,10 +628,7 @@ async fn an_approval_kept_before_folders_asks_once_again_and_stays_in_the_file()
         serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     let always = kept["always"].as_array().unwrap();
     assert_eq!(always.len(), 2, "{kept}");
-    for field in ["workspace", "host", "address", "port"] {
-        assert_eq!(always[0][field], old_key[field], "{kept}");
-    }
-    assert_eq!(always[0]["folder"], "", "{kept}");
+    assert_eq!(always[0], old_key, "{kept}");
     assert_ne!(always[1]["folder"], "", "{kept}");
 
     // And from now on it does not ask.
@@ -732,4 +730,37 @@ async fn the_backup_on_login_channel_does_not_ask_for_the_agent() {
     // One login, two channels: only the terminal's shell asked.
     assert_eq!(device.logins(), 1);
     assert_eq!(device.agent_requests(), 1);
+}
+
+/// Taken back (#211): the session that forwards the agent keeps it until
+/// it ends, and the tab it was said "always" in asks at its next
+/// connection, as any other does.
+#[tokio::test]
+async fn an_always_taken_back_ends_with_the_session_and_the_tab_asks_again() {
+    let server = TestSshServer::start().await;
+    let agent = TestAgent::start(&[server.client_key().clone()]).await;
+    let lab = asking_lab(&server);
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab, "r1.yaml", &agent);
+    agent_question(&mut events).await;
+    manager
+        .decide_agent_forwarding(id, AgentForwardingDecision::AlwaysForward)
+        .unwrap();
+    logged_in(&mut events).await;
+
+    // Kept: the tab's next connection does not ask.
+    closed(&manager, id, &mut events).await;
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    logged_in(&mut events).await;
+
+    let taken = KeptApprovals::in_data_folder(data.path()).take_back_all();
+    assert_eq!(taken.taken, 1);
+    assert!(manager.agent_forwarded(id).unwrap());
+    device_reaches(&manager, id, &mut events, Some(1)).await;
+
+    closed(&manager, id, &mut events).await;
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    agent_question(&mut events).await;
 }

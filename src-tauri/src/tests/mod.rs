@@ -14,6 +14,7 @@ mod support;
 
 mod agent;
 mod app;
+mod approvals;
 mod files;
 mod forwards;
 mod ftp;

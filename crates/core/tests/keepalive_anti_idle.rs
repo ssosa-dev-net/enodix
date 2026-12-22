@@ -10,7 +10,7 @@ mod support;
 use std::fs;
 use std::time::{Duration, Instant};
 
-use enodix_core::approvals::Approvals;
+use enodix_core::approvals::{Approvals, KeptApprovals};
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
 };
@@ -19,9 +19,10 @@ use enodix_core::job::{self, HostState, JobEvent, JobOptions, JobStep, JobTarget
 use enodix_core::layout::{WindowId, Windows};
 use enodix_core::paste::PasteSafety;
 use enodix_core::session::{
-    AntiIdle, AntiIdleText, CloseReason, HostKeyDecision, HostKeyQuestion, Keepalive, OpenOptions,
-    SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshTarget,
-    TelnetTarget, TerminalSize, ANTI_IDLE_TEXT_ALGORITHM, DEFAULT_KEEPALIVE_MAX,
+    AgentApprovals, AntiIdle, AntiIdleText, CloseReason, HostKeyDecision, HostKeyQuestion,
+    Keepalive, OpenOptions, RemoteForwardApprovals, SessionEvent, SessionEvents, SessionId,
+    SessionManager, SessionState, SessionTarget, SshTarget, TelnetTarget, TerminalSize,
+    ANTI_IDLE_TEXT_ALGORITHM, DEFAULT_KEEPALIVE_MAX,
 };
 use enodix_core::steps::{Permission, RunEnd, RunEvent, Step, StepRuns, Steps};
 use enodix_core::template::Variables;
@@ -684,17 +685,17 @@ async fn an_approved_text_is_typed_without_asking_again_and_a_changed_one_asks()
         ..server.target()
     };
 
-    let (id, mut events) = manager.open(SessionTarget::Ssh(target("Z")), SIZE);
-    let question = anti_idle_question(&mut events).await;
+    let (id, mut first) = manager.open(SessionTarget::Ssh(target("Z")), SIZE);
+    let question = anti_idle_question(&mut first).await;
     answer(
         &manager,
         id,
-        &mut events,
+        &mut first,
         &question,
         HostKeyDecision::TrustAndRemember,
     )
     .await;
-    let output = output_for(&mut events, Duration::from_millis(1000)).await;
+    let output = output_for(&mut first, Duration::from_millis(1000)).await;
     assert!(count(&output, b'Z') >= 2, "{output:?}");
     assert!(approvals.anti_idle_text_approved(&AntiIdleText::new("Z").digest()));
 
@@ -707,6 +708,20 @@ async fn an_approved_text_is_typed_without_asking_again_and_a_changed_one_asks()
     let (_changed, mut events) = manager.open(SessionTarget::Ssh(target("ZY")), SIZE);
     let question = anti_idle_question(&mut events).await;
     assert_eq!(question.anti_idle.unwrap().shown, "ZY");
+
+    // Taken back (#211): the tab it was said in asks at its next
+    // connection.
+    let kept = KeptApprovals::new(
+        &approvals,
+        &AgentApprovals::in_memory(),
+        &RemoteForwardApprovals::in_memory(),
+    );
+    assert_eq!(kept.take_back_all().taken, 1);
+    manager.close(id).unwrap();
+    while !matches!(next_state(&mut first).await, SessionState::Closed(_)) {}
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    let question = anti_idle_question(&mut events).await;
+    assert_eq!(question.anti_idle.unwrap().shown, "Z");
 }
 
 #[tokio::test(flavor = "multi_thread")]

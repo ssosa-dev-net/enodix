@@ -140,6 +140,9 @@ it, and the terminals in tabs and split panes.
   its own pre-flight lists, after its own production question. A
   pre-flight that is no longer current (another workspace was opened, or
   many jobs were planned since) refuses to start and offers Plan again.
+  Preferences also holds **Approvals on this computer**: what you allowed
+  for good, each with **Take back**, and **Take all back…**
+  ([Taking an approval back](sessions.md#taking-an-approval-back)).
   In a snippet or backup job, a host reached over telnet is marked
   **telnet (unencrypted)** (or **raw TCP (unencrypted)**) in its
   row; a host on a serial console names its port and whether the job logs

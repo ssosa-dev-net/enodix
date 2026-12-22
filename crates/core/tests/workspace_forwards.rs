@@ -15,6 +15,7 @@ mod support;
 use std::path::Path;
 use std::time::Duration;
 
+use enodix_core::approvals::KeptApprovals;
 use enodix_core::credentials::Profiles;
 use enodix_core::session::{
     ForwardQuestionKind, ForwardStatus, HostSession, HostWay, OpenOptions, PortForward,
@@ -416,4 +417,36 @@ async fn a_forward_given_without_a_workspace_host_opens_without_asking() {
     logged_in(&mut events).await;
     let port = listening_port(&manager, id, "web").await;
     assert_eq!(banner(port).await, "behind the device");
+}
+
+/// Taken back (#211): the open forward goes on until its session ends, and
+/// the tab it was said "always" in asks at its next connection.
+#[tokio::test]
+async fn an_always_taken_back_ends_with_the_session_and_the_tab_asks_again() {
+    let server = TestSshServer::start().await;
+    let service = TcpService::echo("behind the device").await;
+    let lab = lab_with(
+        &server,
+        &format!("  web: L 0:127.0.0.1:{}\n", service.port()),
+    );
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab);
+    first_question(&mut events).await;
+    manager
+        .decide_remote_forward(id, RemoteForwardDecision::AlwaysOpen)
+        .unwrap();
+    logged_in(&mut events).await;
+    let port = listening_port(&manager, id, "web").await;
+
+    let taken = KeptApprovals::in_data_folder(data.path()).take_back_all();
+    assert_eq!(taken.taken, 1);
+    assert_eq!(banner(port).await, "behind the device");
+
+    closed(&manager, id, &mut events).await;
+    let before = server.connections();
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    let question = first_question(&mut events).await;
+    assert_eq!(question.forward, "web");
+    still_asking(&manager, id, (&server, before), &mut events).await;
 }

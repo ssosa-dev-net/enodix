@@ -31,10 +31,15 @@
   import { openView } from "./views";
   import { pickWorkspaceFolder } from "./workspace";
   import { checkNow, describeStatus, updates } from "./updates.svelte";
+  import ApprovalsSection from "./ApprovalsSection.svelte";
   import LogSettings from "./LogSettings.svelte";
   import VaultSection from "./VaultSection.svelte";
   import PythonSection from "./PythonSection.svelte";
   import SecretManagersSection from "./SecretManagersSection.svelte";
+
+  /** Whether the view is on screen, and its pane the one in use. */
+  let { shown = true, active = shown }: { shown?: boolean; active?: boolean } =
+    $props();
 
   const current = $derived(preferences.current);
 
@@ -837,6 +842,8 @@
     <SecretManagersSection />
 
     <PythonSection />
+
+    <ApprovalsSection {shown} {active} />
 
     <dl>
       {#each SHORTCUTS as [what, keys] (what)}

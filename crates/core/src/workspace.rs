@@ -80,6 +80,7 @@ pub use bulk::{
 pub use buttons::{ButtonSnippet, ButtonSource, HostButton, BUTTONS_FILE};
 pub use filters::{Condition, MatchKind, SavedFilter, FILTERS_FILE};
 pub use highlights::HIGHLIGHTS_FILE;
+pub(crate) use identity::read_workspace_id;
 pub use identity::{workspace_id_at, WORKSPACE_FILE};
 pub use jobs::{secret_answer_values, secret_answers, without_secret_answers, SavedJob, JOBS_FILE};
 pub use jumps::JumpChainError;
@@ -767,6 +768,15 @@ fn invalid_name(name: &str, reason: &str) -> String {
     }
 }
 
+/// What [`Workspace::save_platform_over`] did.
+pub(crate) struct PlatformSave {
+    /// The definition as saved: names trimmed, blank values dropped.
+    pub(crate) saved: PlatformDefinition,
+    /// What it took the place of, none for a new one; `None` for an entry
+    /// that could not be read as a definition.
+    pub(crate) replaced: Vec<Option<ListedPlatform>>,
+}
+
 /// Whether deleting a folder may delete the hosts inside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1226,6 +1236,18 @@ impl Workspace {
         previous: Option<&str>,
         definition: &PlatformDefinition,
     ) -> Result<(), EditError> {
+        self.save_platform_over(previous, definition).map(|_| ())
+    }
+
+    /// [`Self::save_platform`], saying what was saved and what it took the
+    /// place of. That is read from the very document the save changes, not
+    /// from what this value had loaded: someone else may have written the
+    /// file since (#212).
+    pub(crate) fn save_platform_over(
+        &mut self,
+        previous: Option<&str>,
+        definition: &PlatformDefinition,
+    ) -> Result<PlatformSave, EditError> {
         let definition = platforms::clean(definition).map_err(EditError::Invalid)?;
         let replaced = match previous {
             Some(previous) => Some(
@@ -1257,10 +1279,24 @@ impl Workspace {
                 )));
             }
         }
-        let previous = replaced.map_or(definition.name.clone(), |old| old.definition.name.clone());
+        let shown = replaced.cloned();
+        let previous = shown
+            .as_ref()
+            .map_or(definition.name.clone(), |old| old.definition.name.clone());
+        let mut replaced = Vec::new();
         self.edit_file(PLATFORMS_FILE.into(), |document| {
+            replaced = platforms::replaced(document, &previous, &definition.name);
             platforms::write(document, &previous, &definition);
             Ok(())
+        })?;
+        if replaced.is_empty() {
+            // Not in the file: built in and unchanged, or gone from it since
+            // it was loaded. Either way the edit started from what was listed.
+            replaced.extend(shown.map(Some));
+        }
+        Ok(PlatformSave {
+            saved: definition,
+            replaced,
         })
     }
 

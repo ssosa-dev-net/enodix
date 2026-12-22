@@ -33,6 +33,7 @@ use tokio::sync::watch;
 
 use super::transfer::{cancelled, Done, Hashes, Link, LinkInner, Outcome, Partial, TransferError};
 use super::ConnectFailure;
+use crate::approvals::PlatformApproval;
 use crate::platform::PlatformDefinition;
 use crate::session::connection::FileConnection;
 
@@ -116,6 +117,10 @@ pub struct ChecksumCommand {
     pub limit: Duration,
     /// How long the device may say nothing.
     pub quiet: Duration,
+    /// The approval it runs under, looked up again before each run: a
+    /// Files tab keeps its check from one upload to the next (#211).
+    /// `None`: nothing to look up.
+    pub approval: Option<PlatformApproval>,
 }
 
 /// What is done to check an upload on the device.
@@ -177,7 +182,16 @@ impl UploadCheck {
                 .filter(|pattern| !pattern.trim().is_empty()),
             limit,
             quiet,
+            approval: None,
         })
+    }
+
+    /// The same check, run only while `approval` is given.
+    pub(crate) fn approved_by(mut self, approval: PlatformApproval) -> Self {
+        if let Self::Command(command) = &mut self {
+            command.approval = Some(approval);
+        }
+        self
     }
 
     /// The same check, unavailable for `reason` (a definition from the
@@ -424,6 +438,12 @@ pub(super) async fn check(
         Ok(line) => line,
         Err(reason) => return not_verified(reason),
     };
+    // Taken back since the tab opened, or since the upload began (#211).
+    if let Some(approval) = &command.approval {
+        if !approval.still_given() {
+            return not_verified(approval.check_refusal());
+        }
+    }
     let output = tokio::select! {
         output = run_over(link, &line, command.limit, command.quiet) => output,
         () = cancelled(cancel) => return not_verified("the transfer was cancelled while it was checked".into()),

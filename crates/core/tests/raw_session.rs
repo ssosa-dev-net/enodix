@@ -9,7 +9,7 @@ mod support;
 use std::fs;
 use std::time::Duration;
 
-use enodix_core::approvals::Approvals;
+use enodix_core::approvals::{Approvals, KeptApprovals};
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, HostLogin, MemoryStore, ProfileAuth, Profiles,
 };
@@ -236,6 +236,10 @@ const OWN_QUESTIONS: &str = "mine:
 enum Definition {
     Approved,
     NotApproved,
+    /// Approved as the tab is made, and taken back before it connects.
+    TakenBack,
+    /// Approved, but the approvals cannot be read.
+    Unreadable,
 }
 
 /// What a telnet session showed and logged, and what its device received.
@@ -316,17 +320,25 @@ async fn own_questions_in(
         enable_secret: None,
     };
     store.put(&workspace.credential_scope(), &profile).unwrap();
-    let approvals = Approvals::in_memory();
-    if approved == Definition::Approved {
+    let data = temp.path().join("data");
+    let approvals = Approvals::in_data_folder(&data);
+    if approved != Definition::NotApproved {
         approvals
             .approve_platform(workspace.platform("mine").unwrap())
             .unwrap();
+    }
+    if approved == Definition::Unreadable {
+        fs::write(data.join("approvals.json"), "{").unwrap();
     }
     let r1 = HostId::new("r1.yaml");
     let session = Profiles::new(&store, &workspace)
         .with_approvals(approvals)
         .host_session(&r1, HostWay::Telnet)
         .unwrap();
+    if approved == Definition::TakenBack {
+        let taken = KeptApprovals::in_data_folder(&data).take_back_all();
+        assert_eq!(taken.taken, 1);
+    }
     let logs = LogFolder::new(temp.path().join("logs"));
     let log = logs.host_log(&workspace, &r1).unwrap();
     let folder = log.folder();
@@ -540,25 +552,47 @@ async fn local_echo_hides_what_is_typed_at_a_question_in_the_hosts_encoding() {
 /// device.
 #[tokio::test]
 async fn an_unapproved_definition_hides_what_is_typed_and_sends_nothing() {
-    let unapproved = (OWN_QUESTIONS, Definition::NotApproved);
     // The usual username question is answered, as for any definition; the
-    // definition's own two are left to the user.
+    // definition's own two are left to the user. The same once its approval
+    // was taken back (#211).
+    for unapproved in [Definition::NotApproved, Definition::TakenBack] {
+        let device = RawDevice::answering(
+            b"Username: ",
+            &[b"\r\nPIN: ", b"\r\nr1> ", b"Token: ", b"\r\nr1# "],
+        )
+        .await;
+        let steps = [
+            ("", "PIN: "),
+            ("4711\r", "r1> "),
+            ("enable\r", "Token: "),
+            ("0815\r", "r1# "),
+        ];
+        let definition = (OWN_QUESTIONS, unapproved);
+        let told = own_questions(&device, definition, Some("stored"), &steps).await;
+        told.kept_out("4711", "password");
+        told.kept_out("0815", "privilege");
+        told.shows_the_command("privilege");
+        assert!(told.received.contains("admin"), "{:?}", told.received);
+        assert!(!told.received.contains("stored"), "{:?}", told.received);
+    }
+
+    // And while it cannot be told whether it is approved.
     let device = RawDevice::answering(
-        b"Username: ",
-        &[b"\r\nPIN: ", b"\r\nr1> ", b"Token: ", b"\r\nr1# "],
+        b"\r\nr1> ",
+        &[b"\r\nPIN: ", b"\r\nr1> \r\nToken: ", b"\r\nr1# "],
     )
     .await;
     let steps = [
-        ("", "PIN: "),
-        ("4711\r", "r1> "),
-        ("enable\r", "Token: "),
+        ("", "r1> "),
+        ("\r", "PIN: "),
+        ("4711\r", "Token: "),
         ("0815\r", "r1# "),
     ];
-    let told = own_questions(&device, unapproved, Some("stored"), &steps).await;
-    told.kept_out("4711", "password");
-    told.kept_out("0815", "privilege");
-    told.shows_the_command("privilege");
-    assert!(told.received.contains("admin"), "{:?}", told.received);
+    let unreadable = (OWN_QUESTIONS, Definition::Unreadable);
+    let told = own_questions(&device, unreadable, Some("stored"), &steps).await;
+    told.kept_out("4711", "unreadable, password");
+    told.kept_out("0815", "unreadable, privilege");
+    told.shows_the_command("unreadable");
     assert!(!told.received.contains("stored"), "{:?}", told.received);
 
     let hiding_all = OWN_QUESTIONS.replace("PIN:", ".*");

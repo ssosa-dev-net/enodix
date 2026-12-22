@@ -202,7 +202,8 @@ approval is for that host of that workspace and that value (or a larger one,
 which keeps more). Another host asks for itself, even when a folder later gives
 it the same value, and a smaller value asks again. Until you allow it, backups
 keep every version, and the backup's line in the job tab says why nothing was
-deleted.
+deleted. Preferences lists what you allowed and
+[takes it back](sessions.md#taking-an-approval-back).
 
 Deleting by days also stops by itself, and the job tab says why, when one pass
 would delete more than half of a host's versions (and more than one), or when

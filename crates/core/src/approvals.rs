@@ -51,23 +51,42 @@
 //! ([`LoginBackupKey`]). Built-in definitions need no approval.
 //!
 //! The approvals are kept in [`FILE_NAME`] in the per-user application data
-//! folder, never in a workspace, as the "always" of agent forwarding is.
-//! The file is read on every check, so an approval given in another window
-//! (or removed by hand) counts at once. A file that cannot be read counts
-//! as no approval, and is never overwritten.
+//! folder, never in a workspace, as the "always" of agent forwarding is,
+//! each with when it was given (#211). The file is read on every check, so
+//! an approval given or taken back in another window counts at once. A
+//! file that cannot be read counts as no approval, and is never
+//! overwritten. How it is read and written is in `approvals/store.rs`;
+//! [`KeptApprovals`] lists every approval of this computer, the forwarding
+//! ones included, and takes them back.
 
-use std::fs;
+mod list;
+mod store;
+
+pub use list::{
+    ApprovalFileError, ApprovalKind, ApprovalList, ApprovalNames, Covered, KeptApproval,
+    KeptApprovals, TakeBackError, TakenBack, UnknownApprovals,
+};
+pub(crate) use store::{ApprovalFile, Document};
+
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::platform::{PlatformDefinition, PlatformInUse, PlatformSource};
-use crate::workspace::Workspace;
+use crate::workspace::{EditError, PlatformSave, Workspace};
 
 /// The approvals file's name inside the data folder.
 pub const FILE_NAME: &str = "approvals.json";
+
+/// The lists of the file, one for each kind.
+const PLATFORMS: &str = "platforms";
+const LOGIN_BACKUPS: &str = "loginBackups";
+const LOG_FOLDERS: &str = "logFolders";
+const CA_FILES: &str = "caFiles";
+const PROXY_COMMANDS: &str = "proxyCommands";
+const ANTI_IDLE_TEXTS: &str = "antiIdleTexts";
+const RETENTIONS: &str = "retentions";
 
 /// Why [`Approvals::approve_shown`] approved nothing.
 #[derive(Debug, thiserror::Error)]
@@ -84,6 +103,22 @@ pub enum ApproveError {
     /// The approvals file could not be written (or read, to add to it).
     #[error("the approval could not be kept: {0}")]
     Store(#[from] io::Error),
+}
+
+/// What saving a definition in the platform editor did about its approval
+/// ([`Approvals::save_platform`], #212).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "approval", rename_all = "camelCase")]
+pub enum SavedPlatform {
+    /// Saved as the built-in definition, which needs no approval.
+    BuiltIn,
+    /// Saved, and approved on this computer as saved.
+    Approved,
+    /// Saved, and not approved: a job's pre-flight shows it and asks.
+    NotApproved {
+        /// Why, for the user, to follow "not approved on this computer: ".
+        reason: String,
+    },
 }
 
 /// A platform definition the user approved: its digest, and its name then
@@ -222,7 +257,8 @@ pub struct RetentionKey {
     pub value: u32,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+/// What the file holds, as the checks read it.
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Kept {
     #[serde(default)]
@@ -241,16 +277,11 @@ struct Kept {
     login_backups: Vec<LoginBackupKey>,
 }
 
-enum Store {
-    File(PathBuf),
-    Memory(Kept),
-}
-
 /// The user's approvals on this computer. Cloning gives another handle to
 /// the same approvals.
 #[derive(Clone)]
 pub struct Approvals {
-    store: Arc<Mutex<Store>>,
+    file: ApprovalFile,
 }
 
 impl std::fmt::Debug for Approvals {
@@ -270,52 +301,39 @@ impl Approvals {
     /// The approvals kept in `data_folder` (the per-user application data
     /// folder). The file is created when the first one is given.
     pub fn in_data_folder(data_folder: &Path) -> Self {
-        Self::with(Store::File(data_folder.join(FILE_NAME)))
+        Self {
+            file: ApprovalFile::in_file(data_folder.join(FILE_NAME)),
+        }
     }
 
     /// Approvals kept only as long as this value (and its clones) lives;
     /// none at first.
     pub fn in_memory() -> Self {
-        Self::with(Store::Memory(Kept::default()))
-    }
-
-    fn with(store: Store) -> Self {
         Self {
-            store: Arc::new(Mutex::new(store)),
+            file: ApprovalFile::in_memory(),
         }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
-        self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// What is approved now; nothing when the file cannot be read.
     fn kept(&self) -> Kept {
-        match &*self.lock() {
-            Store::Memory(kept) => kept.clone(),
-            Store::File(file) => read(file).unwrap_or_default(),
-        }
+        self.read().unwrap_or_default()
     }
 
-    /// Changes the approvals with `change`, keeping the result.
-    fn update(&self, change: impl FnOnce(&mut Kept)) -> io::Result<()> {
-        match &mut *self.lock() {
-            Store::Memory(kept) => {
-                change(kept);
-                Ok(())
-            }
-            Store::File(file) => {
-                let mut kept = match read(file) {
-                    Ok(kept) => kept,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Kept::default(),
-                    // Never overwrite a file that cannot be read.
-                    Err(error) => return Err(error),
-                };
-                change(&mut kept);
-                let text = serde_json::to_string_pretty(&kept).map_err(io::Error::other)?;
-                crate::known_hosts::write_atomically(file, &text)
-            }
-        }
+    /// [`Self::kept`], or why the file cannot be read.
+    fn read(&self) -> io::Result<Kept> {
+        self.file.read().and_then(|document| document.typed())
+    }
+
+    /// Changes the approvals with `change`, given what is approved now. A
+    /// file that cannot be read is an error, and left as it is.
+    fn update(
+        &self,
+        change: impl FnOnce(&Kept, &mut Document) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.file.update(|document| {
+            let kept = document.typed()?;
+            change(&kept, document)
+        })
     }
 
     /// Whether `platform` may be used for what is sent out of sight: it is
@@ -328,7 +346,8 @@ impl Approvals {
     /// `check` as it may run: its command is a platform definition's,
     /// sent out of sight after an upload (#166), so one from the workspace
     /// that the user has not approved is not run (the check is then
-    /// unavailable, with why), as for every command a definition sends.
+    /// unavailable, with why), as for every command a definition sends. One
+    /// that may run is looked up again right before each run (#211).
     pub fn gate_check(
         &self,
         check: crate::files::UploadCheck,
@@ -338,17 +357,10 @@ impl Approvals {
             return check;
         };
         let platform = PlatformInUse::from(listed);
-        if !matches!(check, crate::files::UploadCheck::Command(_)) || self.trusts(&platform) {
-            return check;
+        if self.trusts(&platform) {
+            return check.approved_by(PlatformApproval::new(platform, self.clone()));
         }
-        let whose = match platform.source {
-            PlatformSource::Changed => "is a built-in one the workspace changes",
-            _ => "comes from the workspace",
-        };
-        check.unavailable_for(&format!(
-            "the platform definition {} {whose} and is not approved on this computer, so its checksum command was not run",
-            platform.definition.name
-        ))
+        check.unavailable_for(&check_refusal(&platform))
     }
 
     /// Whether the definition whose digest is `digest` is approved.
@@ -359,13 +371,17 @@ impl Approvals {
     /// Approves `definition` as it is now: a change to it asks again.
     pub fn approve_platform(&self, definition: &PlatformDefinition) -> io::Result<()> {
         let digest = definition.digest();
-        self.update(|kept| {
-            if !kept.platforms.iter().any(|p| p.digest == digest) {
-                kept.platforms.push(ApprovedPlatform {
+        self.update(|kept, document| {
+            if kept.platforms.iter().any(|p| p.digest == digest) {
+                return Ok(());
+            }
+            document.add(
+                PLATFORMS,
+                &ApprovedPlatform {
                     digest,
                     name: definition.name.clone(),
-                });
-            }
+                },
+            )
         })
     }
 
@@ -394,6 +410,73 @@ impl Approvals {
         Ok(self.approve_platform(&listed.definition)?)
     }
 
+    /// Saves `definition` in `workspace` as
+    /// [`Workspace::save_platform`] does, for the user who has every value
+    /// of it on screen, and approves it as saved when that adds nothing
+    /// they have not read (#212): it is new, or both what the form was
+    /// opened on (`opened`, which it is saved in place of; `None` for a new
+    /// one) and what it takes the place of were already approved on this
+    /// computer or are the built-in one. A definition someone else changed
+    /// is so not approved by an edit to one of its values; pre-flight shows
+    /// it whole and asks.
+    ///
+    /// The two differ when the file changed while the form was open: what
+    /// the user did not type is `opened`'s, whatever the file holds by now.
+    /// What it takes the place of is what the file held at the save, not
+    /// what was loaded before, and the approval is
+    /// [`Self::approve_shown`]'s with the digest of what was saved: another
+    /// definition written by someone else before or after the save is never
+    /// approved. The save stands whatever comes of the approval.
+    pub fn save_platform(
+        &self,
+        workspace: &mut Workspace,
+        opened: Option<&PlatformDefinition>,
+        definition: &PlatformDefinition,
+    ) -> Result<SavedPlatform, EditError> {
+        let previous = opened.map(|opened| opened.name.as_str());
+        let PlatformSave { saved, replaced } =
+            workspace.save_platform_over(previous, definition)?;
+        if crate::platform::built_in_platform(&saved.name)
+            .is_some_and(|built_in| built_in.definition() == saved)
+        {
+            return Ok(SavedPlatform::BuiltIn);
+        }
+        let kept = self.kept();
+        let digest = saved.digest();
+        if kept.platforms.iter().any(|p| p.digest == digest) {
+            return Ok(SavedPlatform::Approved);
+        }
+        // `BuiltIn` asks by content: an entry in the file that changes
+        // nothing is the built-in definition too.
+        let read = replaced.iter().all(|old| {
+            old.as_ref()
+                .is_some_and(|old| trusted(PlatformSource::BuiltIn, &old.definition, &kept))
+        });
+        if !read {
+            return Ok(SavedPlatform::NotApproved {
+                reason: "the version it replaces was not approved here".into(),
+            });
+        }
+        if opened.is_some_and(|opened| !trusted(PlatformSource::BuiltIn, opened, &kept)) {
+            return Ok(SavedPlatform::NotApproved {
+                reason: "the version the form was opened on was not approved here".into(),
+            });
+        }
+        Ok(match self.approve_shown(workspace, &saved.name, &digest) {
+            Ok(()) => SavedPlatform::Approved,
+            Err(ApproveError::Store(error)) => SavedPlatform::NotApproved {
+                reason: format!("the approval could not be kept ({error})"),
+            },
+            Err(
+                ApproveError::NoSuchPlatform(_)
+                | ApproveError::BuiltIn(_)
+                | ApproveError::Changed(_),
+            ) => SavedPlatform::NotApproved {
+                reason: "the workspace's file was changed again since".into(),
+            },
+        })
+    }
+
     /// The definitions approved, in the order they were.
     pub fn approved_platforms(&self) -> Vec<ApprovedPlatform> {
         self.kept().platforms
@@ -406,10 +489,11 @@ impl Approvals {
 
     /// Approves logs going to `key`'s folder from now on.
     pub fn approve_log_folder(&self, key: LogFolderKey) -> io::Result<()> {
-        self.update(|kept| {
-            if !kept.log_folders.contains(&key) {
-                kept.log_folders.push(key);
+        self.update(|kept, document| {
+            if kept.log_folders.contains(&key) {
+                return Ok(());
             }
+            document.add(LOG_FOLDERS, &key)
         })
     }
 
@@ -422,9 +506,9 @@ impl Approvals {
     /// Approves the CA file `key` names, with these contents, from now on;
     /// an approval of the same path with other contents is replaced.
     pub fn approve_ca_file(&self, key: CaFileKey) -> io::Result<()> {
-        self.update(|kept| {
-            kept.ca_files.retain(|kept| kept.path != key.path);
-            kept.ca_files.push(key);
+        self.update(|_, document| {
+            document.remove(CA_FILES, |kept: &CaFileKey| kept.path == key.path);
+            document.add(CA_FILES, &key)
         })
     }
 
@@ -435,10 +519,11 @@ impl Approvals {
 
     /// Approves the proxy command `key` from now on.
     pub fn approve_proxy_command(&self, key: ProxyCommandKey) -> io::Result<()> {
-        self.update(|kept| {
-            if !kept.proxy_commands.contains(&key) {
-                kept.proxy_commands.push(key);
+        self.update(|kept, document| {
+            if kept.proxy_commands.contains(&key) {
+                return Ok(());
             }
+            document.add(PROXY_COMMANDS, &key)
         })
     }
 
@@ -457,17 +542,21 @@ impl Approvals {
     /// is never looked up, so approving one changes nothing.
     pub fn approve_anti_idle_text(&self, text: &str) -> io::Result<()> {
         let sha256 = crate::session::AntiIdleText::new(text).digest();
-        self.update(|kept| {
-            if !kept
+        self.update(|kept, document| {
+            if kept
                 .anti_idle_texts
                 .iter()
                 .any(|kept| kept.sha256 == sha256)
             {
-                kept.anti_idle_texts.push(ApprovedAntiIdleText {
+                return Ok(());
+            }
+            document.add(
+                ANTI_IDLE_TEXTS,
+                &ApprovedAntiIdleText {
                     sha256,
                     text: text.to_owned(),
-                });
-            }
+                },
+            )
         })
     }
 
@@ -498,17 +587,18 @@ impl Approvals {
         if key.value == 0 {
             return Ok(());
         }
-        self.update(|kept| {
-            if !covered(kept, &key.workspace, &key.host, key.kind, key.value) {
-                // An approval of a larger value is covered by this one.
-                kept.retentions.retain(|old| {
-                    !(old.workspace == key.workspace
-                        && old.host == key.host
-                        && old.kind == key.kind
-                        && old.value > key.value)
-                });
-                kept.retentions.push(key);
+        self.update(|kept, document| {
+            if covered(kept, &key.workspace, &key.host, key.kind, key.value) {
+                return Ok(());
             }
+            // An approval of a larger value is covered by this one.
+            document.remove(RETENTIONS, |old: &RetentionKey| {
+                old.workspace == key.workspace
+                    && old.host == key.host
+                    && old.kind == key.kind
+                    && old.value > key.value
+            });
+            document.add(RETENTIONS, &key)
         })
     }
 
@@ -537,12 +627,85 @@ impl Approvals {
 
     /// Approves backups on login of `key`'s host from now on.
     pub fn approve_login_backup(&self, key: LoginBackupKey) -> io::Result<()> {
-        self.update(|kept| {
-            if !kept.login_backups.contains(&key) {
-                kept.login_backups.push(key);
+        self.update(|kept, document| {
+            if kept.login_backups.contains(&key) {
+                return Ok(());
             }
+            document.add(LOGIN_BACKUPS, &key)
         })
     }
+}
+
+/// A definition of a workspace's that is used because the user approved it,
+/// for whoever keeps it beyond one use (a tab between its connections, a
+/// Files tab between its uploads): the approval may be taken back meanwhile
+/// (#211), so it is looked up again ([`Self::still_given`]) right before
+/// each use. Equal when the definition is.
+#[derive(Clone)]
+pub struct PlatformApproval {
+    platform: std::sync::Arc<PlatformInUse>,
+    approvals: Approvals,
+}
+
+impl PlatformApproval {
+    pub(crate) fn new(platform: PlatformInUse, approvals: Approvals) -> Self {
+        Self {
+            platform: platform.into(),
+            approvals,
+        }
+    }
+
+    /// Whether the definition may still be used; not when the approvals
+    /// cannot be read.
+    pub fn still_given(&self) -> bool {
+        self.look_up().unwrap_or(false)
+    }
+
+    /// The same, telling an approval that is not there from a file that
+    /// cannot be read now (another program has it open, it is damaged), for
+    /// a user who can wait and look again. Nothing may be sent by the
+    /// definition on an error either.
+    pub(crate) fn look_up(&self) -> io::Result<bool> {
+        let kept = self.approvals.read()?;
+        Ok(trusted(
+            self.platform.source,
+            &self.platform.definition,
+            &kept,
+        ))
+    }
+
+    /// Why its checksum command is not run, once it may not be.
+    pub(crate) fn check_refusal(&self) -> String {
+        check_refusal(&self.platform)
+    }
+}
+
+impl std::fmt::Debug for PlatformApproval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PlatformApproval")
+            .field(&self.platform.definition.name)
+            .finish()
+    }
+}
+
+impl PartialEq for PlatformApproval {
+    fn eq(&self, other: &Self) -> bool {
+        self.platform == other.platform
+    }
+}
+
+impl Eq for PlatformApproval {}
+
+/// Why the checksum command of `platform`, not approved, is not run.
+fn check_refusal(platform: &PlatformInUse) -> String {
+    let whose = match platform.source {
+        PlatformSource::Changed => "is a built-in one the workspace changes",
+        _ => "comes from the workspace",
+    };
+    format!(
+        "the platform definition {} {whose} and is not approved on this computer, so its checksum command was not run",
+        platform.definition.name
+    )
 }
 
 fn trusted(source: PlatformSource, definition: &PlatformDefinition, kept: &Kept) -> bool {
@@ -563,9 +726,4 @@ fn covered(kept: &Kept, workspace: &str, host: &str, kind: RetentionKind, value:
     kept.retentions.iter().any(|kept| {
         kept.workspace == workspace && kept.host == host && kept.kind == kind && kept.value <= value
     })
-}
-
-fn read(file: &Path) -> io::Result<Kept> {
-    let text = fs::read_to_string(file)?;
-    serde_json::from_str(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }

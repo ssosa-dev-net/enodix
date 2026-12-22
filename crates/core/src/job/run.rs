@@ -15,7 +15,7 @@ use super::{
     fetch, file, held::JobLogins, BackupWork, Console, EnableSecret, JobPlan, JobStep, JobSteps,
     PlannedHost, TimeoutSource,
 };
-use crate::approvals::Approvals;
+use crate::approvals::{Approvals, LoginBackupKey};
 use crate::configs::{ConfigStore, GitOutcome, MaskRules, SaveOutcome};
 use crate::enrich::CollectedFacts;
 use crate::files::Hashes;
@@ -581,6 +581,11 @@ struct HostRunner {
     /// them (for a backup on login: since its session started
     /// connecting). `None`: not checked.
     logins_as_of: Option<u64>,
+    /// What its definition is used under ([`Self::refused`]).
+    allowed: Allowed,
+    /// The definition was found not approved any more once the host had
+    /// logged in: not even its logout command is sent.
+    barred: bool,
     /// While a snippet's steps run (#162): the answers to secret-looking
     /// variables, never kept in the output should the device echo them.
     step_secrets: Vec<String>,
@@ -731,6 +736,9 @@ fn changes_prompt(line: &str) -> bool {
         .any(|(command, shortest)| word.len() >= *shortest && command.starts_with(&word))
 }
 
+/// What became of a host refused before it was connected to.
+const NOTHING_SENT: &str = "nothing was sent to it";
+
 /// How long a closed session may take to say so before it is let go.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
@@ -812,6 +820,17 @@ fn retention_note(
     (!notes.is_empty()).then(|| notes.join(" "))
 }
 
+/// What a host is driven under, looked up again while it runs.
+pub(super) enum Allowed {
+    /// The approval of its platform's definition.
+    Definition,
+    /// A backup on login: that, and the approval of the backup itself.
+    LoginBackup(LoginBackupKey),
+    /// The user's answer to a backup on login, which could not be kept: for
+    /// this once, with nothing to look up.
+    ThisOnce,
+}
+
 /// Backs `host` up over a second channel on the connected session `of`
 /// (or, if the device refuses one and the host has a target, a second
 /// connection); keeps the configuration in `configs`' store under its
@@ -823,7 +842,7 @@ pub(super) async fn back_up_on_login(
     configs: (ConfigStore, String),
     command_timeout: Duration,
     logins_as_of: u64,
-    approvals: Approvals,
+    (approvals, allowed): (Approvals, Allowed),
 ) -> HostResult {
     let options = JobOptions {
         command_timeout,
@@ -836,6 +855,7 @@ pub(super) async fn back_up_on_login(
     // A second connection (a device that refuses a second channel) is
     // refused after a lock since the session connected (#96).
     runner.logins_as_of = Some(logins_as_of);
+    runner.allowed = allowed;
     let mut host = host;
     if let Err(failure) = host.work.read_secrets().await {
         return runner.finish(host, None, failed(failure.to_string())).await;
@@ -874,6 +894,8 @@ impl HostRunner {
             answered_login: false,
             login_secret: None,
             logins_as_of: None,
+            allowed: Allowed::Definition,
+            barred: false,
             step_secrets: Vec::new(),
         }
     }
@@ -900,12 +922,10 @@ impl HostRunner {
         let mut claim = None;
         let mut session: Opened = None;
         // Read as the host starts: an approval given since pre-flight
-        // counts, one taken back does too.
-        if let Some(platform) = &host.work.platform {
-            if !self.options.approvals.trusts(platform) {
-                let reason = super::platform_not_approved(platform, "nothing was sent to it");
-                return self.finish(host, session, failed(reason)).await;
-            }
+        // counts, one taken back does too. Read again once it is the host's
+        // turn, below and in `drive`.
+        if let Some(refused) = self.refused(&host, NOTHING_SENT) {
+            return self.finish(host, session, refused).await;
         }
         let port = host
             .work
@@ -938,6 +958,12 @@ impl HostRunner {
                     None => return failed(HOST_VAULT_LOCKED.into()),
                 }
                 if host.work.has_secrets_to_read() {
+                    // It may have waited for its turn since: no secret
+                    // manager is asked (#177) for a definition whose
+                    // approval was taken back meanwhile (#211).
+                    if let Some(refused) = self.refused(&host, NOTHING_SENT) {
+                        return refused;
+                    }
                     self.state(HostState::Connecting);
                     if let Err(failure) = host.work.read_secrets().await {
                         return failed(failure.to_string());
@@ -951,6 +977,24 @@ impl HostRunner {
         drop(permit);
         drop(claim);
         result
+    }
+
+    /// Why `host` does not run, or go on, as the approvals are now: its
+    /// definition is a workspace's and not approved on this computer, or it
+    /// is a backup on login no longer approved. `then` says what became of
+    /// the host.
+    fn refused(&self, host: &PlannedHost, then: &str) -> Option<HostState> {
+        let approvals = &self.options.approvals;
+        match &self.allowed {
+            Allowed::ThisOnce => return None,
+            Allowed::LoginBackup(key) if !approvals.login_backup_approved(key) => {
+                return Some(failed(format!(
+                    "its backup on login is no longer approved on this computer, so {then}"
+                )))
+            }
+            Allowed::LoginBackup(_) | Allowed::Definition => {}
+        }
+        super::refused_platform(approvals, &host.work, then).map(failed)
     }
 
     /// Closes the host's session, if it has one, and gives the result.
@@ -1009,6 +1053,13 @@ impl HostRunner {
             self.note(console_left_logged_in(&host.platform, port));
             return;
         };
+        if self.barred {
+            self.note(console_may_be_logged_in(
+                port,
+                &format!("the logout command of the platform {} was not sent, as its definition is not approved", host.platform),
+            ));
+            return;
+        }
         let Ok(patterns) = self.patterns(host) else {
             return;
         };
@@ -1100,6 +1151,11 @@ impl HostRunner {
     /// line; the host's final state.
     async fn drive(&mut self, host: &PlannedHost, session: &mut Opened, open: Open) -> HostState {
         let work = &host.work;
+        // The host has its place, and what a secret manager keeps was read:
+        // either may have taken long.
+        if let Some(refused) = self.refused(host, NOTHING_SENT) {
+            return refused;
+        }
         // The job's quiet time and longest command, or the platform's;
         // else the options', which are the app's (#157).
         if let Some(timeouts) = &host.timeouts {
@@ -1172,6 +1228,12 @@ impl HostRunner {
                     NoPrompt::NotSent => unreachable!("nothing was sent"),
                 })
             }
+        }
+        // The login took its time too: an SSH one asks a secret manager for
+        // its password as it connects. The first command comes now.
+        if let Some(refused) = self.refused(host, "no command was sent to it") {
+            self.barred = true;
+            return refused;
         }
         if let Some(command) = &work.privilege_command {
             if let Err(reason) = self
