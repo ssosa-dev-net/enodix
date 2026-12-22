@@ -38,6 +38,7 @@
 //! [`super::ledger`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -125,6 +126,21 @@ pub(crate) enum Entry {
     Lost { entries: usize },
 }
 
+impl Entry {
+    /// The names of files in it.
+    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
+        let (some, one, other) = match self {
+            Self::Earlier { files } => (&files[..], None, None),
+            Self::Started { file, .. }
+            | Self::Finished { file, .. }
+            | Self::Deleted { file, .. } => (&[][..], Some(file), None),
+            Self::Moved { from, file } => (&[][..], Some(from), Some(file)),
+            Self::Begin { .. } | Self::Repaired { .. } | Self::Lost { .. } => (&[][..], None, None),
+        };
+        some.iter().chain(one).chain(other).map(String::as_str)
+    }
+}
+
 /// A line of the record: the entry, when, and the hash of the line before.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Line {
@@ -139,10 +155,12 @@ pub(crate) struct Line {
 pub(super) enum Event {
     Entry(Entry),
     /// A log that ended after a failed write: hashed as it is on the disk,
-    /// on the record's own thread.
+    /// on the record's own thread, and through the handle it was written
+    /// with. `file` is the name it was started with.
     ReadBack {
         file: String,
         id: String,
+        open: Arc<File>,
     },
 }
 
@@ -155,6 +173,23 @@ pub(super) fn hex(digest: impl AsRef<[u8]>) -> String {
         .collect()
 }
 
+/// The name `name` of a file or folder, as text: what is no text in it (a
+/// file system can hold any bytes) as `\xNN`, so that two that differ only in
+/// that do not become one.
+pub(super) fn name_of(name: &OsStr) -> String {
+    if let Some(name) = name.to_str() {
+        return name.to_owned();
+    }
+    let mut text = String::new();
+    for part in name.as_encoded_bytes().utf8_chunks() {
+        text.push_str(part.valid());
+        for byte in part.invalid() {
+            text.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    text
+}
+
 /// `path` as the record names it: below `root`, its parts joined with `/`.
 /// `None` for one that is not below `root`.
 pub(super) fn record_name(root: &Path, path: &Path) -> Option<String> {
@@ -163,7 +198,7 @@ pub(super) fn record_name(root: &Path, path: &Path) -> Option<String> {
         .ok()?
         .components()
         .map(|part| match part {
-            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            Component::Normal(part) => Some(name_of(part)),
             _ => None,
         })
         .collect();
@@ -257,13 +292,19 @@ pub(super) fn on_disk(root: &Path, folder: &Path) -> PathBuf {
 pub(super) fn ignores_case(root: &Path) -> bool {
     let is_there = |name: &str| fs::symlink_metadata(root.join(name)).is_ok();
     let named = fs::read_dir(root).into_iter().flatten().flatten();
-    let named = named.filter(|entry| fold(&entry.file_name().to_string_lossy()) == RECORD_FOLDER);
+    let own = fold(RECORD_FOLDER);
+    let named = named.filter(|entry| fold(&entry.file_name().to_string_lossy()) == own);
     is_there(RECORD_FOLDER) && is_there(&RECORD_FOLDER.to_uppercase()) && named.count() == 1
 }
 
 /// The size and SHA-256 of the file at `path`.
 pub(super) fn hash_file(path: &Path) -> io::Result<(u64, String)> {
-    let mut file = File::open(path)?;
+    hash_of(&File::open(path)?)
+}
+
+/// The size and SHA-256 of `file`, from its start.
+fn hash_of(mut file: &File) -> io::Result<(u64, String)> {
+    file.seek(SeekFrom::Start(0))?;
     let mut hash = Sha256::new();
     let size = io::copy(&mut file, &mut HashWriter(&mut hash))?;
     Ok((size, hex(hash.finalize())))
@@ -486,8 +527,8 @@ impl Recorder {
                 Event::Entry(entry) => entries.push((*at, entry.clone(), when_in)),
                 // One that cannot be read stays "started": it cannot be
                 // vouched for.
-                Event::ReadBack { file, id } => {
-                    if let Ok((size, sha256)) = hash_file(&self.root.join(file)) {
+                Event::ReadBack { file, id, open } => {
+                    if let Ok((size, sha256)) = hash_of(open) {
                         entries.push((
                             *at,
                             Entry::Finished {

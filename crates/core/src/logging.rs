@@ -1210,7 +1210,16 @@ impl Output {
                 sha256: integrity::hex(hash.finalize()),
                 read_back: false,
             }),
-            None => Event::ReadBack { file, id },
+            // Its own file, wherever it was moved: another log can have its
+            // name by now.
+            None => match self.file.try_clone() {
+                Ok(open) => Event::ReadBack {
+                    file,
+                    id,
+                    open: Arc::new(open),
+                },
+                Err(_) => return,
+            },
         };
         log.record(&root, vec![(at, event)]);
     }
@@ -1268,9 +1277,12 @@ fn open_part(
         started,
     });
     let wanted = part_name(&wanted, part);
-    // Only the user can read what a device said (#97).
+    // Only the user can read what a device said (#97). Read by the app itself
+    // if a write fails ([`Event::ReadBack`]).
     let create = |path: &Path| {
-        crate::private::new_file(OpenOptions::new().write(true).create_new(true)).open(path)
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        crate::private::new_file(&mut options).open(path)
     };
     let output = |file: File, path: &Path| -> Result<Output, LogFailure> {
         let handle = file

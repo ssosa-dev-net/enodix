@@ -14,11 +14,12 @@ mod log_lives;
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::time::{Duration, Instant};
 
 use enodix_core::logging::{check_logs, LogCheck, LogFindingKind};
 use log_lives::{
-    begin, deleted, each_seed, finished, lived, moved, put, sha256, started, write_record, Entry,
-    Log, FOLDERS,
+    begin, deleted, each_seed, finished, lived, lived_with_a_clock_set_back, moved, put, sha256,
+    started, write_record, Entry, Log, FOLDERS,
 };
 use rand::rngs::StdRng;
 use rand::RngExt;
@@ -258,6 +259,291 @@ fn a_clock_that_goes_back_does_not_turn_the_record_around() {
     }
 }
 
+/// The clock was ahead as the record began, and is put right after that: what
+/// happens then has times before the first line. No name is used twice.
+#[test]
+fn a_clock_set_back_to_before_the_record_began_misleads_nobody() {
+    let (r1, r2) = ("quick connect/r1", "quick connect/r2");
+    let (old, new) = (format!("{r1}/old.log"), format!("{r1}/new.log"));
+    let gone = |file: &str| file.replace(r1, r2);
+    let hour = 3_600_000;
+    let first = [
+        (2 * hour, begin()),
+        (2 * hour, json!({ "kind": "earlier", "files": [&old] })),
+        (2 * hour + 1, started(&new, "new")),
+        (2 * hour + 2, finished(&new, "new", "new")),
+    ];
+    // The app deletes the old one, or the host is renamed: log by log, or
+    // the whole folder.
+    let cases = [
+        (vec![deleted(&old)], vec![(new.clone(), "new")]),
+        (
+            vec![moved(&new, &gone(&new)), moved(&old, &gone(&old))],
+            vec![(gone(&new), "new"), (gone(&old), "old")],
+        ),
+        (
+            vec![moved(r1, r2)],
+            vec![(gone(&new), "new"), (gone(&old), "old")],
+        ),
+        (
+            vec![moved(&old, &gone(&old)), deleted(&gone(&old))],
+            vec![(new.clone(), "new")],
+        ),
+    ];
+    for (done, disk) in cases {
+        for with_old in [true, false] {
+            // Nothing says that a folder was not empty before the record.
+            let uses_old = done.iter().any(|line| line.to_string().contains("old.log"));
+            if !with_old && (uses_old || done[0] == moved(r1, r2)) {
+                continue;
+            }
+            let temp = TempDir::new().unwrap();
+            let root = temp.path();
+            let done = done.iter().enumerate();
+            let done = done.map(|(n, line)| (hour + n as i64, line.clone()));
+            let lines: Vec<Entry> = first.iter().cloned().chain(done).collect();
+            for (file, text) in &disk {
+                put(root, file, text);
+            }
+            write_record(root, &lines);
+            let check = check_logs(root, None).unwrap();
+            assert!(check.passed, "{lines:#?} {check:#?}");
+            let there = check.unchanged + check.earlier.len();
+            assert_eq!((there, check.unchanged), (disk.len(), 1), "{check:#?}");
+        }
+    }
+    // A host renamed that had no logs before the record.
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    put(root, &gone(&new), "new");
+    let lines = [
+        (2 * hour, begin()),
+        (2 * hour + 1, started(&new, "new")),
+        (2 * hour + 2, finished(&new, "new", "new")),
+        (hour, moved(&new, &gone(&new))),
+    ];
+    write_record(root, &lines);
+    let check = check_logs(root, None).unwrap();
+    assert!(check.passed, "{check:#?}");
+}
+
+/// Whatever is done on a computer whose clock is set back, by several copies
+/// of the app, the check passes as long as no name is used again.
+#[test]
+fn whatever_is_done_after_a_clock_was_set_back_passes() {
+    each_seed(1500, |seed| {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let lives = lived_with_a_clock_set_back(seed, root);
+        if lives.lines.is_empty() {
+            return;
+        }
+        write_record(root, &lives.lines);
+        let check = check_logs(root, None).unwrap();
+        let what = || format!("seed {seed}: {}{check:#?}", lives.told(0));
+        assert!(check.passed, "{}", what());
+        let there = check.unchanged + check.unfinished.len() + check.earlier.len();
+        assert_eq!(there, lives.disk.len(), "{}", what());
+    });
+}
+
+/// A few lines that anyone can add give many logs long names, or move them
+/// again and again: such a line is a finding, and costs neither the memory
+/// nor the time it asks for.
+#[test]
+fn a_few_lines_do_not_cost_the_check_its_memory() {
+    let (a, b) = ("workspaces/a", "workspaces/b");
+    let logs: Vec<String> = (0..5_000).map(|n| format!("{a}/{n}")).collect();
+    let long = format!("workspaces/{}", "x".repeat(100_000));
+    let long = vec![(10, moved(a, &long))];
+    let often = (0..400).map(|n| (10 + n, if n % 2 == 0 { moved(a, b) } else { moved(b, a) }));
+    // So that the lines are tried in more than one order.
+    let mixed = (0..400).map(|n| (500 - n, if n % 2 == 0 { moved(a, b) } else { moved(b, a) }));
+    for (what, moves) in [
+        ("a long name", long),
+        ("many moves", often.collect()),
+        ("many moves in no order", mixed.collect()),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let lines = [
+            vec![
+                (0, begin()),
+                (0, json!({ "kind": "earlier", "files": logs })),
+            ],
+            moves,
+        ]
+        .concat();
+        write_record(root, &lines);
+        let started = Instant::now();
+        let check = check_logs(root, None).unwrap();
+        let record = found(&check, LogFindingKind::Record);
+        assert_eq!(record.len(), 1, "{what}: {record:?}");
+        assert!(started.elapsed() < Duration::from_secs(60), "{what}");
+    }
+
+    // Nor does one name in very many folders.
+    let temp = TempDir::new().unwrap();
+    let lines = vec![
+        (5, begin()),
+        (
+            5,
+            json!({ "kind": "earlier", "files": ["a/".repeat(300_000)] }),
+        ),
+        (1, deleted("quick connect/r1/a.log")),
+    ];
+    write_record(temp.path(), &lines);
+    let started = Instant::now();
+    assert!(!check_logs(temp.path(), None).unwrap().passed);
+    assert!(started.elapsed() < Duration::from_secs(60));
+
+    // What the app does with as many logs is no finding.
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join(b)).unwrap();
+    for n in 0..5_000 {
+        fs::write(root.join(b).join(n.to_string()), "").unwrap();
+    }
+    let mut lines = vec![
+        (0, begin()),
+        (0, json!({ "kind": "earlier", "files": logs })),
+    ];
+    lines.extend((0..5).map(|n| (n + 1, if n % 2 == 0 { moved(a, b) } else { moved(b, a) })));
+    write_record(root, &lines);
+    let check = check_logs(root, None).unwrap();
+    assert!(check.passed, "{:?}", check.findings.first());
+    assert_eq!(check.earlier.len(), 5_000);
+}
+
+/// A log the kept hash vouches for is replaced, and a line makes it one that
+/// was deleted before the record began: what is there now would be a log from
+/// before the record. Or one that was deleted by then is there again. Both
+/// are named.
+#[test]
+fn a_log_that_comes_back_after_the_kept_hash_is_named() {
+    let (known, other) = ("quick connect/r1/a.log", "quick connect/r1/x.log");
+    let earlier = |files: &[&str]| (100, json!({ "kind": "earlier", "files": files }));
+    let taken = vec![
+        (100, begin()),
+        earlier(&[other, known]),
+        (50, started(known, "a")),
+        (110, finished(known, "a", "true")),
+    ];
+    let deleted_by_then = vec![
+        (100, begin()),
+        earlier(&[other, known]),
+        (200, deleted(known)),
+    ];
+    let cases = [
+        (taken, vec![(60, deleted(known))], true),
+        (
+            deleted_by_then,
+            vec![
+                (150, moved(known, "quick connect/r2/a.log")),
+                (210, moved("quick connect/r2/a.log", known)),
+            ],
+            false,
+        ),
+    ];
+    for (mut lines, forged, was_there) in cases {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        put(root, other, "x");
+        if was_there {
+            put(root, known, "true");
+        }
+        let kept = write_record(root, &lines).pop().unwrap();
+        let before = check_logs(root, Some(&kept)).unwrap();
+        assert!(before.passed, "{before:#?}");
+        assert_eq!(before.since_kept, Some(Default::default()));
+
+        put(root, known, "a lie");
+        lines.extend(forged);
+        write_record(root, &lines);
+        let check = check_logs(root, Some(&kept)).unwrap();
+        let since = check.since_kept.clone().unwrap();
+        assert!(!check.passed || since.restored == [known], "{check:#?}");
+    }
+}
+
+/// Two names that are one for this check are one for the disk too.
+#[test]
+fn only_names_the_disk_takes_for_one_are_one() {
+    // The sign for kelvin, a capital sharp s, a dotless i, a long s.
+    let pairs = [
+        ("k", "\u{212a}"),
+        ("gro\u{df}", "gro\u{1e9e}"),
+        ("i", "\u{131}"),
+        ("s", "\u{17f}"),
+        ("\u{e9}", "\u{c9}"),
+        ("\u{3c3}", "\u{3c2}"),
+        ("\u{10d0}", "\u{1c90}"),
+    ];
+    for (name, other) in pairs.into_iter().flat_map(|(a, b)| [(a, b), (b, a)]) {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let file = format!("quick connect/{name}/a.log");
+        let renamed = format!("quick connect/{other}/a.log");
+        put(root, &renamed, "a");
+        let is_one = root.join(&file).exists();
+        let lines = [
+            (0, begin()),
+            (1, started(&file, "a")),
+            (2, finished(&file, "a", "a")),
+        ];
+        write_record(root, &lines);
+        let check = check_logs(root, None).unwrap();
+        assert_eq!(check.passed, is_one, "{name:?} {other:?}: {check:#?}");
+    }
+}
+
+/// Puts a file whose name is not valid Unicode beside `file`: like it, but
+/// for its first character.
+fn put_beside(file: &std::path::Path, text: &str) {
+    #[cfg(windows)]
+    let name = {
+        use std::os::windows::ffi::OsStringExt;
+        let name: Vec<u16> = [0xd800].into_iter().chain(".log".encode_utf16()).collect();
+        std::ffi::OsString::from_wide(&name)
+    };
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(b"\xff.log".to_vec())
+    };
+    fs::write(file.with_file_name(name), text).unwrap();
+}
+
+/// A file or a folder whose name is not valid Unicode is not hidden by one
+/// whose name reads the same.
+#[test]
+fn a_file_with_a_broken_name_is_found() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let known = "quick connect/r1/z.log";
+    put(root, known, "z");
+    let mut lines = vec![
+        (0, begin()),
+        (1, started(known, "z")),
+        (2, finished(known, "z", "z")),
+    ];
+    let kept = write_record(root, &lines).pop().unwrap();
+    assert!(check_logs(root, Some(&kept)).unwrap().passed);
+
+    let decoy = "quick connect/r1/\u{fffd}.log";
+    put(root, decoy, "one");
+    lines.push((5, started(decoy, "a")));
+    lines.push((6, finished(decoy, "a", "one")));
+    write_record(root, &lines);
+    assert!(check_logs(root, Some(&kept)).unwrap().passed);
+    put_beside(&root.join(decoy), "a lie");
+    let check = check_logs(root, Some(&kept)).unwrap();
+    let added = found(&check, LogFindingKind::Added);
+    assert_eq!(added.len(), 1, "{check:#?}");
+    assert_ne!(added[0], decoy);
+    assert_eq!(check.unchanged, 2, "{check:#?}");
+}
+
 #[test]
 fn whatever_copies_of_the_app_write_down_late_passes() {
     each_seed(1500, |seed| {
@@ -291,6 +577,7 @@ fn whatever_lines_are_added_after_a_kept_hash_the_log_they_hide_is_named() {
             return;
         }
         let kept = write_record(root, &lives.lines).pop().unwrap();
+        let before = check_logs(root, Some(&kept)).unwrap();
         let known = lives.lines.len();
         let files: Vec<String> = lives.disk.iter().map(Log::file).collect();
         let mut names = files.clone();
@@ -335,7 +622,19 @@ fn whatever_lines_are_added_after_a_kept_hash_the_log_they_hide_is_named() {
         }
         let texts = ["changed".to_owned(), text.clone()];
         // Often what would explain it, and other lines.
-        if rng.random_bool(0.5) {
+        let mut others = rng.random_range(0..5);
+        let first = lives.lines.iter().map(|(_, line)| &line["files"]);
+        let mut first = first.filter_map(|files| files.as_array()).flatten();
+        let is_taken = first.any(|name| *name == *file) && !before.earlier.contains(&file);
+        if what == 1 && is_taken && rng.random_bool(0.7) {
+            // Gone right after it came, so before the record began: what was
+            // there then is another one.
+            others /= 3;
+            let of_it = lives.lines.iter().filter(|(_, line)| line["file"] == *file);
+            if let Some(at) = of_it.map(|(at, _)| at + 1).next() {
+                lives.lines.push((at, deleted(&file)));
+            }
+        } else if rng.random_bool(0.5) {
             let at = lives.now + 50;
             let here = |text: &str| [started(&file, "new"), finished(&file, "new", text)];
             let explained = match what {
@@ -348,16 +647,18 @@ fn whatever_lines_are_added_after_a_kept_hash_the_log_they_hide_is_named() {
                 .lines
                 .extend(explained.into_iter().map(|line| (at, line)));
         }
-        for _ in 0..rng.random_range(0..5) {
+        for _ in 0..others {
             let mut near = || match rng.random_range(0..4) {
                 0 | 1 => file.clone(),
                 2 => file.rsplit_once('/').unwrap().0.to_owned(),
                 _ => of(rng, &names),
             };
             let (a, b) = (near(), near());
-            let at = match rng.random_bool(0.4) {
-                true => lives.now + 50 + rng.random_range(0..5),
-                false => rng.random_range(900..lives.now + 50),
+            let at = match rng.random_range(0..10) {
+                0..4 => lives.now + 50 + rng.random_range(0..5),
+                4..7 => rng.random_range(900..lives.now + 50),
+                // Right after something else.
+                _ => lives.lines[rng.random_range(0..known)].0 + rng.random_range(0..2),
             };
             let text = &texts[rng.random_range(0..2)];
             let id = format!("f{}", rng.random::<u32>());
@@ -379,14 +680,24 @@ fn whatever_lines_are_added_after_a_kept_hash_the_log_they_hide_is_named() {
         }
         let since = check.since_kept.as_ref().unwrap();
         let mut named: BTreeSet<&str> = BTreeSet::new();
-        for names in [&check.unfinished, &check.earlier, &since.finished] {
+        // Nobody could vouch for them at the kept hash either.
+        for (names, by_then) in [
+            (&check.unfinished, &before.unfinished),
+            (&check.earlier, &before.earlier),
+        ] {
+            let names = names.iter().filter(|name| by_then.contains(name));
+            named.extend(names.map(|name| &**name));
+        }
+        for names in [&since.finished, &since.restored] {
             named.extend(names.iter().map(|name| &**name));
         }
-        named.extend(since.deleted.iter().map(|name| &**name));
-        named.extend(since.moved.iter().map(|log| &*log.from));
-        if what == 3 {
+        // Something is there: that the log is gone does not explain it.
+        if what == 1 || what == 3 {
             named.extend(since.moved.iter().map(|log| &*log.file));
             named.extend(since.started.iter().map(|name| &**name));
+        } else {
+            named.extend(since.deleted.iter().map(|name| &**name));
+            named.extend(since.moved.iter().map(|log| &*log.from));
         }
         assert!(
             named.iter().any(|name| lives.same(name, &file)),

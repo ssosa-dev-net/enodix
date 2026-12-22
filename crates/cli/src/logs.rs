@@ -166,6 +166,12 @@ fn told(check: &LogCheck) -> String {
             visible(name)
         ));
     }
+    for name in &since.restored {
+        text.push_str(&format!(
+            "restored   {}: there again after the entry with the hash given, which does not have it there\n",
+            visible(name)
+        ));
+    }
     text.push_str(&format!(
         "{} unchanged since they were written; {} not as recorded; {} unfinished\n",
         count(check.unchanged, "log"),
@@ -212,7 +218,8 @@ fn told(check: &LogCheck) -> String {
         && check.unfinished.is_empty()
         && since.deleted.is_empty()
         && since.moved.is_empty()
-        && since.finished.is_empty();
+        && since.finished.is_empty()
+        && since.restored.is_empty();
     match check.kept_found {
         Some(true) if !check.passed => text.push_str(
             "The hash given is still in the record, but that does not say that nothing was changed: see what is listed above\n",

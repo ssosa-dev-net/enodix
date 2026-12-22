@@ -644,7 +644,9 @@ must still be in the record. With it, a line names each log that was there by
 that entry and that later entries say was `deleted` (with the date and its
 hash; those deleted before that entry are listed too, without the words "after
 the entry with the hash given"), `moved` with its host or `finished`: look at them, as anyone who can
-write the folder can add such an entry. The logs started since are counted.
+write the folder can add such an entry. `restored` is one that was gone by that
+entry and is there by the later ones: the app never does that. The logs started
+since are counted.
 That the hash is still there says nothing by itself; the last line says what
 follows from it and the rest together.
 
@@ -656,7 +658,8 @@ and `entries` (of the record), `unchanged` (a count), `findings` (each with
 `hash`), `keptFound` (whether the `--expect` hash was
 found; null without one) and `sinceKept` (what the entries after it say of
 the logs: `moved`, each with `from`, `file` and `at`, and `deleted`,
-`finished` and `started`, which are file names; null if there is none).
+`finished`, `restored` and `started`, which are file names; null if there is
+none).
 
 It ends with status 0 when everything is as recorded, 1 when something is not
 or the folder has no record, and 2 for a command line it does not understand.

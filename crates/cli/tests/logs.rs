@@ -191,6 +191,7 @@ async fn it_names_what_the_record_says_was_deleted() {
         "quick connect/r1/{}",
         log.file_name().unwrap().to_str().unwrap()
     );
+    let bytes = fs::read(&log).unwrap();
     let mut lines = fs::read_to_string(&record).unwrap();
     let was = lines
         .lines()
@@ -234,6 +235,31 @@ async fn it_names_what_the_record_says_was_deleted() {
         said.contains("deleted ") && !said.contains("after the entry"),
         "{said}"
     );
+
+    // Lines after that can undo it: the log was elsewhere just then.
+    let mut prev = last.to_owned();
+    for (at, from, to) in [("2098", &*file, "x.log"), ("2100", "x.log", &*file)] {
+        let mut lines = fs::read_to_string(&record).unwrap();
+        lines.push_str(&format!(
+            "{{\"prev\":\"{prev}\",\"at\":\"{at}-12-22T10:00:00Z\",\"kind\":\"moved\",\"from\":\"{from}\",\"file\":\"{to}\"}}\n"
+        ));
+        fs::write(&record, lines).unwrap();
+        let json = cli(data.path(), &["logs", "check", "--json"]);
+        let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+        prev = json["last"]["hash"].as_str().unwrap().to_owned();
+    }
+    fs::write(&log, bytes).unwrap();
+    let kept = cli(data.path(), &["logs", "check", "--expect", last]);
+    let said = text(&kept.stdout);
+    assert_eq!(kept.status.code(), Some(0), "{said}");
+    assert!(
+        said.contains(&format!("restored   {file}: there again after the entry")),
+        "{said}"
+    );
+    assert!(said.contains("does not vouch for what is listed"), "{said}");
+    let json = cli(data.path(), &["logs", "check", "--json", "--expect", last]);
+    let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(json["sinceKept"]["restored"], serde_json::json!([file]));
 }
 
 /// What lines after a kept hash say of the logs from before it is named, as

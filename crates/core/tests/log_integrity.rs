@@ -10,7 +10,7 @@ mod support;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ use enodix_core::session::{
     SessionTarget, TerminalSize,
 };
 use enodix_core::workspace::{HostId, Workspace};
-use log_world::{case_counts, World};
+use log_world::{case_counts, FullWhen, World};
 use rand::RngExt;
 use serde_json::{json, Value};
 use support::{next_state, output_ending_with, TestSshServer, PROMPT};
@@ -875,6 +875,102 @@ async fn a_log_that_gave_up_is_recorded_as_it_was_left() {
     assert_eq!(whole.unchanged, 1);
     let record = fs::read_to_string(&records(temp.path())[0]).unwrap();
     assert!(record.contains("\"readBack\":true"), "{record}");
+}
+
+/// A log moves with its host while it is written, another host gets that
+/// name and logs to a file of the same name, and then the first log cannot be
+/// written any more: what is recorded of it is what it holds, not the other.
+#[tokio::test]
+async fn a_log_that_gave_up_after_its_host_was_renamed_is_not_taken_for_another() {
+    let server = TestSshServer::start().await;
+    let temp = TempDir::new().unwrap();
+    let lab = temp.path().join("lab");
+    let mut workspace = workspace(&lab, &server);
+    let logs = LogFolder::new(temp.path().join("logs"))
+        .with_name_template(LogNameTemplate::parse("{address}").unwrap());
+    let id = HostId::new("Lab/r1.yaml");
+    let full = Arc::new(AtomicBool::new(false));
+    let disk = full.clone();
+    let log = logs.host_log(&workspace, &id).unwrap();
+    let log = log.with_sink(move |file| Box::new(FullWhen(file, disk.clone())));
+    let mut first = open(&server, log).await;
+    first.run("lines 1").await;
+
+    let host = fs::read_to_string(lab.join("Lab/r1.yaml")).unwrap();
+    let moved = workspace.rename_host(&id, "core-1").unwrap();
+    let records = SessionRecords::new();
+    let left = history::carry(
+        &workspace,
+        &moved.hosts,
+        &logs,
+        &ConfigStore::new(temp.path().join("configs")),
+        Some(history::Sessions {
+            manager: &first.manager,
+            records: &records,
+        }),
+    )
+    .left;
+    assert_eq!(left, []);
+    fs::write(lab.join("Lab/r1.yaml"), host).unwrap();
+    let workspace = Workspace::open(&lab).unwrap();
+    logged(&server, &logs, logs.host_log(&workspace, &id).unwrap()).await;
+
+    full.store(true, Ordering::SeqCst);
+    first
+        .manager
+        .write(first.id, b"lines 3\r".to_vec())
+        .unwrap();
+    while !matches!(
+        first.events.next().await.unwrap(),
+        SessionEvent::LogFailed(_)
+    ) {}
+    first.close().await;
+    assert!(wait_until_recorded(logs.root(), LONG));
+
+    let whole = check(logs.root());
+    assert!(whole.passed, "{whole:#?}");
+    assert_eq!((whole.unchanged, whole.unfinished.len()), (2, 0));
+}
+
+/// The clock was two hours ahead as the record began. Right after it is put
+/// right, a session deletes an old log and a host is renamed.
+#[tokio::test]
+async fn what_the_app_does_after_its_clock_was_put_right_passes() {
+    let server = TestSshServer::start().await;
+    let temp = TempDir::new().unwrap();
+    let mut workspace = workspace(&temp.path().join("lab"), &server);
+    let logs = LogFolder::new(temp.path().join("logs"));
+    let hosts = logs.root().join("quick connect");
+    fs::create_dir_all(hosts.join("r1")).unwrap();
+    let old = hosts.join("r1").join("2026-01-01_10-00-00.log");
+    fs::write(&old, "a log of an older version\n").unwrap();
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(100 * 86_400);
+    let file = File::options().write(true).open(&old).unwrap();
+    file.set_modified(long_ago).unwrap();
+    drop(file);
+    // The first lines are of now, and now was two hours ago.
+    logged(&server, &logs, logs.quick_log("r2")).await;
+    let id = HostId::new("Lab/r1.yaml");
+    logged(&server, &logs, logs.host_log(&workspace, &id).unwrap()).await;
+    let first = check(logs.root());
+    assert_eq!((first.passed, first.earlier.len()), (true, 1), "{first:#?}");
+
+    let clock = Clock::new(Local::now() - chrono::Duration::hours(2));
+    let log = clock.tell(logs.quick_log("r1")).with_keep_days(Some(30));
+    logged(&server, &logs, log).await;
+    assert!(!old.exists());
+    let after = check(logs.root());
+    assert!(after.passed, "{after:#?}");
+    assert_eq!((after.unchanged, after.deleted.len()), (3, 1));
+
+    // The app takes the time of a move from the computer.
+    let moved = workspace.rename_host(&id, "core-1").unwrap();
+    let configs = ConfigStore::new(temp.path().join("configs"));
+    let left = history::carry(&workspace, &moved.hosts, &logs, &configs, None).left;
+    assert_eq!(left, []);
+    assert!(wait_until_recorded(logs.root(), LONG));
+    let after = check(logs.root());
+    assert!(after.passed, "{after:#?}");
 }
 
 #[tokio::test]
@@ -1787,6 +1883,14 @@ async fn a_life_of_a_log_folder(seed: u64) {
     };
     let before = check_logs(&world.root, Some(&kept)).unwrap();
     assert!(before.passed, "seed {seed}: {:#?}\n{before:#?}", world.did);
+    // The end of every other one is known, also if it could not be written
+    // any more.
+    let mut open = before.unfinished.iter();
+    assert!(
+        open.all(|log| log.contains("/crashed-")),
+        "seed {seed}: {:#?}\n{before:#?}",
+        world.did
+    );
     let root = world.root.clone();
     if let Some(tampered) = log_world::tamper(world.rng(), &root, &kept, &before) {
         let after = check_logs(&root, Some(&kept)).unwrap();

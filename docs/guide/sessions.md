@@ -986,11 +986,14 @@ What it proves, and what it does not:
   (it was open by then, or from before the record began, so the kept line does
   not vouch for what it holds). Look at that list: someone who removes or
   renames a log can add such a line for it, and only you know whether a host
-  was renamed. Those three are all that such lines can explain. One line
+  was renamed. A log that was gone by then and is there by those lines is named
+  as **restored**: the app never does that. Those are all that such lines can
+  explain. One line
   explains the deletion of one log, never of a folder with what is in it, and
   any other log that is not there as it was makes the check fail. So does a
   line the app never writes, such as one that moves a log to the name it
-  has. Logs **started** since are counted, and `--json` names them:
+  has, or that moves more logs, or to longer names, than the check follows.
+  Logs **started** since are counted, and `--json` names them:
   the hash does not cover them, and one can be a file somebody put there with
   the lines for it. Lines cut off the end after the kept one are not noticed.
 - It says nothing about what happened before a log was finished, about who
@@ -1015,6 +1018,8 @@ Details:
   record says so; the check does not take it for a change.
 - If the computer's clock is set back, the record goes on in its newest day's
   file: a finished day is never written again.
+- A file name that is not valid text (Linux allows any bytes in one) is shown
+  with those bytes as `\xNN`.
 - The app never deletes the record's files. They take about 600 bytes per
   log. If you delete old ones, the check says that the day before the first
   one left is missing.
@@ -1030,8 +1035,9 @@ Details:
 - Each line of the record says when the thing happened, which can be a while
   before it was written. The check goes through them in that order; the first
   lines say when it was looked which logs were there. Where the times cannot
-  be right (the clock was set back), it goes by the order of the lines. That
-  does not always help: computers that log to one share should agree on the
+  be right (the clock was set back, also to before the record began), it takes
+  the lines before that and those after it by themselves, or goes by the order
+  of the lines. That does not always help: computers that log to one share should agree on the
   time. If they do not, or the clock is set back, and a name is used again
   soon after its log was renamed or deleted, the check can take one log for
   the other and tell it as missing or changed. The times are in milliseconds:

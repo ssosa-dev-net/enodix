@@ -15,8 +15,10 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use enodix_core::configs::ConfigStore;
@@ -139,6 +141,24 @@ struct Open {
     app: usize,
     id: SessionId,
     events: SessionEvents,
+    /// The disk its log is on is full.
+    full: Arc<AtomicBool>,
+}
+
+/// A disk that is full from when a test says so.
+pub struct FullWhen(pub fs::File, pub Arc<AtomicBool>);
+
+impl Write for FullWhen {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.1.load(Ordering::SeqCst) {
+            return Err(io::Error::other("the disk is full"));
+        }
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
 }
 
 pub struct World {
@@ -295,8 +315,16 @@ impl World {
             proxy: None,
         });
         let size = TerminalSize { cols: 80, rows: 24 };
+        let full = Arc::new(AtomicBool::new(false));
+        let disk = full.clone();
+        let log = log.with_sink(move |file| Box::new(FullWhen(file, disk.clone())));
         let (id, events) = self.apps[app].manager.open_logged(target, size, Some(log));
-        let mut open = Open { app, id, events };
+        let mut open = Open {
+            app,
+            id,
+            events,
+            full,
+        };
         open.until("up").await;
         if says_more {
             let word = format!("w{:08x}", self.rng.random::<u32>());
@@ -319,6 +347,15 @@ impl World {
 
     async fn finish_one(&mut self, one: usize) {
         let mut open = self.open.remove(one);
+        if self.rng.random_bool(0.2) {
+            // Its log ends before it does.
+            self.did
+                .push(format!("a log of app {} cannot be written", open.app));
+            open.full.store(true, Ordering::SeqCst);
+            let line = b"and so on\r".to_vec();
+            self.apps[open.app].manager.write(open.id, line).unwrap();
+            open.until_the_log_fails().await;
+        }
         self.did.push(format!("app {} ends a session", open.app));
         self.apps[open.app].manager.close(open.id).unwrap();
         open.until_closed().await;
@@ -490,6 +527,17 @@ impl Open {
         }
     }
 
+    async fn until_the_log_fails(&mut self) {
+        loop {
+            let event = tokio::time::timeout(LONG, self.events.next()).await;
+            match event.unwrap().unwrap() {
+                SessionEvent::Output(bytes) => self.events.acknowledge(bytes.len()),
+                SessionEvent::LogFailed(_) => return,
+                _ => {}
+            }
+        }
+    }
+
     async fn until_closed(&mut self) {
         loop {
             let event = tokio::time::timeout(LONG, self.events.next()).await;
@@ -533,6 +581,7 @@ impl Tampered {
             let since = check.since_kept.as_ref().unwrap();
             told.extend(since.moved.iter().flat_map(|log| [&log.from, &log.file]));
             told.extend(since.finished.iter().chain(&since.started));
+            told.extend(&since.restored);
         }
         let same = |a: &str, b: &str| a == b || (!self.case_counts && a.eq_ignore_ascii_case(b));
         let is_told = |name: &String| told.iter().any(|told| same(told, name));

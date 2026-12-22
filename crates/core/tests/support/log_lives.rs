@@ -83,13 +83,15 @@ pub const FOLDERS: [&str; 5] = ["r1", "r2", "sw1", "SW1", "R1"];
 #[derive(Clone, Debug)]
 pub struct Log {
     pub folder: String,
-    pub name: &'static str,
+    pub name: String,
     /// Its id, and the name it was started with; `None`: from before the
     /// record.
     pub known: Option<(String, String)>,
     pub text: String,
     /// Which copy of the app writes it.
     pub open: Option<usize>,
+    /// Whether it was started before the clock was set back.
+    pub ahead: bool,
 }
 
 impl Log {
@@ -114,12 +116,16 @@ pub struct Lives {
     logs: usize,
     /// How likely something is written after each step.
     prompt: f64,
+    /// The clock is set back once, and no name is used again.
+    clock: bool,
+    /// The names of the logs that had moved by then, if it is.
+    moved: Vec<String>,
     /// For who reads that a seed failed.
     pub did: Vec<String>,
 }
 
 impl Lives {
-    pub fn new(seed: u64, case_counts: bool) -> Self {
+    pub fn new(seed: u64, case_counts: bool, clock: bool) -> Self {
         let mut rng = StdRng::seed_from_u64(seed);
         let apps = rng.random_range(1..4);
         let prompt = [0.1, 0.4, 0.8][rng.random_range(0..3)];
@@ -134,6 +140,8 @@ impl Lives {
             case_counts,
             logs: 0,
             prompt,
+            clock,
+            moved: Vec::new(),
             did: Vec::new(),
         };
         for folder in FOLDERS {
@@ -141,14 +149,31 @@ impl Lives {
                 lives.did.push(format!("{folder}/a.log is older"));
                 lives.disk.push(Log {
                     folder: folder.into(),
-                    name: "a.log",
+                    name: if clock {
+                        format!("old {folder}.log")
+                    } else {
+                        "a.log".into()
+                    },
                     known: None,
                     text: format!("old {folder}"),
                     open: None,
+                    ahead: false,
                 });
             }
         }
-        for _ in 0..lives.rng.random_range(4..40) {
+        let steps = lives.rng.random_range(4..40);
+        let mut back = clock.then(|| lives.rng.random_range(0..steps));
+        for step in 0..steps {
+            if back.is_some_and(|back| back <= step) && !lives.lines.is_empty() {
+                back = None;
+                // All copies are on one computer, and what they did just
+                // before it is written by then.
+                (0..apps).for_each(|app| lives.write_all(app));
+                let by = [300, 2_000, 7_200_000][lives.rng.random_range(0..3)];
+                lives.did.push(format!("the clock is set back by {by}"));
+                lives.now -= by;
+                lives.disk.iter_mut().for_each(|log| log.ahead = true);
+            }
             lives.step();
         }
         // Whoever is first writes all it has, and so on.
@@ -191,6 +216,12 @@ impl Lives {
         let least = i64::from(app != self.last);
         self.now += self.rng.random_range(least..4);
         self.last = app;
+    }
+
+    fn write_all(&mut self, app: usize) {
+        while !self.waiting[app].is_empty() {
+            self.write(app);
+        }
     }
 
     /// `app` writes some of its lines.
@@ -247,7 +278,11 @@ impl Lives {
     fn start(&mut self, app: usize) {
         let folder = self.folder();
         let folder = self.on_disk(folder);
-        let name = ["a.log", "b.log"][self.rng.random_range(0..2)];
+        let name = if self.clock {
+            format!("{}.log", self.logs)
+        } else {
+            ["a.log", "b.log"][self.rng.random_range(0..2)].to_owned()
+        };
         let taken = |log: &Log| log.folder == folder && log.name == name;
         if self.disk.iter().any(taken) {
             return;
@@ -265,6 +300,7 @@ impl Lives {
                 format!("t{}", self.logs)
             },
             open: Some(app),
+            ahead: false,
         };
         let file = log.file();
         self.does(app, format!("{id} starts as {file}"), started(&file, &id));
@@ -307,8 +343,19 @@ impl Lives {
         if from == to || (!only_case && taken) {
             return;
         }
-        // Whole, which one with no logs in it is too, or log by log.
-        let whole = only_case || !any || self.rng.random_bool(0.4);
+        // Nor can one that goes back to a name it had be told from one that
+        // came from there, if the clock was set back between.
+        let had = |(_, line): &Entry| {
+            let from = line["from"].as_str().unwrap_or_default();
+            let folder = from.split('/').nth(1).unwrap_or_default();
+            self.same(folder, to)
+        };
+        if self.clock && !only_case && self.lines.iter().any(had) {
+            return;
+        }
+        // Whole, which one with no logs in it is too, or log by log: with
+        // sessions in it, the app does it whole only for the case of a name.
+        let whole = only_case || (!self.clock && (!any || self.rng.random_bool(0.4)));
         if whole {
             let entry = moved(&there(&from), &there(to));
             self.does(app, format!("folder {from} is {to}"), entry);
@@ -319,6 +366,9 @@ impl Lives {
             }
             let was = self.disk[n].file();
             self.disk[n].folder = to.into();
+            if self.clock && !self.disk[n].ahead {
+                self.moved.push(self.disk[n].name.clone());
+            }
             if !whole {
                 let is = self.disk[n].file();
                 self.does(app, format!("{was} is {is}"), moved(&was, &is));
@@ -333,8 +383,11 @@ impl Lives {
         let mut n = 0;
         while n < self.disk.len() {
             let log = &self.disk[n];
-            // A day old at least: older than the wait for the first lines.
-            let is_new = self.lines.is_empty() && log.known.is_some();
+            // A day old at least: older than the wait for the first lines,
+            // and than what a clock is set back by. One that moved before
+            // that is not told then from another that had the name earlier.
+            let is_new = (self.lines.is_empty() || log.ahead) && log.known.is_some()
+                || self.moved.contains(&log.name);
             // It knows its own that are open, and not the others'.
             let is_kept = is_new || log.open == Some(app);
             if log.folder != folder || is_kept || self.rng.random_bool(0.4) {
@@ -388,7 +441,15 @@ pub fn case_counts(root: &Path) -> bool {
 /// The life of `seed` in `root`, and, if it `is_there`, what is on the disk
 /// after it.
 pub fn lived(seed: u64, root: &Path, is_there: bool) -> Lives {
-    let lives = Lives::new(seed, case_counts(root));
+    on_the_disk(Lives::new(seed, case_counts(root), false), root, is_there)
+}
+
+/// The same, with the clock set back once: no name is used twice.
+pub fn lived_with_a_clock_set_back(seed: u64, root: &Path) -> Lives {
+    on_the_disk(Lives::new(seed, case_counts(root), true), root, true)
+}
+
+fn on_the_disk(lives: Lives, root: &Path, is_there: bool) -> Lives {
     for log in lives.disk.iter().filter(|_| is_there) {
         put(root, &log.file(), &log.text);
     }
