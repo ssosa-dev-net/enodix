@@ -16,8 +16,8 @@ use enodix_core::approvals::{
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::{MemoryStore, Profiles};
 use enodix_core::job::{
-    self, HostState, JobOptions, JobStep, JobTarget, LoginBackup, LoginBackupGate, SessionLogin,
-    StartError,
+    self, HostState, JobEvent, JobOptions, JobStep, JobTarget, LoginBackup, LoginBackupGate,
+    SessionLogin, StartError,
 };
 use enodix_core::platform::{built_in_platform, PlatformDefinition, PlatformInUse, PlatformSource};
 use enodix_core::workspace::{HostId, Workspace};
@@ -381,6 +381,84 @@ async fn an_approval_taken_back_after_the_start_refuses_the_host_at_its_turn() {
     assert!(reason.contains("not approved on this computer"), "{reason}");
     assert!(reason.contains("nothing was sent to it"), "{reason}");
     assert_eq!(server.connections(), 0);
+}
+
+/// The same for a host that waits for its place while another runs: it is
+/// looked at again once it holds the place, for every kind of job that goes
+/// by the definition.
+#[tokio::test]
+async fn an_approval_taken_back_while_a_host_waits_for_its_place_refuses_it() {
+    let platforms = format!("{OWN}  show_config: show running-config\n  file_folder: /up\n");
+    for step in ["snippet", "backup", "file"] {
+        let servers = [
+            TestSshServer::start_device("r1").await,
+            TestSshServer::start_device("r2").await,
+        ];
+        let lab = Lab::new(&[
+            ("_platforms.yaml", platforms.clone()),
+            ("_snippets.yaml", "Show: show hostname\n".into()),
+            ("r1.yaml", host(&servers[0], "mine", "")),
+            ("r2.yaml", host(&servers[1], "mine", "")),
+        ]);
+        for server in &servers {
+            let device = lab.folder(&format!("device-{}", server.port()));
+            fs::create_dir(device.join("up")).unwrap();
+            server.serve_sftp(&device);
+        }
+        let image = lab.folder("local").join("image.bin");
+        fs::write(&image, b"hello").unwrap();
+        let step_of_job = match step {
+            "snippet" => snippet("Show"),
+            "backup" => JobStep::ConfigBackup,
+            _ => JobStep::SendFile {
+                file: image.to_string_lossy().into_owned(),
+                destination: String::new(),
+                overwrite: false,
+            },
+        };
+        let approvals = Approvals::in_data_folder(&lab.folder("data"));
+        approvals
+            .approve_platform(lab.workspace.platform("mine").unwrap())
+            .unwrap();
+        let plan = lab.plan(&folder(""), &step_of_job);
+        assert_eq!(plan.hosts.len(), 2, "{:?}", plan.skipped);
+        let options = JobOptions {
+            approvals,
+            parallel: 1,
+            configs: Some(ConfigStore::new(lab.folder("configs"))),
+            ..JobOptions::default()
+        };
+        let job = job::start(&support::manager(), plan, options).unwrap();
+        // Once the first host is at work: by then the other one waits.
+        let file = lab.folder("data").join(FILE_NAME);
+        let mut first: Option<HostId> = None;
+        let ran = support::jobs::follow(job, RUN_WITHIN, |_, event| {
+            let at_work = match event {
+                JobEvent::Output { host, text } => {
+                    (text.contains("enable") || text.contains("Sending")).then_some(host)
+                }
+                _ => None,
+            };
+            if let (Some(host), None) = (at_work, &first) {
+                first = Some(host.clone());
+                fs::remove_file(&file).unwrap();
+            }
+        })
+        .await;
+        let first = first.expect("one host was at work");
+        assert_eq!(ran.state(first.as_str()), &HostState::Done, "{step}");
+        let (waited, server) = match first.as_str() {
+            "r1.yaml" => ("r2.yaml", &servers[1]),
+            _ => ("r1.yaml", &servers[0]),
+        };
+        let reason = ran.failure(waited);
+        assert!(
+            reason.contains("not approved on this computer")
+                && reason.contains("nothing was sent to it"),
+            "{step}: {reason}"
+        );
+        assert_eq!(server.connections(), 0, "{step}");
+    }
 }
 
 /// A file job whose destination is the definition's file folder (none was

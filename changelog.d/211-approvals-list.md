@@ -25,6 +25,15 @@ Changed
 - When another copy of the app hangs while it saves an approval, this one
   waits a few seconds, not 30, before it says that the approval could not be
   saved [211].
+- Taken back while a job runs, the approval of a platform definition is gone
+  for every host still waiting: for its place, for a serial port or for a
+  secret manager. No command and no file goes to such a host [211].
+- Saving a platform definition in the app approves it on this computer as
+  you saved it, when it is new, or when the version you opened and the one it
+  replaces are the built-in one or were already approved here, so your own
+  definitions no longer ask at the next job. An edit to a definition someone else wrote and
+  you have not approved is saved without approving it, and pre-flight asks
+  as before. The tab says which after each save [212].
 
 Fixed
 
