@@ -131,6 +131,14 @@ const PROBES_UNANSWERED: u32 = 2;
 /// before the session stops asking it.
 const PROBES_BEFORE_ANSWER: u32 = 3;
 
+/// How long the connection that found the device waits for the secret
+/// manager's answer, to be used for the login then (#468): long enough for
+/// a manager that answers by itself. Some console ports take one connection
+/// at a time and are not free at once after it, so a second one would be
+/// turned away. A person takes longer, and the device's line and login time
+/// are not held for them.
+const FOUND_KEPT: Duration = Duration::from_secs(5);
+
 /// Runs one telnet session over `link` until it ends; `raw`: a raw TCP
 /// session (#133), which carries the bytes as they are, with no
 /// negotiation, no telnet probes and no BREAK.
@@ -141,9 +149,38 @@ pub(super) async fn run(
     approvals: crate::approvals::Approvals,
     link: &mut Link,
 ) -> CloseReason {
+    let mut found = None;
+    // An automatic reconnect whose answers a secret manager keeps: it is
+    // asked once the device answers (#468).
+    if link.login_answers_wait() {
+        let (prompter, asker, replies) = link.askers();
+        let reached = tokio::select! {
+            reached = reach(&target, &known_hosts, prompter, asker) => reached,
+            () = link.close_requested(&replies) => return CloseReason::ClosedLocally,
+        };
+        let mut device = match reached {
+            Ok(device) => device,
+            Err(error) => return CloseReason::Failed(error),
+        };
+        let resolved = {
+            let resolving = link.resolve_login_answers();
+            tokio::pin!(resolving);
+            tokio::select! {
+                resolved = &mut resolving => resolved,
+                () = tokio::time::sleep_until(device.until) => {
+                    device.connection = None;
+                    resolving.await
+                }
+            }
+        };
+        if let Some(reason) = resolved {
+            return reason;
+        }
+        found = Some(device);
+    }
     let (prompter, asker, replies) = link.askers();
     let connected = tokio::select! {
-        connected = connect(&target, &known_hosts, &approvals, prompter, asker) => connected,
+        connected = connect(&target, &known_hosts, &approvals, found, prompter, asker) => connected,
         () = link.close_requested(&replies) => return CloseReason::ClosedLocally,
     };
     let (mut reader, writer, jumps, address) = match connected {
@@ -436,36 +473,82 @@ pub(super) async fn run(
     reason
 }
 
+/// The device that [`reach`] found, for [`connect`].
+struct Found {
+    /// The jump hosts on the way, which stay connected.
+    jumps: Option<JumpConnections>,
+    /// The connection that found it, for a login that starts before
+    /// `until` ([`FOUND_KEPT`]).
+    connection: Option<Connection>,
+    until: tokio::time::Instant,
+}
+
+/// Finds out that the device accepts a connection (#468). Nothing is sent
+/// to the device.
+async fn reach(
+    target: &TelnetTarget,
+    known_hosts: &KnownHosts,
+    prompter: super::Prompter,
+    asker: super::HostKeyAsker,
+) -> Result<Found, OpenError> {
+    let asker = Arc::new(tokio::sync::Mutex::new(asker));
+    let jumps = open_jumps(target, known_hosts, prompter, &asker).await?;
+    let connection = open(target, jumps.as_ref(), &asker).await?;
+    Ok(Found {
+        jumps,
+        connection: Some(connection),
+        until: tokio::time::Instant::now() + FOUND_KEPT,
+    })
+}
+
+/// The connections to the target's jump hosts, if it has any.
+async fn open_jumps(
+    target: &TelnetTarget,
+    known_hosts: &KnownHosts,
+    prompter: super::Prompter,
+    asker: &tls::SharedAsker,
+) -> Result<Option<JumpConnections>, OpenError> {
+    if target.jump_hosts.is_empty() {
+        return Ok(None);
+    }
+    let proxy = target.proxy.as_ref();
+    ssh::open_jump_chain(&target.jump_hosts, proxy, known_hosts, asker, prompter)
+        .await
+        .map(Some)
+}
+
 /// Opens the connection to the device: directly, or through the jump hosts
 /// (whose host keys and logins are checked and asked as for SSH), the last
-/// of which opens it; over TLS if the target says so ([`tls`]). The jump
-/// connections are kept while it is in use. Also the address the device's
-/// socket is connected to, when this computer connects straight to it
-/// (#352).
+/// of which opens it; over TLS if the target says so ([`tls`]). If the
+/// device was `found` just now, that connection and its jump hosts are used.
+/// The jump connections are kept while it is in use. Also the address the
+/// device's socket is connected to, when this computer connects straight to
+/// it (#352).
 async fn connect(
     target: &TelnetTarget,
     known_hosts: &KnownHosts,
     approvals: &crate::approvals::Approvals,
+    found: Option<Found>,
     prompter: super::Prompter,
     asker: super::HostKeyAsker,
 ) -> Result<(Reader, Writer, Option<JumpConnections>, Option<IpAddr>), OpenError> {
     let asker = Arc::new(tokio::sync::Mutex::new(asker));
-    let jumps = if target.jump_hosts.is_empty() {
-        None
-    } else {
-        Some(
-            ssh::open_jump_chain(
-                &target.jump_hosts,
-                target.proxy.as_ref(),
-                known_hosts,
-                &asker,
-                prompter,
-            )
-            .await?,
-        )
+    let (jumps, kept) = match found {
+        Some(found) => (found.jumps, found.connection.zip(Some(found.until))),
+        None => {
+            let jumps = open_jumps(target, known_hosts, prompter, &asker).await?;
+            (jumps, None)
+        }
+    };
+    let first = || async {
+        match kept {
+            // Not once a question about the CA file has taken its time.
+            Some((connection, until)) if tokio::time::Instant::now() < until => Ok(connection),
+            _ => open(target, jumps.as_ref(), &asker).await,
+        }
     };
     let Some(options) = &target.tls else {
-        let (stream, address) = open(target, jumps.as_ref(), &asker).await?;
+        let (stream, address) = first().await?;
         let (reader, writer) = tokio::io::split(stream);
         return Ok((Box::new(reader), Box::new(writer), jumps, address));
     };
@@ -478,7 +561,7 @@ async fn connect(
         &asker,
     )
     .await?;
-    let (stream, address) = open(target, jumps.as_ref(), &asker).await?;
+    let (stream, address) = first().await?;
     let question = match tls::handshake(
         stream,
         &target.host,
@@ -538,6 +621,9 @@ fn split(
     (Box::new(reader), Box::new(writer), jumps, address)
 }
 
+/// What [`open`] opens.
+type Connection = (tls::BoxedStream, Option<IpAddr>);
+
 /// A byte stream to the device: a TCP connection (through the proxy, if
 /// any), a proxy command's (asked about through `asker`), or the channel
 /// the last of `jumps` opens to it; with the address its socket is
@@ -546,7 +632,7 @@ async fn open(
     target: &TelnetTarget,
     jumps: Option<&JumpConnections>,
     asker: &tls::SharedAsker,
-) -> Result<(tls::BoxedStream, Option<IpAddr>), OpenError> {
+) -> Result<Connection, OpenError> {
     let Some(jumps) = jumps else {
         let carried = super::proxy::open(
             target.proxy.as_ref(),

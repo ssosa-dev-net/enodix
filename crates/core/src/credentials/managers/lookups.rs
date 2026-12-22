@@ -651,6 +651,15 @@ impl SecretLookups {
         }
     }
 
+    /// Whether `wanted` is answered without asking the manager now.
+    fn holds(&self, wanted: &Wanted) -> bool {
+        let asker = self.asker();
+        let mut state = self.shared.state();
+        state.drop_expired();
+        state.failure(&asker, &wanted.reference).is_some()
+            || state.held.contains_key(&(asker, wanted.reference.clone()))
+    }
+
     fn asker(&self) -> Asker {
         (self.scope.id, self.refused.clone())
     }
@@ -746,6 +755,12 @@ impl ManagedSecret {
     /// The secret, asked for now.
     pub(crate) async fn get(&self) -> Result<SecretValue, SecretFailure> {
         self.lookups.fetch(&self.wanted).await
+    }
+
+    /// Whether [`Self::get`] asks nobody now: it was read a moment ago
+    /// ([`LOOKUP_HOLD`]).
+    pub(crate) fn is_held(&self) -> bool {
+        self.lookups.holds(&self.wanted)
     }
 
     /// The device refused `value`, which this gave: see

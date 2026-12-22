@@ -141,3 +141,40 @@ fn the_preferences_name_the_client_and_a_session_says_why_it_gave_nothing() {
     assert_eq!(app.call("secret_lookups_waiting", json!({})), json!([]));
     assert_eq!(app.call("secret_lookup_stop", json!({ "id": 1 })), false);
 }
+
+/// #468: the try of the countdown finds the device down and asks nobody,
+/// also once the session's workspace is no longer the one open; a
+/// reconnect by hand asks at once.
+#[test]
+fn the_automatic_reconnect_asks_no_manager_while_the_device_is_down() {
+    let temp = TempDir::new().unwrap();
+    let app = TestApp::start();
+    app.open_workspace(&workspace(&temp));
+    save_lab(&app);
+    // No client is found: whoever would ask the manager is told so.
+    let asked = |state: &Value| state.to_string().contains("was not found on the PATH");
+    let mut session = app.open_session(json!({ "kind": "host", "id": "r1.yaml" }));
+    assert!(asked(&session.closed()));
+
+    session.reconnect_by_itself().expect("the host reconnects");
+    let closed = session.closed();
+    assert!(!asked(&closed), "{closed}");
+    assert!(closed.to_string().contains("refused"), "{closed}");
+    session.reconnect().expect("the host reconnects");
+    assert!(asked(&session.closed()));
+
+    let other = temp.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    app.open_workspace(&other);
+    let reconnected = session
+        .reconnect_by_itself()
+        .expect("it reconnects as made");
+    assert!(
+        reconnected.to_string().contains("not open"),
+        "{reconnected}"
+    );
+    let closed = session.closed();
+    assert!(!asked(&closed), "{closed}");
+    session.reconnect().expect("it reconnects as made");
+    assert!(asked(&session.closed()));
+}

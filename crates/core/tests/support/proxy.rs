@@ -9,8 +9,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -148,6 +149,65 @@ impl Drop for LinkProxy {
     fn drop(&mut self) {
         self.task.abort();
         self.cut();
+    }
+}
+
+/// A line of a console server (#468): takes one connection at a time, says
+/// that it is in use to any other and closes that one, and is free again
+/// only `FREED_AFTER` after a connection ended.
+pub struct ConsoleLine {
+    port: u16,
+    task: tokio::task::JoinHandle<()>,
+    free: watch::Receiver<bool>,
+}
+
+impl ConsoleLine {
+    const FREED_AFTER: Duration = Duration::from_secs(1);
+
+    /// A line to the telnet server at `upstream` on the loopback address.
+    pub async fn start(upstream: u16) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (is_free, free) = watch::channel(true);
+        let is_free = Arc::new(is_free);
+        let task = tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                if !is_free.send_replace(false) {
+                    tokio::spawn(async move {
+                        let _ = client.write_all(b"Port in use\r\n").await;
+                        let _ = client.shutdown().await;
+                        // A close with input unread would be a reset.
+                        let _ = client.read_to_end(&mut Vec::new()).await;
+                    });
+                    continue;
+                }
+                let is_free = is_free.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut server) = TcpStream::connect(("127.0.0.1", upstream)).await {
+                        let _ = copy_bidirectional(&mut client, &mut server).await;
+                    }
+                    drop(client);
+                    tokio::time::sleep(Self::FREED_AFTER).await;
+                    is_free.send_replace(true);
+                });
+            }
+        });
+        Self { port, task, free }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Waits until the line takes a connection again.
+    pub async fn freed(&mut self) {
+        self.free.wait_for(|free| *free).await.unwrap();
+    }
+}
+
+impl Drop for ConsoleLine {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 

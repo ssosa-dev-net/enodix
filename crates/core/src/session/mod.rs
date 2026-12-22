@@ -627,7 +627,8 @@ pub enum SshAuth {
     Prompt,
     /// The password, or the passphrase of a private key, is read from the
     /// team's secret manager when the login needs it (#177), before
-    /// anything goes to the device.
+    /// anything of the login goes to the device. An automatic reconnect
+    /// first finds out that the device answers (#468).
     Managed(Box<ManagedAuth>),
 }
 
@@ -1389,6 +1390,12 @@ pub enum OpenError {
     /// login's secret (#177): nothing was sent to the device.
     #[error("{0}")]
     SecretManager(SecretFailure),
+    /// The same for a jump host's login on an automatic reconnect, when
+    /// nobody answered the manager (#468). The device behind that jump host
+    /// can only be tried once it is logged in to, so it may be down all the
+    /// while: the session goes on trying by itself.
+    #[error("{0}")]
+    SecretManagerUnanswered(SecretFailure),
 }
 
 /// The step of opening a session at which the device (or the jump host
@@ -1607,7 +1614,8 @@ impl OpenError {
             | Self::Unreachable { .. }
             | Self::ConnectionRefused { .. }
             | Self::Connect(_)
-            | Self::ClosedBeforeLogin => true,
+            | Self::ClosedBeforeLogin
+            | Self::SecretManagerUnanswered(_) => true,
             // Only before anything of the login was sent: from the login
             // on, the credentials may have reached an AAA server (RADIUS,
             // TACACS+) that counts each try against the account.
@@ -2418,7 +2426,7 @@ impl SessionManager {
             },
         );
         let entry = sessions.get_mut(&id).expect("just added");
-        let events = self.start(id, entry, size, parent);
+        let events = self.start(id, entry, size, parent, false);
         Ok((id, events))
     }
 
@@ -2436,6 +2444,29 @@ impl SessionManager {
         id: SessionId,
         size: TerminalSize,
     ) -> Result<SessionEvents, SessionError> {
+        self.reconnect_as_made(id, size, false)
+    }
+
+    /// [`Self::reconnect`] for the automatic reconnect (#24), with nobody
+    /// at the window perhaps: a secret manager is asked for a login's
+    /// secret only once the device (or the jump host the login is for) was
+    /// found to answer (#468). A secret still held is used as ever.
+    ///
+    /// Must be called from within a Tokio runtime.
+    pub fn reconnect_automatically(
+        &self,
+        id: SessionId,
+        size: TerminalSize,
+    ) -> Result<SessionEvents, SessionError> {
+        self.reconnect_as_made(id, size, true)
+    }
+
+    fn reconnect_as_made(
+        &self,
+        id: SessionId,
+        size: TerminalSize,
+        automatic: bool,
+    ) -> Result<SessionEvents, SessionError> {
         let mut sessions = self.inner.sessions();
         let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
         if entry.open.is_some() {
@@ -2443,7 +2474,7 @@ impl SessionManager {
         }
         let parent = parent_commands(&sessions, entry.channel_of);
         let entry = sessions.get_mut(&id).expect("just found");
-        Ok(self.start(id, entry, size, parent))
+        Ok(self.start(id, entry, size, parent, automatic))
     }
 
     /// Opens the closed session `id` to a workspace host again, in place
@@ -2460,7 +2491,7 @@ impl SessionManager {
         size: TerminalSize,
         options: OpenOptions,
     ) -> Result<SessionEvents, SessionError> {
-        self.reconnect_host_checked(id, session, size, options, None)
+        self.reconnect_host_checked(id, session, size, options, None, false)
     }
 
     fn reconnect_host_checked(
@@ -2470,6 +2501,7 @@ impl SessionManager {
         size: TerminalSize,
         options: OpenOptions,
         as_of: Option<u64>,
+        automatic: bool,
     ) -> Result<SessionEvents, SessionError> {
         // Under the sessions' lock, which `forget_logins` holds while it
         // counts: no lock can come between the check and the keeping.
@@ -2502,7 +2534,7 @@ impl SessionManager {
                 .map(|log| log.with_ticket(ticket.as_deref()));
         }
         entry.origin = Some(session.origin);
-        Ok(self.start(id, entry, size, parent))
+        Ok(self.start(id, entry, size, parent, automatic))
     }
 
     /// [`Self::reconnect_host`], refused with [`SessionError::VaultLocked`]
@@ -2519,7 +2551,23 @@ impl SessionManager {
         options: OpenOptions,
         as_of: u64,
     ) -> Result<SessionEvents, SessionError> {
-        self.reconnect_host_checked(id, session, size, options, Some(as_of))
+        self.reconnect_host_checked(id, session, size, options, Some(as_of), false)
+    }
+
+    /// [`Self::reconnect_host_as_of`] for the automatic reconnect, with
+    /// `session` from [`Reconnection::work_out_automatically`]: a secret
+    /// manager is asked as [`Self::reconnect_automatically`] says.
+    ///
+    /// Must be called from within a Tokio runtime.
+    pub fn reconnect_host_automatically_as_of(
+        &self,
+        id: SessionId,
+        session: HostSession,
+        size: TerminalSize,
+        options: OpenOptions,
+        as_of: u64,
+    ) -> Result<SessionEvents, SessionError> {
+        self.reconnect_host_checked(id, session, size, options, Some(as_of), true)
     }
 
     /// How many times the kept logins were dropped so far
@@ -2741,13 +2789,15 @@ impl SessionManager {
 
     /// Starts the transport of the session `id` described by `entry`; a
     /// second channel asks for its shell through `parent`, the commands of
-    /// the session it is on (`None`: that one is not open).
+    /// the session it is on (`None`: that one is not open). `automatic`:
+    /// the session reconnects by itself.
     fn start(
         &self,
         id: SessionId,
         entry: &mut Entry,
         size: TerminalSize,
         parent: Option<mpsc::UnboundedSender<Command>>,
+        automatic: bool,
     ) -> SessionEvents {
         entry.connection = self.inner.next_connection.fetch_add(1, Ordering::Relaxed);
         let (command_tx, command_rx) = mpsc::unbounded_channel();
@@ -2941,12 +2991,17 @@ impl SessionManager {
                 moves,
                 login_answers,
                 lock_gate,
+                automatic,
             };
             link.state(SessionState::Connecting);
             let raw = matches!(target, SessionTarget::Raw(_));
             // What the session answers the device's questions with, if a
-            // secret manager keeps it (#177): before connecting.
-            let answers = if held_by_job {
+            // secret manager keeps it (#177): before connecting. A telnet
+            // session that reconnects by itself does it on the way, once
+            // the device answers (#468).
+            let once_reached =
+                matches!(target, SessionTarget::Telnet(_)) && link.asks_once_reached();
+            let answers = if held_by_job || once_reached {
                 None
             } else {
                 link.resolve_login_answers().await
@@ -3873,6 +3928,9 @@ struct Link {
     /// Ends the waits for the user if the vault locks meanwhile, when the
     /// connection holds a stored login (#355).
     lock_gate: Option<LockGate>,
+    /// The session reconnects by itself (#24): a secret manager is asked
+    /// only once the device answers (#468).
+    automatic: bool,
 }
 
 /// What ends a session's waits for the user when the vault locks (#355):
@@ -3947,6 +4005,24 @@ impl Link {
     /// read: its login watch answers nothing more (#355).
     fn login_locked(&self) -> bool {
         self.lock_gate.as_ref().is_some_and(LockGate::locked)
+    }
+
+    /// Whether the login answers' secrets are read only once the device
+    /// answers (#468): this is an automatic reconnect, and a secret manager
+    /// would be asked for one now.
+    fn asks_once_reached(&self) -> bool {
+        self.automatic
+            && self
+                .login_answers
+                .as_ref()
+                .is_some_and(|answers| answers.managed().iter().any(|secret| !secret.is_held()))
+    }
+
+    /// Whether a secret of the login answers has not been read yet.
+    fn login_answers_wait(&self) -> bool {
+        self.login_answers
+            .as_ref()
+            .is_some_and(|answers| !answers.managed().is_empty())
     }
 
     /// Reads the login answers' secrets that a secret manager keeps
@@ -4119,6 +4195,7 @@ impl Link {
             ids,
             password_refused: Arc::default(),
             trying: None,
+            automatic: self.automatic,
         };
         let asker = HostKeyAsker {
             events: events.clone(),
@@ -4457,6 +4534,7 @@ pub(crate) async fn open_jump_chain_unattended(
         ids,
         password_refused: Arc::default(),
         trying: None,
+        automatic: false,
     };
     let asker = HostKeyAsker {
         events,
@@ -4537,6 +4615,9 @@ struct Prompter {
     password_refused: Arc<AtomicBool>,
     /// The secret manager's password the hop being logged in to gets (#177).
     trying: Option<Arc<TriedPassword>>,
+    /// The session reconnects by itself: a hop's secret manager is asked
+    /// only once the hop answers (#468).
+    automatic: bool,
 }
 
 /// Whether the session being opened waits for the user (to answer login

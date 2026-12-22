@@ -224,7 +224,10 @@ impl TestTelnetServer {
         banner: Vec<Vec<u8>>,
         tls: Option<TlsAcceptor>,
     ) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let listener = match super::take_closed_port(port) {
+            Some(listener) => listener,
+            None => TcpListener::bind(("127.0.0.1", port)).await.unwrap(),
+        };
         let port = listener.local_addr().unwrap().port();
         let probes = Arc::<AtomicUsize>::default();
         let counted = probes.clone();

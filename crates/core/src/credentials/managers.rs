@@ -346,6 +346,8 @@ pub enum FailureReason {
     Locked,
     /// The person asked said no, or closed the question.
     Declined,
+    /// The manager itself gave up waiting for the person it asked.
+    Unanswered,
     /// No such vault, item, field, path or entry.
     NoSuchItem {
         reference: String,
@@ -405,6 +407,12 @@ enum Reach {
 }
 
 impl FailureReason {
+    /// Whether nobody answered the manager in time: the app's time ran
+    /// out, or the manager's own. Not a "no".
+    pub(crate) fn nobody_answered(&self) -> bool {
+        matches!(self, Self::TimedOut { .. } | Self::Unanswered)
+    }
+
     fn reach(&self) -> Reach {
         match self {
             Self::NotInstalled
@@ -415,9 +423,11 @@ impl FailureReason {
             | Self::Stopped
             | Self::VaultLocked
             | Self::Unavailable => Reach::Manager,
-            Self::NotSignedIn | Self::Locked | Self::Declined | Self::WrongPassphrase => {
-                Reach::Account
-            }
+            Self::NotSignedIn
+            | Self::Locked
+            | Self::Declined
+            | Self::Unanswered
+            | Self::WrongPassphrase => Reach::Account,
             Self::NoSuchItem { .. }
             | Self::SeveralItems { .. }
             | Self::NotDecrypted { .. }
@@ -455,6 +465,9 @@ impl FailureReason {
                 SecretManager::OnePassword => "it is locked. Unlock it and try again".into(),
             },
             Self::Declined => "the request was turned down. Try again and approve it".into(),
+            Self::Unanswered => {
+                "it asked for an approval or a passphrase, and nobody answered it in time. Try again and answer it".into()
+            }
             Self::NoSuchItem { reference } => {
                 format!("it has nothing at {reference}. Check the reference in the profile")
             }

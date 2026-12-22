@@ -364,6 +364,16 @@ refused login, a device that closes or stops answering during the login,
 and a jump host lost while a login runs through it are never tried again
 by themselves: reconnect by hand once you have checked the login.
 
+If the login comes from a [secret
+manager](credentials.md#secrets-kept-in-a-secret-manager), a try asks the
+manager only once the device answers, so you are not asked while it is still
+down. To find out, the app connects first. Over SSH it closes that
+connection before it asks, and connects again for the login. Over telnet it
+uses the same connection for the login if the manager answers within 5
+seconds; if not, it closes it and connects again once it has the login. A
+console server port that takes one connection at a time can turn that second
+connection away while it is not free again yet: then reconnect by hand.
+
 The count of tries starts again only after a session has stayed connected
 for a minute. A device that accepts the connection and drops it at once
 uses up the tries, rather than being reconnected every 2 s for ever.

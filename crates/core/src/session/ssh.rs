@@ -18,7 +18,7 @@ use russh::keys::{
 };
 use russh::{
     AgentAuthError, Channel, ChannelId, ChannelMsg, ChannelOpenFailure, ChannelWriteHalf,
-    Disconnect, MethodKind, MethodSet,
+    Disconnect, MethodKind, MethodSet, SshId,
 };
 
 use super::algorithms::{self, AlgorithmKind, NegotiationFailure};
@@ -2500,7 +2500,19 @@ async fn connect(
 ) -> Result<Reached, OpenError> {
     let user = prompter.user_wait();
     prompter.host = hop.host.to_owned();
-    let progress = Progress::new(Step::At(match (hop.proxy, &via) {
+    let progress = Progress::new(first_step(&hop, via.as_ref()));
+    within(
+        hop.connect_timeout,
+        user,
+        &progress,
+        connect_and_log_in(hop, via, known_hosts, asker, prompter, &progress),
+    )
+    .await
+}
+
+/// What connecting to `hop` waits for first.
+fn first_step(hop: &Hop<'_>, via: Option<&Via<'_>>) -> Step {
+    Step::At(match (hop.proxy, via) {
         (Some(proxy), None) => ConnectStage::Proxy {
             proxy: proxy.to_string(),
             host: hop.host.to_owned(),
@@ -2509,16 +2521,113 @@ async fn connect(
         _ => ConnectStage::Tcp {
             host: hop.host.to_owned(),
             port: hop.port,
-            via: via.as_ref().map(|via| via.name.to_owned()),
+            via: via.map(|via| via.name.to_owned()),
         },
-    }));
-    within(
-        hop.connect_timeout,
-        user,
-        &progress,
-        connect_and_log_in(hop, via, known_hosts, asker, prompter, &progress),
-    )
-    .await
+    })
+}
+
+/// A channel to `host` on `port` through the jump host `via`.
+async fn open_through(
+    via: &Via<'_>,
+    host: &str,
+    port: u16,
+) -> Result<Channel<client::Msg>, OpenError> {
+    via.connection
+        .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
+        .await
+        .map_err(|error| {
+            OpenError::Connect(format!(
+                "the jump host {} could not reach it ({})",
+                via.name,
+                forwarding_failure(&error)
+            ))
+        })
+}
+
+/// Finds out that `hop` answers as an SSH server, over a connection of its
+/// own that is ended again (#468): nobody is asked for a secret while the
+/// device is down, still starting, or hangs up before its version line (all
+/// its lines in use), and none waits half open for the person who is asked.
+/// Only the version line every connection starts with is sent: no login,
+/// and the host key is not looked at.
+async fn reach(
+    hop: &Hop<'_>,
+    via: Option<&Via<'_>>,
+    asker: &SharedAsker,
+    progress: &Progress,
+) -> Result<(), OpenError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut watch = None;
+    // Ends a proxy command with this connection.
+    let mut _guard = None;
+    let stream: super::tls::BoxedStream = match via {
+        None => {
+            let carried = super::proxy::open(
+                hop.proxy,
+                hop.host,
+                hop.port,
+                Some(hop.username),
+                hop.connect_timeout,
+                Some(asker),
+            )
+            .await?;
+            watch = carried.watch();
+            _guard = carried.guard();
+            carried.boxed()
+        }
+        Some(via) => Box::new(open_through(via, hop.host, hop.port).await?.into_stream()),
+    };
+    let first_bytes = FirstBytes::new();
+    progress.set(Step::Handshake(first_bytes.clone()));
+    let mut stream = Recording::new(stream, first_bytes.clone());
+    // Some servers wait for the client's line before they send theirs.
+    let ours = match client::Config::default().client_id {
+        SshId::Standard(id) => format!("{id}\r\n"),
+        SshId::Raw(id) => id.into_owned(),
+    };
+    // A device that hung up says so when it is read from.
+    let _ = stream.write_all(ours.as_bytes()).await;
+    let _ = stream.flush().await;
+    let mut buffer = [0; 1024];
+    let ended = loop {
+        if first_bytes.has_identification() {
+            return Ok(());
+        }
+        match stream.read(&mut buffer).await {
+            Ok(0) => break io::ErrorKind::UnexpectedEof.into(),
+            Ok(_) => {}
+            Err(error) => break error,
+        }
+    };
+    drop(stream);
+    let error = if first_bytes.is_empty() {
+        OpenError::ClosedBeforeLogin
+    } else {
+        handshake_broke(&ended)
+    };
+    Err(blame_proxy_command(error, watch, hop.proxy).await)
+}
+
+/// `error`, or the failure of the proxy command that carried the
+/// connection, with what it wrote to its standard error, when that is why
+/// it ended (#127).
+async fn blame_proxy_command(
+    error: OpenError,
+    watch: Option<super::proxy_command::CommandWatch>,
+    proxy: Option<&super::Proxy>,
+) -> OpenError {
+    match (&error, watch, proxy) {
+        (OpenError::ClosedBeforeLogin | OpenError::Connect(_), Some(watch), Some(proxy)) => {
+            match watch.failure().await {
+                Some(failure) => OpenError::Proxy {
+                    proxy: proxy.to_string(),
+                    failure,
+                },
+                None => error,
+            }
+        }
+        _ => error,
+    }
 }
 
 /// [`connect`] without the timeout; tells `progress` each step reached.
@@ -2533,8 +2642,24 @@ async fn connect_and_log_in(
     let SshAuth::Managed(from) = hop.auth else {
         return log_in_with(hop.auth, hop, via, known_hosts, asker, prompter, progress).await;
     };
-    // A secret kept in a secret manager is asked for first (#177).
-    let auth = from.resolve(prompter).await?;
+    // A secret kept in a secret manager is asked for first (#177); on an
+    // automatic reconnect once the hop answers, unless nobody would be
+    // asked (#468).
+    if prompter.automatic && !from.secret.is_held() {
+        reach(&hop, via.as_ref(), asker, progress).await?;
+        progress.set(first_step(&hop, via.as_ref()));
+    }
+    let auth = match from.resolve(prompter).await {
+        // Whether the device behind this jump host is up is not known yet.
+        Err(OpenError::SecretManager(failure))
+            if prompter.automatic
+                && hop.jump_host.is_some()
+                && failure.reason.nobody_answered() =>
+        {
+            return Err(OpenError::SecretManagerUnanswered(failure));
+        }
+        resolved => resolved?,
+    };
     let trying = from.trying(&auth);
     prompter.trying = trying.as_ref().map(|trying| trying.0.clone());
     let reached = log_in_with(&auth, hop, via, known_hosts, asker, prompter, progress).await;
@@ -2635,17 +2760,7 @@ async fn log_in_with(
                 client::connect_stream(config, stream, client).await
             }
             Some(via) => {
-                let channel = via
-                    .connection
-                    .channel_open_direct_tcpip(hop.host, u32::from(hop.port), "127.0.0.1", 0)
-                    .await
-                    .map_err(|error| {
-                        OpenError::Connect(format!(
-                            "the jump host {} could not reach it ({})",
-                            via.name,
-                            forwarding_failure(&error)
-                        ))
-                    })?;
+                let channel = open_through(&via, hop.host, hop.port).await?;
                 progress.set(Step::Handshake(first_bytes.clone()));
                 let stream = Recording::new(channel.into_stream(), first_bytes.clone());
                 client::connect_stream(config, stream, client).await
@@ -2677,23 +2792,10 @@ async fn log_in_with(
     .await;
     // Needed only for a failed negotiation: stop keeping what arrives.
     drop(first_bytes.take());
-    // The connection a proxy command carried ended: its own failure, with
-    // what it wrote to its standard error, says why (#127).
-    let connected = match (connected, watch, hop.proxy) {
-        (
-            Err(error @ (OpenError::ClosedBeforeLogin | OpenError::Connect(_))),
-            Some(watch),
-            Some(proxy),
-        ) => match watch.failure().await {
-            Some(failure) => Err(OpenError::Proxy {
-                proxy: proxy.to_string(),
-                failure,
-            }),
-            None => Err(error),
-        },
-        (connected, _, _) => connected,
+    let mut connection = match connected {
+        Ok(connection) => connection,
+        Err(error) => return Err(blame_proxy_command(error, watch, hop.proxy).await),
     };
-    let mut connection = connected?;
     progress.set(Step::At(ConnectStage::Login));
     prompter.login_begins();
     let agreed = negotiated
