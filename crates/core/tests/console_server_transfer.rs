@@ -465,8 +465,9 @@ async fn cancelling_before_binary_is_agreed_leaves_a_plain_session() {
     shell.terminal_is_back().await;
 }
 
-/// What is typed, and a break, wait for the transfer's end, in order; the
-/// terminal and its log see none of the file.
+/// What is typed (in the tab or in the multi-send group) and a break wait
+/// for the transfer's end, in order; the terminal and its log see none of
+/// the file.
 #[tokio::test]
 async fn typing_and_a_break_wait_for_the_end_and_the_log_holds_none_of_the_file() {
     let server = TestTelnetServer::start().await;
@@ -487,6 +488,14 @@ async fn typing_and_a_break_wait_for_the_end_and_the_log_holds_none_of_the_file(
     shell.type_in(format!("{PASSWORD}\r"));
     output_ending_with(&mut shell.events, TELNET_PROMPT).await;
 
+    // Another member of the multi-send group.
+    let (other, mut others) = shell
+        .manager
+        .open(SessionTarget::Telnet(server.target()), SIZE);
+    next_state(&mut others).await;
+    next_state(&mut others).await;
+    output_ending_with(&mut others, USERNAME_PROMPT).await;
+
     let file = shell.file("image.bin", &[b"SECRETDATA".as_slice(); 3000].concat());
     shell.run("rx").await;
     shell
@@ -495,6 +504,8 @@ async fn typing_and_a_break_wait_for_the_end_and_the_log_holds_none_of_the_file(
     shell.type_in("held ");
     shell.manager.send_break(shell.id).unwrap();
     shell.type_in("line\r");
+    let group = shell.manager.write_to_each(&[shell.id, other], b"group\r");
+    assert_eq!(group.written, [shell.id, other]);
     let mut shown = Vec::new();
     loop {
         match shell.events.next().await {
@@ -515,10 +526,14 @@ async fn typing_and_a_break_wait_for_the_end_and_the_log_holds_none_of_the_file(
     output_ending_with(&mut shell.events, TELNET_PROMPT).await;
     let seen = server.modem_seen();
     assert!(
-        seen[0].after.starts_with(b"held line\r"),
+        seen[0].after.starts_with(b"held line\rgroup\r"),
         "the device got {:?}",
         String::from_utf8_lossy(&seen[0].after)
     );
+    // The break came where it was sent: after `held `, before `line`.
+    let breaks = server.before_breaks();
+    assert_eq!(breaks.len(), 1);
+    assert!(breaks[0].ends_with("held "), "{breaks:?}");
     shell.type_in("breaks\r");
     let counted = output_ending_with(&mut shell.events, TELNET_PROMPT).await;
     assert!(String::from_utf8_lossy(&counted).contains("1\r\n"));
@@ -564,7 +579,7 @@ async fn a_waiting_transfer_is_probed_but_never_typed_into() {
     let mut shell = Shell::log_in_with(manager, SessionTarget::Telnet(target)).await;
     let file = shell.file("image.bin", &awkward(1000));
     let before = server.probes();
-    // The device asks for the file only after a second of silence.
+    // The device listens for a second before it asks for the file.
     shell.run("rx-slow").await;
     shell
         .start(ModemProtocol::Xmodem1k, TransferAction::Send(vec![file]))
@@ -574,6 +589,13 @@ async fn a_waiting_transfer_is_probed_but_never_typed_into() {
     output_ending_with(&mut shell.events, TELNET_PROMPT).await;
     let seen = server.modem_seen();
     assert_eq!(taken(&seen).len(), 1, "{seen:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&seen[0].before),
+        "",
+        "typed into the transfer"
+    );
+    // The text was only held back: at the prompt it is typed again.
+    output_ending_with(&mut shell.events, b"idle").await;
 }
 
 /// A connection that goes ends the transfer, saying why, and a file half
@@ -648,6 +670,189 @@ async fn a_pty_that_changes_bytes_fails_an_ssh_transfer_saying_so() {
         "{reason}"
     );
     shell.terminal_is_back().await;
+}
+
+/// The same receiving: the blocks arrive, each of them damaged.
+#[tokio::test]
+async fn a_pty_that_changes_bytes_fails_an_ssh_receive_saying_so() {
+    let server = TestSshServer::start().await;
+    let mut shell = Shell::over_ssh(&server).await;
+    for (program, protocol) in [
+        ("cooked sx", ModemProtocol::Xmodem1k),
+        ("cooked sb", ModemProtocol::Ymodem),
+        ("cooked sz", ModemProtocol::Zmodem),
+    ] {
+        let to = match protocol {
+            ModemProtocol::Xmodem1k => shell.folder.path().join("image.bin"),
+            _ => shell.folder.path().to_path_buf(),
+        };
+        shell.run(program).await;
+        shell
+            .start_with(protocol, TransferAction::Receive(to), QUICK)
+            .await;
+        let reason = shell.failed().await;
+        assert!(
+            reason.contains("no block got through") && reason.contains("terminal (PTY)"),
+            "{program}: {reason}"
+        );
+        shell.terminal_is_back().await;
+    }
+    assert_eq!(fs::read_dir(shell.folder.path()).unwrap().count(), 0);
+}
+
+/// ZMODEM escapes flow control and its own escape byte alone: a CR of the
+/// file is changed there too.
+#[tokio::test]
+async fn a_pty_that_changes_bytes_fails_a_zmodem_send_saying_so() {
+    let server = TestSshServer::start().await;
+    let mut shell = Shell::over_ssh(&server).await;
+    let file = shell.file("image.bin", &awkward(1000));
+    shell.run("cooked rz").await;
+    shell
+        .start_with(
+            ModemProtocol::Zmodem,
+            TransferAction::Send(vec![file]),
+            QUICK,
+        )
+        .await;
+    let reason = shell.failed().await;
+    assert!(
+        reason.contains("no block got through") && reason.contains("terminal (PTY)"),
+        "{reason}"
+    );
+    shell.terminal_is_back().await;
+}
+
+/// Nothing arrived at all: the device was not started, which says nothing
+/// of a PTY.
+#[tokio::test]
+async fn an_ssh_receive_nobody_starts_does_not_blame_the_pty() {
+    let server = TestSshServer::start().await;
+    for protocol in [ModemProtocol::Xmodem1k, ModemProtocol::Zmodem] {
+        let mut shell = Shell::over_ssh(&server).await;
+        let to = match protocol {
+            ModemProtocol::Xmodem1k => shell.folder.path().join("image.bin"),
+            _ => shell.folder.path().to_path_buf(),
+        };
+        shell
+            .start_with(
+                protocol,
+                TransferAction::Receive(to),
+                TransferTimeouts {
+                    start: Duration::from_millis(600),
+                    ..QUICK
+                },
+            )
+            .await;
+        let reason = shell.failed().await;
+        assert!(
+            reason.contains("did not start sending") && !reason.contains("PTY"),
+            "{protocol:?}: {reason}"
+        );
+    }
+}
+
+/// Closing the tab stops the device's program too, as on telnet: behind a
+/// console server the line outlives the session.
+#[tokio::test]
+async fn closing_a_session_during_a_transfer_tells_the_device() {
+    let telnet = TestTelnetServer::start().await;
+    let ssh = TestSshServer::start().await;
+    for over_ssh in [false, true] {
+        for running in [false, true] {
+            let mut shell = if over_ssh {
+                Shell::over_ssh(&ssh).await
+            } else {
+                Shell::over_telnet(&telnet).await
+            };
+            let file = shell.file("image.bin", &awkward(2_000_000));
+            shell.run(if running { "rx" } else { "rx-slow" }).await;
+            shell
+                .start(ModemProtocol::Xmodem1k, TransferAction::Send(vec![file]))
+                .await;
+            if running {
+                shell.status(|status| status.blocks > 3).await;
+            }
+            shell.type_in("held\r");
+            shell.manager.close(shell.id).unwrap();
+            let at = usize::from(running);
+            let seen = tokio::time::timeout(WAIT, async {
+                loop {
+                    let seen = if over_ssh {
+                        ssh.quirks().modem_seen()
+                    } else {
+                        telnet.modem_seen()
+                    };
+                    if let Some(seen) = seen.get(at) {
+                        return seen.clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("over SSH {over_ssh}, running {running}: not told"));
+            assert_eq!(
+                seen.ended,
+                Ended::CancelledBySession,
+                "over SSH {over_ssh}, running {running}"
+            );
+            // What was held for the transfer's end is not typed.
+            assert!(
+                !String::from_utf8_lossy(&seen.after).contains("held"),
+                "{seen:?}"
+            );
+        }
+    }
+}
+
+/// A device that states no size and never ends writes no more than the
+/// receive's total (#351): the transfer ends there and the file goes; a
+/// file of the batch that came whole before it stays.
+#[tokio::test]
+async fn a_file_that_never_ends_stops_at_the_total() {
+    let telnet = TestTelnetServer::start().await;
+    let ssh = TestSshServer::start().await;
+    for over_ssh in [false, true] {
+        for protocol in [ModemProtocol::Xmodem1k, ModemProtocol::Ymodem] {
+            let mut shell = if over_ssh {
+                Shell::over_ssh(&ssh).await
+            } else {
+                Shell::over_telnet(&telnet).await
+            };
+            let folder = shell.folder.path().to_path_buf();
+            let (program, to) = match protocol {
+                ModemProtocol::Ymodem => ("sb-endless", folder.clone()),
+                _ => ("sx-endless", folder.join("config.txt")),
+            };
+            shell.run(program).await;
+            let mut asked = request(
+                protocol,
+                TransferAction::Receive(to),
+                TransferTimeouts::default(),
+            );
+            asked.limits.bytes = 50_000;
+            shell.manager.start_transfer(shell.id, asked).await.unwrap();
+            let status = shell.ended().await;
+            let TransferState::Failed { reason } = &status.state else {
+                panic!("{status:?}");
+            };
+            assert!(
+                reason.contains("more than the 50000 bytes") && !reason.contains("PTY"),
+                "{reason}"
+            );
+            assert!(status.bytes <= 50_000, "{status:?}");
+            let left: Vec<_> = fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            let whole: &[&str] = match protocol {
+                ModemProtocol::Ymodem => &["first.bin"],
+                _ => &[],
+            };
+            assert_eq!(left, whole, "{protocol:?} over SSH {over_ssh}");
+            shell.terminal_is_back().await;
+        }
+    }
 }
 
 /// A hostile `rz` over telnet: the session reads it only as fast as it

@@ -10,7 +10,8 @@
 //! | `sx <bytes>`        | sends [`awkward`] bytes with XMODEM-1K            |
 //! | `sb <bytes>`        | sends two files of them with YMODEM               |
 //! | `rx-cut`, `sx-cut <bytes>` | the same, and the device cuts the connection after two blocks |
-//! | `rx-slow`           | waits a second before it asks for the file        |
+//! | `rx-slow`           | listens for a second before it asks for the file  |
+//! | `sx-endless`, `sb-endless` | sends a file that never ends, of no stated size |
 //! | `rx-refuse`         | takes a block that came damaged for one to ask again for |
 //! | `sz [<name> [<bytes>]]`, `rz`, `rzflood <pairs>` | ZMODEM; the last a hostile `rz` |
 
@@ -75,7 +76,6 @@ pub struct Program {
     peer: Peer,
     /// The device cuts the connection once the program ended.
     pub cuts: bool,
-    delay: Duration,
 }
 
 impl Program {
@@ -94,8 +94,20 @@ impl Program {
             silent_after: Some(2),
             ..Faults::default()
         };
+        let endless = Faults {
+            endless: true,
+            no_size: true,
+            ..Faults::default()
+        };
         let peer = match name {
-            "rx" | "rx-slow" => Peer::Modem(Role::ReceiveXmodem, Faults::default()),
+            "rx" => Peer::Modem(Role::ReceiveXmodem, Faults::default()),
+            "rx-slow" => Peer::Modem(
+                Role::ReceiveXmodem,
+                Faults {
+                    listen_first: Some(Duration::from_secs(1)),
+                    ..Faults::default()
+                },
+            ),
             "rx-cut" => Peer::Modem(Role::ReceiveXmodem, after_two),
             "rx-refuse" => Peer::Modem(
                 Role::ReceiveXmodem,
@@ -115,6 +127,22 @@ impl Program {
                 } else {
                     after_two
                 },
+            ),
+            "sx-endless" => Peer::Modem(
+                Role::SendXmodem {
+                    data: awkward(4096),
+                    large: true,
+                },
+                endless,
+            ),
+            "sb-endless" => Peer::Modem(
+                Role::SendYmodem {
+                    files: vec![
+                        ("first.bin".into(), awkward(200)),
+                        ("endless.bin".into(), awkward(4096)),
+                    ],
+                },
+                endless,
             ),
             "sb" => Peer::Modem(
                 Role::SendYmodem {
@@ -138,11 +166,6 @@ impl Program {
         Some(Self {
             peer,
             cuts: name.ends_with("-cut"),
-            delay: if name == "rx-slow" {
-                Duration::from_secs(1)
-            } else {
-                Duration::ZERO
-            },
         })
     }
 
@@ -159,9 +182,10 @@ impl Program {
             line: shell_end,
             done,
         };
-        let held_open = device_end.try_clone()?;
+        // Both ends, until the program is over: a device goes on at the far
+        // end of its console line when the session to it is gone.
+        let held_open = (device_end.try_clone()?, relayed.line.try_clone()?);
         std::thread::spawn(move || {
-            std::thread::sleep(self.delay);
             match self.peer {
                 Peer::Modem(role, faults) => {
                     let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

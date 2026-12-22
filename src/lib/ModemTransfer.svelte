@@ -174,6 +174,15 @@
         Start here, then the device's send. The file names a YMODEM device gives
         never leave the folder nor replace a file in it; a name that is not a
         plain file name is skipped.
+        <span data-modem-limits>
+          {#if sendsNames(protocol)}
+            It takes up to {RECEIVE_LIMITS.files} files and {sizeText(
+              RECEIVE_LIMITS.bytes,
+            )}, then asks before more.
+          {:else}
+            It takes up to {sizeText(RECEIVE_LIMITS.bytes)}, then stops.
+          {/if}
+        </span>
       {/if}
       Until it ends, the terminal shows nothing and holds what you type.
     </p>

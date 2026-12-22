@@ -101,19 +101,21 @@ export interface TransferStatus {
   filesSkipped?: number;
   /** ZMODEM receiving with resume: part files kept to go on with. */
   kept: string[];
-  /** ZMODEM receiving: the limits as they stand (#351). */
+  /** Receiving: the limits as they stand (#351). */
   limits?: { bytes: number; files: number; keepFree: number } | null;
   /** ZMODEM receiving: what the device said its batch holds. */
   announced?: { files: number; bytes: number } | null;
-  /** ZMODEM receiving: what the user is asked now. */
+  /** ZMODEM and YMODEM receiving: what the user is asked now. */
   question?: TransferQuestion | null;
 }
 
-/** What a ZMODEM receive takes before it asks again (#351): the core's
- * `ReceiveLimits`, which the form shows and every receive sends. */
+/** What a receive takes before it asks again (#351), or for XMODEM, which
+ * says no size, ends: the core's `ReceiveLimits`, which the form shows and
+ * every receive sends. */
 export const RECEIVE_LIMITS = { bytes: 1024 * 1024 * 1024, files: 100 };
 
-/** What a ZMODEM receive asks, the device's next file held meanwhile. */
+/** What a ZMODEM or YMODEM receive asks, the device's next file held
+ * meanwhile. */
 export type TransferQuestion =
   | { kind: "moreFiles"; id: number; files: number }
   | {
@@ -147,9 +149,9 @@ export function cancelTransfer(id: number): Promise<void> {
   return invoke("session_transfer_cancel", { id });
 }
 
-/** Answers the question `question` the ZMODEM receive on the session `id`
- * asks (#351): yes takes more files or the larger file; no stops, or skips
- * that file. The core drops an answer to any other question. */
+/** Answers the question `question` the receive on the session `id` asks
+ * (#351): yes takes more files or the larger file; no stops, or skips that
+ * file (ZMODEM). The core drops an answer to any other question. */
 export function answerTransfer(
   id: number,
   question: number,

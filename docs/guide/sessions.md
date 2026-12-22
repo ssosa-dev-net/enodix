@@ -1216,6 +1216,15 @@ and what you typed meanwhile goes out then.
   file that exists replaces it only once the transfer completes (it is
   written as `.<name>.part` beside it meanwhile). A YMODEM file that ends
   before the size its header gave is not kept.
+- **How much a device may write.** XMODEM sends no size: past 1 GiB the
+  transfer ends and nothing of the file is kept. A YMODEM receive takes up
+  to 100 files and 1 GiB, then asks as a ZMODEM one does (see "How much a
+  device may write" below); YMODEM cannot skip a file, so the answer that
+  takes no more, *Stop here*, ends the transfer, and the files that came
+  whole stay. Without the file's size (up to 64 MiB for one of no stated
+  size) and 16 MiB beside it free on the disk, an XMODEM receive does not
+  start and a YMODEM one ends at that file. Either ends when a file that
+  grows leaves less than 16 MiB free.
 - Kermit is not supported. On an SSH host with SFTP or SCP the
   [Files tab](files.md) is the quicker way.
 
@@ -1237,11 +1246,14 @@ port:
   raw TCP session.
 - **SSH** itself changes nothing, but the console server may put a terminal
   (PTY) of its own between you and the line, which can turn Enter's CR into
-  LF or act on Ctrl+C. The app cannot see that. When an XMODEM or YMODEM
-  transfer fails with no block through, the message says to look there: ask
-  for a raw or binary port in the console server's settings, or use its raw
-  TCP port. ZMODEM escapes the bytes a terminal acts on, and is chosen first
-  on SSH sessions.
+  LF or act on Ctrl+C. The app cannot see that. When a transfer fails with
+  damaged or unanswered blocks and not one through, the message says to look
+  there: ask for a raw or binary port in the console server's settings, or
+  use its raw TCP port. ZMODEM needs an unchanged path too: it escapes only
+  flow control (XON, XOFF) and its own escape byte, not CR or Ctrl+C. It is
+  chosen first on SSH sessions because `sz` and `rz` run mostly on the host
+  you log in to, where they set the terminal to pass every byte; run on a
+  device behind the console server, they cannot set the console server's.
 
 The console server's own escape character (`Ctrl+]`, `~` after an Enter)
 may also stand in the file: turn it off for the port if transfers stop at
@@ -1249,7 +1261,8 @@ the same place. While a transfer runs, the app still checks that a quiet
 telnet connection is alive, which puts nothing in the file, but types no
 anti-idle text, answers no login question, and holds a break as it holds
 what you type. If the connection drops, the transfer ends and the bar says
-so.
+so. If you close the session, the device is told to stop first, as its
+console line stays up behind the console server.
 
 ### Break
 

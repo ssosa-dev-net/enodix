@@ -3295,6 +3295,7 @@
       {#key transfer.question.id}
         <TransferQuestionCard
           question={transfer.question}
+          protocol={transfer.protocol}
           onanswer={answerQuestion}
         />
       {/key}

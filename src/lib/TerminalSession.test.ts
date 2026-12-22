@@ -4132,6 +4132,33 @@ describe("a ZMODEM receive's question", () => {
     ).toContain("(file 3 of 4)");
   });
 
+  test("YMODEM, which cannot skip a file, offers to stop instead (#136)", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    const larger = {
+      question: {
+        kind: "larger",
+        id: 9,
+        file: "big.bin",
+        size: 4096,
+        left: 1024,
+      },
+    };
+    const no = () =>
+      question()
+        ?.querySelector("[data-transfer-answer=no]")
+        ?.textContent?.trim();
+    await shell.emit("session-transfer", { id: ID, status: status(larger) });
+    await settle();
+    expect(no()).toBe("Skip it");
+    await shell.emit("session-transfer", {
+      id: ID,
+      status: status({ ...larger, protocol: "ymodem" }),
+    });
+    await settle();
+    expect(no()).toBe("Stop here");
+  });
+
   test("the end counts every skipped file, past those listed", async () => {
     const tab = await openTab();
     await tab.connect();

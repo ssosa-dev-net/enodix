@@ -21122,6 +21122,20 @@ async function telnet({
     async () => !(await exists("[data-modem-form]")),
   );
   step("a telnet session's Send file… offers XMODEM, YMODEM and ZMODEM");
+  // Receiving, the form says how much a device may write.
+  await sessionAction(evaluate, "receive-file");
+  const receiveLimits = "[data-modem-form=receive] [data-modem-limits]";
+  await until("the receive form's limits", () => exists(receiveLimits));
+  const limitsText = await text(receiveLimits);
+  if (!limitsText.includes("1.0 GiB, then stops")) {
+    fail(`the XMODEM receive form says "${limitsText}" of its limits`);
+  }
+  await mouseClick(evaluate, "[data-modem-form] [data-modem=cancel]");
+  await until(
+    "the receive form gone",
+    async () => !(await exists("[data-modem-form]")),
+  );
+  step("a telnet session's Receive file… says how much it takes");
 
   // The session's header opens its host's details, bringing back the
   // Hosts view if another one is shown.
