@@ -53,6 +53,7 @@ use serde::Serialize;
 use super::SecretLookups;
 use crate::names;
 use crate::script_sessions::ScriptRun;
+use crate::tunnel::JobTunnels;
 use crate::workspace::Workspace;
 
 /// The variable a job's processes find their token in.
@@ -374,6 +375,8 @@ struct Grant {
     /// until the grant ends (#177). `None` until the folders no client is
     /// run from are known ([`JobGrant::keep_clients_out_of`]).
     lookups: Option<SecretLookups>,
+    /// What opens tunnels for its script (#125), if the app does.
+    tunnels: Option<JobTunnels>,
 }
 
 impl Grant {
@@ -765,6 +768,7 @@ impl AgentAccess {
                     .collect(),
                 held: Held::NotStarted,
                 lookups: None,
+                tunnels: None,
             },
         );
         drop(state);
@@ -805,6 +809,19 @@ impl AgentAccess {
             grant.root.clone(),
             grant.started_ms,
         ))
+    }
+
+    /// What opens tunnels for the script run `asker` belongs to, proven by
+    /// `token` as for its sessions ([`Self::script_run`]).
+    pub(crate) fn script_tunnels(
+        &self,
+        asker: &Asker,
+        token: Option<&AgentToken>,
+    ) -> Result<JobTunnels, String> {
+        self.script_run(asker, token)?;
+        token
+            .and_then(|token| self.lock().grants.get(token)?.tunnels.clone())
+            .ok_or_else(|| "this app opens no tunnels for the script".to_string())
     }
 
     /// Whether `asker`, showing `token` and `approval`, may have the
@@ -1174,6 +1191,13 @@ impl JobGrant {
         }
     }
 
+    /// The job's script may ask for `tunnels` (#125).
+    pub(crate) fn offer_tunnels(&self, tunnels: JobTunnels) {
+        if let Some(grant) = self.access.lock().grants.get_mut(&self.token) {
+            grant.tunnels = Some(tunnels);
+        }
+    }
+
     /// The script run this grant is for (#161), as its processes are
     /// recognised by [`crate::script_sessions::ScriptSessions`]: what the
     /// app tells a script's requests by, and what a test drives sessions
@@ -1206,8 +1230,13 @@ impl JobGrant {
 impl Drop for JobGrant {
     fn drop(&mut self) {
         let grant = self.access.lock().grants.remove(&self.token);
-        if let Some(lookups) = grant.and_then(|grant| grant.lookups) {
-            lookups.end();
+        if let Some(grant) = grant {
+            if let Some(lookups) = grant.lookups {
+                lookups.end();
+            }
+            if let Some(tunnels) = grant.tunnels {
+                tunnels.end();
+            }
         }
         if let Some(ended) = self
             .access

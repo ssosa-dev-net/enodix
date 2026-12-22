@@ -13,8 +13,9 @@ use super::forward::Forwards;
 pub(crate) use super::ssh::SubsystemRefusal;
 use super::ssh::{self, Connected, DeviceConnection, OwnPassword};
 use super::{
-    HostKeyAsker, HostKeyDecision, HostKeyQuestion, LockGate, LoginPrompt, NegotiatedAlgorithms,
-    OpenError, Prompter, QuestionId, QuestionIds, Reply, SessionEvent, SshTarget, UserWait,
+    HostKeyAsker, HostKeyDecision, HostKeyQuestion, JumpAccess, JumpUse, LockGate, LoginPrompt,
+    NegotiatedAlgorithms, OpenError, Prompter, QuestionId, QuestionIds, Reply, SessionEvent,
+    SharedJumpUse, SshTarget, UserWait,
 };
 use crate::known_hosts::KnownHosts;
 
@@ -31,6 +32,7 @@ pub struct FileConnection {
     /// transfer).
     target: SshTarget,
     known_hosts: KnownHosts,
+    jumps: JumpUse,
     /// The one channel it may carry at a time.
     channel: Arc<Semaphore>,
 }
@@ -51,6 +53,10 @@ pub enum Lost {
     /// The connection to this jump host ended, and the device's with it.
     #[error("the connection to the jump host {name} ended")]
     JumpHost { name: String },
+    /// The user closed the shared connection to this jump host it went over
+    /// (#125).
+    #[error("you closed the shared connection to the jump host {name}")]
+    JumpHostClosed { name: String },
 }
 
 fn parenthesised(message: &str) -> String {
@@ -157,88 +163,51 @@ impl FileConnection {
         moves: Vec<crate::credentials::AddressChange>,
         gate: Option<LockGate>,
     ) -> Opening {
-        Self::open_carrying(target, known_hosts, moves, gate, None)
+        Self::open_carrying(target, known_hosts, moves, gate, None, JumpUse::default())
     }
 
     /// [`Self::open_gated`], whose device may also open channels for the
-    /// remote forwards that `remote_forwards` requested of it (#126).
+    /// remote forwards that `remote_forwards` requested of it (#126), and
+    /// which uses its jump hosts' connections as `jumps` says (#125).
     pub(super) fn open_carrying(
         target: SshTarget,
         known_hosts: KnownHosts,
         moves: Vec<crate::credentials::AddressChange>,
         gate: Option<LockGate>,
         remote_forwards: Option<std::sync::Weak<Forwards>>,
+        jumps: JumpUse,
     ) -> Opening {
+        let access = JumpAccess::new(jumps.clone(), false, None);
         let (events_tx, events) = mpsc::unbounded_channel();
-        let (asked_tx, mut asked) = mpsc::unbounded_channel();
-        let (answers_tx, answers) = mpsc::unbounded_channel();
-        let (decisions_tx, decisions) = mpsc::unbounded_channel();
-        let (notices_tx, mut notices) = mpsc::unbounded_channel();
-        let user = UserWait {
-            gate: gate.clone(),
-            ..UserWait::default()
-        };
-        let ids = QuestionIds;
-        let password_refused = Arc::new(AtomicBool::new(false));
-        let mut prompter = Prompter {
-            password_refused: password_refused.clone(),
-            trying: None,
-            // Its reconnects are the user's.
-            automatic: false,
-            events: asked_tx.clone(),
+        let Askers {
+            mut prompter,
+            asker,
+            asked,
             answers,
-            jump_host: None,
-            host: String::new(),
-            user: user.clone(),
-            // A file connection has no terminal to show a banner in.
-            banners: None,
-            notices: Some(notices_tx),
-            ids,
-        };
-        let asker = HostKeyAsker {
-            events: asked_tx,
             decisions,
-            user,
-            ids,
-            moves: moves.into(),
-        };
+        } = Askers::new(gate.clone(), moves, access);
+        let password_refused = prompter.password_refused.clone();
         let task = tokio::spawn(async move {
-            let opened = {
-                let opening = ssh::open_connection(
-                    &target,
-                    known_hosts.clone(),
-                    asker,
-                    &mut prompter,
-                    remote_forwards,
-                );
-                tokio::pin!(opening);
-                loop {
-                    tokio::select! {
-                        biased;
-                        Some(event) = asked.recv() => {
-                            let event = match event {
-                                SessionEvent::HostKey(question) => OpeningEvent::HostKey(question),
-                                SessionEvent::Prompt(prompt) => OpeningEvent::Prompt(prompt),
-                                _ => continue,
-                            };
-                            let _ = events_tx.send(event);
-                        }
-                        Some(notice) = notices.recv() => {
-                            let _ = events_tx.send(OpeningEvent::Notice(notice));
-                        }
-                        opened = &mut opening => break opened,
-                    }
-                }
-            };
-            // What was told as the login ended goes before its outcome.
-            while let Ok(notice) = notices.try_recv() {
-                let _ = events_tx.send(OpeningEvent::Notice(notice));
-            }
+            let opened = asked
+                .told_while(
+                    ssh::open_connection(
+                        &target,
+                        known_hosts.clone(),
+                        asker,
+                        &mut prompter,
+                        remote_forwards,
+                    ),
+                    |asked| {
+                        let _ = events_tx.send(asked.into());
+                    },
+                )
+                .await;
             let _ = events_tx.send(match opened {
                 Ok(connected) => OpeningEvent::Opened(FileConnection {
                     connected,
                     target,
                     known_hosts,
+                    jumps,
                     channel: Arc::new(Semaphore::new(1)),
                 }),
                 Err(_) if gate.as_ref().is_some_and(LockGate::was_hit) => {
@@ -249,8 +218,8 @@ impl FileConnection {
         });
         Opening {
             events,
-            answers: Some(answers_tx),
-            decisions: decisions_tx,
+            answers: Some(answers),
+            decisions,
             task,
             password_refused,
         }
@@ -264,7 +233,17 @@ impl FileConnection {
         target: SshTarget,
         known_hosts: KnownHosts,
     ) -> Result<Self, ConnectError> {
-        let mut opening = Self::open(target, known_hosts);
+        Self::open_unattended_using(target, known_hosts, JumpUse::unattended()).await
+    }
+
+    /// [`Self::open_unattended`], using its jump hosts' connections as
+    /// `jumps` says (#125): for a job, those it holds.
+    pub(crate) async fn open_unattended_using(
+        target: SshTarget,
+        known_hosts: KnownHosts,
+        jumps: JumpUse,
+    ) -> Result<Self, ConnectError> {
+        let mut opening = Self::open_carrying(target, known_hosts, Vec::new(), None, None, jumps);
         let mut refused = None;
         while let Some(event) = opening.next().await {
             match event {
@@ -306,8 +285,8 @@ impl FileConnection {
         // An error means the connection is gone without a word of why.
         let _ = ended.wait_for(Option::is_some).await;
         let reason = ended.borrow().clone();
-        if let Some(name) = self.connected.lost_jump_host() {
-            return Lost::JumpHost { name: name.into() };
+        if let Some(lost) = self.connected.lost_jump_host() {
+            return lost;
         }
         reason.unwrap_or_else(|| Lost::Broken("the connection ended".into()))
     }
@@ -365,9 +344,15 @@ impl FileConnection {
         self.connected.exec(command).await
     }
 
-    /// The target and known hosts it was opened with.
-    pub(crate) fn opened_with(&self) -> (&SshTarget, &KnownHosts) {
-        (&self.target, &self.known_hosts)
+    /// The target and known hosts it was opened with, and how it uses its
+    /// jump hosts' connections.
+    pub(crate) fn opened_with(&self) -> (&SshTarget, &KnownHosts, &JumpUse) {
+        (&self.target, &self.known_hosts, &self.jumps)
+    }
+
+    /// The shared connections to jump hosts it goes over (#125).
+    pub fn shared_jumps(&self) -> Vec<SharedJumpUse> {
+        self.connected.shared()
     }
 
     /// Follows why the connection ended (`Some` once it has; the sender
@@ -401,6 +386,126 @@ impl std::fmt::Debug for FileConnection {
         f.debug_struct("FileConnection")
             .field("open", &self.is_open())
             .finish_non_exhaustive()
+    }
+}
+
+/// What a login asks or tells while it goes on.
+pub(super) enum Asked {
+    HostKey(HostKeyQuestion),
+    Prompt(LoginPrompt),
+    Notice(String),
+}
+
+impl From<Asked> for OpeningEvent {
+    fn from(asked: Asked) -> Self {
+        match asked {
+            Asked::HostKey(question) => Self::HostKey(question),
+            Asked::Prompt(prompt) => Self::Prompt(prompt),
+            Asked::Notice(notice) => Self::Notice(notice),
+        }
+    }
+}
+
+/// Who asks the questions of a login that has no pane, and where its owner's
+/// answers go.
+pub(super) struct Askers {
+    pub prompter: Prompter,
+    pub asker: HostKeyAsker,
+    pub asked: AskedOf,
+    pub answers: mpsc::UnboundedSender<Reply<Vec<String>>>,
+    pub decisions: mpsc::UnboundedSender<Reply<HostKeyDecision>>,
+}
+
+/// Where what [`Askers`] ask arrives.
+pub(super) struct AskedOf {
+    questions: mpsc::UnboundedReceiver<SessionEvent>,
+    notices: mpsc::UnboundedReceiver<String>,
+}
+
+impl Askers {
+    pub(super) fn new(
+        gate: Option<LockGate>,
+        moves: Vec<crate::credentials::AddressChange>,
+        jumps: JumpAccess,
+    ) -> Self {
+        let (asked, questions) = mpsc::unbounded_channel();
+        let (answers_tx, answers) = mpsc::unbounded_channel();
+        let (decisions_tx, decisions) = mpsc::unbounded_channel();
+        let (notices_tx, notices) = mpsc::unbounded_channel();
+        let user = UserWait {
+            gate,
+            ..UserWait::default()
+        };
+        let ids = QuestionIds;
+        Self {
+            prompter: Prompter {
+                password_refused: Arc::new(AtomicBool::new(false)),
+                trying: None,
+                // Its reconnects are the user's.
+                automatic: false,
+                events: asked.clone(),
+                answers,
+                jump_host: None,
+                host: String::new(),
+                user: user.clone(),
+                // There is no terminal to show a banner in.
+                banners: None,
+                notices: Some(notices_tx),
+                ids,
+                jumps: jumps.clone(),
+            },
+            asker: HostKeyAsker {
+                events: asked,
+                decisions,
+                user,
+                ids,
+                moves: moves.into(),
+                jumps,
+            },
+            asked: AskedOf { questions, notices },
+            answers: answers_tx,
+            decisions: decisions_tx,
+        }
+    }
+}
+
+impl AskedOf {
+    /// How `login` ends; what it asks and tells meanwhile goes to `tell`,
+    /// all of it before this returns.
+    pub(super) async fn told_while<T>(
+        mut self,
+        login: impl std::future::Future<Output = T>,
+        tell: impl Fn(Asked),
+    ) -> T {
+        tokio::pin!(login);
+        let ended = loop {
+            tokio::select! {
+                biased;
+                Some(event) = self.questions.recv() => {
+                    question(event).into_iter().for_each(&tell);
+                }
+                Some(notice) = self.notices.recv() => tell(Asked::Notice(notice)),
+                ended = &mut login => break ended,
+            }
+        };
+        // What was asked and told as the login ended goes before its
+        // outcome: with nobody there, a question ends it at once.
+        while let Ok(event) = self.questions.try_recv() {
+            question(event).into_iter().for_each(&tell);
+        }
+        while let Ok(notice) = self.notices.try_recv() {
+            tell(Asked::Notice(notice));
+        }
+        ended
+    }
+}
+
+/// The question a login's `event` is.
+fn question(event: SessionEvent) -> Option<Asked> {
+    match event {
+        SessionEvent::HostKey(question) => Some(Asked::HostKey(question)),
+        SessionEvent::Prompt(prompt) => Some(Asked::Prompt(prompt)),
+        _ => None,
     }
 }
 

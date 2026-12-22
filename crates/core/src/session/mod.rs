@@ -16,7 +16,9 @@ pub(crate) mod connection;
 mod encoding;
 mod forward;
 mod forward_connection;
+mod hop_channel;
 mod input;
+mod jump_login;
 pub(crate) mod kept_login;
 mod local;
 mod login_answer;
@@ -34,6 +36,7 @@ mod relay;
 mod relays;
 mod remote_approval;
 mod serial;
+mod shared_jumps;
 mod ssh;
 mod system_ssh;
 pub(crate) use proxy_command::{device_name, is_network_path};
@@ -83,6 +86,7 @@ pub use forward_connection::{
 };
 use input::{Input, InputQueue};
 pub use input::{INPUT_ROOM, MAX_INPUT_QUEUED};
+pub use jump_login::{JumpLogin, JumpLoginAnswers, JumpLoginError, JumpLoginEvent};
 pub use local::{
     join_arguments, local_environment, local_shell_for, local_shells, local_start_folder,
     pick_local_shell, split_arguments, LocalShell, LocalTarget, OwnShell, OwnShellRuns,
@@ -108,6 +112,7 @@ pub use own_forward::{
     HostOwnForwards, OwnForward, OwnForwardError, OwnForwards, OwnTarget,
     FILE_NAME as OWN_FORWARDS_FILE,
 };
+pub(crate) use passphrase::login_needing_passphrase;
 pub use passphrase::{
     forget_key_passphrases, hold_remembering, key_needing_passphrase, on_save_key_passphrase,
     remembers_key_passphrases, resume_remembering, PASSPHRASE_ATTEMPTS,
@@ -134,6 +139,14 @@ pub use remote_approval::{
 pub use serial::{
     PortNameRule, SerialLine, SerialParameters, SerialPortInfo, SerialPortKind, SerialPorts,
     SerialTarget, SystemSerialPorts, BREAK_DURATION, MAX_PORT_NAME_LEN, SERIAL_POLL,
+};
+use shared_jumps::JumpAccess;
+pub(crate) use shared_jumps::{
+    open_way, sharing_pool, FullHops, JobJumps, JumpUser, Lease as JumpLease,
+};
+pub use shared_jumps::{
+    HopOwner, JumpSharing, JumpUse, SharedJump, SharedJumpUse, SharedJumps, SharedJumpsInUse,
+    UnreadLimits, DEFAULT_JUMP_GRACE_MINUTES, MAX_JUMP_GRACE_MINUTES,
 };
 pub(crate) use ssh::JumpConnections;
 pub use system_ssh::{
@@ -258,6 +271,20 @@ impl SessionTarget {
                 .as_ref()
                 .and_then(|jumps| jumps.proxy.as_ref()),
             Self::Serial(_) | Self::Local(_) => None,
+        }
+    }
+
+    /// The jump hosts it goes through, in connect order.
+    fn jump_hosts(&self) -> &[JumpHost] {
+        match self {
+            Self::Ssh(target) => &target.jump_hosts,
+            Self::Telnet(target) | Self::Raw(target) => &target.jump_hosts,
+            Self::SystemSsh(target) => target
+                .host
+                .jumps
+                .as_ref()
+                .map_or(&[], |jumps| &jumps.jump_hosts),
+            Self::Serial(_) | Self::Local(_) => &[],
         }
     }
 
@@ -597,6 +624,11 @@ pub struct JumpHost {
     /// [`SshTarget::connect_timeout`] for reaching and logging in to this
     /// jump host.
     pub connect_timeout: Duration,
+    /// Whose it is, and which connections it may share (#125): set by
+    /// [`crate::credentials::Profiles`] when it was given
+    /// [`SharedJumps`]. `None`, as for one made by hand: each session logs
+    /// in to it for itself.
+    pub owner: Option<HopOwner>,
 }
 
 /// How an SSH session proves who the user is. `Debug` leaves the secrets
@@ -860,6 +892,11 @@ pub enum SessionEvent {
     /// the next [`SessionEvent::State`]. Closing the session stops the
     /// wait.
     Waiting(Option<String>),
+    /// The shared connections to jump hosts the session goes over (#125),
+    /// in connect order: sent once, before [`SessionState::Connected`], if
+    /// there are any. Others may be on them, and closing them
+    /// ([`SharedJumps::close_all`]) ends this session too.
+    SharedJumps(Vec<SharedJumpUse>),
 }
 
 /// Names one question a session or file connection asks its owner (a
@@ -1231,6 +1268,19 @@ pub enum CloseReason {
     /// The connection went away while the session was open.
     #[error("connection lost")]
     ConnectionLost,
+    /// The same, because the connection to this jump host did: every
+    /// session over it ends with it.
+    #[error("connection lost: the connection to the jump host {name} ended")]
+    JumpHostLost { name: String },
+    /// The user closed the shared connection to this jump host that the
+    /// session went over, or was to go over (#125). Never tried again by
+    /// itself: it would log in to it again.
+    #[error("you closed the shared connection to the jump host {name}")]
+    JumpHostClosed { name: String },
+    /// The device sent more than could be kept waiting while nothing read
+    /// it, on a connection to a jump host that others use too (#125).
+    #[error("connection closed: its output was not read in time")]
+    OutputNotRead,
     /// The shell of a local session ended, for example because the user
     /// typed `exit`.
     #[error("the shell ended{}", exit_status_suffix(.exit_status))]
@@ -1396,6 +1446,14 @@ pub enum OpenError {
     /// while: the session goes on trying by itself.
     #[error("{0}")]
     SecretManagerUnanswered(SecretFailure),
+    /// The login to a jump host takes a person (a question, a host key to
+    /// look at), and nobody is there (#125): `reason` says what.
+    #[error("{reason}")]
+    NeedsAnswer { reason: String },
+    /// The user closed the shared connection to this jump host since the
+    /// session was asked for (#125): nothing logs in to it again by itself.
+    #[error("you closed the shared connection to the jump host {name}")]
+    JumpHostClosed { name: String },
 }
 
 /// The step of opening a session at which the device (or the jump host
@@ -1653,7 +1711,7 @@ impl CloseReason {
     /// allows_auto_reconnect`]). Never one the user ended (closed, `exit`).
     pub fn allows_auto_reconnect(&self) -> bool {
         match self {
-            Self::ConnectionLost => true,
+            Self::ConnectionLost | Self::JumpHostLost { .. } => true,
             Self::Failed(error) => error.allows_auto_reconnect(),
             _ => false,
         }
@@ -1769,6 +1827,9 @@ pub struct OpenOptions {
     /// user works in sets it; jobs, backups and duplicates do not.
     /// Reconnects keep it.
     pub own_forwards: bool,
+    /// How it uses its jump hosts' connections (#125): by default, as one a
+    /// person sits at.
+    pub jumps: JumpUse,
 }
 
 /// Something done each time a session connects, beside it.
@@ -1862,6 +1923,8 @@ struct Inner {
     multi_send: MultiSendSessions,
     /// The sessions snippet steps run on now (#111).
     step_runs: SessionSet,
+    /// The connections to jump hosts its sessions share (#125).
+    shared_jumps: SharedJumps,
     /// The serial ports jobs hold (#134), by name: one job's host at a
     /// time on each ([`SessionManager::claim_serial_port`]).
     serial_claims: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -1937,6 +2000,10 @@ struct Entry {
     /// A job's session on a serial port it has claimed (#134): the only
     /// kind that may open a port a job holds.
     job_claim: bool,
+    /// How often the user had closed the shared connections to jump hosts
+    /// when it was last opened by hand (#125): one it goes over that was
+    /// closed since is not logged in to by an automatic reconnect.
+    jump_closes: Option<u64>,
 }
 
 impl Drop for Entry {
@@ -2099,6 +2166,7 @@ impl SessionManager {
                 group_line_pause: GROUP_LINE_PAUSE,
                 multi_send: MultiSendSessions::default(),
                 step_runs: SessionSet::default(),
+                shared_jumps: SharedJumps::new(),
                 serial_claims: Mutex::default(),
                 held_logins: Mutex::default(),
             }),
@@ -2166,6 +2234,13 @@ impl SessionManager {
     /// [`crate::steps::StepRuns`]): no anti-idle string is typed into one.
     pub fn step_run_sessions(&self) -> SessionSet {
         self.inner.step_runs.clone()
+    }
+
+    /// The connections to jump hosts its sessions share (#125): give it to
+    /// [`crate::credentials::Profiles::with_shared_jumps`], or the targets
+    /// worked out there share none.
+    pub fn shared_jumps(&self) -> SharedJumps {
+        self.inner.shared_jumps.clone()
     }
 
     /// The hosts its sessions always forward the agent to (shared: the
@@ -2423,6 +2498,7 @@ impl SessionManager {
                 connection: 0,
                 encoding: Encoding::Utf8,
                 job_claim,
+                jump_closes: None,
             },
         );
         let entry = sessions.get_mut(&id).expect("just added");
@@ -2787,6 +2863,12 @@ impl SessionManager {
         self.logins_generation() != as_of
     }
 
+    /// What says, and ends a wait, once the logins were dropped since
+    /// `as_of` ([`Self::logins_generation`]).
+    pub(crate) fn lock_gate(&self, as_of: u64) -> LockGate {
+        LockGate::new(self.inner.locks.subscribe(), as_of)
+    }
+
     /// Starts the transport of the session `id` described by `entry`; a
     /// second channel asks for its shell through `parent`, the commands of
     /// the session it is on (`None`: that one is not open). `automatic`:
@@ -2947,6 +3029,14 @@ impl SessionManager {
                 .and_then(|origin| origin.login_answers().cloned()),
             _ => None,
         };
+        if !automatic {
+            entry.jump_closes = JumpAccess::closes_now(entry.target.jump_hosts());
+        }
+        let jumps = JumpAccess::new(
+            entry.options.jumps.take_for_opening(),
+            automatic,
+            entry.jump_closes,
+        );
         let logins_as_of = self.logins_generation();
         // A connection that would send a stored login once the user has
         // answered a card ends if the vault locks meanwhile (#355).
@@ -2992,6 +3082,9 @@ impl SessionManager {
                 login_answers,
                 lock_gate,
                 automatic,
+                jumps,
+                used_again: Vec::new(),
+                carried_by: None,
             };
             link.state(SessionState::Connecting);
             let raw = matches!(target, SessionTarget::Raw(_));
@@ -3931,7 +4024,18 @@ struct Link {
     /// The session reconnects by itself (#24): a secret manager is asked
     /// only once the device answers (#468).
     automatic: bool,
+    /// How it uses its jump hosts' connections (#125).
+    jumps: JumpAccess,
+    /// The shared ones it goes over that it did not log in to, for its log.
+    used_again: Vec<SharedJumpUse>,
+    /// For a program that would not see its connection end (the system's
+    /// ssh client, behind jump hosts): resolves once it did, which closes
+    /// the session; `None` from then on.
+    carried_by: Option<Gone>,
 }
+
+/// Resolves once what carries a session has ended.
+type Gone = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 /// What ends a session's waits for the user when the vault locks (#355):
 /// its connection holds a stored login it would send once the user has
@@ -3964,7 +4068,7 @@ impl LockGate {
     }
 
     /// Returns once the vault locks (never, if the manager is gone).
-    async fn lock(&self) {
+    pub(crate) async fn lock(&self) {
         let mut locks = self.locks.clone();
         let as_of = self.as_of;
         if locks.wait_for(|now| *now != as_of).await.is_err() {
@@ -4106,9 +4210,19 @@ impl Link {
     /// so does losing its events' reader: a session whose output is paused
     /// (flow control) sends nothing that would tell it otherwise (#118).
     async fn command(&mut self) -> Command {
+        let gone = async {
+            match &mut self.carried_by {
+                Some(gone) => gone.await,
+                None => std::future::pending().await,
+            }
+        };
         let command = tokio::select! {
             command = self.commands.recv() => command.unwrap_or(Command::Close),
             () = self.events.closed() => Command::Close,
+            () = gone => {
+                self.carried_by = None;
+                Command::Close
+            }
         };
         match command {
             // What the user types, in the device's encoding.
@@ -4196,6 +4310,7 @@ impl Link {
             password_refused: Arc::default(),
             trying: None,
             automatic: self.automatic,
+            jumps: self.jumps.clone(),
         };
         let asker = HostKeyAsker {
             events: events.clone(),
@@ -4203,6 +4318,7 @@ impl Link {
             user,
             ids,
             moves: self.moves.clone(),
+            jumps: self.jumps.clone(),
         };
         let replies = Replies {
             answers: answers_tx,
@@ -4448,6 +4564,16 @@ impl Link {
             .unwrap_or_else(PoisonError::into_inner) = address.map(|ip| ip.to_canonical());
     }
 
+    /// Tells its owner which shared connections to jump hosts it goes over
+    /// (`shared`), and notes in its log those it did not log in to itself
+    /// (`used_again`) (#125).
+    fn goes_through(&mut self, shared: Vec<SharedJumpUse>, used_again: Vec<SharedJumpUse>) {
+        self.used_again = used_again;
+        if !shared.is_empty() {
+            let _ = self.events.send(SessionEvent::SharedJumps(shared));
+        }
+    }
+
     fn algorithms(&mut self, algorithms: Vec<NegotiatedAlgorithms>) {
         let _ = self.events.send(SessionEvent::Algorithms(algorithms));
     }
@@ -4478,6 +4604,10 @@ impl Link {
         let _ = self.events.send(SessionEvent::State(state));
         if connected {
             self.start_log();
+            // Dropped if it is not logged, as any note.
+            for hop in std::mem::take(&mut self.used_again) {
+                self.log_notes.note(&hop.told());
+            }
             if let Some(when_connected) = &self.when_connected {
                 when_connected(&self.events);
             }
@@ -4516,7 +4646,9 @@ pub(crate) async fn open_jump_chain_unattended(
     jump_hosts: &[JumpHost],
     proxy: Option<&Proxy>,
     known_hosts: &KnownHosts,
+    jumps: JumpUse,
 ) -> Result<JumpConnections, String> {
+    let jumps = JumpAccess::new(jumps, false, None);
     let (events, mut asked) = mpsc::unbounded_channel();
     // Nobody answers: each question gets `None` at once.
     let (_, answers) = mpsc::unbounded_channel();
@@ -4535,6 +4667,7 @@ pub(crate) async fn open_jump_chain_unattended(
         password_refused: Arc::default(),
         trying: None,
         automatic: false,
+        jumps: jumps.clone(),
     };
     let asker = HostKeyAsker {
         events,
@@ -4542,6 +4675,7 @@ pub(crate) async fn open_jump_chain_unattended(
         user,
         ids,
         moves: Arc::from([]),
+        jumps,
     };
     let error = match ssh::open_jump_chain(
         jump_hosts,
@@ -4618,6 +4752,9 @@ struct Prompter {
     /// The session reconnects by itself: a hop's secret manager is asked
     /// only once the hop answers (#468).
     automatic: bool,
+    /// How the connection uses its jump hosts' (#125), and whether anybody
+    /// answers its questions.
+    jumps: JumpAccess,
 }
 
 /// Whether the session being opened waits for the user (to answer login
@@ -4743,7 +4880,12 @@ impl Prompter {
         // one arriving later that names another question is dropped too.
         while self.answers.try_recv().is_ok() {}
         let count = prompt.questions.len();
+        self.jumps
+            .login_asked(|| crate::job::login_question_refused(&prompt));
         self.events.send(SessionEvent::Prompt(prompt)).ok()?;
+        if self.jumps.unattended() {
+            return None;
+        }
         let mut answers = self.user.during(reply_to(&mut self.answers, id)).await?;
         answers.resize(count, String::new());
         Some(answers)
@@ -4772,6 +4914,8 @@ struct HostKeyAsker {
     ids: QuestionIds,
     /// [`Link::moves`]: said in the question about the host that moved.
     moves: Arc<[crate::credentials::AddressChange]>,
+    /// [`Prompter::jumps`].
+    jumps: JumpAccess,
 }
 
 impl HostKeyAsker {
@@ -4792,7 +4936,12 @@ impl HostKeyAsker {
         // Decisions sent before this question was asked were not about it;
         // one arriving later that names another question is dropped too.
         while self.decisions.try_recv().is_ok() {}
+        self.jumps
+            .trust_asked(|| crate::job::host_key_refused(&question));
         self.events.send(SessionEvent::HostKey(question)).ok()?;
+        if self.jumps.unattended() {
+            return None;
+        }
         self.user.during(reply_to(&mut self.decisions, id)).await
     }
 }

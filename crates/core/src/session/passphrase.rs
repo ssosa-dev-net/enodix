@@ -187,17 +187,22 @@ fn encrypted(key_file: &Path) -> bool {
 pub fn key_needing_passphrase(target: &SshTarget) -> Option<PathBuf> {
     std::iter::once(&target.auth)
         .chain(target.jump_hosts.iter().map(|jump| &jump.auth))
-        .find_map(|auth| match auth {
-            SshAuth::PrivateKey {
-                key_file,
-                passphrase,
-                ..
-            } if passphrase.as_deref().is_none_or(str::is_empty)
-                && !has_remembered(key_file)
-                && encrypted(key_file) =>
-            {
-                Some(key_file.clone())
-            }
-            _ => None,
-        })
+        .find_map(login_needing_passphrase)
+}
+
+/// [`key_needing_passphrase`] of one login.
+pub(crate) fn login_needing_passphrase(auth: &SshAuth) -> Option<PathBuf> {
+    match auth {
+        SshAuth::PrivateKey {
+            key_file,
+            passphrase,
+            ..
+        } if passphrase.as_deref().is_none_or(str::is_empty)
+            && !has_remembered(key_file)
+            && encrypted(key_file) =>
+        {
+            Some(key_file.clone())
+        }
+        _ => None,
+    }
 }

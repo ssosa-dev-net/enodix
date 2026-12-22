@@ -1068,6 +1068,8 @@ pub(crate) struct CommandStream {
     /// What it wrote before the connection was handed on, not read yet.
     first: Vec<u8>,
     owner: Arc<Owner>,
+    /// What was approved, for good or for the tab.
+    key: Option<ProxyCommandKey>,
 }
 
 impl CommandStream {
@@ -1086,6 +1088,11 @@ impl CommandStream {
 
     fn running(&self) -> &Running {
         &self.owner.running
+    }
+
+    /// The command as it was approved.
+    pub(crate) fn approved(&self) -> Option<&ProxyCommandKey> {
+        self.key.as_ref()
     }
 }
 
@@ -1338,6 +1345,7 @@ pub(crate) async fn open(
     let mut stream = start(&program, &argv, &folder)
         .await
         .map_err(|reason| failed(ProxyFailure::CommandNotStarted(reason)))?;
+    stream.key = Some(key);
     // Its first output, or its end, or a moment.
     let mut first = vec![0u8; 16 * 1024];
     match tokio::time::timeout(SETTLE, stream.stdout.read(&mut first)).await {
@@ -1438,6 +1446,7 @@ async fn start(program: &Path, argv: &[String], folder: &Path) -> Result<Command
             tree: Mutex::new(Some(tree)),
             running,
         }),
+        key: None,
     })
 }
 

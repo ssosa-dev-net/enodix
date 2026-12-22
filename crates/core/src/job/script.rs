@@ -40,6 +40,8 @@ use crate::enrich::{CollectedFacts, ENRICH_TITLE, FACTS_VARIABLE};
 use crate::logging::PlainText;
 use crate::process;
 use crate::python::{quiet_command, RunFolder};
+use crate::session::{JobJumps, SessionManager};
+use crate::tunnel::{JobTunnels, TunnelPlanner};
 use crate::workspace::HostId;
 
 /// The host id a script job reports its output and state under (in
@@ -69,6 +71,10 @@ pub struct ScriptOptions {
     /// for its own hosts' logins (#95). `None`: no token, and the agent
     /// (if one runs) answers the script as any other program.
     pub agent: Option<Arc<AgentAccess>>,
+    /// How the app plans the tunnels the script asks it for (#125), over
+    /// the connections it shares. `None`, or no agent: the headless binary
+    /// opens them by itself, logging in to the jump hosts again.
+    pub tunnels: Option<TunnelPlanner>,
 }
 
 /// The hosts a script job may see: the file [`TARGETS_VARIABLE`] names.
@@ -140,10 +146,13 @@ enum Ended {
 }
 
 /// Runs the planned script on its own thread, reporting on `events`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn(
     plan: &JobPlan,
     script: &PlannedScript,
     options: &ScriptOptions,
+    jumps: JobJumps,
+    manager: &SessionManager,
     output_limit: usize,
     events: mpsc::UnboundedSender<JobEvent>,
     cancel: watch::Receiver<bool>,
@@ -178,13 +187,21 @@ pub(super) fn spawn(
     };
     let script = script.clone();
     let options = options.clone();
+    let tunnels = options.tunnels.clone().map(|planner| {
+        let hosts = targets.hosts.iter().cloned();
+        JobTunnels::new(planner, hosts, manager.clone(), &jumps)
+    });
     let _ = runner.events.send(JobEvent::State {
         host: runner.id.clone(),
         state: HostState::Waiting,
     });
     thread::Builder::new()
         .name("script job".into())
-        .spawn(move || runner.run(&script, &options, &targets, &cancel))
+        .spawn(move || {
+            runner.run(&script, &options, &targets, tunnels, &cancel);
+            // The ways in it counted on are held while it runs.
+            drop(jumps);
+        })
         .expect("a thread starts");
 }
 
@@ -209,14 +226,16 @@ impl Runner {
         script: &PlannedScript,
         options: &ScriptOptions,
         targets: &ScriptTargets,
+        tunnels: Option<JobTunnels>,
         cancel: &watch::Receiver<bool>,
     ) {
         let file = std::env::temp_dir().join(format!("enodix-job-{}.json", uuid::Uuid::new_v4()));
-        let (state, exit_status) = match self.execute(script, options, targets, &file, cancel) {
-            Ok(Ended::Exited(status)) => (exited(status), status.code()),
-            Ok(Ended::Cancelled) => (HostState::Cancelled, None),
-            Err(reason) => (HostState::Failed { reason }, None),
-        };
+        let (state, exit_status) =
+            match self.execute(script, options, targets, &file, tunnels, cancel) {
+                Ok(Ended::Exited(status)) => (exited(status), status.code()),
+                Ok(Ended::Cancelled) => (HostState::Cancelled, None),
+                Err(reason) => (HostState::Failed { reason }, None),
+            };
         let _ = fs::remove_file(&file);
         let rest = self.text.finish();
         self.add_output(rest);
@@ -255,6 +274,7 @@ impl Runner {
         options: &ScriptOptions,
         targets: &ScriptTargets,
         file: &Path,
+        tunnels: Option<JobTunnels>,
         cancel: &watch::Receiver<bool>,
     ) -> Result<Ended, String> {
         let json = serde_json::to_string_pretty(targets).expect("targets serialise");
@@ -327,6 +347,11 @@ impl Runner {
             // Nor does the app run a secret manager's client from a folder
             // that workspace controls (#177).
             grant.keep_clients_out_of(&script.folders);
+            // Its tunnels go over the app's connections (#125), and end with
+            // the grant.
+            if let Some(tunnels) = tunnels {
+                grant.offer_tunnels(tunnels);
+            }
         }
         let not_started = |error: io::Error| {
             format!(

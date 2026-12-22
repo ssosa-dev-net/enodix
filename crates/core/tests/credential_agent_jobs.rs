@@ -320,6 +320,7 @@ impl Lab {
                 cli: None,
                 environment,
                 agent: Some(self.access.clone()),
+                tunnels: None,
             }),
             ..JobOptions::default()
         };
@@ -524,6 +525,7 @@ async fn a_job_started_without_the_agent_gets_no_token() {
                 (AGENT_TOKEN_VARIABLE.into(), "forged".into()),
             ],
             agent: None,
+            tunnels: None,
         }),
         ..JobOptions::default()
     };

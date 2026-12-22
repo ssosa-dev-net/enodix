@@ -6,6 +6,11 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { AddressChange, AddressChanges } from "./credentials";
 import type { GitOutcome } from "./jobs";
+import {
+  adoptSessionJumps,
+  sessionJumpsFollowed,
+  type SharedJumpUse,
+} from "./jumps.svelte";
 import type { TabId } from "./layout";
 import type { InputOrigin } from "./terminalInput";
 import type {
@@ -559,6 +564,8 @@ export interface Reported {
   backup: LoginBackupOutcome | null;
   /** The login questions it answered from the credential profile (#131). */
   loginAnswered: LoginAnswered | null;
+  /** The shared connections to jump hosts it goes over (#125). */
+  sharedJumps?: SharedJumpUse[];
 }
 
 /**
@@ -733,7 +740,15 @@ export type LoginBackupDecision = "notNow" | "always";
 /** Where a new session comes from. */
 export type SessionSource =
   /** `name` and `title`: what its tab and header show (its record's). */
-  | { kind: "target"; target: ConnectTarget; name: string; title: string }
+  | {
+      kind: "target";
+      target: ConnectTarget;
+      name: string;
+      title: string;
+      /** A restored layout's tab (#104): a jump host's login that was just
+       * refused for another of them is not tried again (#125). */
+      restored?: boolean;
+    }
   /** A second connection like the open session with this id. */
   | { kind: "duplicate"; of: number }
   /**
@@ -1015,6 +1030,7 @@ export async function openSession(
   let transport: Transport;
   let record: SessionRecord;
   let taken: Reported | null = null;
+  await sessionJumpsFollowed();
   if (source.kind === "adopt") {
     const attached = await attach(source.id, handlers);
     current = attached.current;
@@ -1022,6 +1038,7 @@ export async function openSession(
     id = source.id;
     const { state, algorithms, logFailure, backup, loginAnswered } =
       attached.attached;
+    adoptSessionJumps(id, attached.attached.sharedJumps ?? []);
     taken = {
       state,
       algorithms,
@@ -1041,6 +1058,7 @@ export async function openSession(
             title: source.title,
             size,
             ticket,
+            restored: source.restored ?? false,
             ...eventsOf(current),
           })
         : await invoke<Opened>("session_duplicate", {

@@ -517,8 +517,14 @@ fn unattended(
     } else {
         open_store()?
     };
+    // The run's hosts behind one jump host share one login to it (#125),
+    // unless the app's preference is not to.
+    let manager = SessionManager::new(KnownHosts::in_data_folder(&settings));
+    let jumps = manager.shared_jumps();
+    jumps.set_sharing(preferences.jump_sharing());
     let profiles = Profiles::new(store.store(), &workspace)
         .for_command_line()
+        .with_shared_jumps(&jumps)
         .with_places(LoginPlaces::in_data_folder(&settings))
         // A proxy command runs only if this user approved it in the app
         // (#127): never asked here.
@@ -653,7 +659,6 @@ fn unattended(
         .enable_all()
         .build()
         .map_err(|error| Failure::Error(format!("cannot start: {error}")))?;
-    let manager = SessionManager::new(KnownHosts::in_data_folder(&settings));
     let interrupted = async {
         // No Ctrl+C to wait for: never interrupted.
         if tokio::signal::ctrl_c().await.is_err() {

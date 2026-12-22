@@ -147,6 +147,7 @@ async fn the_agent_is_forwarded_to_the_device_and_never_to_its_jump_host() {
             auth: bastion_target.auth,
             legacy_crypto: false,
             connect_timeout: bastion_target.connect_timeout,
+            owner: None,
         }],
         ..device.target()
     };

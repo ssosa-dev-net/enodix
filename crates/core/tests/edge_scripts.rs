@@ -175,6 +175,7 @@ fn options(python: &FakePython, role: &str, pids: &Path, extra: &[(&str, String)
             cli: None,
             environment,
             agent: None,
+            tunnels: None,
         }),
         ..JobOptions::default()
     }
@@ -540,6 +541,7 @@ async fn a_package_the_script_needs_missing_shows_pythons_words() {
             cli: None,
             environment: Vec::new(),
             agent: None,
+            tunnels: None,
         }),
         ..JobOptions::default()
     };

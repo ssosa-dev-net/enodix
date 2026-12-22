@@ -38,15 +38,22 @@
 //! are not taken, so one slow reader would stall every tunnel of the
 //! chain); a reader that lets more than [`TunnelOptions::buffer_limit`]
 //! wait loses its connection, with a [`TunnelEvent::Failed`] saying so.
+//!
+//! The tunnels the app opens for its script jobs (#125) use connections it
+//! shares, so each new connection looks again at the chain it goes over
+//! ([`connected`]), and a lock of the vault takes the chains' logins
+//! ([`Chain`]): what is connected goes on, and nothing logs in again.
 //! Listeners bind to `127.0.0.1` only; dropping [`Tunnels`] closes them and
 //! the chains.
+
+mod job;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use russh::ChannelMsg;
@@ -59,10 +66,13 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::credentials::Profiles;
 use crate::known_hosts::KnownHosts;
 use crate::session::{
-    open_first_hop_unattended, open_jump_chain_unattended, JumpConnections, JumpHost, Proxy,
-    SshAuth,
+    open_first_hop_unattended, open_jump_chain_unattended, FullHops, HeldLogins, JumpConnections,
+    JumpHost, JumpUse, LockGate, Proxy, SessionManager, SshAuth,
 };
 use crate::workspace::{HostId, Protocol, ResolvedHost, Workspace};
+
+pub use job::TunnelPlanner;
+pub(crate) use job::{JobTunnels, OpenTunnels};
 
 /// How much of one tunnel's output may wait for its reader by default.
 pub const DEFAULT_BUFFER_LIMIT: usize = 8 * 1024 * 1024;
@@ -219,7 +229,12 @@ fn request(
 ) -> Result<TunnelRequest, String> {
     let id = &host.host.id;
     let jump_hosts = profiles.jump_hosts(id).map_err(|error| error.to_string())?;
-    if let Some(jump) = jump_hosts.iter().find(|jump| jump.auth == SshAuth::Prompt) {
+    // One whose connection the app may hold open (#125) is not refused here:
+    // opening the tunnels finds out, and refuses it if it would have to ask.
+    let mut asking = jump_hosts
+        .iter()
+        .filter(|jump| jump.auth == SshAuth::Prompt);
+    if let Some(jump) = asking.find(|jump| jump.owner.is_none()) {
         return Err(format!(
             "its jump host {} has no stored credential profile, and a tunnel cannot ask for its login",
             jump.name
@@ -322,11 +337,112 @@ impl fmt::Display for TunnelEvent {
 
 type Report = Arc<dyn Fn(TunnelEvent) + Send + Sync>;
 
+/// Why a chain is not connected again after a lock of the vault.
+const LOGIN_FORGOTTEN: &str =
+    "the vault was locked since these tunnels were opened, and the login of the way to the device went with it: unlock the vault and run the script again";
+
 /// One chain's jump hosts and, once connected, its connections.
 struct Chain {
+    /// Its jump hosts' names, in order; none for a proxy alone.
+    names: Vec<String>,
+    /// What it logs in with, until a lock of the vault takes it.
+    logins: StdMutex<Option<ChainLogins>>,
+    /// Its proxy without the login, for what is looked at again at each use
+    /// (whether its command is still approved).
+    proxy: Option<Proxy>,
+    /// Closed by a lock of the vault, for the tunnels the app opens.
+    gate: Option<LockGate>,
+    connected: Mutex<Option<Arc<JumpConnections>>>,
+    /// How it uses connections others share (#125).
+    jumps: JumpUse,
+}
+
+/// The jump hosts of a chain with their logins, and the proxy with its.
+#[derive(Clone)]
+struct ChainLogins {
     jump_hosts: Vec<JumpHost>,
     proxy: Option<Proxy>,
-    connected: Mutex<Option<Arc<JumpConnections>>>,
+}
+
+impl Chain {
+    /// The chain `request` goes through, which takes its logins. `vault`:
+    /// the manager whose locks they are dropped at, and its count of them
+    /// ([`SessionManager::logins_generation`]) before they were read.
+    fn of(
+        request: &mut TunnelRequest,
+        jumps: JumpUse,
+        vault: Option<(&SessionManager, u64)>,
+    ) -> Arc<Self> {
+        let logins = ChainLogins {
+            jump_hosts: std::mem::take(&mut request.jump_hosts),
+            proxy: request.proxy.take(),
+        };
+        // A proxy that wants no login has nothing a lock could take.
+        let proxy_login = logins.proxy.as_ref().and_then(Proxy::login);
+        let vault = vault.filter(|_| !logins.jump_hosts.is_empty() || proxy_login.is_some());
+        let mut proxy = logins.proxy.clone();
+        if let Some(login) = proxy.as_mut().and_then(Proxy::login_mut) {
+            login.forget();
+        }
+        let chain = Arc::new(Self {
+            names: names(&logins.jump_hosts),
+            logins: StdMutex::new(Some(logins)),
+            proxy,
+            gate: vault.map(|(manager, as_of)| manager.lock_gate(as_of)),
+            connected: Mutex::new(None),
+            jumps,
+        });
+        if let Some((manager, as_of)) = vault {
+            let held: Arc<dyn HeldLogins> = chain.clone();
+            if manager.hold_logins(Arc::downgrade(&held), as_of) {
+                chain.forget_logins();
+            }
+        }
+        chain
+    }
+
+    /// Its logins, for one connection; an error once a lock took them.
+    fn logins(&self) -> Result<ChainLogins, String> {
+        self.logins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| LOGIN_FORGOTTEN.to_owned())
+    }
+
+    /// `opening` with its logins, given up at a lock of the vault.
+    async fn unless_locked<T>(
+        &self,
+        opening: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        let Some(gate) = &self.gate else {
+            return opening.await;
+        };
+        tokio::select! {
+            biased;
+            () = gate.lock() => Err(LOGIN_FORGOTTEN.to_owned()),
+            opened = opening => opened,
+        }
+    }
+
+    /// Connects its jump hosts, over the connections that are shared.
+    async fn connect(&self, known_hosts: &KnownHosts) -> Result<JumpConnections, String> {
+        let logins = self.logins()?;
+        self.unless_locked(open_jump_chain_unattended(
+            &logins.jump_hosts,
+            logins.proxy.as_ref(),
+            known_hosts,
+            self.jumps.clone(),
+        ))
+        .await
+    }
+}
+
+impl HeldLogins for Chain {
+    fn forget_logins(&self) {
+        let mut logins = self.logins.lock().unwrap_or_else(PoisonError::into_inner);
+        *logins = None;
+    }
 }
 
 fn names(jump_hosts: &[JumpHost]) -> Vec<String> {
@@ -364,35 +480,44 @@ impl Tunnels {
         options: TunnelOptions,
         report: impl Fn(TunnelEvent) + Send + Sync + 'static,
     ) -> io::Result<Tunnels> {
+        let jumps = JumpUse::unattended();
+        Self::open_using(plan, known_hosts, options, jumps, None, report).await
+    }
+
+    /// [`Self::open`], using the jump hosts' connections as `jumps` says
+    /// (#125): for a job's scripts, those the job holds. `vault`: the manager
+    /// at whose next lock the logins of `plan` are dropped, and its
+    /// [`SessionManager::logins_generation`] before `plan` was worked out.
+    pub(crate) async fn open_using(
+        mut plan: TunnelPlan,
+        known_hosts: KnownHosts,
+        options: TunnelOptions,
+        jumps: JumpUse,
+        vault: Option<(&SessionManager, u64)>,
+        report: impl Fn(TunnelEvent) + Send + Sync + 'static,
+    ) -> io::Result<Tunnels> {
         let report: Report = Arc::new(report);
         let mut chains: HashMap<Vec<String>, Arc<Chain>> = HashMap::new();
-        for planned in &plan.hosts {
+        // Each host's chain; the logins are the chains' alone.
+        let mut keys: HashMap<HostId, Vec<String>> = HashMap::new();
+        for planned in &mut plan.hosts {
             if let Planned::Ready(request) = planned {
-                chains.entry(chain_key(request)).or_insert_with(|| {
-                    Arc::new(Chain {
-                        jump_hosts: request.jump_hosts.clone(),
-                        proxy: request.proxy.clone(),
-                        connected: Mutex::new(None),
-                    })
-                });
+                let key = chain_key(request);
+                keys.insert(request.host.clone(), key.clone());
+                chains
+                    .entry(key)
+                    .or_insert_with(|| Chain::of(request, jumps.clone(), vault));
+                request.jump_hosts.clear();
+                request.proxy = None;
             }
         }
         let mut attempts = JoinSet::new();
         // A proxy alone has no chain to connect beforehand: each
         // connection goes through it on its own.
-        for (key, chain) in chains
-            .iter()
-            .filter(|(_, chain)| !chain.jump_hosts.is_empty())
-        {
+        for (key, chain) in chains.iter().filter(|(_, chain)| !chain.names.is_empty()) {
             let (key, chain, known_hosts) = (key.clone(), chain.clone(), known_hosts.clone());
             attempts.spawn(async move {
-                let opened = open_jump_chain_unattended(
-                    &chain.jump_hosts,
-                    chain.proxy.as_ref(),
-                    &known_hosts,
-                )
-                .await;
-                let failure = match opened {
+                let failure = match chain.connect(&known_hosts).await {
                     Ok(connections) => {
                         *chain.connected.lock().await = Some(Arc::new(connections));
                         None
@@ -421,8 +546,8 @@ impl Tunnels {
                 }
                 Planned::Ready(request) => request,
             };
-            let key = chain_key(&request);
-            if let Some(Some(reason)) = failures.get(&key) {
+            let key = &keys[&request.host];
+            if let Some(Some(reason)) = failures.get(key) {
                 status.push(TunnelStatus {
                     host: request.host,
                     state: TunnelState::Refused {
@@ -457,7 +582,7 @@ impl Tunnels {
                     listener,
                     request.clone(),
                     device_port,
-                    chains[&key].clone(),
+                    chains[key].clone(),
                     known_hosts.clone(),
                     options,
                     report.clone(),
@@ -533,7 +658,10 @@ async fn serve(
     }
 }
 
-/// The chain's connections, connected again if they have dropped.
+/// The chain's connections, connected again if they have dropped, if one
+/// that is shared may not be used any more (its host key or its profile, say:
+/// looked at each time, as for a new session), or if the last jump host opens
+/// no more connections on one.
 async fn connected(
     chain: &Chain,
     known_hosts: &KnownHosts,
@@ -541,10 +669,14 @@ async fn connected(
 ) -> Result<Arc<JumpConnections>, String> {
     let mut connected = chain.connected.lock().await;
     if let Some(connections) = connected.as_ref().filter(|c| c.lost().is_none()) {
-        return Ok(connections.clone());
+        let stand = connections.stand(known_hosts, chain.proxy.as_ref()).await;
+        // A full one may have room again by now: all there is after a lock.
+        if stand && (connections.is_full().is_none() || chain.logins().is_err()) {
+            return Ok(connections.clone());
+        }
     }
-    let names = names(&chain.jump_hosts);
-    match open_jump_chain_unattended(&chain.jump_hosts, chain.proxy.as_ref(), known_hosts).await {
+    let names = chain.names.clone();
+    match chain.connect(known_hosts).await {
         Ok(connections) => {
             let connections = Arc::new(connections);
             *connected = Some(connections.clone());
@@ -573,30 +705,44 @@ async fn carry(
     options: TunnelOptions,
     report: &Report,
 ) -> Result<(), String> {
-    if chain.jump_hosts.is_empty() {
+    if chain.names.is_empty() {
         // Through the proxy alone (#127): never directly.
-        let Some(proxy) = chain.proxy.as_ref() else {
+        let proxy = chain.logins()?.proxy;
+        let Some(proxy) = proxy.as_ref() else {
             return Err("it has neither a jump host nor a proxy to go through".into());
         };
         // A proxy command runs only if approved: nobody is asked here.
-        let device = open_first_hop_unattended(
+        let opening = open_first_hop_unattended(
             proxy,
             &request.address,
             device_port,
             request.connect_timeout,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        );
+        let opening = async { opening.await.map_err(|error| error.to_string()) };
+        let device = chain.unless_locked(opening).await?;
         return pump_socket(socket, device).await;
     }
-    let connections = connected(chain, known_hosts, report)
+    let mut full = FullHops::default();
+    let (connections, channel) = loop {
+        let connections = connected(chain, known_hosts, report)
+            .await
+            .map_err(|reason| format!("not connected: {reason}"))?;
+        let opened = connections
+            .forward(&request.address, device_port, request.connect_timeout)
+            .await;
+        match opened {
+            Ok(channel) => break (connections, channel),
+            Err(_) if full.try_again(connections.is_full()) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    // In a task of its own, told when this one is aborted: the channel is
+    // closed then, though others go on using the jump host's connection.
+    let (_carrying, dropped) = tokio::sync::oneshot::channel::<()>();
+    let limit = options.buffer_limit;
+    let carried = tokio::spawn(pump_until(socket, channel, limit, dropped))
         .await
-        .map_err(|reason| format!("not connected: {reason}"))?;
-    let channel = connections
-        .forward(&request.address, device_port, request.connect_timeout)
-        .await
-        .map_err(|error| error.to_string())?;
-    let carried = pump(socket, channel, options.buffer_limit).await;
+        .unwrap_or(Ok(()));
     if let Some(name) = connections.lost() {
         return Err(format!("the connection to the jump host {name} was lost"));
     }
@@ -635,6 +781,18 @@ pub(crate) async fn pump(
     socket: TcpStream,
     channel: russh::Channel<russh::client::Msg>,
     limit: usize,
+) -> Result<(), String> {
+    let (_kept, dropped) = tokio::sync::oneshot::channel::<()>();
+    pump_until(socket, channel, limit, dropped).await
+}
+
+/// [`pump`], ended (and the channel closed) once the sender of `dropped`
+/// is gone.
+pub(crate) async fn pump_until(
+    socket: TcpStream,
+    channel: russh::Channel<russh::client::Msg>,
+    limit: usize,
+    dropped: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), String> {
     let _ = socket.set_nodelay(true);
     let (mut from_device, to_device) = channel.split();
@@ -696,6 +854,7 @@ pub(crate) async fn pump(
     let ended = tokio::select! {
         ended = async { tokio::try_join!(drain, write).map(|_| ()) } => ended,
         () = up => Ok(()),
+        _ = dropped => Ok(()),
     };
     let _ = to_device.close().await;
     match ended {

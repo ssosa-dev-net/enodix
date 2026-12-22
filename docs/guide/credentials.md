@@ -209,6 +209,12 @@ secret, look for settings that lead into the workspace's folders: the client
 is started without them (a `GNUPGHOME`, for example) and finds no program
 there.
 
+A connection to a jump host that is [kept and used
+again](sessions.md#shared-connections-to-jump-hosts) is not a secret that is
+held: the manager's secret goes after its 30 seconds, while the connection it
+logged in stays open. Until that connection closes, the next session through
+the jump host asks the manager nothing for it.
+
 Your choice of manager, program and reference stays on this computer, with
 the profile. A workspace cannot set or change any of them, and a secret from
 a manager waits for the same yes as a stored password when a host is new or
@@ -440,8 +446,10 @@ in the palette) types the master password again.
 What a lock does not reach: an open connection keeps the login it logged in
 with until it ends; a job already running finishes the hosts it has
 connected to (the hosts still waiting their turn lose their logins and fail,
-saying the vault was locked: run the job again after unlocking); an `enodix-cli tunnel` chain runs in its own process and
-keeps what it read until it ends. A computer that loses power, or sleeps
+saying the vault was locked: run the job again after unlocking); the tunnels
+the app opened for a script job go on over what is connected, and the app logs
+in for them no more; the tunnels of an `enodix-cli tunnel` you started yourself
+run in its own process, which keeps what it read until it ends. A computer that loses power, or sleeps
 without telling the app, does not lock the vault first.
 
 ## How scripts get logins

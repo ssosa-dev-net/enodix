@@ -4,6 +4,7 @@
 // only shows the pre-flight list and the progress.
 
 import { invoke } from "@tauri-apps/api/core";
+import type { JobRoute } from "./jumps.svelte";
 import { guardedLines, type GuardHit, type GuardedLine } from "./paste";
 import type { Environment, PlatformInUse } from "./workspace";
 
@@ -336,6 +337,9 @@ export interface JobPlan {
    * not start until they are approved or their hosts left out.
    */
   unapprovedPlatforms: PlatformInUse[];
+  /** The ways through jump hosts its hosts take, those that run and those
+   * left out for a login nobody would answer (#125). */
+  routes?: JobRoute[];
 }
 
 export type HostState =

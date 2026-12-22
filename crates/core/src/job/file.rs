@@ -32,6 +32,7 @@ use crate::files::{
     Transfer, TransferId, TransferWatch, Transfers, Verification,
 };
 use crate::known_hosts::KnownHosts;
+use crate::session::{JobJumps, JumpUse};
 use crate::workspace::HostId;
 
 /// Why a host fails when its device cannot say whether the file is there.
@@ -46,6 +47,7 @@ pub(super) fn spawn(
     overwrite: bool,
     parallel: usize,
     known_hosts: KnownHosts,
+    jumps: &JobJumps,
     approvals: Approvals,
     events: mpsc::UnboundedSender<JobEvent>,
     cancel: watch::Receiver<bool>,
@@ -81,6 +83,7 @@ pub(super) fn spawn(
                 events: events.clone(),
                 transfers: transfers.clone(),
                 known_hosts: known_hosts.clone(),
+                jumps: JumpUse::of_job(jumps),
                 file: file.clone(),
                 reference: reference.clone(),
                 overwrite,
@@ -225,6 +228,8 @@ struct Sender {
     events: mpsc::UnboundedSender<JobEvent>,
     transfers: Transfers,
     known_hosts: KnownHosts,
+    /// How its connections use their jump hosts' (#125).
+    jumps: JumpUse,
     file: PlannedFile,
     /// The planned file's hashes, once read at the start.
     reference: watch::Receiver<Option<Arc<Result<Hashes, Reference>>>>,
@@ -249,7 +254,7 @@ pub(super) struct Ready {
 pub(super) async fn open_link(
     host: &PlannedHost,
     logins: &JobLogins,
-    known_hosts: &KnownHosts,
+    (known_hosts, jumps): (&KnownHosts, &JumpUse),
     doing: &str,
 ) -> Result<(Ready, String), HostState> {
     let target = host
@@ -257,9 +262,10 @@ pub(super) async fn open_link(
         .target
         .clone()
         .ok_or_else(|| failed("there is nothing to connect it with".into()))?;
-    let connection = FileConnection::open_unattended(target, known_hosts.clone())
-        .await
-        .map_err(|error| failed(error.to_string()))?;
+    let connection =
+        FileConnection::open_unattended_using(target, known_hosts.clone(), jumps.clone())
+            .await
+            .map_err(|error| failed(error.to_string()))?;
     // A lock while it logged in (#96): the connection is not the
     // manager's, so nothing refused it; it is closed before it is used.
     if logins.locked() {
@@ -445,7 +451,8 @@ impl Sender {
         logins: &JobLogins,
     ) -> Result<Ready, HostState> {
         let remote = remote(host);
-        let (ready, said) = open_link(host, logins, &self.known_hosts, "sending").await?;
+        let (ready, said) =
+            open_link(host, logins, (&self.known_hosts, &self.jumps), "sending").await?;
         self.line(&said);
         // The login took its time too: it may have asked a secret manager.
         if let Err(refused) = self.approved(host) {

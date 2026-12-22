@@ -480,6 +480,14 @@ pub struct ServerQuirks {
     shell_banner: Mutex<Option<Vec<u8>>>,
     input_delay: Mutex<Option<Duration>>,
     refuse_forwarding: AtomicBool,
+    /// How long after its connection stands a forwarded channel is
+    /// confirmed ([`Self::confirm_forwards_after`]).
+    confirm_forwards_after: Mutex<Option<Duration>>,
+    /// The most forwarded channels one connection may have open
+    /// ([`Self::most_forwards`]).
+    most_forwards: Mutex<Option<usize>>,
+    /// The forwarded channels open now, by connection.
+    forwards_open: Mutex<HashMap<usize, usize>>,
     /// Remote forward requests are never answered
     /// ([`TestSshServer::never_answer_remote_forwards`]).
     hold_remote_forwards: AtomicBool,
@@ -619,6 +627,23 @@ impl ServerQuirks {
     /// no`).
     pub fn refuse_forwarding(&self) {
         self.refuse_forwarding.store(true, Ordering::SeqCst);
+    }
+
+    /// Confirms the channels it forwards only `after` a while, as a busy
+    /// bastion does.
+    pub fn confirm_forwards_after(&self, after: Duration) {
+        *self.confirm_forwards_after.lock().unwrap() = Some(after);
+    }
+
+    /// Lets each connection have at most `most` forwarded channels open, as
+    /// `MaxSessions` of some servers does.
+    pub fn most_forwards(&self, most: usize) {
+        *self.most_forwards.lock().unwrap() = Some(most);
+    }
+
+    /// How many forwarded channels are open now, over all connections.
+    pub fn forwards_open(&self) -> usize {
+        self.forwards_open.lock().unwrap().values().sum()
     }
 
     /// From now on, every connection misbehaves as `how` at `stage`.
@@ -1514,6 +1539,27 @@ struct ScriptedServer {
     remote_forwards: Arc<RemoteForwards>,
     alive: Arc<AtomicUsize>,
     quirks: Arc<ServerQuirks>,
+}
+
+/// A forwarded channel, counted in [`ServerQuirks::forwards_open`] until
+/// it ends.
+struct ForwardOpen {
+    quirks: Arc<ServerQuirks>,
+    connection: usize,
+}
+
+impl Drop for ForwardOpen {
+    fn drop(&mut self) {
+        if let Some(open) = self
+            .quirks
+            .forwards_open
+            .lock()
+            .unwrap()
+            .get_mut(&self.connection)
+        {
+            *open -= 1;
+        }
+    }
 }
 
 /// The connections serving SFTP now, by connection number: the scripted
@@ -2976,9 +3022,32 @@ impl Handler for ScriptedShell {
         // while the address never answers (#140).
         let host = host_to_connect.to_owned();
         let forwarded = self.forwarded.clone();
+        let quirks = self.quirks.clone();
+        let connection = self.connection;
+        let full = {
+            let most = *quirks.most_forwards.lock().unwrap();
+            let mut open = quirks.forwards_open.lock().unwrap();
+            let open = open.entry(connection).or_default();
+            let full = most.is_some_and(|most| *open >= most);
+            *open += usize::from(!full);
+            full
+        };
+        if full {
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
+        let counted = ForwardOpen {
+            quirks: quirks.clone(),
+            connection,
+        };
         tokio::spawn(async move {
+            let _counted = counted;
             match TcpStream::connect((host.as_str(), port)).await {
                 Ok(mut socket) => {
+                    let after = *quirks.confirm_forwards_after.lock().unwrap();
+                    if let Some(after) = after {
+                        tokio::time::sleep(after).await;
+                    }
                     reply.accept().await;
                     forwarded.fetch_add(1, Ordering::Relaxed);
                     let mut stream = channel.into_stream();
@@ -3384,6 +3453,8 @@ pub async fn next_state(events: &mut SessionEvents) -> SessionState {
                 // What a connecting session waits for (#413):
                 // `system_ssh_query.rs` reads it.
                 Some(SessionEvent::Waiting(_)) => {}
+                // The connections it shares: `shared_jumps.rs` reads them.
+                Some(SessionEvent::SharedJumps(_)) => {}
                 Some(SessionEvent::LogFailed(failure)) => {
                     panic!("expected a state change, got the log failure {failure:?}")
                 }
@@ -3562,4 +3633,24 @@ pub fn log_body(log: &str) -> String {
         Some(at) => text[..at].to_owned(),
         None => text.to_owned(),
     }
+}
+
+/// A program in `folder` that does nothing for a minute, whatever it is
+/// given: a client whose connection can end without its noticing.
+#[cfg(unix)]
+pub fn waiting_program(folder: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = folder.join("waiting");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+/// The same, as a batch file.
+#[cfg(windows)]
+pub fn waiting_program(folder: &std::path::Path) -> PathBuf {
+    let script = folder.join("waiting.cmd");
+    std::fs::write(&script, "@echo off\r\nping -n 61 127.0.0.1 >nul\r\n").unwrap();
+    script
 }

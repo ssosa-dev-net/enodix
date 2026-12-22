@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { GRACE_MINUTES } from "./jumps.svelte";
   import {
     changePreferences,
     FONT_SIZES,
@@ -42,6 +43,12 @@
     $props();
 
   const current = $derived(preferences.current);
+  /** The times offered, and one set by hand in the file. */
+  const graceOffered = $derived(
+    [...new Set([...GRACE_MINUTES, current.jumpHostGraceMinutes])].sort(
+      (one, other) => one - other,
+    ),
+  );
 
   async function browseGitStore() {
     const folder = await pickWorkspaceFolder(
@@ -624,6 +631,42 @@
       </select>
       <span></span>
       <OwnShells />
+
+      <label for="preference-shared-jumps">Share jump host logins</label>
+      <span>
+        <select
+          id="preference-shared-jumps"
+          name="preference-shared-jumps"
+          value={current.shareJumpHosts
+            ? String(current.jumpHostGraceMinutes)
+            : "never"}
+          title="Tabs, Files tabs, jobs and tunnels through the same jump host with the same login go over one connection to it"
+          onchange={(event) => {
+            const chosen = event.currentTarget.value;
+            void changePreferences(
+              chosen === "never"
+                ? { shareJumpHosts: false }
+                : {
+                    shareJumpHosts: true,
+                    jumpHostGraceMinutes: Number(chosen),
+                  },
+            );
+          }}
+        >
+          <option value="never">Never: each tab logs in itself</option>
+          {#each graceOffered as minutes (minutes)}
+            <option value={String(minutes)}
+              >{minutes === 0
+                ? "Only while something uses it"
+                : `And keep it ${minutes === 1 ? "1 minute" : `${minutes} minutes`} after the last use`}</option
+            >
+          {/each}
+        </select>
+        <span class="hint"
+          >While a connection is open, the app and its jobs reach the hosts
+          behind it without asking for that login again.</span
+        >
+      </span>
 
       <label for="preference-config-git-repository">Config git store</label>
       <span>

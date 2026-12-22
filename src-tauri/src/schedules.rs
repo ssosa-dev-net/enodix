@@ -198,7 +198,10 @@ fn plan_now(
     let (target, mut plan) = {
         let guard = shell.workspace();
         let workspace = guard.as_ref().ok_or("no workspace is open")?;
-        schedule::plan(workspace, &shell.profiles(workspace), work, limit, &allowed)?
+        // Its run is another process's, which goes over none of the app's
+        // connections (#125).
+        let profiles = shell.profiles_apart(workspace);
+        schedule::plan(workspace, &profiles, work, limit, &allowed)?
     };
     // Advice: a host whose key is not trusted fails in the scheduled run.
     plan.check_host_keys(&manager.known_hosts());

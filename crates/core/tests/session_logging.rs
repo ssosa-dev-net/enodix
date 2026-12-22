@@ -1148,6 +1148,7 @@ async fn each_connection_has_its_own_header_and_footer_and_the_header_names_the_
             auth: enodix_core::session::SshAuth::Password(PASSWORD.into()),
             legacy_crypto: false,
             connect_timeout: std::time::Duration::from_secs(15),
+            owner: None,
         }],
         ..server.target()
     };

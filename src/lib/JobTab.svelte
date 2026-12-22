@@ -38,6 +38,9 @@
   } from "./jobs";
   import { forgetFinished, launchJob, type LiveJob } from "./jobs.svelte";
   import CopyButton from "./CopyButton.svelte";
+  import JobRoutes from "./JobRoutes.svelte";
+  import JumpLoginCards from "./JumpLoginCards.svelte";
+  import { JumpLogin } from "./jumpLogin.svelte";
   import { jobDrafts, showPlan, started } from "./jobTabs.svelte";
   import { inventory } from "./inventory.svelte";
   import PlatformReview from "./PlatformReview.svelte";
@@ -227,6 +230,8 @@
   });
   let error = $state<string | null>(null);
   let busy = $state(false);
+  /** A jump host was logged in to while something else was under way. */
+  let planOnceMore = false;
 
   /** The running (or finished) job, kept beyond this tab. */
   let live = $state<LiveJob | null>(null);
@@ -265,6 +270,10 @@
       error = String(reason);
     } finally {
       busy = false;
+    }
+    if (planOnceMore) {
+      planOnceMore = false;
+      if (step === "preflight") await preflight();
     }
   }
 
@@ -322,6 +331,18 @@
       }
     });
   }
+
+  /** "Log in now" to a jump host of the plan (#125): then the hosts behind
+   * it count. Given up once the pre-flight is left. */
+  const jumpLogin = new JumpLogin(() => {
+    // Made without it, maybe, by a planning under way: once more after it.
+    if (busy) planOnceMore = true;
+    else void preflight();
+  });
+  onDestroy(() => jumpLogin.giveUp());
+  $effect(() => {
+    if (step !== "preflight") untrack(() => jumpLogin.giveUp());
+  });
 
   /** The hosts whose lines are open in the pre-flight. */
   let openLines = $state<Record<string, boolean>>({});
@@ -834,6 +855,12 @@
         >
       {/if}
     </p>
+    <JobRoutes
+      plan={plan.id}
+      routes={plan.routes ?? []}
+      login={jumpLogin}
+      disabled={busy}
+    />
     {#each plan.unapprovedPlatforms as platform (platform.digest)}
       <div
         class="unapproved-platform"
@@ -1380,6 +1407,8 @@
     </footer>
   {/if}
 </div>
+<!-- Over the whole tab, however far it is scrolled: in the slot it is in. -->
+<JumpLoginCards login={jumpLogin} />
 
 <style>
   .job-tab {

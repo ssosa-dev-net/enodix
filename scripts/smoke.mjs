@@ -11123,6 +11123,85 @@ async function jobs({
     await clickOn(`${dialog} [data-job=close]`);
     await until("the job tab closed", async () => !(await exists(dialog)));
 
+    // A host behind a jump host that asks for its login (#125): left out,
+    // until "Log in now" has opened the connection the job then uses. Not
+    // started.
+    const behindFile = join(folder, "jobs-behind.yaml");
+    const jobBastion = join(workspace, "Lab", "jobs-bastion.yaml");
+    writeFileSync(
+      jobBastion,
+      `name: jobs-bastion\naddress: 127.0.0.1\nport: ${SSH_PORT}\n`,
+    );
+    writeFileSync(
+      behindFile,
+      "address: 127.0.0.1\njump_host: Lab/jobs-bastion.yaml\n",
+    );
+    const behindRow = 'nav [data-host="Jobs/jobs-behind.yaml"]';
+    await until("jobs-behind in the tree", () => exists(behindRow));
+    await clickOn(behindRow);
+    await showDetails(evaluate);
+    await hostAction(evaluate, "data-host-run-snippet");
+    await until("the run-snippet tab on jobs-behind", () => atStep("snippet"));
+    await pickSnippet("Job configure");
+    await clickOn(`${dialog} [data-job=plan]`);
+    await until("the pre-flight list", () => atStep("preflight"));
+    const logInNow = `${dialog} [data-job-jump-login="Lab/jobs-bastion.yaml"]`;
+    await until("Log in now offered", () => exists(logInNow));
+    if (
+      !(await exists(`${dialog} [data-job-skipped="Jobs/jobs-behind.yaml"]`)) ||
+      !(await startDisabled())
+    )
+      fail("a host behind a jump host that asks was not left out");
+    await screenshot("job-jump-login");
+    await clickOn(logInNow);
+    let jumpAnswered = false;
+    await until("the way logged in to", async () => {
+      if (await exists("[data-host-key] [data-decision=trustOnce]"))
+        await mouseClickIfThere(evaluate, "[data-decision=trustOnce]");
+      else if (!jumpAnswered && (await exists("[data-login-prompt]"))) {
+        jumpAnswered = true;
+        await evaluate(`(() => {
+          const card = document.querySelector("[data-login-prompt]");
+          [...card.querySelectorAll("input")].forEach((input, index) => {
+            input.value = index === 0 ? ${json(USERNAME)} : ${json(PASSWORD)};
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+          });
+          card.requestSubmit();
+        })()`);
+      }
+      return exists(
+        `${dialog} [data-job-route="Lab/jobs-bastion.yaml"][data-route-open]`,
+      );
+    });
+    await until("jobs-behind counted", () =>
+      exists(`${dialog} [data-job-host="Jobs/jobs-behind.yaml"]`),
+    );
+    await screenshot("job-jump-logged-in");
+    step(
+      "a job's pre-flight left out a host behind a jump host that asks, logged in to it now and counted the host",
+    );
+    await clickOn("[data-tab-view=job] [data-tab-close]");
+    await until("the job tab closed", async () => !(await exists(dialog)));
+    // Closed from the status line; the rest goes on as before.
+    await clickOn("[data-status-shared-jumps]");
+    await until("the question before closing", () =>
+      exists("[data-close-jumps=close]"),
+    );
+    await clickOn("[data-close-jumps=close]");
+    await until(
+      "no shared connection in the status line",
+      async () => !(await exists("[data-status-shared-jumps]")),
+    );
+    rmSync(behindFile);
+    rmSync(jobBastion);
+    await until(
+      "jobs-behind gone from the tree",
+      async () => !(await exists(behindRow)),
+    );
+    await clickOn(hostRow);
+    await showDetails(evaluate);
+    await until("jobs-r1's side panel", () => exists(".side [data-menu-run]"));
+
     // A command that never returns: cancelled, its output kept.
     await hostAction(evaluate, "data-host-run-snippet");
     await until("the run-snippet tab again", () => atStep("snippet"));
@@ -19500,6 +19579,13 @@ async function quickConnectModes({
     }
     return (await status()) === "Connected";
   });
+  // The header says it goes over a shared connection, the status line
+  // counts it (#125).
+  const sharedMark = `${SHOWN_SESSION} [data-session-shared-jump="Lab/quick-bastion.yaml"]`;
+  await until("the header's shared connection", () => exists(sharedMark));
+  await until("the status line's shared connection", () =>
+    exists('[data-status-line] [data-status-shared-jumps="1"]'),
+  );
   await screenshot("quick-connect-jump-host");
 
   // Save as host…: what the session used, and no secret.
@@ -19533,6 +19619,55 @@ async function quickConnectModes({
     "Save as host wrote the quick session's host (jump host included, no password)",
   );
   rmSync(saved, { force: true });
+
+  // Again through the jump host, the first session closed: over the
+  // connection that was kept, with no login to answer (#125).
+  await newConnection();
+  await sshForm(SSH_PORT, [
+    ["password", PASSWORD],
+    ["jump-host", "Lab/quick-bastion.yaml", "change"],
+  ]);
+  await submit(form("[name=login]"));
+  await until("through the jump host again", async () => {
+    await answerHostKey();
+    if (await exists("[data-login-prompt]"))
+      fail("the jump host's login was asked again over a kept connection");
+    return (await status()) === "Connected";
+  });
+  await until("the header's shared connection", () => exists(sharedMark));
+  step(
+    "a second session through a jump host used the first one's login, and its header says so",
+  );
+
+  // Close shared connections: asked first, naming what ends.
+  await pressKey(evaluate, "k", "KeyK", CTRL);
+  await until("the palette", () => exists("input[name=palette-query]"));
+  await paletteChoose(
+    evaluate,
+    "close shared",
+    '[data-palette-command="close-shared-jumps"]',
+  );
+  await until("the question before closing", () =>
+    exists("[data-confirm-close-jumps] [data-close-jumps=close]"),
+  );
+  const asks = await text("[data-confirm-close-jumps]");
+  if (
+    !asks.includes("Lab/quick-bastion.yaml") ||
+    !asks.includes("will be disconnected")
+  )
+    fail(`the question before closing shared connections reads: ${asks}`);
+  await screenshot("close-shared-connections");
+  await mouseClick(evaluate, "[data-close-jumps=close]");
+  await until("the session over it closed", async () =>
+    (await status()).startsWith("Closed"),
+  );
+  await until(
+    "no shared connection in the status line",
+    async () => !(await exists("[data-status-shared-jumps]")),
+  );
+  step(
+    "Close shared connections asked first, then ended the session that went over it",
+  );
   rmSync(bastion, { force: true });
   await sessionAction(evaluate, "disconnect", SHOWN_SESSION, 0).catch(() => {});
 }
