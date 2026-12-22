@@ -648,9 +648,15 @@ more for a platform with `guarded_commands` in its platform definitions
 
 A host's anti-idle text (`anti_idle_send`) that runs one of these commands
 is never typed, and never asked about: the session sends only a keepalive
-the device does not show. So is a text with a character the host's
-`encoding` cannot hold: it would reach the device as `?`, the help key. Any other anti-idle text is typed only once you
-approve it on this computer (see [Inventory](inventory.md)).
+the device does not show. The text is typed again at every interval, so it
+is read as it joins up: `"load\rre"` leaves `re` on the line, and the next
+time completes `reload`. Never typed either is a text with a key that
+brings back earlier text, as what it runs cannot be read from it: the up
+and down arrows, `^P`, `^N` and `^R` (the history), `^Y` and `^_` (what was
+cut or undone), and a shell's Escape with `p`, `n`, `<`, `.` or `_`. Nor is
+a text with a character the host's `encoding` cannot hold: it would reach
+the device as `?`, the help key. Any other anti-idle text is typed only once
+you approve it on this computer (see [Inventory](inventory.md)).
 
 Short forms count down to the shortest the app knows. On every host:
 `rel`, `wr e`, `era start`, `req sys reb`, `form`. Each platform's own
@@ -684,7 +690,12 @@ with a `?` in it is also read without it, on every host: Cisco IOS shows
 help at a `?` and keeps it out of the line, so `reload?` or `rel?oad` and
 Enter run `reload`. A line that begins with a `?` is also read without the
 key after it, which ends the long list of commands the device then shows
-(`?qreload`). It does not see:
+(`?qreload`). A line with tabs in it is also read without them, on every
+host: after an ambiguous start of a word a tab leaves the line as it was,
+so `re`, a tab, `load` and Enter run `reload`. A tab after `reload cancel`
+or a soft BGP reset counts as a blank. A pasted table asks nothing for its
+tabs, unless the first cells of a row join up into one of these commands
+(`RE`, a tab, `Load`). It does not see:
 
 - what you type: keys are yours, and only a paste is checked;
 - a line pasted with no line break: it runs nothing until you press
@@ -692,9 +703,19 @@ key after it, which ends the long list of commands the device then shows
 - a command split over two pastes, or over two lines;
 - a line edited with keys that move the cursor (`^A`, an Escape and a
   letter) and then text typed in the middle;
+- text brought back by a key or by a shell's history: after a line `re`,
+  `^P` or the up arrow and then `load` runs `reload`, and so does `!!load`
+  in bash. A paste with such a key asks because of its control characters,
+  but the card does not name the command. The text of a key you mapped does
+  not ask for them outside production;
 - any other key taken by a `--More--`, where the device stops when the help
   of a `?` is longer than the screen: `write ?qerase` can run `write erase`,
   and `qreload` on the line after a `?` can run `reload`;
+- a line in which one tab separates words and another does nothing inside a
+  word (`configure`, a tab, `re`, a tab, `place`): its tabs are read all as
+  blanks, or all as nothing;
+- a shell's wildcards: `/sbin/re?oot`, `/sbin/reb*` and `/sbin/re[b]oot` all
+  run `/sbin/reboot`;
 - a form shorter than the app's: each platform's shortest forms were
   checked on one release (cEOS 4.36.0.1F, FRR 10.2.1, cJunos Evolved
   25.4R1.13, SR Linux 24.10.1) or, for IOS and NX-OS, come from the

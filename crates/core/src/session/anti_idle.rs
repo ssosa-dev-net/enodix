@@ -104,8 +104,10 @@ pub(crate) struct TabAnswer {
 /// (`approvals.json`, by [digest](Self::digest), so a changed text asks
 /// again) or for the tab. A text that runs a guarded command
 /// ([`Self::guarded`]) is never sent and never asked about, nor is one
-/// with a character the session's encoding lacks: it would go out as `?`,
-/// the help key, which the guard did not see (#446). A text with a
+/// with a key that brings back earlier text ([`Self::brings_back_text`]),
+/// as what it runs cannot be read from it, nor one with a character the
+/// session's encoding lacks: it would go out as `?`, the help key, which
+/// the guard did not see (#446). A text with a
 /// line break or another control character (NUL included), or with a character
 /// that shows as nothing ([`Self::why_asked_every_time`]), is never
 /// remembered: it is asked about in each tab that would send it. Until
@@ -161,23 +163,15 @@ impl AntiIdleText {
     /// with control characters dropped, with them read as spaces, and as a
     /// device's line editor would leave them (backspace and DEL erase a
     /// character, Ctrl-W a word, Ctrl-U the line); a hit in any refuses it.
+    ///
+    /// The text is typed again at every interval, so it is also checked
+    /// twice over (#462): `load`, Enter, `re` leaves `re` on the line, and
+    /// the next time completes `reload`. Two in a row hold every line the
+    /// text itself makes, as each Enter in it begins a new one. What a key
+    /// brings back from before is not in it: [`Self::brings_back_text`].
     pub fn guarded_by(mut self, guard: &CommandGuard) -> Self {
-        let dropped: String = self.text.chars().filter(|c| !is_hiding(*c)).collect();
-        let spaced: String = self
-            .text
-            .chars()
-            .map(|c| if is_hiding(c) { ' ' } else { c })
-            .collect();
-        let edited = line_edited(&self.text);
-        self.guarded = [self.text.as_str(), &dropped, &spaced, &edited]
-            .into_iter()
-            .find_map(|variant| {
-                guard
-                    .check(variant.split(['\r', '\n']))
-                    .into_iter()
-                    .next()
-                    .map(|hit| hit.command)
-            });
+        self.guarded =
+            guarded_in(&self.text, guard).or_else(|| guarded_in(&self.text.repeat(2), guard));
         self
     }
 
@@ -201,6 +195,21 @@ impl AntiIdleText {
     /// runs one: the text is then never sent.
     pub fn guarded(&self) -> Option<&str> {
         self.guarded.as_deref()
+    }
+
+    /// Whether the text holds a key that brings back earlier text: a line
+    /// of the history (Ctrl-P, Ctrl-N, Ctrl-R, the up and down arrows), or
+    /// what was cut or undone (Ctrl-Y, Ctrl-_). What it then runs is not in
+    /// the text: Ctrl-P, `load`, Enter, `re`, Enter runs `re`, and the next
+    /// time brings `re` back and completes `reload` (#462). Such a text is
+    /// never sent.
+    pub fn brings_back_text(&self) -> bool {
+        // Twice over, as a key may be whole only where the text joins up.
+        let typed = self.text.repeat(2);
+        typed.contains(BRING_BACK)
+            || typed
+                .match_indices('\u{1b}')
+                .any(|(at, escape)| escape_brings_back(&typed[at + escape.len()..]))
     }
 
     /// The SHA-256 of the text's UTF-8 bytes, lower-case hexadecimal: what
@@ -272,8 +281,9 @@ pub struct AntiIdleQuestion {
 
 /// Whether the session may type `plan`'s text (#340): approved on this
 /// computer, or answered for this tab, else asked through `asker`. A
-/// guarded text, and one that `encoding` (what the session writes in)
-/// cannot hold, are refused without asking; nobody answering is a no.
+/// guarded text, one that brings back earlier text and one that `encoding`
+/// (what the session writes in) cannot hold are refused without asking;
+/// nobody answering is a no.
 pub(super) async fn settle(
     plan: &AntiIdle,
     host: &str,
@@ -284,7 +294,10 @@ pub(super) async fn settle(
     let Some(text) = &plan.send else {
         return true;
     };
-    if text.guarded.is_some() || !encoding.unencodable(&text.text).is_empty() {
+    if text.guarded.is_some()
+        || text.brings_back_text()
+        || !encoding.unencodable(&text.text).is_empty()
+    {
         return false;
     }
     let digest = text.digest();
@@ -426,6 +439,54 @@ impl AntiIdleTimer {
             None => std::future::pending().await,
         }
     }
+}
+
+/// The control characters that bring back earlier text
+/// ([`AntiIdleText::brings_back_text`]): Ctrl-P, Ctrl-N, Ctrl-R, Ctrl-Y and
+/// Ctrl-_.
+const BRING_BACK: &[char] = &['\u{10}', '\u{e}', '\u{12}', '\u{19}', '\u{1f}'];
+
+/// Whether an Escape and `after` begin with a key that brings back earlier
+/// text: the up and down arrows (`[A`, `OA`, with a modifier `[1;5A`), and
+/// readline's Escape with `p`, `n`, `<` (the history) and `.`, `_` (the
+/// last word of the line before).
+fn escape_brings_back(after: &str) -> bool {
+    let mut keys = after.chars();
+    match keys.next() {
+        Some('[') => matches!(
+            keys.find(|c| !matches!(c, '0'..='9' | ';')),
+            Some('A' | 'B')
+        ),
+        Some('O') => matches!(keys.next(), Some('A' | 'B')),
+        Some(key) => matches!(key, 'p' | 'P' | 'n' | 'N' | '<' | '.' | '_'),
+        None => false,
+    }
+}
+
+/// The guarded command that `typed` runs, if any
+/// ([`AntiIdleText::guarded_by`]).
+fn guarded_in(typed: &str, guard: &CommandGuard) -> Option<String> {
+    let dropped: String = typed.chars().filter(|c| !is_hiding(*c)).collect();
+    let spaced: String = typed
+        .chars()
+        .map(|c| if is_hiding(c) { ' ' } else { c })
+        .collect();
+    let edited = line_edited(typed);
+    // Each Enter as the core knows it, keypad Enter among them, and the
+    // keys that run the line as Enter does: Ctrl-O in readline, Ctrl-Z in
+    // IOS configuration mode.
+    let run = crate::paste::ENTER
+        .iter()
+        .fold(typed.to_string(), |run, enter| run.replace(enter, "\r"))
+        .replace(['\u{f}', '\u{1a}'], "\r");
+    let variants = [typed, &dropped, &spaced, &edited, &run];
+    variants.iter().find_map(|variant| {
+        guard
+            .check(variant.split(['\r', '\n']))
+            .into_iter()
+            .next()
+            .map(|hit| hit.command)
+    })
 }
 
 /// A character that could hide a command from the guard: a control
