@@ -11215,6 +11215,8 @@ async function jobs({
     );
     const behindRow = 'nav [data-host="Jobs/jobs-behind.yaml"]';
     await until("jobs-behind in the tree", () => exists(behindRow));
+    // Written on disk, so its stored login waits for a yes (#343).
+    await sendWaitingLogins(evaluate, "jobs-behind");
     await clickOn(behindRow);
     await showDetails(evaluate);
     await hostAction(evaluate, "data-host-run-snippet");
