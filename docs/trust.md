@@ -463,12 +463,21 @@ were tested with a stand-in program, not with the real clients.
 - **Which program.** The one whose full path you set in Preferences, Secret
   managers, else the first of that name in the folders of your `PATH`. The
   section shows the full path. The current folder, a folder relative to it,
-  a network folder and the workspace's own folder are never used, for a
-  script's or `enodix-cli`'s request to the app either, and on Windows only
-  an `.exe` is. The program is not checked further: one that
-  another program of yours put in your `PATH` is run as you.
-- **What it is given.** Your environment (the clients find your sign-in
-  there), your home folder as its current folder, and no input. What you
+  a network folder and the workspace's own folders (its own, and the log
+  folder it suggests) are never used, and on Windows only an `.exe` is. When
+  a script or `enodix-cli` asks the app, that covers the folders of the job's
+  or the open workspace, and those of the workspace `enodix-cli` itself
+  reads. The program is not checked further: one that another program of yours
+  put in your `PATH` is run as you.
+- **What it is given.** Your home folder as its current folder, no input,
+  and your environment (the clients find your sign-in there), less what
+  leads into the workspace's folders. A client starts other programs by name
+  (`pass` is a script that runs `gpg`), so the `PATH` it gets holds only
+  full paths outside those folders, and a variable whose value names a place
+  in them is left out (`GNUPGHOME`, `NODE_OPTIONS`, `LD_LIBRARY_PATH` and
+  any other). Only these may point there, as they name data and no program:
+  `PASSWORD_STORE_DIR`, `VAULT_CACERT`, `VAULT_CAPATH`, `VAULT_CLIENT_CERT`,
+  `VAULT_CLIENT_KEY`, `SSL_CERT_FILE` and `SSL_CERT_DIR`. What you
   wrote in the reference is always one argument, and one that begins with a
   dash is refused, so it cannot become an option. A Bitwarden item is read
   whole when the field is a custom one, and the rest is wiped.
@@ -481,14 +490,18 @@ were tested with a stand-in program, not with the real clients.
   of a manager runs at a time.
 
 **What the app then holds.** The secret, in memory: for a job until it ends;
-otherwise for 30 seconds after it was read, or until a device refuses it
-over SSH. Locking the app's vault drops it
-and ends the clients that are running, and so does closing the app. It is
-never written to the disk or the keychain, and it is wiped from memory when
-dropped, like a stored one. An open connection keeps the login it used until
-it ends, as with any profile. A script that asks for the login gets the
-secret itself, under the rules of
-[How a script gets a login](#how-a-script-gets-a-login).
+otherwise for 30 seconds after it was read, or until a device refuses it over
+SSH or may have (it hangs up, or you give up, during the login). An enable
+secret goes when a device refuses it in a backup on login. The app does not
+learn of a refusal over telnet or a serial line, nor of one met by a program
+outside a job that got the secret from the app (`enodix-cli`, a script you
+start yourself): there it stays for its 30 seconds. Locking the app's vault
+drops it and ends the clients that are running, and so does closing the app.
+It is never written to the disk or the keychain, and it is wiped from memory
+when dropped, like a stored one. An open connection keeps the login it used
+until it ends, as with any profile. A script that asks for the login gets the
+secret itself, under the rules of [How a script gets a
+login](#how-a-script-gets-a-login).
 
 **What is shown.** The manager, the profile and what was asked for; when it
 fails, the app's own words for the reason. What the client printed, on

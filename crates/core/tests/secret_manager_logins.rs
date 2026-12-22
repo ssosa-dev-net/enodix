@@ -872,6 +872,11 @@ async fn closing_the_app_cancels_a_job_that_waits_for_the_manager() {
     };
     let ((), left) = tokio::join!(following, closing);
     assert_eq!(left, 0);
+    let pid = managed.managers.calls(OP)[0]["pid"].as_u64().unwrap() as u32;
+    let left = tokio::task::spawn_blocking(move || support::processes::wait_gone(&[pid], WAIT))
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "the client still runs");
     let kept = runs.run(&managed.lab.id(), &run).unwrap();
     assert_eq!(kept.cancel_reason.as_deref(), Some(APP_CLOSED));
     assert_eq!(kept.hosts.len(), 3);

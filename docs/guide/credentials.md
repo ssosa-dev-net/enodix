@@ -167,12 +167,17 @@ it, and forgets it when the job ends. Outside a job the secret is held in
 memory for 30 seconds after it is read, so that opening several hosts in a
 row, or a jump host and the device behind it, asks once. A password you
 change in the manager within those 30 seconds is not seen until they are
-over, unless an SSH login with the old one is refused: then the next one
-asks again. Locking the app's vault and closing the app drop it at once. It
-is written nowhere.
+over, unless a device refuses the old one: then the next login asks again.
+That holds for SSH logins (also when the device hangs up instead of
+answering, or you give up at its question) and for the enable secret of a
+backup on login. After a refusal over telnet or a serial line, or one that
+`enodix-cli` or a script of your own met outside a job, wait the 30 seconds.
+Locking the app's vault and closing the app drop it at once. It is written
+nowhere.
 
-**Where it works.** Sessions, jump hosts, Files tabs, jobs, tunnels, scripts
-and `enodix-cli`, as with any other profile. Three cases to know:
+**Where it works.** Sessions, jump hosts, Port forwards and Files tabs, jobs,
+tunnels, scripts and `enodix-cli`, as with any other profile. Three cases to
+know:
 
 - A scheduled run (`enodix-cli` with `--scheduled`) gives the client 30
   seconds. If it was waiting for a person, the host fails and the reason
@@ -188,10 +193,13 @@ and `enodix-cli`, as with any other profile. Three cases to know:
 - A device with SCP only logs in again for each transfer, so its manager
   may ask again when transfers are more than 30 seconds apart.
 
-**When it fails**, the session, the job's host or the Files tab says what to
-do: install the client, sign in, unlock it, check the reference. What the
-client printed is never shown, as it may hold a secret; if the reason is not
-enough, run the client yourself.
+**When it fails**, the session, the job's host or the tab says what to do:
+install the client, sign in, unlock it, check the reference. What the client
+printed is never shown, as it may hold a secret; if the reason is not
+enough, run the client yourself. If that works and the app does not get the
+secret, look for settings that lead into the workspace's folders: the client
+is started without them (a `GNUPGHOME`, for example) and finds no program
+there.
 
 Your choice of manager, program and reference stays on this computer, with
 the profile. A workspace cannot set or change any of them, and a secret from
