@@ -9,6 +9,7 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
     prepare_workspace, vault_file, ActiveStore, AuthDraft, CredentialProfile, CredentialStore,
@@ -18,7 +19,7 @@ use enodix_core::credentials::{
 };
 use enodix_core::session::{SessionState, SessionTarget, TerminalSize};
 use enodix_core::workspace::{HostId, Workspace};
-use support::credentials::{FailingStore, Failures, TOO_LARGE};
+use support::credentials::{FailingStore, Failures, Gate, TOO_LARGE};
 use support::{next_state, output_ending_with, TestSshServer, PASSWORD, PROMPT, USERNAME};
 use tempfile::TempDir;
 
@@ -848,6 +849,189 @@ fn a_keychain_failing_halfway_through_the_move_keeps_everything_and_leaves_no_va
         assert!(error.to_string().contains("keychain"), "{error}");
         nothing_moved(&data, &store, &keychain, &everything);
     }
+}
+
+/// A keychain in which another program can undo a change, as in Windows'
+/// (#464).
+fn settling(failures: Failures) -> FailingStore {
+    FailingStore::new(Failures {
+        settles_within: Duration::from_millis(1),
+        ..failures
+    })
+}
+
+#[test]
+fn a_removal_undone_in_the_keychain_is_made_again() {
+    let failures = Failures {
+        deletes_undone: 7,
+        ..Failures::default()
+    };
+    // Turning the vault on.
+    let data = DataFolder::new();
+    let keychain = settling(failures);
+    let everything = filled_keychain(&keychain);
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+    store.turn_on(MASTER, MASTER).unwrap();
+    assert!(keychain.held().is_empty(), "{:?}", keychain.held());
+    assert_eq!(store.contents().unwrap().sorted(), everything);
+
+    // Unlocking it, with copies a crash left.
+    let data = DataFolder::new();
+    let keychain = settling(failures);
+    crashed_while_turning_on(&data, everything.clone(), &keychain, &everything);
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+    store.unlock(MASTER).unwrap();
+    assert!(keychain.held().is_empty(), "{:?}", keychain.held());
+    assert_eq!(store.contents().unwrap().sorted(), everything);
+}
+
+#[test]
+fn entries_that_stay_in_the_keychain_are_said_after_a_few_seconds() {
+    let data = DataFolder::new();
+    let keychain = settling(Failures {
+        deletes_kept: true,
+        ..Failures::default()
+    });
+    let everything = filled_keychain(&keychain);
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+    let started = Instant::now();
+    let error = store.turn_on(MASTER, MASTER).unwrap_err();
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert!(
+        error
+            .to_string()
+            .contains("3 profiles and 2 secrets are still there"),
+        "{error}"
+    );
+    nothing_moved(&data, &store, &keychain, &everything);
+}
+
+#[test]
+fn a_removal_refused_that_was_made_all_the_same_loses_nothing() {
+    let refused = Failures {
+        delete_refused_yet_made: Some(1),
+        ..Failures::default()
+    };
+    // Where changes show late, the next list says that it went.
+    let data = DataFolder::new();
+    let keychain = settling(refused);
+    let everything = filled_keychain(&keychain);
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+    store.turn_on(MASTER, MASTER).unwrap();
+    assert!(keychain.held().is_empty(), "{:?}", keychain.held());
+    assert_eq!(store.contents().unwrap().sorted(), everything);
+
+    // Elsewhere turning on fails, and the entry is put back.
+    let data = DataFolder::new();
+    let keychain = FailingStore::new(refused);
+    let everything = filled_keychain(&keychain);
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+    store.turn_on(MASTER, MASTER).unwrap_err();
+    nothing_moved(&data, &store, &keychain, &everything);
+}
+
+/// A keychain that removes an entry, says it did not, and answers nothing
+/// after that (a Secret Service that ends): nobody can tell what it still
+/// holds, so the vault, which has everything, is kept. It is not asked
+/// about each entry: a keychain that hangs takes seconds for each answer.
+#[test]
+fn a_keychain_that_stops_answering_after_a_removal_keeps_the_vault() {
+    let data = DataFolder::new();
+    let keychain = FailingStore::new(Failures {
+        delete_refused_yet_made: Some(1),
+        reads_fail_after_refusal: true,
+        ..Failures::default()
+    });
+    let everything = filled_keychain(&keychain);
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+
+    let error = store.turn_on(MASTER, MASTER).unwrap_err();
+    assert!(error.to_string().contains("is kept and in use"), "{error}");
+    assert_eq!(store.status(), VaultStatus::Unlocked);
+    assert_eq!(store.contents().unwrap().sorted(), everything);
+    assert!(
+        keychain.reads_refused() <= 2,
+        "asked {} times after it stopped answering",
+        keychain.reads_refused()
+    );
+}
+
+/// An entry put back in the keychain can be undone as a removal can: the
+/// vault goes only once a later look finds them all.
+#[test]
+fn an_entry_put_back_and_undone_keeps_the_vault() {
+    let data = DataFolder::new();
+    // Two are removed, the others never; the first put back is undone.
+    let keychain = FailingStore::new(Failures {
+        deletes_after: Some(2),
+        put_undone: Some(5),
+        settles_within: Duration::from_millis(200),
+        ..Failures::default()
+    });
+    let everything = filled_keychain(&keychain);
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+
+    let error = store.turn_on(MASTER, MASTER).unwrap_err();
+    assert!(error.to_string().contains("is kept and in use"), "{error}");
+    assert_eq!(store.status(), VaultStatus::Unlocked);
+    assert_eq!(store.contents().unwrap().sorted(), everything);
+}
+
+#[test]
+fn an_entry_moved_back_to_the_keychain_and_undone_keeps_the_vault() {
+    let data = DataFolder::new();
+    // The five of filling, then those of turning off.
+    let keychain = FailingStore::new(Failures {
+        put_undone: Some(6),
+        settles_within: Duration::from_millis(200),
+        ..Failures::default()
+    });
+    let everything = filled_keychain(&keychain);
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+    store.turn_on(MASTER, MASTER).unwrap();
+
+    let error = store.turn_off(MASTER).unwrap_err();
+    assert!(error.to_string().contains("the vault stays on"), "{error}");
+    assert_eq!(store.status(), VaultStatus::Unlocked);
+    assert_eq!(
+        unlocked(&data.vault()).contents().unwrap().sorted(),
+        everything
+    );
+}
+
+/// The app over another data folder has the same keychain and not the same
+/// vault: what it saves while this one empties the keychain is in no vault.
+#[test]
+fn an_entry_saved_meanwhile_is_never_removed_with_what_was_moved() {
+    let data = DataFolder::new();
+    let gate = Gate::default();
+    let keychain = FailingStore::gated(
+        Failures {
+            settles_within: Duration::from_millis(1),
+            ..Failures::default()
+        },
+        gate.clone(),
+    );
+    keychain
+        .put(SCOPE_A, &password_profile("core", "pw-a"))
+        .unwrap();
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+    let turned_on = std::thread::scope(|scope| {
+        let turning_on = scope.spawn(|| store.turn_on(MASTER, MASTER));
+        assert!(gate.wait_reached(Duration::from_secs(30)));
+        // Listed already, so not in the vault.
+        keychain
+            .put(SCOPE_B, &password_profile("late", "pw-late"))
+            .unwrap();
+        gate.open();
+        turning_on.join().unwrap()
+    });
+    let error = turned_on.unwrap_err();
+    assert!(error.to_string().contains("still there"), "{error}");
+    assert_eq!(store.status(), VaultStatus::Off);
+    let held = keychain.held();
+    assert!(keychain.get(SCOPE_A, "core").unwrap().is_some(), "{held:?}");
+    assert!(keychain.get(SCOPE_B, "late").unwrap().is_some(), "{held:?}");
 }
 
 #[test]

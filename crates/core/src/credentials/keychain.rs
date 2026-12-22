@@ -30,7 +30,11 @@
 //! other process names (#138): every call here takes turns with every
 //! other process of this program through one named mutex, and a write or
 //! delete is read back in its turn (a program that does not take turns can
-//! still undo it, now or a moment later).
+//! still undo it, now or a moment later, even one that only reads or lists,
+//! #464: [`KeychainStore::remove_all`] looks again and removes again).
+
+use std::collections::BTreeSet;
+use std::time::Duration;
 
 use super::{
     CredentialProfile, CredentialStore, ScopedProfile, ScopedSecret, SecretValue, StoreContents,
@@ -107,19 +111,108 @@ impl KeychainStore {
     /// of every scope (every workspace), readable or not. Entries under any
     /// other name are not touched. What an uninstall that deletes the app's
     /// data runs (`enodix-cli clear-keychain`).
+    ///
+    /// Done only once a list shows nothing left. Credential Manager can
+    /// undo a removal a moment after it was made
+    /// ([`CredentialStore::settles_within`], #464): the list is taken after
+    /// that moment, and what it still shows is removed again, for a few
+    /// seconds; then it is an error that says how many stay.
     pub fn remove_all(&self) -> Result<RemovedEntries, StoreError> {
+        Ok(self.remove(Taking::Everything)?)
+    }
+
+    /// [`remove_all`](Self::remove_all) for each of `stores` (the app's name
+    /// and its former ones), also after one that could not be emptied: the
+    /// error names each that was not, with what is left. Only a keychain
+    /// that does not answer ends it early, naming those not looked at.
+    pub fn remove_all_of(stores: &[KeychainStore]) -> Result<RemovedEntries, StoreError> {
         let mut removed = RemovedEntries::default();
-        for target in os::targets(&format!("{}:*", self.prefix))? {
-            if os::delete(&target)? {
-                removed.profiles += 1;
+        let mut failed = Vec::new();
+        let mut stores = stores.iter();
+        while let Some(store) = stores.next() {
+            let refused = match store.remove(Taking::Everything) {
+                Ok(of_store) => {
+                    removed.profiles += of_store.profiles;
+                    removed.secrets += of_store.secrets;
+                    continue;
+                }
+                Err(refused) => refused,
+            };
+            let ends = matches!(refused, Refused::Keychain(_));
+            let error = StoreError::from(refused);
+            failed.push(format!("under {}: {error}", store.prefix));
+            if ends {
+                failed.extend(
+                    stores
+                        .by_ref()
+                        .map(|store| format!("under {}: not looked at", store.prefix)),
+                );
             }
         }
-        for target in os::targets(&format!("{}.secret:*", self.prefix))? {
-            if os::delete(&target)? {
-                removed.secrets += 1;
-            }
+        if failed.is_empty() {
+            Ok(removed)
+        } else {
+            Err(StoreError(failed.join("; ")))
         }
-        Ok(removed)
+    }
+
+    /// The removal of [`remove_all`](Self::remove_all).
+    fn remove(&self, taking: Taking) -> Result<RemovedEntries, Refused> {
+        let targets = |filter: String| os::targets(&filter).map_err(Refused::Keychain);
+        let mut removal = super::Removal::from(self);
+        let mut first: Option<BTreeSet<String>> = None;
+        // By name: an entry removed twice is one entry.
+        let (mut profiles, mut secrets) = (BTreeSet::new(), BTreeSet::new());
+        let mut refused = None;
+        loop {
+            let left_profiles = targets(format!("{}:*", self.prefix))?;
+            let left_secrets = targets(format!("{}.secret:*", self.prefix))?;
+            let count = left_profiles.len() + left_secrets.len();
+            if count == 0 {
+                return Ok(RemovedEntries {
+                    profiles: profiles.len(),
+                    secrets: secrets.len(),
+                });
+            }
+            let first = first.get_or_insert_with(|| {
+                left_profiles.iter().chain(&left_secrets).cloned().collect()
+            });
+            let new = |targets: &[String]| targets.iter().filter(|t| !first.contains(*t)).count();
+            let saved = (new(&left_profiles), new(&left_secrets));
+            if taking == Taking::FirstListed && saved != (0, 0) {
+                return Err(Refused::Entry(StoreError(format!(
+                    "{} were saved meanwhile, and are kept",
+                    super::counted(saved.0, saved.1)
+                ))));
+            }
+            if !removal.again(count) {
+                let still = super::still_there(left_profiles.len(), left_secrets.len());
+                return Err(Refused::Entry(StoreError(match refused {
+                    Some(why) => format!("{still} ({why})"),
+                    None => still,
+                })));
+            }
+            refused = None;
+            for (targets, removed) in [(left_profiles, &mut profiles), (left_secrets, &mut secrets)]
+            {
+                for target in targets {
+                    match os::delete(&target) {
+                        Ok(true) => {
+                            removed.insert(target);
+                        }
+                        Ok(false) => {}
+                        // Read back right after, it was still there: the
+                        // next list says whether it went after all.
+                        Err(Refused::Entry(error)) => {
+                            removed.insert(target);
+                            refused = Some(error);
+                        }
+                        Err(ends) => return Err(ends),
+                    }
+                }
+            }
+            removal.settle();
+        }
     }
 
     /// How many entries [`remove_all`](Self::remove_all) would remove now,
@@ -226,6 +319,32 @@ impl KeychainStore {
             }
         }
         Ok(pairs)
+    }
+}
+
+/// Which entries a removal takes.
+#[derive(Clone, Copy, PartialEq)]
+enum Taking {
+    /// Every one, also one saved while it goes on.
+    Everything,
+    /// Those of the first list: one saved after it is kept, and an error.
+    FirstListed,
+}
+
+/// Why an entry, or the entries under a prefix, were not removed.
+enum Refused {
+    /// Not this one: others may go.
+    Entry(StoreError),
+    /// The keychain does not answer, or no turn could be had: every call
+    /// after it would wait as long for nothing.
+    Keychain(StoreError),
+}
+
+impl From<Refused> for StoreError {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Entry(error) | Refused::Keychain(error) => error,
+        }
     }
 }
 
@@ -392,7 +511,7 @@ impl CredentialStore for KeychainStore {
     }
 
     fn delete(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
-        os::delete(&self.target(scope, name))
+        Ok(os::delete(&self.target(scope, name))?)
     }
 
     fn secret_names(&self, scope: &str) -> Result<Vec<String>, StoreError> {
@@ -415,7 +534,7 @@ impl CredentialStore for KeychainStore {
     }
 
     fn delete_secret(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
-        os::delete(&self.secret_target(scope, name))
+        Ok(os::delete(&self.secret_target(scope, name))?)
     }
 
     /// Fails on an entry under the prefix that cannot be read, so that a
@@ -471,18 +590,15 @@ impl CredentialStore for KeychainStore {
         Ok(())
     }
 
-    /// [`remove_all`](Self::remove_all), readable entries or not, then
-    /// counted again: nothing may be left.
+    /// As [`remove_all`](Self::remove_all), readable entries or not, but an
+    /// entry saved while it goes on is kept, and an error.
     fn remove_everything(&self) -> Result<(), StoreError> {
-        self.remove_all()?;
-        let left = self.count_all()?;
-        if left.profiles + left.secrets > 0 {
-            return Err(StoreError(format!(
-                "{} are still there after being removed",
-                super::counted(left.profiles, left.secrets)
-            )));
-        }
+        self.remove(Taking::FirstListed)?;
         Ok(())
+    }
+
+    fn settles_within(&self) -> Duration {
+        os::SETTLES_WITHIN
     }
 }
 
@@ -512,7 +628,13 @@ mod os {
     };
     use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
-    use super::{Blob, EntryKind, StoreError};
+    use super::{Blob, EntryKind, Refused, StoreError};
+
+    /// How long a change can take to show, or be undone, after the call that
+    /// made it was over, when a program that does not hold [`Turn`] calls
+    /// Credential Manager at the same moment, if only to list or read
+    /// (#464). Every such change measured showed within 102 ms.
+    pub const SETTLES_WITHIN: std::time::Duration = std::time::Duration::from_millis(250);
 
     pub fn unavailable() -> Option<String> {
         None
@@ -753,20 +875,20 @@ mod os {
 
     /// Deletes the credential, then looks for it in the same turn: one
     /// still there is an error.
-    pub fn delete(target: &str) -> Result<bool, StoreError> {
+    pub fn delete(target: &str) -> Result<bool, Refused> {
         let target = wide(target);
-        let _turn = Turn::take()?;
+        let _turn = Turn::take().map_err(Refused::Keychain)?;
         // SAFETY: the target is NUL-terminated.
         let deleted = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
         if deleted == 0 {
             return match failure("delete") {
-                Some(error) => Err(error),
+                Some(error) => Err(Refused::Entry(error)),
                 None => Ok(false),
             };
         }
-        match read_held(&target)? {
+        match read_held(&target).map_err(Refused::Entry)? {
             None => Ok(true),
-            Some(_) => Err(not_kept("it is still there")),
+            Some(_) => Err(Refused::Entry(not_kept("it is still there"))),
         }
     }
 }
@@ -808,7 +930,7 @@ mod os {
     use zbus::blocking::Connection;
     use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
-    use super::{Blob, EntryKind, StoreError};
+    use super::{Blob, EntryKind, Refused, StoreError};
 
     /// How long the Secret Service has to answer the first time it is
     /// looked for, and each D-Bus call after: a bus that starts a service
@@ -962,6 +1084,9 @@ mod os {
             let _ = connection();
         });
     }
+
+    /// A change is there at once.
+    pub const SETTLES_WITHIN: std::time::Duration = std::time::Duration::ZERO;
 
     pub fn unavailable() -> Option<String> {
         connection().err()
@@ -1243,7 +1368,7 @@ mod os {
 
     /// Deletes every item of the app's named `target`, then looks for it:
     /// one still there is an error.
-    pub fn delete(target: &str) -> Result<bool, StoreError> {
+    pub fn delete(target: &str) -> Result<bool, Refused> {
         let target = target.to_owned();
         call(move |connected| {
             let found = items(&connected.service, &target)?;
@@ -1260,12 +1385,16 @@ mod os {
                 )),
             }
         })
+        .map_err(Refused::Keychain)
     }
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod os {
-    use super::{Blob, EntryKind, StoreError};
+    use super::{Blob, EntryKind, Refused, StoreError};
+
+    /// A change is there at once.
+    pub const SETTLES_WITHIN: std::time::Duration = std::time::Duration::ZERO;
 
     pub fn unavailable() -> Option<String> {
         Some("this system's keychain is not supported yet".into())
@@ -1300,7 +1429,7 @@ mod os {
         Err(unsupported())
     }
 
-    pub fn delete(_target: &str) -> Result<bool, StoreError> {
-        Err(unsupported())
+    pub fn delete(_target: &str) -> Result<bool, Refused> {
+        Err(Refused::Keychain(unsupported()))
     }
 }
