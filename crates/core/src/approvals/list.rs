@@ -241,8 +241,10 @@ impl ApprovalNames {
     /// The names of the workspaces known on this computer
     /// ([`crate::app_state::AppState::known_workspaces`]); each one's id is
     /// read from its folder. One whose id cannot be read now is a possible
-    /// owner of an approval that is none of the others'; one that was read
-    /// and has no id yet owns none kept by an id.
+    /// owner of an approval that is none of the others'. One that was read
+    /// and has no id is not named: it is most often new. It may have had the
+    /// id (a share not mounted, a branch without the file), so nothing says
+    /// that the approval is of no workspace on the list.
     pub fn of_workspaces(known: &[KnownWorkspace]) -> Self {
         let mut names = Self::default();
         for known in known {
@@ -284,7 +286,9 @@ impl ApprovalNames {
             return known.join(" or ");
         }
         if self.unread.is_empty() {
-            return format!("one not in this computer's list of workspaces (id {id})");
+            return format!(
+                "none of the workspaces on this computer's list has this id now (id {id})"
+            );
         }
         let unread: Vec<String> = self
             .unread

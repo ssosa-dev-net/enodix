@@ -221,11 +221,16 @@ pub(super) async fn run(
                     }
                 }
             }
-            approved = login_answer::answerable(login.as_ref()), if login_due.is_some() => {
+            answerable = login_answer::answerable(login.as_ref()), if login_due.is_some() => {
                 // Never an answer after a lock of the vault (#355), nor by
-                // a definition whose approval was taken back (#211).
-                if link.login_locked() || !approved {
+                // a definition whose approval was taken back or cannot be
+                // read (#211).
+                let locked = link.login_locked();
+                if locked || answerable != login_answer::Answerable::Yes {
                     login = None;
+                }
+                if let Some(why) = answerable.why_not().filter(|_| !locked) {
+                    link.say(&why);
                 }
                 let due = login
                     .as_mut()

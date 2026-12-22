@@ -3911,6 +3911,20 @@ impl Link {
         self.forward(bytes, false)
     }
 
+    /// Tells the user something in the terminal, on lines of its own and in
+    /// the dim style of [`Prompter::notice`], and in the log's notes: it is
+    /// no output of the device. Never given a secret.
+    fn say(&mut self, text: &str) {
+        self.log_notes.note(text);
+        let text: String = text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let line = format!("\r\n\x1b[2m--- {text} ---\x1b[0m\r\n").into_bytes();
+        self.flow.read(line.len());
+        let _ = self.events.send(SessionEvent::Output(line));
+    }
+
     /// Passes on output that another thread read from the device and
     /// already counted in [`Link::flow`]. Returns `false` if nobody is
     /// listening any more.

@@ -26,7 +26,9 @@
 //!   from the device's first output and after [`MAX_OUTPUT`] bytes of it.
 //! - Answers by the patterns of a workspace's definition need its approval
 //!   at that moment ([`answerable`]): taken back while the session is open,
-//!   the watch stops (#211).
+//!   the watch stops (#211). While the approvals cannot be read, nothing is
+//!   answered; if that lasts ([`UNREADABLE_WAIT`]), the watch stops and the
+//!   session says why.
 //!
 //! With the host's `enter_enable` setting on as well, and a platform that
 //! has a privilege command, the watch goes on after the login it answered
@@ -71,6 +73,12 @@ pub const MAX_TIME: Duration = Duration::from_secs(30);
 
 /// How much output the session watches at most, from the device's first.
 pub const MAX_OUTPUT: usize = 32 * 1024;
+
+/// How long after a question may be answered the session goes on trying to
+/// read whether its definition is still approved, and how often: another
+/// program that has the file open lets go of it soon.
+const UNREADABLE_WAIT: Duration = Duration::from_secs(3);
+const UNREADABLE_PAUSE: Duration = Duration::from_millis(100);
 
 /// The username question when the platform sets none: `Username:`,
 /// `User Name:`, `login:`, `ceos1 login:`, `User:`.
@@ -165,13 +173,14 @@ impl LoginAnswers {
     /// keeps its answers between connections, and the approval was taken
     /// back, #211), by the default patterns and without entering enable
     /// mode, as for a definition never approved. While the connection is
-    /// open, [`answerable`] looks it up again before each answer.
+    /// open, [`answerable`] looks it up again before each answer, so an
+    /// approval that cannot be read now is left to it.
     pub(crate) fn if_still_approved(mut self) -> Self {
-        if self
+        let taken_back = self
             .approval
             .as_ref()
-            .is_none_or(PlatformApproval::still_given)
-        {
+            .is_some_and(|approval| matches!(approval.look_up(), Ok(false)));
+        if !taken_back {
             return self;
         }
         self.patterns = LoginPatterns::default();
@@ -636,26 +645,69 @@ impl SecretQuestion {
     }
 }
 
+/// Whether the question a watch waits on may be answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Answerable {
+    Yes,
+    /// The approval of the definition its patterns come from was taken back
+    /// (#211).
+    TakenBack,
+    /// Whether it was cannot be told: the approvals cannot be read, for
+    /// this reason.
+    Unreadable(String),
+}
+
+impl Answerable {
+    /// What the session says about it, for the user who now answers the
+    /// question: only when nothing else would tell them.
+    pub(super) fn why_not(&self) -> Option<String> {
+        match self {
+            Self::Yes | Self::TakenBack => None,
+            Self::Unreadable(reason) => Some(format!(
+                "login not answered from the profile: the approvals kept on this computer \
+                 cannot be read ({reason})"
+            )),
+        }
+    }
+}
+
 /// Resolves once the question `watch` waits on may be answered (its
 /// [`LoginWatch::deadline`]; never without one), with whether the watch may
 /// still answer: not once the approval of the definition its patterns come
 /// from was taken back (#211). A silent device can ask long after the
 /// connection started, so the approval is looked up here, right before the
 /// answer; off the session's own turn, which goes on should the file be
-/// slow to read. Dropped and called again, it looks again.
-pub(super) async fn answerable(watch: Option<&LoginWatch>) -> bool {
+/// slow to read. Approvals that cannot be read are not taken back: they are
+/// looked at again for [`UNREADABLE_WAIT`], as long as the watch still
+/// answers at all. Dropped and called again, it looks again, to the same
+/// end: that is counted from the question.
+pub(super) async fn answerable(watch: Option<&LoginWatch>) -> Answerable {
     let Some((watch, deadline)) = watch.and_then(|watch| Some((watch, watch.deadline()?))) else {
         return std::future::pending().await;
     };
     // Taken first: the watch is not held while waiting.
     let approval = watch.answers.approval.clone();
+    let mut last = deadline + UNREADABLE_WAIT;
+    if let Some(started) = watch.started {
+        last = last.min(started + MAX_TIME);
+    }
     tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
     let Some(approval) = approval else {
-        return true;
+        return Answerable::Yes;
     };
-    tokio::task::spawn_blocking(move || approval.still_given())
-        .await
-        .unwrap_or(false)
+    loop {
+        let approval = approval.clone();
+        let looked = tokio::task::spawn_blocking(move || approval.look_up()).await;
+        let error = match looked.map_err(std::io::Error::other).flatten() {
+            Ok(true) => return Answerable::Yes,
+            Ok(false) => return Answerable::TakenBack,
+            Err(error) => error,
+        };
+        if Instant::now() + UNREADABLE_PAUSE > last {
+            return Answerable::Unreadable(error.to_string());
+        }
+        tokio::time::sleep(UNREADABLE_PAUSE).await;
+    }
 }
 
 /// `text` and Enter (a bare CR: telnet sends it as CR LF).

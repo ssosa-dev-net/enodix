@@ -300,10 +300,12 @@ impl Approvals {
 
     /// What is approved now; nothing when the file cannot be read.
     fn kept(&self) -> Kept {
-        self.file
-            .read()
-            .and_then(|document| document.typed())
-            .unwrap_or_default()
+        self.read().unwrap_or_default()
+    }
+
+    /// [`Self::kept`], or why the file cannot be read.
+    fn read(&self) -> io::Result<Kept> {
+        self.file.read().and_then(|document| document.typed())
     }
 
     /// Changes the approvals with `change`, given what is approved now. A
@@ -570,9 +572,23 @@ impl PlatformApproval {
         }
     }
 
-    /// Whether the definition may still be used.
+    /// Whether the definition may still be used; not when the approvals
+    /// cannot be read.
     pub fn still_given(&self) -> bool {
-        self.approvals.trusts(&self.platform)
+        self.look_up().unwrap_or(false)
+    }
+
+    /// The same, telling an approval that is not there from a file that
+    /// cannot be read now (another program has it open, it is damaged), for
+    /// a user who can wait and look again. Nothing may be sent by the
+    /// definition on an error either.
+    pub(crate) fn look_up(&self) -> io::Result<bool> {
+        let kept = self.approvals.read()?;
+        Ok(trusted(
+            self.platform.source,
+            &self.platform.definition,
+            &kept,
+        ))
     }
 
     /// Why its checksum command is not run, once it may not be.
