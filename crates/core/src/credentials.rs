@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -349,6 +350,61 @@ pub trait CredentialStore: Send + Sync {
         }
         left_over(&self.contents()?)
     }
+
+    /// How long after a change this store may still show, or go back to,
+    /// what it held before: a removal is looked at again that much later,
+    /// and made again if it was undone. Zero: a change is there at once.
+    /// Windows' Credential Manager is the one that needs it (#464).
+    fn settles_within(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+/// How long removing goes on in a store that undoes removals
+/// ([`CredentialStore::settles_within`]) while no fewer entries are left
+/// than before: then they are said to stay.
+const KEEP_REMOVING_FOR: Duration = Duration::from_secs(3);
+
+/// The rounds of a removal: remove, [`settle`](Self::settle), list what is
+/// left, and [again](Self::again) while there is something, for a bounded
+/// time.
+struct Removal {
+    settle: Duration,
+    fewest: usize,
+    until: Instant,
+}
+
+impl Removal {
+    fn from(store: &dyn CredentialStore) -> Self {
+        Self {
+            settle: store.settles_within(),
+            fewest: usize::MAX,
+            until: Instant::now(),
+        }
+    }
+
+    /// Whether to remove the `left` entries: the first time, and whenever
+    /// fewer are left than ever before; else, where removals can be undone,
+    /// for [`KEEP_REMOVING_FOR`].
+    fn again(&mut self, left: usize) -> bool {
+        let now = Instant::now();
+        if left < self.fewest {
+            self.fewest = left;
+            self.until = now + KEEP_REMOVING_FOR;
+            return true;
+        }
+        self.retries() && now < self.until
+    }
+
+    /// Whether a removal that was refused is worth making again.
+    fn retries(&self) -> bool {
+        !self.settle.is_zero()
+    }
+
+    /// Waits until the store shows what was removed, or that it was not.
+    fn settle(&self) {
+        std::thread::sleep(self.settle);
+    }
 }
 
 /// `value` as JSON in a buffer of exactly its length, wiped when dropped:
@@ -379,10 +435,18 @@ fn left_over(contents: &StoreContents) -> Result<(), StoreError> {
     if contents.is_empty() {
         return Ok(());
     }
-    Err(StoreError(format!(
-        "{} are still there after being removed",
-        counted(contents.profiles.len(), contents.secrets.len())
+    Err(StoreError(still_there(
+        contents.profiles.len(),
+        contents.secrets.len(),
     )))
+}
+
+/// "3 profiles and 1 secret are still there after being removed".
+fn still_there(profiles: usize, secrets: usize) -> String {
+    format!(
+        "{} are still there after being removed",
+        counted(profiles, secrets)
+    )
 }
 
 /// "3 profiles and 1 secret".

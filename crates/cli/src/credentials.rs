@@ -335,26 +335,21 @@ pub fn clear_keychain(args: &[String]) -> Result<(), Failure> {
         ));
     }
     let stores = keychains();
-    let each = |count: &dyn Fn(&KeychainStore) -> Result<RemovedEntries, StoreError>| {
-        stores
-            .iter()
-            .try_fold(RemovedEntries::default(), |sum, store| {
-                let found = count(store).map_err(|error| Failure::Error(error.to_string()))?;
-                Ok::<_, Failure>(RemovedEntries {
-                    profiles: sum.profiles + found.profiles,
-                    secrets: sum.secrets + found.secrets,
-                })
-            })
-    };
+    let failed = |error: StoreError| Failure::Error(error.to_string());
     if !confirmed {
-        let found = each(&KeychainStore::count_all)?;
+        let mut found = RemovedEntries::default();
+        for store in &stores {
+            let of_store = store.count_all().map_err(failed)?;
+            found.profiles += of_store.profiles;
+            found.secrets += of_store.secrets;
+        }
         return Err(Failure::Error(format!(
             "this would remove {} and {} from the keychain, of every workspace; nothing was removed: run it with --yes to remove them",
             counted(found.profiles, "credential profile"),
             counted(found.secrets, "named secret"),
         )));
     }
-    let removed = each(&KeychainStore::remove_all)?;
+    let removed = KeychainStore::remove_all_of(&stores).map_err(failed)?;
     print(&format!(
         "removed {} and {} from the keychain\n",
         counted(removed.profiles, "credential profile"),

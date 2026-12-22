@@ -6,7 +6,7 @@
 //! than a limit (as a Windows credential refuses a large entry); and whose
 //! listing can stop at a [`Gate`] until the test opens it.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,21 @@ pub struct Failures {
     pub reads: bool,
     /// Deletes say they removed the entry and keep it.
     pub deletes_kept: bool,
+    /// The first this many deletes say they removed the entry and keep it:
+    /// the change was undone (#464).
+    pub deletes_undone: usize,
+    /// Only this delete (counting from 0) fails, and the entry goes all the
+    /// same.
+    pub delete_refused_yet_made: Option<usize>,
+    /// Once that delete was refused every read fails, as with
+    /// [`Self::reads`].
+    pub reads_fail_after_refusal: bool,
+    /// Only this put (counting from 0) is undone, half of
+    /// [`Self::settles_within`] after it was made: the entry goes.
+    pub put_undone: Option<usize>,
+    /// How long a change takes to show
+    /// ([`CredentialStore::settles_within`]).
+    pub settles_within: Duration,
     /// [`CredentialStore::check_fits`] refuses a profile whose password is
     /// longer than this, with [`TOO_LARGE`].
     pub largest_password: Option<usize>,
@@ -98,7 +113,18 @@ pub struct FailingStore {
     failures: Failures,
     deletes: Arc<AtomicUsize>,
     puts: Arc<AtomicUsize>,
+    reads_refused: Arc<AtomicUsize>,
+    refused_a_delete: Arc<AtomicBool>,
+    undone: Arc<Mutex<Vec<UndonePut>>>,
     gate: Option<Gate>,
+}
+
+/// A put to undo ([`Failures::put_undone`]).
+struct UndonePut {
+    at: Instant,
+    scope: String,
+    name: String,
+    secret: bool,
 }
 
 impl FailingStore {
@@ -108,6 +134,9 @@ impl FailingStore {
             failures,
             deletes: Arc::default(),
             puts: Arc::default(),
+            reads_refused: Arc::default(),
+            refused_a_delete: Arc::default(),
+            undone: Arc::default(),
             gate: None,
         }
     }
@@ -122,6 +151,7 @@ impl FailingStore {
 
     /// What it holds, read past the failures.
     pub fn held(&self) -> StoreContents {
+        self.undo_puts();
         self.inner.contents().unwrap().sorted()
     }
 
@@ -130,23 +160,69 @@ impl FailingStore {
         self.puts.load(Ordering::SeqCst)
     }
 
-    fn deleting(&self) -> Result<(), StoreError> {
-        counted(&self.deletes, self.failures.deletes_after).map(drop)
+    /// How many reads it refused so far.
+    pub fn reads_refused(&self) -> usize {
+        self.reads_refused.load(Ordering::SeqCst)
+    }
+
+    /// Undoes the puts whose time has come.
+    fn undo_puts(&self) {
+        self.undone.lock().unwrap().retain(|put| {
+            if Instant::now() < put.at {
+                return true;
+            }
+            if put.secret {
+                self.inner.delete_secret(&put.scope, &put.name).unwrap();
+            } else {
+                self.inner.delete(&put.scope, &put.name).unwrap();
+            }
+            false
+        });
+    }
+
+    /// Notes the put numbered `done` as one to undo, if it is.
+    fn was_put(&self, done: usize, scope: &str, name: &str, secret: bool) {
+        if self.failures.put_undone == Some(done) {
+            self.undone.lock().unwrap().push(UndonePut {
+                at: Instant::now() + self.failures.settles_within / 2,
+                scope: scope.into(),
+                name: name.into(),
+                secret,
+            });
+        }
+    }
+
+    /// Counts one more delete: whether the entry goes, and what is said.
+    fn deleting(&self) -> Result<(bool, Result<(), StoreError>), StoreError> {
+        let done = counted(&self.deletes, self.failures.deletes_after)?;
+        let kept = self.failures.deletes_kept || done < self.failures.deletes_undone;
+        let said = match self.failures.delete_refused_yet_made {
+            Some(refused) if refused == done => {
+                self.refused_a_delete.store(true, Ordering::SeqCst);
+                Err(StoreError("the keychain says it is still there".into()))
+            }
+            _ => Ok(()),
+        };
+        Ok((!kept, said))
     }
 
     fn reading(&self) -> Result<(), StoreError> {
-        if self.failures.reads {
+        self.undo_puts();
+        let refused =
+            self.failures.reads_fail_after_refusal && self.refused_a_delete.load(Ordering::SeqCst);
+        if self.failures.reads || refused {
+            self.reads_refused.fetch_add(1, Ordering::SeqCst);
             return Err(StoreError(READ_REFUSED.into()));
         }
         Ok(())
     }
 
-    fn putting(&self) -> Result<(), StoreError> {
+    fn putting(&self) -> Result<usize, StoreError> {
         let done = counted(&self.puts, self.failures.puts_after)?;
         if self.failures.failing_put == Some(done) {
             return Err(StoreError("the keychain refused this one".into()));
         }
-        Ok(())
+        Ok(done)
     }
 }
 
@@ -172,16 +248,20 @@ impl CredentialStore for FailingStore {
     }
 
     fn put(&self, scope: &str, profile: &CredentialProfile) -> Result<(), StoreError> {
-        self.putting()?;
-        self.inner.put(scope, profile)
+        let done = self.putting()?;
+        self.inner.put(scope, profile)?;
+        self.was_put(done, scope, &profile.name, false);
+        Ok(())
     }
 
     fn delete(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
-        self.deleting()?;
-        if self.failures.deletes_kept {
-            return Ok(self.inner.get(scope, name)?.is_some());
-        }
-        self.inner.delete(scope, name)
+        let (goes, said) = self.deleting()?;
+        let found = if goes {
+            self.inner.delete(scope, name)?
+        } else {
+            self.inner.get(scope, name)?.is_some()
+        };
+        said.map(|()| found)
     }
 
     fn secret_names(&self, scope: &str) -> Result<Vec<String>, StoreError> {
@@ -195,16 +275,20 @@ impl CredentialStore for FailingStore {
     }
 
     fn put_secret(&self, scope: &str, name: &str, value: &SecretValue) -> Result<(), StoreError> {
-        self.putting()?;
-        self.inner.put_secret(scope, name, value)
+        let done = self.putting()?;
+        self.inner.put_secret(scope, name, value)?;
+        self.was_put(done, scope, name, true);
+        Ok(())
     }
 
     fn delete_secret(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
-        self.deleting()?;
-        if self.failures.deletes_kept {
-            return Ok(self.inner.get_secret(scope, name)?.is_some());
-        }
-        self.inner.delete_secret(scope, name)
+        let (goes, said) = self.deleting()?;
+        let found = if goes {
+            self.inner.delete_secret(scope, name)?
+        } else {
+            self.inner.get_secret(scope, name)?.is_some()
+        };
+        said.map(|()| found)
     }
 
     /// Stops at the gate, if any, once the listing is taken: what is put
@@ -234,5 +318,9 @@ impl CredentialStore for FailingStore {
             return Err(StoreError(TOO_LARGE.into()));
         }
         Ok(())
+    }
+
+    fn settles_within(&self) -> Duration {
+        self.failures.settles_within
     }
 }
