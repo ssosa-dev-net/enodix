@@ -53,6 +53,7 @@ export type ViewName =
   | "enrich"
   | "python-setup"
   | "files"
+  | "forwards"
   | "host"
   | "snippet";
 

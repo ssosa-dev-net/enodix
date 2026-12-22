@@ -73,6 +73,7 @@ test("the box shows the core's number when the browser is connected, and sends n
   await show();
   await send({
     kind: "transferOnly",
+    kept: false,
     reason: "no SFTP",
     hint: null,
     folder: null,
@@ -85,7 +86,12 @@ test("the box shows the core's number when the browser is connected, and sends n
 
 test("a number is sent to the core, held between 1 and 8", async () => {
   await show();
-  await send({ kind: "connected", notice: null, listing: LISTING });
+  await send({
+    kind: "connected",
+    notice: null,
+    listing: LISTING,
+    kept: false,
+  });
   await type("5");
   await type("40");
   const box = await type("0");
@@ -101,7 +107,12 @@ test("a number chosen while connecting is sent once connected, even when it is 3
   await show();
   await type("3");
   shell.calls.length = 0;
-  await send({ kind: "connected", notice: null, listing: LISTING });
+  await send({
+    kind: "connected",
+    notice: null,
+    listing: LISTING,
+    kept: false,
+  });
   expect(shell.called("files_set_parallel").map((call) => call.args)).toEqual([
     { id: 1, count: 3 },
   ]);
@@ -109,7 +120,12 @@ test("a number chosen while connecting is sent once connected, even when it is 3
 
 test("a number the device lowered shows after its notice", async () => {
   await show();
-  await send({ kind: "connected", notice: null, listing: LISTING });
+  await send({
+    kind: "connected",
+    notice: null,
+    listing: LISTING,
+    kept: false,
+  });
   running = 2;
   await send({ kind: "notice", text: "The device does not take that many" });
   expect(

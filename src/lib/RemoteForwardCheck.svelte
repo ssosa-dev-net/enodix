@@ -14,10 +14,13 @@
     question: RemoteForwardQuestion;
     /** False until the answer can be sent. */
     ready: boolean;
+    /** Asked in the Port forwards tab, not a terminal: the forwards are all
+     * it connects for, and it asks again when one is started there. */
+    tab?: boolean;
     ondecide: (decision: RemoteForwardDecision) => void;
   }
 
-  let { question, ready, ondecide }: Props = $props();
+  let { question, ready, tab = false, ondecide }: Props = $props();
   // No answer for a moment after the card appears (#350): a double-click
   // on the card before lands nowhere.
   const hold = cardHold();
@@ -169,14 +172,14 @@
         disabled={!live}
         onclick={() => ondecide("doNotOpen")}
       >
-        Connect without it
+        {tab ? "Leave it closed" : "Connect without it"}
       </button>
       <button
         data-decision="openThisSession"
         disabled={!live}
         onclick={() => ondecide("openThisSession")}
       >
-        Open for this session
+        {tab ? "Open for this tab" : "Open for this session"}
       </button>
       <button
         data-decision="alwaysOpen"
