@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use enodix_core::approvals::{Approvals, ProxyCommandKey};
+use enodix_core::approvals::{Approvals, KeptApprovals, ProxyCommandKey};
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, LoginPlaces, MemoryStore, ProfileAuth, ProfileError,
     Profiles,
@@ -21,9 +21,10 @@ use enodix_core::credentials::{
 use enodix_core::files::{ConnectError, FileConnection};
 use enodix_core::quick::{quick_ssh_target, QuickLogin, QuickSsh};
 use enodix_core::session::{
-    resolve_program, CloseReason, HostKeyDecision, OpenError, Proxy, ProxyCommandSpec,
-    ProxyFailure, SessionEvents, SessionManager, SessionRecord, SessionState, SessionTarget,
-    SshTarget, TerminalSize, Transport, PROXY_COMMAND_ALGORITHM,
+    resolve_program, AgentApprovals, CloseReason, HostKeyDecision, OpenError, Proxy,
+    ProxyCommandSpec, ProxyFailure, RemoteForwardApprovals, SessionEvents, SessionManager,
+    SessionRecord, SessionState, SessionTarget, SshTarget, TerminalSize, Transport,
+    PROXY_COMMAND_ALGORITHM,
 };
 use enodix_core::tunnel::{self, TunnelOptions, TunnelState, Tunnels};
 use enodix_core::workspace::{HostId, Workspace};
@@ -407,8 +408,22 @@ async fn run_once_holds_for_the_tab_and_always_run_is_kept() {
         .unwrap();
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
     assert!(approvals.proxy_command_approved(&key_of(&command(""))));
-    let (_third, mut events) = open(&manager, target).await;
-    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    let (_third, mut third) = open(&manager, target).await;
+    assert_eq!(next_state(&mut third).await, SessionState::Connected);
+
+    // Taken back (#211): the tab it was said in asks at its next
+    // connection.
+    let kept = KeptApprovals::new(
+        &approvals,
+        &AgentApprovals::in_memory(),
+        &RemoteForwardApprovals::in_memory(),
+    );
+    assert_eq!(kept.take_back_all().taken, 1);
+    manager.close(other).unwrap();
+    while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
+    let mut events = manager.reconnect(other, SIZE).unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    next_host_key_question(&mut events).await;
 }
 
 /// Any change to an approved command (an argument, the program) asks

@@ -2,6 +2,7 @@
   // The Preferences view's session log section (#151): the folder logs go
   // to and how each file is named, both per computer. A workspace may
   // suggest a folder; logs go there only after this user's yes.
+  import { approvalChanges, approvalsChanged } from "./approvals.svelte";
   import { inventory } from "./inventory.svelte";
   import {
     approveLogFolder,
@@ -30,9 +31,11 @@
     }
   }
 
-  // Again when the open workspace changes: its suggestion is shown.
+  // Again when the open workspace changes (its suggestion is shown) and
+  // when an approval is taken back in the list below (#211).
   $effect(() => {
     void inventory.workspace?.root;
+    void approvalChanges.count;
     void reload();
   });
 
@@ -81,6 +84,7 @@
     try {
       await approveLogFolder(path);
       failed = null;
+      approvalsChanged();
     } catch (error) {
       failed = String(error);
     }

@@ -1725,12 +1725,28 @@ export function deleteHighlightRule(name: string) {
   return invoke<Edited<null>>("highlight_rule_delete", { name });
 }
 
-/** Saves a platform definition in place of `previous`, or as a new one. */
+/**
+ * What saving a platform definition did about its approval on this
+ * computer (#212): as built in it needs none; else it is approved as saved,
+ * or not, with why.
+ */
+export type SavedPlatform =
+  | { approval: "builtIn" }
+  | { approval: "approved" }
+  | { approval: "notApproved"; reason: string };
+
+/**
+ * Saves a platform definition in place of `opened`, the one the form was
+ * opened on as it was listed then, or as a new one.
+ */
 export function savePlatform(
-  previous: string | null,
+  opened: PlatformDefinition | null,
   definition: PlatformDefinition,
 ) {
-  return invoke<Edited<null>>("platform_save", { previous, definition });
+  return invoke<Edited<SavedPlatform>>("platform_save", {
+    opened,
+    definition,
+  });
 }
 
 /** Deletes a workspace platform definition, or resets a built-in one. */

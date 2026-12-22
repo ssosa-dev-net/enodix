@@ -862,12 +862,17 @@ export async function deleteHighlightRule(name: string) {
   apply(await api.deleteHighlightRule(name));
 }
 
-/** Saves a platform definition (in place of `previous`); rejects with why not. */
+/**
+ * Saves a platform definition (in place of `opened`, the one the form was
+ * opened on); rejects with why not. The result: whether that approved it on this computer (#212).
+ */
 export async function savePlatform(
-  previous: string | null,
+  opened: api.PlatformDefinition | null,
   definition: api.PlatformDefinition,
-) {
-  apply(await api.savePlatform(previous, definition));
+): Promise<api.SavedPlatform> {
+  const edited = await api.savePlatform(opened, definition);
+  apply(edited);
+  return edited.result;
 }
 
 /** Deletes a workspace platform definition, or resets a built-in one. */

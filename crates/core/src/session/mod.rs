@@ -57,6 +57,7 @@ use crate::known_hosts::{HostKey, KnownHosts};
 use crate::logging::{LogDetails, LogFailure, LogNotes, LogReporter, Logger, SessionLog};
 pub use crate::workspace::{Encoding, EnterSends, LocalEcho, TerminalType};
 pub use agent::{list_agent_keys, AgentKey};
+pub(crate) use agent_approval::KEPT_KEYS;
 pub use agent_approval::{
     AgentApprovals, AgentForwardingDecision, AgentForwardingKey, AgentForwardingQuestion,
 };
@@ -2785,6 +2786,11 @@ impl SessionManager {
             text.approvals = approvals.clone();
             text.answers = entry.anti_idle_answers.clone();
         }
+        // Where it logs is worked out for this connection when its log
+        // starts, not for a session it was duplicated from (#211).
+        if let Some(log) = &mut entry.options.log {
+            log.unshare_suggested();
+        }
         let log = entry.options.log.clone();
         let log_details = log
             .as_ref()
@@ -3878,22 +3884,32 @@ impl Link {
     }
 
     /// Reads the login answers' secrets that a secret manager keeps
-    /// (#177); why the session ends, if it does.
+    /// (#177); why the session ends, if it does. It is asked for none that
+    /// nothing would send: the definition the answers go by is looked up
+    /// first (#211), and while its approval cannot be read, the login is
+    /// left to the user.
     async fn resolve_login_answers(&mut self) -> Option<CloseReason> {
         let mut answers = self.login_answers.take()?;
-        let asking = answers.asking();
-        if asking.is_empty() {
+        if answers.managed().is_empty() {
             self.login_answers = Some(answers);
             return None;
         }
         let (prompter, _asker, replies) = self.askers();
-        for asking in asking {
-            prompter.notice(&asking);
-        }
+        let mut why_not = None;
+        let reading = async {
+            why_not = answers.settle_approval().await.why_not();
+            for asking in answers.asking() {
+                prompter.notice(&asking);
+            }
+            Some(answers.resolve().await)
+        };
         let read = tokio::select! {
-            read = prompter.user.during(async { Some(answers.resolve().await) }) => read,
+            read = prompter.user.during(reading) => read,
             () = self.close_requested(&replies) => return Some(CloseReason::ClosedLocally),
         };
+        if let Some(why) = why_not {
+            self.say(&why);
+        }
         match read {
             Some(Ok(())) => {
                 self.login_answers = Some(answers);
@@ -3905,7 +3921,17 @@ impl Link {
     }
 
     fn login_watch(&mut self) -> Option<login_answer::LoginWatch> {
-        self.login_answers.take().map(login_answer::LoginWatch::new)
+        self.login_answers_now()
+            .and_then(login_answer::LoginWatch::of)
+    }
+
+    /// The login answers for the connection that starts now, taken out: by
+    /// the patterns of a workspace's definition only while it is approved
+    /// (#211).
+    fn login_answers_now(&mut self) -> Option<LoginAnswers> {
+        self.login_answers
+            .take()
+            .map(LoginAnswers::if_still_approved)
     }
 
     /// `answer` as input in the device's encoding, counted against no
@@ -4071,6 +4097,20 @@ impl Link {
     fn local_echo(&mut self, bytes: Vec<u8>) -> bool {
         self.flow.read(bytes.len());
         self.forward(bytes, false)
+    }
+
+    /// Tells the user something in the terminal, on lines of its own and in
+    /// the dim style of [`Prompter::notice`], and in the log's notes: it is
+    /// no output of the device. Never given a secret.
+    fn say(&mut self, text: &str) {
+        self.log_notes.note(text);
+        let text: String = text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let line = format!("\r\n\x1b[2m--- {text} ---\x1b[0m\r\n").into_bytes();
+        self.flow.read(line.len());
+        let _ = self.events.send(SessionEvent::Output(line));
     }
 
     /// Passes on output that another thread read from the device and

@@ -20931,6 +20931,80 @@ async function screensOf080({
   step(
     "Always forward to this host wrote agent_forwarding.json, and a new tab to it forwarded without asking",
   );
+
+  // Taken back in Preferences (#211): listed with the host, its address
+  // and a date; the open session keeps the agent, the next one asks.
+  await openPreferences(evaluate);
+  const approvalRow = `${PREFERENCES} [data-approval=agentForwarding]`;
+  await until("the approval listed", () => exists(approvalRow));
+  await mouseClick(evaluate, `${approvalRow} summary`);
+  const listed = await text(approvalRow);
+  if (
+    !listed.includes("Lab/agent-fwd.yaml") ||
+    !listed.includes(`127.0.0.1 port ${SSH_PORT}`) ||
+    !/given /.test(listed)
+  ) {
+    fail(`the approval is listed as ${JSON.stringify(listed)}`);
+  }
+  await screenshot("approvals");
+  // Changed while the list was out of sight (another window, a question
+  // answered in a terminal): it is read again when shown.
+  const sessionTab = `[data-tab-bar] [data-tab="${await evaluate(
+    "window.smokeBeforePreferences",
+  )}"]`;
+  const keptAgents = readFileSync(agentFile, "utf8");
+  for (const [what, change, expected] of [
+    ["gone", () => rmSync(agentFile), false],
+    ["back", () => writeFileSync(agentFile, keptAgents), true],
+  ]) {
+    await mouseClick(evaluate, sessionTab);
+    await until("the Preferences tab out of sight", () =>
+      evaluate(
+        `!!document.querySelector(${JSON.stringify(PREFERENCES)})?.closest("[hidden]")`,
+      ),
+    );
+    change();
+    await openPreferences(evaluate);
+    await until(
+      `the approval ${what} once the list is shown again`,
+      async () => (await exists(approvalRow)) === expected,
+    );
+  }
+  await mouseClick(evaluate, `${PREFERENCES} [data-approvals-take-all]`);
+  await until("the question before taking all back", async () =>
+    (await text("[role=dialog] #dialog-title")).includes(
+      "Take back every approval?",
+    ),
+  );
+  await screenshot("approvals-take-all");
+  await pressKey(evaluate, "Escape");
+  await until(
+    "the question closed",
+    async () => !(await exists("[role=dialog] #dialog-title")),
+  );
+  if (!(await exists(approvalRow))) {
+    fail("Escape took the approvals back all the same");
+  }
+  await mouseClick(evaluate, `${approvalRow} [data-approval-take-back]`);
+  await until(
+    "the approval gone from the list",
+    async () => !(await exists(approvalRow)),
+  );
+  if (readFileSync(agentFile, "utf8").includes("agent-fwd")) {
+    fail("the approval taken back is still in agent_forwarding.json");
+  }
+  await closePreferences(evaluate);
+  if (!(await exists(forwarded))) {
+    fail("taking the approval back ended the open session's forwarding");
+  }
+  await closeShown();
+  await question();
+  await pressKey(evaluate, "Escape");
+  await connected();
+  if (await exists(forwarded)) fail("a host taken back forwarded the agent");
+  step(
+    "Preferences listed the approval with its host and date, asked before taking all back, and once it was taken back a new tab to the host asked again",
+  );
   await closeShown();
   await removeHost(agentHost);
   rmSync(agentFile, { force: true });
@@ -23307,6 +23381,16 @@ async function editInventory({
     "the new definition listed",
     async () => (await platformSource("mikrotik")) === "workspace",
   );
+  // A save says whether it approved the definition on this computer
+  // (#212): a new one is.
+  const platformSaved = () =>
+    evaluate(
+      `document.querySelector("${platformsDialog} [data-platform-saved]")?.getAttribute("data-platform-saved") ?? null`,
+    );
+  await until(
+    "the new definition approved with its save",
+    async () => (await platformSaved()) === "approved",
+  );
   if (
     (await evaluate(
       `document.querySelector(${JSON.stringify(`${platformRow("mikrotik")} [data-platform-file-folder]`)})?.textContent ?? null`,
@@ -23430,6 +23514,33 @@ async function editInventory({
       fail(`the platform field does not offer ${name}: ${offered.join(", ")}`);
     }
   }
+
+  // Written by someone else (#212): an edit to it here saves, approves
+  // nothing and says so.
+  writeFileSync(
+    file(platformsFile),
+    "mikrotik:\n  prompt: 'theirs>'\n  other_names: routeros\n",
+  );
+  await openPlatforms("palette");
+  await until("the definition someone else wrote", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(platformRow("mikrotik"))})?.textContent.includes("theirs>") ?? false`,
+    ),
+  );
+  await clickOn(`${platformRow("mikrotik")} [data-platform-action=edit]`);
+  await until("the mikrotik form", formOpen);
+  await fillForm({ "platform-show-config": "/export terse" }, platformForm);
+  await until(
+    "the edit saved and not approved",
+    async () => (await platformSaved()) === "notApproved",
+  );
+  if (!contents(platformsFile)?.includes("show_config: /export terse"))
+    fail("the edit to someone else's definition was not saved");
+  await screenshot("platform-saved-not-approved");
+  await closePlatforms();
+  step(
+    "a definition saved in the platform editor is approved on this computer when it is new, and not when someone else wrote what it replaces",
+  );
 
   // Edited outside the app: a broken prompt is shown and not used.
   writeFileSync(

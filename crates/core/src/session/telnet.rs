@@ -172,10 +172,12 @@ pub(super) async fn run(
     let mut idle = AntiIdleTimer::new(target.anti_idle.as_ref());
     // What is typed at a password question is never echoed here (#357).
     // Made before the login watch takes the answers with their patterns
-    // (#456).
+    // (#456), and after it is looked up whether their definition is still
+    // approved (#211).
+    let answers = link.login_answers_now();
     let mut secret = (target.line.local_echo != LocalEcho::Off)
-        .then(|| login_answer::SecretQuestion::new(link.login_answers.as_ref()));
-    let mut login = link.login_watch();
+        .then(|| login_answer::SecretQuestion::new(answers.as_ref()));
+    let mut login = answers.and_then(login_answer::LoginWatch::of);
     let reason = loop {
         // Ended once done, and at a lock of the vault (#355).
         if login.as_ref().is_some_and(|watch| !watch.watching()) || link.login_locked() {
@@ -223,10 +225,18 @@ pub(super) async fn run(
                     }
                 }
             }
-            () = login_answer::until(login_due), if login_due.is_some() => {
-                // Never an answer after a lock of the vault (#355).
-                if link.login_locked() {
+            answerable = login_answer::answerable(login.as_ref()), if login_due.is_some() => {
+                // Never an answer after a lock of the vault (#355), nor by
+                // a definition whose approval was taken back or cannot be
+                // read (#211).
+                let locked = link.login_locked();
+                if locked {
                     login = None;
+                } else if let Some(watch) = &mut login {
+                    watch.found(&answerable, std::time::Instant::now());
+                }
+                if let Some(why) = answerable.why_not().filter(|_| !locked) {
+                    link.say(&why);
                 }
                 let due = login
                     .as_mut()

@@ -3040,7 +3040,13 @@
             }}
           >
             {#if item.view === "preferences"}
-              <Lazy load={views.loadPreferences} />
+              <Lazy
+                load={views.loadPreferences}
+                props={{
+                  shown: place?.shown ?? false,
+                  active: place?.shown && place.pane === layout.activePane,
+                }}
+              />
             {:else if item.view === "job" && item.subject && jobDrafts[item.subject] && inventory.workspace}
               <Lazy
                 load={views.loadJobTab}

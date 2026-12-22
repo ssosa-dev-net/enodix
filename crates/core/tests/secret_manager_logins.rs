@@ -8,10 +8,12 @@
 
 mod support;
 
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use enodix_core::approvals::Approvals;
+use enodix_core::approvals::{Approvals, KeptApprovals};
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::{
     vault_file, ActiveStore, AgentAccess, AgentEndpoint, AgentServer, AgentStore, AuthDraft,
@@ -25,15 +27,15 @@ use enodix_core::job::{
     LoginBackupOutcome, RunningJobs, SessionLogin, APP_CLOSED,
 };
 use enodix_core::session::{
-    CloseReason, HostWay, OpenError, OpenOptions, SessionEvent, SessionEvents, SessionId,
-    SessionManager, SessionState, TerminalSize,
+    AgentApprovals, CloseReason, HostWay, OpenError, OpenOptions, RemoteForwardApprovals,
+    SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, TerminalSize,
 };
 use enodix_core::tunnel::{self, TunnelOptions, TunnelState, Tunnels};
 use enodix_core::workspace::HostId;
 use serde_json::json;
 use support::jobs::{approved, folder, follow, host, host_at, run, snippet, Lab};
 use support::secret_managers::{one_password, SecretManagers};
-use support::telnet::{TestTelnetServer, TELNET_PRIVILEGED_PROMPT};
+use support::telnet::{TestTelnetServer, TELNET_PRIVILEGED_PROMPT, TELNET_PROMPT};
 use support::{
     known_hosts, manager, TestSshServer, ENABLE_SECRET, PASSWORD, PROMPT, USERNAME, WAIT,
 };
@@ -462,6 +464,203 @@ async fn a_telnet_login_the_manager_does_not_give_never_connects() {
     let told = secret_manager_failure(closed(&mut events).await);
     assert!(told.contains("not signed in"), "{told}");
     assert!(server.logins().is_empty());
+}
+
+/// A telnet host on a definition of the workspace's that says how to enter
+/// enable mode, its password and enable secret kept by the manager, and the
+/// definition approved in the file given back.
+fn on_a_definition_of_its_own(server: &TestTelnetServer) -> (Managed, PathBuf) {
+    let definition = "mine:\n  prompt: 'test-telnet[>#]'\n  privilege_command: enable\n  \
+                      privilege_prompt: 'Password:'\n";
+    let extra = "protocol: telnet\nanswer_login: true\nenter_enable: true\n";
+    let managed = Managed::new(&[
+        ("_platforms.yaml", definition.into()),
+        ("t1.yaml", host_at(server.port(), "mine", extra)),
+    ]);
+    managed.save(
+        "lab",
+        AuthDraft::Password { password: None },
+        Some(one_password(LOGIN)),
+        Some(one_password(ENABLE)),
+    );
+    managed.managers.script(
+        OP,
+        json!({ "answers": [
+            { "for": LOGIN, "stdout": PASSWORD },
+            { "for": ENABLE, "stdout": support::telnet::ENABLE_SECRET },
+        ]}),
+    );
+    let data = managed.lab.folder("data");
+    Approvals::in_data_folder(&data)
+        .approve_platform(managed.lab.workspace.platform("mine").unwrap())
+        .unwrap();
+    (managed, data.join("approvals.json"))
+}
+
+impl Managed {
+    /// [`Self::open`] over telnet, with the approvals kept in `file`.
+    fn open_approved(
+        &self,
+        manager: &SessionManager,
+        file: &PathBuf,
+    ) -> (SessionId, SessionEvents) {
+        let session = self
+            .profiles()
+            .with_approvals(Approvals::in_data_folder(file.parent().unwrap()))
+            .host_session(&HostId::new("t1.yaml"), HostWay::Telnet)
+            .unwrap();
+        manager.open_host(session, SIZE, OpenOptions::default())
+    }
+
+    /// How often the manager was asked for `reference`.
+    fn asked_for(&self, reference: &str) -> usize {
+        let calls = self.managers.arguments(OP);
+        calls
+            .iter()
+            .filter(|a| a.contains(&reference.into()))
+            .count()
+    }
+}
+
+/// The definition a login is answered by taken back (#211): the tab's next
+/// connection answers the usual questions, sends no enable secret, and does
+/// not ask the manager for one.
+#[tokio::test]
+async fn a_definition_taken_back_asks_the_manager_for_no_enable_secret() {
+    let server = TestTelnetServer::start().await;
+    let (managed, file) = on_a_definition_of_its_own(&server);
+    let manager = manager();
+    let (id, mut events) = managed.open_approved(&manager, &file);
+    shown_until(&mut events, TELNET_PRIVILEGED_PROMPT).await;
+    assert_eq!(server.enables().len(), 1);
+    assert_eq!(
+        (managed.asked_for(LOGIN), managed.asked_for(ENABLE)),
+        (1, 1)
+    );
+    manager.close(id).unwrap();
+    closed(&mut events).await;
+
+    let kept = KeptApprovals::in_data_folder(file.parent().unwrap());
+    assert_eq!(kept.take_back_all().taken, 1);
+    managed.lookups.forget_recent();
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    let (shown, _) = shown_until(&mut events, TELNET_PROMPT).await;
+    assert!(!shown.contains("the enable secret"), "{shown}");
+    assert_eq!(server.logins().len(), 2);
+    assert_eq!(
+        (managed.asked_for(LOGIN), managed.asked_for(ENABLE)),
+        (2, 1)
+    );
+    let more = tokio::time::timeout(Duration::from_millis(600), events.next()).await;
+    assert!(more.is_err(), "{more:?}");
+    assert_eq!(server.enables().len(), 1);
+}
+
+/// While the approvals cannot be read, the manager waits to be asked: once
+/// they can be, it is, and the login answered. If they stay unreadable, it
+/// is not asked at all, nothing is sent, and the session connects and says
+/// why, for the user to log in.
+#[tokio::test]
+async fn approvals_that_cannot_be_read_ask_the_manager_for_nothing() {
+    let server = TestTelnetServer::start().await;
+    let (managed, file) = on_a_definition_of_its_own(&server);
+    let manager = manager();
+    let kept = fs::read(&file).unwrap();
+
+    fs::write(&file, "{").unwrap();
+    let (_id, mut events) = managed.open_approved(&manager, &file);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(managed.calls(), 0);
+    fs::write(&file, &kept).unwrap();
+    shown_until(&mut events, TELNET_PRIVILEGED_PROMPT).await;
+    assert_eq!(managed.calls(), 2);
+    assert_eq!(server.logins().len(), 1);
+
+    managed.lookups.forget_recent();
+    fs::write(&file, "{").unwrap();
+    let (id, mut events) = managed.open_approved(&manager, &file);
+    let (shown, _) = shown_until(&mut events, b"Username: ").await;
+    assert!(
+        shown.contains("login not answered from the profile")
+            && shown.contains("the approvals kept on this computer cannot be read"),
+        "{shown}"
+    );
+    // Nor once they can be read again: the login is the user's.
+    fs::write(&file, &kept).unwrap();
+    let more = tokio::time::timeout(Duration::from_millis(600), events.next()).await;
+    assert!(more.is_err(), "{more:?}");
+    assert_eq!(managed.calls(), 2);
+    assert_eq!(server.logins().len(), 1);
+    manager
+        .write(id, format!("{USERNAME}\r").into_bytes())
+        .unwrap();
+    shown_until(&mut events, b"Password: ").await;
+    manager
+        .write(id, format!("{PASSWORD}\r").into_bytes())
+        .unwrap();
+    shown_until(&mut events, TELNET_PROMPT).await;
+    assert_eq!(managed.calls(), 2);
+}
+
+/// The definition taken back while a job's second host waits for its turn:
+/// that host fails, and the manager is not asked for its enable secret.
+#[tokio::test]
+async fn a_job_asks_the_manager_for_nothing_once_its_definition_is_taken_back() {
+    let server = TestSshServer::start_device("r1").await;
+    let definition = "mine:\n  prompt: 'r1[>#]'\n  show_config: show running-config\n  \
+                      privilege_command: enable\n  privilege_prompt: 'Password:'\n";
+    let on = |profile: &str| {
+        let extra = format!("credential_profile: {profile}\n");
+        host(&server, "mine", &extra)
+    };
+    let managed = Managed::new(&[
+        ("_platforms.yaml", definition.into()),
+        ("Site/r1.yaml", on("one")),
+        ("Site/r2.yaml", on("two")),
+    ]);
+    let enables = ["op://lab/one/enable", "op://lab/two/enable"];
+    for (profile, enable) in ["one", "two"].into_iter().zip(enables) {
+        managed.save(
+            profile,
+            AuthDraft::Password { password: None },
+            Some(one_password(LOGIN)),
+            Some(one_password(enable)),
+        );
+    }
+    managed.managers.script(
+        OP,
+        json!({ "answers": [
+            { "for": LOGIN, "stdout": PASSWORD },
+            { "for": enables[0], "stdout": ENABLE_SECRET, "until": "go" },
+            { "for": enables[1], "stdout": ENABLE_SECRET, "until": "go" },
+        ]}),
+    );
+    let plan = managed.plan(&folder("Site"), &JobStep::ConfigBackup);
+    let mut options = approved(&plan);
+    options.parallel = 1;
+    options.configs = Some(ConfigStore::new(managed.lab.folder("configs")));
+    let kept = KeptApprovals::new(
+        &options.approvals,
+        &AgentApprovals::in_memory(),
+        &RemoteForwardApprovals::in_memory(),
+    );
+    let taking_back = async {
+        managed.managers.called(OP, 1).await;
+        assert_eq!(kept.take_back_all().taken, 1);
+        managed.managers.go("go");
+    };
+    let manager = manager();
+    let (ran, ()) = tokio::join!(run(&manager, plan, options, WAIT * 2), taking_back);
+    let refused: Vec<&str> = ["Site/r1.yaml", "Site/r2.yaml"]
+        .into_iter()
+        .filter(|id| ran.state(id) != &HostState::Done)
+        .collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let told = ran.failure(refused[0]);
+    assert!(told.contains("not approved"), "{told}");
+    let asked: usize = enables.iter().map(|enable| managed.asked_for(enable)).sum();
+    assert_eq!(asked, 1, "only for the host that ran");
+    assert_eq!(server.logins(), 1);
 }
 
 #[tokio::test]

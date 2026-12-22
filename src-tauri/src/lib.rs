@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use enodix_core::activity::{ActivityEntry, ActivityLog};
 use enodix_core::app_state::{resolved_path, same_folder, AppState, KnownWorkspace};
-use enodix_core::approvals::Approvals;
+use enodix_core::approvals::{Approvals, SavedPlatform};
 use enodix_core::configs::{
     BackedUpHost, ConfigSearch, ConfigSearchResults, ConfigStore, ConfigVersion, HostComparison,
     MaskRules,
@@ -104,6 +104,7 @@ pub(crate) type Runtime = tauri::test::MockRuntime;
 pub(crate) type AppHandle = tauri::AppHandle<Runtime>;
 pub(crate) type WebviewWindow = tauri::WebviewWindow<Runtime>;
 
+mod approvals;
 mod computer_lock;
 mod files;
 mod forwards;
@@ -349,11 +350,10 @@ impl Shell {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let root = choose_root(self.logs.root(), &folder, workspace, &self.approvals);
         let template = LogNameTemplate::parse(&name).unwrap_or_default();
         self.logs
             .clone()
-            .with_root(root.folder)
+            .with_chosen_root(&folder, workspace, &self.approvals)
             .with_name_template(template)
             // A workspace's log retention deletes only once approved (#357).
             .with_approvals(self.approvals.clone())
@@ -2101,16 +2101,20 @@ fn highlight_rule_delete(shell: State<'_, Shell>, name: String) -> Result<Edited
     edit(&shell, |workspace| workspace.delete_highlight_rule(&name))
 }
 
-/// Saves a platform definition in place of the one called `previous`, or
-/// as a new one.
+/// Saves a platform definition in place of `opened`, the one the form was
+/// opened on as it was listed then, or as a new one, and approves it on this
+/// computer when the core says that adds nothing the user has not read
+/// (#212).
 #[tauri::command]
 fn platform_save(
     shell: State<'_, Shell>,
-    previous: Option<String>,
+    opened: Option<PlatformDefinition>,
     definition: PlatformDefinition,
-) -> Result<Edited<()>, String> {
+) -> Result<Edited<SavedPlatform>, String> {
     edit(&shell, |workspace| {
-        workspace.save_platform(previous.as_deref(), &definition)
+        shell
+            .approvals
+            .save_platform(workspace, opened.as_ref(), &definition)
     })
 }
 
@@ -7524,6 +7528,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_decide_remote_forward,
             session_decide_login_backup,
             platform_approve,
+            approvals::approvals_list,
+            approvals::approval_take_back,
+            approvals::approvals_take_back_all,
             session_acknowledge,
             session_resize,
             session_close,

@@ -901,11 +901,8 @@ impl HostRunner {
         let mut session: Opened = None;
         // Read as the host starts: an approval given since pre-flight
         // counts, one taken back does too.
-        if let Some(platform) = &host.work.platform {
-            if !self.options.approvals.trusts(platform) {
-                let reason = super::platform_not_approved(platform, "nothing was sent to it");
-                return self.finish(host, session, failed(reason)).await;
-            }
+        if let Some(refused) = self.platform_refused(&host) {
+            return self.finish(host, session, refused).await;
         }
         let port = host
             .work
@@ -938,6 +935,12 @@ impl HostRunner {
                     None => return failed(HOST_VAULT_LOCKED.into()),
                 }
                 if host.work.has_secrets_to_read() {
+                    // It may have waited for its turn since: no secret
+                    // manager is asked (#177) for a definition whose
+                    // approval was taken back meanwhile (#211).
+                    if let Some(refused) = self.platform_refused(&host) {
+                        return refused;
+                    }
                     self.state(HostState::Connecting);
                     if let Err(failure) = host.work.read_secrets().await {
                         return failed(failure.to_string());
@@ -951,6 +954,18 @@ impl HostRunner {
         drop(permit);
         drop(claim);
         result
+    }
+
+    /// Why `host` does not run as the approvals are now: its definition is
+    /// a workspace's and not approved on this computer.
+    fn platform_refused(&self, host: &PlannedHost) -> Option<HostState> {
+        let platform = host.work.platform.as_ref()?;
+        (!self.options.approvals.trusts(platform)).then(|| {
+            failed(super::platform_not_approved(
+                platform,
+                "nothing was sent to it",
+            ))
+        })
     }
 
     /// Closes the host's session, if it has one, and gives the result.

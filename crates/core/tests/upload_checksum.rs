@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use enodix_core::approvals::Approvals;
+use enodix_core::approvals::{Approvals, KeptApprovals};
 use enodix_core::credentials::{MemoryStore, Profiles};
 use enodix_core::files::{
     command_line, follow, parse_checksum, Algorithm, BrowserEvent, BrowserId, FileBrowsers,
@@ -23,6 +23,7 @@ use enodix_core::job::{
     UploadVerification,
 };
 use enodix_core::platform::{built_in_platform, PlatformDefinition};
+use enodix_core::session::{AgentApprovals, RemoteForwardApprovals};
 use enodix_core::workspace::{HostId, Workspace};
 use sha2::Digest;
 use support::checksum::{Answer, Format};
@@ -1035,4 +1036,51 @@ async fn a_resumed_download_is_compared_whole_with_the_devices_checksum() {
             (_, other) => panic!("tamper {tamper}: {other:?}"),
         }
     }
+}
+
+/// The definition's approval taken back (#211): a Files tab opened before
+/// runs its command no more, and says why.
+#[tokio::test]
+async fn an_open_files_tab_runs_no_check_once_the_definition_is_taken_back() {
+    let temp = TempDir::new().unwrap();
+    let workspace = make_workspace(
+        &temp,
+        &[
+            ("_platforms.yaml", PLATFORMS.to_string()),
+            ("on.yaml", "address: 10.0.0.4\nplatform: checked\n".into()),
+        ],
+    );
+    let approvals = Approvals::in_memory();
+    let definition = workspace.platform("checked").unwrap();
+    approvals.approve_platform(definition).unwrap();
+    let check = workspace.upload_check(&HostId::new("on.yaml"), &approvals);
+    let remote = TempDir::new().unwrap();
+    let answer = Answer::Correct(Format::Coreutils);
+    let (server, browsers, id, _events) = connected(remote.path(), answer, check).await;
+    let verification = |state| match state {
+        TransferState::Done { verification, .. } => verification,
+        other => panic!("expected the upload done, got {other:?}"),
+    };
+    assert!(matches!(
+        verification(upload(&browsers, id, "a.bin", BYTES).await),
+        Verification::Verified { .. }
+    ));
+    let before = checks(&server);
+
+    let kept = KeptApprovals::new(
+        &approvals,
+        &AgentApprovals::in_memory(),
+        &RemoteForwardApprovals::in_memory(),
+    );
+    assert_eq!(kept.take_back_all().taken, 1);
+    match verification(upload(&browsers, id, "b.bin", BYTES).await) {
+        Verification::NotVerified { reason } => {
+            assert!(
+                reason.contains("checked") && reason.contains("not approved"),
+                "{reason}"
+            );
+        }
+        other => panic!("expected no check, got {other:?}"),
+    }
+    assert_eq!(checks(&server), before);
 }

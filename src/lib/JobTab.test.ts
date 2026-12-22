@@ -6,6 +6,7 @@
 import { mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import JobTab from "./JobTab.svelte";
+import { approvalChanges } from "./approvals.svelte";
 import { addDraft, type JobKind } from "./jobTabs.svelte";
 import { stateText, type JobStep, type ShownPlan } from "./jobs";
 import type { PlatformInUse, WorkspaceView } from "./workspace";
@@ -136,6 +137,7 @@ for (const [kind, step] of [
     await settle();
     expect(shell.called("job_start")).toEqual([]);
 
+    const changes = approvalChanges.count;
     document
       .querySelector<HTMLButtonElement>("[data-platform-approve=mine]")!
       .click();
@@ -143,6 +145,8 @@ for (const [kind, step] of [
     expect(shell.called("platform_approve").map((call) => call.args)).toEqual([
       { name: "mine", digest: MINE.digest },
     ]);
+    // The list of approvals in Preferences reads it (#211).
+    expect(approvalChanges.count).toBe(changes + 1);
     expect(shell.called("job_plan")).toHaveLength(1);
     expect(document.querySelector("[data-job-unapproved-platform]")).toBe(null);
     expect(document.querySelector("[data-job-platform-warning]")).toBe(null);

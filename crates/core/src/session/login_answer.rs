@@ -24,6 +24,14 @@
 //!   pattern, or a default), at anything the user types other than Enter
 //!   (a paste, a snippet, the multi-send group's input), after [`MAX_TIME`]
 //!   from the device's first output and after [`MAX_OUTPUT`] bytes of it.
+//! - Answers by the patterns of a workspace's definition need its approval
+//!   at that moment ([`answerable`]): taken back while the session is open,
+//!   the watch stops (#211). While the approvals cannot be read, nothing is
+//!   answered; if that lasts ([`UNREADABLE_WAIT`]), the watch stops and the
+//!   session says why. A secret manager (#177) is asked for the secrets
+//!   before the device is connected to, so the approval is looked up before
+//!   that as well ([`LoginAnswers::settle_approval`]): it is asked for no
+//!   secret that nothing would send.
 //!
 //! With the host's `enter_enable` setting on as well, and a platform that
 //! has a privilege command, the watch goes on after the login it answered
@@ -56,6 +64,7 @@ use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 use zeroize::Zeroize;
 
+use crate::approvals::PlatformApproval;
 use crate::credentials::{ManagedSecret, SecretFailure};
 use crate::logging::PlainText;
 
@@ -69,6 +78,12 @@ pub const MAX_TIME: Duration = Duration::from_secs(30);
 /// How much output the session watches at most, from the device's first,
 /// in bytes of UTF-8.
 pub const MAX_OUTPUT: usize = 32 * 1024;
+
+/// How long after a question may be answered the session goes on trying to
+/// read whether its definition is still approved, and how often: another
+/// program that has the file open lets go of it soon.
+const UNREADABLE_WAIT: Duration = Duration::from_secs(3);
+const UNREADABLE_PAUSE: Duration = Duration::from_millis(100);
 
 /// The username question when the platform sets none: `Username:`,
 /// `User Name:`, `login:`, `ceos1 login:`, `User:`.
@@ -136,6 +151,17 @@ pub struct LoginAnswers {
     /// The same for the enable secret.
     managed_enable: Option<ManagedSecret>,
     pub patterns: LoginPatterns,
+    /// The approval the patterns are used under, when they are a
+    /// workspace's definition's.
+    approval: Option<PlatformApproval>,
+    /// It was found given at least once. Not when the approvals could not
+    /// be read as the session was worked out: the definition may then be
+    /// one the user never approved.
+    seen_approved: bool,
+    /// Nothing is answered on this connection: whether the definition is
+    /// approved could not be told before a secret manager was asked
+    /// ([`Self::settle_approval`]).
+    withheld: bool,
 }
 
 impl LoginAnswers {
@@ -155,6 +181,9 @@ impl LoginAnswers {
             managed_password: None,
             managed_enable: None,
             patterns,
+            approval: None,
+            seen_approved: false,
+            withheld: false,
         }
     }
 
@@ -216,6 +245,71 @@ impl LoginAnswers {
     pub(crate) fn managed_mut(&mut self) -> Vec<&mut ManagedSecret> {
         let managed = self.managed_password.iter_mut();
         managed.chain(&mut self.managed_enable).collect()
+    }
+
+    /// These answers, their patterns a workspace's definition's that needs
+    /// `approval`: looked up before each answer ([`answerable`]).
+    pub(crate) fn under(mut self, approval: Option<PlatformApproval>) -> Self {
+        self.approval = approval;
+        self
+    }
+
+    /// These answers as a connection that starts may give them: when the
+    /// definition their patterns come from is no longer approved (a tab
+    /// keeps its answers between connections, and the approval was taken
+    /// back, #211), by the default patterns and without entering enable
+    /// mode, as for a definition never approved. While the connection is
+    /// open, [`answerable`] looks it up again before each answer, so an
+    /// approval that cannot be read now is left to it.
+    pub(crate) fn if_still_approved(mut self) -> Self {
+        match self.approval.as_ref().map(PlatformApproval::look_up) {
+            Some(Ok(false)) => self.by_the_defaults(),
+            Some(Ok(true)) => {
+                self.seen_approved = true;
+                self
+            }
+            Some(Err(_)) | None => self,
+        }
+    }
+
+    /// Looks up whether the definition the patterns come from is approved
+    /// before a secret manager is asked for anything (#177, #211), waiting
+    /// [`UNREADABLE_WAIT`] at most for approvals that cannot be read. Not
+    /// approved: the answers go by the default patterns, without the enable
+    /// secret. Not to be told: this connection answers nothing and no
+    /// secret is read for it; what the session then says is
+    /// [`Answerable::why_not`]. What is typed at the definition's questions
+    /// is hidden all the same ([`SecretQuestion`]).
+    pub(super) async fn settle_approval(&mut self) -> Answerable {
+        let Some(approval) = self.approval.clone() else {
+            return Answerable::Yes;
+        };
+        match look_up_until(approval, Instant::now() + UNREADABLE_WAIT).await {
+            Ok(true) => {
+                self.seen_approved = true;
+                Answerable::Yes
+            }
+            Ok(false) => {
+                *self = self.clone().by_the_defaults();
+                Answerable::NeverApproved
+            }
+            Err(reason) => {
+                *self = self.clone().without_enable();
+                self.password.zeroize();
+                self.password = None;
+                self.managed_password = None;
+                self.withheld = true;
+                Answerable::Unreadable(reason)
+            }
+        }
+    }
+
+    /// These answers by the default patterns and without entering enable
+    /// mode, as for a definition that is not approved.
+    fn by_the_defaults(mut self) -> Self {
+        self.patterns = LoginPatterns::default();
+        self.approval = None;
+        self.without_enable()
     }
 
     /// These answers, entering enable mode after the login with `secret`
@@ -447,6 +541,11 @@ impl WholeLine {
 }
 
 impl LoginWatch {
+    /// The watch of a connection that starts, unless it answers nothing.
+    pub(super) fn of(answers: LoginAnswers) -> Option<Self> {
+        (!answers.withheld).then(|| Self::new(answers))
+    }
+
     pub(super) fn new(answers: LoginAnswers) -> Self {
         let patterns = &answers.patterns;
         let username = WholeLine::new(&patterns.username, DEFAULT_USERNAME_PROMPT);
@@ -519,6 +618,11 @@ impl LoginWatch {
             self.stop();
             return;
         }
+        self.look(now);
+    }
+
+    /// Looks for a question, or the end of the watch, in the last line.
+    fn look(&mut self, now: Instant) {
         let line = self.text.current_line();
         if line.trim().is_empty() {
             return;
@@ -583,6 +687,23 @@ impl LoginWatch {
             .any(|byte| strict || !matches!(byte, b'\r' | b'\n'))
         {
             self.stop();
+        }
+    }
+
+    /// What was found about the approval the watch answers under, for the
+    /// question it waits on ([`answerable`]).
+    pub(super) fn found(&mut self, answerable: &Answerable, now: Instant) {
+        match answerable {
+            Answerable::Yes => self.answers.seen_approved = true,
+            Answerable::NeverApproved => {
+                let mut watch = Self::new(self.answers.clone().by_the_defaults());
+                watch.text = std::mem::take(&mut self.text);
+                watch.started = self.started;
+                watch.seen = self.seen;
+                watch.look(now);
+                *self = watch;
+            }
+            Answerable::TakenBack | Answerable::Unreadable(_) => self.stop(),
         }
     }
 
@@ -774,12 +895,83 @@ impl SecretQuestion {
     }
 }
 
-/// Resolves at `deadline` (a question's [`LoginWatch::deadline`]); never
-/// without one.
-pub(super) async fn until(deadline: Option<Instant>) {
-    match deadline {
-        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
-        None => std::future::pending().await,
+/// Whether the question a watch waits on may be answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Answerable {
+    Yes,
+    /// The approval of the definition its patterns come from was taken back
+    /// (#211).
+    TakenBack,
+    /// That definition is not approved, and was not seen approved before:
+    /// the approvals could not be read as the session was worked out. The
+    /// watch goes on by the default patterns.
+    NeverApproved,
+    /// Whether it was cannot be told: the approvals cannot be read, for
+    /// this reason.
+    Unreadable(String),
+}
+
+impl Answerable {
+    /// What the session says about it, for the user who now answers the
+    /// question: only when nothing else would tell them.
+    pub(super) fn why_not(&self) -> Option<String> {
+        match self {
+            Self::Yes | Self::TakenBack | Self::NeverApproved => None,
+            Self::Unreadable(reason) => Some(format!(
+                "login not answered from the profile: the approvals kept on this computer \
+                 cannot be read ({reason})"
+            )),
+        }
+    }
+}
+
+/// Resolves once the question `watch` waits on may be answered (its
+/// [`LoginWatch::deadline`]; never without one), with whether the watch may
+/// still answer: not once the approval of the definition its patterns come
+/// from was taken back (#211). A silent device can ask long after the
+/// connection started, so the approval is looked up here, right before the
+/// answer; off the session's own turn, which goes on should the file be
+/// slow to read. Approvals that cannot be read are not taken back: they are
+/// looked at again for [`UNREADABLE_WAIT`], as long as the watch still
+/// answers at all. Dropped and called again, it looks again, to the same
+/// end: that is counted from the question.
+pub(super) async fn answerable(watch: Option<&LoginWatch>) -> Answerable {
+    let Some((watch, deadline)) = watch.and_then(|watch| Some((watch, watch.deadline()?))) else {
+        return std::future::pending().await;
+    };
+    // Taken first: the watch is not held while waiting.
+    let approval = watch.answers.approval.clone();
+    let seen_approved = watch.answers.seen_approved;
+    let mut last = deadline + UNREADABLE_WAIT;
+    if let Some(started) = watch.started {
+        last = last.min(started + MAX_TIME);
+    }
+    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+    let Some(approval) = approval else {
+        return Answerable::Yes;
+    };
+    match look_up_until(approval, last).await {
+        Ok(true) => Answerable::Yes,
+        Ok(false) if seen_approved => Answerable::TakenBack,
+        Ok(false) => Answerable::NeverApproved,
+        Err(reason) => Answerable::Unreadable(reason),
+    }
+}
+
+/// Whether `approval` is given, off the session's own turn; approvals that
+/// cannot be read are looked at again until `last`, then why they cannot.
+async fn look_up_until(approval: PlatformApproval, last: Instant) -> Result<bool, String> {
+    loop {
+        let approval = approval.clone();
+        let looked = tokio::task::spawn_blocking(move || approval.look_up()).await;
+        let error = match looked.map_err(std::io::Error::other).flatten() {
+            Ok(given) => return Ok(given),
+            Err(error) => error,
+        };
+        if Instant::now() + UNREADABLE_PAUSE > last {
+            return Err(error.to_string());
+        }
+        tokio::time::sleep(UNREADABLE_PAUSE).await;
     }
 }
 
