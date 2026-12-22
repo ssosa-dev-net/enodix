@@ -5857,9 +5857,8 @@ fn session_break(
         .map_err(|error| error.to_string())
 }
 
-/// Starts an XMODEM or YMODEM transfer on the serial session `id` (#47), or
-/// a ZMODEM one on a serial or SSH session (#135);
-/// its progress arrives as `session-transfer` events.
+/// Starts an XMODEM, YMODEM or ZMODEM transfer on the session `id` (#47,
+/// #135, #136: any session to a device); its progress arrives as `session-transfer` events.
 #[tauri::command]
 async fn session_transfer_start(
     manager: State<'_, SessionManager>,

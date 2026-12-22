@@ -16,7 +16,7 @@
     direction: "send" | "receive";
     /** The session's name, such as its host's. */
     target: string;
-    /** The protocols the session speaks (ZMODEM alone over SSH). */
+    /** The protocols the session speaks. */
     protocols: ModemProtocol[];
     /** The one chosen first (ZMODEM when the device offered it). */
     initial: ModemProtocol;

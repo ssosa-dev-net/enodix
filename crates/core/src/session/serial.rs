@@ -666,6 +666,11 @@ pub(super) async fn run(
                     } else {
                         offers.started();
                         let _ = reply.send(Ok(()));
+                        // It writes to the device: what that shows next
+                        // may answer it.
+                        if let Some(watch) = &mut login {
+                            watch.interrupted();
+                        }
                         starting = Some(new);
                     }
                 }
@@ -754,7 +759,7 @@ pub(super) async fn run(
         transfer = starting.take();
     }
     if let Some(running) = &mut transfer {
-        running.cancel();
+        running.cut_short(&reason);
         let _ = pump(&mut transfer, &mut held, &jobs, link);
     }
 

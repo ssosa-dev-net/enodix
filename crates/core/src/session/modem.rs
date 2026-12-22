@@ -1,5 +1,5 @@
-//! XMODEM and YMODEM file transfers on a serial session (#47), and
-//! ZMODEM on serial and SSH sessions (#135, `zmodem.rs`).
+//! XMODEM, YMODEM (#47) and ZMODEM (#135, `zmodem.rs`) file transfers on
+//! serial, SSH, telnet and raw TCP sessions (#136).
 //!
 //! The protocols are the ones consoles still speak to load an image or a
 //! config over the console port: XMODEM with its checksum, its CRC-16 and
@@ -7,8 +7,8 @@
 //! name and size and sends several files in one batch.
 //!
 //! [`Transfer`] is the protocol engine. It does no input or output of its
-//! own on the line: the serial transport (`serial.rs`) gives it what the
-//! device sent ([`Transfer::received`]) and the time when its deadline
+//! own on the line: the transport (`serial.rs`, `ssh.rs`,
+//! `telnet/files.rs`) gives it what the device sent ([`Transfer::received`]) and the time when its deadline
 //! passes ([`Transfer::tick`]), and writes out what it has to send
 //! ([`Transfer::take_output`]). While a transfer runs the session's output
 //! belongs to it: nothing reaches the terminal, and typed input waits
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::{QuestionId, SessionError};
+use super::{CloseReason, QuestionId, SessionError};
 
 mod zmodem;
 
@@ -72,7 +72,7 @@ const EOT_QUIET: Duration = Duration::from_millis(250);
 /// empty header that ends a batch, before taking the batch as done.
 const END_OF_BATCH_WAIT: Duration = Duration::from_secs(2);
 
-/// The file transfer protocols a serial session speaks.
+/// The file transfer protocols a session speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ModemProtocol {
@@ -352,11 +352,8 @@ pub struct TransferStatus {
 pub enum TransferError {
     #[error(transparent)]
     Session(#[from] SessionError),
-    /// XMODEM and YMODEM run on serial sessions only, ZMODEM on serial
-    /// and SSH sessions.
-    #[error(
-        "XMODEM and YMODEM transfer files on serial sessions only, ZMODEM on serial and SSH sessions"
-    )]
+    /// A local shell, or the system ssh tab, which runs as one.
+    #[error("only serial, SSH, telnet and raw TCP sessions transfer files")]
     Unsupported,
     /// The session runs a transfer already.
     #[error("a transfer is already running on this session")]
@@ -423,9 +420,18 @@ pub(super) fn cancel_sequence() -> Vec<u8> {
     bytes
 }
 
-/// A file transfer in progress on a serial session.
+/// What a failure says over SSH when not one block passed (#136): the
+/// shell's PTY may change bytes on the way, which no message of the device
+/// would tell.
+const OVER_SSH: &str = "no block got through: the terminal (PTY) the console server gives an SSH \
+     login may change bytes (CR into LF, control characters); use a port or a command of it that \
+     passes them unchanged";
+
+/// A file transfer in progress on a session.
 pub(super) struct Transfer {
     protocol: ModemProtocol,
+    /// XMODEM or YMODEM over SSH: see [`OVER_SSH`].
+    over_ssh: bool,
     timeouts: TransferTimeouts,
     side: Side,
     status: TransferStatus,
@@ -518,6 +524,7 @@ impl Transfer {
         };
         Ok(Self {
             protocol,
+            over_ssh: false,
             timeouts: request.timeouts,
             side,
             status: TransferStatus {
@@ -548,6 +555,19 @@ impl Transfer {
             unread: Vec::new(),
             unread_at: 0,
         })
+    }
+
+    /// The transfer goes over an SSH shell: a failure with no block passed
+    /// says what may be wrong there. Not ZMODEM's: `rz` and `sz` set their
+    /// PTY to pass bytes unchanged.
+    pub(super) fn over_ssh(mut self) -> Self {
+        self.over_ssh = self.protocol != ModemProtocol::Zmodem;
+        self
+    }
+
+    /// How long the device is given for one answer.
+    pub(super) fn reply_wait(&self) -> Duration {
+        self.timeouts.reply
     }
 
     /// Starts: a receiver asks for the first block, a sender waits to be
@@ -677,8 +697,22 @@ impl Transfer {
         if self.ended() {
             return;
         }
+        self.over_ssh = false;
         self.fail(reason);
         self.close_if_ended();
+    }
+
+    /// The session ended for `reason`: by the user, that is a cancel; else
+    /// the transfer failed with it.
+    pub(super) fn cut_short(&mut self, reason: &CloseReason) {
+        self.give_up(match reason {
+            CloseReason::ClosedLocally => return self.cancel(),
+            CloseReason::RemoteExited { .. } => {
+                "the device closed the connection before the transfer ended"
+            }
+            CloseReason::PortLost { .. } => "the serial port was lost before the transfer ended",
+            _ => "the connection was lost before the transfer ended",
+        });
     }
 
     /// What to send to the device now.
@@ -749,9 +783,11 @@ impl Transfer {
     /// Gives up, telling the device to stop.
     fn fail(&mut self, reason: impl Into<String>) {
         self.output.extend(cancel_sequence());
-        self.end(TransferState::Failed {
-            reason: reason.into(),
-        });
+        let mut reason = reason.into();
+        if self.over_ssh && self.status.blocks == 0 && self.status.state == TransferState::Running {
+            reason = format!("{reason}; {OVER_SSH}");
+        }
+        self.end(TransferState::Failed { reason });
     }
 
     /// A run of CAN bytes between blocks means the device cancelled.

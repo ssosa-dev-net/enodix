@@ -656,6 +656,64 @@ async fn typing_before_the_question_leaves_the_login_to_the_user() {
     nothing_sent(&manager, id, &device).await;
 }
 
+/// A file transfer writes to the device, so one started at a login question
+/// leaves that login to the user, during it and after (#136).
+#[tokio::test]
+async fn a_transfer_started_at_a_question_leaves_the_login_to_the_user() {
+    use enodix_core::session::{
+        ModemProtocol, ReceiveLimits, TransferAction, TransferRequest, TransferTimeouts,
+    };
+
+    let folder = TempDir::new().unwrap();
+    let to_nowhere = |name: &str| TransferRequest {
+        protocol: ModemProtocol::Xmodem,
+        action: TransferAction::Receive(folder.path().join(name)),
+        timeouts: TransferTimeouts::default(),
+        resume: false,
+        limits: ReceiveLimits::default(),
+    };
+    // Started at once, cancelled once an answer would have gone.
+    let transfer = |manager: SessionManager, id, mut events: SessionEvents, name| {
+        let request = to_nowhere(name);
+        async move {
+            manager.start_transfer(id, request).await.unwrap();
+            let mut cancel_in = Some(unanswered());
+            loop {
+                let wait = cancel_in.unwrap_or(unanswered());
+                match tokio::time::timeout(wait, events.next()).await {
+                    Ok(Some(SessionEvent::LoginAnswered(login))) => panic!("answered {login:?}"),
+                    Ok(Some(SessionEvent::Output(bytes))) => events.acknowledge(bytes.len()),
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("the session ended"),
+                    Err(_) if cancel_in.take().is_some() => manager.cancel_transfer(id).unwrap(),
+                    Err(_) => return events,
+                }
+            }
+        }
+    };
+
+    let ports = VirtualSerialPorts::new();
+    let device = ports.add("COM3", "USB Serial Port");
+    let lab = Lab::new(&[("sw1.yaml", serial_host("COM3", ANSWER))]);
+    let manager = serial_manager(&ports);
+    let (id, mut events) = console(&lab, &manager, &device).await;
+    device.send(b"\r\nUsername: ").unwrap();
+    shown_until(&mut events, b"Username: ").await;
+    let _events = transfer(manager.clone(), id, events, "serial").await;
+    manager.write(id, b"!".to_vec()).unwrap();
+    let received = device.received_ending_with(b"!").await;
+    assert!(!contains(&received, USERNAME), "{received:?}");
+
+    let server = TestTelnetServer::start().await;
+    let lab = Lab::new(&[("r1.yaml", telnet_host(server.port(), ANSWER))]);
+    let manager = support::manager();
+    let (id, mut events) = lab.open(&manager, "r1.yaml", HostWay::Telnet);
+    connected(&mut events).await;
+    shown_until(&mut events, USERNAME_PROMPT).await;
+    let _events = transfer(manager.clone(), id, events, "telnet").await;
+    assert!(server.logins().is_empty());
+}
+
 /// Opens `sw1.yaml` on its console and wakes it with Enter.
 async fn console(
     lab: &Lab,

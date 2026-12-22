@@ -25,6 +25,8 @@
 //! | `raw <hex>...` | sends each argument's bytes (hex) as a data message of its own, then the prompt |
 //! | `slowly <ms> <text>` | sends `<text>` a byte at a time, `<ms>` apart, then the prompt |
 //! | `burst <n>`  | prints `line 1` to `line <n>` and ends the shell (exit status 0) in the same breath |
+//! | `sx`, `rx`, `sb`, `rb`, `sz`, `rz` ... | a file transfer program ([`transfer_programs`]), then the prompt |
+//! | `cooked <program>` | the same behind a PTY that changes CR and LF     |
 //!
 //! [`TestSshServer::quirks`] makes a server misbehave on purpose (#118):
 //! close or go silent at a stage of the login ([`ServerQuirks::misbehave_at`]),
@@ -126,6 +128,7 @@ pub mod tcp;
 pub mod telnet;
 pub mod tftp;
 pub mod tls;
+pub mod transfer_programs;
 pub mod workspaces;
 pub mod zmodem;
 
@@ -498,8 +501,8 @@ pub struct ServerQuirks {
     /// russh's own choice), and the sizes the last client asked for.
     group: Mutex<Option<DhGroup>>,
     asked_group_sizes: Mutex<Option<GroupSizes>>,
-    /// What the shell's `sz` and `rz` devices saw, in order (#135).
-    zmodem_seen: Mutex<Vec<zmodem::ZSeen>>,
+    /// What the shell's file transfer programs saw (#135, #136).
+    transfers: Arc<transfer_programs::Record>,
 }
 
 /// The group sizes a client asks for in a Diffie-Hellman group exchange,
@@ -514,7 +517,13 @@ pub struct GroupSizes {
 impl ServerQuirks {
     /// What each `sz` or `rz` run in a shell saw, once it ended (#135).
     pub fn zmodem_seen(&self) -> Vec<zmodem::ZSeen> {
-        self.zmodem_seen.lock().unwrap().clone()
+        self.transfers.zmodem()
+    }
+
+    /// What each XMODEM or YMODEM program run in a shell saw, once it
+    /// ended (#136).
+    pub fn modem_seen(&self) -> Vec<modem::Seen> {
+        self.transfers.modem()
     }
 
     /// From now on, a device-mode shell wipes its [`MORE`] as IOS does:
@@ -1796,9 +1805,9 @@ struct ShellState {
     /// In device mode: the whole prompt, as written (`prompt-as <text>`: a
     /// shell's or another device's prompt).
     prompt_as: Option<String>,
-    /// While `sz` or `rz` runs (#135): where typed input goes (the device
-    /// speaking ZMODEM), and whether it has ended.
-    zmodem: Option<(std::net::TcpStream, Arc<AtomicBool>)>,
+    /// While a file transfer program runs (#135, #136): where typed input
+    /// goes, and whether through a cooked PTY.
+    transfer: Option<(transfer_programs::Relayed, bool)>,
 }
 
 impl Default for ShellState {
@@ -1816,7 +1825,7 @@ impl Default for ShellState {
             after_cr: false,
             prompt_name: None,
             prompt_as: None,
-            zmodem: None,
+            transfer: None,
         }
     }
 }
@@ -2090,60 +2099,56 @@ impl ScriptedShell {
                 });
             }
             Some("drop") => return Err(russh::Error::Disconnect),
-            // ZMODEM (#135): `sz [<name> [<bytes>]]` sends a file of that
-            // many bytes, `rz` receives, `rzflood <pairs>` is a hostile
-            // `rz` (`ZRole::Flood`), each a device of `support::zmodem`
-            // the channel is relayed to until it ends.
-            Some(program @ ("sz" | "rz" | "rzflood")) => {
-                let role = if program == "sz" {
-                    let name = words.next().unwrap_or("notes.txt").to_string();
-                    let length: usize = words.next().and_then(|n| n.parse().ok()).unwrap_or(3000);
-                    let data = (0..length).map(|index| (index * 13 % 256) as u8).collect();
-                    zmodem::ZRole::Send(vec![(name, data)])
-                } else if program == "rzflood" {
-                    zmodem::ZRole::Flood(words.next().and_then(|n| n.parse().ok()).unwrap_or(1000))
-                } else {
-                    zmodem::ZRole::Receive
-                };
+            // File transfers (#135, #136): the programs of
+            // `support::transfer_programs`, each a device the channel is
+            // relayed to until it ends. `cooked <program>`: behind a PTY
+            // left as a login shell has it, which takes CR for LF and
+            // writes LF as CR LF.
+            Some(name)
+                if transfer_programs::Program::parse(line.trim_start_matches("cooked "))
+                    .is_some() =>
+            {
+                let cooked = name == "cooked";
+                let program = transfer_programs::Program::parse(line.trim_start_matches("cooked "))
+                    .expect("checked above");
+                let cuts = program.cuts;
                 let prompt = self.prompt(channel);
-                let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-                let device_end = std::net::TcpStream::connect(listener.local_addr()?)?;
-                let (shell_end, _) = listener.accept()?;
-                let done = Arc::new(AtomicBool::new(false));
+                let relayed = program.run(self.quirks.transfers.clone())?;
+                let (mut from_device, done) = relayed.reader()?;
                 let state = self.channels.entry(channel).or_default();
-                state.zmodem = Some((shell_end.try_clone()?, done.clone()));
-                let quirks = self.quirks.clone();
-                // The device's end stays open until what it saw is recorded:
-                // the prompt (below) follows its closing, and a test reads
-                // `zmodem_seen` as soon as it has the prompt (#382).
-                let held_open = device_end.try_clone()?;
-                std::thread::spawn(move || {
-                    let device =
-                        zmodem::ZmodemDevice::spawn(device_end, role, zmodem::ZFaults::default());
-                    if let Ok(seen) = device.join() {
-                        quirks.zmodem_seen.lock().unwrap().push(seen);
-                    }
-                    drop(held_open);
-                });
+                state.transfer = Some((relayed, cooked));
                 // What the device says goes to the channel; once it is done,
-                // the prompt.
-                shell_end.set_nonblocking(true)?;
-                let mut from_device = TcpStream::from_std(shell_end)?;
+                // the prompt (or the connection goes).
                 let handle = session.handle();
                 tokio::spawn(async move {
                     use tokio::io::AsyncReadExt;
                     let mut buffer = vec![0u8; 8192];
                     while let Ok(count) = from_device.read(&mut buffer).await {
-                        if count == 0
-                            || handle
-                                .data(channel, buffer[..count].to_vec())
-                                .await
-                                .is_err()
-                        {
+                        let mut said = buffer[..count].to_vec();
+                        if cooked {
+                            said = said
+                                .iter()
+                                .flat_map(|&byte| match byte {
+                                    b'\n' => vec![b'\r', b'\n'],
+                                    byte => vec![byte],
+                                })
+                                .collect();
+                        }
+                        if count == 0 || handle.data(channel, said).await.is_err() {
                             break;
                         }
                     }
                     done.store(true, Ordering::SeqCst);
+                    if cuts {
+                        let _ = handle
+                            .disconnect(
+                                russh::Disconnect::ByApplication,
+                                String::new(),
+                                String::new(),
+                            )
+                            .await;
+                        return;
+                    }
                     let _ = handle
                         .data(channel, [&[13u8, 10][..], &prompt].concat())
                         .await;
@@ -3164,12 +3169,15 @@ impl Handler for ScriptedShell {
             tokio::time::sleep(delay).await;
         }
         if let Some(state) = self.channels.get_mut(&channel) {
-            if let Some((device, done)) = &state.zmodem {
-                if done.load(Ordering::SeqCst) {
-                    state.zmodem = None;
+            if let Some((program, cooked)) = &state.transfer {
+                if program.ended() {
+                    state.transfer = None;
                 } else {
-                    use std::io::Write;
-                    let _ = (&*device).write_all(data);
+                    let typed = |byte: &u8| match byte {
+                        b'\r' if *cooked => b'\n',
+                        byte => *byte,
+                    };
+                    program.write(&data.iter().map(typed).collect::<Vec<u8>>());
                     return Ok(());
                 }
             }

@@ -128,6 +128,7 @@
     followZmodemOffers,
     protocolName,
     protocolsFor,
+    usualProtocol,
     refuseZmodem,
     startTransfer,
     transferEnded,
@@ -668,7 +669,7 @@
   /** The XMODEM or YMODEM form asked for from the menu (#47), if open. */
   let transferAsk = $state<"send" | "receive" | null>(null);
   /** The protocol the form starts with: ZMODEM when the device offered it
-   * (#135) or the session speaks nothing else. */
+   * (#135), else the usual one of the session's kind. */
   let transferProtocol = $state<ModemProtocol>("xmodem1k");
   /** A device's `sz` (receive) or `rz` (send) that announced itself and
    * waits for the user's answer (#135). */
@@ -679,11 +680,7 @@
     direction: "send" | "receive",
     protocol?: ModemProtocol,
   ) {
-    transferProtocol =
-      protocol ??
-      (transferProtocols.includes("xmodem1k")
-        ? "xmodem1k"
-        : (transferProtocols[0] ?? "zmodem"));
+    transferProtocol = protocol ?? usualProtocol(session?.transport ?? "");
     transferAsk = direction;
   }
 
@@ -701,7 +698,7 @@
     if (id !== undefined) void refuseZmodem(id).catch(() => {});
     xterm?.focus();
   }
-  /** The serial transfer running on the session, or the last one, until
+  /** The transfer running on the session, or the last one, until
    * dismissed. */
   let transfer = $state<TransferStatus | null>(null);
   const transferRunning = $derived(
@@ -1625,8 +1622,7 @@
         },
       });
     }
-    // XMODEM and YMODEM on the console port (#47), ZMODEM there and over
-    // SSH (#135).
+    // On a console port (#47, #135), or through a console server (#136).
     if (transferProtocols.length > 0 && status.state === "connected") {
       if (transferRunning) {
         list.push({
@@ -1646,7 +1642,7 @@
             title:
               session?.transport === "serial"
                 ? "With XMODEM, YMODEM or ZMODEM, over the console line"
-                : "With ZMODEM: the device's rz or sz",
+                : "With XMODEM, YMODEM or ZMODEM, over this session",
             attributes: { [`data-${direction}-file`]: "" },
             run: () => {
               askTransfer(direction);

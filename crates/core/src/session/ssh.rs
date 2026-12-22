@@ -856,7 +856,7 @@ async fn pump(
     // An anti-idle string waiting for its turn: it goes after what the user
     // wrote, and whether it may go is asked right before (#111).
     let mut idle_text: Option<Vec<u8>> = None;
-    // A ZMODEM transfer (#135): while it runs, the shell's output is its,
+    // A file transfer (#135, #136): while it runs, the shell's output is its,
     // and what the user types waits in `held`.
     let mut transfer: Option<Box<modem::Transfer>> = None;
     // A transfer asked for while input was still going out: it starts once
@@ -1067,7 +1067,7 @@ async fn pump(
                         if parked_bytes > PARKED_MOST {
                             running.give_up(
                                 "the device sent far more than it took in: \
-                                 it may not be a ZMODEM program",
+                                 it may not be running a file transfer",
                             );
                         }
                     }
@@ -1123,7 +1123,13 @@ async fn pump(
         transfer = starting.take();
     }
     if let Some(running) = &mut transfer {
-        running.cancel();
+        running.cut_short(&match &ended {
+            Ended::Here => CloseReason::ClosedLocally,
+            Ended::Exited(exit_status) => CloseReason::RemoteExited {
+                exit_status: *exit_status,
+            },
+            Ended::There(reason) => reason.clone(),
+        });
         let _ = transfer_step(&mut transfer, &mut held, &mut unsent, link);
     }
     ended

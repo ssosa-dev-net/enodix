@@ -1,5 +1,6 @@
-// XMODEM and YMODEM transfers on a serial session (#47), ZMODEM on a serial
-// or SSH session (#135). The core runs the protocol over the session's line
+// XMODEM, YMODEM and ZMODEM transfers on a session to a device: a serial
+// line (#47, #135), or a console server's port over telnet, raw TCP or SSH
+// (#136). The core runs the protocol over the session's line
 // (`enodix_core::session::modem`); this starts and cancels one, and follows
 // its progress, which the shell tells every window as `session-transfer`
 // events (each window keeps those of the sessions it shows). A device's
@@ -46,13 +47,18 @@ export const MODEM_PROTOCOLS: {
   },
 ];
 
-/** The protocols a session of this transport speaks: all of them on a
- * console line, ZMODEM alone over SSH. */
+/** The protocols a session of this transport speaks: all of them to a
+ * device, none in a local shell. */
 export function protocolsFor(transport: string): ModemProtocol[] {
-  if (transport === "serial") return MODEM_PROTOCOLS.map((p) => p.id);
-  if (transport === "ssh") return ["zmodem"];
-  return [];
+  return ["serial", "telnet", "raw", "ssh"].includes(transport)
+    ? MODEM_PROTOCOLS.map((p) => p.id)
+    : [];
 }
+
+/** The protocol the form starts with: over SSH the other end is mostly a
+ * shell with `rz` and `sz`, on a console line mostly a boot loader. */
+export const usualProtocol = (transport: string): ModemProtocol =>
+  transport === "ssh" ? "zmodem" : "xmodem1k";
 
 /** Whether the protocol sends several files, each with its name. */
 export const sendsNames = (protocol: ModemProtocol) =>
@@ -122,7 +128,7 @@ export type TransferQuestion =
 export const transferEnded = (status: TransferStatus) =>
   status.state.kind !== "waiting" && status.state.kind !== "running";
 
-/** Starts a transfer on the serial session `id`; rejects with the reason
+/** Starts a transfer on the session `id`; rejects with the reason
  * it could not start (a file that cannot be read, say). */
 export function startTransfer(
   id: number,

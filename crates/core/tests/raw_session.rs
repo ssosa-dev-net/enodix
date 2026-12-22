@@ -17,7 +17,9 @@ use enodix_core::session::{
     TransferRequest, TransferTimeouts, Transport,
 };
 use enodix_core::workspace::{EnterSends, HostId, LocalEcho, Workspace};
+use support::modem::{Ended, Faults, ModemDevice, Role, SUB};
 use support::raw::{RawDevice, DO, ECHO, IAC, WILL};
+use support::transfer_programs::awkward;
 use support::{next_state, output_ending_with, WAIT};
 use tempfile::TempDir;
 
@@ -88,27 +90,77 @@ async fn a_raw_session_carries_the_bytes_as_they_are_without_negotiating() {
     while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
 }
 
-/// No file transfer over raw TCP (#135): its session is the telnet one,
-/// which holds none.
+/// A raw TCP port of a console server passes every byte (#136): nothing is
+/// agreed and nothing doubled, so the modem peer reads the socket itself.
 #[tokio::test]
-async fn a_raw_session_takes_no_file_transfer() {
-    let (device, manager, id, _events) = raw_session(b"$ ", LineOptions::default()).await;
+async fn a_raw_session_carries_a_file_transfer_as_it_is() {
+    let data = awkward(5000);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut target = RawDevice::sending(Vec::new()).await.telnet_target();
+    target.port = listener.local_addr().unwrap().port();
+    let back = Role::SendXmodem {
+        data: data.clone(),
+        large: true,
+    };
+    let peer = tokio::task::spawn_blocking(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let again = socket.try_clone().unwrap();
+        let took = ModemDevice::play(socket, Role::ReceiveXmodem, Faults::default());
+        ModemDevice::play(again, back, Faults::default());
+        took
+    });
+
+    let manager = support::manager();
+    let (id, mut events) = open(&manager, SessionTarget::Raw(target)).await;
     let folder = tempfile::tempdir().unwrap();
-    let refused = manager
-        .start_transfer(
-            id,
-            TransferRequest {
-                protocol: ModemProtocol::Zmodem,
-                action: TransferAction::Receive(folder.path().into()),
-                timeouts: TransferTimeouts::default(),
-                resume: false,
-                limits: enodix_core::session::ReceiveLimits::default(),
-            },
-        )
-        .await;
-    assert_eq!(refused, Err(TransferError::Unsupported));
-    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
-    assert_eq!(device.received(), Vec::<u8>::new());
+    let (from, to) = (folder.path().join("a.bin"), folder.path().join("b.bin"));
+    fs::write(&from, &data).unwrap();
+    for action in [
+        TransferAction::Send(vec![from]),
+        TransferAction::Receive(to.clone()),
+    ] {
+        let request = TransferRequest {
+            protocol: ModemProtocol::Xmodem1k,
+            action,
+            timeouts: TransferTimeouts::default(),
+            resume: false,
+            limits: enodix_core::session::ReceiveLimits::default(),
+        };
+        manager.start_transfer(id, request.clone()).await.unwrap();
+        if let TransferAction::Send(_) = request.action {
+            let second = manager.start_transfer(id, request).await;
+            assert_eq!(second, Err(TransferError::Running));
+        }
+        let ended = tokio::time::timeout(WAIT * 2, async {
+            loop {
+                match events.next().await {
+                    Some(enodix_core::session::SessionEvent::Transfer(status))
+                        if status.state != enodix_core::session::TransferState::Waiting
+                            && status.state != enodix_core::session::TransferState::Running =>
+                    {
+                        return status.state;
+                    }
+                    Some(enodix_core::session::SessionEvent::Output(bytes)) => {
+                        events.acknowledge(bytes.len());
+                    }
+                    Some(_) => {}
+                    None => panic!("the session ended"),
+                }
+            }
+        });
+        assert_eq!(
+            ended.await.unwrap(),
+            enodix_core::session::TransferState::Done
+        );
+    }
+    assert!(fs::read(&to).unwrap() == data, "the file changed");
+    let took = tokio::time::timeout(WAIT, peer).await.unwrap().unwrap();
+    let mut padded = data;
+    padded.resize(5120, SUB);
+    match took.ended {
+        Ended::Done(files) => assert!(files[0].1 == padded, "the device's file changed"),
+        other => panic!("the device's receive ended {other:?}"),
+    }
 }
 
 #[tokio::test]

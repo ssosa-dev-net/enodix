@@ -16,7 +16,8 @@
 //!   password masks it;
 //! - suppress go-ahead (RFC 858), both ways.
 //!
-//! Everything else is refused. Data `0xFF` bytes are doubled both ways,
+//! BINARY (RFC 856) is agreed only while a file transfer runs
+//! ([`files`], #136). Everything else is refused. Data `0xFF` bytes are doubled both ways,
 //! and Enter (CR) goes out as the telnet end of line, CR LF.
 //!
 //! Telnet has no login of its own: the device asks for a username and
@@ -61,6 +62,12 @@ use super::{
     OpenError, SessionEvent, SessionState, TelnetTarget, TerminalSize, TerminalType,
 };
 use crate::known_hosts::{CertificateFingerprint, KnownHosts};
+
+mod binary;
+mod files;
+
+use binary::{Binary, Carries, BINARY};
+use files::Files;
 
 /// The device's side of the connection: a TCP socket, or a channel the
 /// last jump host forwards.
@@ -147,21 +154,23 @@ pub(super) async fn run(
 
     // Input is written by its own task, so reading goes on while the
     // device is slow to take input, and the other way round.
-    let (to_device, queued) = mpsc::unbounded_channel();
+    let (queue, queued) = mpsc::unbounded_channel();
     let replies = Arc::new(PendingReplies::default());
+    let to_device = ToDevice {
+        queue,
+        pending: replies.clone(),
+    };
     let mut writing = tokio::spawn(write_out(writer, queued, replies.clone()));
     let send = |bytes: Vec<u8>| {
-        let _ = to_device.send(Out {
-            bytes,
-            reply: 0,
-            held: super::input::Held::default(),
-        });
+        let _ = to_device.send(Out::own(bytes));
     };
 
     let mut telnet = Telnet::new(link.size, target.terminal_type, target.line, raw);
     send(telnet.opening());
     link.state(SessionState::Connected);
 
+    // A file transfer (#136), and what waits for its end.
+    let mut files = Files::default();
     let flow = link.flow();
     let mut buffer = vec![0; READ_SIZE];
     // A connect timeout of silence from the device, while reading.
@@ -182,14 +191,30 @@ pub(super) async fn run(
         if login.as_ref().is_some_and(|watch| !watch.watching()) || link.login_locked() {
             login = None;
         }
-        let login_due = login.as_ref().and_then(login_answer::LoginWatch::deadline);
+        // What came after a transfer is the terminal's.
+        let after = files.step(&mut telnet, &to_device, link);
+        if !after.is_empty() {
+            if let Some(secret) = &mut secret {
+                secret.output(&after);
+            }
+            if !link.output(after) {
+                break CloseReason::ClosedLocally;
+            }
+        }
+        let files_due = files.due();
+        // Never an answer into a transfer.
+        let login_due = login
+            .as_ref()
+            .filter(|_| !files.busy())
+            .and_then(login_answer::LoginWatch::deadline);
         tokio::select! {
             // The writer stops early only when writing failed.
             _ = &mut writing => break CloseReason::ConnectionLost,
             () = &mut silence => {
                 silence.as_mut().reset(tokio::time::Instant::now() + interval);
                 // While reading waits, an answer could not be read.
-                let reading = flow.has_room() && replies.has_room();
+                let reading =
+                    flow.has_room() && replies.has_room() && files.may_read(&to_device);
                 match probes.quiet(reading, telnet.speaks_telnet) {
                     Probe::Ask => send(vec![IAC, DO, TIMING_MARK]),
                     Probe::Lost => break CloseReason::ConnectionLost,
@@ -201,6 +226,8 @@ pub(super) async fn run(
                 match &plan.send {
                     None if raw => {}
                     None => send(vec![IAC, NOP]),
+                    // Nor into a transfer.
+                    Some(_) if files.busy() => {}
                     // Typed into the device (never echoed on the terminal):
                     // never into a group member.
                     Some(text) => {
@@ -255,7 +282,14 @@ pub(super) async fn run(
                     link.report(SessionEvent::LoginAnswered(answered));
                 }
             }
-            command = link.command() => match command {
+            // What was typed during a transfer goes before anything else.
+            command = async {
+                match files.released() {
+                    Some(held) => held,
+                    None => link.command().await,
+                }
+            } => match command {
+                held @ (Command::Write(_) | Command::Break) if files.busy() => files.hold(held),
                 Command::Write(input) => {
                     // The user is at work: the wait for anti-idle starts again.
                     AntiIdleTimer::reset(&mut idle);
@@ -287,11 +321,18 @@ pub(super) async fn run(
                 | Command::HostKey(_)
                 | Command::AgentForwarding(_)
                 | Command::RemoteForward(_)
-                | Command::OpenChannel { .. }
-                | Command::Transfer { .. }
+                | Command::OpenChannel { .. } => {}
+                about_files @ (Command::Transfer { .. }
                 | Command::CancelTransfer
                 | Command::AnswerTransfer { .. }
-                | Command::RefuseZmodem => {}
+                | Command::RefuseZmodem) => {
+                    // A transfer writes to the device: what it shows next
+                    // may answer that.
+                    if let (Command::Transfer { .. }, Some(watch)) = (&about_files, &mut login) {
+                        watch.interrupted();
+                    }
+                    files.command(about_files, &mut telnet, &to_device, link);
+                }
                 Command::Close => break CloseReason::ClosedLocally,
             },
             // Output is read only while the consumer is less than a window
@@ -301,7 +342,7 @@ pub(super) async fn run(
                 flow.room_to_read().await;
                 replies.room().await;
                 reader.read(&mut buffer).await
-            } => match read {
+            }, if files.may_read(&to_device) => match read {
                 Ok(0) => break stream_ended(jumps.as_ref()).await,
                 Ok(count) => {
                     let Received { data, replies: answers, marks } = telnet.receive(&buffer[..count]);
@@ -315,6 +356,7 @@ pub(super) async fn run(
                             held: super::input::Held::default(),
                         });
                     }
+                    let data = files.received(data);
                     if let Some(watch) = &mut login {
                         if !data.is_empty() {
                             watch.output(&data, std::time::Instant::now());
@@ -323,14 +365,22 @@ pub(super) async fn run(
                     if let Some(secret) = &mut secret {
                         secret.output(&data);
                     }
-                    if !data.is_empty() && !link.output(data) {
-                        break CloseReason::ClosedLocally;
+                    if !data.is_empty() {
+                        let offer = files.offer(&data);
+                        if !link.output(data) {
+                            break CloseReason::ClosedLocally;
+                        }
+                        files.tell(offer, link);
                     }
                 }
                 Err(_) => break CloseReason::ConnectionLost,
             },
+            () = until(files_due), if files_due.is_some() => files.tick(link),
+            // The writer finished something: the transfer may go on.
+            () = to_device.written(), if files.busy() => {}
         }
     };
+    files.end(&reason, &mut telnet, &to_device, link);
 
     // Closing from this side lets queued input go out first, then ends the
     // connection; otherwise it is gone already.
@@ -563,6 +613,14 @@ impl Probes {
     }
 }
 
+/// Resolves at `at`; never without one.
+async fn until(at: Option<std::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Something to send the device: input, or answers to its requests
 /// (`reply` bytes of it, counted in [`PendingReplies`]).
 struct Out {
@@ -573,12 +631,49 @@ struct Out {
     held: super::input::Held,
 }
 
+impl Out {
+    /// The session's own: a telnet command, a transfer's bytes.
+    fn own(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            reply: 0,
+            held: super::input::Held::default(),
+        }
+    }
+}
+
+/// The queue of the task that writes to the device, and what it holds.
+struct ToDevice {
+    queue: mpsc::UnboundedSender<Out>,
+    pending: Arc<PendingReplies>,
+}
+
+impl ToDevice {
+    fn send(&self, out: Out) -> Result<(), mpsc::error::SendError<Out>> {
+        self.pending.queued.fetch_add(1, Ordering::AcqRel);
+        self.queue.send(out)
+    }
+
+    /// Whether all that was queued is written.
+    fn idle(&self) -> bool {
+        self.pending.queued.load(Ordering::Acquire) == 0
+    }
+
+    /// Resolves once something was written since it last did.
+    async fn written(&self) {
+        self.pending.written.notified().await;
+    }
+}
+
 /// The answers to the device's requests not yet sent; the session reads
-/// only while there are fewer than [`MAX_PENDING_REPLIES`].
+/// only while there are fewer than [`MAX_PENDING_REPLIES`]. Also how many
+/// pieces of any kind the writer has still to write ([`ToDevice::idle`]).
 #[derive(Default)]
 struct PendingReplies {
     bytes: AtomicUsize,
     sent: Notify,
+    queued: AtomicUsize,
+    written: Notify,
 }
 
 impl PendingReplies {
@@ -623,6 +718,8 @@ async fn write_out(
         if reply > 0 {
             replies.sent(reply);
         }
+        replies.queued.fetch_sub(1, Ordering::AcqRel);
+        replies.written.notify_one();
     }
     writer.shutdown().await
 }
@@ -686,6 +783,8 @@ struct Telnet {
     /// telnet, so a probe is a telnet command to it, not bytes for a
     /// console.
     speaks_telnet: bool,
+    /// BINARY, for a file transfer (#136).
+    binary: Binary,
     /// What Enter sends and whether input is echoed (#133).
     line: LineOptions,
     /// A raw TCP connection (#133): no telnet at all.
@@ -708,6 +807,7 @@ impl Telnet {
             after_carriage_return: false,
             refused: [[0; 256]; 2],
             speaks_telnet: false,
+            binary: Binary::default(),
             line,
             raw,
         }
@@ -814,7 +914,8 @@ impl Telnet {
     fn data(&mut self, byte: u8, received: &mut Received) {
         match byte {
             IAC => self.parse = Parse::Command,
-            b'\r' => {
+            // In binary data a NUL after it is a byte of its own.
+            b'\r' if !self.binary.receives() => {
                 received.data.push(byte);
                 self.parse = Parse::CarriageReturn;
             }
@@ -827,6 +928,9 @@ impl Telnet {
     /// own requests is not answered again, so negotiations cannot loop
     /// (RFC 854; RFC 1143's rule, without its queue).
     fn negotiate(&mut self, verb: u8, option: u8, replies: &mut Vec<u8>) {
+        if option == BINARY && self.binary.negotiate(verb, replies) {
+            return;
+        }
         let (state, agree, refuse) = match verb {
             // The device offers to do something, or says it will not.
             WILL | WONT => (
@@ -907,6 +1011,53 @@ impl Telnet {
         (self.window_size == Agreement::On).then(|| self.size_report())
     }
 
+    /// Whether the device takes telnet commands (a raw port needs none): not
+    /// a port that never sent one, which would take them for data.
+    fn takes_options(&self) -> bool {
+        self.raw || self.speaks_telnet
+    }
+
+    /// Asks for BINARY both ways, for a file transfer: what to send.
+    fn ask_binary(&mut self) -> Vec<u8> {
+        if self.raw {
+            return Vec::new();
+        }
+        self.binary.ask()
+    }
+
+    /// Ends BINARY both ways: what to send.
+    fn end_binary(&mut self) -> Vec<u8> {
+        if self.raw {
+            return Vec::new();
+        }
+        self.binary.end()
+    }
+
+    /// Whether a file's bytes pass unchanged both ways now.
+    fn carries_files(&self) -> Carries {
+        if self.raw {
+            return Carries::Unchanged;
+        }
+        self.binary.carries()
+    }
+
+    /// A file transfer's `bytes` as they go to the device: in binary only
+    /// `IAC` is doubled; outside it (the cancel of a transfer that could
+    /// not start) a CR is CR NUL too.
+    fn carry(&self, bytes: Vec<u8>) -> Vec<u8> {
+        if self.raw {
+            return bytes;
+        }
+        let mut escaped = escape(&bytes);
+        if !self.binary.sends() {
+            escaped = escaped
+                .into_iter()
+                .flat_map(|byte| std::iter::once(byte).chain((byte == b'\r').then_some(0)))
+                .collect();
+        }
+        escaped
+    }
+
     /// Typed input: the bytes to send the device, and what to echo to the
     /// terminal while the device does not echo itself. `hidden`: typed at a
     /// password question (#357), so only line ends are echoed.
@@ -928,8 +1079,8 @@ impl Telnet {
                 b'\r' => {
                     match self.line.enter_sends {
                         EnterSends::Crlf => encoded.extend_from_slice(b"\r\n"),
-                        // RFC 854: a bare CR is CR NUL; telnet here never
-                        // negotiates binary mode.
+                        // RFC 854: a bare CR is CR NUL; nothing typed goes
+                        // out in binary mode (only a transfer does).
                         EnterSends::Cr if self.raw => encoded.push(b'\r'),
                         EnterSends::Cr => encoded.extend_from_slice(b"\r\0"),
                     }

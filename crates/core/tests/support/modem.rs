@@ -60,6 +60,11 @@ pub struct Faults {
     /// is lost on the line: the device sends the EOT again, as a sender
     /// whose wait ran out, and needs that one acknowledged.
     pub lose_eot_ack: Option<usize>,
+    /// Receiving, answers a block that came in damaged (its number or its
+    /// check is wrong) with a NAK once the line is quiet, as a device does:
+    /// a line that changes bytes (#136). Otherwise that is the test's
+    /// failure.
+    pub refuse_damaged: bool,
 }
 
 /// A byte lost on the line: byte `index` of data block `block` (0 is its
@@ -143,39 +148,42 @@ impl ModemDevice {
         faults: Faults,
     ) -> tokio::task::JoinHandle<Seen> {
         let line = device.line().expect("the device has no line");
-        tokio::task::spawn_blocking(move || {
-            let mut device = ModemDevice {
-                line,
-                pending: VecDeque::new(),
-                faults,
-                blocks: 0,
-                block_sizes: Vec::new(),
-                damaged: false,
-                start_damaged: false,
-                drops: faults.drop_byte.map_or(0, |drop| drop.times),
-                crc: false,
-                headers: Vec::new(),
-            };
-            let ended = match role {
-                Role::ReceiveXmodem => device.receive(false),
-                Role::ReceiveYmodem => device.receive(true),
-                Role::SendXmodem { data, large } => device.send_xmodem(&data, large),
-                Role::SendYmodem { files } => device.send_ymodem(&files),
-            };
-            let after = if ended == Ended::Silent {
-                Vec::new()
-            } else {
-                device.drain(Duration::from_millis(500))
-            };
-            Seen {
-                ended,
-                blocks: device.blocks,
-                block_sizes: device.block_sizes,
-                crc: device.crc,
-                headers: device.headers,
-                after,
-            }
-        })
+        tokio::task::spawn_blocking(move || Self::play(line, role, faults))
+    }
+
+    /// Plays `role` on `line` until it ends: what it saw.
+    pub fn play(line: TcpStream, role: Role, faults: Faults) -> Seen {
+        let mut device = ModemDevice {
+            line,
+            pending: VecDeque::new(),
+            faults,
+            blocks: 0,
+            block_sizes: Vec::new(),
+            damaged: false,
+            start_damaged: false,
+            drops: faults.drop_byte.map_or(0, |drop| drop.times),
+            crc: false,
+            headers: Vec::new(),
+        };
+        let ended = match role {
+            Role::ReceiveXmodem => device.receive(false),
+            Role::ReceiveYmodem => device.receive(true),
+            Role::SendXmodem { data, large } => device.send_xmodem(&data, large),
+            Role::SendYmodem { files } => device.send_ymodem(&files),
+        };
+        let after = if ended == Ended::Silent {
+            Vec::new()
+        } else {
+            device.drain(Duration::from_millis(500))
+        };
+        Seen {
+            ended,
+            blocks: device.blocks,
+            block_sizes: device.block_sizes,
+            crc: device.crc,
+            headers: device.headers,
+            after,
+        }
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -347,6 +355,22 @@ impl ModemDevice {
                 // A start request still on its way, or noise.
                 _ => continue,
             };
+            if self.faults.refuse_damaged {
+                let check = if self.crc { 2 } else { 1 };
+                let rest: Vec<u8> = (0..2 + size + check)
+                    .map_while(|_| self.byte(Duration::from_millis(200)))
+                    .collect();
+                let whole = self.crc
+                    && rest.len() == 4 + size
+                    && rest[0] == !rest[1]
+                    && crc16(&rest[2..2 + size]).to_be_bytes() == rest[2 + size..];
+                if whole {
+                    return Some((rest[0], rest[2..2 + size].to_vec()));
+                }
+                self.drain(Duration::from_millis(100));
+                self.write(&[NAK]);
+                continue;
+            }
             let header = self.bytes(2);
             let data = self.bytes(size);
             assert_eq!(header[0], !header[1], "a block number and its complement");

@@ -3524,7 +3524,7 @@ async function main() {
       "record",
       "disconnect",
       "multi-send",
-      // ZMODEM to and from the device's rz and sz (#135).
+      // Files to and from the device (#135, #136).
       "send-file",
       "receive-file",
     ])
@@ -21101,6 +21101,27 @@ async function telnet({
   step(
     `double-clicking a telnet host logged in in the terminal (${size}), marked unencrypted`,
   );
+
+  // Behind a console server a telnet session transfers files as a serial
+  // one does (#136). Choosing the file opens a native dialog, which the
+  // smoke test cannot drive: the core's tests cover the transfers.
+  await sessionAction(evaluate, "send-file");
+  const protocolChoice = "[data-modem-form=send] [data-modem-protocol]";
+  await until("the file transfer form", () => exists(protocolChoice));
+  const transfers = await evaluate(`(() => {
+    const choice = document.querySelector(${JSON.stringify(protocolChoice)});
+    return [choice.value, ...[...choice.options].map((o) => o.value)].join(" ");
+  })()`);
+  if (transfers !== "xmodem1k xmodem1k xmodemCrc xmodem ymodem zmodem") {
+    fail(`a telnet session's transfer form offers "${transfers}"`);
+  }
+  await screenshot("telnet-transfer-form");
+  await mouseClick(evaluate, "[data-modem-form] [data-modem=cancel]");
+  await until(
+    "the file transfer form gone",
+    async () => !(await exists("[data-modem-form]")),
+  );
+  step("a telnet session's Send file… offers XMODEM, YMODEM and ZMODEM");
 
   // The session's header opens its host's details, bringing back the
   // Hosts view if another one is shown.

@@ -1237,28 +1237,3 @@ async fn a_receive_refused_while_another_runs_leaves_no_file_behind() {
         .collect();
     assert_eq!(names, [".first.bin.part"]);
 }
-
-#[tokio::test]
-async fn telnet_sessions_do_not_transfer_files() {
-    let server = support::telnet::TestTelnetServer::start().await;
-    let manager = support::manager();
-    let (id, mut events) = manager.open(SessionTarget::Telnet(server.target()), SIZE);
-    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
-    assert_eq!(next_state(&mut events).await, SessionState::Connected);
-    let folder = tempfile::tempdir().unwrap();
-    assert_eq!(
-        manager
-            .start_transfer(
-                id,
-                TransferRequest {
-                    protocol: ModemProtocol::Xmodem,
-                    action: TransferAction::Receive(folder.path().join("x")),
-                    timeouts: QUICK,
-                    resume: false,
-                    limits: enodix_core::session::ReceiveLimits::default(),
-                },
-            )
-            .await,
-        Err(TransferError::Unsupported)
-    );
-}
