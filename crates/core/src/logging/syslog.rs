@@ -11,7 +11,11 @@
 //! thread sends, and ends when there has been nothing to send for a while.
 //! Syslog has no answer that says a message arrived: what was handed to a
 //! connection that then breaks can be lost without anyone knowing, and a
-//! batch sent again after a failure can arrive twice.
+//! batch sent again after a failure can arrive twice. The first batch on a
+//! connection counts as sent only if the server has not turned it down
+//! within [`TURNED_DOWN_WITHIN`]: something in front of it can take every
+//! connection and close it, and with TLS 1.3 the server says only then that
+//! it wants a certificate of this computer.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -36,6 +40,15 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 
 /// The longest pause between two tries.
 const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+
+/// How long after the first batch on a connection it is watched whether the
+/// server closes or refuses it.
+const TURNED_DOWN_WITHIN: Duration = Duration::from_secs(1);
+
+/// How long a connection has to last until the next that breaks is told in
+/// the day's activity: a server that takes some and hangs up, again and
+/// again, is told once.
+const STEADY_AFTER: Duration = Duration::from_secs(60);
 
 /// How long a connection with nothing to send is kept.
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
@@ -269,7 +282,8 @@ impl Sender {
     }
 
     fn run(&self, app: &str, tell: impl Fn(&str, &str)) {
-        let mut connection: Option<(u64, Connection)> = None;
+        // Each with the server it is to, and since when.
+        let mut connection: Option<(u64, Instant, Connection)> = None;
         let mut pause = Duration::from_secs(1);
         let mut told = None;
         loop {
@@ -278,7 +292,9 @@ impl Sender {
                 let mut state = self.lock();
                 loop {
                     let idle = IDLE_LIMIT.saturating_sub(idle_since.elapsed());
-                    let Some(address) = state.address.clone().filter(|_| !idle.is_zero()) else {
+                    // A line that came just now is still sent.
+                    let ends = idle.is_zero() && state.queue.is_empty() && state.lost == 0;
+                    let Some(address) = state.address.clone().filter(|_| !ends) else {
                         state.running = false;
                         self.changed.notify_all();
                         return;
@@ -298,14 +314,15 @@ impl Sender {
                     state = self.pause(state, idle);
                 }
             };
-            if connection.as_ref().is_some_and(|(of, _)| *of != set) {
+            if connection.as_ref().is_some_and(|(of, ..)| *of != set) {
                 connection = None;
             }
             let sent = match &mut connection {
-                Some((_, open)) => open.send(&batch),
+                Some((_, _, open)) => open.send(&batch),
                 None => Connection::open(&address).and_then(|mut open| {
                     open.send(&batch)?;
-                    connection = Some((set, open));
+                    open.is_not_turned_down()?;
+                    connection = Some((set, Instant::now(), open));
                     Ok(())
                 }),
             };
@@ -324,7 +341,10 @@ impl Sender {
                         state.bytes -= message.len();
                     }
                     state.problem = None;
-                    told = None;
+                    let since = connection.as_ref().map(|(_, since, _)| since.elapsed());
+                    if since.is_some_and(|since| since >= STEADY_AFTER) {
+                        told = None;
+                    }
                     pause = Duration::from_secs(1);
                     self.changed.notify_all();
                 }
@@ -479,30 +499,58 @@ impl Connection {
     /// does not wait for the server a second time.
     fn send(&mut self, batch: &[Vec<u8>]) -> io::Result<()> {
         let sent = self.write(batch);
-        if sent.is_err() {
+        self.cut_if(&sent);
+        sent
+    }
+
+    /// Waits a moment for the server to close the connection, or refuse it.
+    fn is_not_turned_down(&mut self) -> io::Result<()> {
+        let until = Instant::now() + TURNED_DOWN_WITHIN;
+        let still = match self {
+            Self::Udp(socket) => stays_open(&mut Datagrams(socket), until, |socket, limit| {
+                socket.0.set_read_timeout(limit)
+            }),
+            Self::Tcp(stream) => stays_open(stream, until, |stream, limit| {
+                stream.set_read_timeout(limit)
+            }),
+            Self::Tls(stream) => stays_open(stream.as_mut(), until, |stream, limit| {
+                stream.sock.set_read_timeout(limit)
+            }),
+        };
+        self.cut_if(&still);
+        still
+    }
+
+    fn cut_if(&self, result: &io::Result<()>) {
+        if result.is_err() {
             let _ = match self {
                 Self::Udp(_) => Ok(()),
                 Self::Tcp(stream) => stream.shutdown(Shutdown::Both),
                 Self::Tls(stream) => stream.sock.shutdown(Shutdown::Both),
             };
         }
-        sent
     }
 
     fn write(&mut self, batch: &[Vec<u8>]) -> io::Result<()> {
         match self {
             Self::Udp(socket) => {
+                // Nobody there: that is known only after something was sent.
+                still_open(&mut Datagrams(socket), |socket, on| {
+                    socket.0.set_nonblocking(on)
+                })?;
                 for message in batch {
                     socket.send(message)?;
                 }
                 Ok(())
             }
             Self::Tcp(stream) => {
-                still_open(stream, |stream| stream)?;
+                still_open(stream, |stream, on| stream.set_nonblocking(on))?;
                 stream.write_all(&batch.concat())
             }
             Self::Tls(stream) => {
-                still_open(stream.as_mut(), |stream| &stream.sock)?;
+                still_open(stream.as_mut(), |stream, on| {
+                    stream.sock.set_nonblocking(on)
+                })?;
                 stream.write_all(&batch.concat())?;
                 stream.flush()
             }
@@ -519,19 +567,71 @@ impl Drop for Connection {
     }
 }
 
+/// What comes to a socket, if anything does: an empty datagram is no end.
+struct Datagrams<'a>(&'a UdpSocket);
+
+impl Read for Datagrams<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.0.recv(bytes).map(|length| length.max(1))
+    }
+}
+
 /// Fails if the server closed the connection: a write to it would still
 /// succeed, and be lost. A server sends nothing worth reading.
-fn still_open<S: Read>(stream: &mut S, socket: impl Fn(&S) -> &TcpStream) -> io::Result<()> {
-    socket(stream).set_nonblocking(true)?;
-    let mut nothing = [0; 512];
+fn still_open<S: Read>(
+    stream: &mut S,
+    set_nonblocking: impl Fn(&S, bool) -> io::Result<()>,
+) -> io::Result<()> {
+    set_nonblocking(stream, true)?;
     let read = loop {
-        match stream.read(&mut nothing) {
-            Ok(0) => break Err(io::ErrorKind::ConnectionReset.into()),
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break Ok(()),
-            Err(error) => break Err(error),
+        if let Some(read) = nothing_comes(stream) {
+            break read;
         }
     };
-    socket(stream).set_nonblocking(false)?;
+    set_nonblocking(stream, false)?;
     read
+}
+
+/// Fails if the server closes the connection before `until`.
+fn stays_open<S: Read>(
+    stream: &mut S,
+    until: Instant,
+    set_limit: impl Fn(&S, Option<Duration>) -> io::Result<()>,
+) -> io::Result<()> {
+    let still = loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break Ok(());
+        }
+        // The system may round down, and none is no limit.
+        set_limit(stream, Some(left.max(Duration::from_millis(1))))?;
+        if let Some(Err(error)) = nothing_comes(stream) {
+            break Err(error);
+        }
+    };
+    set_limit(stream, Some(ANSWER_LIMIT))?;
+    still
+}
+
+/// Reads once: `None` if something came, `Ok` if nothing does now.
+fn nothing_comes(stream: &mut impl Read) -> Option<io::Result<()>> {
+    use io::ErrorKind::{Interrupted, TimedOut, UnexpectedEof, WouldBlock};
+    match stream.read(&mut [0; 512]) {
+        Ok(0) => Some(Err(closed())),
+        Ok(_) => None,
+        Err(error) => match error.kind() {
+            Interrupted => None,
+            // Which of the two a limit gives is up to the system.
+            WouldBlock | TimedOut => Some(Ok(())),
+            UnexpectedEof => Some(Err(closed())),
+            _ => Some(Err(error)),
+        },
+    }
+}
+
+fn closed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionReset,
+        "the server closed the connection",
+    )
 }

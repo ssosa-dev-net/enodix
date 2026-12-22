@@ -34,6 +34,7 @@
 //! for the copies down ([`below`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -164,8 +165,30 @@ pub fn read_copy_settings(
 
 const OVERLAP: &str = "cannot be the log folder, in it or above it";
 
+/// Whether one of the two folders is the other or in it, by their names: on
+/// Windows the case of the letters does not matter.
 fn overlap(logs: &Path, copies: &Path) -> bool {
-    copies.starts_with(logs) || logs.starts_with(copies)
+    let parts = |path: &Path| -> Vec<OsString> {
+        let parts = path.components().map(|part| part.as_os_str().to_owned());
+        if cfg!(windows) {
+            parts
+                .map(|part| fold(&part.to_string_lossy()).into())
+                .collect()
+        } else {
+            parts.collect()
+        }
+    };
+    let (logs, copies) = (parts(logs), parts(copies));
+    copies.starts_with(&logs) || logs.starts_with(&copies)
+}
+
+/// The same by where they are, whatever leads there: a link, a drive letter
+/// of a share, a short name.
+fn overlap_on_disk(logs: &Path, copies: &Path) -> bool {
+    match (fs::canonicalize(logs), fs::canonicalize(copies)) {
+        (Ok(logs), Ok(copies)) => overlap(&logs, &copies),
+        _ => false,
+    }
 }
 
 impl LogCopies {
@@ -657,6 +680,9 @@ fn copy_new(job: &Job, found: &mut Found, tries: &mut BTreeMap<Place, Tried>) ->
     // logs put where it is mounted.
     if !fs::metadata(job.base)?.is_dir() {
         return Err(io::Error::other("it is not a folder"));
+    }
+    if overlap_on_disk(job.root, job.base) {
+        return Err(io::Error::other(format!("it {OVERLAP}")));
     }
     for n in 1.. {
         let name = match n {

@@ -4307,6 +4307,13 @@ struct LogSettings {
     copies_problem: Option<String>,
 }
 
+/// How copying the logs elsewhere goes now (#154). Asked for again and again
+/// while the preferences are open, so it reads no file and waits for nobody.
+#[tauri::command]
+fn log_copy_status(shell: State<'_, Shell>) -> LogCopyStatus {
+    shell.log_copies.status()
+}
+
 /// Where logs go now: the user's folder, a workspace's approved
 /// suggestion, or the app's own, and what the open workspace suggests.
 #[tauri::command]
@@ -7670,6 +7677,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             secret_delete,
             host_login,
             log_settings,
+            log_copy_status,
             logs_check,
             log_folder_approve,
             retention_asks,

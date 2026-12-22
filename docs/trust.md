@@ -989,7 +989,8 @@ What goes there is what the logs hold, secrets a device shows included.
 - The server's name is looked up through the system's resolver, and the
   connection is made straight, not through a host's proxy or jump hosts.
 - The app does not log in to the server or the folder with any login it
-  keeps. A folder on a file server is opened as you, by the system.
+  keeps, and has no certificate of its own to show the server. A folder on a
+  file server is opened as you, by the system.
 
 [Copies of the logs elsewhere](guide/sessions.md#copies-of-the-logs-elsewhere)
 says what is copied and what can be missing.

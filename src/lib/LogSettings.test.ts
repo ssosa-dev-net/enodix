@@ -4,7 +4,7 @@
 // template the core refuses says why and is not saved.
 
 import { flushSync, mount, unmount } from "svelte";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import LogSettingsSection from "./LogSettings.svelte";
 import type { LogSettings } from "./logs";
 import { preferences } from "./preferences.svelte";
@@ -176,6 +176,7 @@ const CHECKED = {
   findings: [],
   unfinished: [],
   notCopied: [],
+  numbered: [],
   deleted: [],
   earlier: [],
   last: { file: "2026-12-22.jsonl", at: null, hash: "ab".repeat(32) },
@@ -311,6 +312,33 @@ test("the places for copies are saved, and how copying goes is said", async () =
   expect(document.querySelector("[data-log-copy-problem=syslog]")).toBeNull();
   expect(text("[data-log-copy-warning=syslog]")).toContain("not encrypted");
   expect(text("[data-log-copy-lost=syslog]")).toContain("12 lines were");
+});
+
+test("while it is open, only how copying goes is asked for again", async () => {
+  // The settings are read from the workspace, which can be on a share that
+  // does not answer.
+  const target = { warning: null, problem: null, leftOut: null, lost: 0 };
+  const syslog = { ...target, target: "tls://logs.example.com:6514" };
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    preferences.current.logSyslog = "tls://logs.example.com";
+    await start({ ...BASE, copies: { folder: null, syslog } });
+    const read = shell.called("log_settings").length;
+    shell.answer("log_copy_status", () => ({
+      folder: null,
+      syslog: { ...syslog, problem: "the server closed the connection" },
+    }));
+    expect(document.querySelector("[data-log-copy-problem]")).toBeNull();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await settle();
+    expect(text("[data-log-copy-problem=syslog]")).toContain(
+      "the server closed the connection",
+    );
+    expect(shell.called("log_copy_status").length).toBeGreaterThan(1);
+    expect(shell.called("log_settings").length).toBe(read);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("a place the core refuses is said beside the field and not kept", async () => {

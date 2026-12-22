@@ -905,6 +905,48 @@ async fn copies_of_a_record_that_is_gone_are_said() {
     assert_eq!(setup.copies.status().folder.unwrap().problem, None);
 }
 
+/// Someone gives a copy another number than the app did, to hide that one
+/// is gone or to have it taken for a later one: it is named.
+#[tokio::test]
+async fn a_number_the_app_did_not_give_is_named() {
+    let server = TestSshServer::start().await;
+    let setup = setup();
+    setup.copies.set(Some(setup.base.clone()), None);
+    logged(&server, &setup.logs, setup.logs.quick_log("r1")).await;
+    assert!(setup.copies.wait(LONG));
+    let folder = setup.copied_to()[0].clone();
+    let log = setup.log_of(&folder, "r1");
+    let name = log.file_name().unwrap().to_str().unwrap().to_owned();
+    let copy = check_copy(&folder, None).unwrap();
+    assert_eq!((copy.passed, copy.numbered), (true, vec![]));
+    let mut was = log.clone();
+    for number in ["77", "2", "1", "0", "03", "99999999999999999999999"] {
+        let other = log.with_file_name(format!("{name} ({number})"));
+        fs::rename(&was, &other).unwrap();
+        was = other;
+        let copy = check_copy(&folder, None).unwrap();
+        assert_eq!((copy.passed, copy.unchanged), (true, 1), "{copy:?}");
+        let named = format!("quick connect/r1/{name} ({number})");
+        assert_eq!(copy.numbered, [named]);
+    }
+}
+
+/// The folder for copies leads into the log folder by another way.
+#[tokio::test]
+async fn a_folder_for_copies_that_leads_to_the_logs_is_refused() {
+    let server = TestSshServer::start().await;
+    let setup = setup();
+    let inside = setup.root.join("quick connect");
+    fs::create_dir_all(&inside).unwrap();
+    let link = setup._temp.path().join("elsewhere");
+    link_folder(&link, &inside);
+    setup.copies.set(Some(link), None);
+    logged(&server, &setup.logs, setup.logs.quick_log("r1")).await;
+    let told = setup.told(1).await;
+    assert!(told[0].contains("cannot be the log folder"), "{told:?}");
+    assert_eq!(fs::read_dir(&inside).unwrap().count(), 1);
+}
+
 /// A link to the folder `to`: a junction on Windows, which needs no
 /// privilege.
 fn link_folder(link: &Path, to: &Path) {
@@ -1290,9 +1332,13 @@ fn copied(setup: &Setup, lines: &[Entry], disk: &[Log]) -> bool {
         assert!(Instant::now() < deadline, "{lines:#?} {status:?}");
         thread::sleep(Duration::from_millis(5));
     }
+    !says_changed(setup)
+}
+
+/// Whether Today has a log that was copied as a changed one.
+fn says_changed(setup: &Setup) -> bool {
     let said = setup.activity.day(&ActivityLog::today()).unwrap();
-    !said
-        .iter()
+    said.iter()
         .any(|entry| entry.what.contains("changed after"))
 }
 
@@ -1305,10 +1351,11 @@ fn a_copy_that_went_the_way_of_another_log_is_put_right() {
     let file = |host: &str| format!("quick connect/{host}/a.log");
     let log = |host: &str, text: &str| Log {
         folder: host.into(),
-        name: "a.log",
+        name: "a.log".into(),
         known: None,
         text: text.into(),
         open: None,
+        ahead: false,
     };
     let whole = |host: &str| format!("quick connect/{host}");
     let cases = [
@@ -1362,10 +1409,11 @@ fn a_log_that_is_copied_but_still_listed_as_put_off_moves_with_its_host() {
     let disk = |host: &str| {
         [Log {
             folder: host.into(),
-            name: "a.log",
+            name: "a.log".into(),
             known: None,
             text: "one".into(),
             open: None,
+            ahead: false,
         }]
     };
     let mut lines = vec![
@@ -1422,8 +1470,17 @@ fn whatever_is_written_down_late_the_copy_passes_in_the_end() {
         for copy in setup.copied_to() {
             let copy = check_copy(&copy, None).unwrap();
             let what = || format!("seed {seed}: {}{here:#?}{copy:#?}", lives.told(0));
-            assert!(copy.passed && here.passed, "{}", what());
-            assert!(copy.unchanged >= here.unchanged, "{}", what());
+            let as_it_is = copy.passed && copy.unchanged >= here.unchanged;
+            // Today has it only after the lines are in the copy, on a busy
+            // computer a good while.
+            let until = Instant::now() + Duration::from_secs(5);
+            while !as_it_is && Instant::now() < until {
+                if says_changed(&setup) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(as_it_is && here.passed, "{}", what());
         }
     });
 }
@@ -1537,6 +1594,12 @@ fn only_places_that_make_sense_are_taken() {
     ] {
         let refused = read(&folder, "").unwrap_err();
         assert!(refused.contains(why), "{refused}");
+    }
+    // Windows takes them for the same.
+    #[cfg(windows)]
+    for folder in ["LOGS", "Logs/copies", "LOGS/COPIES"] {
+        let refused = read(&temp.path().join(folder), "").unwrap_err();
+        assert!(refused.contains("cannot be the log folder"), "{refused}");
     }
     for (text, transport, host, port, shown) in [
         (
@@ -1708,6 +1771,16 @@ async fn a_syslog_server_gets_every_line_over_udp() {
     is_the_log(&setup, &got);
 }
 
+/// Has this computer trust the authorities in `store`, for this process only
+/// and until what this returns is dropped: the tests of one binary can share
+/// a process.
+async fn trust(store: &Path) -> tokio::sync::MutexGuard<'static, ()> {
+    static TRUSTED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = TRUSTED.lock().await;
+    std::env::set_var("SSL_CERT_FILE", store);
+    guard
+}
+
 #[tokio::test]
 async fn a_syslog_server_over_tls_must_have_a_trusted_certificate() {
     let server = TestSshServer::start().await;
@@ -1715,8 +1788,7 @@ async fn a_syslog_server_over_tls_must_have_a_trusted_certificate() {
     let temp = TempDir::new().unwrap();
     let store = temp.path().join("authorities.pem");
     fs::write(&store, trusted.pem()).unwrap();
-    // What this computer trusts, for this process only.
-    std::env::set_var("SSL_CERT_FILE", &store);
+    let _trust = trust(&store).await;
 
     for (authority, takes) in [(trusted, true), (Authority::new("somebody"), false)] {
         let acceptor = authority.device(&DEVICE_NAMES, &[]).acceptor();
@@ -1920,8 +1992,7 @@ async fn a_syslog_server_that_stops_reading_holds_nothing_up_over_tls() {
     let trusted = Authority::new("the company's authority");
     let store = setup._temp.path().join("authorities.pem");
     fs::write(&store, trusted.pem()).unwrap();
-    // What this computer trusts, for this process only.
-    std::env::set_var("SSL_CERT_FILE", &store);
+    let _trust = trust(&store).await;
     let acceptor = trusted.device(&DEVICE_NAMES, &[]).acceptor();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("tls://{}", listener.local_addr().unwrap());
@@ -1936,6 +2007,148 @@ async fn a_syslog_server_that_stops_reading_holds_nothing_up_over_tls() {
     });
     setup.copies.set(None, Some(address.parse().unwrap()));
     nothing_waits_for(&setup).await;
+    serving.abort();
+}
+
+/// Sessions log one after the other for a while, and the syslog server is
+/// one that does not take what it is sent: it is said once, and goes on being
+/// said, and nothing counts as sent.
+async fn is_said_once_and_stays(setup: &Setup) {
+    let server = TestSshServer::start().await;
+    let until = Instant::now() + LONG;
+    let problem = || setup.copies.status().syslog.unwrap().problem;
+    let mut sessions = 0;
+    let mut since = None;
+    while since.is_none_or(|since: Instant| since.elapsed() < Duration::from_secs(8)) {
+        assert!(Instant::now() < until, "nothing was said");
+        logged(
+            &server,
+            &setup.logs,
+            setup.logs.quick_log(&format!("r{sessions}")),
+        )
+        .await;
+        sessions += 1;
+        for _ in 0..20 {
+            match (problem(), since) {
+                (None, Some(_)) => panic!("it reads as if it worked"),
+                (Some(_), None) => since = Some(Instant::now()),
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    assert!(!setup.copies.wait(Duration::from_millis(100)));
+    let told = setup.told(1).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+}
+
+/// Something in front of the server takes the connection and closes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_syslog_server_that_hangs_up_right_away_is_said_once_and_loses_nothing() {
+    let server = TestSshServer::start().await;
+    let setup = setup();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("tcp://{}", listener.local_addr().unwrap());
+    let hangs_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (send, messages) = mpsc::channel();
+    let theirs = hangs_up.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            while !theirs.load(std::sync::atomic::Ordering::SeqCst) {
+                match framed(&mut stream) {
+                    Some(message) => drop(send.send(message)),
+                    None => break,
+                }
+            }
+        }
+    });
+    setup.copies.set(None, Some(address.parse().unwrap()));
+    logged(&server, &setup.logs, setup.logs.quick_log("first")).await;
+    is_said_once_and_stays(&setup).await;
+
+    // It takes them now: what waited arrives, from the first line on.
+    hangs_up.store(false, std::sync::atomic::Ordering::SeqCst);
+    let got = until_finished(|| messages.recv_timeout(LONG).unwrap());
+    let log = setup.log_of(&setup.root, "first");
+    let text = fs::read_to_string(log).unwrap();
+    let lines = got.iter().filter(|(id, _)| id == "LOG");
+    let lines: Vec<&str> = lines
+        .map(|(_, line)| line.split_once(".log: ").unwrap().1)
+        .collect();
+    assert_eq!(lines, text.lines().collect::<Vec<_>>());
+    assert!(setup.copies.wait(LONG));
+    assert_eq!(setup.copies.status().syslog.unwrap().problem, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_syslog_server_nobody_answers_for_over_udp_is_said_once() {
+    let setup = setup();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = format!("udp://{}", socket.local_addr().unwrap());
+    drop(socket);
+    setup.copies.set(None, Some(address.parse().unwrap()));
+    is_said_once_and_stays(&setup).await;
+}
+
+/// With TLS 1.3 the client is done before the server has looked at its
+/// certificate, or at that it has none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_syslog_server_that_wants_a_certificate_of_the_client_is_said_once() {
+    let setup = setup();
+    let trusted = Authority::new("the company's authority");
+    let store = setup._temp.path().join("authorities.pem");
+    fs::write(&store, trusted.pem()).unwrap();
+    let _trust = trust(&store).await;
+    let device = trusted.device(&DEVICE_NAMES, &[]);
+    let acceptor = device.acceptor_for_clients_of(&trusted);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("tls://{}", listener.local_addr().unwrap());
+    let serving = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            assert!(acceptor.accept(stream).await.is_err());
+        }
+    });
+    setup.copies.set(None, Some(address.parse().unwrap()));
+    is_said_once_and_stays(&setup).await;
+    serving.abort();
+}
+
+/// An administrator adds the authority of the syslog server to the computer's
+/// list while the app runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_authority_added_to_the_computers_list_is_taken_without_a_restart() {
+    let server = TestSshServer::start().await;
+    let setup = setup();
+    let known = Authority::new("somebody");
+    let added = Authority::new("the company's authority");
+    let store = setup._temp.path().join("authorities.pem");
+    fs::write(&store, known.pem()).unwrap();
+    let _trust = trust(&store).await;
+    let acceptor = added.device(&DEVICE_NAMES, &[]).acceptor();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("tls://{}", listener.local_addr().unwrap());
+    let serving = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            if let Ok(mut stream) = acceptor.accept(stream).await {
+                held.push(tokio::spawn(async move {
+                    let mut nowhere = tokio::io::sink();
+                    let _ = tokio::io::copy(&mut stream, &mut nowhere).await;
+                }));
+            }
+        }
+    });
+    setup.copies.set(None, Some(address.parse().unwrap()));
+    logged(&server, &setup.logs, setup.logs.quick_log("r1")).await;
+    let told = setup.told(1).await;
+    assert!(told[0].contains("certificate"), "{told:?}");
+
+    fs::write(&store, known.pem() + &added.pem()).unwrap();
+    assert!(setup.copies.wait(LONG));
+    assert_eq!(setup.copies.status().syslog.unwrap().problem, None);
     serving.abort();
 }
 

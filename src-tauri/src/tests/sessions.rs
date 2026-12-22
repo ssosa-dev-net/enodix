@@ -126,6 +126,8 @@ fn an_ssh_host_opens_asks_for_its_key_and_logs_in_with_its_profile() {
     assert_eq!(settings["copies"]["folder"]["target"], json!(copies));
     assert_eq!(settings["copies"]["folder"]["problem"], Value::Null);
     assert_eq!(settings["copiesProblem"], Value::Null);
+    let status = app.call("log_copy_status", json!({}));
+    assert_eq!(status, settings["copies"]);
     app.workspace_answers();
 }
 

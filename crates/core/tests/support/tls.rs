@@ -135,6 +135,28 @@ impl Identity {
         TlsAcceptor::from(Arc::new(config))
     }
 
+    /// A TLS server with this identity that takes only a client with a
+    /// certificate signed by `authority`.
+    pub fn acceptor_for_clients_of(&self, authority: &Authority) -> TlsAcceptor {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.serialize_der()));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(authority.der()).expect("the authority");
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .expect("the verifier");
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("the protocol versions")
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(self.certificates.clone(), key)
+            .expect("the server's certificate");
+        TlsAcceptor::from(Arc::new(config))
+    }
+
     /// A TLS server that presents `first` on its first connection, `then`
     /// on every later one, as a device whose certificate was swapped
     /// between two connections (someone in the middle of the second).

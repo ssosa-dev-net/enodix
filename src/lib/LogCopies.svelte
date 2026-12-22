@@ -2,7 +2,7 @@
   // Where else session logs go (#154), in the Preferences view's session
   // log section: a folder and a syslog server, both of this computer. The
   // core copies; this shows how that goes.
-  import type { LogSettings } from "./logs";
+  import { logCopyStatus, type LogSettings } from "./logs";
   import {
     changePreferences,
     preferences,
@@ -32,19 +32,27 @@
     if (folder) await save({ logCopyFolder: folder });
   }
 
-  // How the copying goes changes while this is open.
+  // How the copying goes changes while this is open. Only that is asked for
+  // again: the settings are read from the workspace, which can be on a share
+  // that does not answer.
   const REFRESH = 3000;
   const copying = $derived(!!current.logCopyFolder || !!current.logSyslog);
+  let copies = $derived(settings?.copies ?? null);
   $effect(() => {
     if (!copying) return;
-    const timer = setInterval(() => void reload(), REFRESH);
+    const timer = setInterval(async () => {
+      const asked = settings;
+      const now = await logCopyStatus().catch(() => null);
+      // Unless they were changed meanwhile.
+      if (now && asked === settings) copies = now;
+    }, REFRESH);
     return () => clearInterval(timer);
   });
 
   const targets = $derived(
     [
-      { kind: "folder", of: settings?.copies.folder ?? null },
-      { kind: "syslog", of: settings?.copies.syslog ?? null },
+      { kind: "folder", of: copies?.folder ?? null },
+      { kind: "syslog", of: copies?.syslog ?? null },
     ].filter((target) => target.of !== null),
   );
 </script>

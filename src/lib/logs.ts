@@ -83,6 +83,9 @@ export interface LogCheck {
   unfinished: string[];
   /** In a copy, the logs that were never finished: they are not there. */
   notCopied: string[];
+  /** In a copy, files with a number after the log's name that the app would
+   * not have given them. */
+  numbered: string[];
   /** Deleted by the app by age, as the record says; `sha256` is null for one
    * that was never finished. */
   deleted: { file: string; at: string; sha256: string | null }[];
@@ -94,6 +97,12 @@ export interface LogCheck {
 /** Checks the folder logs go to now; reads every log, so it takes a while. */
 export function checkLogs(): Promise<LogCheck> {
   return invoke<LogCheck>("logs_check");
+}
+
+/** How copying the logs goes now: only what the app knows by itself, no file
+ * is read for it. */
+export function logCopyStatus(): Promise<LogCopyStatus> {
+  return invoke<LogCopyStatus>("log_copy_status");
 }
 
 export function logSettings(): Promise<LogSettings> {

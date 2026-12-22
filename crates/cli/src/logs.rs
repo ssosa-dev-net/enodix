@@ -138,6 +138,12 @@ fn told(check: &LogCheck) -> String {
             visible(name)
         ));
     }
+    for name in &check.numbered {
+        text.push_str(&format!(
+            "number     {}: holds what the log did, but {PRODUCT} gives that number only if there is one for each below it: somebody named it so, or one moved or was taken away\n",
+            visible(name)
+        ));
+    }
     let since = check.since_kept.clone().unwrap_or_default();
     // With a hash kept elsewhere these are what is left to look at: anyone
     // who can write the folder can add such a line for a log they remove.
@@ -182,6 +188,12 @@ fn told(check: &LogCheck) -> String {
     for name in &since.finished {
         text.push_str(&format!(
             "finished   {}: after the entry with the hash given, which does not say what it held\n",
+            visible(name)
+        ));
+    }
+    for name in &since.restored {
+        text.push_str(&format!(
+            "restored   {}: there again after the entry with the hash given, which does not have it there\n",
             visible(name)
         ));
     }
@@ -234,9 +246,11 @@ fn told(check: &LogCheck) -> String {
     let nothing_listed = check.deleted.is_empty()
         && check.earlier.is_empty()
         && check.unfinished.is_empty()
+        && check.numbered.is_empty()
         && since.deleted.is_empty()
         && since.moved.is_empty()
-        && since.finished.is_empty();
+        && since.finished.is_empty()
+        && since.restored.is_empty();
     match check.kept_found {
         Some(true) if !check.passed => text.push_str(
             "The hash given is still in the record, but that does not say that nothing was changed: see what is listed above\n",

@@ -986,11 +986,14 @@ What it proves, and what it does not:
   (it was open by then, or from before the record began, so the kept line does
   not vouch for what it holds). Look at that list: someone who removes or
   renames a log can add such a line for it, and only you know whether a host
-  was renamed. Those three are all that such lines can explain. One line
+  was renamed. A log that was gone by then and is there by those lines is named
+  as **restored**: the app never does that. Those are all that such lines can
+  explain. One line
   explains the deletion of one log, never of a folder with what is in it, and
   any other log that is not there as it was makes the check fail. So does a
   line the app never writes, such as one that moves a log to the name it
-  has. Logs **started** since are counted, and `--json` names them:
+  has, or that moves more logs, or to longer names, than the check follows.
+  Logs **started** since are counted, and `--json` names them:
   the hash does not cover them, and one can be a file somebody put there with
   the lines for it. Lines cut off the end after the kept one are not noticed.
 - It says nothing about what happened before a log was finished, about who
@@ -1015,6 +1018,8 @@ Details:
   record says so; the check does not take it for a change.
 - If the computer's clock is set back, the record goes on in its newest day's
   file: a finished day is never written again.
+- A file name that is not valid text (Linux allows any bytes in one) is shown
+  with those bytes as `\xNN`.
 - The app never deletes the record's files. They take about 600 bytes per
   log. If you delete old ones, the check says that the day before the first
   one left is missing.
@@ -1030,8 +1035,9 @@ Details:
 - Each line of the record says when the thing happened, which can be a while
   before it was written. The check goes through them in that order; the first
   lines say when it was looked which logs were there. Where the times cannot
-  be right (the clock was set back), it goes by the order of the lines. That
-  does not always help: computers that log to one share should agree on the
+  be right (the clock was set back, also to before the record began), it takes
+  the lines before that and those after it by themselves, or goes by the order
+  of the lines. That does not always help: computers that log to one share should agree on the
   time. If they do not, or the clock is set back, and a name is used again
   soon after its log was renamed or deleted, the check can take one log for
   the other and tell it as missing or changed. The times are in milliseconds:
@@ -1060,7 +1066,9 @@ record.
   **not copied** and passes, and without it they are missing.
 - The first time, every log the record has is copied, not only new ones. Logs
   from before the record began are not.
-- The folder you set must exist; the app never makes it. While it cannot be
+- The folder you set must exist; the app never makes it. It cannot be in the
+  log folder nor hold it, also not by another spelling or through a link.
+  While it cannot be
   written (a share that is away), the sessions and their logs go on,
   Preferences and **Today** in the Jobs view say why, and it is tried again
   at least every minute. What is missing is copied once it is back, or at the
@@ -1074,7 +1082,8 @@ record.
   move with it. Where the file name has no date or time, a new log can have
   the name of one deleted from the log folder. The copy keeps the old one and
   puts the new one beside it (`r1.log (2)`); the check with `--copy` knows
-  both.
+  both. The numbers have no gaps: the check names a file with a number the app
+  would not have given it, as somebody may have renamed it.
 - If the record in the log folder no longer goes on from the copy's, one of
   the two was changed. The app says so in Today, leaves the copy as it is and
   goes on in a new folder beside it (`... (2)`). A log that was changed after
@@ -1129,7 +1138,9 @@ sent.
 
 - **Use TLS if the server has it.** The certificate must be for the name you
   typed and signed by an authority this computer trusts (add your company's
-  to the system's list if need be). Over TCP and UDP everything goes
+  to the system's list if need be; the app sees it at the next try). A server
+  that asks for a certificate of the app itself refuses it: the app has none
+  to give. Over TCP and UDP everything goes
   unencrypted, and Preferences says so while one is set. UDP can also lose
   lines with nobody told, and lines longer than 1,024 bytes go in several
   messages (6,000 bytes over TLS and TCP).
@@ -1137,6 +1148,11 @@ sent.
   8 MB of lines wait in memory; it is tried again at least every minute. Lines
   beyond that are not sent: Preferences counts them, and a `LOST` message tells the server
   how many are missing. Today says once that the server does not answer.
+- The same goes for a server, or a proxy in front of it, that takes the
+  connection and closes it again: the app waits up to a second after the first
+  lines of each connection, and sends them again on the next one if it was
+  closed by then. Today says it again only after a connection that lasted a
+  minute.
 - Unlike the folder, the server does not get later what it missed: lines
   still waiting when the app closes (it waits at most 2 seconds) are lost to
   it. The log files have them.

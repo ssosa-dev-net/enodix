@@ -120,6 +120,11 @@ pub struct SinceKept {
     /// Logs the record did not know the contents of by then (they were
     /// open, or from before the record) and does now.
     pub finished: Vec<String>,
+    /// Logs that by then had been deleted, or that were taken for another one
+    /// (one from before the record, for the one that was started at its
+    /// name), and that should be there by the lines since: what is at that
+    /// name now, nothing up to the kept hash speaks of.
+    pub restored: Vec<String>,
     /// Logs that were started since.
     pub started: Vec<String>,
 }
@@ -149,6 +154,10 @@ pub struct LogCheck {
     /// In a copy, the logs the record has no end of: open when it was
     /// copied, or cut short by a crash. Only finished logs are copied.
     pub not_copied: Vec<String>,
+    /// In a copy, files that hold what a log does and have a number after its
+    /// name (`name (3)`) that the app would not give them by what is there:
+    /// somebody named one so, or one below it moved or was taken away.
+    pub numbered: Vec<String>,
     /// Every log the record says the app deleted (keep logs for days), in
     /// that order, but for one that is there as it was. One stays listed
     /// whatever its name was used for since: whoever can write the folder
@@ -176,6 +185,8 @@ struct Record {
     last: Option<LastEntry>,
     /// What the lines up to the one with the kept hash say.
     kept: Option<Ledger>,
+    /// Each file of the record, and how many lines there are before its own.
+    files: Vec<(String, usize)>,
 }
 
 /// A file found in the log folder.
@@ -261,6 +272,7 @@ fn check_once(folder: &Path, kept: Option<&str>, copy: bool) -> io::Result<(LogC
         findings,
         unfinished: Vec::new(),
         not_copied: Vec::new(),
+        numbered: Vec::new(),
         deleted: Vec::new(),
         earlier: Vec::new(),
         last: record.last,
@@ -268,6 +280,9 @@ fn check_once(folder: &Path, kept: Option<&str>, copy: bool) -> io::Result<(LogC
         since_kept,
     };
     compare(&record.ledger, &mut files, &mut check);
+    if copy {
+        check.numbered = numbered(&files, &record.ledger);
+    }
     let gone = files
         .iter()
         .any(|(_, file)| file.hash == Some(None) && fs::symlink_metadata(&file.path).is_err());
@@ -482,19 +497,42 @@ fn places(files: &Names<Found>, ledger: &Ledger, name: &str, copy: bool) -> Vec<
 /// The name of the log that the file `file` of a copy is: without the number
 /// it got (`name (2)` and so on), unless the record knows it by that.
 fn copied_as<'a>(ledger: &Ledger, file: &'a str) -> &'a str {
-    let numbered = file
-        .strip_suffix(')')
-        .and_then(|name| name.rsplit_once(" ("));
-    match numbered {
-        Some((name, n))
-            if !n.is_empty()
-                && n.bytes().all(|byte| byte.is_ascii_digit())
-                && ledger.named(file).is_empty() =>
-        {
-            name
-        }
-        _ => file,
-    }
+    number_of(ledger, file).map_or(file, |(name, _)| name)
+}
+
+/// That name and the number, if it got one.
+fn number_of<'a>(ledger: &Ledger, file: &'a str) -> Option<(&'a str, &'a str)> {
+    let numbered = file.strip_suffix(')')?.rsplit_once(" (");
+    numbered.filter(|(_, n)| {
+        !n.is_empty()
+            && n.bytes().all(|byte| byte.is_ascii_digit())
+            && ledger.named(file).is_empty()
+    })
+}
+
+/// [`LogCheck::numbered`]: the app gives the first number that is free, from
+/// `name (2)` on, so there is a file for each below that.
+fn numbered(files: &Names<Found>, ledger: &Ledger) -> Vec<String> {
+    let told = files.iter().filter(|(_, file)| file.told);
+    let is_not_the_apps = |file: &&String| {
+        let Some((name, n)) = number_of(ledger, file) else {
+            return false;
+        };
+        let given = n.parse::<usize>().ok().filter(|given| *given > 1);
+        let Some(given) = given.filter(|_| !n.starts_with('0')) else {
+            return true;
+        };
+        let below = places(files, ledger, name, true);
+        let below = below.iter().filter(|place| match number_of(ledger, place) {
+            Some((_, n)) => n.parse::<usize>().is_ok_and(|n| n > 1 && n < given),
+            None => true,
+        });
+        below.count() < given - 1
+    };
+    told.map(|(name, _)| name)
+        .filter(is_not_the_apps)
+        .cloned()
+        .collect()
 }
 
 /// Whether a file is in the folder and not in the record, or the other way.
@@ -536,6 +574,9 @@ fn since(then: &Ledger, now: &Ledger) -> SinceKept {
         if log.deleted && !was.deleted {
             since.deleted.push(name.name.clone());
         }
+        if (was.deleted || was.taken_up) && !(log.deleted || log.taken_up) {
+            since.restored.push(name.name.clone());
+        }
     }
     since
 }
@@ -552,10 +593,11 @@ pub(super) fn names(root: &Path) -> Vec<String> {
 fn walk(root: &Path) -> (Names<Found>, Vec<LogFinding>) {
     let mut found = Names::new(integrity::ignores_case(root));
     let mut problems = Vec::new();
-    let mut folders = vec![QUICK_CONNECT.to_owned(), WORKSPACES.to_owned()];
+    let folders = [QUICK_CONNECT, WORKSPACES].map(|name| (name.to_owned(), root.join(name)));
+    let mut folders = Vec::from(folders);
     // Each folder's own type is known from its parent's listing, but for the
     // first two.
-    folders.retain(|name| match fs::symlink_metadata(root.join(name)) {
+    folders.retain(|(name, path)| match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => true,
         Ok(_) => {
             problems.push(LogFinding {
@@ -567,8 +609,8 @@ fn walk(root: &Path) -> (Names<Found>, Vec<LogFinding>) {
         }
         Err(_) => false,
     });
-    while let Some(folder) = folders.pop() {
-        let entries = match fs::read_dir(root.join(&folder)) {
+    while let Some((folder, path)) = folders.pop() {
+        let entries = match fs::read_dir(path) {
             Ok(entries) => entries,
             Err(error) => {
                 problems.push(LogFinding {
@@ -580,12 +622,19 @@ fn walk(root: &Path) -> (Names<Found>, Vec<LogFinding>) {
             }
         };
         for entry in entries.flatten() {
-            let name = format!("{folder}/{}", entry.file_name().to_string_lossy());
+            let name = format!("{folder}/{}", integrity::name_of(&entry.file_name()));
             let path = entry.path();
             // Not the listing's: Windows keeps there the size a file being
             // written had when it was opened.
             match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_dir() => folders.push(name),
+                Ok(metadata) if metadata.is_dir() => folders.push((name, path)),
+                Ok(metadata) if metadata.is_file() && found.get(&name).is_some() => {
+                    problems.push(LogFinding {
+                        kind: LogFindingKind::Added,
+                        file: name,
+                        detail: "another file whose name reads the same".into(),
+                    });
+                }
                 Ok(metadata) if metadata.is_file() => {
                     let modified = metadata.modified().ok().map(Into::into);
                     found.insert(
@@ -629,6 +678,7 @@ fn read_record(root: &Path, kept: Option<&str>) -> io::Result<Record> {
         beginning: false,
         last: None,
         kept: None,
+        files: Vec::new(),
     };
     let mut before: Option<(String, Option<String>)> = None;
     for name in record_files(&folder)? {
@@ -637,12 +687,26 @@ fn read_record(root: &Path, kept: Option<&str>) -> io::Result<Record> {
             continue;
         }
         record.days += 1;
+        record.files.push((name.clone(), record.ledger.lines));
         let last = read_day(&mut record, &folder, &name, before.as_ref(), kept)?;
         before = Some((name, last));
     }
     record.ledger.end();
     if let Some(kept) = &mut record.kept {
         kept.end();
+    }
+    let kept = record.kept.as_ref().and_then(Ledger::too_much);
+    if let Some(line) = record.ledger.too_much().or(kept) {
+        let files = record.files.iter();
+        let day = files.rev().find(|(_, before)| *before < line);
+        let (name, before) = day.expect("a line is of a file").clone();
+        record.wrong(
+            &name,
+            format!(
+                "line {} moves more logs than can be followed, so what the record says of logs that moved then or later is not known: the app writes no such line",
+                line - before
+            ),
+        );
     }
     Ok(record)
 }
