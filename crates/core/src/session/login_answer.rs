@@ -141,6 +141,10 @@ pub struct LoginAnswers {
     /// The approval the patterns are used under, when they are a
     /// workspace's definition's.
     approval: Option<PlatformApproval>,
+    /// It was found given at least once. Not when the approvals could not
+    /// be read as the session was worked out: the definition may then be
+    /// one the user never approved.
+    seen_approved: bool,
 }
 
 impl LoginAnswers {
@@ -158,12 +162,13 @@ impl LoginAnswers {
             enable_secret: None,
             patterns,
             approval: None,
+            seen_approved: false,
         }
     }
 
-    /// These answers, their patterns a workspace's definition's that
-    /// `approval` covers.
-    pub(crate) fn approved_by(mut self, approval: Option<PlatformApproval>) -> Self {
+    /// These answers, their patterns a workspace's definition's that needs
+    /// `approval`: looked up before each answer ([`answerable`]).
+    pub(crate) fn under(mut self, approval: Option<PlatformApproval>) -> Self {
         self.approval = approval;
         self
     }
@@ -176,13 +181,19 @@ impl LoginAnswers {
     /// open, [`answerable`] looks it up again before each answer, so an
     /// approval that cannot be read now is left to it.
     pub(crate) fn if_still_approved(mut self) -> Self {
-        let taken_back = self
-            .approval
-            .as_ref()
-            .is_some_and(|approval| matches!(approval.look_up(), Ok(false)));
-        if !taken_back {
-            return self;
+        match self.approval.as_ref().map(PlatformApproval::look_up) {
+            Some(Ok(false)) => self.by_the_defaults(),
+            Some(Ok(true)) => {
+                self.seen_approved = true;
+                self
+            }
+            Some(Err(_)) | None => self,
         }
+    }
+
+    /// These answers by the default patterns and without entering enable
+    /// mode, as for a definition that is not approved.
+    fn by_the_defaults(mut self) -> Self {
         self.patterns = LoginPatterns::default();
         self.approval = None;
         self.without_enable()
@@ -443,6 +454,11 @@ impl LoginWatch {
             self.stop();
             return;
         }
+        self.look(now);
+    }
+
+    /// Looks for a question, or the end of the watch, in the last line.
+    fn look(&mut self, now: Instant) {
         let line = self.text.current_line();
         if line.trim().is_empty() {
             return;
@@ -507,6 +523,23 @@ impl LoginWatch {
             .any(|byte| strict || !matches!(byte, b'\r' | b'\n'))
         {
             self.stop();
+        }
+    }
+
+    /// What was found about the approval the watch answers under, for the
+    /// question it waits on ([`answerable`]).
+    pub(super) fn found(&mut self, answerable: &Answerable, now: Instant) {
+        match answerable {
+            Answerable::Yes => self.answers.seen_approved = true,
+            Answerable::NeverApproved => {
+                let mut watch = Self::new(self.answers.clone().by_the_defaults());
+                watch.text = std::mem::take(&mut self.text);
+                watch.started = self.started;
+                watch.seen = self.seen;
+                watch.look(now);
+                *self = watch;
+            }
+            Answerable::TakenBack | Answerable::Unreadable(_) => self.stop(),
         }
     }
 
@@ -652,6 +685,10 @@ pub(super) enum Answerable {
     /// The approval of the definition its patterns come from was taken back
     /// (#211).
     TakenBack,
+    /// That definition is not approved, and was not seen approved before:
+    /// the approvals could not be read as the session was worked out. The
+    /// watch goes on by the default patterns.
+    NeverApproved,
     /// Whether it was cannot be told: the approvals cannot be read, for
     /// this reason.
     Unreadable(String),
@@ -662,7 +699,7 @@ impl Answerable {
     /// question: only when nothing else would tell them.
     pub(super) fn why_not(&self) -> Option<String> {
         match self {
-            Self::Yes | Self::TakenBack => None,
+            Self::Yes | Self::TakenBack | Self::NeverApproved => None,
             Self::Unreadable(reason) => Some(format!(
                 "login not answered from the profile: the approvals kept on this computer \
                  cannot be read ({reason})"
@@ -687,6 +724,7 @@ pub(super) async fn answerable(watch: Option<&LoginWatch>) -> Answerable {
     };
     // Taken first: the watch is not held while waiting.
     let approval = watch.answers.approval.clone();
+    let seen_approved = watch.answers.seen_approved;
     let mut last = deadline + UNREADABLE_WAIT;
     if let Some(started) = watch.started {
         last = last.min(started + MAX_TIME);
@@ -700,7 +738,8 @@ pub(super) async fn answerable(watch: Option<&LoginWatch>) -> Answerable {
         let looked = tokio::task::spawn_blocking(move || approval.look_up()).await;
         let error = match looked.map_err(std::io::Error::other).flatten() {
             Ok(true) => return Answerable::Yes,
-            Ok(false) => return Answerable::TakenBack,
+            Ok(false) if seen_approved => return Answerable::TakenBack,
+            Ok(false) => return Answerable::NeverApproved,
             Err(error) => error,
         };
         if Instant::now() + UNREADABLE_PAUSE > last {

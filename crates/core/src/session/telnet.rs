@@ -226,8 +226,10 @@ pub(super) async fn run(
                 // a definition whose approval was taken back or cannot be
                 // read (#211).
                 let locked = link.login_locked();
-                if locked || answerable != login_answer::Answerable::Yes {
+                if locked {
                     login = None;
+                } else if let Some(watch) = &mut login {
+                    watch.found(&answerable, std::time::Instant::now());
                 }
                 if let Some(why) = answerable.why_not().filter(|_| !locked) {
                     link.say(&why);
