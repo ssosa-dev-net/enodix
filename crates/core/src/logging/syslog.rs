@@ -45,10 +45,10 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(60);
 /// server closes or refuses it.
 const TURNED_DOWN_WITHIN: Duration = Duration::from_secs(1);
 
-/// How long a connection has to last until the next that breaks is told in
-/// the day's activity: a server that takes some and hangs up, again and
-/// again, is told once.
-const STEADY_AFTER: Duration = Duration::from_secs(60);
+/// How long a connection has to have lasted for its end to be told in the
+/// day's activity, if one was told before: a server that takes some and hangs
+/// up, again and again, is told once. Shorter in the tests below.
+const STEADY_AFTER: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
 
 /// How long a connection with nothing to send is kept.
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
@@ -327,6 +327,10 @@ impl Sender {
                 }),
             };
             if sent.is_err() {
+                let since = connection.as_ref().map(|(_, since, _)| since.elapsed());
+                if since.is_some_and(|since| since >= STEADY_AFTER) {
+                    told = None;
+                }
                 // Before the lock: whatever closing it waits for, nobody
                 // else does.
                 connection = None;
@@ -341,10 +345,6 @@ impl Sender {
                         state.bytes -= message.len();
                     }
                     state.problem = None;
-                    let since = connection.as_ref().map(|(_, since, _)| since.elapsed());
-                    if since.is_some_and(|since| since >= STEADY_AFTER) {
-                        told = None;
-                    }
                     pause = Duration::from_secs(1);
                     self.changed.notify_all();
                 }
@@ -634,4 +634,70 @@ fn closed() -> io::Error {
         io::ErrorKind::ConnectionReset,
         "the server closed the connection",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    use super::*;
+
+    const LONG: Duration = Duration::from_secs(30);
+
+    /// The last line that got through may have been sent long before the
+    /// connection broke: how long that lasted is what counts.
+    #[test]
+    fn an_outage_after_a_connection_that_lasted_is_told_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("tcp://{}", listener.local_addr().unwrap());
+        let (taken, streams) = mpsc::channel();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                if taken.send(stream.unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        let sender = Arc::new(Sender::default());
+        sender.set(Some(address.parse().unwrap()));
+        let told = Arc::new(AtomicUsize::new(0));
+        let send = || {
+            let told = told.clone();
+            let tell = move |_: &str, _: &str| {
+                told.fetch_add(1, Ordering::SeqCst);
+            };
+            sender.send(About::Log, "terminal", "", ["a line"].into_iter(), tell);
+        };
+        // Sends until it cannot: a connection that was closed just now may
+        // still take a line.
+        let fails = || {
+            let until = Instant::now() + LONG;
+            while sender.status().unwrap().1.is_none() {
+                assert!(Instant::now() < until, "nothing is wrong");
+                send();
+                thread::sleep(Duration::from_millis(100));
+            }
+            told.load(Ordering::SeqCst)
+        };
+
+        // The server hangs up right away, then takes what waited.
+        send();
+        drop(streams.recv_timeout(LONG).unwrap());
+        assert_eq!(fails(), 1);
+        let taken = streams.recv_timeout(LONG).unwrap();
+        assert!(sender.wait(Instant::now() + LONG));
+        // A connection that breaks soon is not told again.
+        drop(taken);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(fails(), 1);
+        let taken = streams.recv_timeout(LONG).unwrap();
+        assert!(sender.wait(Instant::now() + LONG));
+        // One that lasted is, although only its first line got through.
+        thread::sleep(STEADY_AFTER);
+        drop(taken);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(fails(), 2);
+    }
 }
