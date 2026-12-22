@@ -1376,3 +1376,218 @@ fn a_paste_a_group_paste_and_steps_ask_about_a_command_with_a_question_mark() {
     assert_eq!(hits.len(), 1);
     assert_eq!((hits[0].number, hits[0].line.as_str()), (2, "reload"));
 }
+
+// --- #462: tabs ---
+
+// On IOS a tab after an ambiguous start of a word leaves the line as it
+// was, so `re`, a tab, `load` and Enter run `reload`.
+#[test]
+fn a_tab_inside_a_word_does_not_hide_a_guarded_command() {
+    let (_temp, workspace) = workspace(
+        "mine:\n  prompt: '>'\n",
+        &[
+            ("bare.yaml", None),
+            ("ios.yaml", Some("ios")),
+            ("eos.yaml", Some("eos")),
+            ("junos.yaml", Some("junos")),
+            ("own.yaml", Some("mine")),
+        ],
+    );
+    for host in [
+        "bare.yaml",
+        "ios.yaml",
+        "eos.yaml",
+        "junos.yaml",
+        "own.yaml",
+    ] {
+        let guard = guard_of(&workspace, host);
+        for (line, run) in [
+            ("re\tload", "reload"),
+            ("\tre\t\tload in 5", "reload in 5"),
+            ("r\te\tl\to\ta\td", "reload"),
+            ("do re\tload", "do reload"),
+            ("show clock; re\tload", "show clock; reload"),
+            ("w\trite er\tase", "write erase"),
+            ("request sy\tstem re\tboot", "request system reboot"),
+            // With IOS's help (#446).
+            ("re?\tload", "reload"),
+            ("re\t?load", "reload"),
+            ("?qre\tload", "reload"),
+            // With the control characters a line editor takes (#375): a
+            // tab that did nothing is not there to be rubbed out.
+            ("show ver\x15re\tload", "reload"),
+            ("rex\t\x08load", "reload"),
+            ("re\t\x1bload", "reload"),
+            // The word `soft` or `cancel` saves only the command it is in.
+            (
+                "clear ip bgp * soft\tin; re\tload",
+                "clear ip bgp * soft in; reload",
+            ),
+            ("reload cancel\t; re\tload", "reload cancel ; reload"),
+        ] {
+            let Some((_, named)) = asked_about(&guard, line) else {
+                panic!("{line:?} passed on {host}");
+            };
+            assert_eq!(named, run, "{line:?} on {host}");
+        }
+    }
+    // Nor does it save what follows a key that drops it.
+    let bare = guard_of(&workspace, "bare.yaml");
+    for line in [
+        "reload cancel\t\x03re\tload",
+        "clear ip bgp * soft\t\x15re\tload",
+    ] {
+        assert!(asked_about(&bare, line).is_some(), "{line:?} passed");
+    }
+    // Words that begin as `soft` does, and a VRF named soft.
+    let junos = guard_of(&workspace, "junos.yaml");
+    assert!(asked_about(&junos, "request system soft\tware add /var/tmp/x.tgz").is_some());
+    let ios = guard_of(&workspace, "ios.yaml");
+    assert!(asked_about(&ios, "clear ip bgp * vr\tf soft").is_some());
+}
+
+// Every shipped command, from its shortest form, with a tab inside its
+// first word, and between its words.
+#[test]
+fn every_shipped_command_is_still_caught_with_tabs_in_it() {
+    let listed = built_in_platforms();
+    let mut lists = vec![(None, EVERYWHERE)];
+    lists.extend(
+        BUILT_IN_PLATFORMS
+            .iter()
+            .map(|platform| (Some(platform.name), platform.guarded_commands)),
+    );
+    for (platform, commands) in lists {
+        let guard = CommandGuard::for_platform(platform, &listed);
+        for command in commands.iter().copied() {
+            let line = shortest_line(command);
+            for variant in [
+                format!("{}\t{}", &line[..1], &line[1..]),
+                line.replace(' ', "\t"),
+                format!("\t{line}\t"),
+            ] {
+                assert!(
+                    asked_about(&guard, &variant).is_some(),
+                    "{platform:?}: {variant:?} passed"
+                );
+            }
+        }
+    }
+}
+
+// Tabs are ordinary in what is pasted: none of this gets a question it
+// would not get with blanks in their place.
+#[test]
+fn ordinary_text_with_tabs_sends_without_a_question() {
+    let text = "\
+Interface\tStatus\tProtocol\tDescription
+GigabitEthernet0/1\tup\tup\tuplink to core
+GigabitEthernet0/2\tadministratively down\tdown\treload pending
+Gi1/0/1\tconnected\t10\ta-full\ta-1000\t10/100/1000BaseTX
+Fa0/1\tnotconnect\t1\tauto\tauto
+Eth1/1\t--\teth\taccess\tup\tnone
+ge-0/0/0\tup\tup\tinet\t192.0.2.1/30
+ethernet-1/1\tenable\tup\t100G
+Host\tAddress\tSite\tLast reload
+r1\t192.0.2.1\tams\t2026-12-01
+fw1\t192.0.2.7\tfra\terase planned
+192.0.2.0/24\t10\tformat\tyes
+VLAN\tName\tStatus\tPorts
+10\tusers\tactive\tGi1/0/1, Gi1/0/2
+1\ta\tb\tc
+Neighbor\tV\tAS\tMsgRcvd\tMsgSent\tUp/Down
+no\tyes\tno
+in\tout\terrors
+interface GigabitEthernet0/1
+\tdescription uplink\tto core
+\tip address 192.0.2.1 255.255.255.252
+\tno shutdown
+\t\tservice-policy output\tQOS
+router bgp 65000
+\tneighbor 192.0.2.2 remote-as 65001
+\taddress-family ipv4 unicast
+\t\tneighbor 192.0.2.2 activate
+\tshutdown
+system {
+\thost-name r1;
+\tservices {
+\t\tssh;
+\t}
+}
+while read host; do
+\tif ping -c1 $host; then
+\t\techo\t$host\tup
+\tfi
+done
+all:\tbuild test
+\tcargo build
+clear ip bgp * soft\tin
+clear ip bgp 192.0.2.1 soft\tout
+reload cancel\t! the change is confirmed
+reload can\tcel
+show running-config |\tformat\tjson
+show run | format\tjson
+write\tmemory
+wr\tmem
+show\treload
+";
+    let listed = built_in_platforms();
+    let platforms: Vec<Option<&str>> = std::iter::once(None)
+        .chain(BUILT_IN_PLATFORMS.iter().map(|shipped| Some(shipped.name)))
+        .collect();
+    let gate = PasteGate::new();
+    let rules = PasteRules {
+        guard_outside_production: true,
+        ..PasteRules::OFF
+    };
+    for platform in platforms {
+        let guard = CommandGuard::for_platform(platform, &listed);
+        // The text asks nothing with blanks, so nothing below hides a
+        // question that was there before.
+        assert_eq!(
+            guard.check(text.replace('\t', " ").lines()),
+            [],
+            "{platform:?}"
+        );
+        let planned = gate.plan(R1, text, now(LAB, guard), rules);
+        assert_eq!(planned.plan.guarded, [], "{platform:?}");
+        assert!(!planned.plan.confirm, "{platform:?}");
+    }
+}
+
+#[test]
+fn a_paste_and_a_group_paste_ask_about_a_command_with_a_tab_in_it() {
+    let gate = PasteGate::new();
+    let guard = CommandGuard::everywhere();
+    let rules = PasteRules {
+        guard_outside_production: true,
+        ..PasteRules::OFF
+    };
+    let planned = gate.plan(R1, "show clock\nre\tload\n", now(LAB, guard.clone()), rules);
+    assert!(planned.plan.confirm);
+    assert_eq!(planned.plan.guarded.len(), 1);
+    let hit = &planned.plan.guarded[0];
+    assert_eq!((hit.number, hit.line.as_str()), (2, "reload"));
+    assert_eq!(
+        gate.pasted(
+            Some(&planned.token),
+            R1,
+            b"re\tload\r",
+            None,
+            now(LAB, guard.clone())
+        ),
+        Err(PasteRefused::NotApproved)
+    );
+
+    let group = gate.plan_group(
+        &[
+            (R1, Some("re\tload\n"), now(LAB, guard.clone())),
+            (R2, Some("Gi0/1\tup\n"), now(LAB, guard.clone())),
+        ],
+        rules,
+        1,
+    );
+    assert!(group.plan.confirm);
+    assert_eq!(group.plan.members[0].guarded.len(), 1);
+    assert!(group.plan.members[1].guarded.is_empty());
+}

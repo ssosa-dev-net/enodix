@@ -812,6 +812,55 @@ fn control_characters_do_not_hide_a_guarded_command() {
     assert!(AntiIdleText::new(" ").why_asked_every_time().is_none());
 }
 
+/// The text is typed again at every interval (#462): what it leaves on the
+/// command line and what it begins with make one line.
+#[test]
+fn a_text_that_runs_a_guarded_command_only_when_repeated_is_guarded() {
+    let guard = CommandGuard::everywhere();
+    for text in [
+        "load\rre",
+        "load\nre",
+        "oad in 5\r\nrel",
+        "erase\rwrite ",
+        "oad\rshow clock; rel",
+        // With what hides a command inside one line: a tab, IOS's help,
+        // control characters.
+        "load\rr\te",
+        "\tload\rre",
+        "load\rre?",
+        "load\rrex\u{8}",
+        "\u{8}load\rrex",
+        "load\rshow\u{15}re",
+        // Run with no Enter: Ctrl-O in readline, Ctrl-Z in IOS
+        // configuration mode.
+        "load\u{f}re",
+        "load\u{1a}re",
+    ] {
+        let checked = AntiIdleText::new(text).guarded_by(&guard);
+        assert!(checked.guarded().is_some(), "{text:?}");
+    }
+    for text in [
+        " ",
+        "\r",
+        "\n",
+        " \u{8}",
+        "Z",
+        "re",
+        "show clock\r",
+        "\rshow clock",
+        "show clock\rshow ver",
+        "\u{15}show clock\r",
+        "load\r",
+        "load\rre\r",
+    ] {
+        assert_eq!(
+            AntiIdleText::new(text).guarded_by(&guard).guarded(),
+            None,
+            "{text:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guarded_command_hidden_by_control_characters_is_never_typed_even_approved() {
     let server = TestSshServer::start().await;
@@ -819,6 +868,7 @@ async fn a_guarded_command_hidden_by_control_characters_is_never_typed_even_appr
         "reload\0\r",
         "x\u{15}reload\r",
         "rel\u{8}\u{8}\u{8}reload\r",
+        "load\rre",
     ] {
         let target = host_target(
             &server,

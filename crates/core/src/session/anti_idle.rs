@@ -161,23 +161,14 @@ impl AntiIdleText {
     /// with control characters dropped, with them read as spaces, and as a
     /// device's line editor would leave them (backspace and DEL erase a
     /// character, Ctrl-W a word, Ctrl-U the line); a hit in any refuses it.
+    ///
+    /// The text is typed again at every interval, so it is also checked
+    /// twice over (#462): `load`, Enter, `re` leaves `re` on the line, and
+    /// the next time completes `reload`. Two in a row hold every line the
+    /// text runs, as each Enter in it begins a new one.
     pub fn guarded_by(mut self, guard: &CommandGuard) -> Self {
-        let dropped: String = self.text.chars().filter(|c| !is_hiding(*c)).collect();
-        let spaced: String = self
-            .text
-            .chars()
-            .map(|c| if is_hiding(c) { ' ' } else { c })
-            .collect();
-        let edited = line_edited(&self.text);
-        self.guarded = [self.text.as_str(), &dropped, &spaced, &edited]
-            .into_iter()
-            .find_map(|variant| {
-                guard
-                    .check(variant.split(['\r', '\n']))
-                    .into_iter()
-                    .next()
-                    .map(|hit| hit.command)
-            });
+        self.guarded =
+            guarded_in(&self.text, guard).or_else(|| guarded_in(&self.text.repeat(2), guard));
         self
     }
 
@@ -426,6 +417,28 @@ impl AntiIdleTimer {
             None => std::future::pending().await,
         }
     }
+}
+
+/// The guarded command that `typed` runs, if any
+/// ([`AntiIdleText::guarded_by`]).
+fn guarded_in(typed: &str, guard: &CommandGuard) -> Option<String> {
+    let dropped: String = typed.chars().filter(|c| !is_hiding(*c)).collect();
+    let spaced: String = typed
+        .chars()
+        .map(|c| if is_hiding(c) { ' ' } else { c })
+        .collect();
+    let edited = line_edited(typed);
+    // Keys that run the line as Enter does: Ctrl-O in readline, Ctrl-Z in
+    // IOS configuration mode.
+    let run = typed.replace(['\u{f}', '\u{1a}'], "\r");
+    let variants = [typed, &dropped, &spaced, &edited, &run];
+    variants.iter().find_map(|variant| {
+        guard
+            .check(variant.split(['\r', '\n']))
+            .into_iter()
+            .next()
+            .map(|hit| hit.command)
+    })
 }
 
 /// A character that could hide a command from the guard: a control

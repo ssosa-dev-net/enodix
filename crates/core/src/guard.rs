@@ -54,6 +54,13 @@
 //! at `--More--`: a line that begins with a `?` is also read without the
 //! key that ends the list (`?qreload` runs `reload`).
 //!
+//! A line with tabs in it is also read without them (#462), on every host.
+//! A tab completes a word; after a start that is ambiguous it leaves the
+//! line as it was, so `re`, a tab, `load` and Enter run `reload`. A tab
+//! after a command that is left alone (below) stays a blank there, as the
+//! word before it is whole: `clear ip bgp * soft`, a tab and `in` ask
+//! nothing.
+//!
 //! Some lines that begin as one of the app's guarded commands are left
 //! alone: `reload cancel` (it stops a scheduled reload), a `clear` with the
 //! word `soft` in it, not as a VRF's name (a soft BGP reset keeps the
@@ -87,7 +94,11 @@
 //! shell's syntax (`bash -c "reboot"`, `'reboot'`, `r\eboot`). A command split over
 //! two lines. A configuration change that cuts the device off (an ACL, `shutdown` on
 //! the management interface) is not a command the guard knows; a workspace
-//! adds such commands to its definitions.
+//! adds such commands to its definitions. A shell's wildcards, in a path or
+//! a name: `/sbin/re?oot` runs `/sbin/reboot`, and so do `/sbin/reb*` and
+//! `/sbin/re[b]oot` (#462). A line in which one tab separates words and
+//! another does nothing inside a word (`configure`, a tab, `re`, a tab,
+//! `place`): all of its tabs are read as blanks, or none.
 
 use serde::Serialize;
 
@@ -419,17 +430,18 @@ impl CommandGuard {
     /// order given. A line with control characters in it is read as the
     /// device may run it ([`readings`], #375): `^U` (or `^C`) then
     /// `reload` runs `reload`. So is one with a `?` (#446): `reload?` runs
-    /// `reload`. The hit then names the line as the first reading that
-    /// matches has it, those without the `?` before the line as written,
-    /// with no control character in it.
+    /// `reload`, and one with a tab inside a word (#462). The hit then
+    /// names the line as the first reading that matches has it, those
+    /// without the `?` before the line as written, with no control
+    /// character in it.
     pub fn check<'a>(&self, lines: impl IntoIterator<Item = &'a str>) -> Vec<GuardHit> {
         lines
             .into_iter()
             .enumerate()
             .filter_map(|(index, line)| {
-                let (read, command) = readings(line)
-                    .into_iter()
-                    .find_map(|read| Some((read.clone(), self.matching(&read)?)))?;
+                let (read, command) = self
+                    .first_match(line)
+                    .or_else(|| self.first_match_without_tabs(line))?;
                 // Named with no control character in it (the raw line may
                 // be the reading that matched).
                 let named: String = read
@@ -445,11 +457,68 @@ impl CommandGuard {
             })
             .collect()
     }
+
+    /// The first of the [`readings`] of `line` that runs a guarded command,
+    /// and the command.
+    fn first_match(&self, line: &str) -> Option<(String, &GuardedCommand)> {
+        readings(line)
+            .into_iter()
+            .find_map(|read| Some((read.clone(), self.matching(&read)?)))
+    }
+
+    /// [`Self::first_match`] of `line` without its tabs (#462), if it has
+    /// any inside: tabs around it (an indented configuration) join nothing.
+    /// They are taken out before the line is read, as a tab that completed
+    /// nothing never was in the line. So a line with tabs is read twice,
+    /// however many it has, and once more only when all of them taken out
+    /// make a guarded command: then with those kept that come after a
+    /// command that is left alone ([`without_tabs`]). Never in a line with
+    /// a control character, which may rub that command out or begin
+    /// another one after it.
+    fn first_match_without_tabs(&self, line: &str) -> Option<(String, &GuardedCommand)> {
+        if !line.trim().contains('\t') {
+            return None;
+        }
+        let hit = self.first_match(&line.replace('\t', ""))?;
+        if line.chars().any(crate::paste::is_control) {
+            return Some(hit);
+        }
+        self.first_match(&without_tabs(line))
+    }
 }
 
-/// The ways a device may read `line`: [`control_readings`], and, when it
-/// has a `?` in it, the same with every `?` removed (#446), since IOS shows
-/// help at a `?` and keeps it out of the line. It is removed both from the
+/// The longest start of a line, in bytes, in which [`without_tabs`] looks
+/// for a command that is left alone, so that a long line with many tabs is
+/// not read again for each. Past it a tab is taken out, which only asks.
+const LEFT_ALONE_WITHIN: usize = 1000;
+
+/// `line` with its tabs taken out, but for those after a command that is
+/// left alone, which are blanks: `reload cancel`, a tab and a comment is
+/// still `reload cancel`.
+fn without_tabs(line: &str) -> String {
+    let mut joined = String::with_capacity(line.len());
+    for (index, piece) in line.split('\t').enumerate() {
+        if index > 0 && joined.len() <= LEFT_ALONE_WITHIN && ends_left_alone(&joined) {
+            joined.push(' ');
+        }
+        joined.push_str(piece);
+    }
+    joined
+}
+
+/// Whether the last command in `line` is left alone ([`left_alone`]).
+fn ends_left_alone(line: &str) -> bool {
+    let line = line.to_lowercase();
+    parts(&line)
+        .pop()
+        .and_then(|(part, piped)| Some(left_alone(&command_words(part)?, piped)))
+        .unwrap_or(false)
+}
+
+/// The ways a device may read `line`, its tabs as blanks (without them:
+/// [`CommandGuard::first_match_without_tabs`]): [`control_readings`], and,
+/// when it has a `?` in it, the same with every `?` removed (#446), since
+/// IOS shows help at a `?` and keeps it out of the line. It is removed both from the
 /// line before it is read and from what is read, as devices may differ in
 /// whether a control character acts on the `?`: `reloadx?` and a
 /// backspace runs `reload` where the `?` never was in the line. These come
