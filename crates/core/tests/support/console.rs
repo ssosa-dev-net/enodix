@@ -22,13 +22,14 @@
 //! enable secrets and every line taken (with the open of the port it came
 //! in on) are kept for the tests to read.
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use super::line::read_within;
 use super::serial::VirtualDevice;
 use super::{PASSWORD, USERNAME};
 
@@ -164,19 +165,17 @@ fn serve(device: &VirtualDevice, seen: &Mutex<Seen>, stop: &AtomicBool) {
 
 /// Serves one open of the port until the session closes it.
 fn serve_open(mut stream: TcpStream, open: usize, seen: &Mutex<Seen>, stop: &AtomicBool) {
-    stream
-        .set_read_timeout(Some(Duration::from_millis(20)))
-        .unwrap();
     let mut line = Vec::new();
     let mut buffer = [0; 1024];
     while !stop.load(Ordering::SeqCst) {
-        let count = match stream.read(&mut buffer) {
-            Ok(0) => return,
-            Ok(count) => count,
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                continue
-            }
-            Err(_) => return,
+        // Never on a read timeout: on Windows one that ran out just as bytes
+        // came failed the read, the console took that for the end of the
+        // line, and the login answer it was sent got no reply
+        // (`support::line`, #394, #255).
+        let count = match read_within(&stream, &mut buffer, Duration::from_millis(20)) {
+            Ok(None) => continue,
+            Ok(Some(count)) if count > 0 => count,
+            _ => return,
         };
         for &byte in &buffer[..count] {
             match byte {

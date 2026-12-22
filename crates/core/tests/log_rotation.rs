@@ -378,9 +378,14 @@ async fn a_raw_log_that_cannot_be_written_stops_the_logging_and_not_the_session(
         failure.path.to_string_lossy().ends_with(".raw"),
         "{failure:?}"
     );
-    // The session goes on.
-    let echoed = session.run("lines 1").await;
-    assert!(String::from_utf8_lossy(&echoed).contains("line 1"));
+    // The session goes on. The first prompt may come only after the failure, so
+    // it is the prompt after the answer that is waited for.
+    session
+        .manager
+        .write(session.id, b"lines 1\r".to_vec())
+        .unwrap();
+    let answered = [b"line 1\r\n", PROMPT].concat();
+    output_ending_with(&mut session.events, &answered).await;
     session.close().await;
 }
 
