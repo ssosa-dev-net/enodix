@@ -143,6 +143,23 @@ test("a proxy the host sets is checked before it is saved", async () => {
   expect(saved.at(-1)?.proxy).toBe("off");
 });
 
+test("a break sequence is written with its control characters spelled out", async () => {
+  const sequence = "\r~b\x1d\\";
+  await start(
+    own({ break_sequence: sequence }),
+    effective({
+      break_sequence: { value: sequence, origin: { kind: "host" } },
+    }),
+  );
+  expect(field("break_sequence").value).toBe("\\r~b\\x1d\\\\");
+  await type("break_sequence", "\\x1Cb\\r");
+  expect(saved.at(-1)?.break_sequence).toBe("\x1cb\r");
+
+  await type("break_sequence", "~".repeat(33));
+  expect(text("[data-setting-error=break_sequence]")).toContain("32 bytes");
+  expect(saved).toHaveLength(1);
+});
+
 test("the proxy login names a secret, offered from the stored ones", async () => {
   profiles.view.secrets = ["corp-proxy", "netbox-token"];
   await start(own({ proxy: "http://10.0.0.1:3128" }), effective({}));

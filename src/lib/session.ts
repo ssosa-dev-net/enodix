@@ -306,6 +306,26 @@ export interface HostKeyQuestion {
   antiIdle?: AntiIdleQuestion | null;
 }
 
+/** A host's break sequence, as the user is asked about it before Send
+ * break first types it (#136). */
+export interface BreakQuestion {
+  /** What a yes names. */
+  digest: string;
+  /** The sequence, control characters written out. */
+  shown: string;
+  bytes: number;
+  production: boolean;
+  /** Why it cannot be approved for good, if it cannot. */
+  cannotRemember: string | null;
+}
+
+/** The user's yes to a {@link BreakQuestion}: for the tab, or `always` on
+ * this computer. */
+export interface BreakApproval {
+  digest: string;
+  always: boolean;
+}
+
 /** An anti-idle text, as the user is asked about it before it is typed. */
 export interface AntiIdleQuestion {
   /** The text, control characters written out (`\r`, `\n`, ...). */
@@ -449,8 +469,12 @@ export interface Session {
   ): Promise<LineAnswer>;
   /** Input for this session alone (the terminal's replies, mouse reports). */
   write(data: Uint8Array): void;
-  /** Sends a break on the line (serial sessions only). */
-  sendBreak(): void;
+  /** Sends a break after the input before it: the session's own (serial,
+   * telnet), or its host's break sequence, typed (#136). Resolves to the
+   * question to ask first when the user has not approved that sequence:
+   * nothing was sent, and it is called again with their `approval`.
+   * Rejects with why it could not be sent. */
+  sendBreak(approval?: BreakApproval): Promise<BreakQuestion | null>;
   /** Answers the login prompt `question` (its `id`), one answer per
    * question; dropped if another question waits by then. */
   answer(question: number, answers: string[]): void;
@@ -483,8 +507,9 @@ export interface Session {
    * host connects as the host's settings and credential profile are now
    * (#130); a quick connection as it was made. Its events go to the same
    * handlers, starting with `connecting`. Resolves to a note for the
-   * terminal when it logs in otherwise than before (null: none); rejects
-   * with a `ReconnectFailure` when the host is gone or can no longer be
+   * terminal when it logs in otherwise than before (null: none), and what
+   * the app keeps of the session from then on, as its host is now (null:
+   * unchanged); rejects with a `ReconnectFailure` when the host is gone or can no longer be
    * reached that way, or the session is still open.
    */
   /** `automatic`: the automatic reconnect, which follows no change of
@@ -494,7 +519,7 @@ export interface Session {
     size: TerminalSize,
     automatic?: boolean,
     confirmed?: AddressChange[],
-  ): Promise<string | null>;
+  ): Promise<{ note: string | null; record: SessionRecord | null }>;
   /** Forgets the session (closing it if open), when its terminal goes. */
   discard(): void;
   /**
@@ -510,8 +535,9 @@ export interface Session {
    * answered (#220): a session is not given up before it is sent.
    */
   drained(): Promise<void>;
-  /** What the app keeps of the session, as any window shows it. */
-  readonly record: SessionRecord;
+  /** What the app keeps of the session, as any window shows it. A
+   * reconnect may bring another. */
+  record: SessionRecord;
   /**
    * For a session taken over from another window: what it had reported
    * to the windows before (#86). Null for a session opened here.
@@ -587,6 +613,9 @@ export interface SessionRecord {
   /** The host's `local_echo` is on for a telnet or raw session (#357): the
    * session itself shows what is typed. */
   localEcho?: boolean;
+  /** What Send break types in an SSH or raw TCP session, control characters
+   * written out: its host's break sequence (#136). */
+  breakSequence?: string;
 }
 
 /** Why a reconnect did not start (`Session.reconnect` rejects with it):
@@ -1057,7 +1086,14 @@ export async function openSession(
       }),
     write: (data) =>
       sendInOrder(id, "session_write", { data: Array.from(data) }),
-    sendBreak: () => send(id, "session_break", {}),
+    async sendBreak(approval) {
+      for (let queued = writing.get(id); queued; queued = writing.get(id))
+        await queued;
+      return invoke<BreakQuestion | null>("session_break", {
+        id,
+        approval: approval ?? null,
+      });
+    },
     answer: (question, answers) =>
       send(id, "session_answer", { question, answers }),
     decideHostKey: (question, decision) =>
@@ -1086,6 +1122,7 @@ export async function openSession(
       const reconnected = await invoke<{
         consumer: number;
         note: string | null;
+        record: SessionRecord | null;
       }>("session_reconnect", {
         id,
         size,
@@ -1099,7 +1136,10 @@ export async function openSession(
         lost > 0
           ? `${lost} pasted ${lost === 1 ? "line was" : "lines were"} not sent: the connection they were for ended.`
           : null;
-      return [lostNote, reconnected.note].filter(Boolean).join(" ") || null;
+      return {
+        note: [lostNote, reconnected.note].filter(Boolean).join(" ") || null,
+        record: reconnected.record,
+      };
     },
     discard: () => {
       void stopSession(id, "session_discard");

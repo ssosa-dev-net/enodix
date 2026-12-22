@@ -43,6 +43,11 @@
 //! keep everything; a workspace may keep more than an approved value, never
 //! less without a new approval, and until then nothing is deleted.
 //!
+//! An eighth: the break sequence a host's settings name (`break_sequence`,
+//! #136), which Send break types into the device ([`ApprovedBreakSequence`]:
+//! by the SHA-256 of the text, as an anti-idle text, but apart from those:
+//! a yes to the one is none to the other).
+//!
 //! Neither is used until the user has said so on this computer. A
 //! definition is approved by its [digest](PlatformDefinition::digest), so
 //! any change to it (a command, a pattern, a name) asks again; the same
@@ -87,6 +92,7 @@ const CA_FILES: &str = "caFiles";
 const PROXY_COMMANDS: &str = "proxyCommands";
 const ANTI_IDLE_TEXTS: &str = "antiIdleTexts";
 const RETENTIONS: &str = "retentions";
+const BREAK_SEQUENCES: &str = "breakSequences";
 
 /// Why [`Approvals::approve_shown`] approved nothing.
 #[derive(Debug, thiserror::Error)]
@@ -215,6 +221,13 @@ pub struct ApprovedAntiIdleText {
     pub text: String,
 }
 
+/// A break sequence the user approved (#136), kept as an anti-idle text is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedBreakSequence {
+    pub sha256: String,
+    pub text: String,
+}
+
 /// Which retention setting a [`RetentionKey`] approves (#357).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -265,6 +278,8 @@ struct Kept {
     retentions: Vec<RetentionKey>,
     #[serde(default)]
     anti_idle_texts: Vec<ApprovedAntiIdleText>,
+    #[serde(default)]
+    break_sequences: Vec<ApprovedBreakSequence>,
     #[serde(default)]
     ca_files: Vec<CaFileKey>,
     #[serde(default)]
@@ -553,6 +568,39 @@ impl Approvals {
             document.add(
                 ANTI_IDLE_TEXTS,
                 &ApprovedAntiIdleText {
+                    sha256,
+                    text: text.to_owned(),
+                },
+            )
+        })
+    }
+
+    /// Whether the break sequence whose SHA-256 is `sha256` is approved
+    /// (#136).
+    pub fn break_sequence_approved(&self, sha256: &str) -> bool {
+        self.kept()
+            .break_sequences
+            .iter()
+            .any(|kept| kept.sha256 == sha256)
+    }
+
+    /// Approves the break sequence `text` from now on, on every host that
+    /// names it. One the session asks about every time
+    /// ([`crate::session::AntiIdleText::why_asked_every_time`]) is never
+    /// looked up, so approving it changes nothing.
+    pub fn approve_break_sequence(&self, text: &str) -> io::Result<()> {
+        let sha256 = crate::session::AntiIdleText::new(text).digest();
+        self.update(|kept, document| {
+            if kept
+                .break_sequences
+                .iter()
+                .any(|kept| kept.sha256 == sha256)
+            {
+                return Ok(());
+            }
+            document.add(
+                BREAK_SEQUENCES,
+                &ApprovedBreakSequence {
                     sha256,
                     text: text.to_owned(),
                 },

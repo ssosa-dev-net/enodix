@@ -11,6 +11,7 @@ export type ApprovalKind =
   | "caFile"
   | "proxyCommand"
   | "antiIdleText"
+  | "breakSequence"
   | "retention"
   | "agentForwarding"
   | "portForward";

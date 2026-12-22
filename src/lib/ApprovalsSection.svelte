@@ -126,7 +126,7 @@
     keeps it until it ends: an open session goes on with its forwards, the
     forwarded agent, its proxy command, its anti-idle text and the log folder it
     writes to (Stop in the session's Forwarding list closes a forward sooner).
-    Old logs stop being deleted at once.
+    Old logs stop being deleted at once, and Send break asks again at once.
   </p>
   <p class="hint">
     Not in this list: your own forwards (in the host's settings), trusted host

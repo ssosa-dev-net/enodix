@@ -78,6 +78,7 @@ use enodix_core::session::{
     TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus, Transport,
     TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
 };
+use enodix_core::session::{BreakPlan, BreakQuestion};
 use enodix_core::steps::{Recordings, StepRuns};
 use enodix_core::template::Variables;
 use enodix_core::update::{InstallKind, UpdateChecker, UpdateSource, UpdateStatus};
@@ -4200,6 +4201,7 @@ fn host_options(
             .unwrap_or_default(),
         Transport::Telnet | Transport::Raw | Transport::Serial | Transport::Local => Vec::new(),
     };
+    let resolved = workspace.resolve_host(host);
     OpenOptions {
         log: shell
             .log_folder(Some(workspace))
@@ -4210,10 +4212,12 @@ fn host_options(
         // or connection does not.
         login_banner: true,
         forwards,
-        encoding: workspace
-            .resolve_host(host)
+        encoding: resolved
+            .as_ref()
             .map(|host| host.settings.encoding.value)
             .unwrap_or_default(),
+        // Typed by Send break where the session has no break (#136).
+        break_sequence: resolved.as_ref().and_then(|host| host.break_sequence()),
         // A host session asks the user first whatever this says.
         forward_agent_without_asking: false,
         // A terminal opens the user's own forwards of the host, kept on
@@ -4687,6 +4691,9 @@ struct Reconnected {
     /// When it logs in otherwise than the session did, or reconnects as
     /// made: what the terminal tells the user (#130).
     note: Option<String>,
+    /// What the app keeps of the session now, if it was worked out again:
+    /// its host's break sequence may be another (#136).
+    record: Option<SessionRecord>,
 }
 
 /// Why a reconnect did not start, as the interface shows it: the reason,
@@ -4771,6 +4778,7 @@ async fn session_reconnect(
     // Read before the login is: a lock meanwhile refuses to keep it (#96).
     let logins_as_of = manager.logins_generation();
     // A quick connection has no origin: it reconnects as made.
+    let mut record = None;
     let worked_out = match manager.origin(session).map_err(failed)? {
         None => None,
         Some(origin) => {
@@ -4791,9 +4799,11 @@ async fn session_reconnect(
                 Err(refused) => return Err(refused.into()),
                 Ok(Reconnection::AsMade { note }) => Some((None, note)),
                 Ok(Reconnection::Again(host)) => {
-                    // Its Backspace and Delete keys are the host's now (#100).
+                    // Its Backspace and Delete keys (#100) and its break
+                    // sequence (#136) are the host's now.
                     if let Some(workspace) = guard.as_ref() {
-                        records.reconnected(session, workspace);
+                        let transport = host.target.transport();
+                        record = records.reconnected(session, transport, workspace);
                     }
                     let options = open
                         .as_ref()
@@ -4842,6 +4852,7 @@ async fn session_reconnect(
     Ok(Reconnected {
         consumer: consumer.get(),
         note,
+        record,
     })
 }
 
@@ -5886,18 +5897,56 @@ fn session_resize(manager: State<'_, SessionManager>, id: u64, size: Size) -> Re
         .map_err(|error| error.to_string())
 }
 
-/// Sends a break on a serial session's line. As the user's typing, it
-/// takes the session back from a script that drives it (#161).
+/// The user's yes to the break sequence a [`BreakQuestion`] showed (#136).
+#[derive(Deserialize)]
+struct BreakApproval {
+    /// The question's.
+    digest: String,
+    /// On this computer, not only in this tab.
+    always: bool,
+}
+
+/// Sends a break on the session `id`: its own on a serial line or telnet,
+/// else the host's break sequence, typed (#136). Answers the question to
+/// ask when the user has not approved that sequence yet: nothing was sent,
+/// and the call is made again with their `approval`. As the user's typing,
+/// a break takes the session back from a script that drives it (#161); a
+/// typed one, as any key, also stops a snippet's steps, and is itself not
+/// sent when it did either.
 #[tauri::command]
 fn session_break(
     manager: State<'_, SessionManager>,
+    runs: State<'_, StepRuns>,
     scripts: State<'_, ScriptSessions>,
+    recordings: State<'_, Recordings>,
     id: u64,
-) -> Result<(), String> {
-    scripts.user_break(SessionId(id));
-    manager
-        .send_break(SessionId(id))
-        .map_err(|error| error.to_string())
+    approval: Option<BreakApproval>,
+) -> Result<Option<BreakQuestion>, String> {
+    let session = SessionId(id);
+    let said = |error: enodix_core::session::SessionError| error.to_string();
+    if let Some(BreakApproval { digest, always }) = approval {
+        manager
+            .approve_break(session, &digest, always)
+            .map_err(said)?;
+    }
+    match manager.plan_break(session).map_err(said)? {
+        BreakPlan::Ask(question) => return Ok(Some(question)),
+        BreakPlan::Signal => {
+            scripts.user_break(session);
+            manager.send_break(session).map_err(said)?;
+        }
+        BreakPlan::Type(text) => {
+            let typed = InputOrigin::Typed;
+            let targets = runs.user_input_of(vec![session], typed, None);
+            let targets = scripts.user_input_of(targets, typed, None).targets;
+            if !targets.is_empty() {
+                manager.send_break(session).map_err(said)?;
+                scripts.user_wrote(&targets, text.as_bytes());
+                recordings.input(session, typed, text.as_bytes());
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Starts an XMODEM, YMODEM or ZMODEM transfer on the session `id` (#47,

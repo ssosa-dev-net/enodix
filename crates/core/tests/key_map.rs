@@ -262,7 +262,7 @@ fn a_reconnected_session_takes_the_keys_its_host_has_now() {
         records.route_input(&[session], InputOrigin::Typed, b"\x7f"),
         vec![(vec![session], b"\x7f".to_vec())]
     );
-    records.reconnected(session, &workspace);
+    records.reconnected(session, Transport::Ssh, &workspace);
     assert_eq!(
         records.route_input(&[session], InputOrigin::Typed, b"\x7f"),
         vec![(vec![session], b"\x08".to_vec())]
@@ -281,7 +281,7 @@ fn a_reconnected_session_takes_the_keys_its_host_has_now() {
         .unwrap(),
     );
     workspace.delete_host(&HostId::new("Old/sw1.yaml")).unwrap();
-    records.reconnected(SessionId(2), &workspace);
+    records.reconnected(SessionId(2), Transport::Ssh, &workspace);
     assert_eq!(
         records.route_input(&[SessionId(2)], InputOrigin::Typed, b"\x7f"),
         vec![(vec![SessionId(2)], b"\x08".to_vec())]
@@ -667,8 +667,8 @@ fn a_host_sends_the_keys_of_its_terminal_type_over_ssh_and_telnet_only() {
     let mut host = workspace.host(&id).unwrap().clone();
     host.settings.terminal_type = Some(TerminalType::Ansi);
     workspace.write_host(&host).unwrap();
-    records.reconnected(SessionId(1), &workspace);
-    records.reconnected(SessionId(3), &workspace);
+    records.reconnected(SessionId(1), Transport::Ssh, &workspace);
+    records.reconnected(SessionId(3), Transport::Serial, &workspace);
     assert_eq!(
         records.route_input(&[SessionId(1)], InputOrigin::Typed, b"\x1b[H"),
         vec![(vec![SessionId(1)], b"\x1b[H".to_vec())]

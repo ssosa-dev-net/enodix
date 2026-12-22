@@ -1710,7 +1710,7 @@ good is kept on this computer, and **Preferences → Approvals on this
 computer** lists all of it, for every workspace:
 
 - platform definitions, backup on login, proxy commands, anti-idle texts,
-  CA files, log folders and retentions that delete (`approvals.json`);
+  break sequences, CA files, log folders and retentions that delete (`approvals.json`);
 - the hosts your SSH agent is always forwarded to
   (`agent_forwarding.json`);
 - the port forwards of a workspace that always open
@@ -1742,7 +1742,8 @@ The tab says after each save whether it approved.
   same tab too), job, host of a running job or backup asks again, or is
   refused where nobody can answer. The same goes for a duplicate of a tab,
   and for a tab whose workspace is no longer open, which otherwise
-  reconnects as it was made. Three of them stop without a question while you
+  reconnects as it was made. A break sequence asks at the next **Send
+  break**, in an open session too. Three of them stop without a question while you
   connect:
   - a retention: no old log is deleted any more, not even when an open
     session's log starts a new file;
@@ -1928,8 +1929,13 @@ taken as its first and use the logins without asking.
   `^P`, `^N`, `^R`, `^Y`, `^_`, a shell's Escape with `p`, `n`, `<`, `.` or
   `_`): what it runs cannot be read from it. A shell's `!!`, which does the
   same, is not looked for. Nor is one with a character the host's encoding
-  cannot hold, which would reach the device as `?`, the help key. While
-  the card waits, the session waits too; opening many such hosts at once
+  cannot hold, which would reach the device as `?`, the help key. Its break
+  sequence (`break_sequence`), which **Send break** types into an SSH or raw
+  TCP session, is held to the same rules and approved apart from anti-idle
+  texts; nor is it sent when it makes such a command together with the
+  host's anti-idle text (`re` after `load` and Enter), and nothing of it is
+  sent before you press **Send break** and say yes to the text shown. While
+  the anti-idle card waits, the session waits too; opening many such hosts at once
   shows one card per tab. That covers SSH, telnet and raw TCP sessions alike, a raw port
   on this computer included. What a
   workspace can still cause: the snippets you choose to run send what

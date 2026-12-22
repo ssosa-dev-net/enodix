@@ -179,6 +179,8 @@ pub struct ExportedSettings {
     /// The text typed into the device at each anti-idle interval; `None`:
     /// nothing the device shows.
     pub anti_idle_send: Option<String>,
+    /// What Send break types in an SSH or raw TCP session (#136).
+    pub break_sequence: Option<String>,
     pub logging: bool,
     /// Whether uploads are checked on the device (#166).
     pub verify_uploads: bool,
@@ -494,6 +496,10 @@ fn exported_settings(resolved: &ResolvedHost) -> ExportedSettings {
             .anti_idle_send
             .as_ref()
             .map(|send| send.value.clone()),
+        break_sequence: settings
+            .break_sequence
+            .as_ref()
+            .map(|text| text.value.clone()),
         logging: settings.logging.value,
         verify_uploads: settings.verify_uploads.value,
         auto_reconnect: settings.auto_reconnect.value,

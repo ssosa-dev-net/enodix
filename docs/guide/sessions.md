@@ -440,8 +440,8 @@ connection, so it reconnects by itself; one the device closes does not.
   the default keys, and a separate session window keeps its own.
 - **Keymap**: under **Key bindings**, the **Keymap** maps any key to what you
   choose: **text** sent to the session (typed, or pasted when it holds a line
-  break: see below), a **snippet**, **Break** (serial and telnet sessions; on
-  others the terminal says there is none), or one of the app's actions (a
+  break: see below), a **snippet**, **Break** (as **Send break**, see
+  [Break](#break); where there is none the terminal says so), or one of the app's actions (a
   second key for it). Click the key field, press the keys, choose what it
   does and press **Add**. It is yours alone, kept with your other
   preferences on this computer; a workspace cannot remap keys. A held key
@@ -1380,8 +1380,8 @@ The console server's own escape character (`Ctrl+]`, `~` after an Enter)
 may also stand in the file: turn it off for the port if transfers stop at
 the same place. While a transfer runs, the app still checks that a quiet
 telnet connection is alive, which puts nothing in the file, but types no
-anti-idle text, answers no login question, and holds a break as it holds
-what you type. If the connection drops, the transfer ends and the bar says
+anti-idle text, answers no login question, and holds a [break](#break) as it
+holds what you type. If the connection drops, the transfer ends and the bar says
 so. If you close the session, the device is told to stop first, as its
 console line stays up behind the console server.
 
@@ -1496,8 +1496,8 @@ even to a host you always forward to. A quick connection never does.
 
 Everything you allowed for good because a workspace asked is listed in
 **Preferences → Approvals on this computer**: agents always forwarded, port
-forwards always opened, proxy commands, anti-idle texts and CA files, and
-with them log folders, platform definitions, backups on login and retentions
+forwards always opened, proxy commands, anti-idle texts, break sequences and
+CA files, and with them log folders, platform definitions, backups on login and retentions
 that delete old history. Open a row to read exactly what it covers. Each
 says when you gave it, or "date not recorded" for one given before the app
 kept dates.
@@ -1507,7 +1507,8 @@ them all, for every workspace. The question comes back at the next
 connection (a reconnect in the same tab included), job or backup. A session
 that is already open keeps its forwards, the forwarded agent, its proxy
 command, its anti-idle text and its log folder until it ends: close the tab,
-or stop a forward in the session's header, to end it now. Old logs stop being
+or stop a forward in the session's header, to end it now. **Send break** asks
+again at once, also in an open session. Old logs stop being
 deleted at once, an open Files tab stops running the checksum command of a
 definition you took back, and an open telnet or serial session gives no
 further login answer by it. If the approvals cannot be read when its device
@@ -1529,8 +1530,8 @@ telnet. A raw session goes through the host's SSH jump host like a telnet one
 does: only the leg from the jump host to the device is in the clear.
 
 A raw host takes no login answers: the device's prompts are yours to answer,
-whatever **Answer the login** says. It has no break (Send break is not
-offered), and jobs and the Files tab leave it alone (see
+whatever **Answer the login** says. It has no break of its own
+([Break](#break)), and jobs and the Files tab leave it alone (see
 [Jobs](jobs.md) and [Files](files.md)).
 
 Two settings, for telnet and raw hosts, are in the host editor and can be
@@ -1567,6 +1568,45 @@ set on a folder like the others:
   echo gets the same treatment.
 
 Both apply to the next connection.
+
+## Break
+
+**Send break** in the session's menu interrupts a device's boot, to reach
+ROMMON or a boot loader. What it sends depends on the session:
+
+- **Serial**: a break on the line, held for a moment.
+- **Telnet**: the BREAK command, which a console server turns into a break on
+  the device's line.
+- **SSH and raw TCP** sessions have no break of their own here (the SSH
+  library the app uses cannot send SSH's break request). Set the host's
+  **Break sequence** (`break_sequence`) to what your console server takes for
+  one, and **Send break** types it. Its manual says which: an Opengear takes
+  `~b` typed right after Enter, an Avocent ACS `~break`, unless someone
+  changed it there. A raw TCP port often has none. Without a break sequence
+  the entry is not in the menu.
+
+The sequence comes from the workspace, which others may write, and it is
+typed into the device exactly as if you typed it. So the first **Send break**
+shows it, control characters written out, and asks: **Always send** approves
+that text on this computer, **Send in this tab** holds for the tab and its
+reconnects, **Do not send** sends nothing. A changed text asks again, and so
+does one you [took back](#taking-an-approval-back). One
+with a line break or another control character is asked about in each tab.
+A sequence is never sent, and the terminal says why, when an anti-idle text
+would not be (see
+[Commands that take a device down](#commands-that-take-a-device-down)): when
+it runs a guarded command, also only once it is typed again; when it holds a
+key that brings back earlier text; or when the host's `encoding` cannot hold
+it. Nor is it sent when it makes a guarded command together with the host's
+anti-idle text (`re`, with an anti-idle text of `load` and Enter).
+
+The session takes the host's sequence when it connects: after a change,
+reconnect the tab.
+
+It counts as typing: it stops a paste being sent, a snippet's steps or a
+script's hold on the session (and is then not sent itself: press it again),
+waits for the end of a file transfer, and stands in the session log where the
+device echoes it. It goes to this session only, also in the multi-send group.
 
 ## Telnet over TLS
 
