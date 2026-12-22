@@ -1017,6 +1017,7 @@ pub(super) fn session_windows_close_files(
     app: AppHandle,
     window: WebviewWindow,
     tabs: State<'_, Tabs>,
+    records: State<'_, SessionRecords>,
 ) -> Result<(), String> {
     if calling_window(&window)? != WindowId::MAIN {
         return Err("only the main window switches workspace".into());
@@ -1042,6 +1043,7 @@ pub(super) fn session_windows_close_files(
             let _ = webview.destroy();
         }
     }
+    announce(&app, &tabs, &records);
     Ok(())
 }
 
@@ -1060,26 +1062,27 @@ struct HostsMoved<'a> {
 /// (#463): the Files tabs of every session window follow them (the core's
 /// `move_session_window_files`), and each page is told; a window left
 /// without a tab is destroyed. The main page asked for the move and follows
-/// it by itself.
+/// it by itself. Returns whether a window closed or its tabs changed: the
+/// windows are then to be told of the session windows (`announce`).
 pub(super) fn hosts_moved(
     app: &AppHandle,
     tabs: &Tabs,
     workspace: &WorkspaceView,
     moves: &[HostMove],
-) {
+) -> bool {
     if moves.is_empty() {
-        return;
+        return false;
     }
-    let (closed, views) = {
+    let (closed, changed, views) = {
         let mut windows = tabs.lock();
-        let (closed, _) = windows.move_session_window_files(moves);
+        let (closed, changed) = windows.move_session_window_files(moves);
         let views: Vec<_> = windows
             .windows()
             .into_iter()
             .filter(|window| *window != WindowId::MAIN)
             .map(|window| (window, windows.view(window)))
             .collect();
-        (closed, views)
+        (closed, changed, views)
     };
     for (window, layout) in views {
         let told = HostsMoved {
@@ -1089,11 +1092,13 @@ pub(super) fn hosts_moved(
         };
         let _ = app.emit_to(label_of(window).as_str(), HOSTS_MOVED_EVENT, told);
     }
+    let differ = !closed.is_empty() || !changed.is_empty();
     for window in closed {
         if let Some(webview) = app.get_webview_window(&label_of(window)) {
             let _ = webview.destroy();
         }
     }
+    differ
 }
 
 /// The main window closes (#88), its question answered or none needed:

@@ -1202,13 +1202,13 @@ fn relocate<T>(
         left: carried.left,
     };
     drop(guard);
-    session_windows::hosts_moved(
+    let windows_differ = session_windows::hosts_moved(
         app,
         &app.state::<Tabs>(),
         &relocated.workspace,
         &relocated.moved,
     );
-    if sessions_moved {
+    if sessions_moved || windows_differ {
         session_windows::announce(app, &app.state::<Tabs>(), &records);
     }
     Ok(relocated)

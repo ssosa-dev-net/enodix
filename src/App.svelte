@@ -1491,6 +1491,12 @@
     void edit({ kind: "closeTab", tab });
   }
 
+  // The Files tab's question goes with the tab, which a rename can close
+  // (#463).
+  $effect(() => {
+    if (closingFiles && !placement.has(closingFiles.tab)) closingFiles = null;
+  });
+
   // A session that ends while its closing waits needs no confirmation.
   $effect(() => {
     if (closing !== null && tabState(closing) === "disconnected")

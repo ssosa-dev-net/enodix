@@ -253,6 +253,23 @@ impl TestApp {
         serde_json::to_value(tab).unwrap().as_u64().unwrap()
     }
 
+    /// The same, in front of the main window's session tabs, which move to
+    /// that window.
+    pub fn files_tab_over_the_sessions_in_a_session_window(&self, host: &str) {
+        use enodix_core::layout::{View, WindowId};
+        let tabs = self._app.state::<crate::Tabs>();
+        let mut windows = tabs.lock();
+        let window = windows.open_session_window();
+        for (tab, _) in windows.session_tabs(WindowId::MAIN) {
+            windows
+                .move_session(WindowId::MAIN, tab, window)
+                .expect("the session moves");
+        }
+        let files = View::new("files", Some(host.to_owned()));
+        let mut layout = windows.layout_mut(window).expect("just opened");
+        layout.open_view(files).expect("Files opens there");
+    }
+
     /// Tells the app the computer locked or is going to sleep, as the
     /// system would (#96). Whether the vault was locked.
     pub fn computer_event(&self, event: crate::computer_lock::ComputerEvent) -> bool {

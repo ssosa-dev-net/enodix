@@ -136,6 +136,94 @@ fn a_session_window_is_told_that_its_files_tabs_host_was_renamed() {
     app.workspace_answers();
 }
 
+/// Waits until the windows are told of the session windows `wanted` and
+/// their names.
+fn told_of_the_session_windows(told: &Receiver<String>, wanted: &[&str]) {
+    let mut last = None;
+    loop {
+        let Ok(windows) = told.recv_timeout(SESSION_WAIT) else {
+            panic!("never told of the session windows {wanted:?}; last: {last:?}");
+        };
+        let windows: Value = serde_json::from_str(&windows).unwrap();
+        let names: Vec<_> = windows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|window| window["name"].as_str().unwrap().to_owned())
+            .collect();
+        if names == wanted {
+            return;
+        }
+        last = Some(names);
+    }
+}
+
+/// A session window that closes because its only tab, the Files tab of a
+/// deleted host, lost its id to a renamed one (#463) is no longer offered in
+/// "Open in session window".
+#[test]
+fn a_session_window_that_a_rename_closes_is_no_longer_offered() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("r1.yaml"), "address: 127.0.0.1\n").unwrap();
+    let app = TestApp::start();
+    app.open_workspace(&root);
+    app.files_tab_in_a_session_window("old.yaml");
+    let offered = app.call("session_windows_list", json!({}));
+    assert_eq!(offered.as_array().unwrap().len(), 1, "{offered}");
+    let told = app.hears_saying("session-windows");
+
+    app.call("host_rename", json!({ "id": "r1.yaml", "name": "old" }));
+
+    told_of_the_session_windows(&told, &[]);
+    app.workspace_answers();
+}
+
+/// A session window that keeps another tab after such a rename is offered
+/// by the name of the session it shows now (#463).
+#[test]
+fn a_session_window_that_a_rename_leaves_on_another_tab_is_offered_by_its_name() {
+    let server = block_on(TestSshServer::start());
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("r1.yaml"), "address: 127.0.0.1\n").unwrap();
+    let r2 = format!("address: 127.0.0.1\nport: {}\n", server.port());
+    fs::write(root.join("r2.yaml"), r2).unwrap();
+    let app = TestApp::start();
+    app.open_workspace(&root);
+    // Its tab is called "test".
+    let session = app.open_session(json!({
+        "kind": "host",
+        "id": "r2.yaml",
+        "credentials": { "username": USERNAME, "password": PASSWORD },
+    }));
+    session.host_key_question();
+    app.files_tab_over_the_sessions_in_a_session_window("old.yaml");
+    let offered = app.call("session_windows_list", json!({}));
+    assert_eq!(offered[0]["name"], "", "{offered}");
+    let told = app.hears_saying("session-windows");
+
+    app.call("host_rename", json!({ "id": "r1.yaml", "name": "old" }));
+
+    told_of_the_session_windows(&told, &["test"]);
+    app.workspace_answers();
+}
+
+/// A session window that a switch of workspace closes with its Files tabs
+/// (#167) is no longer offered either (#463).
+#[test]
+fn a_session_window_that_a_workspace_switch_closes_is_no_longer_offered() {
+    let app = TestApp::start();
+    app.files_tab_in_a_session_window("r1.yaml");
+    let told = app.hears_saying("session-windows");
+
+    app.call("session_windows_close_files", json!({}));
+
+    told_of_the_session_windows(&told, &[]);
+}
+
 /// A tab that closes names its last browser: the host may have been
 /// renamed since the page read its id (#463).
 #[test]

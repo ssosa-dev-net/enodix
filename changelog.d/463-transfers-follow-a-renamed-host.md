@@ -9,3 +9,6 @@ Fixed
   still waiting in the deleted host's Files tab: that tab closes, in
   whichever window it is, and they are cancelled. Text edited in it and not
   saved is lost without a question [463].
+- A session window that closed because you switched workspace with only Files
+  tabs in it is no longer offered in the session menu as a window to open a
+  session in, where choosing it failed [463].
