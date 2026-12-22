@@ -1211,6 +1211,14 @@ impl TestSshServer {
         self.alive.load(Ordering::SeqCst)
     }
 
+    /// Lets go of what it keeps of the connections made to it so far (what
+    /// [`Self::client_offer`] reads, the handles [`Self::cut_connections`]
+    /// cuts them by), for a test that measures the memory the core keeps.
+    pub fn forget_connections(&self) {
+        self.received.lock().unwrap().clear();
+        self.serving.lock().unwrap().clear();
+    }
+
     /// Cuts every connection made to it so far (their sockets close), as
     /// when the server goes down; it still accepts new ones.
     pub async fn cut_connections(&self) {
