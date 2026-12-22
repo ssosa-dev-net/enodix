@@ -69,6 +69,7 @@ async function connect() {
   await settle();
   events[0]!.onmessage({
     kind: "connected",
+    kept: false,
     notice: null,
     listing: {
       folder: "/flash",

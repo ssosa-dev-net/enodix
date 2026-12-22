@@ -258,8 +258,11 @@ changed address is:
   where the host was when it asks about the new address's key.
 - **The automatic reconnect** stops when the address changed while it
   waited, and says why; press Enter to connect, and be asked as above.
-- **A password you typed** for a session is asked about the same way when
-  you reconnect by hand after the host's address changed.
+- **A password you typed** for a session, or in a Files or Port forwards
+  tab, is asked about the same way when you reconnect by hand after the
+  host's address changed. The yes is for
+  that password only: the host's own profile, if it has one, still asks
+  before its first login there.
 - **A job** skips such a host, with the reason: connect to it once from the
   Hosts view, or confirm it in the card at the bottom of the window.
 - **A telnet or serial login answered from the profile** (the host's

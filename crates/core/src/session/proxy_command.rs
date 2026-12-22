@@ -33,7 +33,7 @@
 //! kept (at most [`MAX_STDERR`] bytes) and said in the session's error if
 //! it ends before the connection is made.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -435,6 +435,33 @@ pub(crate) fn working_folder(refused: &[PathBuf]) -> Result<PathBuf, String> {
         })
 }
 
+/// The folders of `path` (written as a `PATH` is) that a program may look
+/// in for another one it starts by name: full paths, outside `refused` (the
+/// workspace's folders). An empty entry means the current folder.
+pub(crate) fn search_path(path: &OsStr, refused: &[PathBuf]) -> Vec<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|folder| folder.is_absolute() && inside(&app_folder(folder), refused).is_none())
+        .collect()
+}
+
+/// Whether the environment variable's `value` leads into one of `refused`
+/// (the workspace's folders): it is a full path or a list of them with one
+/// in there, or one of those folders stands in its text
+/// (`--require=/workspace/hook.js`).
+pub(crate) fn leads_inside(value: &OsStr, refused: &[PathBuf]) -> bool {
+    if refused.is_empty() {
+        return false;
+    }
+    let text = comparable(&value.to_string_lossy());
+    refused.iter().any(|folder| {
+        [folder.clone(), app_folder(folder)]
+            .iter()
+            .any(|folder| holds_folder(&text, &comparable(&folder.display().to_string())))
+    }) || std::env::split_paths(value)
+        .filter(|path| path.is_absolute())
+        .any(|path| inside(&app_folder(&path), refused).is_some())
+}
+
 /// `path` (read against `base` when relative) with symbolic links
 /// followed and `..` resolved: its real path when it exists, else its
 /// deepest existing folder's real path with the rest put back (so a file
@@ -465,7 +492,7 @@ fn real_path(path: &Path, base: &Path) -> PathBuf {
 /// The first of `folders` (as real paths, also one not made yet) that
 /// `real` is in, compared as [`comparable`] text, a whole folder at a
 /// time (`c:/wsx` is not in `c:/ws`).
-fn inside(real: &Path, folders: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn inside(real: &Path, folders: &[PathBuf]) -> Option<PathBuf> {
     let real = comparable(&real.display().to_string());
     folders
         .iter()
@@ -482,7 +509,7 @@ fn inside(real: &Path, folders: &[PathBuf]) -> Option<PathBuf> {
 /// A network or device path (a workspace's `log_folder` of
 /// `\\server\share`) is kept as written and never looked at: looking
 /// would send this user's Windows login to that server.
-fn app_folder(folder: &Path) -> PathBuf {
+pub(crate) fn app_folder(folder: &Path) -> PathBuf {
     if text_only(&folder.display().to_string()) {
         return folder.to_path_buf();
     }

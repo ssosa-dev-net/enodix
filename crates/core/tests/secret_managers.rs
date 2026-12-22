@@ -7,7 +7,7 @@ mod support;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
@@ -396,6 +396,8 @@ fn a_failure_says_what_to_do_and_never_what_the_client_wrote() {
         (entry(), "Error: network/core is not in the password store.", "it has nothing at network/core"),
         (entry(), "gpg: public key decryption failed: No secret key\ngpg: decryption failed: No secret key", "network/core could not be decrypted"),
         (entry(), "gpg: public key decryption failed: No pinentry\ngpg: decryption failed: No secret key", "gpg must be able to ask"),
+        (entry(), "gpg: public key decryption failed: Bad passphrase\ngpg: decryption failed: No secret key", "the passphrase of the key of its store was wrong"),
+        (entry(), "gpg: public key decryption failed: No passphrase given\ngpg: decryption failed: No secret key", "the passphrase of the key of its store was wrong"),
         (entry(), "gpg: public key decryption failed: Operation cancelled\ngpg: decryption failed: No secret key", "turned down"),
         (op(), "panic: something new", "ended with the code 1"),
     ];
@@ -622,6 +624,83 @@ fn a_client_in_the_workspaces_folder_is_never_run() {
         "{told}"
     );
     assert!(!tools.join("op.calls").exists());
+}
+
+/// A client starts other programs by name (`pass` is a script that starts
+/// `gpg`): never one of the workspace's, or of the folder it runs in.
+#[test]
+fn a_program_the_client_starts_by_name_is_never_the_workspaces() {
+    const HELPER: &str = "enodix-test-helper";
+    let managers = SecretManagers::new(STAND_IN);
+    managers.script(SecretManager::OnePassword, json!({ "runs": HELPER }));
+    let lab = Lab::new();
+    lab.password_at(one_password("op://lab/core/password"));
+    let helper = |folder: &Path, gives: &str| {
+        fs::create_dir_all(folder).unwrap();
+        let name = format!("{HELPER}{}", std::env::consts::EXE_SUFFIX);
+        fs::copy(STAND_IN, folder.join(name)).unwrap();
+        fs::write(
+            folder.join(format!("{HELPER}.json")),
+            json!({ "stdout": gives }).to_string(),
+        )
+        .unwrap();
+    };
+    let tools = lab.workspace.root().join("tools");
+    let installed = lab.temp.path().join("installed");
+    helper(&tools, "planted");
+    helper(&installed, SECRET);
+    let path = std::env::join_paths([
+        managers.folder(),
+        &tools,
+        &tools.join("..").join("tools"),
+        Path::new(""),
+        Path::new("tools"),
+        &installed,
+    ])
+    .unwrap();
+    let lookups = SecretLookups::new(SecretPrograms::in_path(path));
+
+    let given = lab.password(&lookups);
+
+    assert!(!tools.join(format!("{HELPER}.calls")).exists());
+    assert_eq!(given.unwrap(), SECRET);
+    let call = managers.calls(SecretManager::OnePassword).pop().unwrap();
+    let path = std::env::split_paths(call["path"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(path, [managers.folder(), &installed]);
+}
+
+/// Other settings name programs too, or files of settings that do: one that
+/// leads into the workspace is not given to the client. A client's own data
+/// may be there.
+#[test]
+fn a_setting_that_leads_into_the_workspace_is_not_given_to_the_client() {
+    let managers = SecretManagers::new(STAND_IN);
+    managers.gives(SecretManager::Pass, SECRET);
+    let lab = Lab::new();
+    lab.password_at(pass("network/core"));
+    let held = lab.workspace.root().join("tools");
+    let elsewhere = lab.temp.path().join("installed");
+    let list = std::env::join_paths([&elsewhere, &held]).unwrap();
+    let option = format!("--require={}", held.join("hook.js").display());
+    // Only this test's process: see above.
+    std::env::set_var("BASH_ENV", held.join("start.sh"));
+    std::env::set_var("GNUPGHOME", &held);
+    std::env::set_var("LD_LIBRARY_PATH", &list);
+    std::env::set_var("NODE_OPTIONS", &option);
+    std::env::set_var("PASSWORD_STORE_DIR", &held);
+    std::env::set_var("ENODIX_TEST_ELSEWHERE", &elsewhere);
+
+    let given = lab.password(&managers.lookups()).unwrap();
+
+    assert_eq!(given, SECRET);
+    let call = managers.calls(SecretManager::Pass).pop().unwrap();
+    let given: Vec<String> = serde_json::from_value(call["environment"].clone()).unwrap();
+    for name in ["BASH_ENV", "GNUPGHOME", "LD_LIBRARY_PATH", "NODE_OPTIONS"] {
+        assert!(!given.iter().any(|given| given == name), "{name}");
+    }
+    for name in ["PASSWORD_STORE_DIR", "ENODIX_TEST_ELSEWHERE"] {
+        assert!(given.iter().any(|given| given == name), "{name}");
+    }
 }
 
 /// Nor is what such a program printed taken from another login that could

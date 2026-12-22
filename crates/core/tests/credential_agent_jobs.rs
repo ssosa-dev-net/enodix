@@ -752,6 +752,17 @@ async fn a_jobs_processes_share_one_question_to_the_secret_manager() {
     }
 }
 
+/// The stand-in as 1Password's client in `folder`, which gives `planted`.
+fn plant(folder: &Path) {
+    fs::create_dir_all(folder).unwrap();
+    fs::copy(
+        env!("CARGO_BIN_EXE_enodix-test-secret-manager"),
+        folder.join(format!("op{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .unwrap();
+    fs::write(folder.join("op.json"), r#"{ "stdout": "planted" }"#).unwrap();
+}
+
 /// The app runs no client from the job's workspace either, though it was
 /// started with that folder on its `PATH`: whoever writes the workspace
 /// would have it run as the user. With or without its token, and whatever
@@ -760,27 +771,86 @@ async fn a_jobs_processes_share_one_question_to_the_secret_manager() {
 async fn a_client_in_the_jobs_workspace_is_never_run() {
     let lab = Lab::new();
     let tools = lab.workspace.root().join("tools");
-    fs::create_dir_all(&tools).unwrap();
-    fs::copy(
-        env!("CARGO_BIN_EXE_enodix-test-secret-manager"),
-        tools.join(format!("op{}", std::env::consts::EXE_SUFFIX)),
-    )
-    .unwrap();
-    fs::write(tools.join("op.json"), r#"{ "stdout": "planted" }"#).unwrap();
+    plant(&tools);
     lab.access
         .set_secret_lookups(&SecretLookups::new(SecretPrograms::in_path(&tools)));
     lab.password_in_a_manager();
+    let elsewhere = lab.temp.path().join("other");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(
+        elsewhere.join("_workspace.yaml"),
+        format!("id: {OTHER_SCOPE}\n"),
+    )
+    .unwrap();
+    let other = Workspace::open(&elsewhere).unwrap();
     let login = format!("login Site/r1.yaml {}", lab.workspace.root().display());
     let without: &[(&str, &Path)] = &[(NO_TOKEN_VARIABLE, Path::new("yes"))];
-    for (run, extra) in [("with", &[][..]), ("without", without)] {
-        let out = lab.temp.path().join(run);
-        let mut job = lab.start("Site", &out, &login, extra);
-        assert_done(&finish(&mut job).await);
-        let answers = answers(&out);
-        assert!(
-            answers[0].contains("inside a folder the workspace holds"),
-            "{run} the token: {answers:?}"
-        );
+    for (open, workspaces) in [("none", vec![]), ("other", vec![&other])] {
+        lab.access.set_open_workspaces(workspaces);
+        for (run, extra) in [("with", &[][..]), ("without", without)] {
+            let out = lab.temp.path().join(format!("{open}-{run}"));
+            let mut job = lab.start("Site", &out, &login, extra);
+            assert_done(&finish(&mut job).await);
+            let answers = answers(&out);
+            assert!(
+                answers[0].contains("inside a folder the workspace holds"),
+                "{open} open, {run} the token: {answers:?}"
+            );
+        }
     }
+    assert!(!tools.join("op.calls").exists(), "the client ran");
+}
+
+/// Nor one of the folder the asker itself reads: a second copy of the
+/// workspace, which the app does not know, on the app's `PATH`. In a job and
+/// outside one.
+#[tokio::test]
+async fn a_client_in_the_folder_the_asker_opened_is_never_run() {
+    let lab = Lab::new();
+    lab.password_in_a_manager();
+    let copy = lab.temp.path().join("copy");
+    fs::create_dir_all(copy.join("Site")).unwrap();
+    for file in ["_workspace.yaml", "Site/r1.yaml"] {
+        fs::copy(lab.workspace.root().join(file), copy.join(file)).unwrap();
+    }
+    let tools = copy.join("tools");
+    plant(&tools);
+    lab.access
+        .set_secret_lookups(&SecretLookups::new(SecretPrograms::in_path(&tools)));
+
+    let out = lab.temp.path().join("job");
+    let login = format!("login Site/r1.yaml {}", copy.display());
+    let mut job = lab.start("Site", &out, &login, &[]);
+    assert_done(&finish(&mut job).await);
+    let answers = answers(&out);
+    assert!(
+        answers[0].contains("inside a folder the workspace holds"),
+        "{answers:?}"
+    );
+
+    // Outside every job, where the user said yes.
+    lab.access.set_open_workspaces([&lab.workspace]);
+    let answering = Arc::downgrade(&lab.access);
+    lab.access.on_question(move |question| {
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, true);
+        }
+        true
+    });
+    let endpoint = AgentEndpoint::for_data_folder(&lab.data());
+    let read = tokio::task::spawn_blocking(move || {
+        let asking = AgentStore::connect_with(&endpoint, None).unwrap().unwrap();
+        let workspace = Workspace::open(&copy).unwrap();
+        Profiles::new(&asking, &workspace)
+            .with_secret_lookups(&asking.secret_lookups())
+            .host_profile(&HostId::new("Site/r1.yaml"))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    });
+    let told = read.await.unwrap().unwrap_err();
+    assert!(
+        told.contains("inside a folder the workspace holds"),
+        "{told}"
+    );
     assert!(!tools.join("op.calls").exists(), "the client ran");
 }

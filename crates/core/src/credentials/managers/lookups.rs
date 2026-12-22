@@ -41,6 +41,7 @@ use super::{
     SecretValueOrReason,
 };
 use crate::credentials::SecretValue;
+use crate::session::{app_folder, inside};
 
 /// How long a client may take, the time the user needs to unlock or approve
 /// it included.
@@ -76,8 +77,9 @@ impl Wanted {
     }
 }
 
-/// Asks someone else for it: the running app, for `enodix-cli`.
-type AskElsewhere = Box<dyn Fn(&Wanted) -> SecretValueOrReason + Send + Sync>;
+/// Asks someone else for it, who is told the folders no client is run from:
+/// the running app, for `enodix-cli`.
+type AskElsewhere = Box<dyn Fn(&Wanted, &[PathBuf]) -> SecretValueOrReason + Send + Sync>;
 
 /// Who gives the secrets.
 enum Source {
@@ -300,6 +302,7 @@ impl Shared {
                 programs.resolve(manager, refused).and_then(|program| {
                     client::run(
                         &program,
+                        programs.path(),
                         &wanted.reference,
                         refused,
                         limit,
@@ -308,7 +311,7 @@ impl Shared {
                     )
                 })
             }
-            (None, Source::Elsewhere(ask)) => ask(wanted),
+            (None, Source::Elsewhere(ask)) => ask(wanted, refused),
             (None, Source::Nobody) => Err(FailureReason::Unavailable),
         };
 
@@ -484,7 +487,7 @@ impl SecretLookups {
 
     /// Lookups answered by `ask`.
     pub(crate) fn elsewhere(
-        ask: impl Fn(&Wanted) -> SecretValueOrReason + Send + Sync + 'static,
+        ask: impl Fn(&Wanted, &[PathBuf]) -> SecretValueOrReason + Send + Sync + 'static,
     ) -> Self {
         Self::from_source(Source::Elsewhere(Box::new(ask)))
     }
@@ -548,6 +551,22 @@ impl SecretLookups {
             refused: folders.into(),
             ..self.clone()
         }
+    }
+
+    /// These, never running a client from one of `folders` either. One that
+    /// is in a folder refused already changes nothing, so that what is held
+    /// is still shared.
+    pub(crate) fn refusing_too(&self, folders: &[PathBuf]) -> Self {
+        let mut refused = self.refused.to_vec();
+        for folder in folders {
+            if inside(&app_folder(folder), &refused).is_none() {
+                refused.push(folder.clone());
+            }
+        }
+        if refused.len() == self.refused.len() {
+            return self.clone();
+        }
+        self.refusing_folders(refused)
     }
 
     /// Uses the clients of `programs` from now on (the preferences

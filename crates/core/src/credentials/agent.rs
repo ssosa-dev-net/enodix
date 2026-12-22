@@ -46,7 +46,7 @@ use super::{
 use crate::script_sessions::{
     GrantedSession, ScriptError, ScriptSessions, Sent, Shown, MAX_SEND_BYTES,
 };
-use crate::session::SessionId;
+use crate::session::{app_folder, SessionId};
 use crate::workspace::HostId;
 
 /// The longest request line the agent reads: names and scopes are short;
@@ -56,6 +56,8 @@ use crate::workspace::HostId;
 /// there (its rest is never read as another request).
 const MAX_REQUEST: u64 = 256 * 1024;
 const _: () = assert!(MAX_REQUEST as usize >= 6 * MAX_SEND_BYTES + 4096);
+/// The most folders a request may name that no client is run from.
+const MAX_FOLDERS: usize = 16;
 /// The longest answer line a client reads: what a session showed
 /// ([`crate::script_sessions::READ_LIMIT`]) with room for its escapes.
 const MAX_ANSWER: u64 = 8 * 1024 * 1024;
@@ -181,6 +183,11 @@ enum Request {
         scope: String,
         name: String,
         what: SecretPurpose,
+        /// The folders the asker's workspace controls, as full paths: the
+        /// app runs no client from them either. An asker from before this
+        /// sends none, and an app from before it does not read them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        folders: Vec<PathBuf>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -338,10 +345,16 @@ fn answer(
             scope,
             name,
             what,
+            folders,
             token,
             approval,
         } => {
-            fetch = Some(what);
+            if folders.len() > MAX_FOLDERS || folders.iter().any(|folder| !folder.is_absolute()) {
+                return Answer::Failed {
+                    message: "the request names folders the app cannot check".into(),
+                };
+            }
+            fetch = Some((what, folders));
             (AgentRequestKind::Profile, scope, name, token, approval)
         }
         Request::Session { .. } => {
@@ -372,22 +385,17 @@ fn answer(
     } else {
         let failed = |error: StoreError| Answer::Failed { message: error.0 };
         match kind {
-            AgentRequestKind::Profile if fetch.is_some() => match store.get(&scope, &name) {
-                Ok(profile) => fetched(
-                    profile.as_ref(),
-                    fetch,
-                    &scope,
-                    &access.lookups_for(asker, &scope, &verdict),
-                    given,
-                ),
-                Err(error) => failed(error),
-            },
-            AgentRequestKind::Profile => match store.get(&scope, &name) {
-                Ok(profile) => Answer::Profile {
+            AgentRequestKind::Profile => match (store.get(&scope, &name), fetch) {
+                (Ok(profile), Some((what, folders))) => {
+                    let lookups = access.lookups_for(asker, &scope, &verdict);
+                    let lookups = lookups.refusing_too(&folders);
+                    fetched(profile.as_ref(), what, &scope, &lookups, given)
+                }
+                (Ok(profile), None) => Answer::Profile {
                     profile,
                     approval: given,
                 },
-                Err(error) => failed(error),
+                (Err(error), _) => failed(error),
             },
             AgentRequestKind::Secret => match store.get_secret(&scope, &name) {
                 Ok(value) => Answer::Secret {
@@ -405,14 +413,14 @@ fn answer(
 /// The secret `what` of `profile`, asked of its secret manager now (#177).
 fn fetched(
     profile: Option<&CredentialProfile>,
-    what: Option<SecretPurpose>,
+    what: SecretPurpose,
     scope: &str,
     lookups: &SecretLookups,
     approval: Option<String>,
 ) -> Answer {
     let wanted = profile.and_then(|profile| match what {
-        Some(SecretPurpose::EnableSecret) => profile.wanted_enable(scope),
-        _ => profile.wanted_login(scope),
+        SecretPurpose::EnableSecret => profile.wanted_enable(scope),
+        SecretPurpose::Password | SecretPurpose::Passphrase => profile.wanted_login(scope),
     });
     match wanted.map(|wanted| lookups.fetch_blocking(&wanted)) {
         Some(Ok(value)) => Answer::Secret {
@@ -1260,8 +1268,16 @@ impl AgentStore {
         let endpoint = self.endpoint.clone();
         let token = self.token();
         let approval = self.approval.clone();
-        SecretLookups::elsewhere(move |wanted| {
+        SecretLookups::elsewhere(move |wanted, folders| {
             let refused = |why: String| FailureReason::AppRefused { why };
+            // Read against this process's current folder, not the app's.
+            let folders: Vec<PathBuf> = folders.iter().map(|folder| app_folder(folder)).collect();
+            if let Some(folder) = folders.iter().find(|folder| folder.to_str().is_none()) {
+                return Err(refused(format!(
+                    "the name of the folder {} cannot be told to it",
+                    folder.display()
+                )));
+            }
             let connection =
                 Connection::open(&endpoint).map_err(|error| refused(error.to_string()))?;
             let mut connection =
@@ -1270,6 +1286,7 @@ impl AgentStore {
                 scope: wanted.scope.clone(),
                 name: wanted.profile.clone(),
                 what: wanted.what,
+                folders,
                 token: token.clone(),
                 approval: approval
                     .lock()

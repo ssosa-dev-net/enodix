@@ -63,6 +63,9 @@ export interface Preferences {
   /** The local shell a new local session opens (`LocalShell.id`); empty:
    * the first one the computer lists. */
   localShell: string;
+  /** The local shells of the user's own (#210), changed with
+   * `saveOwnShell` and `removeOwnShell` only. */
+  ownShells: { name: string; program: string; args: string[] }[];
   /** A local git repository each config backup run is committed to (#163);
    * empty: none. */
   configGitRepository: string;
@@ -143,6 +146,7 @@ export const preferences = $state({
     leftPanelHidden: false,
     buttonBarHidden: false,
     localShell: "",
+    ownShells: [],
     configGitRepository: "",
     secretManagerPrograms: {},
     logFolder: "",
@@ -242,6 +246,33 @@ export function changePreferences(changes: Partial<Preferences>) {
       }),
     changes,
   );
+}
+
+/** Keeps a local shell of the user's own as typed, in the place of the one
+ * named `replacing` if given. Throws the reason when it is refused; nothing
+ * changes then. */
+export async function saveOwnShell(
+  typed: { name: string; program: string; arguments: string },
+  replacing: string | null,
+) {
+  let refused: unknown = null;
+  await adopt(async () => {
+    try {
+      return await invoke<Preferences>("own_shell_save", {
+        ...typed,
+        replacing,
+      });
+    } catch (error) {
+      // Shown beside the form, not as a failure to save the preferences.
+      refused = error;
+      return preferences.current;
+    }
+  });
+  if (refused !== null) throw refused;
+}
+
+export function removeOwnShell(name: string) {
+  return adopt(() => invoke<Preferences>("own_shell_remove", { name }));
 }
 
 /** Steps the terminal font size, or resets it. */

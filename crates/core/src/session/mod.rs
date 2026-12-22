@@ -14,7 +14,9 @@ mod auto_reconnect;
 pub(crate) mod connection;
 mod encoding;
 mod forward;
+mod forward_connection;
 mod input;
+pub(crate) mod kept_login;
 mod local;
 mod login_answer;
 mod modem;
@@ -50,7 +52,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 
-use crate::credentials::{ManagedSecret, SecretFailure};
+use crate::credentials::{ManagedSecret, SecretFailure, SecretValue};
 use crate::known_hosts::{HostKey, KnownHosts};
 use crate::logging::{LogDetails, LogFailure, LogNotes, LogReporter, Logger, SessionLog};
 pub use crate::workspace::{Encoding, EnterSends, LocalEcho, TerminalType};
@@ -73,12 +75,17 @@ pub use forward::{
     ForwardKind, ForwardState, ForwardStatus, PortForward, REMOTE_CONNECTIONS_MAX,
     SOCKS_HANDSHAKE_TIMEOUT,
 };
+pub use forward_connection::{
+    ForwardConnectionEvent, ForwardConnectionId, ForwardConnections, OpenForwardsError,
+};
 use input::{Input, InputQueue};
 pub use input::{INPUT_ROOM, MAX_INPUT_QUEUED};
 pub use local::{
-    local_environment, local_shell_for, local_shells, local_start_folder, pick_local_shell,
-    LocalShell, LocalTarget, CLI_VARIABLE, WORKSPACE_VARIABLE,
+    join_arguments, local_environment, local_shell_for, local_shells, local_start_folder,
+    pick_local_shell, split_arguments, LocalShell, LocalTarget, OwnShell, OwnShellRuns,
+    CLI_VARIABLE, WORKSPACE_VARIABLE,
 };
+pub(crate) use local::{own_name, read_own_shells};
 pub use login_answer::{
     LoginAnswered, LoginAnswers, LoginPatterns, DEFAULT_PASSWORD_PROMPT, DEFAULT_PROMPT,
     DEFAULT_USERNAME_PROMPT, MAX_OUTPUT as LOGIN_ANSWER_MAX_OUTPUT,
@@ -106,7 +113,10 @@ pub(crate) use proxy::open_unattended as open_first_hop_unattended;
 pub use proxy::{
     Proxy, ProxyAddress, ProxyFailure, ProxyKind, ProxyLogin, ProxyRoute, ProxySetting, PROXY_RULE,
 };
-pub(crate) use proxy_command::{is_program, refuse_program, refuse_program_text, working_folder};
+pub(crate) use proxy_command::{
+    app_folder, inside, is_program, leads_inside, refuse_program, refuse_program_text, search_path,
+    working_folder,
+};
 pub use proxy_command::{
     resolve_program, ProxyCommand, ProxyCommandKey, ProxyCommandQuestion, ProxyCommandSpec,
     MAX_STDERR as PROXY_COMMAND_MAX_STDERR, PROXY_COMMAND_ALGORITHM, PROXY_COMMAND_RULE,
@@ -420,7 +430,7 @@ impl SshAuth {
 
     /// Its secret wiped and dropped: a password becomes asking for it, a
     /// passphrase none, and a secret manager is not asked again.
-    fn forget_secret(&mut self) {
+    pub(crate) fn forget_secret(&mut self) {
         self.wipe();
         match self {
             Self::Managed(managed) => {
@@ -647,21 +657,64 @@ impl ManagedAuth {
         })
     }
 
-    /// The login with `resolved` failed for `error`: a secret that did not
-    /// log in, or did not open the key, is not held for the next one.
-    fn failed(&self, resolved: &SshAuth, error: &OpenError) {
-        match (resolved, error) {
-            (SshAuth::Password(tried), OpenError::AuthenticationFailed) => {
-                self.secret.refused_by_device(tried);
-            }
-            (
-                SshAuth::PrivateKey {
-                    passphrase: Some(tried),
-                    ..
-                },
-                OpenError::PrivateKey { .. },
-            ) => self.secret.refused_by_device(tried),
-            _ => {}
+    /// `resolved` about to be tried, if it logs in with the manager's
+    /// password.
+    fn trying(&self, resolved: &SshAuth) -> Option<Trying> {
+        match resolved {
+            SshAuth::Password(password) => Some(Trying(Arc::new(TriedPassword {
+                secret: self.secret.clone(),
+                password: SecretValue::new(password),
+                doubted: AtomicBool::new(false),
+            }))),
+            _ => None,
+        }
+    }
+
+    /// The key of `resolved` could not be opened with the manager's
+    /// passphrase, which is not held for the next login.
+    fn does_not_open_its_key(&self, resolved: &SshAuth) {
+        if let SshAuth::PrivateKey {
+            passphrase: Some(tried),
+            ..
+        } = resolved
+        {
+            self.secret.refused_by_device(tried);
+        }
+    }
+}
+
+/// A secret manager's password that a login tries on a device (#177).
+struct TriedPassword {
+    secret: ManagedSecret,
+    password: SecretValue,
+    /// The device may have it, and has not taken it (yet).
+    doubted: AtomicBool,
+}
+
+impl TriedPassword {
+    /// The device refused it, or may have: the next login asks the manager,
+    /// where the user may have corrected it by then.
+    fn refused(&self) {
+        self.secret.refused_by_device(self.password.expose());
+    }
+}
+
+/// While a login tries a [`TriedPassword`]. Dropped however the login ends
+/// (refused, cut short by the device, given up by the user, out of time),
+/// it counts as refused once it was sent, unless the device took it: the
+/// rule of a login the user typed (`kept_login.rs`).
+struct Trying(Arc<TriedPassword>);
+
+impl Trying {
+    fn accepted(self) {
+        self.0.doubted.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Trying {
+    fn drop(&mut self) {
+        if self.0.doubted.load(Ordering::SeqCst) {
+            self.0.refused();
         }
     }
 }
@@ -1565,6 +1618,19 @@ impl OpenError {
             Self::JumpHost { error, .. } => error.allows_auto_reconnect(),
             Self::Proxy { failure, .. } => failure.allows_auto_reconnect(),
             _ => false,
+        }
+    }
+
+    /// Whether nothing of a login the user typed was sent anywhere, so that
+    /// it can be kept to connect again (`kept_login.rs`). Beside what
+    /// [`Self::allows_auto_reconnect`] says: a jump host's secret manager
+    /// gave nothing (#177), which happens before that hop is reached; a
+    /// person asked for that is not asked again by itself.
+    pub(crate) fn nothing_was_sent(&self) -> bool {
+        match self {
+            Self::SecretManager(_) => true,
+            Self::JumpHost { error, .. } => error.nothing_was_sent(),
+            _ => self.allows_auto_reconnect(),
         }
     }
 }
@@ -2752,35 +2818,20 @@ impl SessionManager {
         let mut own_names = Vec::new();
         match (&entry.target, &entry.origin) {
             (SessionTarget::Ssh(ssh), Some(origin)) => {
-                let own = if channel || !entry.options.own_forwards {
-                    Vec::new()
-                } else {
-                    self.inner
-                        .own_forwards
-                        .for_session(origin, &ssh.host, ssh.port)
-                };
-                forward_options.retain(|f| !own.iter().any(|o| o.forward.name == f.name));
-                let folder = crate::app_state::resolved_path(origin.workspace());
-                let gate = |forward: &PortForward, own: bool| remote_approval::Gate {
-                    workspace: origin.workspace_identity(),
-                    folder: folder.clone(),
-                    host: origin.host().to_string(),
-                    name: origin.name().to_owned(),
-                    address: ssh.host.clone(),
-                    port: ssh.port,
-                    forward: forward.clone(),
-                    approvals: self.inner.remote_approvals.clone(),
-                    answers: entry.remote_answers.clone(),
+                let own =
+                    (!channel && entry.options.own_forwards).then_some(&self.inner.own_forwards);
+                let host = remote_approval::HostForwards::of(
+                    origin,
+                    &ssh.host,
+                    ssh.port,
+                    forward_options,
                     own,
-                };
-                for forward in &forward_options {
-                    remote_gates.push(gate(forward, false));
-                }
-                for own in own {
-                    remote_gates.push(gate(&own.forward, own.unasked));
-                    own_names.push(own.forward.name.clone());
-                    forward_options.push(own.forward);
-                }
+                    &self.inner.remote_approvals,
+                    &entry.remote_answers,
+                );
+                forward_options = host.forwards;
+                own_names = host.own;
+                remote_gates = host.gates;
             }
             _ => forward_options.retain(|f| !f.is_remote()),
         }
@@ -2897,27 +2948,18 @@ impl SessionManager {
                         target.agent_forwarding &= forward_unasked;
                     }
                     agent_live.store(target.agent_forwarding, Ordering::Release);
-                    for gate in remote_gates {
-                        let name = gate.forward.name.clone();
-                        let gate_remote = gate.forward.is_remote();
-                        let Some(settled) = gate.settle(&mut link, target.connect_timeout).await
-                        else {
-                            break 'ssh CloseReason::ClosedLocally;
-                        };
-                        match settled {
-                            remote_approval::Settled::Open(at) => {
-                                if gate_remote {
-                                    link.remote_targets.push((name, Ok(at)));
-                                }
-                            }
-                            remote_approval::Settled::Unresolved(reason) => {
-                                link.remote_targets.push((name, Err(reason)));
-                            }
-                            remote_approval::Settled::Denied => {
-                                link.forward_options.retain(|f| f.name != name);
-                            }
-                        }
-                    }
+                    let Some(settled) = remote_approval::settle_all(
+                        remote_gates,
+                        &mut link,
+                        target.connect_timeout,
+                    )
+                    .await
+                    else {
+                        break 'ssh CloseReason::ClosedLocally;
+                    };
+                    link.remote_targets = settled.targets;
+                    link.forward_options
+                        .retain(|f| !settled.denied.contains(&f.name));
                     let (host, port) = (target.host.clone(), target.port);
                     if !link
                         .settle_anti_idle(&mut target.anti_idle, &host, port)
@@ -2944,7 +2986,7 @@ impl SessionManager {
                     })
                 }
                 SessionTarget::Serial(target) => serial::run(target, serial_ports, &mut link).await,
-                SessionTarget::Local(target) => local::run(target, &mut link).await,
+                SessionTarget::Local(target) => local::run_shell(target, &mut link).await,
                 SessionTarget::SystemSsh(target) => {
                     system_ssh::run(target, known_hosts, &mut link).await
                 }
@@ -3745,7 +3787,7 @@ struct Link {
     forwards: Arc<forward::Forwards>,
     /// Where each approved remote forward's connections go, by name, as
     /// looked up before connecting (or why it could not be) (#126).
-    remote_targets: Vec<(String, Result<Vec<std::net::SocketAddr>, String>)>,
+    remote_targets: Vec<(String, forward::Target)>,
     /// This session, and the sessions in the multi-send group (#111).
     id: SessionId,
     multi_send: MultiSendSessions,
@@ -3983,6 +4025,8 @@ impl Link {
             banners: None,
             notices: None,
             ids,
+            password_refused: Arc::default(),
+            trying: None,
         };
         let asker = HostKeyAsker {
             events: events.clone(),
@@ -4092,9 +4136,21 @@ impl Link {
     async fn start_forwards(&mut self, device: ssh::DeviceConnection) {
         let options = std::mem::take(&mut self.forward_options);
         let targets = std::mem::take(&mut self.remote_targets);
-        self.forwards
-            .start(&options, &self.own_forwards, &targets, device, &self.events)
-            .await;
+        let opening = forward::Opening {
+            forwards: &options,
+            own: &self.own_forwards,
+            closed: &[],
+            targets: &targets,
+        };
+        let events = self.events.clone();
+        let report = Box::new(move |now| {
+            let _ = events.send(SessionEvent::Forwards(now));
+        });
+        if options.is_empty() {
+            return;
+        }
+        self.forwards.list(&opening, device, report);
+        self.forwards.start(opening).await;
     }
 
     /// Ends the session's forwards: its connection has ended. They listen
@@ -4121,9 +4177,10 @@ impl Link {
         let Some(plan) = anti_idle.as_mut().filter(|plan| plan.send.is_some()) else {
             return true;
         };
+        let encoding = self.encoding;
         let (_prompter, mut asker, replies) = self.askers();
         let send = tokio::select! {
-            send = anti_idle::settle(plan, host, port, &mut asker) => send,
+            send = anti_idle::settle(plan, host, port, encoding, &mut asker) => send,
             () = self.close_requested(&replies) => return false,
         };
         if !send {
@@ -4145,28 +4202,6 @@ impl Link {
             SessionEvent::AgentForwarding(question),
             |command| match command {
                 Command::AgentForwarding(reply) if reply.answers(id) => Some(*reply.value()),
-                _ => None,
-            },
-        )
-        .await
-    }
-
-    /// Asks whether to open a remote forward and waits for the answer,
-    /// before anything is sent to the device, as
-    /// [`Link::ask_agent_forwarding`] does. Only an answer naming this
-    /// question, and the forward it showed, counts (#350).
-    async fn ask_remote_forward(
-        &mut self,
-        mut question: RemoteForwardQuestion,
-    ) -> Option<RemoteForwardDecision> {
-        question.id = QuestionIds.next();
-        let asked = question.clone();
-        self.ask_before_connecting(
-            SessionEvent::RemoteForward(question),
-            |command| match command {
-                Command::RemoteForward(answer) if answer.answers(&asked) => {
-                    Some(*answer.reply.value())
-                }
                 _ => None,
             },
         )
@@ -4257,6 +4292,30 @@ impl Link {
     }
 }
 
+impl remote_approval::AskForward for Link {
+    /// Asks whether to open a workspace's forward and waits for the answer,
+    /// before anything is sent to the device, as
+    /// [`Link::ask_agent_forwarding`] does. Only an answer naming this
+    /// question, and the forward it showed, counts (#350).
+    async fn ask_forward(
+        &mut self,
+        mut question: RemoteForwardQuestion,
+    ) -> Option<RemoteForwardDecision> {
+        question.id = QuestionIds.next();
+        let asked = question.clone();
+        self.ask_before_connecting(
+            SessionEvent::RemoteForward(question),
+            |command| match command {
+                Command::RemoteForward(answer) if answer.answers(&asked) => {
+                    Some(*answer.reply.value())
+                }
+                _ => None,
+            },
+        )
+        .await
+    }
+}
+
 /// Connects to the jump chain `jump_hosts` (at least one) with nobody to
 /// ask: an untrusted or changed host key is refused, and so is a login
 /// that asks questions. The reason names the key or the questions.
@@ -4280,6 +4339,8 @@ pub(crate) async fn open_jump_chain_unattended(
         banners: None,
         notices: None,
         ids,
+        password_refused: Arc::default(),
+        trying: None,
     };
     let asker = HostKeyAsker {
         events,
@@ -4355,6 +4416,11 @@ struct Prompter {
     notices: Option<mpsc::UnboundedSender<String>>,
     /// Gives each prompt its id; shared with the session's host-key asker.
     ids: QuestionIds,
+    /// Set once the device (no jump host) refused the login's own password,
+    /// or may have, while its login goes on (`ssh::OwnPassword::NotAgain`).
+    password_refused: Arc<AtomicBool>,
+    /// The secret manager's password the hop being logged in to gets (#177).
+    trying: Option<Arc<TriedPassword>>,
 }
 
 /// Whether the session being opened waits for the user (to answer login
@@ -4402,6 +4468,25 @@ impl UserWait {
 }
 
 impl Prompter {
+    /// The server being logged in to does not take the login's own
+    /// password; a jump host's is another login's.
+    fn refused_password(&self) {
+        if self.jump_host.is_none() {
+            self.password_refused.store(true, Ordering::SeqCst);
+        }
+        // At once: the question that follows may stay open a while.
+        if let Some(tried) = &self.trying {
+            tried.refused();
+        }
+    }
+
+    /// The login begins: what it holds may reach the server from now on.
+    fn login_begins(&self) {
+        if let Some(tried) = &self.trying {
+            tried.doubted.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Tells the user something in the pane, in the dim style of the login
     /// banners. Never given a secret.
     fn notice(&self, text: &str) {

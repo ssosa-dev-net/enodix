@@ -4,11 +4,10 @@
   import { pickKeyFile } from "./credentials";
   import {
     DEFAULT_SERIAL_PARAMETERS,
-    localShells,
-    type LocalShell,
     type QuickConnectTarget,
     type SerialParameters,
   } from "./session";
+  import { refreshShells, shellList } from "./localShells.svelte";
   import type { FlowControl, Parity, TerminalType } from "./workspace";
 
   interface Props {
@@ -41,13 +40,15 @@
   let mode = $state<"ssh" | "telnet" | "serial" | "local">("ssh");
 
   /** The shells this computer has; null until it answers. */
-  let shells = $state<LocalShell[] | null>(null);
+  const shells = $derived(shellList.shells);
   /** The shell picked here; empty: the preference's. */
   let shell = $state("");
-  localShells().then(
-    (list) => (shells = list),
-    () => (shells = []),
-  );
+  void refreshShells();
+  // One of the user's own may be renamed or removed meanwhile.
+  $effect(() => {
+    if (shell !== "" && shells && !shells.some((each) => each.id === shell))
+      shell = "";
+  });
 
   function submitLocal(event: SubmitEvent) {
     event.preventDefault();

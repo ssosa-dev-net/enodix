@@ -124,6 +124,7 @@
   import { lockVault, vaultStatus } from "./lib/vault";
   import WorkspacesDialog from "./lib/WorkspacesDialog.svelte";
   import TftpPanel from "./lib/TftpPanel.svelte";
+  import FtpPanel from "./lib/FtpPanel.svelte";
   import SftpPanel from "./lib/SftpPanel.svelte";
   import Server from "@lucide/svelte/icons/server";
   import Welcome from "./lib/Welcome.svelte";
@@ -150,6 +151,7 @@
     openCsvImport,
     openDetails,
     openFiles,
+    openForwards,
     openNornirImport,
     openSessionImport,
     openSshConfigImport,
@@ -205,6 +207,7 @@
     type SessionSource,
     type SessionState,
   } from "./lib/session";
+  import { refreshShells, shellList } from "./lib/localShells.svelte";
   import {
     connectRestored,
     deleteLayoutNamed,
@@ -363,6 +366,8 @@
   let tftpPanel = $state(false);
   /** Whether the SFTP panel is open (#137). */
   let sftpPanel = $state(false);
+  /** Whether the FTP panel is open (#137). */
+  let ftpPanel = $state(false);
   /**
    * "Send the next key as it is" (#101) is armed for this tab: the next key
    * that is not a modifier goes to its session as xterm.js sends it. Ends
@@ -591,6 +596,7 @@
           if (
             (item.view !== "configs" &&
               item.view !== "files" &&
+              item.view !== "forwards" &&
               item.view !== "host") ||
             item.subject === null
           )
@@ -1198,6 +1204,23 @@
         : [],
   );
 
+  /** What the palette does with the selected host, beside editing it: its
+   * port forwards without a terminal (#126). */
+  const hostActions = $derived.by<PaletteAction[]>(() => {
+    const host = selectedHost();
+    if (!host) return [];
+    return [
+      {
+        id: "port-forwards",
+        label: `Port forwards of ${host.name}`,
+        words: "tunnel ssh socks proxy listen without terminal host",
+        detail: "Open them in a tab, without a terminal",
+        icon: VIEWS.forwards.icon,
+        run: () => openForwards(host.id),
+      },
+    ];
+  });
+
   /** The palette's entries for kept layouts. */
   const layoutActions = $derived<PaletteAction[]>(
     inventory.workspace
@@ -1314,9 +1337,11 @@
           name,
           title: name,
           role: null,
-          // A host's Files tab is coloured as its sessions are (#103).
+          // A host's Files and Port forwards tabs are coloured as its
+          // sessions are (#103, #126).
           environment:
-            shows.view === "files" && shows.subject
+            (shows.view === "files" || shows.view === "forwards") &&
+            shows.subject
               ? (hostSafety(shows.subject)?.environment ?? null)
               : null,
           state: "connected",
@@ -1501,7 +1526,7 @@
     void edit({ kind: "closeTab", tab });
   }
 
-  // Job, run, config history, Files, host editor, import and fill-in
+  // Job, run, config history, Files, Port forwards, host editor, import and fill-in
   // review tabs belong to the workspace they were opened in (host ids, run
   // ids and folders mean nothing elsewhere): switching closes them. Their
   // jobs go on running.
@@ -1516,6 +1541,7 @@
             item.view === "run" ||
             item.view === "configs" ||
             item.view === "files" ||
+            item.view === "forwards" ||
             item.view === "host" ||
             item.view === "snippet" ||
             item.view === "csv-import" ||
@@ -1622,6 +1648,26 @@
       void changePreferences({ sideView: view, leftPanelHidden: false });
     }
   }
+
+  /** A palette entry for each local shell (#210), so that one other than
+   * the default is a few keys away too. */
+  const shellActions = $derived<PaletteAction[]>(
+    (shellList.shells ?? []).map((shell) => ({
+      id: `local-shell:${shell.id}`,
+      label: `New local shell: ${shell.name}`,
+      words: "terminal command line",
+      detail: shell.own
+        ? "Your own shell, in a new tab"
+        : "A shell on this computer, in a new tab",
+      icon: SquareTerminal,
+      run: () => localShell(shell.id),
+    })),
+  );
+  // Listed when the palette first opens, if nothing has yet.
+  $effect(() => {
+    if (inventory.palette && untrack(() => shellList.shells) === null)
+      void refreshShells();
+  });
 
   /** What the palette reaches besides hosts and snippets (#76): every
    * side view, the view tabs that need no subject, creating, importing and
@@ -1761,6 +1807,14 @@
       detail: "Serve a folder to devices for a while, with a one-time login",
       icon: Server,
       run: () => (sftpPanel = true),
+    },
+    {
+      id: "ftp-server",
+      label: "FTP server",
+      words: "ftp serve files folder image firmware config upload copy device",
+      detail: "Serve a folder to old devices for a while, not encrypted",
+      icon: Server,
+      run: () => (ftpPanel = true),
     },
     {
       id: "switch-workspace",
@@ -2741,6 +2795,7 @@
       switcher ||
       tftpPanel ||
       sftpPanel ||
+      ftpPanel ||
       switching ||
       adopting ||
       quitting ||
@@ -3012,6 +3067,11 @@
               />
             {:else if item.view === "files" && item.subject && inventory.workspace}
               <Lazy load={views.loadFilesTab} props={{ host: item.subject }} />
+            {:else if item.view === "forwards" && item.subject && inventory.workspace}
+              <Lazy
+                load={views.loadForwardsTab}
+                props={{ host: item.subject }}
+              />
             {:else if item.view === "csv-import" && inventory.workspace}
               <Lazy
                 load={views.loadCsvImport}
@@ -3276,6 +3336,7 @@
     onunlock={() => (vaultAsked = true)}
     ontftp={() => (tftpPanel = true)}
     onsftp={() => (sftpPanel = true)}
+    onftp={() => (ftpPanel = true)}
   />
 </div>
 
@@ -3311,7 +3372,13 @@
     onconnect={prompt}
     onsnippet={(snippet) => void sendSnippetFromView(snippet)}
     target={snippetTarget}
-    actions={[...paletteActions, ...vaultActions, ...layoutActions]}
+    actions={[
+      ...paletteActions,
+      ...hostActions,
+      ...shellActions,
+      ...vaultActions,
+      ...layoutActions,
+    ]}
     onclose={() => (inventory.palette = false)}
   />
 {/if}
@@ -3444,6 +3511,15 @@
   <SftpPanel
     onclose={() => {
       sftpPanel = false;
+      requestKeys();
+    }}
+  />
+{/if}
+
+{#if ftpPanel}
+  <FtpPanel
+    onclose={() => {
+      ftpPanel = false;
       requestKeys();
     }}
   />

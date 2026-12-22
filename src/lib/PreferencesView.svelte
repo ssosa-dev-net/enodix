@@ -26,7 +26,8 @@
     type KeyAction,
   } from "./keyBindings";
   import { inventory } from "./inventory.svelte";
-  import { localShells, type LocalShell } from "./session";
+  import { refreshShells, shellList } from "./localShells.svelte";
+  import OwnShells from "./OwnShells.svelte";
   import { openView } from "./views";
   import { pickWorkspaceFolder } from "./workspace";
   import { checkNow, describeStatus, updates } from "./updates.svelte";
@@ -45,11 +46,8 @@
   }
 
   /** The shells this computer has, for the local shell choice (#22). */
-  let shells = $state<LocalShell[]>([]);
-  localShells().then(
-    (list) => (shells = list),
-    () => (shells = []),
-  );
+  const shells = $derived(shellList.shells ?? []);
+  void refreshShells();
 
   /** A whole number from a number field, or null when it holds none. */
   function wholeNumber(input: HTMLInputElement): number | null {
@@ -619,6 +617,8 @@
           <option value={shell.id}>{shell.name}</option>
         {/each}
       </select>
+      <span></span>
+      <OwnShells />
 
       <label for="preference-config-git-repository">Config git store</label>
       <span>

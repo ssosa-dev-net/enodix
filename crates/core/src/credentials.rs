@@ -1487,6 +1487,21 @@ impl<'a> Profiles<'a> {
         Ok(())
     }
 
+    /// Why the port forwards of the host `id` cannot be opened without a
+    /// terminal (#126), if they cannot: its settings reach it otherwise
+    /// than over SSH, which alone carries them.
+    pub fn forwards_refusal(&self, id: &HostId) -> Result<(), ProfileError> {
+        let way = match self.resolve(id)?.settings.protocol.value {
+            Protocol::Ssh => return Ok(()),
+            Protocol::Telnet => "telnet",
+            Protocol::Serial => "a serial port",
+            Protocol::Raw => "raw TCP",
+        };
+        Err(ProfileError::Invalid(format!(
+            "{id} is reached over {way}, and port forwards go over SSH"
+        )))
+    }
+
     /// The target for reaching the host `id` over raw TCP (#133), whatever
     /// protocol its settings name, through its jump hosts like
     /// [`Self::telnet_target`]. Raw has no default port: a host that sets
@@ -1657,19 +1672,29 @@ impl<'a> Profiles<'a> {
     /// the host `id` and its jump hosts with their stored profiles go there
     /// from now on, without asking again (#93). Refused, with the changes
     /// of now ([`ProfileError::AddressChanged`]), when the workspace moved
-    /// a host meanwhile: a place nobody was shown is never kept.
+    /// a host meanwhile: a place nobody was shown is never kept. A change
+    /// with no profile is a typed login's
+    /// ([`crate::session::ReconnectRefused::AddressToConfirm`]): the yes is
+    /// for that login alone, and the host's own profile, if it has one,
+    /// goes on waiting for its own.
     pub fn accept_address(&self, id: &HostId, shown: &[AddressChange]) -> Result<(), ProfileError> {
         let host = self.resolve(id)?;
         let Some(places) = &self.places else {
             return Ok(());
         };
-        // The way the host's own login goes, as the card showed it: a
-        // telnet or serial login answered from the profile (#131), else SSH.
-        let own = shown
+        // The way the login of the host's own profile goes, as the card
+        // showed it: a telnet or serial login answered from the profile
+        // (#131), or SSH. None when the card showed a typed login, or only
+        // others on the way: the profile's is then neither kept nor waited
+        // for here, as it is not what is about to log in.
+        let own = match shown
             .iter()
             .find(|change| !change.jump_host && change.way != LoginWay::Proxy && change.host == *id)
-            .map_or(LoginWay::Ssh, |change| change.way);
-        let legs = self.legs(&host, Some(own), own != LoginWay::Serial)?;
+        {
+            Some(change) => (!change.profile.is_empty()).then_some(change.way),
+            None => shown.is_empty().then_some(LoginWay::Ssh),
+        };
+        let legs = self.legs(&host, own, own != Some(LoginWay::Serial))?;
         // What the card shows: the changes that send a secret. A key or
         // agent login's move is not asked about (settling keeps it).
         let mut now = self.changes_of(&legs);
@@ -1695,6 +1720,11 @@ impl<'a> Profiles<'a> {
             }));
         }
         for leg in legs {
+            // A key or agent login's move is kept once it logs in there:
+            // until then the host-key card goes on saying it.
+            if !shown.iter().any(|change| change.host == leg.host) {
+                continue;
+            }
             self.remember(places, &leg).map_err(|error| {
                 StoreError(format!(
                     "the new address of {} could not be kept: {error}",

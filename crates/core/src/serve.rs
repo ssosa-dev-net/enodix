@@ -1,6 +1,6 @@
 //! Temporary servers for devices that can only fetch files (#137): a TFTP
-//! server ([`tftp`]) and an SFTP server ([`sftp`]), each serving one
-//! folder, on one address, for a limited time. FTP is to follow.
+//! server ([`tftp`]), an SFTP server ([`sftp`]) and an FTP server
+//! ([`ftp`]), each serving one folder, on one address, for a limited time.
 //!
 //! These are the app's only ports reachable from the network, so each is
 //! off until the user starts it, by hand: nothing in a workspace file or a
@@ -13,10 +13,16 @@
 //!
 //! What they share is here: whom they answer ([`Peers`]), their time limit
 //! and stop (`life`), the uploads' totals (`quota`), the rates (`rates`),
-//! the addresses offered (`addresses`) and the defaults below.
+//! the addresses offered (`addresses`) and the defaults below; and, for the
+//! two that devices log in to, SFTP and FTP, which connections are taken
+//! (`door`), the one-time login (`login`) and the log (`log`).
 
 mod addresses;
+mod door;
+pub mod ftp;
 mod life;
+mod log;
+mod login;
 pub(crate) mod names;
 mod quota;
 mod rates;
@@ -62,6 +68,9 @@ pub const FREE_SPACE_MARGIN: u64 = 16 * 1024 * 1024;
 /// The most partial uploads of an earlier run listed at start.
 pub const MAX_PARTIALS_LISTED: usize = 20;
 
+/// The most entries of one folder listed; past them the listing is cut.
+pub const MAX_LISTED: usize = 5000;
+
 /// The lines a server's log keeps: the oldest go first.
 pub const MAX_LOG: usize = 500;
 
@@ -79,7 +88,8 @@ pub enum Peers {
     /// proxy adds nothing by itself: what its device sends from is not
     /// known here. No name is looked up. A session that opens while the
     /// server runs is answered as soon as it has connected; one that
-    /// closes, no longer.
+    /// closes, no longer: a device connected to a server it logs in to
+    /// finishes the file under way, gets nothing else and is closed.
     OpenSessions {
         sessions: SessionManager,
         also: Vec<IpAddr>,

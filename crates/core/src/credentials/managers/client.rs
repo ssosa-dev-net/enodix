@@ -10,9 +10,10 @@
 //! ([`crate::process::Tree`]).
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -23,7 +24,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{FailureReason, SecretManager, SecretReference, SecretValueOrReason};
 use crate::credentials::SecretValue;
-use crate::session::{is_program, refuse_program, refuse_program_text, working_folder};
+use crate::session::{
+    is_program, leads_inside, refuse_program, refuse_program_text, search_path, working_folder,
+};
 
 /// The most of a client's standard output that is read. A Bitwarden item is
 /// read whole for a custom field of it.
@@ -111,6 +114,11 @@ impl SecretPrograms {
     /// Why `path` cannot be set as a manager's client, if it cannot.
     pub fn check(path: &Path) -> Result<(), String> {
         usable(path, &[])
+    }
+
+    /// The folders the clients are looked for in, as a `PATH`.
+    pub(super) fn path(&self) -> &OsStr {
+        &self.path
     }
 
     /// The full path of `manager`'s client, never one in a folder of
@@ -213,6 +221,68 @@ pub(super) fn arguments(reference: &SecretReference) -> Vec<String> {
     }
 }
 
+/// Settings that name data of a client's own, which no program runs: the
+/// one kind of variable that may lead into the workspace's folders.
+const DATA_SETTINGS: [&str; 7] = [
+    "PASSWORD_STORE_DIR",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
+    "VAULT_CACERT",
+    "VAULT_CAPATH",
+    "VAULT_CLIENT_CERT",
+    "VAULT_CLIENT_KEY",
+];
+
+/// Keeps what `command` runs in turn outside `refused` (the workspace's
+/// folders), where whoever writes the workspace could put a program: `pass`
+/// is a script that finds `gpg` and others by name, and each client loads
+/// libraries and settings. The `PATH` (`path`, less what the bundle put
+/// there) keeps only full paths outside them, and a variable that leads
+/// into one goes ([`leads_inside`]), but for [`DATA_SETTINGS`].
+fn stay_outside(command: &mut Command, path: &OsStr, refused: &[PathBuf]) {
+    let is = |name: &OsStr, other: &str| {
+        name.to_str().is_some_and(|name| {
+            name == other || (cfg!(windows) && name.eq_ignore_ascii_case(other))
+        })
+    };
+    let mut path = path.to_owned();
+    // What `quiet_command` changed already.
+    let changed: Vec<OsString> = command
+        .get_envs()
+        .map(|(name, value)| {
+            if let Some(value) = value.filter(|_| is(name, "PATH")) {
+                path = value.to_owned();
+            }
+            name.to_owned()
+        })
+        .collect();
+    let mut left: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(name, _)| !changed.contains(name))
+        .collect();
+    left.extend(
+        command
+            .get_envs()
+            .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned()))),
+    );
+    for (name, value) in left {
+        let data = DATA_SETTINGS.iter().any(|setting| is(&name, setting));
+        if !data && !is(&name, "PATH") && leads_inside(&value, refused) {
+            command.env_remove(name);
+        }
+    }
+    let mut folders = search_path(&path, refused);
+    if folders.is_empty() && cfg!(unix) {
+        // With no PATH at all a shell takes a list of its own, which may
+        // hold the current folder.
+        folders = vec!["/usr/bin".into(), "/bin".into()];
+    }
+    command.env("PATH", std::env::join_paths(folders).unwrap_or_default());
+    // Windows' own search for a bare name otherwise starts in the current
+    // folder.
+    #[cfg(windows)]
+    command.env("NoDefaultCurrentDirectoryInExePath", "1");
+}
+
 /// What of its environment a client does not get: settings that change the
 /// form of its output.
 fn left_out(manager: SecretManager) -> &'static [&'static str] {
@@ -268,8 +338,11 @@ impl Capture {
 
 /// Runs `program` for `reference` until it ends, `limit` passes or `stop`
 /// is set (then it is ended, with what it started), and reads the secret.
+/// It finds other programs in the folders of `path` ([`stay_outside`]).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     program: &Path,
+    path: &OsStr,
     reference: &SecretReference,
     refused: &[PathBuf],
     limit: Duration,
@@ -280,6 +353,7 @@ pub(super) fn run(
     let folder = working_folder(refused).map_err(not_started)?;
     let mut command = crate::python::quiet_command(program.as_os_str(), &plain(folder));
     command.args(arguments(reference));
+    stay_outside(&mut command, path, refused);
     for name in left_out(reference.manager()) {
         command.env_remove(name);
     }
@@ -547,6 +621,8 @@ fn meaning(reference: &SecretReference, error: &[u8]) -> Option<FailureReason> {
                 "decryption failed: timeout",
             ]) {
                 Some(FailureReason::Locked)
+            } else if says(&["bad passphrase", "no passphrase given"]) {
+                Some(FailureReason::WrongPassphrase)
             } else if says(&["decryption failed", "no secret key"]) {
                 Some(FailureReason::NotDecrypted { reference: at() })
             } else {
