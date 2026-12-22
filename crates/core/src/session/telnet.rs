@@ -325,11 +325,11 @@ pub(super) async fn run(
                     }
                     if let Some(watch) = &mut login {
                         if !data.is_empty() {
-                            watch.output(&data, std::time::Instant::now());
+                            watch.output(&link.text_of(&data), std::time::Instant::now());
                         }
                     }
                     if let Some(secret) = &mut secret {
-                        secret.output(&data);
+                        secret.output(&link.text_of(&data));
                     }
                     if !data.is_empty() && !link.output(data) {
                         break CloseReason::ClosedLocally;

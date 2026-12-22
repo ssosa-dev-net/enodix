@@ -19,7 +19,7 @@ use enodix_core::session::{
     SessionId, SessionManager, SessionRecord, SessionState, SessionTarget, TerminalSize,
     TransferAction, TransferError, TransferRequest, TransferTimeouts, Transport,
 };
-use enodix_core::workspace::{EnterSends, HostId, LocalEcho, Workspace};
+use enodix_core::workspace::{Encoding, EnterSends, HostId, LocalEcho, Workspace};
 use support::raw::{RawDevice, DO, ECHO, IAC, WILL};
 use support::{next_state, output_ending_with, WAIT};
 use tempfile::TempDir;
@@ -276,6 +276,17 @@ async fn own_questions(
     password: Option<&str>,
     steps: &[(&str, &str)],
 ) -> Told {
+    own_questions_in(Encoding::Utf8, device, definition, password, steps).await
+}
+
+/// [`own_questions`] on a host whose device writes in `encoding`.
+async fn own_questions_in(
+    encoding: Encoding,
+    device: &RawDevice,
+    definition: (&str, Definition),
+    password: Option<&str>,
+    steps: &[(&str, &str)],
+) -> Told {
     let (definition, approved) = definition;
     let (temp, mut workspace) = workspace(&[
         ("_platforms.yaml", definition.into()),
@@ -321,6 +332,7 @@ async fn own_questions(
     let folder = log.folder();
     let options = OpenOptions {
         log: Some(log),
+        encoding,
         ..OpenOptions::default()
     };
     let manager = support::manager();
@@ -439,6 +451,30 @@ async fn local_echo_hides_what_is_typed_at_a_question_after_an_enter_the_device_
                 ("0815\r", "r1# "),
             ],
         },
+        Case {
+            // Both Enters went before the device had answered the first.
+            name: "typed ahead",
+            password: Some("stored"),
+            greeting: b"r1> ",
+            answers: &[b"\r\nflash:\r\nr1> ", b"Token: ", b"\r\nr1# "],
+            steps: &[
+                ("", "r1> "),
+                ("dir\renable\r", "Token: "),
+                ("0815\r", "r1# "),
+            ],
+        },
+        Case {
+            name: "asked again after a refusal on the same line",
+            password: Some("stored"),
+            greeting: b"r1> ",
+            answers: &[b"Token: ", b"Bad token. Token: ", b"\r\nr1# "],
+            steps: &[
+                ("", "r1> "),
+                ("enable\r", "Token: "),
+                ("0815\r", "Bad token. Token: "),
+                ("0815\r", "r1# "),
+            ],
+        },
     ];
     for case in cases {
         let device = RawDevice::answering(case.greeting, case.answers).await;
@@ -446,6 +482,29 @@ async fn local_echo_hides_what_is_typed_at_a_question_after_an_enter_the_device_
         let told = own_questions(&device, approved, case.password, case.steps).await;
         told.kept_out("0815", case.name);
         told.shows_the_command(case.name);
+    }
+}
+
+/// The same at a question with a letter outside ASCII, on a host that
+/// writes another encoding than UTF-8, approved or not.
+#[tokio::test]
+async fn local_echo_hides_what_is_typed_at_a_question_in_the_hosts_encoding() {
+    let definition = OWN_QUESTIONS.replace("PIN:", "Contraseña:");
+    for (encoding, asks) in [
+        (Encoding::Iso8859_1, b"\r\nContrase\xf1a: "),
+        (Encoding::Windows1252, b"\r\nContrase\xf1a: "),
+        (Encoding::Cp437, b"\r\nContrase\xa4a: "),
+    ] {
+        for approved in [Definition::Approved, Definition::NotApproved] {
+            let device = RawDevice::answering(b"r1> ", &[asks, b"\r\nr1> "]).await;
+            let steps = [("", "r1> "), ("\r", "Contraseña: "), ("0815\r", "r1> ")];
+            let definition = (definition.as_str(), approved);
+            let told =
+                own_questions_in(encoding, &device, definition, Some("stored"), &steps).await;
+            let case = format!("{encoding:?}, {approved:?}");
+            told.kept_out("0815", &case);
+            told.shows_the_command(&case);
+        }
     }
 }
 
