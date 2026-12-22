@@ -20,7 +20,10 @@ name](#the-move-from-the-former-name).
 - Logins are kept in Windows Credential Manager (on Linux, the Secret
   Service of your desktop), or, if you turn it on, in the app's own vault: one file encrypted with a key made from your master
   password. Workspace files never hold a password, only the name of a
-  credential profile.
+  credential profile. A profile can also name an item of your team's secret
+  manager in place of a secret: the app then runs that manager's own client
+  when a login needs it, and keeps what it reads in memory only, for a short
+  time (see "Secrets from a secret manager" below).
 - Session logs, job results, config backups, the workspace, known host keys
   and preferences are plain files. Nothing encrypts them.
 - With the update check off, the app connects only where you send it: a
@@ -438,6 +441,89 @@ before any profile can be saved. The vault and its lock file are made
 readable by you alone (mode 0600). Linux is a supported platform; see
 `docs/guide/linux.md` for what that rests on.
 
+### Secrets from a secret manager
+
+A profile's password, key passphrase or enable secret can be a **reference**
+to an item of 1Password, Bitwarden, HashiCorp Vault or `pass`. The profile,
+in the keychain or the vault as above, then holds the reference (the
+manager, the item, the field), and no secret.
+
+**What is run.** The manager's own command line client, started directly
+with a fixed list of arguments, never through a shell:
+
+| Manager         | What is run                                                                      | Taken from the documentation of     |
+| --------------- | -------------------------------------------------------------------------------- | ----------------------------------- |
+| 1Password       | `op read --no-newline [--account=<account>] <reference>`                         | 1Password CLI 2, December 2026      |
+| Bitwarden       | `bw get password\|notes\|item <item> --nointeraction --raw`                      | Bitwarden CLI 2026.11.2             |
+| HashiCorp Vault | `vault kv get -field=<field> <path>`                                             | Vault 2.2.3                         |
+| `pass`          | `pass show <entry>`                                                              | `pass` 1.7.4                        |
+
+These lists come from the documentation and sources of those versions. They
+were tested with a stand-in program, not with the real clients.
+
+- **Which program.** The one whose full path you set in Preferences, Secret
+  managers, else the first of that name in the folders of your `PATH`. The
+  section shows the full path. The current folder, a folder relative to it,
+  a network folder and the workspace's own folders (its own, and the log
+  folder it suggests) are never used, and on Windows only an `.exe` is. When
+  a script or `enodix-cli` asks the app, that covers the folders of the job's
+  or the open workspace, and those of the workspace `enodix-cli` itself
+  reads. The program is not checked further: one that another program of yours
+  put in your `PATH` is run as you.
+- **What it is given.** Your home folder as its current folder, no input,
+  and your environment (the clients find your sign-in there), less what
+  leads into the workspace's folders. A client starts other programs by name
+  (`pass` is a script that runs `gpg`), so the `PATH` it gets holds only
+  full paths outside those folders, and a variable whose value names a place
+  in them is left out (`GNUPGHOME`, `NODE_OPTIONS`, `LD_LIBRARY_PATH` and
+  any other). Only these may point there, as they name data and no program:
+  `PASSWORD_STORE_DIR`, `VAULT_CACERT`, `VAULT_CAPATH`, `VAULT_CLIENT_CERT`,
+  `VAULT_CLIENT_KEY`, `SSL_CERT_FILE` and `SSL_CERT_DIR`. What you
+  wrote in the reference is always one argument, and one that begins with a
+  dash is refused, so it cannot become an option. A Bitwarden item is read
+  whole when the field is a custom one, and the rest is wiped.
+- **When.** Only when a login needs the secret: opening a session or a Files
+  tab, a job's host when it connects, a script or a program that was given
+  the login, a tunnel. Never at start, when a profile is saved or listed, or
+  before you have confirmed a new or changed address.
+- **How long.** 60 seconds, or 30 in a scheduled run; then the client and
+  everything it started are ended, as when you click **Stop**. One client
+  of a manager runs at a time.
+
+**What the app then holds.** The secret, in memory: for a job until it ends;
+otherwise for 30 seconds after it was read, or until a device refuses it over
+SSH or may have (it hangs up, or you give up, during the login). An enable
+secret goes when a device refuses it in a backup on login. The app does not
+learn of a refusal over telnet or a serial line, nor of one met by a program
+outside a job that got the secret from the app (`enodix-cli`, a script you
+start yourself): there it stays for its 30 seconds. Locking the app's vault
+drops it and ends the clients that are running, and so does closing the app.
+It is never written to the disk or the keychain, and it is wiped from memory
+when dropped, like a stored one. An open connection keeps the login it used
+until it ends, as with any profile. A script that asks for the login gets the
+secret itself, under the rules of [How a script gets a
+login](#how-a-script-gets-a-login).
+
+**What is shown.** The manager, the profile and what was asked for; when it
+fails, the app's own words for the reason. What the client printed, on
+either output, is never shown or logged. When the app cannot tell what went
+wrong it gives the client's exit code and nothing else.
+
+**What a workspace can do.** Name the profile, as before. The reference, the
+manager and the program are kept on this computer, and nothing in a
+workspace can set or change them. The questions about a new host, a changed
+address or another folder ([Where logins are kept](#where-logins-are-kept))
+are asked for these profiles exactly as for stored passwords, and the client
+is not run before your yes.
+
+**Earlier versions of the app** cannot read such a profile: with the vault
+off it is missing for them, with the vault on they refuse the whole vault as
+damaged and leave its file as it is.
+
+**What the client does is its own.** It may talk to its server or to its
+desktop app, keep its own session, and on Linux and macOS leave a background
+process of its own. Those are not the app's, and the app does not see them.
+
 ## Files only you can read
 
 On Linux the data folder `~/.local/share/<identifier>` (and the one
@@ -835,6 +921,7 @@ with other text, at most 1024 bytes at once).
 | The FTP server                         | You, with **Start** in its panel                                      | Listens on the address you chose (TCP, port 21 by default) and, while a device waits to make a passive transfer, on one of ports 28021 to 28036 there, for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address**; a device logs in with the user name and password made for that start, in clear text. For an active transfer it connects to that device's own address, a port above 1023 |
 | The Python setup                       | You, after confirming its list                                        | The package index, only for libraries you ticked               |
 | A web link, a release's page           | You, with a click                                                     | Your web browser opens it, not the app                         |
+| A secret manager's client              | You, by using a profile whose secret is in one                        | Wherever that client connects (it runs as you): its own server or desktop app |
 | The SSH agent                          | You, with a profile that uses it                                      | The agent on this computer (a pipe or local socket, not the network) |
 | Serial                                 | You                                                                   | The serial port (`COM3`, `/dev/ttyUSB0`), not the network      |
 
@@ -1622,7 +1709,8 @@ check imports nothing before it has taken that folder off Python's path.
   analytics library.
 - It has no account, no sign-in, no licence check and no cloud service.
   Nothing is synced anywhere: `enodix-cli netbox` only reads from the
-  NetBox or Nautobot you name.
+  NetBox or Nautobot you name, and a secret manager is only read, through
+  its own client, for a profile you made.
 - It never uploads your inventory, your logins, session output or
   configs. Device output leaves the computer only if you copy it, or a
   script of yours sends it.

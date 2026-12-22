@@ -1213,7 +1213,8 @@ enum Login<'a> {
 async fn login(auth: &SshAuth) -> Result<Login<'_>, OpenError> {
     match auth {
         SshAuth::Password(password) => Ok(Login::Password(password)),
-        SshAuth::Prompt => Ok(Login::Ask),
+        // Resolved by the caller; without its secret it is as a prompt.
+        SshAuth::Prompt | SshAuth::Managed(_) => Ok(Login::Ask),
         SshAuth::Agent(which) => {
             let (agents, missing) = agent::open(which, None).await.map_err(OpenError::Agent)?;
             Ok(Login::Agent(agents, missing))
@@ -2492,7 +2493,35 @@ async fn connect_and_log_in(
     prompter: &mut Prompter,
     progress: &Progress,
 ) -> Result<Reached, OpenError> {
-    let login = login(hop.auth).await?;
+    let SshAuth::Managed(from) = hop.auth else {
+        return log_in_with(hop.auth, hop, via, known_hosts, asker, prompter, progress).await;
+    };
+    // A secret kept in a secret manager is asked for first (#177).
+    let auth = from.resolve(prompter).await?;
+    let trying = from.trying(&auth);
+    prompter.trying = trying.as_ref().map(|trying| trying.0.clone());
+    let reached = log_in_with(&auth, hop, via, known_hosts, asker, prompter, progress).await;
+    prompter.trying = None;
+    match (&reached, trying) {
+        (Ok((.., OwnPassword::Stands)), Some(trying)) => trying.accepted(),
+        (Err(OpenError::PrivateKey { .. }), _) => from.does_not_open_its_key(&auth),
+        _ => {}
+    }
+    reached
+}
+
+/// [`connect_and_log_in`] with `auth`, the hop's own or what its secret
+/// manager gave for it.
+async fn log_in_with(
+    auth: &SshAuth,
+    hop: Hop<'_>,
+    via: Option<Via<'_>>,
+    known_hosts: &KnownHosts,
+    asker: &SharedAsker,
+    prompter: &mut Prompter,
+    progress: &Progress,
+) -> Result<Reached, OpenError> {
+    let login = login(auth).await?;
     let unreadable = |error: KnownHostsError| OpenError::KnownHosts(error.to_string());
     let authorities = known_hosts
         .certificate_authorities(hop.host, hop.port)
@@ -2629,6 +2658,7 @@ async fn connect_and_log_in(
     };
     let mut connection = connected?;
     progress.set(Step::At(ConnectStage::Login));
+    prompter.login_begins();
     let agreed = negotiated
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -9,7 +9,7 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
 
-use enodix_core::credentials::{ProfileAuth, Profiles};
+use enodix_core::credentials::{ManagedLogin, ProfileAuth, Profiles, SecretReference};
 use enodix_core::files::{BrowserEvent, FileBrowsers};
 use enodix_core::job::{JobStep, JobTarget, SkipReason};
 use enodix_core::session::{
@@ -514,6 +514,65 @@ fn a_saved_passphrase_goes_to_the_profile_the_session_used_and_no_other() {
         .save_key_passphrase(&other_workspace, &key, PASSPHRASE)
         .is_err());
     assert_eq!(passphrase_of("twin"), None);
+}
+
+/// The enable secret alone is in a secret manager (#177): the key's
+/// passphrase is still the profile's own to keep. Not when the manager
+/// keeps the passphrase.
+#[test]
+fn a_passphrase_is_saved_beside_an_enable_secret_a_manager_keeps() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let key = temp.path().join("id_ed25519");
+    std::fs::write(&key, "x").unwrap();
+    let lab = Lab::new(&[]);
+    let entry = |entry: &str| SecretReference::Pass {
+        entry: entry.into(),
+    };
+    let managed = |name: &str, secret: Option<SecretReference>| {
+        let mut managed = profile(name, USERNAME);
+        managed.auth = ProfileAuth::Managed(Box::new(ManagedLogin {
+            auth: ProfileAuth::PrivateKey {
+                key_file: key.clone(),
+                passphrase: None,
+            },
+            secret,
+            enable_secret: Some(entry("lab/enable")),
+        }));
+        lab.put(managed);
+    };
+    managed("bare", None);
+    managed("kept", Some(entry("lab/passphrase")));
+    let profiles = Profiles::new(&lab.store, &lab.workspace);
+    let save = |profile: &str| {
+        let owner = KeyOwner {
+            scope: lab.workspace.credential_scope(),
+            profile: profile.into(),
+        };
+        profiles.save_key_passphrase(&owner, &key, PASSPHRASE)
+    };
+    let stored = |name: &str| profiles.profile(name).unwrap().unwrap().auth.clone();
+
+    save("bare").unwrap();
+    let auth = stored("bare");
+    let login = auth.managed().expect("the enable secret stays where it is");
+    assert_eq!(login.enable_secret, Some(entry("lab/enable")));
+    assert!(
+        matches!(&login.auth, ProfileAuth::PrivateKey { passphrase: Some(kept), .. } if kept == PASSPHRASE)
+    );
+
+    let told = save("kept").unwrap_err().to_string();
+    assert!(
+        told.contains("passphrase of kept is kept in pass"),
+        "{told}"
+    );
+    let auth = stored("kept");
+    assert!(matches!(
+        &auth.managed().unwrap().auth,
+        ProfileAuth::PrivateKey {
+            passphrase: None,
+            ..
+        }
+    ));
 }
 
 #[test]

@@ -20,6 +20,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::{HostWork, PlannedHost};
+use crate::credentials::SecretLookups;
 use crate::session::{HeldLogins, SessionManager};
 
 /// Why a host of a running job did not connect after the vault was locked.
@@ -54,11 +55,17 @@ impl JobLogins {
         as_of: u64,
         hosts: &mut [PlannedHost],
     ) -> Arc<Self> {
+        // What a secret manager keeps is asked for once in the job (#177).
+        let mut lookups: Option<SecretLookups> = None;
         let slots = hosts
             .iter_mut()
             .map(|host| {
-                let work = host.work.clone();
+                let mut work = host.work.clone();
                 host.work.forget_logins();
+                for secret in work.managed_mut() {
+                    let lookups = lookups.get_or_insert_with(|| secret.lookups_of_a_job());
+                    secret.ask_through(lookups);
+                }
                 Mutex::new(Slot::Waiting(Box::new(work)))
             })
             .collect();

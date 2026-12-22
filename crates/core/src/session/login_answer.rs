@@ -56,6 +56,7 @@ use regex::Regex;
 use serde::Serialize;
 use zeroize::Zeroize;
 
+use crate::credentials::{ManagedSecret, SecretFailure};
 use crate::logging::PlainText;
 
 /// How long a question must stay the last thing shown, with nothing after
@@ -125,6 +126,11 @@ pub struct LoginAnswers {
     enable: bool,
     /// The profile's enable secret, if it has one.
     enable_secret: Option<String>,
+    /// Where the password is, when a secret manager keeps it (#177): read
+    /// just before connecting ([`Self::resolve`]).
+    managed_password: Option<ManagedSecret>,
+    /// The same for the enable secret.
+    managed_enable: Option<ManagedSecret>,
     pub patterns: LoginPatterns,
 }
 
@@ -141,8 +147,70 @@ impl LoginAnswers {
             password: password.filter(|password| !password.is_empty()),
             enable: false,
             enable_secret: None,
+            managed_password: None,
+            managed_enable: None,
             patterns,
         }
+    }
+
+    /// These answers, with the password read from a secret manager just
+    /// before connecting (#177).
+    pub fn with_managed_password(mut self, password: ManagedSecret) -> Self {
+        self.managed_password = Some(password);
+        self
+    }
+
+    /// [`Self::entering_enable`] with the enable secret read from a secret
+    /// manager just before connecting (#177).
+    pub fn entering_enable_from(mut self, secret: ManagedSecret) -> Self {
+        if self.can_enter_enable() {
+            self.enable = true;
+            self.managed_enable = Some(secret);
+        }
+        self
+    }
+
+    /// Whether the patterns have both a privilege command and its password
+    /// question.
+    fn can_enter_enable(&self) -> bool {
+        let question = self
+            .patterns
+            .privilege_prompt
+            .as_deref()
+            .is_some_and(|question| !question.trim().is_empty());
+        self.privilege_command().is_some() && question
+    }
+
+    /// Who is to be asked for a secret, one line each; empty when none is.
+    pub(crate) fn asking(&self) -> Vec<String> {
+        self.managed()
+            .into_iter()
+            .map(ManagedSecret::asking)
+            .collect()
+    }
+
+    /// Reads the secrets a secret manager keeps, before connecting: after
+    /// this the answers are as any other's.
+    pub(crate) async fn resolve(&mut self) -> Result<(), SecretFailure> {
+        if let Some(managed) = self.managed_password.take() {
+            self.password = Some(managed.get().await?.expose().to_owned());
+        }
+        if let Some(managed) = self.managed_enable.take() {
+            self.enable_secret = Some(managed.get().await?.expose().to_owned());
+        }
+        Ok(())
+    }
+
+    /// The secrets it still has to read from a secret manager.
+    pub(crate) fn managed(&self) -> Vec<&ManagedSecret> {
+        let managed = self.managed_password.iter();
+        managed.chain(&self.managed_enable).collect()
+    }
+
+    /// [`Self::managed`], to be asked for another way.
+    pub(crate) fn managed_mut(&mut self) -> Vec<&mut ManagedSecret> {
+        let managed = self.managed_password.iter_mut();
+        managed.chain(&mut self.managed_enable).collect()
     }
 
     /// These answers, entering enable mode after the login with `secret`
@@ -152,12 +220,7 @@ impl LoginAnswers {
     /// `enable` is sent that nothing would answer.
     pub fn entering_enable(mut self, secret: Option<String>) -> Self {
         let mut secret = secret.filter(|secret| !secret.is_empty());
-        let question = self
-            .patterns
-            .privilege_prompt
-            .as_deref()
-            .is_some_and(|question| !question.trim().is_empty());
-        if self.privilege_command().is_some() && question && secret.is_some() {
+        if self.can_enter_enable() && secret.is_some() {
             self.enable = true;
             self.enable_secret = secret;
         } else {
@@ -173,6 +236,7 @@ impl LoginAnswers {
         self.enable = false;
         self.enable_secret.zeroize();
         self.enable_secret = None;
+        self.managed_enable = None;
         self
     }
 
@@ -184,7 +248,7 @@ impl LoginAnswers {
 
     /// Whether the password question is answered too.
     pub fn has_password(&self) -> bool {
-        self.password.is_some()
+        self.password.is_some() || self.managed_password.is_some()
     }
 
     /// Whether the session enters enable mode after the login.
@@ -194,7 +258,7 @@ impl LoginAnswers {
 
     /// Whether the privilege password question is answered too.
     pub fn has_enable_secret(&self) -> bool {
-        self.enable_secret.is_some()
+        self.enable_secret.is_some() || self.managed_enable.is_some()
     }
 
     /// The privilege command, if the patterns have a usable one.
@@ -216,6 +280,8 @@ impl fmt::Debug for LoginAnswers {
             .field("enable", &self.enable)
             // Named apart from the secret's field: no "secret" in the text.
             .field("enable_answer", &self.enable_secret.as_ref().map(|_| ".."))
+            .field("password_from", &self.managed_password)
+            .field("enable_from", &self.managed_enable)
             .field("patterns", &self.patterns)
             .finish()
     }

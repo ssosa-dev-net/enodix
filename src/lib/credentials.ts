@@ -6,6 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open } from "@tauri-apps/plugin-dialog";
+import type { ManagedSecrets } from "./secretManagers";
 import { visible } from "./visible";
 import type { Protocol } from "./workspace";
 
@@ -18,6 +19,9 @@ export interface ProfileSummary {
     | { kind: "private_key"; key_file: string; has_passphrase: boolean }
     | { kind: "agent"; key: string | null; only_this_key: boolean };
   has_enable_secret: boolean;
+  /** Where its secrets are, for those a secret manager keeps (#177);
+   * absent: all are kept on this computer. */
+  managed?: ManagedSecrets;
 }
 
 export interface ProfilesView {
@@ -246,8 +250,12 @@ export function listProfiles() {
 }
 
 /** Creates a profile, or changes the one called `previous`. */
-export function saveProfile(previous: string | null, draft: ProfileDraft) {
-  return invoke<ProfilesView>("profile_save", { previous, draft });
+export function saveProfile(
+  previous: string | null,
+  draft: ProfileDraft,
+  managed: ManagedSecrets,
+) {
+  return invoke<ProfilesView>("profile_save", { previous, draft, managed });
 }
 
 export function deleteProfile(name: string) {

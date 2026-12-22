@@ -324,6 +324,9 @@ impl Runner {
             // Its script may be granted this workspace's live sessions
             // (#161), and no other's.
             grant.in_workspace(&script.root);
+            // Nor does the app run a secret manager's client from a folder
+            // that workspace controls (#177).
+            grant.keep_clients_out_of(&script.folders);
         }
         let not_started = |error: io::Error| {
             format!(

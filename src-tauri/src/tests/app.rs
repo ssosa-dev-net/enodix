@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
+use enodix_core::credentials::SecretPrograms;
 use enodix_core::launch::Launch;
 use enodix_core::session::SerialPorts;
 use serde_json::{json, Value};
@@ -123,6 +124,9 @@ impl TestApp {
         change(&mut launch);
         let start = Start {
             launch,
+            // Nowhere: a test names its stand-ins in the preferences, and
+            // never reaches a real client (#177).
+            secret_programs: SecretPrograms::default(),
             serial_ports,
             updater_config: None,
             updater_plugin: false,

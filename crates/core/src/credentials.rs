@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::session::{
-    AgentKeyChoice, JumpHost, KeyOwner, Proxy, ProxyLogin, ProxyRoute, SerialTarget, SshAgent,
-    SshAuth, SshTarget, SystemSshHost, SystemSshJumps, TelnetTarget, DEFAULT_SSH_PORT,
+    AgentKeyChoice, JumpHost, KeyOwner, ManagedAuth, Proxy, ProxyLogin, ProxyRoute, SerialTarget,
+    SshAgent, SshAuth, SshTarget, SystemSshHost, SystemSshJumps, TelnetTarget, DEFAULT_SSH_PORT,
 };
 use crate::workspace::{Folder, HostId, JumpChainError, Protocol, ResolvedHost, Workspace};
 
@@ -39,6 +39,7 @@ mod access;
 mod agent;
 mod keychain;
 mod locker;
+mod managers;
 mod places;
 mod secrets;
 mod vault;
@@ -57,6 +58,12 @@ pub use agent::{
 };
 pub use keychain::{CopiedEntries, KeychainStore, RemovedEntries};
 pub use locker::{Moment, VaultLocker, MAX_IDLE_LOCK_MINUTES};
+pub(crate) use managers::Wanted;
+pub use managers::{
+    FailureReason, ManagedDraft, ManagedLogin, ManagedSecret, ManagerProgram, SecretFailure,
+    SecretLookups, SecretManager, SecretPrograms, SecretPurpose, SecretReference, WaitingLookup,
+    LOOKUP_HOLD, LOOKUP_TIME_LIMIT, UNATTENDED_TIME_LIMIT,
+};
 pub use places::{
     logins_digest, AddressChange, AddressChanges, FolderAccess, LoginPlace, LoginPlaces, LoginWay,
     FILE_NAME as LOGIN_PLACES_FILE,
@@ -105,11 +112,34 @@ pub enum ProfileAuth {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         only_this_key: bool,
     },
+    /// One of the above whose password or passphrase, or the profile's
+    /// enable secret, is in a secret manager (#177): the profile holds
+    /// where. A variant of its own, so that a version of the app that does
+    /// not know it reads no profile at all rather than an empty password.
+    Managed(Box<ManagedLogin>),
 }
 
 impl ProfileAuth {
+    /// The login itself, wherever its secret is.
+    pub fn kind(&self) -> &Self {
+        match self {
+            Self::Managed(managed) => &managed.auth,
+            auth => auth,
+        }
+    }
+
+    /// Where its secrets are, if a secret manager keeps any.
+    pub fn managed(&self) -> Option<&ManagedLogin> {
+        match self {
+            Self::Managed(managed) => Some(managed),
+            _ => None,
+        }
+    }
+
     fn ssh_auth(&self, owner: Option<Box<KeyOwner>>) -> SshAuth {
         match self {
+            // Its caller asks the manager for the secret, if it keeps it.
+            Self::Managed(managed) => managed.auth.ssh_auth(owner),
             Self::Password { password } => SshAuth::Password(password.clone()),
             Self::PrivateKey {
                 key_file,
@@ -155,13 +185,39 @@ impl CredentialProfile {
         self
     }
 
+    /// What to ask a secret manager for its password or key passphrase, if
+    /// one keeps it (#177); `scope` is where the profile is kept.
+    pub(crate) fn wanted_login(&self, scope: &str) -> Option<Wanted> {
+        let managed = self.auth.managed()?;
+        Some(Wanted {
+            reference: managed.secret.clone()?,
+            what: match &managed.auth {
+                ProfileAuth::PrivateKey { .. } => SecretPurpose::Passphrase,
+                _ => SecretPurpose::Password,
+            },
+            scope: scope.to_owned(),
+            profile: self.name.clone(),
+        })
+    }
+
+    /// The same for its enable secret.
+    pub(crate) fn wanted_enable(&self, scope: &str) -> Option<Wanted> {
+        Some(Wanted {
+            reference: self.auth.managed()?.enable_secret.clone()?,
+            what: SecretPurpose::EnableSecret,
+            scope: scope.to_owned(),
+            profile: self.name.clone(),
+        })
+    }
+
     /// Overwrites the secrets in memory (a vault does it on drop).
     pub(crate) fn wipe(&mut self) {
         use zeroize::Zeroize;
         match &mut self.auth {
             ProfileAuth::Password { password } => password.zeroize(),
             ProfileAuth::PrivateKey { passphrase, .. } => passphrase.zeroize(),
-            ProfileAuth::Agent { .. } => {}
+            // What a managed login still keeps here wipes itself.
+            ProfileAuth::Agent { .. } | ProfileAuth::Managed(_) => {}
         }
         self.enable_secret.zeroize();
     }
@@ -183,7 +239,7 @@ impl Drop for ProfileAuth {
         match self {
             Self::Password { password } => password.zeroize(),
             Self::PrivateKey { passphrase, .. } => passphrase.zeroize(),
-            Self::Agent { .. } => {}
+            Self::Agent { .. } | Self::Managed(_) => {}
         }
     }
 }
@@ -221,6 +277,7 @@ impl fmt::Debug for ProfileAuth {
                 .field("key", key)
                 .field("only_this_key", only_this_key)
                 .finish(),
+            Self::Managed(managed) => managed.fmt(f),
         }
     }
 }
@@ -605,6 +662,9 @@ pub struct ProfileSummary {
     pub username: String,
     pub auth: AuthSummary,
     pub has_enable_secret: bool,
+    /// Where its secrets are, if a secret manager keeps any (#177).
+    #[serde(skip_serializing_if = "ManagedDraft::is_empty")]
+    pub managed: ManagedDraft,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -623,24 +683,34 @@ pub enum AuthSummary {
 
 impl From<&CredentialProfile> for ProfileSummary {
     fn from(profile: &CredentialProfile) -> Self {
+        let managed = profile
+            .auth
+            .managed()
+            .map(|managed| ManagedDraft {
+                secret: managed.secret.clone(),
+                enable_secret: managed.enable_secret.clone(),
+            })
+            .unwrap_or_default();
         Self {
             name: profile.name.clone(),
             username: profile.username.clone(),
-            auth: match &profile.auth {
-                ProfileAuth::Password { .. } => AuthSummary::Password,
+            auth: match profile.auth.kind() {
+                // Never one in another.
+                ProfileAuth::Password { .. } | ProfileAuth::Managed(_) => AuthSummary::Password,
                 ProfileAuth::PrivateKey {
                     key_file,
                     passphrase,
                 } => AuthSummary::PrivateKey {
                     key_file: key_file.clone(),
-                    has_passphrase: passphrase.is_some(),
+                    has_passphrase: passphrase.is_some() || managed.secret.is_some(),
                 },
                 ProfileAuth::Agent { key, only_this_key } => AuthSummary::Agent {
                     key: key.clone(),
                     only_this_key: *only_this_key,
                 },
             },
-            has_enable_secret: profile.enable_secret.is_some(),
+            has_enable_secret: profile.enable_secret.is_some() || managed.enable_secret.is_some(),
+            managed,
         }
     }
 }
@@ -706,6 +776,10 @@ pub enum ProfileError {
     /// used nor changed from here.
     #[error("this folder is not approved to use the credential profiles stored on this computer for the workspace {0}: approve it first")]
     FolderNotApproved(String),
+    /// The secret manager the profile names did not give its secret
+    /// (#177).
+    #[error("{0}")]
+    SecretManager(SecretFailure),
 }
 
 /// The credential profiles of one workspace.
@@ -726,6 +800,8 @@ pub struct Profiles<'a> {
     /// The profiles' [`LegProfile`]s by folded name, while
     /// [`Self::logins_waiting`] runs: each read once from the store.
     memo: Mutex<Option<BTreeMap<String, Option<LegProfile>>>>,
+    /// Who asks the secret managers for what they keep (#177).
+    lookups: SecretLookups,
     /// Read by a command-line user ([`Self::for_command_line`]): what a
     /// refusal asks for is said as done in the app or with the
     /// `enodix-cli` command that does it (#344, #387).
@@ -876,8 +952,17 @@ impl<'a> Profiles<'a> {
             approved: true,
             approvals: None,
             memo: Mutex::new(None),
+            lookups: SecretLookups::unavailable(),
             command_line: false,
         }
+    }
+
+    /// These profiles, asking the secret managers through `lookups` for the
+    /// secrets they keep (#177). Without it a login that needs one fails.
+    /// No client is ever run from a folder the workspace controls.
+    pub fn with_secret_lookups(mut self, lookups: &SecretLookups) -> Self {
+        self.lookups = lookups.refusing_folders(self.workspace.folders_it_controls());
+        self
     }
 
     /// These profiles, with the user's approvals of platform definitions:
@@ -1013,7 +1098,20 @@ impl<'a> Profiles<'a> {
         previous: Option<&str>,
         draft: &ProfileDraft,
     ) -> Result<ProfileSummary, ProfileError> {
+        self.save_managed(previous, draft, &ManagedDraft::default())
+    }
+
+    /// [`Self::save`] of a profile that takes the secrets `managed` names
+    /// from a secret manager (#177): what the draft holds for those is not
+    /// kept, nor is what the profile had.
+    pub fn save_managed(
+        &self,
+        previous: Option<&str>,
+        draft: &ProfileDraft,
+        managed: &ManagedDraft,
+    ) -> Result<ProfileSummary, ProfileError> {
         self.refuse_unapproved()?;
+        let managed = managed.checked()?;
         // Stored in one Unicode form, the one hosts are looked up in.
         let name = names::composed(draft.name.trim());
         let name = name.as_str();
@@ -1039,8 +1137,9 @@ impl<'a> Profiles<'a> {
         let profile = CredentialProfile {
             name: name.into(),
             username: username.into(),
-            auth: auth(&draft.auth, current.as_ref().map(|c| &c.auth))?,
+            auth: managed_auth(&draft.auth, current.as_ref().map(|c| &c.auth), &managed)?,
             enable_secret: match &draft.enable_secret {
+                _ if managed.enable_secret.is_some() => None,
                 None => current.as_ref().and_then(|c| c.enable_secret.clone()),
                 Some(secret) if secret.is_empty() => None,
                 Some(secret) => Some(secret.clone()),
@@ -1065,7 +1164,8 @@ impl<'a> Profiles<'a> {
     /// the key file `key_file` from (#121): the user chose "save in the
     /// profile" when asked for it. Refused (nothing stored) if the owner is
     /// another workspace's, the profile is gone or no longer uses that key
-    /// file. A profile with a passphrase already is left as it is.
+    /// file, or its passphrase is in a secret manager (#177). A profile with
+    /// a passphrase already is left as it is.
     pub fn save_key_passphrase(
         &self,
         owner: &KeyOwner,
@@ -1080,16 +1180,28 @@ impl<'a> Profiles<'a> {
         let Some(mut profile) = self.profile(&owner.profile)? else {
             return Err(ProfileError::NotSetUp(owner.profile.clone()));
         };
+        // In a manager may be its enable secret alone, or the passphrase.
+        let (login, from) = match &mut profile.auth {
+            ProfileAuth::Managed(managed) => (&mut managed.auth, managed.secret.as_ref()),
+            login => (login, None),
+        };
         let ProfileAuth::PrivateKey {
             key_file: file,
             passphrase: stored,
-        } = &mut profile.auth
+        } = login
         else {
             return Err(ProfileError::Invalid(format!(
                 "{} no longer logs in with a private key",
                 owner.profile
             )));
         };
+        if let Some(from) = from {
+            return Err(ProfileError::Invalid(format!(
+                "the passphrase of {} is kept in {}: change it there",
+                owner.profile,
+                from.manager()
+            )));
+        }
         let same = file.as_path() == key_file
             || matches!(
                 (std::fs::canonicalize(&*file), std::fs::canonicalize(key_file)),
@@ -1175,13 +1287,7 @@ impl<'a> Profiles<'a> {
         };
         Ok(match self.profile(&name.value)? {
             Some(profile) => HostLogin::Profile {
-                target: host.ssh_target_with(
-                    profile.username.clone(),
-                    profile.auth.ssh_auth(Some(Box::new(KeyOwner {
-                        scope: self.scope.clone(),
-                        profile: profile.name.clone(),
-                    }))),
-                ),
+                target: host.ssh_target_with(profile.username.clone(), self.ssh_auth(&profile)),
                 profile: profile.name.clone(),
             },
             None => HostLogin::NotSetUp {
@@ -1190,10 +1296,86 @@ impl<'a> Profiles<'a> {
         })
     }
 
+    /// How `profile` logs in over SSH: with a secret a manager keeps, by
+    /// asking for it as the login needs it (#177).
+    fn ssh_auth(&self, profile: &CredentialProfile) -> SshAuth {
+        if let Some(secret) = self.managed_login_secret(profile) {
+            return SshAuth::Managed(Box::new(ManagedAuth {
+                secret,
+                key_file: match profile.auth.kind() {
+                    ProfileAuth::PrivateKey { key_file, .. } => Some(key_file.clone()),
+                    _ => None,
+                },
+            }));
+        }
+        profile.auth.ssh_auth(Some(Box::new(KeyOwner {
+            scope: self.scope.clone(),
+            profile: profile.name.clone(),
+        })))
+    }
+
+    fn managed_secret(&self, wanted: Wanted) -> ManagedSecret {
+        ManagedSecret {
+            wanted,
+            lookups: self.lookups.clone(),
+        }
+    }
+
+    /// The password or key passphrase of `profile`, if a secret manager
+    /// keeps it.
+    fn managed_login_secret(&self, profile: &CredentialProfile) -> Option<ManagedSecret> {
+        profile
+            .wanted_login(&self.scope)
+            .map(|wanted| self.managed_secret(wanted))
+    }
+
+    /// The enable secret of `profile`, if a secret manager keeps it (#177).
+    pub(crate) fn managed_enable_secret(
+        &self,
+        profile: &CredentialProfile,
+    ) -> Option<ManagedSecret> {
+        profile
+            .wanted_enable(&self.scope)
+            .map(|wanted| self.managed_secret(wanted))
+    }
+
+    /// `profile` with the secrets a manager keeps asked for now: as if it
+    /// had kept them itself. Blocks while the manager answers.
+    fn with_its_secrets(
+        &self,
+        mut profile: CredentialProfile,
+    ) -> Result<CredentialProfile, ProfileError> {
+        let read = |wanted: Option<Wanted>| {
+            wanted
+                .map(|wanted| self.lookups.fetch_blocking(&wanted))
+                .transpose()
+                .map_err(ProfileError::SecretManager)
+        };
+        let login = read(profile.wanted_login(&self.scope))?;
+        let enable = read(profile.wanted_enable(&self.scope))?;
+        let mut auth = profile.auth.kind().clone();
+        if let Some(login) = login {
+            match &mut auth {
+                ProfileAuth::Password { password } => *password = login.expose().to_owned(),
+                ProfileAuth::PrivateKey { passphrase, .. } => {
+                    *passphrase = Some(login.expose().to_owned());
+                }
+                ProfileAuth::Agent { .. } | ProfileAuth::Managed(_) => {}
+            }
+        }
+        if let Some(enable) = enable {
+            profile = profile.with_enable_secret(enable.expose());
+        }
+        Ok(profile.with_auth(auth))
+    }
+
     /// The profile the host `id` logs in with over SSH, secrets included
     /// (what the headless binary hands to scripts); an error says why there
     /// is none (an unknown host, no profile, or one not set up here, or its
     /// address changed since its stored password last went there: #93).
+    /// A secret kept in a secret manager is asked for now, which can take
+    /// as long as the user does (#177): never call it on a thread that
+    /// serves sessions.
     pub fn host_profile(&self, id: &HostId) -> Result<CredentialProfile, ProfileError> {
         let host = self.resolve(id)?;
         // Refused at a new address; else the place is kept, so that a host
@@ -1211,8 +1393,10 @@ impl<'a> Profiles<'a> {
                 "{id} has no credential profile"
             )));
         };
-        self.profile(&name.value)?
-            .ok_or_else(|| ProfileError::NotSetUp(name.value.clone()))
+        let profile = self
+            .profile(&name.value)?
+            .ok_or_else(|| ProfileError::NotSetUp(name.value.clone()))?;
+        self.with_its_secrets(profile)
     }
 
     /// The target the host `id` logs in with through its profile, jump
@@ -1516,11 +1700,7 @@ impl<'a> Profiles<'a> {
             None => None,
         };
         let (username, auth) = profile.map_or((String::new(), SshAuth::Prompt), |p| {
-            let owner = KeyOwner {
-                scope: self.scope.clone(),
-                profile: p.name.clone(),
-            };
-            (p.username.clone(), p.auth.ssh_auth(Some(Box::new(owner))))
+            (p.username.clone(), self.ssh_auth(&p))
         });
         let target = jump.ssh_target_with(username, auth);
         Ok(JumpHost {
@@ -1847,11 +2027,17 @@ impl<'a> Profiles<'a> {
         let found = self.profile(name)?.map(|mut profile| {
             let summary = LegProfile {
                 name: profile.name.clone(),
-                password: matches!(profile.auth, ProfileAuth::Password { .. }),
+                // Wherever it is kept: one from a secret manager is sent
+                // just the same (#177).
+                password: matches!(profile.auth.kind(), ProfileAuth::Password { .. }),
                 enable_secret: profile
                     .enable_secret
                     .as_deref()
-                    .is_some_and(|secret| !secret.is_empty()),
+                    .is_some_and(|secret| !secret.is_empty())
+                    || profile
+                        .auth
+                        .managed()
+                        .is_some_and(|managed| managed.enable_secret.is_some()),
             };
             profile.wipe();
             summary
@@ -2048,18 +2234,27 @@ impl Profiles<'_> {
             profile.wipe();
             return Err(error);
         }
-        let password = match &profile.auth {
+        let password = match profile.auth.kind() {
             ProfileAuth::Password { password } => Some(password.clone()),
-            ProfileAuth::PrivateKey { .. } | ProfileAuth::Agent { .. } => None,
+            _ => None,
         };
+        let managed = self
+            .managed_login_secret(&profile)
+            .filter(|secret| secret.wanted.what == SecretPurpose::Password);
         let mut answers = crate::session::LoginAnswers::new(
             profile.name.clone(),
             profile.username.clone(),
             password,
             self.login_patterns(host),
         );
+        if let Some(password) = managed {
+            answers = answers.with_managed_password(password);
+        }
         if host.settings.enter_enable.value {
-            answers = answers.entering_enable(profile.enable_secret.clone());
+            answers = match self.managed_enable_secret(&profile) {
+                Some(secret) => answers.entering_enable_from(secret),
+                None => answers.entering_enable(profile.enable_secret.clone()),
+            };
         }
         profile.wipe();
         Ok(Some(answers))
@@ -2160,6 +2355,47 @@ fn validate_name(name: &str) -> Result<(), ProfileError> {
         )));
     }
     Ok(())
+}
+
+/// [`auth`] with the secrets `managed` names left to a secret manager
+/// (#177).
+fn managed_auth(
+    draft: &AuthDraft,
+    current: Option<&ProfileAuth>,
+    managed: &ManagedDraft,
+) -> Result<ProfileAuth, ProfileError> {
+    let login = match (draft, &managed.secret) {
+        // Of one a manager kept until now, nothing is here to keep.
+        (_, None) => auth(
+            draft,
+            current
+                .filter(|current| current.managed().is_none_or(|m| m.secret.is_none()))
+                .map(ProfileAuth::kind),
+        )?,
+        (AuthDraft::Password { .. }, Some(_)) => ProfileAuth::Password {
+            password: String::new(),
+        },
+        (AuthDraft::PrivateKey { key_file, .. }, Some(_)) => auth(
+            &AuthDraft::PrivateKey {
+                key_file: key_file.clone(),
+                passphrase: None,
+            },
+            None,
+        )?,
+        (AuthDraft::Agent { .. }, Some(_)) => {
+            return Err(ProfileError::Invalid(
+                "a login with the SSH agent takes no password from a secret manager".into(),
+            ))
+        }
+    };
+    if managed.is_empty() {
+        return Ok(login);
+    }
+    Ok(ProfileAuth::Managed(Box::new(ManagedLogin {
+        auth: login,
+        secret: managed.secret.clone(),
+        enable_secret: managed.enable_secret.clone(),
+    })))
 }
 
 /// The login of a draft, taking the secrets it leaves out from `current`.

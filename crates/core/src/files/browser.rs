@@ -1555,7 +1555,7 @@ async fn run(
                 Some(OpeningEvent::Notice(text)) => send(BrowserEvent::Notice { text }),
                 Some(OpeningEvent::Opened(connection)) => break connection,
                 Some(OpeningEvent::Failed(error)) => {
-                    return send(failed(error.to_string(), error.allows_auto_reconnect()));
+                    return send(failed(error.to_string(), error.nothing_was_sent()));
                 }
                 None => {
                     return send(failed(
@@ -1867,7 +1867,7 @@ impl Asking {
                         let reason = error.to_string();
                         let sent = self.sends_typed.load(Ordering::SeqCst)
                             && !self.scp.login_forgotten();
-                        if sent && !declined && !error.allows_auto_reconnect() {
+                        if sent && !declined && !error.nothing_was_sent() {
                             self.login_refused(&reason);
                         }
                         let no_more = matches!(error, crate::session::OpenError::ClosedBeforeLogin);

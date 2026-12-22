@@ -6,6 +6,7 @@
 import { listen } from "@tauri-apps/api/event";
 import * as api from "./credentials";
 import type { ProfileDraft, ProfilesView } from "./credentials";
+import type { ManagedSecrets } from "./secretManagers";
 import { onVaultChanged, vaultStatus, type VaultStatus } from "./vault";
 
 export const profiles = $state({
@@ -72,8 +73,12 @@ async function refreshVault() {
 }
 
 /** Resolves to an error to show, or null once saved. */
-export function saveProfile(previous: string | null, draft: ProfileDraft) {
-  return adopt(api.saveProfile(previous, draft));
+export function saveProfile(
+  previous: string | null,
+  draft: ProfileDraft,
+  managed: ManagedSecrets,
+) {
+  return adopt(api.saveProfile(previous, draft, managed));
 }
 
 /** Resolves to an error to show, or null once deleted. */

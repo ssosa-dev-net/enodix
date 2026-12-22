@@ -23,6 +23,7 @@ mod python;
 mod retention;
 mod schedules;
 mod scripts;
+mod secret_managers;
 mod sessions;
 mod sftp;
 mod test_run;

@@ -37,6 +37,7 @@
     refreshProfiles,
   } from "./profiles.svelte";
   import SecretForm from "./SecretForm.svelte";
+  import { managerTitle, type SecretReference } from "./secretManagers";
 
   /** What the view shows: the lists, or a form for one profile or secret. */
   type Mode =
@@ -87,15 +88,20 @@
   const vault = $derived(profiles.vault);
 
   function describe(profile: ProfileSummary): string {
+    const from = (reference: SecretReference | null | undefined) =>
+      reference ? ` in ${managerTitle(reference.manager)}` : "";
+    const secret = from(profile.managed?.secret);
     const login =
       profile.auth.kind === "password"
-        ? "password"
+        ? `password${secret}`
         : profile.auth.kind === "agent"
           ? profile.auth.key
             ? `SSH agent, ${profile.auth.only_this_key ? "only " : ""}key ${profile.auth.key}`
             : "SSH agent"
-          : `key ${profile.auth.key_file}`;
-    const enable = profile.has_enable_secret ? ", enable secret" : "";
+          : `key ${profile.auth.key_file}${secret ? `, passphrase${secret}` : ""}`;
+    const enable = profile.has_enable_secret
+      ? `, enable secret${from(profile.managed?.enable_secret)}`
+      : "";
     return `${profile.username}, ${login}${enable}`;
   }
 

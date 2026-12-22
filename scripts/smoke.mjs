@@ -32,8 +32,10 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
 import {
+  copyFileSync,
   cpSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -1957,6 +1959,57 @@ function webviewPolicy(browserArguments) {
     fail(`the WebView2 policy could not be set: ${done.stderr}`);
 }
 
+/**
+ * A stand-in for 1Password's command line client (#177): Node itself under
+ * the name `op.exe`, which runs `op.cjs` before anything else (through
+ * NODE_OPTIONS; the script does nothing in any other Node program). It
+ * keeps the arguments of each run in `op.calls`, waits while `op.locked` is
+ * there (as the real one waits for the user) and prints what `op.secret`
+ * holds. Never a real client: the smoke test must not touch the user's.
+ */
+function secretManagerStandIn() {
+  const folder = join(userData, "secret-manager");
+  const file = (name) => join(folder, name);
+  const standIn = {
+    program: file("op.exe"),
+    calls: () =>
+      existsSync(file("op.calls"))
+        ? readFileSync(file("op.calls"), "utf8")
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line))
+        : [],
+    lock: () => writeFileSync(file("op.locked"), ""),
+    unlock: () => rmSync(file("op.locked"), { force: true }),
+    nodeOptions: `--require "${file("op.cjs").replaceAll("\\", "/")}"`,
+  };
+  if (existsSync(folder)) return standIn;
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(file("op.secret"), PASSWORD);
+  writeFileSync(
+    file("op.cjs"),
+    `const { appendFileSync, existsSync, readFileSync } = require("node:fs");
+const { basename, join } = require("node:path");
+if (basename(process.execPath).toLowerCase() === "op.exe") {
+  const file = (name) => join(__dirname, name);
+  const args = process.argv.slice(1);
+  appendFileSync(file("op.calls"), JSON.stringify(args) + "\\n");
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  while (existsSync(file("op.locked"))) Atomics.wait(pause, 0, 0, 50);
+  process.stdout.write(readFileSync(file("op.secret"), "utf8"));
+  process.reallyExit(0);
+}
+`,
+  );
+  try {
+    linkSync(process.execPath, standIn.program);
+  } catch {
+    // Another drive, or a file system without hard links.
+    copyFileSync(process.execPath, standIn.program);
+  }
+  return standIn;
+}
+
 /** Starts the app; `env` adds to (or overrides) its usual environment. */
 function startApp(env = {}) {
   // WebView2 logs its requests and the names it looks up. Every copy
@@ -1991,6 +2044,9 @@ function startApp(env = {}) {
       SSH_AUTH_SOCK: AGENT_PIPE,
       // The update check asks the smoke's own release server.
       ENODIX_UPDATE_ENDPOINT: releaseServer.url,
+      // The stand-in for 1Password's client (#177). The app of a test run
+      // never looks for the real ones on the PATH.
+      NODE_OPTIONS: secretManagerStandIn().nodeOptions,
       ...env,
     },
   });
@@ -19869,6 +19925,96 @@ async function agentAndKeyboardInteractive({
   await fillForm({ username: USERNAME, password: PASSWORD }, "main form");
   await connected();
   step("an agent without an accepted key fell back to a password prompt");
+  await sessionAction(evaluate, "disconnect");
+
+  // A password the team's secret manager keeps (#177): the profile holds
+  // where it is, and the manager's client (a stand-in, named in the
+  // Preferences) is run when the login needs it.
+  const standIn = secretManagerStandIn();
+  await openPreferences(evaluate);
+  const managerRow =
+    "[data-secret-managers] [data-secret-manager=one_password]";
+  await until("no client found before one is named", () =>
+    exists(`${managerRow} [data-secret-manager-state=missing]`),
+  );
+  await evaluate(`(() => {
+    const field = document.querySelector("${managerRow} input");
+    field.value = ${JSON.stringify(standIn.program)};
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await until("the client named, with its full path", async () =>
+    (await text(`${managerRow} [data-secret-manager-state=found]`)).includes(
+      standIn.program,
+    ),
+  );
+  await screenshot("secret-managers");
+  await closePreferences(evaluate);
+  await newProfile(evaluate);
+  await evaluate(`(() => {
+    const select = document.querySelector("${profilesDialog} [name=profile-secret-manager]");
+    select.value = "one_password";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await until(
+    "the reference asked for instead of the password",
+    async () =>
+      (await exists(`${profilesDialog} [name=profile-secret-reference]`)) &&
+      !(await exists(`${profilesDialog} [name=profile-password]`)) &&
+      (await exists(`${profilesDialog} [data-secret-client=found]`)),
+  );
+  await screenshot("profile-in-a-secret-manager");
+  await fillForm(
+    {
+      "profile-name": "team-manager",
+      "profile-username": USERNAME,
+      "profile-secret-reference": "op://lab/core/password",
+    },
+    `${profilesDialog} form`,
+  );
+  await until("the profile listed with its manager", async () =>
+    (await text(`${profilesDialog} [data-profile="team-manager"]`)).includes(
+      `${USERNAME}, password in 1Password`,
+    ),
+  );
+  if (standIn.calls().length !== 0)
+    fail("the manager's client ran before any login");
+  await showSideView(evaluate, "hosts");
+  await showDetails(evaluate);
+  await useProfile("team-manager");
+
+  // While the manager waits for the user, the window says who is asked,
+  // and Stop ends it: the session says why, and nothing was sent.
+  standIn.lock();
+  await doubleClick(hostRow);
+  const lookupCard = "[data-secret-lookups] [data-secret-lookup=team-manager]";
+  await until("the card that says who is asked", async () =>
+    (await text(lookupCard))
+      .replace(/\s+/g, " ")
+      .includes("is asked for the password of the profile team-manager"),
+  );
+  await until("the terminal says who is asked", async () =>
+    (await screen()).includes("asking 1Password for the password"),
+  );
+  await screenshot("secret-manager-asked");
+  await mouseClick(evaluate, `${lookupCard} [data-secret-lookup-stop]`);
+  await until("the session closed, saying why", async () =>
+    (await status()).includes("1Password did not give the password"),
+  );
+  await until(
+    "the card gone",
+    async () => !(await exists("[data-secret-lookups]")),
+  );
+  standIn.unlock();
+  await doubleClick(hostRow);
+  await connected();
+  if (await exists("input[name=password]")) fail("a password was asked for");
+  const calls = standIn.calls();
+  // Node makes a path of its first argument.
+  const asRun = ([first, ...rest]) => [basename(first), ...rest].join(" ");
+  const expected = "read --no-newline op://lab/core/password";
+  if (calls.length !== 2 || calls.some((args) => asRun(args) !== expected))
+    fail(`the manager's client was run with ${JSON.stringify(calls)}`);
+  step("a password kept in a secret manager was asked for, stopped, and used");
   await sessionAction(evaluate, "disconnect");
 
   await changeField("[name=setting-credential_profile]", "");

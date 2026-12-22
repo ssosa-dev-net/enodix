@@ -34,6 +34,7 @@
   import LogSettings from "./LogSettings.svelte";
   import VaultSection from "./VaultSection.svelte";
   import PythonSection from "./PythonSection.svelte";
+  import SecretManagersSection from "./SecretManagersSection.svelte";
 
   const current = $derived(preferences.current);
 
@@ -832,6 +833,8 @@
     <LogSettings />
 
     <VaultSection />
+
+    <SecretManagersSection />
 
     <PythonSection />
 

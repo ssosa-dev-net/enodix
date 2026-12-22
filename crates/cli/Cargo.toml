@@ -6,10 +6,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+default-run = "enodix-cli"
 
 [[bin]]
 name = "enodix-cli"
 path = "src/main.rs"
+
+# The core's stand-in for the secret managers' command line clients (#177),
+# for the tests only: never shipped.
+[[bin]]
+name = "enodix-cli-test-secret-manager"
+path = "../core/tests/support/secret_manager_command.rs"
+test = false
+bench = false
+doc = false
 
 [dependencies]
 enodix-core = { path = "../core" }

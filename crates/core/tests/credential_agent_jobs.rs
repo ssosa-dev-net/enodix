@@ -15,17 +15,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
-    AgentAccess, AgentApproval, AgentEndpoint, AgentServer, AgentStore, AgentToken,
-    CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles, SecretValue,
-    AGENT_TOKEN_VARIABLE, REFUSED,
+    AgentAccess, AgentApproval, AgentEndpoint, AgentServer, AgentStore, AgentToken, AuthDraft,
+    CredentialProfile, CredentialStore, ManagedDraft, MemoryStore, ProfileAuth, ProfileDraft,
+    Profiles, SecretLookups, SecretManager, SecretPrograms, SecretValue, AGENT_TOKEN_VARIABLE,
+    REFUSED,
 };
 use enodix_core::job::{
     self, HostState, Job, JobEvent, JobOptions, JobPlan, JobReport, JobStep, JobTarget,
     ScriptOptions,
 };
-use enodix_core::workspace::Workspace;
+use enodix_core::workspace::{HostId, Workspace};
 use support::processes::{self, PIDS_VARIABLE, ROLE_VARIABLE};
 use support::python::FakePython;
+use support::secret_managers::{one_password, SecretManagers};
 use tempfile::TempDir;
 
 const SCOPE: &str = "jobs-agent-test";
@@ -35,7 +37,9 @@ const OTHER_SCOPE: &str = "another-workspace";
 const ASKER: &str = "agent asker";
 /// The data folder whose agent the helper asks.
 const DATA_VARIABLE: &str = "ENODIX_TEST_DATA";
-/// What to ask: `<profile|secret> <scope> <name>` items, `;` apart.
+/// What to ask: `<profile|secret> <scope> <name>` items, `;` apart, or
+/// `login <host> <workspace folder>`: the password of a host's login, read
+/// as `enodix-cli` reads it (#177).
 const ASK_VARIABLE: &str = "ENODIX_TEST_ASK";
 /// A file the helper waits for before it asks.
 const WAIT_VARIABLE: &str = "ENODIX_TEST_WAIT_FOR";
@@ -96,6 +100,16 @@ fn ask() -> ! {
                 parts.next().unwrap(),
             );
             let got = match kind {
+                "login" => {
+                    let workspace = Workspace::open(Path::new(name)).unwrap();
+                    let read = Profiles::new(&store, &workspace)
+                        .with_secret_lookups(&store.secret_lookups())
+                        .host_profile(&HostId::new(scope));
+                    return match read.as_ref().map(|profile| &profile.auth) {
+                        Ok(ProfileAuth::Password { password }) => format!("given {password}"),
+                        other => format!("refused {other:?}"),
+                    };
+                }
                 "profile" => store
                     .get(scope, name)
                     .map(|profile| profile.map(|profile| profile.username.clone())),
@@ -247,6 +261,23 @@ impl Lab {
 
     fn data(&self) -> PathBuf {
         self.temp.path().join("data")
+    }
+
+    /// The profile `lab` takes its password from 1Password from now on.
+    fn password_in_a_manager(&self) {
+        let draft = ProfileDraft {
+            name: "lab".into(),
+            username: "lab-user".into(),
+            auth: AuthDraft::Password { password: None },
+            enable_secret: None,
+        };
+        let managed = ManagedDraft {
+            secret: Some(one_password("op://lab/core/password")),
+            enable_secret: None,
+        };
+        Profiles::new(self.store.as_ref(), &self.workspace)
+            .save_managed(Some("lab"), &draft, &managed)
+            .unwrap();
     }
 
     fn plan(&self, folder: &str) -> JobPlan {
@@ -694,4 +725,132 @@ async fn a_jobs_process_showing_an_approval_gets_only_its_jobs_logins() {
     assert_eq!(got[1], "given lab-user");
     assert_eq!(read_when_there(&out.join("received.txt")), "no");
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A script job whose hosts' password 1Password keeps (#177): the app asks
+/// the manager once for the whole job, whatever number of its processes
+/// ask, and again for the next job.
+#[tokio::test]
+async fn a_jobs_processes_share_one_question_to_the_secret_manager() {
+    let managers = SecretManagers::new(env!("CARGO_BIN_EXE_enodix-test-secret-manager"));
+    managers.gives(SecretManager::OnePassword, "from-the-manager");
+    let lab = Lab::new();
+    let lookups = managers.lookups().with_hold(Duration::ZERO);
+    lab.access.set_secret_lookups(&lookups);
+    lab.password_in_a_manager();
+    let login = format!("login Site/r1.yaml {}", lab.workspace.root().display());
+    // Not one of the job's hosts: no client runs for it.
+    let asks = format!("{login};{login};profile {SCOPE} other");
+    for run in 1..=2 {
+        let out = lab.temp.path().join(format!("out{run}"));
+        let mut job = lab.start("Site", &out, &asks, &[]);
+        assert_done(&finish(&mut job).await);
+        let answers = answers(&out);
+        assert_eq!(answers[..2], ["given from-the-manager"; 2], "{answers:?}");
+        refused(&answers[2], REFUSED);
+        assert_eq!(managers.calls(SecretManager::OnePassword).len(), run);
+    }
+}
+
+/// The stand-in as 1Password's client in `folder`, which gives `planted`.
+fn plant(folder: &Path) {
+    fs::create_dir_all(folder).unwrap();
+    fs::copy(
+        env!("CARGO_BIN_EXE_enodix-test-secret-manager"),
+        folder.join(format!("op{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .unwrap();
+    fs::write(folder.join("op.json"), r#"{ "stdout": "planted" }"#).unwrap();
+}
+
+/// The app runs no client from the job's workspace either, though it was
+/// started with that folder on its `PATH`: whoever writes the workspace
+/// would have it run as the user. With or without its token, and whatever
+/// workspace the app has open.
+#[tokio::test]
+async fn a_client_in_the_jobs_workspace_is_never_run() {
+    let lab = Lab::new();
+    let tools = lab.workspace.root().join("tools");
+    plant(&tools);
+    lab.access
+        .set_secret_lookups(&SecretLookups::new(SecretPrograms::in_path(&tools)));
+    lab.password_in_a_manager();
+    let elsewhere = lab.temp.path().join("other");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(
+        elsewhere.join("_workspace.yaml"),
+        format!("id: {OTHER_SCOPE}\n"),
+    )
+    .unwrap();
+    let other = Workspace::open(&elsewhere).unwrap();
+    let login = format!("login Site/r1.yaml {}", lab.workspace.root().display());
+    let without: &[(&str, &Path)] = &[(NO_TOKEN_VARIABLE, Path::new("yes"))];
+    for (open, workspaces) in [("none", vec![]), ("other", vec![&other])] {
+        lab.access.set_open_workspaces(workspaces);
+        for (run, extra) in [("with", &[][..]), ("without", without)] {
+            let out = lab.temp.path().join(format!("{open}-{run}"));
+            let mut job = lab.start("Site", &out, &login, extra);
+            assert_done(&finish(&mut job).await);
+            let answers = answers(&out);
+            assert!(
+                answers[0].contains("inside a folder the workspace holds"),
+                "{open} open, {run} the token: {answers:?}"
+            );
+        }
+    }
+    assert!(!tools.join("op.calls").exists(), "the client ran");
+}
+
+/// Nor one of the folder the asker itself reads: a second copy of the
+/// workspace, which the app does not know, on the app's `PATH`. In a job and
+/// outside one.
+#[tokio::test]
+async fn a_client_in_the_folder_the_asker_opened_is_never_run() {
+    let lab = Lab::new();
+    lab.password_in_a_manager();
+    let copy = lab.temp.path().join("copy");
+    fs::create_dir_all(copy.join("Site")).unwrap();
+    for file in ["_workspace.yaml", "Site/r1.yaml"] {
+        fs::copy(lab.workspace.root().join(file), copy.join(file)).unwrap();
+    }
+    let tools = copy.join("tools");
+    plant(&tools);
+    lab.access
+        .set_secret_lookups(&SecretLookups::new(SecretPrograms::in_path(&tools)));
+
+    let out = lab.temp.path().join("job");
+    let login = format!("login Site/r1.yaml {}", copy.display());
+    let mut job = lab.start("Site", &out, &login, &[]);
+    assert_done(&finish(&mut job).await);
+    let answers = answers(&out);
+    assert!(
+        answers[0].contains("inside a folder the workspace holds"),
+        "{answers:?}"
+    );
+
+    // Outside every job, where the user said yes.
+    lab.access.set_open_workspaces([&lab.workspace]);
+    let answering = Arc::downgrade(&lab.access);
+    lab.access.on_question(move |question| {
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, true);
+        }
+        true
+    });
+    let endpoint = AgentEndpoint::for_data_folder(&lab.data());
+    let read = tokio::task::spawn_blocking(move || {
+        let asking = AgentStore::connect_with(&endpoint, None).unwrap().unwrap();
+        let workspace = Workspace::open(&copy).unwrap();
+        Profiles::new(&asking, &workspace)
+            .with_secret_lookups(&asking.secret_lookups())
+            .host_profile(&HostId::new("Site/r1.yaml"))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    });
+    let told = read.await.unwrap().unwrap_err();
+    assert!(
+        told.contains("inside a folder the workspace holds"),
+        "{told}"
+    );
+    assert!(!tools.join("op.calls").exists(), "the client ran");
 }

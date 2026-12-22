@@ -8,8 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use enodix_core::credentials::{
-    AuthDraft, AuthSummary, CredentialProfile, CredentialStore, HostLogin, MemoryStore,
-    ProfileAuth, ProfileDraft, ProfileError, ProfileSummary, Profiles,
+    AuthDraft, AuthSummary, CredentialProfile, CredentialStore, HostLogin, ManagedDraft,
+    MemoryStore, ProfileAuth, ProfileDraft, ProfileError, ProfileSummary, Profiles,
 };
 use enodix_core::session::{
     SessionState, SessionTarget, SshAgent, SshAuth, SshTarget, TerminalSize,
@@ -343,12 +343,14 @@ fn profiles_are_created_listed_edited_and_deleted() {
                     has_passphrase: false
                 },
                 has_enable_secret: false,
+                managed: ManagedDraft::default(),
             },
             ProfileSummary {
                 name: "lab-admin".into(),
                 username: "noc".into(),
                 auth: AuthSummary::Password,
                 has_enable_secret: true,
+                managed: ManagedDraft::default(),
             },
         ]
     );

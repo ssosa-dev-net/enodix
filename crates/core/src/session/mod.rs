@@ -52,6 +52,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 
+use crate::credentials::{ManagedSecret, SecretFailure, SecretValue};
 use crate::known_hosts::{HostKey, KnownHosts};
 use crate::logging::{LogDetails, LogFailure, LogNotes, LogReporter, Logger, SessionLog};
 pub use crate::workspace::{Encoding, EnterSends, LocalEcho, TerminalType};
@@ -111,6 +112,10 @@ pub use passphrase::{
 pub(crate) use proxy::open_unattended as open_first_hop_unattended;
 pub use proxy::{
     Proxy, ProxyAddress, ProxyFailure, ProxyKind, ProxyLogin, ProxyRoute, ProxySetting, PROXY_RULE,
+};
+pub(crate) use proxy_command::{
+    app_folder, inside, is_program, leads_inside, refuse_program, refuse_program_text, search_path,
+    working_folder,
 };
 pub use proxy_command::{
     resolve_program, ProxyCommand, ProxyCommandKey, ProxyCommandQuestion, ProxyCommandSpec,
@@ -235,16 +240,7 @@ impl SessionTarget {
     fn holds_secret(&mut self) -> bool {
         self.proxy_login()
             .is_some_and(|login| login.holds_password())
-            || self.logins().into_iter().any(|auth| {
-                matches!(
-                    auth,
-                    SshAuth::Password(_)
-                        | SshAuth::PrivateKey {
-                            passphrase: Some(_),
-                            ..
-                        }
-                )
-            })
+            || self.logins().into_iter().any(|auth| auth.holds_secret())
     }
 
     /// The proxy its first hop goes through (#127), as it connects: what
@@ -321,15 +317,7 @@ impl SshTarget {
     /// [`SessionTarget::holds_stored_login`] of this target (#355).
     pub(crate) fn holds_stored_login(&self) -> bool {
         let stored = |auth: &SshAuth| {
-            matches!(
-                auth,
-                SshAuth::Password(_)
-                    | SshAuth::PrivateKey {
-                        passphrase: Some(_),
-                        ..
-                    }
-                    | SshAuth::PrivateKey { owner: Some(_), .. }
-            )
+            auth.holds_secret() || matches!(auth, SshAuth::PrivateKey { owner: Some(_), .. })
         };
         stored(&self.auth)
             || self.jump_hosts.iter().any(|jump| stored(&jump.auth))
@@ -338,6 +326,16 @@ impl SshTarget {
                 .as_ref()
                 .and_then(Proxy::login)
                 .is_some_and(ProxyLogin::holds_password)
+    }
+
+    /// The secrets its logins read from a secret manager, the jump hosts'
+    /// too (#177).
+    pub(crate) fn managed_mut(&mut self) -> Vec<&mut ManagedSecret> {
+        let jumps = self.jump_hosts.iter_mut().map(|jump| &mut jump.auth);
+        std::iter::once(&mut self.auth)
+            .chain(jumps)
+            .filter_map(SshAuth::managed_mut)
+            .collect()
     }
 
     /// Its passwords and key passphrases (the jump hosts' too) overwritten
@@ -365,6 +363,15 @@ impl TelnetTarget {
         }
     }
 
+    /// The secrets its jump hosts' logins read from a secret manager
+    /// (#177).
+    pub(crate) fn managed_mut(&mut self) -> Vec<&mut ManagedSecret> {
+        self.jump_hosts
+            .iter_mut()
+            .filter_map(|jump| jump.auth.managed_mut())
+            .collect()
+    }
+
     /// Whether a jump host holds a password or a key passphrase, or the
     /// proxy a password.
     pub(crate) fn holds_secret(&self) -> bool {
@@ -373,17 +380,7 @@ impl TelnetTarget {
             .as_ref()
             .and_then(Proxy::login)
             .is_some_and(ProxyLogin::holds_password);
-        proxy
-            || self.jump_hosts.iter().any(|jump| {
-                matches!(
-                    jump.auth,
-                    SshAuth::Password(_)
-                        | SshAuth::PrivateKey {
-                            passphrase: Some(_),
-                            ..
-                        }
-                )
-            })
+        proxy || self.jump_hosts.iter().any(|jump| jump.auth.holds_secret())
     }
 }
 
@@ -396,6 +393,20 @@ impl Drop for SshAuth {
 }
 
 impl SshAuth {
+    /// Whether it holds a password or a key passphrase, or can read one
+    /// from a secret manager (#177).
+    pub(crate) fn holds_secret(&self) -> bool {
+        matches!(
+            self,
+            Self::Password(_)
+                | Self::PrivateKey {
+                    passphrase: Some(_),
+                    ..
+                }
+                | Self::Managed(_)
+        )
+    }
+
     /// Its secret overwritten in memory, where it is.
     fn wipe(&mut self) {
         use zeroize::Zeroize;
@@ -409,11 +420,29 @@ impl SshAuth {
         }
     }
 
+    /// Its secret, if a secret manager keeps it (#177).
+    fn managed_mut(&mut self) -> Option<&mut ManagedSecret> {
+        match self {
+            Self::Managed(managed) => Some(&mut managed.secret),
+            _ => None,
+        }
+    }
+
     /// Its secret wiped and dropped: a password becomes asking for it, a
-    /// passphrase none.
+    /// passphrase none, and a secret manager is not asked again.
     pub(crate) fn forget_secret(&mut self) {
         self.wipe();
         match self {
+            Self::Managed(managed) => {
+                *self = match managed.key_file.take() {
+                    Some(key_file) => Self::PrivateKey {
+                        key_file,
+                        passphrase: None,
+                        owner: None,
+                    },
+                    None => Self::Prompt,
+                }
+            }
             Self::Password(_) => *self = Self::Prompt,
             Self::PrivateKey { passphrase, .. } => *passphrase = None,
             _ => {}
@@ -593,6 +622,101 @@ pub enum SshAuth {
     /// is trusted (a [`SessionEvent::Prompt`]), and for the username too if
     /// the target's is empty. Used for jump hosts without a usable profile.
     Prompt,
+    /// The password, or the passphrase of a private key, is read from the
+    /// team's secret manager when the login needs it (#177), before
+    /// anything goes to the device.
+    Managed(Box<ManagedAuth>),
+}
+
+/// A login whose secret is in a secret manager (#177).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedAuth {
+    /// The password; the passphrase of `key_file` if there is one.
+    pub secret: ManagedSecret,
+    pub key_file: Option<PathBuf>,
+}
+
+impl ManagedAuth {
+    /// The login with its secret, asked for now; `prompter` says who is
+    /// asked, and the connect timeout waits meanwhile.
+    async fn resolve(&self, prompter: &Prompter) -> Result<SshAuth, OpenError> {
+        prompter.notice(&self.secret.asking());
+        let read = async { Some(self.secret.get().await) };
+        let secret = match prompter.user.during(read).await {
+            Some(read) => read.map_err(OpenError::SecretManager)?,
+            // The session ends as `VaultLocked` ([`LockGate::was_hit`]).
+            None => return Err(OpenError::VaultLocked),
+        };
+        Ok(match &self.key_file {
+            None => SshAuth::Password(secret.expose().to_owned()),
+            Some(key_file) => SshAuth::PrivateKey {
+                key_file: key_file.clone(),
+                passphrase: Some(secret.expose().to_owned()),
+                owner: None,
+            },
+        })
+    }
+
+    /// `resolved` about to be tried, if it logs in with the manager's
+    /// password.
+    fn trying(&self, resolved: &SshAuth) -> Option<Trying> {
+        match resolved {
+            SshAuth::Password(password) => Some(Trying(Arc::new(TriedPassword {
+                secret: self.secret.clone(),
+                password: SecretValue::new(password),
+                doubted: AtomicBool::new(false),
+            }))),
+            _ => None,
+        }
+    }
+
+    /// The key of `resolved` could not be opened with the manager's
+    /// passphrase, which is not held for the next login.
+    fn does_not_open_its_key(&self, resolved: &SshAuth) {
+        if let SshAuth::PrivateKey {
+            passphrase: Some(tried),
+            ..
+        } = resolved
+        {
+            self.secret.refused_by_device(tried);
+        }
+    }
+}
+
+/// A secret manager's password that a login tries on a device (#177).
+struct TriedPassword {
+    secret: ManagedSecret,
+    password: SecretValue,
+    /// The device may have it, and has not taken it (yet).
+    doubted: AtomicBool,
+}
+
+impl TriedPassword {
+    /// The device refused it, or may have: the next login asks the manager,
+    /// where the user may have corrected it by then.
+    fn refused(&self) {
+        self.secret.refused_by_device(self.password.expose());
+    }
+}
+
+/// While a login tries a [`TriedPassword`]. Dropped however the login ends
+/// (refused, cut short by the device, given up by the user, out of time),
+/// it counts as refused once it was sent, unless the device took it: the
+/// rule of a login the user typed (`kept_login.rs`).
+struct Trying(Arc<TriedPassword>);
+
+impl Trying {
+    fn accepted(self) {
+        self.0.doubted.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Trying {
+    fn drop(&mut self) {
+        if self.0.doubted.load(Ordering::SeqCst) {
+            self.0.refused();
+        }
+    }
 }
 
 /// The credential profile a login's private key comes from (#121), and the
@@ -651,6 +775,7 @@ impl fmt::Debug for SshAuth {
                 .field(choice)
                 .finish(),
             Self::Prompt => f.write_str("Prompt"),
+            Self::Managed(managed) => f.debug_tuple("Managed").field(managed).finish(),
         }
     }
 }
@@ -1257,6 +1382,10 @@ pub enum OpenError {
     /// to send afterwards (#355): it ends instead, and sends nothing.
     #[error("the vault was locked while the login waited for you: unlock it and connect again")]
     VaultLocked,
+    /// The secret manager a credential profile names did not give the
+    /// login's secret (#177): nothing was sent to the device.
+    #[error("{0}")]
+    SecretManager(SecretFailure),
 }
 
 /// The step of opening a session at which the device (or the jump host
@@ -1489,6 +1618,19 @@ impl OpenError {
             Self::JumpHost { error, .. } => error.allows_auto_reconnect(),
             Self::Proxy { failure, .. } => failure.allows_auto_reconnect(),
             _ => false,
+        }
+    }
+
+    /// Whether nothing of a login the user typed was sent anywhere, so that
+    /// it can be kept to connect again (`kept_login.rs`). Beside what
+    /// [`Self::allows_auto_reconnect`] says: a jump host's secret manager
+    /// gave nothing (#177), which happens before that hop is reached; a
+    /// person asked for that is not asked again by itself.
+    pub(crate) fn nothing_was_sent(&self) -> bool {
+        match self {
+            Self::SecretManager(_) => true,
+            Self::JumpHost { error, .. } => error.nothing_was_sent(),
+            _ => self.allows_auto_reconnect(),
         }
     }
 }
@@ -2784,7 +2926,15 @@ impl SessionManager {
             };
             link.state(SessionState::Connecting);
             let raw = matches!(target, SessionTarget::Raw(_));
+            // What the session answers the device's questions with, if a
+            // secret manager keeps it (#177): before connecting.
+            let answers = if held_by_job {
+                None
+            } else {
+                link.resolve_login_answers().await
+            };
             let reason = match target {
+                _ if answers.is_some() => answers.unwrap_or(CloseReason::ClosedLocally),
                 SessionTarget::Ssh(_) if channel => {
                     ssh::run_channel(parent, channel_agent, &mut link).await
                 }
@@ -3727,6 +3877,33 @@ impl Link {
         self.lock_gate.as_ref().is_some_and(LockGate::locked)
     }
 
+    /// Reads the login answers' secrets that a secret manager keeps
+    /// (#177); why the session ends, if it does.
+    async fn resolve_login_answers(&mut self) -> Option<CloseReason> {
+        let mut answers = self.login_answers.take()?;
+        let asking = answers.asking();
+        if asking.is_empty() {
+            self.login_answers = Some(answers);
+            return None;
+        }
+        let (prompter, _asker, replies) = self.askers();
+        for asking in asking {
+            prompter.notice(&asking);
+        }
+        let read = tokio::select! {
+            read = prompter.user.during(async { Some(answers.resolve().await) }) => read,
+            () = self.close_requested(&replies) => return Some(CloseReason::ClosedLocally),
+        };
+        match read {
+            Some(Ok(())) => {
+                self.login_answers = Some(answers);
+                None
+            }
+            Some(Err(failure)) => Some(CloseReason::Failed(OpenError::SecretManager(failure))),
+            None => Some(CloseReason::Failed(OpenError::VaultLocked)),
+        }
+    }
+
     fn login_watch(&mut self) -> Option<login_answer::LoginWatch> {
         self.login_answers.take().map(login_answer::LoginWatch::new)
     }
@@ -3849,6 +4026,7 @@ impl Link {
             notices: None,
             ids,
             password_refused: Arc::default(),
+            trying: None,
         };
         let asker = HostKeyAsker {
             events: events.clone(),
@@ -4162,6 +4340,7 @@ pub(crate) async fn open_jump_chain_unattended(
         notices: None,
         ids,
         password_refused: Arc::default(),
+        trying: None,
     };
     let asker = HostKeyAsker {
         events,
@@ -4240,6 +4419,8 @@ struct Prompter {
     /// Set once the device (no jump host) refused the login's own password,
     /// or may have, while its login goes on (`ssh::OwnPassword::NotAgain`).
     password_refused: Arc<AtomicBool>,
+    /// The secret manager's password the hop being logged in to gets (#177).
+    trying: Option<Arc<TriedPassword>>,
 }
 
 /// Whether the session being opened waits for the user (to answer login
@@ -4292,6 +4473,17 @@ impl Prompter {
     fn refused_password(&self) {
         if self.jump_host.is_none() {
             self.password_refused.store(true, Ordering::SeqCst);
+        }
+        // At once: the question that follows may stay open a while.
+        if let Some(tried) = &self.trying {
+            tried.refused();
+        }
+    }
+
+    /// The login begins: what it holds may reach the server from now on.
+    fn login_begins(&self) {
+        if let Some(tried) = &self.trying {
+            tried.doubted.store(true, Ordering::SeqCst);
         }
     }
 

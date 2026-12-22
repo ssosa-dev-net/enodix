@@ -11,7 +11,7 @@
 //!   variable). The token is worth nothing once the job has ended or in
 //!   any other process;
 //! - any other program, without a token, only for the open workspace
-//!   ([`AgentAccess::set_open_scopes`]), and only once the user has said
+//!   ([`AgentAccess::set_open_workspaces`]), and only once the user has said
 //!   yes: the app is asked ([`AgentAccess::on_question`]), naming the
 //!   program by the file the system says it runs. The request waits for
 //!   the answer at most [`QUESTION_TIMEOUT`]; with nobody to ask, no name
@@ -50,8 +50,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use super::SecretLookups;
 use crate::names;
 use crate::script_sessions::ScriptRun;
+use crate::workspace::Workspace;
 
 /// The variable a job's processes find their token in.
 pub const AGENT_TOKEN_VARIABLE: &str = "ENODIX_AGENT_TOKEN";
@@ -368,6 +370,10 @@ struct Grant {
     /// The profiles it may have, folded ([`names::folded`]).
     profiles: BTreeSet<String>,
     held: Held,
+    /// What its script's requests ask the secret managers through: held
+    /// until the grant ends (#177). `None` until the folders no client is
+    /// run from are known ([`JobGrant::keep_clients_out_of`]).
+    lookups: Option<SecretLookups>,
 }
 
 impl Grant {
@@ -394,7 +400,10 @@ impl Grant {
 }
 
 struct State {
-    open: BTreeSet<String>,
+    /// The credential scopes open now, each with the folders its workspace
+    /// controls: `None` when they are not known, and then no secret
+    /// manager is asked for it (#177).
+    open: HashMap<String, Option<Vec<PathBuf>>>,
     /// The approvals the user's yeses handed out that may still hold,
     /// each with when it stops.
     approvals: HashMap<AgentApproval, (AgentDecision, Instant)>,
@@ -426,7 +435,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            open: BTreeSet::new(),
+            open: HashMap::new(),
             approvals: HashMap::new(),
             questions: Vec::new(),
             outcomes: HashMap::new(),
@@ -510,6 +519,9 @@ pub struct AgentAccess {
     closer: Mutex<Option<Closer>>,
     /// Told the id of each grant that ends (#161).
     ended: Mutex<Option<Closer>>,
+    /// Who asks the secret managers for the profiles that take a secret
+    /// from one (#177).
+    lookups: Mutex<Option<SecretLookups>>,
 }
 
 impl fmt::Debug for AgentAccess {
@@ -524,6 +536,43 @@ impl AgentAccess {
         Arc::new(Self::default())
     }
 
+    /// Asks the secret managers through `lookups` for the profiles whose
+    /// secrets they keep (#177); until then such a request fails.
+    pub fn set_secret_lookups(&self, lookups: &SecretLookups) {
+        *self.lookups.lock().unwrap_or_else(PoisonError::into_inner) = Some(lookups.clone());
+    }
+
+    fn secret_lookups(&self) -> Option<SecretLookups> {
+        self.lookups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// What a request of `asker` in `scope` that [`Self::check`] let through
+    /// asks the secret managers through: its job's, else the open
+    /// workspace's. Neither runs a client from a folder that workspace
+    /// controls; where those are not known, nobody is asked.
+    pub(crate) fn lookups_for(
+        &self,
+        asker: &Asker,
+        scope: &str,
+        verdict: &Verdict,
+    ) -> SecretLookups {
+        let lookups = self.secret_lookups();
+        let state = self.lock();
+        let found = if verdict.job.is_some() {
+            let own = state.grants.values().find(|grant| grant.has(asker));
+            own.and_then(|grant| grant.lookups.clone())
+        } else {
+            let folders = state.open.get(scope).cloned().flatten();
+            lookups
+                .zip(folders)
+                .map(|(lookups, folders)| lookups.refusing_folders(folders))
+        };
+        found.unwrap_or_else(SecretLookups::unavailable)
+    }
+
     /// Answers programs without a token for `scope` (a workspace's
     /// credential scope), as [`Self::set_open_scopes`] does.
     pub fn open_to(scope: &str) -> Arc<Self> {
@@ -532,10 +581,25 @@ impl AgentAccess {
         access
     }
 
-    /// The credential scopes of the workspaces open now: what a program
-    /// outside every job is answered for.
+    /// The workspaces open now: what a program outside every job is
+    /// answered for. A secret kept in a secret manager is read for it by no
+    /// client in a folder the workspace controls (#177).
+    pub fn set_open_workspaces<'a>(&self, workspaces: impl IntoIterator<Item = &'a Workspace>) {
+        self.lock().open = workspaces
+            .into_iter()
+            .map(|workspace| {
+                (
+                    workspace.credential_scope(),
+                    Some(workspace.folders_it_controls()),
+                )
+            })
+            .collect();
+    }
+
+    /// [`Self::set_open_workspaces`] by their credential scopes alone: with
+    /// their folders not known, no secret manager is asked for them.
     pub fn set_open_scopes(&self, scopes: impl IntoIterator<Item = String>) {
-        self.lock().open = scopes.into_iter().collect();
+        self.lock().open = scopes.into_iter().map(|scope| (scope, None)).collect();
     }
 
     /// Calls `listener` with each request from now on that is kept as a
@@ -700,6 +764,7 @@ impl AgentAccess {
                     .map(|name| names::folded(name.trim()))
                     .collect(),
                 held: Held::NotStarted,
+                lookups: None,
             },
         );
         drop(state);
@@ -1018,10 +1083,10 @@ fn decide(
         ),
         // The user's yes, proven by the approval it handed out: what a yes
         // gives, no more (the open workspace it was given in).
-        (None, None) if state.open.contains(scope) && approved(state, approval, scope) => {
+        (None, None) if state.open.contains_key(scope) && approved(state, approval, scope) => {
             (None, true, Decision::Allow)
         }
-        (None, None) if state.open.contains(scope) => (None, true, Decision::Ask),
+        (None, None) if state.open.contains_key(scope) => (None, true, Decision::Ask),
         (None, None) => (
             None,
             true,
@@ -1098,6 +1163,17 @@ impl JobGrant {
         }
     }
 
+    /// The job's workspace controls `folders`: its script's requests are
+    /// answered with the secrets a secret manager keeps (#177), read by no
+    /// client in one of them.
+    pub(crate) fn keep_clients_out_of(&self, folders: &[PathBuf]) {
+        let lookups = self.access.secret_lookups();
+        if let Some(grant) = self.access.lock().grants.get_mut(&self.token) {
+            grant.lookups =
+                lookups.map(|lookups| lookups.for_job().refusing_folders(folders.to_vec()));
+        }
+    }
+
     /// The script run this grant is for (#161), as its processes are
     /// recognised by [`crate::script_sessions::ScriptSessions`]: what the
     /// app tells a script's requests by, and what a test drives sessions
@@ -1129,7 +1205,10 @@ impl JobGrant {
 
 impl Drop for JobGrant {
     fn drop(&mut self) {
-        self.access.lock().grants.remove(&self.token);
+        let grant = self.access.lock().grants.remove(&self.token);
+        if let Some(lookups) = grant.and_then(|grant| grant.lookups) {
+            lookups.end();
+        }
         if let Some(ended) = self
             .access
             .ended
