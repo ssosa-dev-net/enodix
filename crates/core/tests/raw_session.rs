@@ -9,14 +9,17 @@ mod support;
 use std::fs;
 use std::time::Duration;
 
-use enodix_core::credentials::{HostLogin, MemoryStore, Profiles};
+use enodix_core::approvals::Approvals;
+use enodix_core::credentials::{
+    CredentialProfile, CredentialStore, HostLogin, MemoryStore, ProfileAuth, Profiles,
+};
 use enodix_core::logging::LogFolder;
 use enodix_core::session::{
-    CloseReason, HostWay, LineOptions, ModemProtocol, SessionEvents, SessionId, SessionManager,
-    SessionRecord, SessionState, SessionTarget, TerminalSize, TransferAction, TransferError,
-    TransferRequest, TransferTimeouts, Transport,
+    CloseReason, HostWay, LineOptions, ModemProtocol, OpenOptions, SessionEvent, SessionEvents,
+    SessionId, SessionManager, SessionRecord, SessionState, SessionTarget, TerminalSize,
+    TransferAction, TransferError, TransferRequest, TransferTimeouts, Transport,
 };
-use enodix_core::workspace::{EnterSends, HostId, LocalEcho, Workspace};
+use enodix_core::workspace::{Encoding, EnterSends, HostId, LocalEcho, Workspace};
 use support::raw::{RawDevice, DO, ECHO, IAC, WILL};
 use support::{next_state, output_ending_with, WAIT};
 use tempfile::TempDir;
@@ -217,6 +220,328 @@ async fn local_echo_shows_and_logs_nothing_typed_at_a_password_question() {
             "the password was logged: {logged}"
         );
     }
+}
+
+/// The definition of [`own_questions`]: its password and privilege
+/// questions hold none of the default words.
+const OWN_QUESTIONS: &str = "mine:
+  prompt: 'r1[>#]'
+  password_prompt: 'PIN:'
+  privilege_command: enable
+  privilege_prompt: 'Token:'
+";
+
+/// Whether the user approved the definition of [`own_questions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Definition {
+    Approved,
+    NotApproved,
+}
+
+/// What a telnet session showed and logged, and what its device received.
+struct Told {
+    shown: String,
+    logged: String,
+    received: String,
+}
+
+impl Told {
+    /// `secret` went to the device, and nowhere else.
+    fn kept_out(&self, secret: &str, case: &str) {
+        let Self {
+            shown,
+            logged,
+            received,
+        } = self;
+        assert!(received.contains(secret), "{case}: not sent: {received:?}");
+        assert!(!shown.contains(secret), "{case}: on screen: {shown:?}");
+        assert!(!logged.contains(secret), "{case}: in the log: {logged:?}");
+    }
+
+    /// The `show` typed last, at no question, is seen and logged.
+    fn shows_the_command(&self, case: &str) {
+        let Self { shown, logged, .. } = self;
+        assert!(shown.contains("show"), "{case}: on screen: {shown:?}");
+        assert!(logged.contains("show"), "{case}: in the log: {logged:?}");
+    }
+}
+
+/// A telnet session to `device` with local echo on and its login answered
+/// from a profile that holds `password`, on a platform defined by
+/// `definition` (`mine`). Each of `steps` is typed (nothing, if empty) and
+/// the output then read up to what is given; `show` is typed at the end.
+async fn own_questions(
+    device: &RawDevice,
+    definition: (&str, Definition),
+    password: Option<&str>,
+    steps: &[(&str, &str)],
+) -> Told {
+    own_questions_in(Encoding::Utf8, device, definition, password, steps).await
+}
+
+/// [`own_questions`] on a host whose device writes in `encoding`.
+async fn own_questions_in(
+    encoding: Encoding,
+    device: &RawDevice,
+    definition: (&str, Definition),
+    password: Option<&str>,
+    steps: &[(&str, &str)],
+) -> Told {
+    let (definition, approved) = definition;
+    let (temp, mut workspace) = workspace(&[
+        ("_platforms.yaml", definition.into()),
+        (
+            "r1.yaml",
+            format!(
+                "address: 127.0.0.1\nport: {}\nprotocol: telnet\nlocal_echo: on\n\
+                 platform: mine\ncredential_profile: lab\nanswer_login: true\n",
+                device.port()
+            ),
+        ),
+    ]);
+    workspace.ensure_id().unwrap();
+    let store = MemoryStore::new();
+    let profile = CredentialProfile {
+        name: "lab".into(),
+        username: "admin".into(),
+        auth: match password {
+            Some(password) => ProfileAuth::Password {
+                password: password.into(),
+            },
+            None => ProfileAuth::Agent {
+                key: None,
+                only_this_key: false,
+            },
+        },
+        enable_secret: None,
+    };
+    store.put(&workspace.credential_scope(), &profile).unwrap();
+    let approvals = Approvals::in_memory();
+    if approved == Definition::Approved {
+        approvals
+            .approve_platform(workspace.platform("mine").unwrap())
+            .unwrap();
+    }
+    let r1 = HostId::new("r1.yaml");
+    let session = Profiles::new(&store, &workspace)
+        .with_approvals(approvals)
+        .host_session(&r1, HostWay::Telnet)
+        .unwrap();
+    let logs = LogFolder::new(temp.path().join("logs"));
+    let log = logs.host_log(&workspace, &r1).unwrap();
+    let folder = log.folder();
+    let options = OpenOptions {
+        log: Some(log),
+        encoding,
+        ..OpenOptions::default()
+    };
+    let manager = support::manager();
+    let (id, mut events) = manager.open_host(session, SIZE, options);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+
+    let mut shown = Vec::new();
+    for (typed, until) in steps.iter().chain(&[("show\r", "\r\n")]) {
+        if !typed.is_empty() {
+            manager.write(id, typed.as_bytes().to_vec()).unwrap();
+        }
+        let from = shown.len();
+        let read = async {
+            while !shown[from..].ends_with(until.as_bytes()) {
+                match events.next().await {
+                    Some(SessionEvent::Output(bytes)) => {
+                        events.acknowledge(bytes.len());
+                        shown.extend_from_slice(&bytes);
+                    }
+                    Some(SessionEvent::LoginAnswered(_)) => {}
+                    other => panic!("expected output, got {other:?}"),
+                }
+            }
+        };
+        let read = tokio::time::timeout(WAIT, read).await;
+        assert!(read.is_ok(), "no {until:?} after typing {typed:?}");
+    }
+    manager.close(id).unwrap();
+    while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
+
+    let mut logged = String::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        logged.push_str(&fs::read_to_string(entry.unwrap().path()).unwrap());
+    }
+    Told {
+        shown: String::from_utf8_lossy(&shown).into_owned(),
+        logged,
+        received: String::from_utf8_lossy(&device.received()).into_owned(),
+    }
+}
+
+/// The same at the password and privilege questions of the host's own
+/// platform (#456), which hold none of the default words: what the user
+/// types at them after the login was answered is not shown nor logged.
+#[tokio::test]
+async fn local_echo_hides_what_is_typed_at_the_platforms_own_questions() {
+    // Logged in already: the login watch ends at the prompt.
+    let device = RawDevice::answering(
+        b"\r\nr1> ",
+        &[b"\r\nPIN: ", b"\r\nr1> \r\nToken: ", b"\r\nr1# "],
+    )
+    .await;
+    let steps = [
+        ("", "r1> "),
+        ("\r", "PIN: "),
+        ("4711\r", "Token: "),
+        ("0815\r", "r1# "),
+    ];
+    let approved = (OWN_QUESTIONS, Definition::Approved);
+    let told = own_questions(&device, approved, Some("stored"), &steps).await;
+    told.kept_out("4711", "password");
+    told.kept_out("0815", "privilege");
+    told.shows_the_command("privilege");
+}
+
+/// The same when the device ends no line of its own after Enter, as one
+/// that leaves the echo to the client may do: its question then stands on
+/// the line of what it wrote before.
+#[tokio::test]
+async fn local_echo_hides_what_is_typed_at_a_question_after_an_enter_the_device_does_not_show() {
+    struct Case {
+        name: &'static str,
+        password: Option<&'static str>,
+        greeting: &'static [u8],
+        answers: &'static [&'static [u8]],
+        steps: &'static [(&'static str, &'static str)],
+    }
+    let cases = [
+        Case {
+            name: "the user's command",
+            password: Some("stored"),
+            greeting: b"r1> ",
+            answers: &[b"Token: ", b"\r\nr1# "],
+            steps: &[("", "r1> "), ("enable\r", "Token: "), ("0815\r", "r1# ")],
+        },
+        Case {
+            // The profile has no password: the PIN is the user's to type.
+            name: "the login watch's username",
+            password: None,
+            greeting: b"Username: ",
+            answers: &[b"PIN: ", b"\r\nr1> "],
+            steps: &[("", "PIN: "), ("0815\r", "r1> ")],
+        },
+        Case {
+            name: "an empty Enter at the question",
+            password: Some("stored"),
+            greeting: b"r1> ",
+            answers: &[b"Token: ", b"", b"\r\nr1# "],
+            steps: &[
+                ("", "r1> "),
+                ("enable\r", "Token: "),
+                ("\r", "\r\n"),
+                ("0815\r", "r1# "),
+            ],
+        },
+        Case {
+            name: "asked again on the same line",
+            password: Some("stored"),
+            greeting: b"r1> ",
+            answers: &[b"Token: ", b"Token: ", b"r1# "],
+            steps: &[
+                ("", "r1> "),
+                ("enable\r", "Token: "),
+                ("0815\r", "Token: "),
+                ("0815\r", "r1# "),
+            ],
+        },
+        Case {
+            // Both Enters went before the device had answered the first.
+            name: "typed ahead",
+            password: Some("stored"),
+            greeting: b"r1> ",
+            answers: &[b"\r\nflash:\r\nr1> ", b"Token: ", b"\r\nr1# "],
+            steps: &[
+                ("", "r1> "),
+                ("dir\renable\r", "Token: "),
+                ("0815\r", "r1# "),
+            ],
+        },
+        Case {
+            name: "asked again after a refusal on the same line",
+            password: Some("stored"),
+            greeting: b"r1> ",
+            answers: &[b"Token: ", b"Bad token. Token: ", b"\r\nr1# "],
+            steps: &[
+                ("", "r1> "),
+                ("enable\r", "Token: "),
+                ("0815\r", "Bad token. Token: "),
+                ("0815\r", "r1# "),
+            ],
+        },
+    ];
+    for case in cases {
+        let device = RawDevice::answering(case.greeting, case.answers).await;
+        let approved = (OWN_QUESTIONS, Definition::Approved);
+        let told = own_questions(&device, approved, case.password, case.steps).await;
+        told.kept_out("0815", case.name);
+        told.shows_the_command(case.name);
+    }
+}
+
+/// The same at a question with a letter outside ASCII, on a host that
+/// writes another encoding than UTF-8, approved or not.
+#[tokio::test]
+async fn local_echo_hides_what_is_typed_at_a_question_in_the_hosts_encoding() {
+    let definition = OWN_QUESTIONS.replace("PIN:", "Contraseña:");
+    for (encoding, asks) in [
+        (Encoding::Iso8859_1, b"\r\nContrase\xf1a: "),
+        (Encoding::Windows1252, b"\r\nContrase\xf1a: "),
+        (Encoding::Cp437, b"\r\nContrase\xa4a: "),
+    ] {
+        for approved in [Definition::Approved, Definition::NotApproved] {
+            let device = RawDevice::answering(b"r1> ", &[asks, b"\r\nr1> "]).await;
+            let steps = [("", "r1> "), ("\r", "Contraseña: "), ("0815\r", "r1> ")];
+            let definition = (definition.as_str(), approved);
+            let told =
+                own_questions_in(encoding, &device, definition, Some("stored"), &steps).await;
+            let case = format!("{encoding:?}, {approved:?}");
+            told.kept_out("0815", &case);
+            told.shows_the_command(&case);
+        }
+    }
+}
+
+/// A definition from the workspace that nobody approved on this computer
+/// only hides what is typed at its questions: it answers and sends nothing,
+/// and one that hides everything still leaves the typing to reach the
+/// device.
+#[tokio::test]
+async fn an_unapproved_definition_hides_what_is_typed_and_sends_nothing() {
+    let unapproved = (OWN_QUESTIONS, Definition::NotApproved);
+    // The usual username question is answered, as for any definition; the
+    // definition's own two are left to the user.
+    let device = RawDevice::answering(
+        b"Username: ",
+        &[b"\r\nPIN: ", b"\r\nr1> ", b"Token: ", b"\r\nr1# "],
+    )
+    .await;
+    let steps = [
+        ("", "PIN: "),
+        ("4711\r", "r1> "),
+        ("enable\r", "Token: "),
+        ("0815\r", "r1# "),
+    ];
+    let told = own_questions(&device, unapproved, Some("stored"), &steps).await;
+    told.kept_out("4711", "password");
+    told.kept_out("0815", "privilege");
+    told.shows_the_command("privilege");
+    assert!(told.received.contains("admin"), "{:?}", told.received);
+    assert!(!told.received.contains("stored"), "{:?}", told.received);
+
+    let hiding_all = OWN_QUESTIONS.replace("PIN:", ".*");
+    let device = RawDevice::answering(b"r1> ", &[b"\r\nr1# "]).await;
+    let steps = [("", "r1> "), ("0815\r", "r1# ")];
+    let unapproved = (hiding_all.as_str(), Definition::NotApproved);
+    let told = own_questions(&device, unapproved, Some("stored"), &steps).await;
+    told.kept_out("0815", "everything");
+    assert!(!told.received.contains("stored"), "{:?}", told.received);
 }
 
 #[tokio::test]

@@ -5,7 +5,8 @@
 //! offering and withdrawing the echo and never reads; [`RawDevice::ping_pong`]
 //! asks again for an option every time it is refused;
 //! [`RawDevice::reading_slowly`] takes input in slowly;
-//! [`RawDevice::reading_when_let_go`] reads nothing until the test lets it.
+//! [`RawDevice::reading_when_let_go`] reads nothing until the test lets it;
+//! [`RawDevice::answering`] sends its next answer at each Enter.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,6 +33,11 @@ enum Script {
     Pieces {
         pieces: Vec<(Duration, Vec<u8>)>,
         close: bool,
+    },
+    /// Sends `greeting`, then the next answer for each Enter it receives.
+    Answering {
+        greeting: Vec<u8>,
+        answers: Vec<Vec<u8>>,
     },
     /// Sends `IAC DO <unknown>` without end and never reads.
     NegotiatingForever,
@@ -68,6 +74,17 @@ impl RawDevice {
         Self::start(Script::Pieces {
             pieces,
             close: true,
+        })
+        .await
+    }
+
+    /// Sends `greeting`, then at each Enter it receives the next of
+    /// `answers`, exactly as given: a device that echoes nothing and ends
+    /// no line of its own unless an answer does.
+    pub async fn answering(greeting: &[u8], answers: &[&[u8]]) -> Self {
+        Self::start(Script::Answering {
+            greeting: greeting.to_vec(),
+            answers: answers.iter().map(|answer| answer.to_vec()).collect(),
         })
         .await
     }
@@ -208,6 +225,24 @@ async fn serve(
             }
             while let Ok(count @ 1..) = socket.read(&mut buffer).await {
                 received.lock().unwrap().extend_from_slice(&buffer[..count]);
+            }
+        }
+        Script::Answering { greeting, answers } => {
+            if socket.write_all(&greeting).await.is_err() {
+                return;
+            }
+            sent.fetch_add(greeting.len() as u64, Ordering::SeqCst);
+            let mut answers = answers.into_iter();
+            let mut buffer = [0u8; 4096];
+            while let Ok(count @ 1..) = socket.read(&mut buffer).await {
+                received.lock().unwrap().extend_from_slice(&buffer[..count]);
+                let enters = buffer[..count].iter().filter(|byte| **byte == b'\r');
+                for answer in answers.by_ref().take(enters.count()) {
+                    if socket.write_all(&answer).await.is_err() {
+                        return;
+                    }
+                    sent.fetch_add(answer.len() as u64, Ordering::SeqCst);
+                }
             }
         }
         Script::ReadingSlowly { greeting, pause } => {

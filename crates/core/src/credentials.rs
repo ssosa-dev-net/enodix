@@ -2257,7 +2257,24 @@ impl Profiles<'_> {
             };
         }
         profile.wipe();
-        Ok(Some(answers))
+        Ok(Some(answers.hiding_at(self.secret_questions(host))))
+    }
+
+    /// The password and privilege questions of `host`'s platform, whether
+    /// or not its definition is approved: the session's own echo shows
+    /// nothing typed at them (#456). Hiding is all they are for, so an
+    /// unapproved definition gets no further: it sends nothing.
+    fn secret_questions(&self, host: &ResolvedHost) -> Vec<String> {
+        let Some(listed) = self.workspace.host_platform_listed(&host.host.id) else {
+            return Vec::new();
+        };
+        let definition = &listed.definition;
+        [&definition.password_prompt, &definition.privilege_prompt]
+            .into_iter()
+            .filter_map(|question| question.as_deref().map(str::trim))
+            .filter(|question| !question.is_empty())
+            .map(str::to_owned)
+            .collect()
     }
 
     /// The patterns `host`'s login questions and prompt are known by: its

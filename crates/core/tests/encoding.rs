@@ -6,15 +6,22 @@
 mod support;
 
 use std::fs;
+use std::sync::Arc;
 
+use enodix_core::approvals::Approvals;
+use enodix_core::credentials::{
+    CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
+};
 use enodix_core::logging::{LogFolder, SessionLog};
 use enodix_core::session::{
-    Encoding, OpenOptions, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget,
-    TerminalSize,
+    Encoding, HostWay, OpenOptions, OutputOptions, SessionEvent, SessionEvents, SessionId,
+    SessionManager, SessionState, SessionTarget, TerminalSize,
 };
 use enodix_core::workspace::{Effective, HostId, Origin, Settings, Workspace};
+use support::raw::RawDevice;
+use support::serial::VirtualSerialPorts;
 use support::telnet::{TestTelnetServer, PASSWORD_PROMPT, TELNET_PROMPT, USERNAME_PROMPT};
-use support::{next_state, output_ending_with, PASSWORD, USERNAME};
+use support::{known_hosts, next_state, output_ending_with, PASSWORD, USERNAME, WAIT};
 use tempfile::TempDir;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -312,4 +319,92 @@ fn the_characters_an_encoding_lacks_are_listed_once_in_order() {
         sent.iter().filter(|&&byte| byte == b'?').count(),
         lacking.chars().count()
     );
+}
+
+/// A platform's own login questions with a letter outside ASCII (#456):
+/// answered from the profile on a host whose device writes another encoding
+/// than UTF-8, over telnet and on a serial console.
+#[tokio::test]
+async fn a_login_question_in_the_device_s_encoding_is_answered() {
+    let username_asked = b"\r\nUsu\xe1rio: ".as_slice();
+    let password_asked = b"\r\nContrase\xf1a: ".as_slice();
+    let device = RawDevice::answering(username_asked, &[password_asked, b"\r\nr1> "]).await;
+    let ports = VirtualSerialPorts::new();
+    let console = ports.add("COM3", "USB Serial Port");
+
+    let temp = TempDir::new().unwrap();
+    let write = |path: &str, text: String| fs::write(temp.path().join(path), text).unwrap();
+    write(
+        "_platforms.yaml",
+        "mine:\n  prompt: 'r1>'\n  username_prompt: 'Usuário:'\n  password_prompt: 'Contraseña:'\n"
+            .into(),
+    );
+    let settings = "platform: mine\ncredential_profile: lab\nanswer_login: true\n";
+    let port = device.port();
+    write(
+        "r1.yaml",
+        format!("address: 127.0.0.1\nport: {port}\nprotocol: telnet\n{settings}"),
+    );
+    write(
+        "sw1.yaml",
+        format!("address: 192.0.2.10\nprotocol: serial\nserial:\n  port: COM3\n{settings}"),
+    );
+    let mut workspace = Workspace::open(temp.path()).unwrap();
+    workspace.ensure_id().unwrap();
+    let store = MemoryStore::new();
+    let profile = CredentialProfile {
+        name: "lab".into(),
+        username: USERNAME.into(),
+        auth: ProfileAuth::Password {
+            password: PASSWORD.into(),
+        },
+        enable_secret: None,
+    };
+    store.put(&workspace.credential_scope(), &profile).unwrap();
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_platform(workspace.platform("mine").unwrap())
+        .unwrap();
+    let profiles = Profiles::new(&store, &workspace).with_approvals(approvals);
+    let manager = SessionManager::with_serial_ports(
+        known_hosts(),
+        OutputOptions::default(),
+        Arc::new(ports.clone()),
+    );
+    let answers = [format!("{USERNAME}\r"), format!("{PASSWORD}\r")];
+
+    let telnet = profiles
+        .host_session(&HostId::new("r1.yaml"), HostWay::Telnet)
+        .unwrap();
+    let (_id, mut events) = manager.open_host(telnet, SIZE, with(Encoding::Iso8859_1));
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    let answered = tokio::time::timeout(WAIT, async {
+        let mut answered = 0;
+        while answered < 2 {
+            match events.next().await {
+                Some(SessionEvent::Output(bytes)) => events.acknowledge(bytes.len()),
+                Some(SessionEvent::LoginAnswered(_)) => answered += 1,
+                other => panic!("expected output or an answer, got {other:?}"),
+            }
+        }
+        // The device's prompt comes after it read the second answer.
+        while !matches!(events.next().await, Some(SessionEvent::Output(bytes)) if bytes.ends_with(b"r1> "))
+        {
+        }
+    });
+    assert!(answered.await.is_ok(), "{:?}", device.received());
+    let received = String::from_utf8_lossy(&device.received()).replace("\r\n", "\r");
+    assert!(received.ends_with(&answers.concat()), "{received:?}");
+
+    let serial = profiles
+        .host_session(&HostId::new("sw1.yaml"), HostWay::Serial)
+        .unwrap();
+    let (_id, mut events) = manager.open_host(serial, SIZE, with(Encoding::Iso8859_1));
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    for (asked, answer) in [username_asked, password_asked].into_iter().zip(&answers) {
+        console.send(asked).unwrap();
+        console.received_ending_with(answer.as_bytes()).await;
+    }
 }

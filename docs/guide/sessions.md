@@ -221,7 +221,9 @@ What happens at connect depends on the host:
   - the questions are the host's platform's (`username_prompt`,
     `password_prompt`, and its prompt pattern), else `Username:`, `login:`
     or `User:` and `Password:`; a platform definition from the workspace
-    counts only once you approved it;
+    counts only once you approved it. They are looked for in what the
+    terminal shows, so letters outside ASCII count when the host's
+    `encoding` is the device's;
   - a stored password does not follow a changed address, port or serial
     port: as for SSH, the pane asks first (see
     [credentials.md](credentials.md)).
@@ -1476,11 +1478,19 @@ set on a folder like the others:
   that echoes without saying so, if you see everything twice.
   With `on`, the session header says **Local echo**, and what you type while
   the device's last line asks for a password (`Password:`, a line ending in
-  `password ...:` or `passphrase:`, or the platform's password questions) is
-  neither shown nor logged; only the line end is. Any other secret you type
-  is shown and logged as typed, and so is a password the device asks for in
-  other words. In `auto`, a device (or someone in the middle) that never
-  offers to echo gets the same treatment.
+  `password ...:` or `passphrase:`, or, on a telnet host whose login is
+  answered from its profile, the platform's own password and privilege
+  questions) is neither shown nor logged; only the line end is. The
+  platform's own questions count at the end of a line too, after a prompt
+  or a refusal (`Bad token. Token:`), and even when its definition comes
+  from the workspace and you have not approved it on this computer: hiding
+  what you type is then all it does, but a pattern that matches too much
+  hides more than passwords, commands included. One that is very long or
+  slow to match is left out until you approve the definition. Any other
+  secret you type is shown and logged as typed, and so is a password the
+  device asks for in other words, or one you type before the question is
+  there. In `auto`, a device (or someone in the middle) that never offers to
+  echo gets the same treatment.
 
 Both apply to the next connection.
 

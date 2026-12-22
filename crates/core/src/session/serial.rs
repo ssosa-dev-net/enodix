@@ -710,7 +710,7 @@ pub(super) async fn run(
                     }
                     None => {
                         if let Some(watch) = &mut login {
-                            watch.output(&bytes, Instant::now());
+                            watch.output(&link.text_of(&bytes), Instant::now());
                         }
                         let offer = offers.output(&bytes, Instant::now());
                         if !link.forward_counted(bytes) {
