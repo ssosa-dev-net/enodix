@@ -1,5 +1,5 @@
 <script lang="ts">
-  // The start form's fields that the TFTP and SFTP panels share (#137): the
+  // The start form's fields that the servers' panels share (#137): the
   // folder, the address, port and time limit, and whom it answers (the
   // open sessions' devices reached straight, #352, and the addresses
   // typed, or any address). Its markers are named after the server:
@@ -8,12 +8,13 @@
   import {
     notAnsweredText,
     type OfferedAddress,
+    type ServerMarker,
     type SessionDevice,
   } from "./serve";
 
   interface Props {
-    /** The markers' prefix: `tftp` or `sftp`. */
-    marker: "tftp" | "sftp";
+    /** The markers' prefix. */
+    marker: ServerMarker;
     /** The server's name in words, for the folder picker's title. */
     name: string;
     offer: { addresses: OfferedAddress[]; devices: SessionDevice[] } | null;

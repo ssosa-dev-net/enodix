@@ -7,7 +7,8 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import StatusLine from "./StatusLine.svelte";
 import SftpPanel from "./SftpPanel.svelte";
-import { sftp, type SftpOffer, type SftpStatus } from "./sftp.svelte";
+import type { LoginServerOffer } from "./serve";
+import { sftp, type SftpStatus } from "./sftp.svelte";
 import { tftp } from "./tftp.svelte";
 import { fakeShell, settle } from "../test/shell";
 
@@ -60,7 +61,7 @@ function running(overrides: Partial<SftpStatus> = {}): SftpStatus {
   };
 }
 
-const OFFER: SftpOffer = {
+const OFFER: LoginServerOffer = {
   addresses: [
     { address: "198.51.100.5", interface: "Wi-Fi", facesADevice: false },
     { address: "192.0.2.10", interface: "Ethernet", facesADevice: true },

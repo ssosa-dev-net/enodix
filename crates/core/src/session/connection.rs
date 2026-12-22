@@ -4,12 +4,14 @@
 //! login flow, legacy crypto, connect timeouts, keepalives) and stops before
 //! the shell.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 
+use super::forward::Forwards;
 pub(crate) use super::ssh::SubsystemRefusal;
-use super::ssh::{self, Connected};
+use super::ssh::{self, Connected, DeviceConnection, OwnPassword};
 use super::{
     HostKeyAsker, HostKeyDecision, HostKeyQuestion, LockGate, LoginPrompt, NegotiatedAlgorithms,
     OpenError, Prompter, QuestionId, QuestionIds, Reply, SessionEvent, SshTarget, UserWait,
@@ -92,6 +94,7 @@ pub struct Opening {
     answers: Option<mpsc::UnboundedSender<Reply<Vec<String>>>>,
     decisions: mpsc::UnboundedSender<Reply<HostKeyDecision>>,
     task: tokio::task::JoinHandle<()>,
+    password_refused: Arc<AtomicBool>,
 }
 
 /// Why a file connection opened unattended
@@ -154,6 +157,18 @@ impl FileConnection {
         moves: Vec<crate::credentials::AddressChange>,
         gate: Option<LockGate>,
     ) -> Opening {
+        Self::open_carrying(target, known_hosts, moves, gate, None)
+    }
+
+    /// [`Self::open_gated`], whose device may also open channels for the
+    /// remote forwards that `remote_forwards` requested of it (#126).
+    pub(super) fn open_carrying(
+        target: SshTarget,
+        known_hosts: KnownHosts,
+        moves: Vec<crate::credentials::AddressChange>,
+        gate: Option<LockGate>,
+        remote_forwards: Option<std::sync::Weak<Forwards>>,
+    ) -> Opening {
         let (events_tx, events) = mpsc::unbounded_channel();
         let (asked_tx, mut asked) = mpsc::unbounded_channel();
         let (answers_tx, answers) = mpsc::unbounded_channel();
@@ -164,7 +179,9 @@ impl FileConnection {
             ..UserWait::default()
         };
         let ids = QuestionIds;
+        let password_refused = Arc::new(AtomicBool::new(false));
         let mut prompter = Prompter {
+            password_refused: password_refused.clone(),
             events: asked_tx.clone(),
             answers,
             jump_host: None,
@@ -184,8 +201,13 @@ impl FileConnection {
         };
         let task = tokio::spawn(async move {
             let opened = {
-                let opening =
-                    ssh::open_connection(&target, known_hosts.clone(), asker, &mut prompter);
+                let opening = ssh::open_connection(
+                    &target,
+                    known_hosts.clone(),
+                    asker,
+                    &mut prompter,
+                    remote_forwards,
+                );
                 tokio::pin!(opening);
                 loop {
                     tokio::select! {
@@ -227,6 +249,7 @@ impl FileConnection {
             answers: Some(answers_tx),
             decisions: decisions_tx,
             task,
+            password_refused,
         }
     }
 
@@ -292,6 +315,24 @@ impl FileConnection {
         if let Some(closing) = self.connected.closing() {
             closing.await;
         }
+    }
+
+    /// The device's connection, for port forwards to open channels on:
+    /// any number, beside the one channel it carries.
+    pub(super) fn device(&self) -> DeviceConnection {
+        self.connected.device()
+    }
+
+    /// Whether the password it logged in with may be sent again: not once
+    /// the device refused it and took another answer (a passcode, a new
+    /// password).
+    pub(crate) fn password_stands(&self) -> bool {
+        self.connected.own_password == OwnPassword::Stands
+    }
+
+    /// Drops the login it was opened with, wiped: it connects no more.
+    pub(crate) fn forget_login(&mut self) {
+        self.target.wipe();
     }
 
     /// The channel it may carry, unless one is open already.
@@ -365,6 +406,14 @@ impl Opening {
     /// or [`OpeningEvent::Failed`]); `None` after that.
     pub async fn next(&mut self) -> Option<OpeningEvent> {
         self.events.recv().await
+    }
+
+    /// Whether the device has refused the login's own password by now,
+    /// though the login goes on: a question it asks after that is for
+    /// another answer ([`FileConnection::password_stands`], before the
+    /// outcome).
+    pub(crate) fn password_refused(&self) -> bool {
+        self.password_refused.load(Ordering::SeqCst)
     }
 
     /// Answers the waiting [`OpeningEvent::Prompt`]'s questions, in their

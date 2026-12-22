@@ -183,6 +183,11 @@ impl HostOrigin {
         }
     }
 
+    /// Whether it logs in with a username and password the user typed.
+    pub(super) fn is_typed(&self) -> bool {
+        matches!(self.login, OriginLogin::Typed { .. })
+    }
+
     /// The password of a typed login wiped and dropped (#96: the vault was
     /// locked): a reconnect asks for it again. Whether there was one.
     pub(super) fn forget_typed_password(&mut self) -> bool {
@@ -223,6 +228,13 @@ impl HostOrigin {
     pub(super) fn follow(&mut self, root: &Path, moves: &[HostMove]) -> bool {
         if self.workspace != root {
             return false;
+        }
+        // Where each was reached stays known under its new id: a change of
+        // its address is still seen.
+        for reached in &mut self.reached {
+            if let Some(moved) = moves.iter().find(|moved| moved.from == reached.host) {
+                reached.host = moved.to.clone();
+            }
         }
         match moves.iter().find(|moved| moved.from == self.host) {
             Some(moved) => {

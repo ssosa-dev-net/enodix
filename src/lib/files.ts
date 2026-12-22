@@ -5,6 +5,8 @@
 // states. The shell closes them with `files_close_host` or with the window.
 
 import { Channel, invoke } from "@tauri-apps/api/core";
+import type { AddressChange } from "./credentials";
+import type { TypedLogin } from "./tabLogin";
 import type { HostKeyDecision, HostKeyQuestion, LoginPrompt } from "./session";
 
 export type EntryKind = "file" | "folder" | "link" | "other";
@@ -49,32 +51,50 @@ export type BrowserEvent =
   /** Something the login tells the user that ends nothing (a key
    * passphrase that could not be saved in the profile). */
   | { kind: "notice"; text: string }
-  | { kind: "connected"; listing: Listing; notice: string | null }
+  /** `kept`: the core kept the login typed for it, to connect again. */
+  | {
+      kind: "connected";
+      listing: Listing;
+      notice: string | null;
+      kept: boolean;
+    }
   | {
       kind: "transferOnly";
       reason: string;
       hint: string | null;
       folder: string | null;
+      kept: boolean;
     }
-  | { kind: "failed"; reason: string }
-  | { kind: "lost"; reason: string }
+  /** `kept`: as above; false once a device may have refused it. */
+  | { kind: "failed"; reason: string; kept: boolean }
+  /** The connection ended, or over SCP the login its transfers use was
+   * dropped. `kept`: as above. */
+  | { kind: "lost"; reason: string; kept: boolean }
   /** A transfer's question went unanswered (the transfer was cancelled,
    * or its connection gave up): it comes off the tab. */
   | { kind: "questionClosed" };
 
-/** Opens a browser on the host `host` (its stored profile, or the typed
- * `credentials`), starting in `folder` or the host's platform file folder
- * or the login's folder. Returns its id. */
+/** Opens a browser on the host `host`, in place of the tab's browser
+ * `before`: with the typed `credentials`, else the ones the core kept from
+ * `before`, else the host's stored profile. It starts in `folder` or the
+ * host's platform file folder or the login's folder. Returns its id.
+ * Refused as a terminal's reconnect is (`reconnectFailure`), `before` left
+ * as it is: kept ones go to a new address only once it is among
+ * `confirmed`. */
 export function openFiles(
   host: string,
-  credentials: { username: string; password: string } | null,
+  credentials: TypedLogin | null,
   folder: string | null,
+  before: number | null,
+  confirmed: AddressChange[],
   onevent: (event: BrowserEvent) => void,
 ) {
   return invoke<number>("files_open", {
     host,
     credentials,
     folder,
+    before,
+    confirmed,
     onEvent: new Channel<BrowserEvent>(onevent),
   });
 }

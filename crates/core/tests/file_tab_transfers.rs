@@ -470,6 +470,7 @@ async fn scp_only() -> (
             reason,
             hint,
             folder,
+            ..
         } => {
             assert!(reason.contains("SFTP"), "{reason}");
             assert_eq!(folder.as_deref(), Some("/flash"));
