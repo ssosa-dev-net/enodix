@@ -61,7 +61,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use regex::{Regex, RegexBuilder};
-use regex_syntax::hir::{Capture, Hir, HirKind, Look, Repetition};
+use regex_syntax::ast::{self, AssertionKind, Ast, Span};
 use serde::Serialize;
 use zeroize::Zeroize;
 
@@ -522,8 +522,7 @@ impl WholeLine {
         if whole.0.is_match("") {
             return Some(whole);
         }
-        let anywhere = regex_syntax::parse(pattern)
-            .ok()
+        let anywhere = Some(pattern)
             .map(|parsed| without_line_start(parsed).to_string())
             .and_then(|pattern| {
                 compiled(&pattern, limited)?;
@@ -566,28 +565,55 @@ fn compiled(pattern: &str, limited: bool) -> Option<Regex> {
 }
 
 /// `pattern` without its assertions of the start of the text or of a line
-/// (`^`, `\A`): it matches where it did, and further on in a line too.
-/// As deep as the parser lets a pattern nest.
-fn without_line_start(pattern: Hir) -> Hir {
-    match pattern.into_kind() {
-        HirKind::Look(Look::Start | Look::StartLF | Look::StartCRLF) | HirKind::Empty => {
-            Hir::empty()
+/// (`^`, `\A`): it matches where it did, and further on in a line too. They
+/// are cut out of it as it was written, and the rest stays as it is: written
+/// out again by the parser, it could lose a match (`(?:x+)?` becomes `x+?`).
+fn without_line_start(pattern: &str) -> String {
+    let mut rest = pattern.to_owned();
+    if let Ok(parsed) = ast::parse::Parser::new().parse(pattern) {
+        let Ok(starts) = ast::visit(&parsed, LineStarts::default());
+        for start in starts.iter().rev() {
+            rest.replace_range(start.start.offset..start.end.offset, "");
         }
-        HirKind::Look(look) => Hir::look(look),
-        HirKind::Literal(literal) => Hir::literal(literal.0),
-        HirKind::Class(class) => Hir::class(class),
-        HirKind::Repetition(repetition) => Hir::repetition(Repetition {
-            sub: Box::new(without_line_start(*repetition.sub)),
-            ..repetition
-        }),
-        HirKind::Capture(capture) => Hir::capture(Capture {
-            sub: Box::new(without_line_start(*capture.sub)),
-            ..capture
-        }),
-        HirKind::Concat(parts) => Hir::concat(parts.into_iter().map(without_line_start).collect()),
-        HirKind::Alternation(parts) => {
-            Hir::alternation(parts.into_iter().map(without_line_start).collect())
+    }
+    rest
+}
+
+/// Where a pattern asks for the start of the text or of a line, in order.
+#[derive(Default)]
+struct LineStarts(Vec<Span>);
+
+impl LineStarts {
+    /// Whether `ast` is such an assertion, repeated (`^*`) or not.
+    fn is_one(ast: &Ast) -> bool {
+        match ast {
+            Ast::Assertion(assertion) => matches!(
+                assertion.kind,
+                AssertionKind::StartLine | AssertionKind::StartText
+            ),
+            Ast::Repetition(repetition) => Self::is_one(&repetition.ast),
+            _ => false,
         }
+    }
+}
+
+impl ast::Visitor for LineStarts {
+    type Output = Vec<Span>;
+    type Err = std::convert::Infallible;
+
+    fn finish(self) -> Result<Self::Output, Self::Err> {
+        Ok(self.0)
+    }
+
+    fn visit_pre(&mut self, ast: &Ast) -> Result<(), Self::Err> {
+        let span = ast.span();
+        // Not again what a repetition already found repeats.
+        let found = self.0.last();
+        let found = found.is_some_and(|last| span.start.offset < last.end.offset);
+        if !found && Self::is_one(ast) {
+            self.0.push(*span);
+        }
+        Ok(())
     }
 }
 
@@ -1191,6 +1217,29 @@ mod tests {
             ("Token: $", "Bad token. Token: ", true),
             ("^Token: $", "Token: ***", true),
             ("Token: $", "r1> ", false),
+            // A repetition that may be left out, or repeats as a whole.
+            (r"^(?:[\w-]+)? ?Token:", "Token: ", true),
+            (r"^(?:[\w-]+)? ?Token:", "Bad token. r1 Token: ", true),
+            (r"^(?:\d{4})?PIN:", "PIN: ", true),
+            (r"^(?:\d{4})?PIN:", "SPIN: ", false),
+            (r"^PIN(?:\s+)?:", "PIN: ", true),
+            (r"^(?:[A-Z]+)?PIN:", "PIN: ", true),
+            (r"^(?:x{1,2})*PIN:", "Select: xxxPIN: ", true),
+            (r"^(?:(?:[a-z]+)?)*PIN:", "PIN: ", true),
+            (r"^(?:(?:\d{2}){2})?PIN:", "PIN: ", true),
+            (r"(?:\s+)?Token:", "Token: ", true),
+            // One group's name, wherever the pattern matches.
+            (r"^(?P<what>Token|PIN):", "Bad token. Token: ", true),
+            // Not far under the limits of a definition nobody approved.
+            (
+                r"(?i)^(\w+ )?(\w+ )?(\w+ )?(token|pin):",
+                "Bad token. token: ",
+                true,
+            ),
+            (r"^[\w.-]{1,4} token:", "Bad token. r1 token: ", true),
+            (r"^\w{1,4} token:", "Bad token. r1 token: ", true),
+            // The start of the line, asked for more than once or not.
+            (r"(?:^)?^+\A{2}PIN:", "Bad token. PIN: ", true),
         ] {
             for approved in [true, false] {
                 let mut patterns = LoginPatterns::default();
@@ -1217,6 +1266,49 @@ mod tests {
         assert!(!question.asked());
         question.output(b"Token: ");
         assert!(question.asked());
+    }
+
+    /// However a pattern is put together, what is typed is hidden after every
+    /// line that it matches as it was written, and after that line's text
+    /// further on in a line too.
+    #[test]
+    fn a_question_without_its_start_of_the_line_matches_wherever_it_did() {
+        let repeats = ["", "?", "*", "+", "{2}", "+?"];
+        let mut parts = Vec::new();
+        for part in ["a", "^", r"\A", "[ab]", "^a", "a^b|b", "(?m:^)b"] {
+            for inner in repeats {
+                for outer in repeats {
+                    parts.push(format!("(?:(?:{part}){inner}){outer}"));
+                    parts.push(format!("(?:{part}{inner}){outer}"));
+                }
+            }
+        }
+        let lines = ["", "a", "b", "ab", "ba", "aa", "bb", "aab", "abab"];
+        let mut matched = 0;
+        for part in parts {
+            for pattern in [
+                format!("^{part}:"),
+                format!("{part}^:"),
+                format!("{part}|^a:"),
+            ] {
+                let whole = Regex::new(&format!(r"\A(?:{pattern})\z")).unwrap();
+                let hiding = WholeLine::hiding(&pattern, true).unwrap();
+                for line in lines {
+                    for line in [line.to_owned(), format!("{line}:")] {
+                        if !whole.is_match(&line) {
+                            continue;
+                        }
+                        matched += 1;
+                        assert!(hiding.hides_after(&line), "{pattern:?} {line:?}");
+                        if !whole.is_match("") {
+                            let further = format!("r1> {line}");
+                            assert!(hiding.hides_after(&further), "{pattern:?} {further:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(matched > 1000, "{matched}");
     }
 
     fn own_questions() -> LoginPatterns {
