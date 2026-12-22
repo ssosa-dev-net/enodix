@@ -892,6 +892,7 @@ async fn a_connection_closes_after_its_grace_time() {
     jumps.set_sharing(JumpSharing {
         enabled: true,
         grace: Duration::from_millis(1500),
+        ..JumpSharing::default()
     });
     site.terminal("router.yaml").await.close();
     eventually("the session leaves", || {
@@ -938,6 +939,7 @@ async fn a_chain_closes_after_one_grace_time() {
     site.manager.shared_jumps().set_sharing(JumpSharing {
         enabled: true,
         grace: Duration::from_millis(1500),
+        ..JumpSharing::default()
     });
     site.terminal("router.yaml").await.close();
     let left = Instant::now();
@@ -947,6 +949,100 @@ async fn a_chain_closes_after_one_grace_time() {
     .await;
     let took = left.elapsed();
     assert!(took < Duration::from_millis(2900), "{took:?}");
+}
+
+/// How long a login serves in the tests of its end: longer than a few
+/// logins take on a busy machine.
+const LONGEST: Duration = Duration::from_secs(4);
+
+/// Shared, but a login serves for `longest` only.
+fn at_most(longest: Duration) -> JumpSharing {
+    JumpSharing {
+        longest,
+        ..JumpSharing::default()
+    }
+}
+
+/// A code typed in the morning is not good for ever because a tab stays
+/// open: after its time the next session is asked for another, what is open
+/// goes on, and the old connection closes with its last session.
+#[tokio::test]
+async fn a_login_lets_nobody_new_in_after_its_longest_time() {
+    let [bastion, router, switch] = three().await;
+    let site = Site::two_behind(&bastion, &router, &switch);
+    site.put(profile("bastion", OTP_USERNAME, PASSWORD));
+    let jumps = site.manager.shared_jumps();
+    jumps.set_sharing(at_most(LONGEST));
+    let mut first = site.open(site.ssh("router.yaml"));
+    first.code().await;
+    first.connected().await;
+    // Used all the time, by one that shares it and by one that stays.
+    site.terminal("switch.yaml").await.close();
+    assert_eq!(bastion.logins(), 1);
+
+    // Whoever shows the connections is told by then.
+    let mut changes = jumps.changes();
+    let told = tokio::time::timeout(SOON, async {
+        while !jumps.list()[0].closing {
+            changes.changed().await.unwrap();
+        }
+    });
+    told.await.expect("it takes nothing new, and says so");
+    first.works().await;
+
+    let mut second = site.open(site.ssh("switch.yaml"));
+    second.code().await;
+    second.connected().await;
+    assert_eq!(bastion.logins(), 2);
+    first.works().await;
+    first.close();
+    eventually("the old one closes", || bastion.connections_alive() == 1).await;
+    second.works().await;
+}
+
+/// One that nobody uses closes at its time, whatever the time it would be
+/// kept after its last use.
+#[tokio::test]
+async fn an_unused_connection_closes_at_its_longest_time() {
+    let [bastion, router, switch] = three().await;
+    let site = Site::two_behind(&bastion, &router, &switch);
+    site.manager.shared_jumps().set_sharing(at_most(LONGEST));
+    site.terminal("router.yaml").await.close();
+    assert_eq!(bastion.connections_alive(), 1);
+    eventually("it closes", || bastion.connections_alive() == 0).await;
+}
+
+/// The way to a second jump host goes through the login to the first: its
+/// time is the first's, though it was logged in to later.
+#[tokio::test]
+async fn a_jump_host_beyond_one_ends_with_its_login() {
+    let [outer, inner, router] = three().await;
+    let site = chain(&outer, &inner, &router);
+    let jumps = site.manager.shared_jumps();
+    let _outer = site.terminal("outer-device.yaml").await;
+    let between = Instant::now();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut first = site.terminal("router.yaml").await;
+    assert_eq!((outer.logins(), inner.logins()), (1, 1));
+    // The first login is older than that, the second is not.
+    jumps.set_sharing(at_most(between.elapsed()));
+    assert!(jumps.list().iter().all(|jump| jump.closing));
+    // The pool acts on it, and what it took back stays so.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    jumps.set_sharing(JumpSharing::default());
+    assert!(jumps.list().iter().all(|jump| jump.closing));
+    let mut second = site.terminal("router.yaml").await;
+    assert_eq!((outer.logins(), inner.logins()), (2, 2));
+    first.works().await;
+    second.works().await;
+}
+
+/// Nobody can ask for more than the longest time.
+#[tokio::test]
+async fn no_login_is_shared_for_longer_than_twelve_hours() {
+    let jumps = support::manager().shared_jumps();
+    jumps.set_sharing(at_most(Duration::MAX));
+    assert_eq!(jumps.sharing().longest, Duration::from_secs(12 * 60 * 60));
 }
 
 /// `router.yaml` behind `inner.yaml` behind `outer.yaml`, each with a
@@ -966,6 +1062,7 @@ fn chain(outer: &TestSshServer, inner: &TestSshServer, router: &TestSshServer) -
                 ),
             ),
             ("router.yaml", behind("inner", router.port(), "")),
+            ("outer-device.yaml", behind("outer", router.port(), "")),
         ],
         &[outer, inner, router],
     );

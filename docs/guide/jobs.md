@@ -115,15 +115,15 @@ asks for a one-time code on top of the stored password, which the app cannot
 know beforehand, the hosts behind it fail with that reason; the list offers
 **Log in to … now** for such a jump host too.
 
-The list holds the connections it counts on for ten minutes. If one is gone
-when you start, nothing is started and the tab offers **Plan again**: a run is
-never smaller than the list you read. A running job keeps its connections
-until it ends, also when you lock the computer. It leaves one whose profile you
-change or delete, or whose host key is no longer trusted, and logs in again if
-it can ([shared connections](sessions.md#shared-connections-to-jump-hosts)).
-**Close shared connections**
-does end them: the hosts it is on and those it has not reached yet behind
-that jump host fail.
+The list holds the connections it counts on for ten minutes. If one is gone when
+you start, nothing is started and the tab offers **Plan again**: a run is never
+smaller than the list you read. A running job keeps its connections until it
+ends, also when you lock the computer and when the login turns 12 hours old. It
+leaves one whose profile you change or delete, or whose host key is no longer
+trusted, and logs in again if it can ([shared
+connections](sessions.md#shared-connections-to-jump-hosts)). **Close shared
+connections** does end them: the hosts it is on and those it has not reached yet
+behind that jump host fail.
 
 With sharing off (Preferences, **Share jump host logins**: never), each host
 logs in to its jump hosts itself, and nothing can be logged in to beforehand.

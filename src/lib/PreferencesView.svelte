@@ -664,7 +664,7 @@
         </select>
         <span class="hint"
           >While a connection is open, the app and its jobs reach the hosts
-          behind it without asking for that login again.</span
+          behind it without asking for that login again, for 12 hours at most.</span
         >
       </span>
 

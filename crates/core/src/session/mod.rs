@@ -151,7 +151,7 @@ pub(crate) use shared_jumps::{
 };
 pub use shared_jumps::{
     HopOwner, JumpSharing, JumpUse, SharedJump, SharedJumpUse, SharedJumps, SharedJumpsInUse,
-    UnreadLimits, DEFAULT_JUMP_GRACE_MINUTES, MAX_JUMP_GRACE_MINUTES,
+    UnreadLimits, DEFAULT_JUMP_GRACE_MINUTES, LONGEST_JUMP_LOGIN, MAX_JUMP_GRACE_MINUTES,
 };
 pub(crate) use ssh::JumpConnections;
 pub use system_ssh::{

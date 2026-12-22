@@ -57,9 +57,10 @@ name](#the-move-from-the-former-name).
   time, and which answers only the devices of your open sessions unless
   you say otherwise. Nothing in a workspace or a job can start one.
 - A connection to a jump host stays logged in while something uses it, and 5
-  minutes after unless you set another time or none. Until it closes, the app
-  goes through that jump host again without its password, its code or a touch
-  of your security key (see "Shared connections to jump hosts" below).
+  minutes after unless you set another time or none. Until then, and for 12
+  hours after its login at most, the app goes through that jump host again
+  without its password, its code or a touch of your security key (see "Shared
+  connections to jump hosts" below).
 - There is no telemetry, no account, no cloud service and no crash
   reporting.
 - The app cannot keep your logins from a program that runs as you: with
@@ -1184,13 +1185,14 @@ default, for as long as something uses it and 5 minutes after (Preferences,
 **Share jump host logins**, from never to 60 minutes after). Read this if your
 jump host asks for a second factor.
 
-**What it lets the app do.** While such a connection is open, the app can open
-more connections through the jump host, to any address and port the jump host
-allows, **without a password, a code, a touch of your security key or a
-question to you**. That is so for the sessions, Files tabs and Port forwards
-you open, for the jobs you start and for the tunnels of the scripts you run.
-The jump host sees one login, and its own log names one login for what may be
-many devices. Each device still asks for its own login.
+**What it lets the app do.** While such a connection is open, and for 12 hours
+after its login at most (longer only for a job that is running then), the app
+can open more connections through the jump host, to any address and port the
+jump host allows, **without a password, a code, a touch of your security key or
+a question to you**. That is so for the sessions, Files tabs and Port forwards
+you open, for the jobs you start and for the tunnels of the scripts you run. The
+jump host sees one login, and its own log names one login for what may be many
+devices. Each device still asks for its own login.
 
 **What it lets others do.** Somebody at your unlocked computer can go through
 the jump host without its code or your security key while the connection is
@@ -1200,11 +1202,15 @@ connection over: there is no control socket or file, as OpenSSH's
 `ControlMaster` has. It can, though, use a script's tunnel ports while they are
 open (below).
 
-**How long a one-time code or a touch lasts.** As long as the connection does.
-With a tab open all day, that is all day; the app never asks again on its own,
-and only the jump host can end it sooner. A connection that logged in with an
-SSH certificate takes nothing new once the certificate has ended; what is open
-goes on.
+**How long a one-time code or a touch lasts.** As long as the connection does,
+and 12 hours at most, however much it is used. After that nothing new goes over
+it, nor over a connection to a jump host behind it: the next session logs in
+again, and is asked again. This limit cannot be changed. It does not cut
+anything off: sessions already open go on until you close them, and a job that
+was running then, with its script's tunnels, may still open connections to its
+devices over it until it ends. A connection that logged in with an SSH
+certificate takes nothing new once the certificate has ended; what is open goes
+on.
 
 **What is not kept.** Neither the password nor the code. To compare two logins
 the app keeps a keyed hash made with a random key of that run of the app, in
@@ -1218,13 +1224,13 @@ on such a connection, so what goes over it cannot reach what else does. If the
 host key is no longer trusted, or is revoked, nothing new uses it: no session,
 no host of a running job, and no new connection to a script's open tunnel.
 
-**What ends it.** Its time, **Close shared connections**, closing the app, and
-the jump host. Locking the computer, letting it sleep, locking the vault or
-switching workspace stops new use at once, also when the vault is off; sessions
-and jobs already on it go on until they end, and a running job or its script's
-tunnels may still open connections to that job's devices over it. Locking the
-computer does not close what is open: use **Close shared connections** for
-that.
+**What ends it.** Its time (12 hours after the login at most, once nothing uses
+it any more), **Close shared connections**, closing the app, and the jump host.
+Locking the computer, letting it sleep, locking the vault or switching workspace
+stops new use at once, also when the vault is off; sessions and jobs already on
+it go on until they end, and a running job or its script's tunnels may still
+open connections to that job's devices over it. Locking the computer does not
+close what is open: use **Close shared connections** for that.
 
 **Changing or deleting its profile** stops new use for running jobs and scripts
 too; only what is open goes on. But a running job was started with a copy of

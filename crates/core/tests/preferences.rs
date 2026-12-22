@@ -474,6 +474,7 @@ fn how_jump_hosts_are_shared_is_remembered() {
     assert_eq!(start, JumpSharing::default());
     assert!(start.enabled);
     assert_eq!(start.grace, minutes(5));
+    assert_eq!(start.longest, minutes(12 * 60));
 
     for (share, kept, enabled, grace) in [
         (true, 0, true, minutes(0)),
@@ -489,7 +490,8 @@ fn how_jump_hosts_are_shared_is_remembered() {
         .save(data.path())
         .unwrap();
         let sharing = Preferences::load(data.path()).jump_sharing();
-        assert_eq!(sharing, JumpSharing { enabled, grace });
+        assert_eq!((sharing.enabled, sharing.grace), (enabled, grace));
+        assert_eq!(sharing.longest, start.longest);
     }
     assert_eq!(Preferences::load(data.path()).jump_host_grace_minutes, 30);
 }

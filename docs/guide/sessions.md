@@ -1001,8 +1001,12 @@ command's approval and the key or certificate it logged in with.
   cancel the first, the second asks for itself.
 - **How long.** As long as something uses it, and 5 minutes after. Change it in
   Preferences, **Share jump host logins**: never, only while something uses
-  it, or 1 to 60 minutes after. A one-time code otherwise lasts as long as the
-  connection is used, a whole day if a tab stays open.
+  it, or 1 to 60 minutes after.
+- **12 hours at most.** A login serves new sessions for 12 hours, however much
+  the connection is used. The next session after that logs in again, and
+  answers the code or touches the key again. Nothing that is open is cut off:
+  the old connection closes with its last session, and a job that was running
+  goes on over it to its other hosts.
 - **Closing them.** **Close shared connections** is in the palette, in the menu
   of a session that uses one, and behind the status line's count. It asks
   first, saying how many tabs, tunnels and jobs use them. Those sessions end

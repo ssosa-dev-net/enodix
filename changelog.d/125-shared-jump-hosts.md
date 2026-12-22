@@ -5,7 +5,8 @@ New
   with the same login, so a jump host that wants a one-time code or a touch of
   a security key asks for one, not one per tab. This is on by default: a
   connection stays as long as something uses it and 5 minutes after, which
-  Preferences, **Share jump host logins**, changes, down to never. The header
+  Preferences, **Share jump host logins**, changes, down to never. After 12
+  hours the next session logs in again; what is open goes on. The header
   says when a session goes over a shared connection, and **Close shared
   connections** ends them all. While one is open, the app reaches the devices
   behind that jump host without asking for its login again; the trust page says

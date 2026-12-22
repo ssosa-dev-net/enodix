@@ -26,7 +26,9 @@
 //! last session left ([`JumpSharing::grace`]). A job's plan on screen keeps
 //! those it counts on for [`PLAN_HOLDS`], which is no use of them. One that
 //! is *retired* takes no new sessions and closes with its last; retiring one
-//! retires those beyond it. [`Retired`] says why, which decides whether a
+//! retires those beyond it. A login serves for [`LONGEST_JUMP_LOGIN`] at
+//! most, however busy it is: a connection is retired by then, and with it
+//! those beyond it, which go through that login. [`Retired`] says why, which decides whether a
 //! running job that holds it may go on. A script's tunnels, which open
 //! connections for as long as they run, ask at each ([`Lease::stands`]).
 //!
@@ -69,6 +71,11 @@ pub const MAX_JUMP_GRACE_MINUTES: u32 = 60;
 /// How long one is kept after its last use when nothing says otherwise.
 pub const DEFAULT_JUMP_GRACE_MINUTES: u32 = 5;
 
+/// The longest one login to a jump host serves new sessions: a one-time code
+/// typed in the morning lets nobody in the next day, though a tab stayed
+/// open. What goes over the connection by then goes on.
+pub const LONGEST_JUMP_LOGIN: Duration = Duration::from_secs(12 * 60 * 60);
+
 /// How long a refused login is not tried again by itself (a job's other
 /// hosts, an automatic reconnect, a restored tab): the same password would
 /// be refused again, and accounts lock.
@@ -99,6 +106,9 @@ pub struct JumpSharing {
     /// How long a connection is kept after its last use; zero closes it with
     /// its last session.
     pub grace: Duration,
+    /// How long after its login it takes new sessions, however much it is
+    /// used; [`LONGEST_JUMP_LOGIN`] at most.
+    pub longest: Duration,
 }
 
 impl JumpSharing {
@@ -108,6 +118,7 @@ impl JumpSharing {
         Self {
             enabled: true,
             grace: Duration::from_secs(u64::from(minutes.min(MAX_JUMP_GRACE_MINUTES)) * 60),
+            longest: LONGEST_JUMP_LOGIN,
         }
     }
 
@@ -116,6 +127,7 @@ impl JumpSharing {
         Self {
             enabled: false,
             grace: Duration::ZERO,
+            longest: LONGEST_JUMP_LOGIN,
         }
     }
 }
@@ -220,6 +232,9 @@ enum Retired {
     Undone,
     /// It stopped answering.
     Silent,
+    /// Its login, or one before it on its way, is too old
+    /// ([`JumpSharing::longest`]).
+    Old,
     /// A running job logged in with what it was started with, though the
     /// profile was changed or deleted since: it is that job's alone.
     Outdated,
@@ -231,7 +246,7 @@ impl Retired {
     fn holders_go_on(self) -> bool {
         matches!(
             self,
-            Self::Locked | Self::Never | Self::Workspace | Self::Full | Self::Outdated
+            Self::Locked | Self::Never | Self::Workspace | Self::Full | Self::Outdated | Self::Old
         )
     }
 }
@@ -515,6 +530,28 @@ pub(super) struct LoggedIn {
     pub cut: Option<HopCut>,
 }
 
+/// When a login was made, on both clocks: the monotonic one may stand still
+/// while the computer sleeps, and the other may be set back.
+#[derive(Clone, Copy)]
+struct LoginTime {
+    at: Instant,
+    clock: SystemTime,
+}
+
+impl LoginTime {
+    fn now() -> Self {
+        Self {
+            at: Instant::now(),
+            clock: SystemTime::now(),
+        }
+    }
+
+    /// Whether it was `longest` ago or more, on either clock.
+    fn is_past(self, longest: Duration) -> bool {
+        self.at.elapsed() >= longest || self.clock.elapsed().is_ok_and(|age| age >= longest)
+    }
+}
+
 /// A logged-in connection to a jump host, over the one before it.
 pub(super) struct SharedHop {
     id: u64,
@@ -534,6 +571,8 @@ pub(super) struct SharedHop {
     algorithms: NegotiatedAlgorithms,
     user: String,
     since: SystemTime,
+    /// The oldest login of its way.
+    oldest: LoginTime,
     shown: Option<PublicKeyOrCertificate>,
     command: Option<ProxyCommandKey>,
     identity: Option<(Identity, KeyPlace)>,
@@ -968,13 +1007,26 @@ impl Pool {
         self.tell();
     }
 
-    /// Takes out what is to be closed now, farthest hops first, and says when
-    /// to look again.
+    /// Retires what is too old, takes out what is to be closed now, farthest
+    /// hops first, and says when to look again.
     fn due(&self) -> (Vec<Kept>, Option<Instant>) {
         let mut state = self.state();
         let now = Instant::now();
-        let grace = state.sharing.grace;
-        let mut next = None;
+        let JumpSharing { grace, longest, .. } = state.sharing;
+        let mut next: Option<Instant> = None;
+        let mut aged = false;
+        for kept in state.hops.values_mut() {
+            if kept.retired.is_some() {
+                continue;
+            }
+            if kept.hop.oldest.is_past(longest) {
+                kept.retire(Retired::Old);
+                aged = true;
+            } else {
+                let until = kept.hop.oldest.at + longest;
+                next = Some(next.map_or(until, |next| next.min(until)));
+            }
+        }
         let mut over = Vec::new();
         for (id, kept) in &state.hops {
             let unused = !kept.used();
@@ -1009,6 +1061,10 @@ impl Pool {
         state
             .refused
             .retain(|_, (at, _)| now.duration_since(*at) < REFUSED_FOR);
+        drop(state);
+        if aged {
+            self.changed.send_modify(|changes| *changes += 1);
+        }
         (over, next)
     }
 }
@@ -1019,6 +1075,12 @@ impl Kept {
         self.leases
             .values()
             .any(|used| !matches!(used, Used::Planned(_)))
+    }
+
+    /// Whether a new session may go over it: looked at here and not left to
+    /// the pool's task, whose timer may come late after a sleep.
+    fn takes_new(&self, longest: Duration) -> bool {
+        self.retired.is_none() && !self.hop.oldest.is_past(longest)
     }
 
     /// Until when it stays with nobody using it.
@@ -1146,6 +1208,7 @@ impl SharedJumps {
                 grace: sharing
                     .grace
                     .min(JumpSharing::for_minutes(MAX_JUMP_GRACE_MINUTES).grace),
+                longest: sharing.longest.min(LONGEST_JUMP_LOGIN),
             };
         }
         if sharing.enabled {
@@ -1177,7 +1240,7 @@ impl SharedJumps {
                     hop: kept.hop.shown(),
                     sessions: users.sessions,
                     jobs: users.jobs,
-                    closing: kept.retired.is_some(),
+                    closing: !kept.takes_new(state.sharing.longest),
                 }
             })
             .collect();
@@ -1415,7 +1478,7 @@ impl SharedJumps {
     pub(crate) fn lease(&self, connection: u64, user: JumpUser) -> Option<Vec<Lease>> {
         let mut state = self.0.state();
         let kept = state.hops.get(&connection)?;
-        if kept.retired.is_some() || kept.close || kept.hop.handle.is_closed() {
+        if !kept.takes_new(state.sharing.longest) || kept.close || kept.hop.handle.is_closed() {
             return None;
         }
         let hop = kept.hop.clone();
@@ -1531,7 +1594,7 @@ fn find(state: &State, key: &HopKey, job: Option<&JobJumps>) -> Option<Arc<Share
         .hops
         .values()
         .filter(usable)
-        .find(|kept| kept.retired.is_none())
+        .find(|kept| kept.takes_new(state.sharing.longest))
         .map(|kept| kept.hop.clone());
     current.or_else(|| {
         let held = locked(&job?.0.held).get(key).map(|lease| lease.hop.id)?;
@@ -2044,6 +2107,8 @@ impl Leading {
                 Err(logged_in)
             } else {
                 let now = Instant::now();
+                let login = LoginTime::now();
+                let oldest = before.map_or(login, |before| before.hop.oldest);
                 let before = before.map(|before| {
                     self.pool
                         .take(&mut state, before.hop.clone(), Used::Hop(now))
@@ -2061,7 +2126,8 @@ impl Leading {
                     way: self.way.clone(),
                     algorithms: logged_in.algorithms,
                     user: logged_in.user,
-                    since: SystemTime::now(),
+                    since: login.clock,
+                    oldest,
                     shown: logged_in.shown,
                     command: logged_in.command,
                     identity: logged_in.identity.zip(place),

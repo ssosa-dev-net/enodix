@@ -587,6 +587,31 @@ async fn a_running_job_goes_on_over_its_connection_after_a_lock() {
     }
 }
 
+/// A job that outlasts the login of its jump host goes on over it: nobody is
+/// there to log in again.
+#[tokio::test]
+async fn a_running_job_goes_on_past_the_longest_time_of_a_login() {
+    let bastion = TestSshServer::start().await;
+    let device = TestSshServer::start_device("r1").await;
+    let lab = behind(asking(&bastion), &device, 3);
+    let manager = support::manager();
+    let jumps = manager.shared_jumps();
+    let (tab, _events) = terminal(&lab, &manager).await;
+    let ends = after_the_first(&lab, &manager, || {
+        // The login is that old from here on.
+        jumps.set_sharing(JumpSharing {
+            longest: Duration::ZERO,
+            ..JumpSharing::default()
+        });
+        assert!(jumps.list().iter().all(|jump| jump.closing));
+        manager.close(tab).unwrap();
+    })
+    .await;
+    assert_eq!(ends, vec![HostState::Done; 3]);
+    assert_eq!(bastion.logins(), 1);
+    eventually("it closes", || bastion.connections_alive() == 0).await;
+}
+
 /// What let the connection in was taken back: the job's next hosts do not go
 /// over it, and have nobody to log in for them.
 #[tokio::test]
