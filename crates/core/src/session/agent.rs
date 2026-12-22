@@ -105,6 +105,22 @@ pub async fn list_agent_keys(which: &SshAgent) -> Result<Vec<AgentKey>, AgentErr
     }
 }
 
+/// Whether the agents `which` names hold `key` (or a certificate of it)
+/// now: one that was removed, or an agent that was locked or stopped, no
+/// longer lets a login it made be used again (#125).
+pub(super) async fn holds(which: &SshAgent, key: &PublicKey) -> bool {
+    let Ok((agents, _)) = open(which, None).await else {
+        return false;
+    };
+    agents
+        .iter()
+        .flat_map(|agent| &agent.keys)
+        .any(|held| match &held.identity {
+            Identity::Key(held) => held.key_data() == key.key_data(),
+            Identity::Certificate(certificate) => certificate.public_key() == key.key_data(),
+        })
+}
+
 /// The public key `choice` names among the keys of the agents `which`
 /// names (#262): the key itself, also when the agent holds only a
 /// certificate of it. `None` when no agent holds such a key and `choice`

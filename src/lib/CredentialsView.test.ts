@@ -5,7 +5,7 @@
 import { mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import CredentialsView from "./CredentialsView.svelte";
-import type { ProfilesView } from "./credentials";
+import type { AgentRequest, ProfilesView } from "./credentials";
 import { inventory } from "./inventory.svelte";
 import { profiles } from "./profiles.svelte";
 import type { WorkspaceView } from "./workspace";
@@ -152,4 +152,52 @@ test("a secret is marked as a proxy login in the list, and unmarked", async () =
   });
   expect(row("corp-proxy").dataset.secretProxyLogin).toBe("false");
   expect(toggle("corp-proxy").checked).toBe(false);
+});
+
+test("what scripts did on open sessions never hides a login or a stolen token", async () => {
+  const request = (changes: Partial<AgentRequest>): AgentRequest => ({
+    atMs: 0,
+    kind: "session",
+    scope: "ws",
+    name: "Site/r1.yaml",
+    program: "enodix-cli.exe",
+    process: 1,
+    job: "scripts/drive.py",
+    outside: false,
+    refused: null,
+    found: true,
+    count: 1,
+    uses: [],
+    ...changes,
+  });
+  const refused = (changes: Partial<AgentRequest>) =>
+    request({ found: false, refused: "you said no", ...changes });
+  // Newest first: a script's many sessions, then what matters more.
+  shell.answer("credential_agent_requests", () => [
+    ...Array.from({ length: 60 }, (_, index) =>
+      request({ name: `Site/h${index}.yaml`, uses: ["read"] }),
+    ),
+    ...Array.from({ length: 60 }, (_, index) =>
+      refused({ name: `Site/h${index}.yaml` }),
+    ),
+    refused({ name: "Site/stolen.yaml", outside: true }),
+    request({ kind: "profile", name: "lab" }),
+  ]);
+  shown = mount(CredentialsView, { target });
+  await settle();
+  const names = (list: string) =>
+    [
+      ...target.querySelectorAll<HTMLElement>(
+        `[data-agent-requests="${list}"] [data-agent-request]`,
+      ),
+    ].map((item) => item.dataset.agentRequest);
+  expect(names("given")).toEqual(["lab"]);
+  expect(names("nothing")).toEqual(["Site/stolen.yaml"]);
+  expect(names("sessions")).toHaveLength(20);
+  expect(names("sessions-refused")).toHaveLength(20);
+  expect(
+    target
+      .querySelector('[data-agent-requests="sessions"] li')
+      ?.textContent?.replace(/\s+/g, " "),
+  ).toContain("job scripts/drive.py, let in, it read there");
 });

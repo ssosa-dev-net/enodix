@@ -69,11 +69,18 @@
 </script>
 
 <script lang="ts">
+  import {
+    askToCloseJumps,
+    followSessionJumps,
+    forgetSessionJumps,
+    jumpsOfSession,
+    jumpText,
+  } from "./jumps.svelte";
   import { FitAddon } from "@xterm/addon-fit";
   import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
   import { SerializeAddon } from "@xterm/addon-serialize";
   import { Terminal } from "@xterm/xterm";
-  import { onMount, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { webglRenderer } from "./renderer";
   import { BellScanner } from "./bell";
   import { gitOutcomeText } from "./jobs";
@@ -1039,6 +1046,7 @@
     bannerShown = false;
     logFailure = null;
     loginAnswered = null;
+    forgetSessionJumps(session.id);
     backup = null;
     gitStoreFailed = null;
     backupNoticeDismissed = false;
@@ -1443,6 +1451,13 @@
   let menuAt = $state<{ x: number; y: number } | null>(null);
   let menuButton = $state<HTMLButtonElement>();
 
+  onDestroy(followSessionJumps());
+  /** The shared connections to jump hosts it goes over (#125), from the
+   * moment it is told of them until it ends. */
+  const goesOver = $derived(
+    session && status.state === "connected" ? jumpsOfSession(session.id) : [],
+  );
+
   /**
    * The session's actions as things stand, for the header's menu and the
    * tab's context menu (#67). Their shortcuts are the window's (App).
@@ -1617,6 +1632,16 @@
           void closeSession();
           back();
         },
+      });
+    }
+    if (goesOver.length > 0) {
+      list.push({
+        id: "close-shared-jumps",
+        label: "Close shared connections…",
+        title:
+          "Close the logged-in connections to jump hosts that tabs, jobs and tunnels share; asks first",
+        attributes: { "data-close-shared-jumps": "" },
+        run: () => void askToCloseJumps().catch(() => {}),
       });
     }
     // A local shell shows the user's own computer: it never joins (#22).
@@ -2894,6 +2919,16 @@
         class="detail"
         data-session-jump-host={jumpHost}
         title="Reached through the jump host {jumpHost}">via {jumpHost}</span
+      >
+    {/if}
+    {#if goesOver.length > 0}
+      <span
+        class="detail"
+        data-session-shared-jump={goesOver
+          .map((jump) => jump.jumpHost)
+          .join(" ")}
+        title={`Over a shared connection to ${goesOver.map(jumpText).join("; and to ")}. Closing it ends this session.`}
+        >shared connection</span
       >
     {/if}
     {#if session?.record.proxy}

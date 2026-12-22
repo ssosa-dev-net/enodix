@@ -883,7 +883,12 @@ async fn a_telnet_session_whose_jump_host_goes_away_closes_as_a_lost_connection(
     bastion.sever_connections();
 
     let (_, reason) = support::output_until_closed(&mut events, Duration::from_secs(10)).await;
-    assert_eq!(reason, CloseReason::ConnectionLost);
+    assert_eq!(
+        reason,
+        CloseReason::JumpHostLost {
+            name: "Site/bastion.yaml".into()
+        }
+    );
     // So it may reconnect by itself.
     assert!(reason.allows_auto_reconnect());
 }

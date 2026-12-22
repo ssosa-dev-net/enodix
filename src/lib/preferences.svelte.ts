@@ -51,6 +51,11 @@ export interface Preferences {
   /** The vault locks when the computer locks or goes to sleep (#96); on
    * by default. */
   vaultLockWithComputer: boolean;
+  /** A logged-in connection to a jump host is shared by tabs, jobs and
+   * tunnels (#125). */
+  shareJumpHosts: boolean;
+  /** Minutes it stays after its last use; 0: it ends with it. */
+  jumpHostGraceMinutes: number;
   /** The side view the rail selected; `leftPanelWidth` is its width and
    * `leftPanelHidden` whether it is folded away. */
   sideView: SideView;
@@ -147,6 +152,8 @@ export const preferences = $state({
     checkForUpdates: true,
     vaultLockMinutes: 0,
     vaultLockWithComputer: true,
+    shareJumpHosts: true,
+    jumpHostGraceMinutes: 5,
     sideView: "hosts",
     leftPanelWidth: PANEL_WIDTHS.left,
     leftPanelHidden: false,

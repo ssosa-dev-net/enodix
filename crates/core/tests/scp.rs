@@ -124,6 +124,7 @@ async fn a_file_goes_and_comes_back_through_a_jump_host() {
         auth: SshAuth::Password(PASSWORD.into()),
         legacy_crypto: false,
         connect_timeout: target.connect_timeout,
+        owner: None,
     });
     let bytes = content(2 * 1024 * 1024);
 

@@ -277,6 +277,7 @@ async fn unattended_a_jump_host_that_asks_for_a_password_is_refused() {
         auth: SshAuth::Prompt,
         legacy_crypto: false,
         connect_timeout: target.connect_timeout,
+        owner: None,
     });
 
     let error = FileConnection::open_unattended(target, known_hosts())
@@ -375,6 +376,7 @@ async fn dropping_a_file_connection_closes_it_and_its_jump_connections() {
         auth: SshAuth::Password(PASSWORD.into()),
         legacy_crypto: false,
         connect_timeout: target.connect_timeout,
+        owner: None,
     });
 
     let connection = connected(target).await;

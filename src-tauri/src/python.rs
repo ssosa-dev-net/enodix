@@ -98,6 +98,7 @@ impl PythonSetup {
             )],
             // Given by `job_start`.
             agent: None,
+            tunnels: None,
         })
     }
 

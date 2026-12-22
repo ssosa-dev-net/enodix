@@ -38,7 +38,7 @@ use enodix_core::layout::{
 use enodix_core::session::{
     AgentForwardingQuestion, HostKeyQuestion, LoginAnswered, LoginPrompt, NegotiatedAlgorithms,
     RemoteForwardQuestion, SessionId, SessionManager, SessionRecord, SessionRecords, SessionRelays,
-    SessionState, Transport,
+    SessionState, SharedJumpUse, Transport,
 };
 use enodix_core::workspace::{HostId, HostMove, Workspace};
 use serde::{Deserialize, Serialize};
@@ -698,6 +698,8 @@ pub(super) struct Attached {
     backup: Option<LoginBackupOutcome>,
     /// The login questions it answered from the credential profile (#131).
     login_answered: Option<LoginAnswered>,
+    /// The shared connections to jump hosts it goes over (#125).
+    shared_jumps: Vec<SharedJumpUse>,
 }
 
 /// The calling window is shown the session `id` from now on: it must show
@@ -776,6 +778,7 @@ pub(super) async fn session_attach(
         log_failure: reported.log_failure.map(|failure| failure.to_string()),
         backup: reported.backup,
         login_answered: reported.login_answered,
+        shared_jumps: reported.shared_jumps,
     })
 }
 

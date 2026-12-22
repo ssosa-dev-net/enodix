@@ -54,6 +54,8 @@ struct Device {
     asked: Mutex<Vec<Option<String>>>,
     given_up: AtomicUsize,
     touches: tokio::sync::Semaphore,
+    /// What the next waiting request gets instead of a signature.
+    turned_down: Mutex<Option<SecurityKeyFailure>>,
     counter: AtomicU32,
 }
 
@@ -109,6 +111,7 @@ impl SoftwareKey {
             asked: Mutex::default(),
             given_up: AtomicUsize::new(0),
             touches: tokio::sync::Semaphore::new(0),
+            turned_down: Mutex::default(),
             counter: AtomicU32::new(0),
         });
         let handle = rand::random::<[u8; 32]>().to_vec();
@@ -150,6 +153,13 @@ impl SoftwareKey {
     /// Touches the key: one waiting signature is made.
     pub fn touch(&self) {
         self.device.touches.add_permits(1);
+    }
+
+    /// The request that waits for a touch gets `failure` instead, as when
+    /// the user turns it down.
+    pub fn turn_down(&self, failure: SecurityKeyFailure) {
+        *self.device.turned_down.lock().unwrap() = Some(failure);
+        self.touch();
     }
 
     /// The PIN each request brought so far (`None`: it brought none).
@@ -325,6 +335,10 @@ impl Authenticator for SoftwareAuthenticator {
                     does => {
                         if matches!(does, Does::WaitsForTouch) {
                             device.touches.acquire().await.unwrap().forget();
+                            if let Some(failure) = device.turned_down.lock().unwrap().take() {
+                                asked.1 = true;
+                                return Err(failure);
+                            }
                         }
                         let data = match does {
                             Does::SignsOtherData => b"something else".as_slice(),

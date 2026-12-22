@@ -25,8 +25,12 @@ use super::algorithms::{self, AlgorithmKind, NegotiationFailure};
 use super::anti_idle::AntiIdleTimer;
 use super::connection::Lost;
 use super::forward;
+use super::hop_channel::{self, HopCut, HopStream};
 use super::modem;
 use super::recording::{FirstBytes, Recording};
+use super::shared_jumps::{
+    FullHop, Heard, Identity, JumpAccess, Lease, LoggedIn, SharedJumpUse, Turn, Way,
+};
 use super::PASSPHRASE_ATTEMPTS;
 use super::{
     agent, passphrase, security_key, AgentError, AntiIdle, CloseReason, Command, ConnectStage,
@@ -43,13 +47,18 @@ use zeroize::Zeroize;
 const KEEPALIVES_UNANSWERED: u32 = super::DEFAULT_KEEPALIVE_MAX;
 
 /// The client side of the connection: checks the server's host key.
-struct Client {
+pub(super) struct Client {
     /// The host and port as the target names them: what keys are known by.
     host: String,
     port: u16,
     known_hosts: KnownHosts,
-    /// Asks the user, pausing the connect timeout meanwhile.
-    asker: SharedAsker,
+    /// Who opens the connection: let go of once a jump host is logged in
+    /// to, as its connection may outlive the session that made it (#125).
+    opener: SharedOpener,
+    /// The host key the server showed, once it was accepted.
+    shown: Arc<std::sync::Mutex<Option<PublicKeyOrCertificate>>>,
+    /// Told when the connection ends (#125).
+    heard: Heard,
     /// The algorithms the last key exchange agreed on.
     negotiated: Arc<std::sync::Mutex<Option<russh::Names>>>,
     /// What a file connection follows of its device's connection.
@@ -57,8 +66,6 @@ struct Client {
     /// Why the connection ended, once it has: what a login cut short
     /// reports (#118).
     ended: EndedWhy,
-    /// Where its login banner goes; `None` drops it.
-    banners: Option<HopBanners>,
     /// The agent the server may reach back to, when the session forwards
     /// one; without one, the server's agent channels are refused.
     forward_agent: Option<SshAgent>,
@@ -75,6 +82,65 @@ struct Client {
     /// The keys revoked for this host (`@revoked` lines of the known
     /// hosts): refused outright, never asked about.
     revoked: Vec<PublicKey>,
+}
+
+/// Who opens a connection: whom its host key is asked about, and who is
+/// shown its login banner.
+struct Opener {
+    /// Asks the user, pausing the connect timeout meanwhile.
+    asker: SharedAsker,
+    /// Where its login banner goes; `None` drops it.
+    banners: Option<HopBanners>,
+}
+
+type SharedOpener = Arc<std::sync::Mutex<Option<Opener>>>;
+
+/// Whether `shown`, a host key a server at `host` on `port` showed, is one
+/// `known_hosts` trusts now, without anybody being asked: what
+/// [`Client::check_server_key`] accepts by itself. Looked at again before a
+/// jump host's connection is used once more (#125).
+pub(super) fn key_stands(
+    known_hosts: &KnownHosts,
+    host: &str,
+    port: u16,
+    shown: &PublicKeyOrCertificate,
+) -> bool {
+    let Ok(revoked) = known_hosts.revoked(host, port) else {
+        return false;
+    };
+    if names_a_revoked_key(shown, &revoked) {
+        return false;
+    }
+    let key = match shown {
+        PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
+        PublicKeyOrCertificate::Certificate(certificate) => {
+            let Ok(authorities) = known_hosts.certificate_authorities(host, port) else {
+                return false;
+            };
+            if host_certificate_problem(certificate, host, &authorities).is_none() {
+                return true;
+            }
+            PublicKey::new(certificate.public_key().clone(), "")
+        }
+    };
+    matches!(
+        known_hosts.check(host, port, &key),
+        Ok(HostKeyStatus::Trusted)
+    )
+}
+
+/// Whether `presented`, or the authority that signed it, is among the keys
+/// `revoked`.
+fn names_a_revoked_key(presented: &PublicKeyOrCertificate, revoked: &[PublicKey]) -> bool {
+    let is_revoked = |key: &russh::keys::ssh_key::public::KeyData| {
+        revoked.iter().any(|revoked| revoked.key_data() == key)
+    };
+    match presented {
+        PublicKeyOrCertificate::PublicKey { key, .. } => is_revoked(key.key_data()),
+        PublicKeyOrCertificate::Certificate(certificate) => {
+            is_revoked(certificate.public_key()) || is_revoked(certificate.signature_key())
+        }
+    }
 }
 
 /// Why a host certificate is not accepted for `host`, `None` if it is:
@@ -118,6 +184,7 @@ fn host_certificate_problem(
 
 /// What a file connection follows of its device's connection, told by the
 /// connection's handler.
+#[derive(Clone)]
 struct Followed {
     /// Told why the connection ended; dropped (with the handler) when it
     /// has.
@@ -243,7 +310,7 @@ type SharedAsker = Arc<Mutex<HostKeyAsker>>;
 
 /// Why the connection could not be set up.
 #[derive(Debug)]
-enum ClientError {
+pub(super) enum ClientError {
     Ssh(russh::Error),
     /// The host key was refused, or could not be checked.
     Refused(OpenError),
@@ -319,7 +386,11 @@ impl client::Handler for Client {
         banner: &str,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        if let Some(banners) = &self.banners {
+        let opener = self
+            .opener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(banners) = opener.as_ref().and_then(|opener| opener.banners.as_ref()) {
             banners.show(banner);
         }
         Ok(())
@@ -333,16 +404,22 @@ impl client::Handler for Client {
         &mut self,
         presented: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let revoked = |key: &russh::keys::ssh_key::public::KeyData| {
-            self.revoked.iter().any(|r| r.key_data() == key)
-        };
-        let is_revoked = match presented {
-            PublicKeyOrCertificate::PublicKey { key, .. } => revoked(key.key_data()),
-            PublicKeyOrCertificate::Certificate(certificate) => {
-                revoked(certificate.public_key()) || revoked(certificate.signature_key())
+        // Used only once the login has gone on, so once it was accepted.
+        *self
+            .shown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(match presented {
+            PublicKeyOrCertificate::PublicKey { key, hash_alg } => {
+                PublicKeyOrCertificate::PublicKey {
+                    key: key.clone(),
+                    hash_alg: *hash_alg,
+                }
             }
-        };
-        if is_revoked {
+            PublicKeyOrCertificate::Certificate(certificate) => {
+                PublicKeyOrCertificate::Certificate(certificate.clone())
+            }
+        });
+        if names_a_revoked_key(presented, &self.revoked) {
             return Err(ClientError::Refused(OpenError::KnownHosts(format!(
                 "the host key of {}:{} is revoked in the known hosts (@revoked); the connection was refused",
                 self.host, self.port
@@ -388,7 +465,16 @@ impl client::Handler for Client {
             anti_idle: None,
         };
         let changed = question.changed();
-        let decision = self.asker.lock().await.ask(question).await;
+        let asker = self
+            .opener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|opener| opener.asker.clone());
+        let decision = match asker {
+            Some(asker) => asker.lock().await.ask(question).await,
+            None => None,
+        };
         match decision {
             Some(HostKeyDecision::TrustAndRemember) => {
                 self.known_hosts
@@ -464,6 +550,7 @@ impl client::Handler for Client {
         if let Some(followed) = &self.followed {
             followed.ended.send_replace(Some(lost));
         }
+        self.heard.ended();
         result
     }
 
@@ -502,9 +589,12 @@ impl client::Handler for Client {
 /// before it was confirmed.
 struct Shell {
     connection: Handle<Client>,
-    /// The connections to the jump hosts, in the order they were made;
-    /// kept open as long as the shell.
-    jumps: Vec<Handle<Client>>,
+    /// The connections to the jump hosts, in connect order; the session's
+    /// own, or its uses of shared ones (#125).
+    jumps: Jumps,
+    /// Closes the channel its connection goes over, if a shared connection
+    /// to a jump host carries it (#125).
+    cut: Option<HopCut>,
     channel: Channel<client::Msg>,
     early_output: Vec<u8>,
     /// What each connection agreed on, jump hosts first.
@@ -566,6 +656,7 @@ pub(super) async fn run(
     let Shell {
         connection,
         jumps,
+        cut,
         channel,
         early_output,
         algorithms,
@@ -573,9 +664,10 @@ pub(super) async fn run(
         address,
     } = match opened {
         Ok(shell) => shell,
-        Err(error) => return CloseReason::Failed(error),
+        Err(error) => return failed_to_open(error),
     };
     link.reached(address);
+    link.goes_through(jumps.shared(), jumps.used_again.clone());
 
     link.algorithms(algorithms);
     let opened = OpenedChannel {
@@ -601,12 +693,30 @@ pub(super) async fn run(
     .await;
     link.end_forwards().await;
     match ended {
-        Ended::Here => close(&connection, &jumps).await,
+        Ended::Here => close(&connection, jumps).await,
         Ended::Exited(exit_status) => {
-            close(&connection, &jumps).await;
+            close(&connection, jumps).await;
             CloseReason::RemoteExited { exit_status }
         }
+        Ended::There(CloseReason::ConnectionLost) => {
+            if cut.as_ref().is_some_and(HopCut::not_read) {
+                return CloseReason::OutputNotRead;
+            }
+            jumps
+                .why_ended()
+                .await
+                .unwrap_or(CloseReason::ConnectionLost)
+        }
         Ended::There(reason) => reason,
+    }
+}
+
+/// Why a session that failed with `error` ended: the user closing the
+/// shared connection it was opened over is no failure (#125).
+pub(super) fn failed_to_open(error: OpenError) -> CloseReason {
+    match error {
+        OpenError::JumpHostClosed { name } => CloseReason::JumpHostClosed { name },
+        error => CloseReason::Failed(error),
     }
 }
 
@@ -1428,12 +1538,16 @@ fn certificate_beside(key_file: &std::path::Path, key: &PrivateKey) -> Option<Ce
 /// password; a round of keyboard-interactive that asked the user nothing
 /// leaves the first refusal as the news. Once in, says whether the login's
 /// password is good for another login ([`OwnPassword`]).
+///
+/// `proved` is told the key the server took, as the only step or one of
+/// them (#125).
 async fn authenticate(
     connection: &mut Handle<Client>,
     username: &str,
     login: Login<'_>,
     prompter: &mut Prompter,
     ended: &EndedWhy,
+    proved: &mut Option<Identity>,
 ) -> Result<OwnPassword, OpenError> {
     // Learn which methods the server takes (some let anyone in).
     let offered = match connection
@@ -1511,7 +1625,13 @@ async fn authenticate(
         // The private half is in a security key, which signs (#124).
         Login::Key(key, certificate, key_file) if security_key::is_security_key(&key) => {
             ask_after_refusal = true;
-            with_security_key(connection, username, key, certificate, key_file, prompter).await?
+            let (result, identity) =
+                with_security_key(connection, username, key, certificate, key_file, prompter)
+                    .await?;
+            if !refused_outright(&result) {
+                *proved = Some(identity);
+            }
+            result
         }
         Login::Key(key, certificate, _) => {
             ask_after_refusal = true;
@@ -1519,11 +1639,13 @@ async fn authenticate(
             // The certificate first: a server that trusts its authority
             // may not know the key itself.
             if let Some(certificate) = certificate {
+                let identity = Identity::of_certificate(&certificate);
                 let tried = connection
                     .authenticate_openssh_cert(username, key.clone(), *certificate)
                     .await
                     .map_err(protocol)?;
                 if !refused_outright(&tried) {
+                    *proved = Some(identity);
                     result = Some(tried);
                 }
             }
@@ -1531,15 +1653,21 @@ async fn authenticate(
                 Some(result) => result,
                 None => {
                     let hash = rsa_hash(connection, key.algorithm()).await?;
-                    connection
+                    let identity = Identity::of_key(key.public_key().clone());
+                    let tried = connection
                         .authenticate_publickey(username, PrivateKeyWithHashAlg::new(key, hash))
                         .await
-                        .map_err(protocol)?
+                        .map_err(protocol)?;
+                    if !refused_outright(&tried) {
+                        *proved = Some(identity);
+                    }
+                    tried
                 }
             }
         }
         Login::Agent(agents, missing) => {
-            let (result, error) = with_agents(connection, username, agents, missing).await?;
+            let (result, error) =
+                with_agents(connection, username, agents, missing, proved).await?;
             agent_error = error;
             result
         }
@@ -1672,7 +1800,7 @@ async fn rsa_hash(
 /// first, as for any key file, then the key alone. The security key is
 /// asked to sign only what the server has said it takes. One that does not
 /// sign ends the login: nothing else is tried, and nobody is asked for a
-/// second touch.
+/// second touch. Also gives what the last of the two proves (#125).
 async fn with_security_key(
     connection: &mut Handle<Client>,
     username: &str,
@@ -1680,22 +1808,25 @@ async fn with_security_key(
     certificate: Option<Box<Certificate>>,
     key_file: &std::path::Path,
     prompter: &mut Prompter,
-) -> Result<AuthResult, OpenError> {
+) -> Result<(AuthResult, Identity), OpenError> {
     let public = key.public_key().clone();
     let mut signer = security_key::KeySigner::new(key, key_file, prompter)?;
     if let Some(certificate) = certificate {
+        let identity = Identity::of_certificate(&certificate);
         let tried = connection
             .authenticate_certificate_with(username, *certificate, None, &mut signer)
             .await
             .map_err(|error| signer.error(error))?;
         if !refused_outright(&tried) {
-            return Ok(tried);
+            return Ok((tried, identity));
         }
     }
-    connection
+    let identity = Identity::of_key(public.clone());
+    let tried = connection
         .authenticate_publickey_with(username, public, None, &mut signer)
         .await
-        .map_err(|error| signer.error(error))
+        .map_err(|error| signer.error(error))?;
+    Ok((tried, identity))
 }
 
 /// Tries each key of each agent in turn. Unless a key is accepted, also
@@ -1705,6 +1836,7 @@ async fn with_agents(
     username: &str,
     agents: Vec<agent::Agent>,
     missing: Option<String>,
+    proved: &mut Option<Identity>,
 ) -> Result<(AuthResult, Option<AgentError>), OpenError> {
     let mut last = AuthResult::Failure {
         remaining_methods: MethodSet::empty(),
@@ -1730,6 +1862,10 @@ async fn with_agents(
                 }
             };
             tried_keys += 1;
+            let tries = match &identity {
+                agent::Identity::Key(key) => Identity::of_key(key.clone()),
+                agent::Identity::Certificate(certificate) => Identity::of_certificate(certificate),
+            };
             let tried = match identity {
                 agent::Identity::Key(key) => {
                     connection
@@ -1748,14 +1884,20 @@ async fn with_agents(
                 }
             };
             match tried {
-                Ok(AuthResult::Success) => return Ok((AuthResult::Success, None)),
+                Ok(AuthResult::Success) => {
+                    *proved = Some(tries);
+                    return Ok((AuthResult::Success, None));
+                }
                 // Accepted, but the server wants more (a code, say).
                 Ok(
                     partial @ AuthResult::Failure {
                         partial_success: true,
                         ..
                     },
-                ) => return Ok((partial, None)),
+                ) => {
+                    *proved = Some(tries);
+                    return Ok((partial, None));
+                }
                 Ok(failure) => last = failure,
                 Err(AgentAuthError::Send(_)) => {
                     return Err(OpenError::Protocol("the connection was lost".into()))
@@ -2013,17 +2155,140 @@ fn forwarded_agent(target: &SshTarget) -> Option<SshAgent> {
     })
 }
 
-/// A hop connected and logged in: its connection, what it agreed on, the
-/// proxy command that carries it (if one does), and the address its
-/// socket is connected to when this computer connects straight to it
-/// (#352), and what became of its password.
-type Reached = (
-    Handle<Client>,
-    NegotiatedAlgorithms,
-    CommandGuard,
-    Option<std::net::IpAddr>,
-    OwnPassword,
-);
+/// A hop connected and logged in.
+struct Reached {
+    /// Its connection, and what the pool of shared ones keeps of it.
+    logged_in: LoggedIn,
+    /// The address its socket is connected to when this computer connects
+    /// straight to it (#352).
+    address: Option<std::net::IpAddr>,
+    /// What became of its password.
+    password: OwnPassword,
+}
+
+/// A logged-in connection to a jump host, as one session holds it.
+enum JumpLink {
+    /// The session's alone, disconnected with it.
+    Own(Box<OwnLink>),
+    /// A use of a shared one (#125), given back by dropping it.
+    Shared(Lease),
+}
+
+struct OwnLink {
+    handle: Handle<Client>,
+    algorithms: NegotiatedAlgorithms,
+    _guard: CommandGuard,
+    /// Closes the channel it goes over, on a shared jump host's.
+    _cut: Option<HopCut>,
+}
+
+impl JumpLink {
+    fn handle(&self) -> &Handle<Client> {
+        match self {
+            Self::Own(own) => &own.handle,
+            Self::Shared(lease) => lease.handle(),
+        }
+    }
+
+    fn algorithms(&self) -> &NegotiatedAlgorithms {
+        match self {
+            Self::Own(own) => &own.algorithms,
+            Self::Shared(lease) => lease.algorithms(),
+        }
+    }
+
+    fn lease(&self) -> Option<&Lease> {
+        match self {
+            Self::Own(_) => None,
+            Self::Shared(lease) => Some(lease),
+        }
+    }
+
+    /// Whether the user closed the shared connection.
+    fn closed_here(&self) -> bool {
+        self.lease().is_some_and(Lease::closed_here)
+    }
+
+    /// Whether it carries nothing any more.
+    fn has_ended(&self) -> bool {
+        self.closed_here() || self.handle().is_closed()
+    }
+}
+
+/// The connections to a session's jump hosts, in connect order.
+#[derive(Default)]
+struct Jumps {
+    names: Vec<String>,
+    links: Vec<JumpLink>,
+    /// The shared ones that were logged in to before this session.
+    used_again: Vec<SharedJumpUse>,
+}
+
+impl Jumps {
+    /// The shared connections it goes over.
+    fn shared(&self) -> Vec<SharedJumpUse> {
+        self.links
+            .iter()
+            .filter_map(|link| link.lease().map(Lease::shown))
+            .collect()
+    }
+
+    /// The first jump host whose connection has ended, if any.
+    fn lost(&self) -> Option<&str> {
+        self.names
+            .iter()
+            .zip(&self.links)
+            .find(|(_, link)| link.has_ended())
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// The first jump host whose shared connection the user closed.
+    fn closed_here(&self) -> Option<&str> {
+        self.names
+            .iter()
+            .zip(&self.links)
+            .find(|(_, link)| link.closed_here())
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// Why what went over them ended, if a jump host's connection did:
+    /// closed by the user, or lost. The end of one shows a moment after
+    /// that of what it carried, so this waits up to [`JUMP_LOST_WAIT`].
+    async fn why_ended(&self) -> Option<CloseReason> {
+        if self.links.is_empty() {
+            return None;
+        }
+        let deadline = tokio::time::Instant::now() + JUMP_LOST_WAIT;
+        loop {
+            if let Some(name) = self.closed_here() {
+                return Some(CloseReason::JumpHostClosed { name: name.into() });
+            }
+            if let Some(name) = self.lost() {
+                return Some(CloseReason::JumpHostLost { name: name.into() });
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Disconnects the session's own, the nearest to the device first, and
+    /// gives the shared ones back.
+    async fn close(self) {
+        for link in self.links.into_iter().rev() {
+            if let JumpLink::Own(own) = &link {
+                let handle = &own.handle;
+                let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+            }
+        }
+    }
+}
+
+/// How long the end of a connection through jump hosts waits for one of
+/// theirs to show that it ended: russh ends a channel as its connection
+/// goes, a moment before the connection counts as closed.
+const JUMP_LOST_WAIT: Duration = Duration::from_millis(250);
 
 /// One SSH server on the way to the device: a jump host or the target.
 struct Hop<'a> {
@@ -2052,29 +2317,36 @@ struct Hop<'a> {
 }
 
 /// The jump host a hop is reached through.
+#[derive(Clone, Copy)]
 struct Via<'a> {
     name: &'a str,
-    connection: &'a Handle<Client>,
+    link: &'a JumpLink,
+    /// Told when a shared connection opens no more channels.
+    access: &'a JumpAccess,
 }
 
-/// A logged-in connection to the device, with its jump connections (in
-/// connect order) and what each agreed on, jump hosts first, and the proxy
-/// command that carries the first hop, and the device's address when this
-/// computer connects straight to it (#352), and what became of the password
-/// the device was logged in to with.
-type Device = (
-    Handle<Client>,
-    Vec<Handle<Client>>,
-    Vec<NegotiatedAlgorithms>,
-    CommandGuard,
-    Option<std::net::IpAddr>,
-    OwnPassword,
-);
+/// A logged-in connection to the device.
+struct Device {
+    connection: Handle<Client>,
+    jumps: Jumps,
+    /// What each connection agreed on, jump hosts first.
+    algorithms: Vec<NegotiatedAlgorithms>,
+    /// The proxy command that carries the device, with no jump host.
+    guard: CommandGuard,
+    /// Closes the channel it goes over, on a shared jump host's.
+    cut: Option<HopCut>,
+    /// The device's address when this computer connects straight to it
+    /// (#352).
+    address: Option<std::net::IpAddr>,
+    /// What became of the password the device was logged in to with.
+    password: OwnPassword,
+}
 
 /// Connects to each jump host in turn, each through the one before, then
 /// to the target through the last, and logs in there; `followed` is told
 /// why the device's connection ends and which channels the device ends (a
-/// file connection's).
+/// file connection's). A jump host that opens no more channels on a shared
+/// connection is logged in to anew (#125).
 async fn connect_device(
     target: &SshTarget,
     known_hosts: KnownHosts,
@@ -2084,11 +2356,36 @@ async fn connect_device(
     remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
 ) -> Result<Device, OpenError> {
     let asker = Arc::new(Mutex::new(asker));
-    let (jumps, mut algorithms, mut guard) = connect_jumps(
+    loop {
+        let connected = connect_device_once(
+            target,
+            &known_hosts,
+            &asker,
+            prompter,
+            followed.clone(),
+            remote_forwards.clone(),
+        )
+        .await;
+        if connected.is_ok() || !prompter.jumps.try_again() {
+            return connected;
+        }
+    }
+}
+
+/// [`connect_device`], once.
+async fn connect_device_once(
+    target: &SshTarget,
+    known_hosts: &KnownHosts,
+    asker: &SharedAsker,
+    prompter: &mut Prompter,
+    followed: Option<Followed>,
+    remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
+) -> Result<Device, OpenError> {
+    let jumps = connect_jumps(
         &target.jump_hosts,
         target.proxy.as_ref(),
-        &known_hosts,
-        &asker,
+        known_hosts,
+        asker,
         prompter,
     )
     .await?;
@@ -2116,17 +2413,32 @@ async fn connect_device(
             .as_ref()
             .filter(|_| target.jump_hosts.is_empty()),
     };
-    let through = last_via(&target.jump_hosts, &jumps);
-    let connected = connect(hop, through, &known_hosts, &asker, prompter).await;
-    let (connection, agreed, own, address, password) = match connected {
+    let access = prompter.jumps.clone();
+    let through = last_via(&target.jump_hosts, &jumps.links, &access);
+    let connected = connect(hop, through, known_hosts, asker, prompter).await;
+    let Reached {
+        logged_in,
+        address,
+        password,
+    } = match connected {
         Ok(connected) => connected,
-        Err(error) => return Err(blame_jump_hosts(&target.jump_hosts, &jumps, error).await),
+        Err(error) => return Err(blame_jump_hosts(&target.jump_hosts, &jumps.links, error).await),
     };
-    algorithms.push(agreed);
-    if guard.is_none() {
-        guard = own;
-    }
-    Ok((connection, jumps, algorithms, guard, address, password))
+    let mut algorithms: Vec<_> = jumps
+        .links
+        .iter()
+        .map(|link| link.algorithms().clone())
+        .collect();
+    algorithms.push(logged_in.algorithms);
+    Ok(Device {
+        connection: logged_in.handle,
+        jumps,
+        algorithms,
+        guard: logged_in.guard,
+        cut: logged_in.cut,
+        address,
+        password,
+    })
 }
 
 /// Why reaching the hop after `jumps` failed with `error`: a jump host's
@@ -2137,7 +2449,7 @@ async fn connect_device(
 /// hop's wait end before its keepalives could tell.
 async fn blame_jump_hosts(
     jump_hosts: &[JumpHost],
-    jumps: &[Handle<Client>],
+    jumps: &[JumpLink],
     error: OpenError,
 ) -> OpenError {
     // A hop whose login had begun may have had its credentials counted: a
@@ -2149,10 +2461,10 @@ async fn blame_jump_hosts(
     if !matches!(error, OpenError::TimedOut { .. }) {
         return error;
     }
-    for (jump, connection) in jump_hosts.iter().zip(jumps) {
+    for (jump, link) in jump_hosts.iter().zip(jumps) {
         // A ping to a hop crosses the ones before it, which answered.
-        let answered = tokio::time::timeout(jump.connect_timeout, connection.send_ping()).await;
-        if connection.is_closed() {
+        let answered = tokio::time::timeout(jump.connect_timeout, link.handle().send_ping()).await;
+        if link.has_ended() {
             return lost_jump_host(jump_hosts, jumps, login).unwrap_or(error);
         }
         if answered.is_err() {
@@ -2200,15 +2512,16 @@ fn ended(login: bool, reason: String) -> OpenError {
 /// on the way (the device's runs through it): that jump host's failure,
 /// the first in connect order whose connection has ended (#118); from the
 /// login stage on if `login` ([`from_login_on`]).
-fn lost_jump_host(
-    jump_hosts: &[JumpHost],
-    jumps: &[Handle<Client>],
-    login: bool,
-) -> Option<OpenError> {
-    let (jump, _) = jump_hosts
+fn lost_jump_host(jump_hosts: &[JumpHost], jumps: &[JumpLink], login: bool) -> Option<OpenError> {
+    let (jump, link) = jump_hosts
         .iter()
         .zip(jumps)
-        .find(|(_, connection)| connection.is_closed())?;
+        .find(|(_, link)| link.has_ended())?;
+    if link.closed_here() {
+        return Some(OpenError::JumpHostClosed {
+            name: jump.name.clone(),
+        });
+    }
     Some(OpenError::JumpHost {
         name: jump.name.clone(),
         error: Box::new(ended(
@@ -2227,7 +2540,15 @@ async fn open_shell(
     prompter: &mut Prompter,
     remote_forwards: std::sync::Weak<forward::Forwards>,
 ) -> Result<Shell, OpenError> {
-    let (connection, jumps, algorithms, proxy_command, address, _) = connect_device(
+    let Device {
+        connection,
+        jumps,
+        algorithms,
+        guard: proxy_command,
+        cut,
+        address,
+        ..
+    } = connect_device(
         target,
         known_hosts,
         asker,
@@ -2253,12 +2574,13 @@ async fn open_shell(
     .await;
     let (channel, early_output) = match started {
         Ok(started) => started,
-        Err(error) => return Err(blame_jump_hosts(&target.jump_hosts, &jumps, error).await),
+        Err(error) => return Err(blame_jump_hosts(&target.jump_hosts, &jumps.links, error).await),
     };
 
     Ok(Shell {
         connection,
         jumps,
+        cut,
         channel,
         early_output,
         algorithms,
@@ -2267,19 +2589,75 @@ async fn open_shell(
     })
 }
 
-/// Connects to each jump host in turn, each through the one before: the
-/// connections, and what each agreed on.
+/// Connects to each jump host in turn, each through the one before; over
+/// connections that are shared as far as there are any (#125), and sharing
+/// those it makes. One that opens no channel to the next jump host is logged
+/// in to anew.
 async fn connect_jumps(
     jump_hosts: &[JumpHost],
     proxy: Option<&super::Proxy>,
     known_hosts: &KnownHosts,
     asker: &SharedAsker,
     prompter: &mut Prompter,
-) -> Result<(Vec<Handle<Client>>, Vec<NegotiatedAlgorithms>, CommandGuard), OpenError> {
-    let mut jumps: Vec<Handle<Client>> = Vec::with_capacity(jump_hosts.len());
-    let mut algorithms = Vec::with_capacity(jump_hosts.len() + 1);
-    let mut guard = None;
-    for (index, jump) in jump_hosts.iter().enumerate() {
+) -> Result<Jumps, OpenError> {
+    loop {
+        let connected = connect_jumps_once(jump_hosts, proxy, known_hosts, asker, prompter).await;
+        if connected.is_ok() || !prompter.jumps.try_again() {
+            return connected;
+        }
+    }
+}
+
+/// [`connect_jumps`], once.
+async fn connect_jumps_once(
+    jump_hosts: &[JumpHost],
+    proxy: Option<&super::Proxy>,
+    known_hosts: &KnownHosts,
+    asker: &SharedAsker,
+    prompter: &mut Prompter,
+) -> Result<Jumps, OpenError> {
+    let shared = |leases: Vec<Lease>| -> Vec<JumpLink> {
+        leases.into_iter().map(JumpLink::Shared).collect()
+    };
+    let access = prompter.jumps.clone();
+    let way = Way::of(jump_hosts, proxy, &access);
+    let mut links = match &way {
+        Some(way) => shared(way.ride(known_hosts).await?),
+        None => Vec::new(),
+    };
+    // The shared connections this session logged in to.
+    let mut made = Vec::new();
+    while links.len() < jump_hosts.len() {
+        let index = links.len();
+        let jump = &jump_hosts[index];
+        let mut leading = None;
+        let sharing = way
+            .as_ref()
+            .filter(|way| way.shares(index) && links.iter().all(|link| link.lease().is_some()));
+        if let Some(way) = sharing {
+            let turn = way.turn(index, prompter).await?;
+            // Someone else may have logged in, or what it goes over may
+            // have ended, since this last looked.
+            let now = way.ride(known_hosts).await?;
+            let stands = links
+                .iter()
+                .all(|link| link.lease().is_some_and(Lease::goes_on));
+            // It may have waited for long: what it goes over is then too old
+            // to log in to the next jump host over it.
+            let too_old = matches!(turn, Turn::Again)
+                && !access.of_job()
+                && links
+                    .iter()
+                    .any(|link| link.lease().is_some_and(Lease::is_past));
+            if now.len() > index || !stands || too_old {
+                links = shared(now);
+                continue;
+            }
+            match turn {
+                Turn::Again => continue,
+                Turn::Login(lead) => leading = Some(lead),
+            }
+        }
         let hop = Hop {
             jump_host: Some(&jump.name),
             host: &jump.host,
@@ -2295,43 +2673,84 @@ async fn connect_jumps(
             remote_forwards: None,
             proxy: proxy.filter(|_| index == 0),
         };
-        let through = last_via(jump_hosts, &jumps);
         prompter.jump_host = Some(jump.name.clone());
-        let connected = connect(hop, through, known_hosts, asker, prompter).await;
-        let (connection, agreed, own, ..) = match connected {
-            Ok(connected) => connected,
+        let through = last_via(jump_hosts, &links, &access);
+        // Boxed: large, and most sessions have no jump host to carry it for.
+        let connecting = Box::pin(connect(hop, through, known_hosts, asker, prompter));
+        let connected = match &leading {
+            Some(leading) => leading.unless_closed(connecting).await,
+            None => connecting.await,
+        };
+        prompter.jump_host = None;
+        let logged_in = match connected {
+            Ok(connected) => connected.logged_in,
             Err(error) => {
                 let own = OpenError::JumpHost {
                     name: jump.name.clone(),
                     error: Box::new(error.clone()),
                 };
-                // Unless a jump host before it is to blame.
-                let blamed = blame_jump_hosts(jump_hosts, &jumps, error).await;
-                return Err(match blamed {
-                    blamed @ OpenError::JumpHost { .. } => blamed,
-                    _ => own,
-                });
+                let error = match error {
+                    closed @ OpenError::JumpHostClosed { .. } => closed,
+                    // Unless a jump host before it is to blame.
+                    error => match blame_jump_hosts(jump_hosts, &links, error).await {
+                        blamed
+                        @ (OpenError::JumpHost { .. } | OpenError::JumpHostClosed { .. }) => blamed,
+                        _ => own,
+                    },
+                };
+                if let Some(leading) = leading {
+                    leading.failed(&error);
+                }
+                return Err(error);
             }
         };
-        jumps.push(connection);
-        algorithms.push(agreed);
-        if guard.is_none() {
-            guard = own;
+        let kept = match leading {
+            Some(leading) => {
+                let before = links.last().and_then(JumpLink::lease);
+                leading
+                    .logged_in(jump, logged_in, before, known_hosts, proxy)
+                    .await
+            }
+            None => Err(logged_in),
+        };
+        links.push(match kept {
+            Ok(lease) => {
+                made.push(lease.connection());
+                JumpLink::Shared(lease)
+            }
+            Err(own) => JumpLink::Own(Box::new(OwnLink {
+                handle: own.handle,
+                algorithms: own.algorithms,
+                _guard: own.guard,
+                _cut: own.cut,
+            })),
+        });
+    }
+    let used_again: Vec<SharedJumpUse> = links
+        .iter()
+        .filter_map(JumpLink::lease)
+        .filter(|lease| !made.contains(&lease.connection()))
+        .map(Lease::shown)
+        .collect();
+    if access.has_a_reader() {
+        for hop in &used_again {
+            prompter.notice(&hop.told());
         }
     }
-    prompter.jump_host = None;
-    Ok((jumps, algorithms, guard))
+    Ok(Jumps {
+        names: jump_hosts.iter().map(|jump| jump.name.clone()).collect(),
+        links,
+        used_again,
+    })
 }
 
 /// Open connections to a chain of jump hosts, through the last of which
 /// TCP connections are forwarded (the tunnels of [`crate::tunnel`]).
-/// Dropping it disconnects them.
+/// Dropping it disconnects its own and gives the shared ones back.
 pub(crate) struct JumpConnections {
-    /// The jump hosts' names, in connect order.
-    names: Vec<String>,
-    connections: Vec<Handle<Client>>,
-    /// The proxy command that carries the first jump host, if one does.
-    _proxy_command: CommandGuard,
+    jumps: Jumps,
+    /// How it uses them (#125).
+    access: JumpAccess,
 }
 
 /// Connects to the chain `jump_hosts` (at least one), the first through
@@ -2344,34 +2763,64 @@ pub(super) async fn open_jump_chain(
     asker: &Arc<Mutex<HostKeyAsker>>,
     mut prompter: Prompter,
 ) -> Result<JumpConnections, OpenError> {
-    let (connections, _, proxy_command) =
-        connect_jumps(jump_hosts, proxy, known_hosts, asker, &mut prompter).await?;
+    let jumps = connect_jumps(jump_hosts, proxy, known_hosts, asker, &mut prompter).await?;
     Ok(JumpConnections {
-        names: jump_hosts.iter().map(|jump| jump.name.clone()).collect(),
-        connections,
-        _proxy_command: proxy_command,
+        jumps,
+        access: prompter.jumps,
     })
 }
 
 impl JumpConnections {
+    /// The shared connections it goes over, and those of them that were
+    /// logged in to before it was opened (#125).
+    pub(super) fn shared(&self) -> (Vec<SharedJumpUse>, Vec<SharedJumpUse>) {
+        (self.jumps.shared(), self.jumps.used_again.clone())
+    }
+
+    /// Why what went over them ended, if a jump host's connection did.
+    pub(super) async fn why_ended(&self) -> Option<CloseReason> {
+        self.jumps.why_ended().await
+    }
+
+    /// A byte stream to `host:port` as the last jump host reaches them, and
+    /// whether it ended because its output was not read.
+    pub(super) async fn stream(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<(super::tls::BoxedStream, watch::Receiver<bool>), OpenError> {
+        let channel = self.forward(host, port, timeout).await?;
+        let (not_read, was_not_read) = watch::channel(false);
+        let lease = self.jumps.links.last().and_then(JumpLink::lease);
+        Ok((
+            match lease {
+                Some(lease) => Box::new(HopStream::alone(channel, lease, not_read)),
+                None => Box::new(channel.into_stream()),
+            },
+            was_not_read,
+        ))
+    }
+
     /// A channel to `host:port` as the last jump host reaches them,
-    /// refused if it does not answer within `timeout`.
+    /// refused if it does not answer within `timeout`. Whoever takes it
+    /// must empty it at once and close it: others may use the connection.
     pub(crate) async fn forward(
         &self,
         host: &str,
         port: u16,
         timeout: Duration,
     ) -> Result<Channel<client::Msg>, OpenError> {
-        let (Some(last), Some(name)) = (self.connections.last(), self.names.last()) else {
+        let (Some(link), Some(name)) = (self.jumps.links.last(), self.jumps.names.last()) else {
             return Err(OpenError::Connect("there is no jump host".into()));
         };
-        let opening = last.channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0);
-        match tokio::time::timeout(timeout, opening).await {
-            Ok(Ok(channel)) => Ok(channel),
-            Ok(Err(error)) => Err(OpenError::Connect(format!(
-                "the jump host {name} could not reach it ({})",
-                forwarding_failure(&error)
-            ))),
+        let via = Via {
+            name,
+            link,
+            access: &self.access,
+        };
+        match tokio::time::timeout(timeout, channel_through(&via, host, port)).await {
+            Ok(opened) => opened,
             Err(_) => Err(OpenError::TimedOut {
                 after: timeout,
                 stage: ConnectStage::Tcp {
@@ -2385,11 +2834,58 @@ impl JumpConnections {
 
     /// The first jump host whose connection has ended, if any.
     pub(crate) fn lost(&self) -> Option<&str> {
-        self.names
+        self.jumps.lost()
+    }
+
+    /// The uses of the connections, all of them shared; or the chain, closed,
+    /// and the first jump host whose connection is this one's alone.
+    pub(super) async fn into_leases(self) -> Result<Vec<Lease>, String> {
+        let alone = self
+            .jumps
+            .names
             .iter()
-            .zip(&self.connections)
-            .find(|(_, connection)| connection.is_closed())
-            .map(|(name, _)| name.as_str())
+            .zip(&self.jumps.links)
+            .find(|(_, link)| link.lease().is_none())
+            .map(|(name, _)| name.clone());
+        if let Some(name) = alone {
+            self.jumps.close().await;
+            return Err(name);
+        }
+        Ok(self
+            .jumps
+            .links
+            .into_iter()
+            .filter_map(|link| match link {
+                JumpLink::Shared(lease) => Some(lease),
+                JumpLink::Own(_) => None,
+            })
+            .collect())
+    }
+
+    /// The connection to the last jump host if it opens no more channels and
+    /// others use it too: another login may help.
+    pub(crate) fn is_full(&self) -> Option<FullHop> {
+        self.jumps
+            .links
+            .last()
+            .and_then(JumpLink::lease)
+            .and_then(Lease::is_full)
+    }
+
+    /// Whether something new may be opened over them, long after they were:
+    /// the shared ones are looked at as at any use. One that is this chain's
+    /// alone is its own login, which stays good as long as it is open.
+    pub(crate) async fn stand(
+        &self,
+        known_hosts: &KnownHosts,
+        proxy: Option<&super::Proxy>,
+    ) -> bool {
+        for lease in self.jumps.links.iter().filter_map(JumpLink::lease) {
+            if !lease.stands(known_hosts, proxy).await {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -2520,11 +3016,16 @@ async fn shell_on(
 }
 
 /// The last jump host connected so far, to reach the next hop through.
-fn last_via<'a>(jump_hosts: &'a [JumpHost], connections: &'a [Handle<Client>]) -> Option<Via<'a>> {
-    let last = connections.len().checked_sub(1)?;
+fn last_via<'a>(
+    jump_hosts: &'a [JumpHost],
+    links: &'a [JumpLink],
+    access: &'a JumpAccess,
+) -> Option<Via<'a>> {
+    let last = links.len().checked_sub(1)?;
     Some(Via {
         name: &jump_hosts[last].name,
-        connection: &connections[last],
+        link: &links[last],
+        access,
     })
 }
 
@@ -2567,21 +3068,59 @@ fn first_step(hop: &Hop<'_>, via: Option<&Via<'_>>) -> Step {
 }
 
 /// A channel to `host` on `port` through the jump host `via`.
-async fn open_through(
+async fn channel_through(
     via: &Via<'_>,
     host: &str,
     port: u16,
 ) -> Result<Channel<client::Msg>, OpenError> {
-    via.connection
-        .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
-        .await
-        .map_err(|error| {
-            OpenError::Connect(format!(
-                "the jump host {} could not reach it ({})",
-                via.name,
-                forwarding_failure(&error)
-            ))
-        })
+    let opened = match via.link {
+        JumpLink::Own(own) => {
+            own.handle
+                .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
+                .await
+        }
+        JumpLink::Shared(lease) => hop_channel::open(lease, host, port).await,
+    };
+    opened.map_err(|error| {
+        let mut advice = "";
+        if let (Some(lease), russh::Error::ChannelOpenFailure(why)) = (via.link.lease(), &error) {
+            match why {
+                ChannelOpenFailure::ResourceShortage => {
+                    via.access.full(lease);
+                    lease.full();
+                }
+                // Also what some answer at their limit. Another login is
+                // not made for it: most say so of a forbidden address.
+                ChannelOpenFailure::AdministrativelyProhibited => {
+                    advice = "; if it limits the connections of one login, close the shared \
+                              connections and try again";
+                }
+                _ => {}
+            }
+        }
+        OpenError::Connect(format!(
+            "the jump host {} could not reach it ({}{advice})",
+            via.name,
+            forwarding_failure(&error)
+        ))
+    })
+}
+
+/// [`channel_through`], as a byte stream; over a shared connection, with
+/// what closes the channel whatever its user still waits for.
+async fn open_through(
+    via: &Via<'_>,
+    host: &str,
+    port: u16,
+) -> Result<(super::tls::BoxedStream, Option<HopCut>), OpenError> {
+    let channel = channel_through(via, host, port).await?;
+    Ok(match via.link {
+        JumpLink::Own(_) => (Box::new(channel.into_stream()), None),
+        JumpLink::Shared(lease) => {
+            let (stream, cut) = HopStream::new(channel, lease, watch::channel(false).0);
+            (Box::new(stream), Some(cut))
+        }
+    })
 }
 
 /// Finds out that `hop` answers as an SSH server, over a connection of its
@@ -2598,8 +3137,10 @@ async fn reach(
 ) -> Result<(), OpenError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut watch = None;
-    // Ends a proxy command with this connection.
+    // Ends a proxy command, or a shared jump host's channel, with this
+    // connection.
     let mut _guard = None;
+    let mut _cut = None;
     let stream: super::tls::BoxedStream = match via {
         None => {
             let carried = super::proxy::open(
@@ -2615,7 +3156,11 @@ async fn reach(
             _guard = carried.guard();
             carried.boxed()
         }
-        Some(via) => Box::new(open_through(via, hop.host, hop.port).await?.into_stream()),
+        Some(via) => {
+            let (stream, cut) = open_through(via, hop.host, hop.port).await?;
+            _cut = cut;
+            stream
+        }
     };
     let first_bytes = FirstBytes::new();
     progress.set(Step::Handshake(first_bytes.clone()));
@@ -2706,7 +3251,7 @@ async fn connect_and_log_in(
     let reached = log_in_with(&auth, hop, via, known_hosts, asker, prompter, progress).await;
     prompter.trying = None;
     match (&reached, trying) {
-        (Ok((.., OwnPassword::Stands)), Some(trying)) => trying.accepted(),
+        (Ok(reached), Some(trying)) if reached.password == OwnPassword::Stands => trying.accepted(),
         (Err(OpenError::PrivateKey { .. }), _) => from.does_not_open_its_key(&auth),
         _ => {}
     }
@@ -2754,18 +3299,25 @@ async fn log_in_with(
     });
     let negotiated = Arc::default();
     let ended = EndedWhy::default();
-    let client = Client {
-        host: hop.host.to_owned(),
-        port: hop.port,
-        known_hosts: known_hosts.clone(),
+    let shown = Arc::default();
+    let heard = Heard::default();
+    let opener: SharedOpener = Arc::new(std::sync::Mutex::new(Some(Opener {
         asker: asker.clone(),
-        negotiated: Arc::clone(&negotiated),
-        followed: hop.followed,
-        ended: Arc::clone(&ended),
         banners: prompter.banners.clone().map(|banners| HopBanners {
             banners,
             jump_host: hop.jump_host.map(str::to_owned),
         }),
+    })));
+    let client = Client {
+        host: hop.host.to_owned(),
+        port: hop.port,
+        known_hosts: known_hosts.clone(),
+        opener: opener.clone(),
+        shown: Arc::clone(&shown),
+        heard: heard.clone(),
+        negotiated: Arc::clone(&negotiated),
+        followed: hop.followed,
+        ended: Arc::clone(&ended),
         forward_agent: hop.forward_agent,
         remote_forwards: hop.remote_forwards,
         authorities,
@@ -2778,6 +3330,11 @@ async fn log_in_with(
     // And what ends it with the session: held from here, so that a
     // failure or a timeout below ends it too.
     let mut guard = None;
+    // The same for the channel of a shared jump host's connection: a device
+    // that goes silent would otherwise keep it open.
+    let mut cut = None;
+    // The proxy command that carries it, as it was approved.
+    let mut command = None;
     // The address this computer's socket is connected to, when it goes
     // straight to the hop (#352).
     let mut address = None;
@@ -2796,14 +3353,17 @@ async fn log_in_with(
                 watch = carried.watch();
                 address = carried.device_address(hop.proxy);
                 guard = carried.guard();
+                command = carried.approved().cloned();
                 progress.set(Step::Handshake(first_bytes.clone()));
-                let stream = Recording::new(carried.boxed(), first_bytes.clone());
+                let stream =
+                    Recording::new(carried.boxed(), first_bytes.clone()).telling(heard.clone());
                 client::connect_stream(config, stream, client).await
             }
             Some(via) => {
-                let channel = open_through(&via, hop.host, hop.port).await?;
+                let (stream, its_cut) = open_through(&via, hop.host, hop.port).await?;
+                cut = its_cut;
                 progress.set(Step::Handshake(first_bytes.clone()));
-                let stream = Recording::new(channel.into_stream(), first_bytes.clone());
+                let stream = Recording::new(stream, first_bytes.clone()).telling(heard.clone());
                 client::connect_stream(config, stream, client).await
             }
         };
@@ -2857,14 +3417,45 @@ async fn log_in_with(
         }
         login => (hop.username, login),
     };
-    let password = authenticate(&mut connection, username, login, prompter, &ended)
-        .await
-        .map_err(|error| match error {
-            // A request that could not be sent or answered (#118).
-            OpenError::Protocol(_) if connection.is_closed() => ended_during_login(&ended),
-            error => error,
-        })?;
-    Ok((connection, agreed, guard, address, password))
+    let mut identity = None;
+    let password = authenticate(
+        &mut connection,
+        username,
+        login,
+        prompter,
+        &ended,
+        &mut identity,
+    )
+    .await
+    .map_err(|error| match error {
+        // A request that could not be sent or answered (#118).
+        OpenError::Protocol(_) if connection.is_closed() => ended_during_login(&ended),
+        error => error,
+    })?;
+    if hop.jump_host.is_some() {
+        *opener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+    let shown = shown
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    Ok(Reached {
+        logged_in: LoggedIn {
+            handle: connection,
+            algorithms: agreed,
+            guard,
+            cut,
+            user: username.to_owned(),
+            shown,
+            command,
+            identity,
+            heard,
+        },
+        address,
+        password,
+    })
 }
 
 /// Why a connection ended, once it has (told by its handler).
@@ -3081,14 +3672,13 @@ async fn resize(
     channel.window_change(size.cols, size.rows, 0, 0).await
 }
 
-/// Disconnects from this side: from the device, then from each jump host,
-/// the nearest first.
-async fn close(connection: &Handle<Client>, jumps: &[Handle<Client>]) -> CloseReason {
-    for connection in std::iter::once(connection).chain(jumps.iter().rev()) {
-        let _ = connection
-            .disconnect(Disconnect::ByApplication, "", "en")
-            .await;
-    }
+/// Disconnects from this side: from the device, then from each jump host
+/// that is not shared, the nearest first.
+async fn close(connection: &Handle<Client>, jumps: Jumps) -> CloseReason {
+    let _ = connection
+        .disconnect(Disconnect::ByApplication, "", "en")
+        .await;
+    jumps.close().await;
     CloseReason::ClosedLocally
 }
 
@@ -3096,11 +3686,13 @@ async fn close(connection: &Handle<Client>, jumps: &[Handle<Client>]) -> CloseRe
 /// and has opened no channel: a file connection's, or one for forwards
 /// alone.
 pub(super) struct Connected {
-    /// The device's connection first, then the jump hosts', the nearest
-    /// first: the order they are closed in.
-    connections: Vec<Arc<Handle<Client>>>,
-    /// The jump hosts' names, in connect order.
-    jump_names: Vec<String>,
+    /// The device's connection.
+    connection: Arc<Handle<Client>>,
+    jumps: Jumps,
+    /// Closes the channel it goes over, on a shared jump host's.
+    cut: Option<HopCut>,
+    /// [`Self::closing`] was called.
+    closed: bool,
     /// What each hop agreed on, jump hosts first.
     pub(super) algorithms: Vec<NegotiatedAlgorithms>,
     /// Why the device's connection ended, once it has.
@@ -3132,7 +3724,7 @@ pub(super) async fn open_connection(
         ended: ended_tx,
         channels_ended: channels_ended.clone(),
     };
-    let (connection, jumps, algorithms, proxy_command, _, own_password) = connect_device(
+    let device = connect_device(
         target,
         known_hosts,
         asker,
@@ -3141,17 +3733,17 @@ pub(super) async fn open_connection(
         remote_forwards,
     )
     .await?;
-    let mut connections = vec![Arc::new(connection)];
-    connections.extend(jumps.into_iter().rev().map(Arc::new));
     Ok(Connected {
-        connections,
-        jump_names: target.jump_hosts.iter().map(|j| j.name.clone()).collect(),
-        algorithms,
+        connection: Arc::new(device.connection),
+        jumps: device.jumps,
+        cut: device.cut,
+        closed: false,
+        algorithms: device.algorithms,
         ended,
         channels_ended,
         connect_timeout: target.connect_timeout,
-        own_password,
-        _proxy_command: proxy_command,
+        own_password: device.password,
+        _proxy_command: device.guard,
     })
 }
 
@@ -3179,45 +3771,46 @@ impl Connected {
         name: &str,
     ) -> Result<Channel<client::Msg>, SubsystemRefusal> {
         let progress = Progress::new(Step::At(ConnectStage::Channel));
-        let starting =
-            async {
-                let mut channel = self.connections[0].channel_open_session().await.map_err(
-                    |error| match error {
-                        russh::Error::ChannelOpenFailure(reason) => SubsystemRefusal::Failed(
-                            format!("the device refused to open a channel ({reason:?})"),
-                        ),
-                        _ => SubsystemRefusal::Failed(CONNECTION_LOST.into()),
-                    },
-                )?;
-                progress.set(Step::At(ConnectStage::Subsystem { name: name.into() }));
-                channel
-                    .request_subsystem(true, name)
-                    .await
-                    .map_err(|_| SubsystemRefusal::Failed(CONNECTION_LOST.into()))?;
-                loop {
-                    match channel.wait().await {
-                        Some(ChannelMsg::Success) => return Ok(channel),
-                        Some(ChannelMsg::Failure) => return Err(SubsystemRefusal::Refused),
-                        Some(ChannelMsg::Close | ChannelMsg::Eof) => {
-                            return Err(SubsystemRefusal::Closed)
-                        }
-                        Some(_) => {}
-                        None => {
-                            // Read in this order: once the connection is
-                            // closed, what the device ended is final.
-                            let closed = self.connections[0].is_closed();
-                            return Err(if self.channel_ended_in_order(channel.id()) {
-                                // An exit status and nothing more.
-                                SubsystemRefusal::Closed
-                            } else if closed {
-                                SubsystemRefusal::Failed(CONNECTION_LOST.into())
-                            } else {
-                                SubsystemRefusal::Ended
-                            });
-                        }
+        let starting = async {
+            let mut channel = self
+                .connection
+                .channel_open_session()
+                .await
+                .map_err(|error| match error {
+                    russh::Error::ChannelOpenFailure(reason) => SubsystemRefusal::Failed(format!(
+                        "the device refused to open a channel ({reason:?})"
+                    )),
+                    _ => SubsystemRefusal::Failed(CONNECTION_LOST.into()),
+                })?;
+            progress.set(Step::At(ConnectStage::Subsystem { name: name.into() }));
+            channel
+                .request_subsystem(true, name)
+                .await
+                .map_err(|_| SubsystemRefusal::Failed(CONNECTION_LOST.into()))?;
+            loop {
+                match channel.wait().await {
+                    Some(ChannelMsg::Success) => return Ok(channel),
+                    Some(ChannelMsg::Failure) => return Err(SubsystemRefusal::Refused),
+                    Some(ChannelMsg::Close | ChannelMsg::Eof) => {
+                        return Err(SubsystemRefusal::Closed)
+                    }
+                    Some(_) => {}
+                    None => {
+                        // Read in this order: once the connection is
+                        // closed, what the device ended is final.
+                        let closed = self.connection.is_closed();
+                        return Err(if self.channel_ended_in_order(channel.id()) {
+                            // An exit status and nothing more.
+                            SubsystemRefusal::Closed
+                        } else if closed {
+                            SubsystemRefusal::Failed(CONNECTION_LOST.into())
+                        } else {
+                            SubsystemRefusal::Ended
+                        });
                     }
                 }
-            };
+            }
+        };
         match tokio::time::timeout(self.connect_timeout, starting).await {
             Ok(started) => started,
             Err(_) => Err(SubsystemRefusal::Failed(
@@ -3231,15 +3824,16 @@ impl Connected {
     /// answer the request, and a refusal arrives there as `Failure`.
     pub(super) async fn exec(&self, command: &str) -> Result<Channel<client::Msg>, String> {
         let starting = async {
-            let channel = self.connections[0]
-                .channel_open_session()
-                .await
-                .map_err(|error| match error {
-                    russh::Error::ChannelOpenFailure(reason) => {
-                        format!("the device refused to open a channel ({reason:?})")
-                    }
-                    _ => CONNECTION_LOST.into(),
-                })?;
+            let channel =
+                self.connection
+                    .channel_open_session()
+                    .await
+                    .map_err(|error| match error {
+                        russh::Error::ChannelOpenFailure(reason) => {
+                            format!("the device refused to open a channel ({reason:?})")
+                        }
+                        _ => CONNECTION_LOST.into(),
+                    })?;
             channel
                 .exec(true, command)
                 .await
@@ -3261,14 +3855,19 @@ impl Connected {
     /// The device's connection, for forwards to open channels on.
     pub(super) fn device(&self) -> DeviceConnection {
         DeviceConnection {
-            connection: self.connections[0].clone(),
+            connection: self.connection.clone(),
             timeout: self.connect_timeout,
         }
     }
 
+    /// The shared connections to jump hosts it goes over (#125).
+    pub(super) fn shared(&self) -> Vec<SharedJumpUse> {
+        self.jumps.shared()
+    }
+
     /// Whether the device's connection is still up.
     pub(super) fn is_open(&self) -> bool {
-        !self.connections.is_empty() && !self.connections[0].is_closed()
+        !self.closed && !self.connection.is_closed()
     }
 
     /// Whether the device has ended `channel` in order (an exit status, an
@@ -3278,31 +3877,28 @@ impl Connected {
         self.channels_ended.contains(channel)
     }
 
-    /// The first jump host whose connection has ended, if any.
-    pub(super) fn lost_jump_host(&self) -> Option<&str> {
-        // The jump hosts' connections follow the device's, nearest first.
-        let jumps = self.connections.iter().skip(1).rev();
-        self.jump_names
-            .iter()
-            .zip(jumps)
-            .find(|(_, connection)| connection.is_closed())
-            .map(|(name, _)| name.as_str())
+    /// Why the connection ended, if a jump host's connection did.
+    pub(super) fn lost_jump_host(&self) -> Option<Lost> {
+        if let Some(name) = self.jumps.closed_here() {
+            return Some(Lost::JumpHostClosed { name: name.into() });
+        }
+        let name = self.jumps.lost()?.into();
+        Some(Lost::JumpHost { name })
     }
 
-    /// Closing every connection, the device's first, then the jump
-    /// hosts', the nearest first: `None` if they were already. None are
+    /// Closing the device's connection, then the jump hosts' that are not
+    /// shared, the nearest first: `None` if they were already. None are
     /// left to close afterwards.
     pub(super) fn closing(&mut self) -> Option<impl Future<Output = ()> + Send + 'static> {
-        let connections = std::mem::take(&mut self.connections);
-        if connections.is_empty() {
+        if std::mem::replace(&mut self.closed, true) {
             return None;
         }
+        let connection = self.connection.clone();
+        let jumps = std::mem::take(&mut self.jumps);
+        let cut = self.cut.take();
         Some(async move {
-            for connection in connections {
-                let _ = connection
-                    .disconnect(Disconnect::ByApplication, "", "en")
-                    .await;
-            }
+            close(&connection, jumps).await;
+            drop(cut);
         })
     }
 }

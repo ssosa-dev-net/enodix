@@ -30,8 +30,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::session::{
-    AgentKeyChoice, JumpHost, KeyOwner, ManagedAuth, Proxy, ProxyLogin, ProxyRoute, SerialTarget,
-    SshAgent, SshAuth, SshTarget, SystemSshHost, SystemSshJumps, TelnetTarget, DEFAULT_SSH_PORT,
+    AgentKeyChoice, HopOwner, JumpHost, KeyOwner, ManagedAuth, Proxy, ProxyLogin, ProxyRoute,
+    SerialTarget, SharedJumps, SshAgent, SshAuth, SshTarget, SystemSshHost, SystemSshJumps,
+    TelnetTarget, DEFAULT_SSH_PORT,
 };
 use crate::workspace::{Folder, HostId, JumpChainError, Protocol, ResolvedHost, Workspace};
 
@@ -47,14 +48,15 @@ mod vault;
 pub(crate) use access::Members;
 pub use access::{
     AgentAccess, AgentApproval, AgentDecision, AgentQuestion, AgentRequest, AgentRequestKind,
-    AgentToken, JobGrant, AGENT_TOKEN_VARIABLE, APPROVAL_LIFETIME, CLI_NAME, MAX_QUESTIONS,
-    MAX_WAITING, QUESTION_TIMEOUT, RECENT_REQUESTS, REFUSALS_BEFORE_DELAY, REFUSAL_DELAY, REFUSED,
+    AgentSessionUse, AgentToken, JobGrant, AGENT_TOKEN_VARIABLE, APPROVAL_LIFETIME, CLI_NAME,
+    MAX_QUESTIONS, MAX_WAITING, QUESTION_TIMEOUT, RECENT_REQUESTS, REFUSALS_BEFORE_DELAY,
+    REFUSAL_DELAY, REFUSED,
 };
 #[cfg(windows)]
 pub(crate) use agent::current_user_sid;
 pub use agent::{
-    AgentEndpoint, AgentError, AgentServer, AgentSessions, AgentStore, HostCredentials,
-    NamedSecret, AGENT_SOCKET,
+    AgentEndpoint, AgentError, AgentServer, AgentSessions, AgentStore, AgentTunnels,
+    HostCredentials, NamedSecret, AGENT_SOCKET,
 };
 pub use keychain::{CopiedEntries, KeychainStore, RemovedEntries};
 pub use locker::{Moment, VaultLocker, MAX_IDLE_LOCK_MINUTES};
@@ -802,6 +804,9 @@ pub struct Profiles<'a> {
     memo: Mutex<Option<BTreeMap<String, Option<LegProfile>>>>,
     /// Who asks the secret managers for what they keep (#177).
     lookups: SecretLookups,
+    /// The connections to jump hosts that may be shared (#125), with this
+    /// workspace's resolved folder, which tells its own from a copy's.
+    shared_jumps: Option<(SharedJumps, PathBuf)>,
     /// Read by a command-line user ([`Self::for_command_line`]): what a
     /// refusal asks for is said as done in the app or with the
     /// `enodix-cli` command that does it (#344, #387).
@@ -953,8 +958,19 @@ impl<'a> Profiles<'a> {
             approvals: None,
             memo: Mutex::new(None),
             lookups: SecretLookups::unavailable(),
+            shared_jumps: None,
             command_line: false,
         }
+    }
+
+    /// These profiles, whose targets go over the connections to jump hosts
+    /// kept in `shared` ([`crate::session::SessionManager::shared_jumps`],
+    /// #125) and share those they make. Without it each logs in to its jump
+    /// hosts for itself.
+    pub fn with_shared_jumps(mut self, shared: &SharedJumps) -> Self {
+        let folder = crate::app_state::resolved_path(self.workspace.root());
+        self.shared_jumps = Some((shared.clone(), folder));
+        self
     }
 
     /// These profiles, asking the secret managers through `lookups` for the
@@ -1147,6 +1163,10 @@ impl<'a> Profiles<'a> {
         };
         // The new one first, so that a failure loses nothing.
         self.store.put(&self.scope, &profile)?;
+        self.no_longer_as(name);
+        if let Some(previous) = previous {
+            self.no_longer_as(previous);
+        }
         if let Some(current) = current.filter(|_| renamed) {
             self.store
                 .delete(&self.scope, &current.name)
@@ -1227,9 +1247,18 @@ impl<'a> Profiles<'a> {
     pub fn delete(&self, name: &str) -> Result<(), ProfileError> {
         self.refuse_unapproved()?;
         if self.store.delete(&self.scope, name.trim())? {
+            self.no_longer_as(name);
             Ok(())
         } else {
             Err(ProfileError::NotFound(format!("profile {}", name.trim())))
+        }
+    }
+
+    /// The profile `name` is another now, or gone: nothing new goes over a
+    /// jump host's connection that logged in with it (#125).
+    fn no_longer_as(&self, name: &str) {
+        if let Some((jumps, _)) = &self.shared_jumps {
+            jumps.profile_changed(&self.scope, name);
         }
     }
 
@@ -1695,14 +1724,27 @@ impl<'a> Profiles<'a> {
     /// usable one it asks for its username and password while connecting.
     fn jump_host_of(&self, jump: &ResolvedHost) -> Result<JumpHost, ProfileError> {
         let name = jump.host.id.to_string();
+        // Before the profile is read: one changed meanwhile counts.
+        let as_of = self
+            .shared_jumps
+            .as_ref()
+            .map_or(0, |(pool, _)| pool.profile_changes());
         let profile = match jump.settings.credential_profile.as_ref() {
             Some(profile) => self.profile(&profile.value)?,
             None => None,
         };
+        let used = profile.as_ref().map(|profile| profile.name.clone());
         let (username, auth) = profile.map_or((String::new(), SshAuth::Prompt), |p| {
             (p.username.clone(), self.ssh_auth(&p))
         });
         let target = jump.ssh_target_with(username, auth);
+        let owner = self.shared_jumps.as_ref().map(|(pool, folder)| HopOwner {
+            pool: pool.clone(),
+            scope: self.scope.clone(),
+            folder: folder.clone(),
+            profile: used,
+            as_of,
+        });
         Ok(JumpHost {
             name,
             host: target.host,
@@ -1711,6 +1753,7 @@ impl<'a> Profiles<'a> {
             auth: target.auth,
             legacy_crypto: target.legacy_crypto,
             connect_timeout: target.connect_timeout,
+            owner,
         })
     }
 

@@ -29,6 +29,7 @@ use enodix_core::session::{
     SessionEvent, SessionId, SessionManager, SessionRecord, SessionRecords, SessionState,
     SessionTarget, TelnetTarget, TerminalSize, TerminalType, DEFAULT_CONNECT_TIMEOUT,
 };
+use enodix_core::tunnel::{Planned, TunnelPlan, TunnelPlanner};
 use enodix_core::workspace::{HostId, Workspace};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -330,10 +331,58 @@ async fn a_script_s_binary_refused_by_the_user_or_the_gates_says_why() {
     assert!(!received.contains("echo"), "{received:?}");
 }
 
+/// In a script job `tunnel` asks the app (#125) and prints its answer in the
+/// form it always had; an app that opens none leaves it to the binary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scripts_tunnels_are_asked_of_the_app() {
+    let lab = Lab::new();
+    let site = lab.workspace.root().join("Site");
+    fs::write(site.join("jump.yaml"), "address: 192.0.2.9\n").unwrap();
+    fs::write(
+        site.join("r1.yaml"),
+        "address: 192.0.2.1\njump_host: Site/jump.yaml\n",
+    )
+    .unwrap();
+    let calls = [Call {
+        args: &["tunnel", "WORKSPACE", "--port", "443"],
+        input: None,
+    }];
+    let planner = TunnelPlanner::new(|asked| {
+        assert_eq!(asked.ports(), [443]);
+        let refused = |host: &HostId| Planned::Refused {
+            host: host.clone(),
+            reason: "the app says so".into(),
+        };
+        Ok(TunnelPlan {
+            hosts: asked.hosts().iter().map(refused).collect(),
+        })
+    });
+    for (name, planner, reason) in [
+        ("app", Some(planner), "the app says so"),
+        ("here", None, "no stored credential profile"),
+    ] {
+        let out = lab.temp.path().join(name);
+        let mut job = lab.start_with(&out, &calls, SessionId(1), planner);
+        let asked_app = name == "app";
+        finish(&mut job).await;
+        let done = results(&out, 1).remove(0);
+        assert_eq!(done.status, 0, "{}", done.stderr);
+        let line = done.json();
+        assert_eq!(line["format"], 1);
+        let [entry] = line["tunnels"].as_array().unwrap().as_slice() else {
+            panic!("{line}")
+        };
+        assert_eq!(entry["host"], "Site/r1.yaml");
+        assert_eq!(entry["status"], "refused");
+        assert!(entry["reason"].as_str().unwrap().contains(reason), "{line}");
+        assert_eq!(done.stderr.contains("opened here"), !asked_app);
+    }
+}
+
 /// Runs the job's calls: one line each in the stand-in interpreter, its
 /// status, standard output and standard error to `<n>.code`, `<n>.out`
 /// and `<n>.err` in `out`. `SESSION` in the arguments is the session's
-/// number. The text given on standard input is written to `<n>.in` first.
+/// number, `WORKSPACE` the job's workspace. The text given on standard input is written to `<n>.in` first.
 fn interpreter(out: &Path, calls: &[Call]) -> PathBuf {
     let mut windows = String::from("@echo off\r\n");
     let mut unix = String::from("#!/bin/sh\n");
@@ -348,6 +397,7 @@ fn interpreter(out: &Path, calls: &[Call]) -> PathBuf {
             .iter()
             .map(|arg| match *arg {
                 "SESSION" => "%SESSION%".to_string(),
+                "WORKSPACE" => "\"%ENODIX_WORKSPACE%\"".to_string(),
                 arg => format!("\"{arg}\""),
             })
             .collect();
@@ -356,6 +406,7 @@ fn interpreter(out: &Path, calls: &[Call]) -> PathBuf {
             .iter()
             .map(|arg| match *arg {
                 "SESSION" => "\"$SESSION\"".to_string(),
+                "WORKSPACE" => "\"$ENODIX_WORKSPACE\"".to_string(),
                 arg => format!("'{arg}'"),
             })
             .collect();
@@ -603,6 +654,18 @@ impl Lab {
     /// Starts the script job on `r1`, its interpreter making `calls` with
     /// `session` for `SESSION`.
     fn start(&self, out: &Path, calls: &[Call], session: SessionId) -> job::Job {
+        self.start_with(out, calls, session, None)
+    }
+
+    /// The same, the app opening the script's tunnels as `tunnels` plans
+    /// them.
+    fn start_with(
+        &self,
+        out: &Path,
+        calls: &[Call],
+        session: SessionId,
+        tunnels: Option<TunnelPlanner>,
+    ) -> job::Job {
         fs::create_dir_all(out).unwrap();
         let interpreter = interpreter(out, calls);
         let store = MemoryStore::new();
@@ -628,6 +691,7 @@ impl Lab {
                 cli: Some(PathBuf::from(BINARY)),
                 environment,
                 agent: Some(self.access.clone()),
+                tunnels,
             }),
             ..JobOptions::default()
         };

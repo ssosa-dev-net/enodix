@@ -231,6 +231,34 @@ fn a_backup_keeps_its_run_and_the_versions_where_the_app_lists_them() {
     assert_eq!(fs::read(setup.known_hosts()).unwrap(), known_hosts);
 }
 
+/// The hosts behind one jump host share a login to it (#125), unless the
+/// app's preference is that each logs in for itself.
+#[test]
+fn a_run_logs_in_to_a_jump_host_once_unless_told_not_to_share() {
+    for (share, logins) in [(true, 1), (false, 3)] {
+        let bastion = Device::start("bastion");
+        let device = Device::start("r1");
+        let behind = host(&device, "jump_host: bastion.yaml\n");
+        let setup = Setup::new(&[
+            ("bastion.yaml", host(&bastion, "")),
+            ("Site/r1.yaml", behind.clone()),
+            ("Site/r2.yaml", behind.clone()),
+            ("Site/r3.yaml", behind),
+        ]);
+        setup.trust(DEVICE_KEY, &[bastion.port, device.port]);
+        let preferences = enodix_core::preferences::Preferences {
+            share_jump_hosts: share,
+            ..Default::default()
+        };
+        preferences.save(&setup.data).unwrap();
+        let _app = setup.serve();
+        let output = setup.run("backup", &["--folder", "Site"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(device.logins(), 3);
+        assert_eq!(bastion.logins(), logins);
+    }
+}
+
 #[test]
 fn a_saved_job_runs_on_its_target_or_within_the_limit() {
     let device = Device::start("r1");
@@ -1899,6 +1927,7 @@ impl Device {
                     seen: shared.clone(),
                     typed: Vec::new(),
                     after_cr: false,
+                    passed_on: Vec::new(),
                 };
                 tokio::spawn(async move {
                     if let Ok(session) = russh::server::run_stream(config, socket, shell).await {
@@ -1936,6 +1965,8 @@ struct Shell {
     seen: Seen,
     typed: Vec<u8>,
     after_cr: bool,
+    /// Channels it passes on, as a jump host.
+    passed_on: Vec<russh::ChannelId>,
 }
 
 impl Shell {
@@ -1985,6 +2016,28 @@ impl russh::server::Handler for Shell {
         })
     }
 
+    /// It is a jump host as well.
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::server::Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: russh::server::ChannelOpenHandle,
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        let address = (host_to_connect.to_owned(), port_to_connect as u16);
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        self.passed_on.push(channel.id());
+        reply.accept().await;
+        tokio::spawn(async move {
+            let mut stream = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut socket).await;
+        });
+        Ok(())
+    }
+
     async fn channel_open_session(
         &mut self,
         _channel: russh::Channel<russh::server::Msg>,
@@ -2025,6 +2078,9 @@ impl russh::server::Handler for Shell {
         data: &[u8],
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        if self.passed_on.contains(&channel) {
+            return Ok(());
+        }
         let mut out = Vec::new();
         for &byte in data {
             let after_cr = std::mem::replace(&mut self.after_cr, byte == b'\r');

@@ -6,7 +6,12 @@
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import AgentRequestNotice from "./AgentRequestNotice.svelte";
-import { AGENT_REQUEST_EVENT, type AgentRequest } from "./credentials";
+import {
+  AGENT_REQUEST_EVENT,
+  askedFor,
+  outcome,
+  type AgentRequest,
+} from "./credentials";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
 
 let shell: FakeShell;
@@ -26,6 +31,7 @@ function request(changes: Partial<AgentRequest>): AgentRequest {
     refused: null,
     found: refused === null,
     count: 1,
+    uses: [],
     ...changes,
   };
 }
@@ -96,6 +102,63 @@ test("a token shown from outside its job is shown as such", async () => {
   expect(items("stolen")).toEqual([
     "grabber.exe showed the token of the job scripts/backup.py to ask for the profile lab: refused. It is not one of that job's processes.",
   ]);
+});
+
+test("a stolen token tried on tunnels is shown as such", async () => {
+  await hear(
+    request({
+      kind: "tunnel",
+      name: "Site/r1.yaml",
+      job: "scripts/backup.py",
+      refused: "the asking program is not one of the job's processes",
+    }),
+  );
+  expect(items("stolen")).toEqual([
+    "grabber.exe showed the token of the job scripts/backup.py to ask for tunnels to Site/r1.yaml: refused. It is not one of that job's processes.",
+  ]);
+});
+
+test("a stolen token tried on an open session is shown as such", async () => {
+  const tried = {
+    kind: "session" as const,
+    job: "scripts/drive.py",
+    refused: "the asking program is not one of the job's processes",
+  };
+  await hear(
+    request({ ...tried, name: "Site/r1.yaml" }),
+    request({ ...tried, name: "" }),
+  );
+  expect(items("stolen")).toEqual([
+    "grabber.exe showed the token of the job scripts/drive.py to ask for an open session to Site/r1.yaml: refused. It is not one of that job's processes.",
+    "grabber.exe showed the token of the job scripts/drive.py to ask for an open session: refused. It is not one of that job's processes.",
+  ]);
+});
+
+test("the list says what a script did in the session it was let into", () => {
+  const used = (uses: AgentRequest["uses"]) => {
+    const kind = "session" as const;
+    const entry = request({ kind, name: "Site/r1.yaml", outside: false, uses });
+    return `${askedFor(entry)}, ${outcome(entry)}`;
+  };
+  expect(used([])).toBe("an open session to Site/r1.yaml, let in");
+  expect(used(["typed"])).toBe(
+    "an open session to Site/r1.yaml, let in, it typed there",
+  );
+  expect(used(["read", "typed"])).toBe(
+    "an open session to Site/r1.yaml, let in, it read and typed there",
+  );
+});
+
+test("the list says what a script's tunnels went through", () => {
+  const opened = request({
+    kind: "tunnel",
+    name: "Site/r1.yaml through bastion.yaml",
+    job: "scripts/backup.py",
+    outside: false,
+  });
+  expect(`${askedFor(opened)}, ${outcome(opened)}`).toBe(
+    "tunnels to Site/r1.yaml through bastion.yaml, opened",
+  );
 });
 
 test("refusals that follow never push out what was given", async () => {

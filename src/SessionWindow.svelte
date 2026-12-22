@@ -40,6 +40,8 @@
   } from "./lib/SessionMenu.svelte";
   import SnippetVariables from "./lib/SnippetVariables.svelte";
   import StatusLine from "./lib/StatusLine.svelte";
+  import ConfirmCloseJumps from "./lib/ConfirmCloseJumps.svelte";
+  import { closingJumps } from "./lib/jumps.svelte";
   import { followUserInput } from "./lib/userInput";
   import ButtonBar from "./lib/ButtonBar.svelte";
   import TerminalSession from "./lib/TerminalSession.svelte";
@@ -1146,6 +1148,7 @@
       closing !== null ||
       closingFiles !== null ||
       closingWindow !== null ||
+      closingJumps.asked !== null ||
       palette
     )
       return null;
@@ -1462,6 +1465,8 @@
     }}
   />
 {/if}
+
+<ConfirmCloseJumps ondone={() => requestKeys()} />
 
 {#if closingWindow}
   {@const question = closingWindow}

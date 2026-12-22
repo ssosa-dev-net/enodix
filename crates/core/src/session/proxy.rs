@@ -195,6 +195,11 @@ impl ProxyLogin {
         self.password.is_some()
     }
 
+    /// The password, unless it was dropped.
+    pub(crate) fn password(&self) -> Option<&str> {
+        self.password.as_ref().map(|password| password.as_str())
+    }
+
     /// The password overwritten in memory, where it is.
     pub(crate) fn wipe(&mut self) {
         if let Some(password) = &mut self.password {
@@ -347,6 +352,14 @@ impl Carried {
     pub(super) fn guard(&self) -> Option<super::proxy_command::CommandGuard> {
         match self {
             Self::Command(stream) => Some(stream.guard()),
+            Self::Tcp(_) => None,
+        }
+    }
+
+    /// The proxy command that carries it, as it was approved.
+    pub(super) fn approved(&self) -> Option<&super::ProxyCommandKey> {
+        match self {
+            Self::Command(stream) => stream.approved(),
             Self::Tcp(_) => None,
         }
     }

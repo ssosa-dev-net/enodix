@@ -22,7 +22,7 @@ use crate::enrich::CollectedFacts;
 use crate::files::Hashes;
 use crate::logging::PlainText;
 use crate::session::{
-    AgentForwardingDecision, CloseReason, HostKeyDecision, HostKeyQuestion, HostSession,
+    AgentForwardingDecision, CloseReason, HostKeyDecision, HostKeyQuestion, HostSession, JumpUse,
     LoginPrompt, OpenError, OpenOptions, RemoteForwardDecision, SessionEvent, SessionEvents,
     SessionId, SessionManager, SessionState, SessionTarget, SshTarget, TerminalSize,
 };
@@ -292,6 +292,10 @@ pub enum StartError {
     /// nothing was sent.
     #[error("what the job sends changed since pre-flight showed it, so nothing was sent; look at the lines again")]
     Changed,
+    /// The connection to a jump host that pre-flight counted on is gone, or
+    /// takes nobody new (#125): its hosts might ask for a login.
+    #[error("the connection to {jump_host} that pre-flight counted on has changed since, so nothing was sent; plan the job again")]
+    JumpHostGone { jump_host: String },
 }
 
 /// A running job: its events, and a way to cancel it. Dropping it does not
@@ -369,7 +373,7 @@ pub fn check(plan: &JobPlan, options: &JobOptions) -> Result<(), StartError> {
     if !unapproved.is_empty() {
         return Err(StartError::NotApproved(unapproved));
     }
-    Ok(())
+    plan.check_jumps()
 }
 
 /// Starts running `plan` (which must be [ready](JobPlan::ready)) with
@@ -382,6 +386,8 @@ pub fn start(
     options: JobOptions,
 ) -> Result<Job, StartError> {
     check(&plan, &options)?;
+    // Held until the job ends: by its hosts' tasks, or by its script's.
+    let jumps = plan.take_jumps()?;
     let mut plan = plan;
     let as_of = options
         .logins_as_of
@@ -397,6 +403,8 @@ pub fn start(
             &plan,
             planned,
             script,
+            jumps,
+            manager,
             options.output_limit,
             events_tx,
             cancel,
@@ -415,6 +423,7 @@ pub fn start(
             overwrite,
             options.parallel,
             manager.known_hosts(),
+            &jumps,
             options.approvals.clone(),
             events_tx,
             cancel,
@@ -431,6 +440,7 @@ pub fn start(
             overwrite,
             options.parallel,
             manager.known_hosts(),
+            &jumps,
             events_tx,
             cancel,
         );
@@ -472,6 +482,7 @@ pub fn start(
                 configs.clone(),
             );
             runner.logins_as_of = Some(logins.as_of());
+            runner.jumps = JumpUse::of_job(&jumps);
             runner.patterns = patterns.clone();
             let login = (logins.clone(), index);
             (
@@ -586,6 +597,8 @@ struct HostRunner {
     /// them (for a backup on login: since its session started
     /// connecting). `None`: not checked.
     logins_as_of: Option<u64>,
+    /// How its sessions use their jump hosts' connections (#125).
+    jumps: JumpUse,
     /// What its definition is used under ([`Self::refused`]).
     allowed: Allowed,
     /// The definition was found not approved any more once the host had
@@ -964,6 +977,7 @@ impl HostRunner {
             answered_login: false,
             login_secret: None,
             logins_as_of: None,
+            jumps: JumpUse::unattended(),
             allowed: Allowed::Definition,
             barred: false,
             step_secrets: Vec::new(),
@@ -1739,14 +1753,14 @@ impl HostRunner {
                 anti_idle: None,
                 ..target.clone()
             });
+            let options = runner.open_options();
             match runner.logins_as_of {
-                Some(as_of) => runner.manager.open_with_as_of(
-                    target,
-                    JOB_TERMINAL_SIZE,
-                    OpenOptions::default(),
-                    as_of,
-                ),
-                None => Ok(runner.manager.open(target, JOB_TERMINAL_SIZE)),
+                Some(as_of) => {
+                    runner
+                        .manager
+                        .open_with_as_of(target, JOB_TERMINAL_SIZE, options, as_of)
+                }
+                None => Ok(runner.manager.open_with(target, JOB_TERMINAL_SIZE, options)),
             }
             .map_err(|_| HOST_VAULT_LOCKED.to_string())
         };
@@ -1774,7 +1788,7 @@ impl HostRunner {
                     &self.manager,
                     opened,
                     JOB_TERMINAL_SIZE,
-                    OpenOptions::default(),
+                    self.open_options(),
                     as_of,
                 )
                 .map_err(|_| HOST_VAULT_LOCKED.to_string())?;
@@ -1812,7 +1826,13 @@ impl HostRunner {
             }
         };
         self.manager.discard(id);
-        let Some(target) = &host.work.target else {
+        // Kept though a jump host would ask: its connection is open while the
+        // session it backs up goes over it (#125), and is looked at now.
+        let target =
+            host.work.target.as_ref().filter(|target| {
+                !super::routes::asks_now(&target.jump_hosts, target.proxy.as_ref())
+            });
+        let Some(target) = target else {
             return Err(format!(
                 "the device refused a second channel ({refused}), and the login was typed or asked for, so a second connection would have to ask for it again"
             ));
@@ -1821,6 +1841,14 @@ impl HostRunner {
         self.connect(*id, events)
             .await
             .map_err(|reason| format!("the device refused a second channel ({refused}), and a second connection failed: {reason}"))
+    }
+
+    /// How its sessions are opened.
+    fn open_options(&self) -> OpenOptions {
+        OpenOptions {
+            jumps: self.jumps.clone(),
+            ..OpenOptions::default()
+        }
     }
 
     /// Follows a second channel until it is connected; why not, if it
@@ -1880,7 +1908,8 @@ impl HostRunner {
                     | SessionEvent::ZmodemOffer(_)
                     | SessionEvent::ZmodemOfferClosed
                     | SessionEvent::LoginAnswered(_)
-                    | SessionEvent::Waiting(_),
+                    | SessionEvent::Waiting(_)
+                    | SessionEvent::SharedJumps(_),
                 ) => {}
                 None => return Err(refused.unwrap_or_else(|| "the session went away".into())),
             }

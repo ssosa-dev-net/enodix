@@ -21,6 +21,11 @@
 //! too, and stops the clients still running. With the vault off, those held
 //! for sessions go when the computer locks.
 //!
+//! The kept connections to jump hosts ([`crate::session::SharedJumps`],
+//! #125) take no new session from a lock on, with the vault off too: they
+//! would let whoever unlocks nothing go on through them. The computer
+//! locking does that also when it does not lock the vault.
+//!
 //! What a lock does not reach (#355): the copies of profiles, secrets and
 //! logins made elsewhere are not tracked here; each wipes itself as it is
 //! dropped ([`super::CredentialProfile`], [`super::SecretValue`],
@@ -133,9 +138,11 @@ impl VaultLocker {
     }
 
     /// What goes whether or not there is a vault to lock: the remembered
-    /// key passphrases, and the managers' secrets held for sessions.
+    /// key passphrases, the managers' secrets held for sessions, and new
+    /// use of the kept connections to jump hosts.
     fn forget_remembered(&self) {
         forget_key_passphrases();
+        self.sessions.shared_jumps().lock();
         if let Some(lookups) = self.lookups() {
             lookups.forget_recent();
         }
@@ -204,9 +211,12 @@ impl VaultLocker {
 
     /// The computer's session locked or the computer is going to sleep:
     /// locks the vault as [`Self::lock`] does, if the user wants that and
-    /// it is unlocked. Whether it locked it now. Nothing here tells the
-    /// two apart, or looks at the system: the caller noticed.
+    /// it is unlocked. Whether it locked it now. The kept connections to
+    /// jump hosts take no new session from then on, whatever the user wants
+    /// for the vault (#125): somebody else may come back to it. Nothing here
+    /// tells the two apart, or looks at the system: the caller noticed.
     pub fn computer_locked(&self) -> bool {
+        self.sessions.shared_jumps().lock();
         if !self.locks_with_computer() {
             return false;
         }
@@ -242,10 +252,12 @@ impl VaultLocker {
         if minutes == 0 {
             return false;
         }
-        // With no vault unlocked, only remembered passphrases are left to
-        // forget (asked every so often: only when there are some).
+        // With no vault unlocked, only remembered passphrases and kept
+        // connections to jump hosts are left (asked every so often: only
+        // when there are some).
         let unlocked = self.store.status() == VaultStatus::Unlocked;
-        if !unlocked && !remembers_key_passphrases() {
+        if !unlocked && !remembers_key_passphrases() && !self.sessions.shared_jumps().any_to_lock()
+        {
             return false;
         }
         let last = *self
@@ -261,6 +273,7 @@ impl VaultLocker {
         }
         if !unlocked {
             forget_key_passphrases();
+            self.sessions.shared_jumps().lock();
             return false;
         }
         self.lock().unwrap_or(false)

@@ -36,6 +36,8 @@ pub struct LinkProxy {
     open: Arc<AtomicUsize>,
     to_server: Arc<AtomicUsize>,
     to_client: Arc<AtomicUsize>,
+    /// Milliseconds each write to the session takes ([`Self::slow_down`]).
+    pace: Arc<AtomicUsize>,
 }
 
 impl LinkProxy {
@@ -49,6 +51,8 @@ impl LinkProxy {
         let to_server = Arc::<AtomicUsize>::default();
         let to_client = Arc::<AtomicUsize>::default();
         let (writes_up, writes_down) = (to_server.clone(), to_client.clone());
+        let pace = Arc::<AtomicUsize>::default();
+        let paced = pace.clone();
         let task = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let Ok(server) = TcpStream::connect(("127.0.0.1", upstream)).await else {
@@ -64,13 +68,15 @@ impl LinkProxy {
                 let watching = watching.clone();
                 let counted = counted.clone();
                 let (writes_up, writes_down) = (writes_up.clone(), writes_down.clone());
+                let paced = paced.clone();
                 counted.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     let (client_read, client_write) = client.into_split();
                     let (server_read, server_write) = server.into_split();
+                    let at_once = Arc::default();
                     tokio::select! {
-                        () = pass(client_read, server_write, watching.clone(), cuts, writes_up) => {}
-                        () = pass(server_read, client_write, watching, cuts, writes_down) => {}
+                        () = pass(client_read, server_write, watching.clone(), cuts, writes_up, at_once) => {}
+                        () = pass(server_read, client_write, watching, cuts, writes_down, paced) => {}
                     }
                     counted.fetch_sub(1, Ordering::SeqCst);
                 });
@@ -83,6 +89,7 @@ impl LinkProxy {
             open,
             to_server,
             to_client,
+            pace,
         }
     }
 
@@ -113,6 +120,13 @@ impl LinkProxy {
     /// Bytes cross again, those held first.
     pub fn resume(&self) {
         self.state.send_replace(State::Passing);
+    }
+
+    /// From now on each piece of up to 16 KiB takes `each` to reach the
+    /// session: a slow line.
+    pub fn slow_down(&self, each: Duration) {
+        let millis = usize::try_from(each.as_millis()).unwrap();
+        self.pace.store(millis, Ordering::SeqCst);
     }
 
     /// Closes every connection made through the link so far, both ways;
@@ -219,6 +233,7 @@ async fn pass(
     mut state: watch::Receiver<State>,
     cuts: u64,
     writes: Arc<AtomicUsize>,
+    pace: Arc<AtomicUsize>,
 ) {
     let mut buffer = vec![0u8; 16 * 1024];
     let cut = |state: State| matches!(state, State::Cut(n) if n > cuts);
@@ -249,6 +264,10 @@ async fn pass(
             Ok(s) if cut(s) => return,
             Ok(_) => {}
             Err(_) => return,
+        }
+        let pace = pace.load(Ordering::SeqCst);
+        if pace > 0 {
+            tokio::time::sleep(Duration::from_millis(pace as u64)).await;
         }
         if to.write_all(&buffer[..count]).await.is_err() {
             return;

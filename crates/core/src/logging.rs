@@ -2138,6 +2138,13 @@ fn reason_text(reason: &CloseReason) -> String {
             format!("the shell ended{}", status(exit_status))
         }
         CloseReason::ConnectionLost => "lost (connection lost)".into(),
+        CloseReason::JumpHostLost { name } => {
+            format!("lost (the connection to the jump host {name} ended)")
+        }
+        CloseReason::JumpHostClosed { name } => {
+            format!("closed by the user (the shared connection to the jump host {name})")
+        }
+        CloseReason::OutputNotRead => "closed by the app (its output was not read in time)".into(),
         CloseReason::PortLost { port, reason } => {
             format!("lost (the serial port {port} stopped working: {reason})")
         }

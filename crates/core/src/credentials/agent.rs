@@ -36,8 +36,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use zeroize::Zeroize;
 
 use super::access::{
-    peer, AgentAccess, AgentApproval, AgentRequestKind, AgentToken, Asker, REFUSALS_BEFORE_DELAY,
-    REFUSAL_DELAY,
+    peer, AgentAccess, AgentApproval, AgentRequestKind, AgentSessionUse, AgentToken, Asker,
+    REFUSALS_BEFORE_DELAY, REFUSAL_DELAY,
 };
 use super::{
     CredentialProfile, CredentialStore, FailureReason, ProfileAuth, SecretLookups, SecretPurpose,
@@ -47,6 +47,7 @@ use crate::script_sessions::{
     GrantedSession, ScriptError, ScriptSessions, Sent, Shown, MAX_SEND_BYTES,
 };
 use crate::session::{app_folder, SessionId};
+use crate::tunnel::{OpenTunnels, TunnelEvent};
 use crate::workspace::HostId;
 
 /// The longest request line the agent reads: names and scopes are short;
@@ -61,6 +62,8 @@ const MAX_FOLDERS: usize = 16;
 /// The longest answer line a client reads: what a session showed
 /// ([`crate::script_sessions::READ_LIMIT`]) with room for its escapes.
 const MAX_ANSWER: u64 = 8 * 1024 * 1024;
+/// How many tunnels' reports may wait to be written.
+const TUNNEL_EVENTS: usize = 64;
 /// The version of what the binary prints ([`HostCredentials`],
 /// [`NamedSecret`]).
 const OUTPUT_FORMAT: u32 = 1;
@@ -199,6 +202,18 @@ enum Request {
         token: Option<String>,
         call: SessionCall,
     },
+    /// Tunnels to hosts of a running job behind jump hosts (#125): always
+    /// with the run's token. The connection is theirs from then on: the
+    /// agent writes an [`Answer::TunnelEvent`] for each thing that goes
+    /// wrong, and they end with it.
+    Tunnels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        hosts: Vec<HostId>,
+        /// The ports of each to tunnel besides its SSH port.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ports: Vec<u16>,
+    },
 }
 
 /// What a script asks of its live sessions (#161).
@@ -271,6 +286,15 @@ enum Answer {
     },
     /// A script's expect did not see its pattern in time.
     TimedOut {
+        message: String,
+    },
+    /// The tunnels asked for (#125), as `enodix-cli tunnel` prints them
+    /// ([`crate::tunnel::TunnelStatus`]).
+    Tunnels {
+        tunnels: serde_json::Value,
+    },
+    /// Something went wrong with them since.
+    TunnelEvent {
         message: String,
     },
     Failed {
@@ -357,9 +381,9 @@ fn answer(
             fetch = Some((what, folders));
             (AgentRequestKind::Profile, scope, name, token, approval)
         }
-        Request::Session { .. } => {
+        Request::Session { .. } | Request::Tunnels { .. } => {
             return Answer::Failed {
-                message: "a session request is answered apart".into(),
+                message: "this request is answered apart".into(),
             }
         }
     };
@@ -404,6 +428,11 @@ fn answer(
                 },
                 Err(error) => failed(error),
             },
+            // Asked with their own requests ([`answer_tunnels`],
+            // [`answer_session`]).
+            AgentRequestKind::Tunnel | AgentRequestKind::Session => {
+                unreachable!("no store holds a tunnel or a session")
+            }
         }
     };
     access.answered(asker, kind, &scope, &name, &verdict, answer.hands_out());
@@ -439,7 +468,9 @@ fn fetched(
 
 /// What the agent answers a script's `call` for its live sessions (#161),
 /// asked with `token` by `asker`: only a process of a running job showing
-/// that job's token is answered ([`AgentAccess::script_run`]).
+/// that job's token is answered ([`AgentAccess::script_sessions`]). What it
+/// is let into, what it does there and what it is refused go to the list of
+/// what was asked (#484), never with what it sends or reads.
 async fn answer_session(
     sessions: Option<&ScriptSessions>,
     access: &AgentAccess,
@@ -448,17 +479,41 @@ async fn answer_session(
     call: SessionCall,
 ) -> Answer {
     let token = token.map(AgentToken::from_text);
-    let run = match access.script_run(asker, token.as_ref()) {
-        Ok(run) => run,
+    let session = match &call {
+        SessionCall::List | SessionCall::Ask { .. } => None,
+        SessionCall::Send { session, .. }
+        | SessionCall::Read { session }
+        | SessionCall::Expect { session, .. } => Some(SessionId(*session)),
+    };
+    let asked_hosts = match &call {
+        SessionCall::Ask { hosts } => hosts.clone(),
+        _ => Vec::new(),
+    };
+    // The hosts of the sessions it is about, looked up only for a refusal.
+    let named = |root: Option<&Path>| match (sessions, session) {
+        (Some(sessions), Some(session)) => sessions.host_of(session),
+        (Some(sessions), None) => sessions.hosts_asked(&asked_hosts, root),
+        (None, _) => Vec::new(),
+    };
+    let asked = match access.script_sessions(asker, token.as_ref(), named) {
+        Ok(asked) => asked,
         Err(message) => return Answer::Refused { message },
     };
+    let run = asked.run();
     let Some(sessions) = sessions else {
+        let message = "this app offers no live sessions to scripts";
+        asked.refused(None, &[], message.into());
         return Answer::Refused {
-            message: "this app offers no live sessions to scripts".into(),
+            message: message.into(),
         };
     };
-    let refused = |error: ScriptError| Answer::Refused {
-        message: error.to_string(),
+    let refused = |error: ScriptError| {
+        if let Some(why) = error.kept_reason() {
+            asked.refused(session, &named(run.root()), why);
+        }
+        Answer::Refused {
+            message: error.to_string(),
+        }
     };
     let shown = |shown: crate::script_sessions::Shown| Answer::Shown {
         text: shown.text,
@@ -466,9 +521,12 @@ async fn answer_session(
     };
     match call {
         SessionCall::List => Answer::Sessions {
-            sessions: sessions.list(&run),
+            sessions: sessions.list(run),
         },
-        SessionCall::Ask { hosts } => match sessions.ask(&run, &hosts).await {
+        SessionCall::Ask { hosts } => match sessions
+            .ask_noting(run, &hosts, |session| asked.let_in(session))
+            .await
+        {
             Ok(granted) => Answer::Sessions { sessions: granted },
             Err(error) => refused(error),
         },
@@ -477,15 +535,22 @@ async fn answer_session(
             mut text,
             enter,
         } => {
-            let sent = sessions.send(&run, SessionId(session), &text, enter).await;
+            let session = SessionId(session);
+            let typed = || asked.uses(session, AgentSessionUse::Typed);
+            let sent = sessions
+                .send_noting(run, session, &text, enter, typed)
+                .await;
             text.zeroize();
             match sent {
                 Ok(sent) => Answer::Sent { lines: sent.lines },
                 Err(error) => refused(error),
             }
         }
-        SessionCall::Read { session } => match sessions.read(&run, SessionId(session)).await {
-            Ok(text) => shown(text),
+        SessionCall::Read { session } => match sessions.read(run, SessionId(session)).await {
+            Ok(text) => {
+                asked.uses(SessionId(session), AgentSessionUse::Read);
+                shown(text)
+            }
             Err(error) => refused(error),
         },
         SessionCall::Expect {
@@ -493,11 +558,12 @@ async fn answer_session(
             pattern,
             timeout_ms,
         } => match sessions
-            .expect(
-                &run,
+            .expect_noting(
+                run,
                 SessionId(session),
                 &pattern,
                 timeout_ms.map(std::time::Duration::from_millis),
+                || asked.uses(SessionId(session), AgentSessionUse::Read),
             )
             .await
         {
@@ -507,6 +573,66 @@ async fn answer_session(
             },
             Err(error) => refused(error),
         },
+    }
+}
+
+/// Opens the tunnels a script asks for (#125), as [`answer_session`] admits
+/// it: the answer, and what keeps them open.
+async fn answer_tunnels(
+    access: &AgentAccess,
+    asker: &Asker,
+    token: Option<String>,
+    hosts: Vec<HostId>,
+    ports: Vec<u16>,
+    events: tokio::sync::mpsc::Sender<TunnelEvent>,
+) -> (Answer, Option<OpenTunnels>) {
+    let token = token.map(AgentToken::from_text);
+    let (tunnels, asked) = match access.script_tunnels(asker, token.as_ref(), &hosts) {
+        Ok(admitted) => admitted,
+        Err(message) => return (Answer::Refused { message }, None),
+    };
+    // What nobody reads in time is dropped, never piled up.
+    let report = move |event| drop(events.try_send(event));
+    match tunnels.open(hosts, ports, report).await {
+        Ok((status, open)) => {
+            asked.opened(&tunnels, &status);
+            let answer = Answer::Tunnels {
+                tunnels: serde_json::to_value(status).unwrap_or_default(),
+            };
+            (answer, Some(open))
+        }
+        Err(message) => {
+            asked.refused(&message);
+            (Answer::Refused { message }, None)
+        }
+    }
+}
+
+/// Tells the other end what goes wrong with its tunnels, until it closes
+/// the connection or they end.
+async fn follow_tunnels(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut events: tokio::sync::mpsc::Receiver<TunnelEvent>,
+) {
+    let mut byte = [0u8; 1];
+    loop {
+        let event = tokio::select! {
+            // It has nothing more to ask on this connection.
+            _ = reader.read(&mut byte) => return,
+            event = events.recv() => match event {
+                Some(event) => event,
+                None => return,
+            },
+        };
+        let mut line = serde_json::to_vec(&Answer::TunnelEvent {
+            message: event.to_string(),
+        })
+        .unwrap_or_default();
+        line.push(b'\n');
+        if writer.write_all(&line).await.is_err() || writer.flush().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -615,6 +741,29 @@ async fn serve_connection<S: AsyncRead + AsyncWrite>(
         let request = serde_json::from_slice::<Request>(&line);
         // A script's line may be a secret it types.
         line.zeroize();
+        if let (false, Ok(Request::Tunnels { .. })) = (too_long, &request) {
+            let Ok(Request::Tunnels {
+                token,
+                hosts,
+                ports,
+            }) = request
+            else {
+                return;
+            };
+            let (events, reports) = tokio::sync::mpsc::channel(TUNNEL_EVENTS);
+            let mut byte = [0u8; 1];
+            let (answer, _open) = tokio::select! {
+                answered = answer_tunnels(&access, &asker, token, hosts, ports, events) => answered,
+                // It went away while they were being opened.
+                _ = reader.read(&mut byte) => return,
+            };
+            let mut text = serde_json::to_vec(&answer).unwrap_or_default();
+            text.push(b'\n');
+            if writer.write_all(&text).await.is_ok() && writer.flush().await.is_ok() {
+                follow_tunnels(&mut reader, &mut writer, reports).await;
+            }
+            return;
+        }
         let mut answer = match request {
             _ if too_long => Answer::Failed {
                 message: "the request is too long".into(),
@@ -1043,6 +1192,10 @@ impl Connection {
         line.push(b'\n');
         self.writer.write_all(&line)?;
         self.writer.flush()?;
+        self.answer()
+    }
+
+    fn answer(&mut self) -> Result<Answer, AgentError> {
         let mut answer = Vec::new();
         (&mut self.reader)
             .take(MAX_ANSWER)
@@ -1471,6 +1624,69 @@ impl AgentSessions {
     }
 }
 
+/// A script's tunnels, opened by the running app over the connections to
+/// jump hosts it shares (#125): asked for with the run's token, and open
+/// until this is dropped or the job ends.
+pub struct AgentTunnels {
+    status: serde_json::Value,
+    connection: Connection,
+}
+
+impl fmt::Debug for AgentTunnels {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentTunnels")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AgentTunnels {
+    /// Asks the app listening at `endpoint` for tunnels to `hosts`, and to
+    /// `ports` of each besides its SSH port, showing `token`; `None` if no
+    /// app listens there. Refused outside a script job, and by an app that
+    /// opens none.
+    pub fn open(
+        endpoint: &AgentEndpoint,
+        token: &AgentToken,
+        hosts: &[HostId],
+        ports: &[u16],
+    ) -> Result<Option<Self>, AgentError> {
+        let Some(mut connection) = Connection::open(endpoint)? else {
+            return Ok(None);
+        };
+        let answer = connection.ask(&Request::Tunnels {
+            token: Some(token.as_str().to_string()),
+            hosts: hosts.to_vec(),
+            ports: ports.to_vec(),
+        })?;
+        match answer {
+            Answer::Tunnels { tunnels } => Ok(Some(Self {
+                status: tunnels,
+                connection,
+            })),
+            Answer::Refused { message } | Answer::Failed { message } => {
+                Err(AgentError::Refused(message))
+            }
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Each host's tunnel, or why it has none, as
+    /// [`crate::tunnel::TunnelStatus`] is written.
+    pub fn status(&self) -> &serde_json::Value {
+        &self.status
+    }
+
+    /// Waits for the next thing that goes wrong with them; `None` once they
+    /// have ended (the job did, or the app).
+    pub fn next_event(&mut self) -> Option<String> {
+        match self.connection.answer() {
+            Ok(Answer::TunnelEvent { message }) => Some(message),
+            _ => None,
+        }
+    }
+}
+
 /// An answer of the wrong kind, as a store error.
 fn mismatch(answer: &Answer) -> StoreError {
     StoreError(unexpected(answer).to_string())
@@ -1489,6 +1705,8 @@ fn unexpected(answer: &Answer) -> AgentError {
         Answer::Sent { .. } => "sent",
         Answer::Shown { .. } => "shown",
         Answer::TimedOut { .. } => "timed out",
+        Answer::Tunnels { .. } => "tunnels",
+        Answer::TunnelEvent { .. } => "tunnel event",
     };
     AgentError::Protocol(format!("a {kind} answer"))
 }

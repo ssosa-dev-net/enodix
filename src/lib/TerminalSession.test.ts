@@ -3953,6 +3953,62 @@ describe("a login answered from the credential profile (#131)", () => {
   });
 });
 
+describe("a session over a shared connection to a jump host (#125)", () => {
+  const marker = () =>
+    document.querySelector<HTMLElement>("[data-session-shared-jump]");
+  const over = (id: number) =>
+    shell.emit("session-shared-jumps", {
+      id,
+      jumps: [{ jumpHost: "bastion", user: "admin", since: 0 }],
+    });
+
+  test("the header says so once connected, though told before the session's id is known", async () => {
+    const tab = await openTab();
+    await over(ID + 1);
+    await over(ID);
+    await settle();
+    expect(marker()).toBeNull();
+    await tab.connect();
+    expect(marker()?.dataset.sessionSharedJump).toBe("bastion");
+    expect(marker()?.textContent?.trim()).toBe("shared connection");
+    expect(marker()?.title).toContain("bastion as admin, logged in at");
+    expect(shell.called("session_open")[0].args.restored).toBe(false);
+
+    // Its menu closes them, asking first.
+    shell.answer("shared_jumps_in_use", () => ({
+      connections: 1,
+      sessions: 1,
+      jobs: 0,
+    }));
+    tab.terminal
+      .actions()
+      .find((action) => action.id === "close-shared-jumps")!
+      .run();
+    await settle();
+    expect(shell.called("shared_jumps_in_use")).toHaveLength(1);
+    expect(shell.called("shared_jumps_close")).toHaveLength(0);
+
+    // Gone with the connection; the next one is its own login.
+    tab.events.closed();
+    await settle();
+    expect(marker()).toBeNull();
+    shell.answer("session_reconnect", () => 2);
+    tab.terminal
+      .actions()
+      .find((action) => action.id === "reconnect")!
+      .run();
+    await settle();
+    const calls = shell.called("session_reconnect");
+    const args = calls.at(-1)!.args as unknown as SessionChannels;
+    sessionEvents(args).connected();
+    await settle();
+    expect(marker()).toBeNull();
+    expect(
+      tab.terminal.actions().some((each) => each.id === "close-shared-jumps"),
+    ).toBe(false);
+  });
+});
+
 describe("a ZMODEM offer (#135)", () => {
   const offer = () =>
     document.querySelector<HTMLElement>("[data-zmodem-offer]");

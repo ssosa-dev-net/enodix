@@ -686,12 +686,13 @@ impl FileConnection {
             }),
             Err(StartError::NoSftp(no_sftp)) => {
                 let junos = platform.is_some_and(|p| p.is_named("junos") || p.answers_to("junos"));
-                let (target, known_hosts) = self.opened_with();
+                let (target, known_hosts, jumps) = self.opened_with();
                 let scp = Scp {
                     target: std::sync::Mutex::new(target.clone()),
                     forgotten: std::sync::atomic::AtomicBool::new(false),
                     forgets: tokio::sync::watch::channel(0).0,
                     known_hosts: known_hosts.clone(),
+                    jumps: jumps.clone(),
                     no_sftp,
                     hint: junos.then_some(JUNOS_NO_SFTP),
                 };
@@ -773,6 +774,9 @@ pub struct Scp {
     /// a card with the login ends then (#355).
     forgets: tokio::sync::watch::Sender<u64>,
     known_hosts: KnownHosts,
+    /// How each uses its jump hosts' connections (#125): a job's go on over
+    /// those the job holds.
+    jumps: crate::session::JumpUse,
     no_sftp: NoSftp,
     hint: Option<&'static str>,
 }
@@ -857,7 +861,12 @@ impl Scp {
         if self.login_forgotten() {
             return Err(ConnectError::VaultLocked);
         }
-        FileConnection::open_unattended(self.target(), self.known_hosts.clone()).await
+        FileConnection::open_unattended_using(
+            self.target(),
+            self.known_hosts.clone(),
+            self.jumps.clone().with_nobody_there(),
+        )
+        .await
     }
 
     /// [`FileConnection::scp_send`] on a connection of its own, opened

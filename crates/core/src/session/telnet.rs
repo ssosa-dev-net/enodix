@@ -52,7 +52,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 
 use super::anti_idle::AntiIdleTimer;
 use super::login_answer;
@@ -160,7 +160,7 @@ pub(super) async fn run(
         };
         let mut device = match reached {
             Ok(device) => device,
-            Err(error) => return CloseReason::Failed(error),
+            Err(error) => return ssh::failed_to_open(error),
         };
         let resolved = {
             let resolving = link.resolve_login_answers();
@@ -178,16 +178,34 @@ pub(super) async fn run(
         }
         found = Some(device);
     }
-    let (prompter, asker, replies) = link.askers();
-    let connected = tokio::select! {
-        connected = connect(&target, &known_hosts, &approvals, found, prompter, asker) => connected,
-        () = link.close_requested(&replies) => return CloseReason::ClosedLocally,
+    let connected = loop {
+        let (prompter, asker, replies) = link.askers();
+        let found = found.take();
+        let connected = tokio::select! {
+            connected = connect(&target, &known_hosts, &approvals, found, prompter, asker) => connected,
+            () = link.close_requested(&replies) => return CloseReason::ClosedLocally,
+        };
+        // A shared jump host's connection that opens no more channels: once
+        // more, over another login (#125).
+        if connected.is_ok() || !link.jumps.try_again() {
+            break connected;
+        }
     };
-    let (mut reader, writer, jumps, address) = match connected {
+    let Device {
+        mut reader,
+        writer,
+        jumps,
+        address,
+        mut not_read,
+    } = match connected {
         Ok(connected) => connected,
-        Err(error) => return CloseReason::Failed(error),
+        Err(error) => return ssh::failed_to_open(error),
     };
     link.reached(address);
+    if let Some(jumps) = &jumps {
+        let (shared, used_again) = jumps.shared();
+        link.goes_through(shared, used_again);
+    }
 
     // Input is written by its own task, so reading goes on while the
     // device is slow to take input, and the other way round.
@@ -231,7 +249,7 @@ pub(super) async fn run(
         .and_then(login_answer::SecretQuestion::unsettled);
     let settled = login_answer::settled(unsettled.cloned());
     tokio::pin!(settled);
-    let reason = loop {
+    let mut reason = loop {
         // Ended once done, and at a lock of the vault (#355).
         if login.as_ref().is_some_and(|watch| !watch.watching()) || link.login_locked() {
             login = None;
@@ -255,6 +273,8 @@ pub(super) async fn run(
         tokio::select! {
             // The writer stops early only when writing failed.
             _ = &mut writing => break CloseReason::ConnectionLost,
+            // Too much waited unread while nothing took it (#125).
+            () = unread(&mut not_read) => break CloseReason::OutputNotRead,
             () = &mut silence => {
                 silence.as_mut().reset(tokio::time::Instant::now() + interval);
                 // While reading waits, an answer could not be read.
@@ -422,7 +442,7 @@ pub(super) async fn run(
                 replies.room().await;
                 reader.read(&mut buffer).await
             }, if files.may_read(&to_device) => match read {
-                Ok(0) => break stream_ended(jumps.as_ref()).await,
+                Ok(0) => break CloseReason::RemoteExited { exit_status: None },
                 Ok(count) => {
                     let Received { data, replies: answers, marks } = telnet.receive(&buffer[..count]);
                     silence.as_mut().reset(tokio::time::Instant::now() + interval);
@@ -459,6 +479,15 @@ pub(super) async fn run(
             () = to_device.written(), if files.busy() => {}
         }
     };
+    // The device closed it, unless a jump host's connection ended.
+    if matches!(
+        reason,
+        CloseReason::ConnectionLost | CloseReason::RemoteExited { .. }
+    ) {
+        if let Some(jumps) = &jumps {
+            reason = jumps.why_ended().await.unwrap_or(reason);
+        }
+    }
     files.end(&reason, &mut telnet, &to_device, link);
 
     // Closing from this side lets queued input go out first, then ends the
@@ -471,6 +500,43 @@ pub(super) async fn run(
     // Disconnects the jump hosts, after the device.
     drop(jumps);
     reason
+}
+
+/// Resolves once a connection ended because its output was not read; never
+/// for one that cannot.
+async fn unread(not_read: &mut Option<watch::Receiver<bool>>) {
+    if let Some(not_read) = not_read {
+        if not_read.wait_for(|not_read| *not_read).await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+/// The connection to the device, as [`connect`] opens it.
+struct Device {
+    reader: Reader,
+    writer: Writer,
+    jumps: Option<JumpConnections>,
+    address: Option<IpAddr>,
+    not_read: Option<watch::Receiver<bool>>,
+}
+
+impl Device {
+    fn over(
+        stream: impl tls::Stream + 'static,
+        jumps: Option<JumpConnections>,
+        (address, not_read): (Option<IpAddr>, Option<watch::Receiver<bool>>),
+    ) -> Self {
+        let (reader, writer) = tokio::io::split(stream);
+        Self {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+            jumps,
+            address,
+            not_read,
+        }
+    }
 }
 
 /// The device that [`reach`] found, for [`connect`].
@@ -531,7 +597,7 @@ async fn connect(
     found: Option<Found>,
     prompter: super::Prompter,
     asker: super::HostKeyAsker,
-) -> Result<(Reader, Writer, Option<JumpConnections>, Option<IpAddr>), OpenError> {
+) -> Result<Device, OpenError> {
     let asker = Arc::new(tokio::sync::Mutex::new(asker));
     let (jumps, kept) = match found {
         Some(found) => (found.jumps, found.connection.zip(Some(found.until))),
@@ -548,9 +614,8 @@ async fn connect(
         }
     };
     let Some(options) = &target.tls else {
-        let (stream, address) = first().await?;
-        let (reader, writer) = tokio::io::split(stream);
-        return Ok((Box::new(reader), Box::new(writer), jumps, address));
+        let (stream, about) = first().await?;
+        return Ok(Device::over(stream, jumps, about));
     };
     let trust = tls::Trust::of(
         options,
@@ -561,7 +626,7 @@ async fn connect(
         &asker,
     )
     .await?;
-    let (stream, address) = first().await?;
+    let (stream, about) = first().await?;
     let question = match tls::handshake(
         stream,
         &target.host,
@@ -572,7 +637,7 @@ async fn connect(
     )
     .await
     {
-        Ok(stream) => return Ok(split(stream, jumps, address)),
+        Ok(stream) => return Ok(Device::over(stream, jumps, about)),
         Err(tls::Failure::Failed(error)) => return Err(error),
         Err(tls::Failure::Untrusted(question)) => question,
     };
@@ -589,7 +654,7 @@ async fn connect(
     }
     // The refused handshake ended that connection: a new one, accepting
     // exactly the certificate the user saw.
-    let (stream, address) = open(target, jumps.as_ref(), &asker).await?;
+    let (stream, about) = open(target, jumps.as_ref(), &asker).await?;
     match tls::handshake(
         stream,
         &target.host,
@@ -600,7 +665,7 @@ async fn connect(
     )
     .await
     {
-        Ok(stream) => Ok(split(stream, jumps, address)),
+        Ok(stream) => Ok(Device::over(stream, jumps, about)),
         Err(tls::Failure::Failed(error)) => Err(error),
         Err(tls::Failure::Untrusted(again)) => Err(OpenError::Tls(format!(
             "the device presented another certificate ({}) when connected again than the one \
@@ -610,19 +675,12 @@ async fn connect(
     }
 }
 
-/// The TLS connection's two halves, with the jump connections it uses and
-/// the device's address.
-fn split(
-    stream: tls::TlsStream,
-    jumps: Option<JumpConnections>,
-    address: Option<IpAddr>,
-) -> (Reader, Writer, Option<JumpConnections>, Option<IpAddr>) {
-    let (reader, writer) = tokio::io::split(stream);
-    (Box::new(reader), Box::new(writer), jumps, address)
-}
-
-/// What [`open`] opens.
-type Connection = (tls::BoxedStream, Option<IpAddr>);
+/// What [`open`] opens: the stream, the device's address, and whether the
+/// connection ended because its output was not read.
+type Connection = (
+    tls::BoxedStream,
+    (Option<IpAddr>, Option<watch::Receiver<bool>>),
+);
 
 /// A byte stream to the device: a TCP connection (through the proxy, if
 /// any), a proxy command's (asked about through `asker`), or the channel
@@ -649,35 +707,12 @@ async fn open(
             let _ = tcp::keep_alive(socket, target.connect_timeout);
         }
         let address = carried.device_address(target.proxy.as_ref());
-        return Ok((carried.boxed(), address));
+        return Ok((carried.boxed(), (address, None)));
     };
-    let channel = jumps
-        .forward(&target.host, target.port, target.connect_timeout)
+    let (stream, not_read) = jumps
+        .stream(&target.host, target.port, target.connect_timeout)
         .await?;
-    Ok((Box::new(channel.into_stream()), None))
-}
-
-/// How long the end of a forwarded channel waits for a jump connection to
-/// show that it ended: russh ends the channel's stream as its connection
-/// goes, a moment before the connection counts as closed.
-const JUMP_LOST_WAIT: Duration = Duration::from_millis(250);
-
-/// Why the session ends when the device's stream ended: the device closed
-/// it, unless a jump host's connection ended (the forwarded channel ends
-/// with it), which is a lost connection.
-async fn stream_ended(jumps: Option<&JumpConnections>) -> CloseReason {
-    let closed = CloseReason::RemoteExited { exit_status: None };
-    let Some(jumps) = jumps else {
-        return closed;
-    };
-    let deadline = tokio::time::Instant::now() + JUMP_LOST_WAIT;
-    while jumps.lost().is_none() {
-        if tokio::time::Instant::now() >= deadline {
-            return closed;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    CloseReason::ConnectionLost
+    Ok((stream, (None, Some(not_read))))
 }
 
 /// The shortest wait between probes, whatever the connect timeout (a zero

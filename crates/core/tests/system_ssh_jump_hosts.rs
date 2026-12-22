@@ -45,6 +45,7 @@ fn bastion_at(server: &TestSshServer) -> JumpHost {
         auth: SshAuth::Password(PASSWORD.into()),
         legacy_crypto: false,
         connect_timeout: Duration::from_secs(10),
+        owner: None,
     }
 }
 

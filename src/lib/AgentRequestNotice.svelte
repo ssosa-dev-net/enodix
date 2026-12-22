@@ -2,7 +2,8 @@
   // A program outside every job of the app asked the credential agent for
   // a login (#95): the agent answers such a program only for the open
   // workspace, and says so here. Also one that showed a job's token from
-  // outside that job: a stolen token. A card in the corner that never
+  // outside that job: a stolen token, whether it asked for a login, for
+  // tunnels or for a session open in the app (#484). A card in the corner that never
   // takes focus, shown until dismissed. What was handed out stays on it
   // until then, however many requests that got nothing follow (an asker
   // cannot push it out); those are counted, the last one named. A job's own processes are not
@@ -53,7 +54,7 @@
 
 {#if shown > 0}
   <aside class="notice" aria-live="polite" data-agent-notice={shown}>
-    <p class="title">A program asked for credentials</p>
+    <p class="title">A program asked the app for access</p>
     {#each stolen.slice(-SHOWN) as request, index (index)}
       <p class="detail stolen" data-agent-notice-item="stolen">
         <strong>{programName(request)}</strong> showed the token of the job
@@ -86,8 +87,8 @@
       </p>
     {/if}
     <p class="hint">
-      It was not started by a job of the app. If you do not know it, close it.
-      The Credentials view lists what was asked lately.
+      It did not ask as a job of the app. If you do not know it, close it. The
+      Credentials view lists what was asked lately.
     </p>
     <div class="actions">
       <button

@@ -60,6 +60,7 @@ fn jump_host(name: &str, port: u16) -> JumpHost {
         auth: SshAuth::Password(PASSWORD.into()),
         legacy_crypto: false,
         connect_timeout: SHORT,
+        owner: None,
     }
 }
 
