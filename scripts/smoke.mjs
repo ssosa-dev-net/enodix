@@ -3944,6 +3944,23 @@ async function main() {
       `the preferences say logs go to: ${await text(`${PREFERENCES} [data-log-folder-now]`)}`,
     );
   }
+  // The logs so far, against the record of hashes beside them (#154).
+  await mouseClick(evaluate, `${PREFERENCES} [data-log-check-run]`);
+  await until(
+    "the check of the logs",
+    () =>
+      evaluate(`!!document.querySelector("${PREFERENCES} [data-log-check]")`),
+    60_000,
+  );
+  if (
+    !(await evaluate(
+      `!!document.querySelector("${PREFERENCES} [data-log-check=passed]")`,
+    ))
+  ) {
+    fail(
+      `the logs do not match their record: ${await text(`${PREFERENCES} [data-log-check]`)}`,
+    );
+  }
   await setPreference("preference-log-file-name", "{nothing}");
   await until("the refused template's reason", async () =>
     (await text(`${PREFERENCES} [data-log-name-error]`)).includes("{nothing}"),

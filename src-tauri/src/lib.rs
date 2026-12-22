@@ -50,8 +50,8 @@ use enodix_core::layout::{
     TabId, View, WindowId, WindowView, Windows,
 };
 use enodix_core::logging::{
-    approve_suggestion, choose_root, LogFolder, LogNameTemplate, LogRoot, Migrated, SessionLog,
-    DEFAULT_TEMPLATE, FIELDS,
+    approve_suggestion, check_logs, choose_root, finish_with_the_app, wait_until_recorded,
+    LogCheck, LogFolder, LogNameTemplate, LogRoot, Migrated, SessionLog, DEFAULT_TEMPLATE, FIELDS,
 };
 use enodix_core::paste::{
     confirm_joining, is_mouse_report, is_typing, GatedGroupPastePlan, GatedPastePlan, PasteGate,
@@ -4325,6 +4325,24 @@ fn log_settings(shell: State<'_, Shell>) -> LogSettings {
     }
 }
 
+/// Checks the folder logs go to now against the record beside them (#154).
+/// Reads every log, so it runs off the window's thread and holds no lock
+/// meanwhile.
+#[tauri::command]
+async fn logs_check(app: AppHandle) -> Result<LogCheck, String> {
+    off_main(app, |shell| {
+        let root = {
+            let guard = shell.workspace();
+            shell.log_folder(guard.as_ref()).root().to_path_buf()
+        };
+        // What was logged a moment ago, so that it is not told as added.
+        wait_until_recorded(&root, std::time::Duration::from_secs(5));
+        check_logs(&root, None)
+            .map_err(|error| format!("the logs in {} cannot be checked: {error}", root.display()))
+    })
+    .await?
+}
+
 /// The retentions the open workspace's host `host` asks for that are not
 /// approved on this computer, and an approved deleting by age that is
 /// held (#357), each with what it would delete now.
@@ -7637,6 +7655,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             secret_delete,
             host_login,
             log_settings,
+            logs_check,
             log_folder_approve,
             retention_asks,
             retention_approve,
@@ -7758,12 +7777,16 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
         ])
 }
 
+/// How long the app waits, as it quits, for the logs of open sessions to be
+/// finished (#154): a disk or share that answers takes a moment.
+const LOGS_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// The app is closing (#124): every running job is cancelled as Cancel
 /// does and a Python setup under way is stopped, waiting a bounded time
 /// for them to end and their runs to be kept; a secret manager's client
 /// that a session waits for is ended (#177). (A crash or a kill runs
 /// nothing: a script's processes end with the app all the same, see
-/// `enodix_core::job`.)
+/// `enodix_core::job`.) The logs of open sessions are finished (#154).
 fn end_with_the_app(app: &AppHandle) {
     tftp::stop_on_exit(app);
     sftp::stop_on_exit(app);
@@ -7782,5 +7805,9 @@ fn end_with_the_app(app: &AppHandle) {
         if !setup.wait(until.saturating_duration_since(std::time::Instant::now())) {
             eprintln!("the Python setup had not stopped when the app closed");
         }
+    }
+    // Last: what the devices still said while the rest ended is logged.
+    if !finish_with_the_app(LOGS_CLOSE_WAIT) {
+        eprintln!("some session logs were not finished when the app closed");
     }
 }

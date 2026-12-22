@@ -20,6 +20,10 @@
 //! sequences are dropped, and backspaces, carriage returns and erasing
 //! within a line are applied ([`PlainText`]). Logs can hold secrets the
 //! device shows on screen.
+//!
+//! What was written is kept as a chain of hashes, a file per day, in
+//! [`RECORD_FOLDER`] below the log folder ([`integrity`]), which
+//! [`check_logs`] checks the logs against.
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -28,24 +32,33 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
+mod check;
+mod integrity;
+mod ledger;
 mod machine;
 mod migrate;
 mod retention;
 mod root;
 mod template;
 
+pub use check::{
+    check_logs, DeletedLog, LastEntry, LogCheck, LogFinding, LogFindingKind, MovedLog, SinceKept,
+};
+pub use integrity::{wait_until_recorded, RECORD_FOLDER};
 pub use migrate::Migrated;
 pub use root::{approve_suggestion, choose_root, LogFolderSuggestion, LogRoot, LogRootSource};
 pub use template::{LogNameTemplate, NameValues, DEFAULT_TEMPLATE, FIELDS};
 
+use integrity::{Entry, Event, Identity};
 #[cfg(windows)]
 pub(crate) use machine::system_user;
 pub(crate) use machine::this_machine;
 pub use machine::{start_operator_lookup, wait_for_operator_lookup};
+use sha2::{Digest, Sha256};
 use template::numbered;
 
 use crate::activity::ActivityLog;
@@ -308,8 +321,52 @@ impl LogFolder {
         log.app.clone_from(&self.app);
         log.activity.clone_from(&self.activity);
         log.suggested.clone_from(&self.suggested);
+        log.root.clone_from(&self.root);
         log.unshare_suggested();
         log
+    }
+
+    /// `folder`, below this one, spelled as the disk has it (#154).
+    pub(crate) fn on_disk(&self, folder: &Path) -> PathBuf {
+        integrity::on_disk(&self.root, folder)
+    }
+
+    /// Records that logs moved (#154) from the folder `from` to `to`: each a
+    /// file, or the folder with all it holds. `was` is what `from` was on the
+    /// disk ([`Self::on_disk`]) before that.
+    pub(crate) fn record_moves(&self, from: &Path, was: &Path, to: &Path, moves: &[MovedFile]) {
+        if moves.is_empty() {
+            return;
+        }
+        let now = self.on_disk(to);
+        let name = |path: &Path, typed: &Path, spelled: &Path| {
+            let below = path.strip_prefix(typed).ok()?;
+            integrity::record_name(&self.root, &spelled.join(below))
+        };
+        let events = moves
+            .iter()
+            .filter_map(|moved| {
+                let (from, file) = (name(&moved.from, from, was)?, name(&moved.to, to, &now)?);
+                (from != file).then_some((moved.at, Event::Entry(Entry::Moved { from, file })))
+            })
+            .collect();
+        integrity::record(&self.root, events, self.activity.as_ref());
+    }
+}
+
+/// A log, or a folder with logs, that was moved.
+pub(crate) struct MovedFile {
+    pub(crate) from: PathBuf,
+    pub(crate) to: PathBuf,
+    pub(crate) at: chrono::DateTime<chrono::Local>,
+}
+
+impl MovedFile {
+    /// Moves `from` to `to`.
+    pub(crate) fn rename(from: PathBuf, to: PathBuf) -> io::Result<Self> {
+        let at = chrono::Local::now();
+        fs::rename(&from, &to)?;
+        Ok(Self { from, to, at })
     }
 }
 
@@ -344,6 +401,9 @@ struct RetentionApproval {
 #[derive(Debug, Clone)]
 pub struct SessionLog {
     folder: Arc<Mutex<PathBuf>>,
+    /// The log folder `folder` is below, whose record names the files
+    /// (#154); see [`Self::root`].
+    root: PathBuf,
     /// Write the time before each line.
     timestamps: bool,
     /// What each log file is written through, if not the file itself.
@@ -428,15 +488,7 @@ impl LogNotes {
         if queue.abandoned || queue.closed {
             return false;
         }
-        queue.bytes += text.len();
-        TOTAL_QUEUED.fetch_add(text.len(), Ordering::AcqRel);
-        queue.messages.push_back(Message {
-            bytes: text.into_bytes(),
-            received: None,
-            at: chrono::Local::now(),
-            stamped,
-            raw: true,
-        });
+        queue.push_own(text, chrono::Local::now(), stamped);
         drop(queue);
         shared.ready.notify_one();
         true
@@ -490,6 +542,7 @@ const FINISH_LIMIT: Duration = Duration::from_secs(3);
 impl SessionLog {
     fn new(folder: PathBuf) -> Self {
         Self {
+            root: folder.clone(),
             folder: Arc::new(Mutex::new(folder)),
             timestamps: false,
             sink: None,
@@ -612,6 +665,21 @@ impl SessionLog {
             *folder = suggested.own.join(below);
         }
         suggested.left.store(true, Ordering::Release);
+    }
+
+    /// The log folder this log is below: the app's own again once a
+    /// suggested one is no longer approved.
+    fn root(&self) -> &Path {
+        match &self.suggested {
+            Some(suggested) if suggested.left.load(Ordering::Acquire) => &suggested.own,
+            _ => &self.root,
+        }
+    }
+
+    /// Hands `events`, each with when it happened, to the record of the log
+    /// folder `root` (#154); never waits for the disk.
+    fn record(&self, root: &Path, events: Vec<(chrono::DateTime<chrono::Local>, Event)>) {
+        integrity::record(root, events, self.activity.as_ref());
     }
 
     /// The same log, also writing what the device sent, byte for byte, to
@@ -846,24 +914,66 @@ impl Message {
 /// The files of every log being written, in the whole process: a log's
 /// clean-up must never delete the file another live session (to the same
 /// host, say) is writing, however old it looks. The folder is the log's
-/// own shared one, so a moved host's files are followed.
+/// own shared one, so a moved host's files are followed. As the app quits,
+/// the ones it finishes ([`finish_with_the_app`]).
 static LIVE: Mutex<Vec<LiveLog>> = Mutex::new(Vec::new());
 
-/// A live log's folder, and its writer's state (gone with the log).
-type LiveLog = (Arc<Mutex<PathBuf>>, std::sync::Weak<Shared>);
+/// A live log, and its writer's state (gone with the log).
+type LiveLog = (SessionLog, std::sync::Weak<Shared>);
 
-fn register(folder: &Arc<Mutex<PathBuf>>, shared: &Arc<Shared>) {
+fn register(log: &SessionLog, shared: &Arc<Shared>) {
     let mut live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
     live.retain(|(_, shared)| shared.strong_count() > 0);
-    live.push((folder.clone(), Arc::downgrade(shared)));
+    live.push((log.clone(), Arc::downgrade(shared)));
+}
+
+/// Finishes the logs of the sessions still open as the app quits (their
+/// footer, what waits to be written, and their entry in the record, #154):
+/// nothing else would, the process ends with its threads. Waits at most
+/// `limit` for all of them together; whether all were finished and
+/// recorded. What sessions show after this is not logged.
+pub fn finish_with_the_app(limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    let live: Vec<_> = LIVE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter_map(|(log, shared)| Some((log.clone(), shared.upgrade()?)))
+        .collect();
+    // All told first, so that they finish side by side.
+    for (log, shared) in &live {
+        let mut queue = shared.lock();
+        if log.header && !queue.closed && !queue.abandoned {
+            let reason = reason_text(&CloseReason::ClosedLocally);
+            queue.push_own(footer(log.now(), log.zone, &reason), log.now(), false);
+        }
+        drop(queue);
+        shared.close();
+    }
+    let finished = live.iter().fold(true, |all, (_, shared)| {
+        let mut queue = shared.lock();
+        while !queue.finished {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            queue = shared
+                .ready
+                .wait_timeout(queue, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        all
+    });
+    integrity::wait_until_all_recorded(deadline) && finished
 }
 
 /// The names, in `folder`, of the files live logs are writing.
 fn live_names(folder: &Path) -> Vec<String> {
     let live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut names = Vec::new();
-    for (log_folder, shared) in live.iter() {
-        let here = *log_folder.lock().unwrap_or_else(PoisonError::into_inner) == folder;
+    for (log, shared) in live.iter() {
+        let here = log.folder() == folder;
         if let (true, Some(shared)) = (here, shared.upgrade()) {
             let name = shared.name();
             names.push(raw_name(&name));
@@ -885,6 +995,24 @@ struct Queue {
     /// at once) and nothing more is written; the thread closes the file
     /// once the write it is in returns, if ever.
     abandoned: bool,
+    /// The thread is done with the file: closed, or given up on.
+    finished: bool,
+}
+
+impl Queue {
+    /// Queues text of the log's own, not counted against the limits (a few
+    /// lines); `stamped`: with the time before it, as output is.
+    fn push_own(&mut self, text: String, at: chrono::DateTime<chrono::Local>, stamped: bool) {
+        self.bytes += text.len();
+        TOTAL_QUEUED.fetch_add(text.len(), Ordering::AcqRel);
+        self.messages.push_back(Message {
+            bytes: text.into_bytes(),
+            received: None,
+            at,
+            stamped,
+            raw: true,
+        });
+    }
 }
 
 struct Shared {
@@ -1026,13 +1154,34 @@ struct Output {
     /// The last write ended a line (or nothing was written): false after
     /// a write that failed, which may have stopped partway.
     at_line_start: bool,
+    /// The SHA-256 of what was written (#154): the log's own hash, not of
+    /// what is in the file by the time it is closed. `None` once a write
+    /// failed: what is in the file is then not known.
+    hash: Option<Sha256>,
+    /// How the record knows it.
+    known: Option<Known>,
+}
+
+/// How a record knows an open file.
+struct Known {
+    /// The log folder of the record.
+    root: PathBuf,
+    /// The file as it was started.
+    file: String,
+    id: String,
+    /// Which file of the disk it is.
+    identity: Option<Identity>,
 }
 
 impl Output {
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         if let Err(error) = self.sink.write_all(bytes) {
             self.at_line_start = false;
+            self.hash = None;
             return Err(error);
+        }
+        if let Some(hash) = &mut self.hash {
+            hash.update(bytes);
         }
         self.written += bytes.len() as u64;
         if let Some(last) = bytes.last() {
@@ -1042,7 +1191,48 @@ impl Output {
     }
 
     fn close(&mut self) -> io::Result<()> {
-        self.sink.flush().and_then(|()| self.file.sync_all())
+        let closed = self.sink.flush().and_then(|()| self.file.sync_all());
+        if closed.is_err() {
+            self.hash = None;
+        }
+        closed
+    }
+
+    /// Hands the end of the file, closed at `at`, to the record that has its
+    /// beginning (#154). Nothing may be written to it from now on: what reads
+    /// it back does so through this handle, and moves the place the next write
+    /// would go to.
+    fn record_end(&mut self, log: &SessionLog, at: chrono::DateTime<chrono::Local>) {
+        let Some(known) = self.known.take() else {
+            return;
+        };
+        let Known {
+            root,
+            file,
+            id,
+            identity,
+        } = known;
+        let event = match self.hash.take() {
+            Some(hash) => Event::Entry(Entry::Finished {
+                file,
+                id,
+                size: self.written,
+                sha256: integrity::hex(hash.finalize()),
+                read_back: false,
+            }),
+            // Its own file, wherever it was moved: another log can have its
+            // name by now.
+            None => match self.file.try_clone() {
+                Ok(open) => Event::ReadBack {
+                    file,
+                    id,
+                    open: Arc::new(open),
+                    identity,
+                },
+                Err(_) => return,
+            },
+        };
+        log.record(&root, vec![(at, event)]);
     }
 }
 
@@ -1098,9 +1288,12 @@ fn open_part(
         started,
     });
     let wanted = part_name(&wanted, part);
-    // Only the user can read what a device said (#97).
+    // Only the user can read what a device said (#97). Read by the app itself
+    // if a write fails ([`Event::ReadBack`]).
     let create = |path: &Path| {
-        crate::private::new_file(OpenOptions::new().write(true).create_new(true)).open(path)
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        crate::private::new_file(&mut options).open(path)
     };
     let output = |file: File, path: &Path| -> Result<Output, LogFailure> {
         let handle = file
@@ -1115,6 +1308,8 @@ fn open_part(
             sink,
             written: 0,
             at_line_start: true,
+            hash: Some(Sha256::new()),
+            known: None,
         })
     };
     let mut attempt = 1;
@@ -1132,6 +1327,8 @@ fn open_part(
             }
             Err(error) => return Err(LogFailure::new(&path, &error)),
         };
+        // Right away: another copy of the app may be about to move it.
+        let at = log.now();
         let raw = if log.raw {
             let raw_path = folder.join(raw_name(&name));
             match create(&raw_path) {
@@ -1149,11 +1346,31 @@ fn open_part(
         } else {
             None
         };
-        let text = output(file, &path)?;
-        let raw = match raw {
+        let mut text = output(file, &path)?;
+        let mut raw = match raw {
             Some((file, raw_path)) => Some(output(file, &raw_path)?),
             None => None,
         };
+        // For the record (#154): where the files are, by the name of the
+        // folder on the disk, whatever happens to them from now on.
+        let root = log.root();
+        let there = integrity::on_disk(root, &folder);
+        let mut events = Vec::new();
+        for (output, name) in std::iter::once((&mut text, name.clone()))
+            .chain(raw.iter_mut().map(|raw| (raw, raw_name(&name))))
+        {
+            if let Some(file) = integrity::record_name(root, &there.join(name)) {
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                output.known = Some(Known {
+                    root: root.to_path_buf(),
+                    file: file.clone(),
+                    id: id.clone(),
+                    identity: Identity::of(&output.file),
+                });
+                events.push((at, Event::Entry(Entry::Started { file, id })));
+            }
+        }
+        log.record(root, events);
         return Ok(Opened { text, raw, name });
     }
 }
@@ -1196,13 +1413,14 @@ impl Logger {
                 bytes: 0,
                 closed: false,
                 abandoned: false,
+                finished: false,
             }),
             ready: Condvar::new(),
             name: Mutex::new(name.clone()),
             gave_up: Mutex::new(None),
             listed: AtomicBool::new(false),
         });
-        register(&log.folder, &shared);
+        register(log, &shared);
         let (done, finished) = oneshot::channel();
         let writer = Writer {
             shared: shared.clone(),
@@ -1263,8 +1481,9 @@ impl Logger {
         let received = received.filter(|_| self.log.raw);
         let cost = bytes.len() + received.map_or(0, <[u8]>::len);
         let mut queue = self.shared.lock();
-        if queue.abandoned {
-            // The thread stopped after a write failed (it reported that).
+        if queue.abandoned || queue.closed {
+            // The thread stopped after a write failed (it reported that), or
+            // the app is quitting.
             self.stopped = true;
             return false;
         }
@@ -1292,26 +1511,18 @@ impl Logger {
         true
     }
 
-    /// Queues text of the log's own. It is not counted against the limits
-    /// (a few lines), but is not queued after the log gave up.
+    /// Queues text of the log's own, unless the log gave up or was finished
+    /// ([`finish_with_the_app`]).
     fn queue_raw(&mut self, text: String) {
         if self.stopped {
             return;
         }
         let mut queue = self.shared.lock();
-        if queue.abandoned {
+        if queue.abandoned || queue.closed {
             self.stopped = true;
             return;
         }
-        queue.bytes += text.len();
-        TOTAL_QUEUED.fetch_add(text.len(), Ordering::AcqRel);
-        queue.messages.push_back(Message {
-            bytes: text.into_bytes(),
-            received: None,
-            at: self.log.now(),
-            stamped: false,
-            raw: true,
-        });
+        queue.push_own(text, self.log.now(), false);
         drop(queue);
         self.shared.ready.notify_one();
     }
@@ -1402,10 +1613,14 @@ impl Writer {
             let line = self.write_text(&line, at);
             result = result.and(line);
         }
-        if let Err(failure) = result.and_then(|()| self.close()) {
+        let closed = self.close_files();
+        self.record_ends();
+        if let Err(failure) = result.and(closed) {
             list_not_closed(&self.log, &shared, &self.path(), &failure.reason);
             self.reporter.report(failure);
         }
+        shared.lock().finished = true;
+        shared.ready.notify_all();
     }
 
     /// The header of the first file, and the old files to delete.
@@ -1469,7 +1684,10 @@ impl Writer {
             );
             self.write_text(&text, None)?;
         }
-        self.close()?;
+        // Not recorded if that fails: the log goes on in these files then, up
+        // to the line that says it gave up.
+        self.close_files()?;
+        self.record_ends();
         let previous = std::mem::replace(&mut self.name, opened.name);
         self.text = opened.text;
         self.raw = opened.raw;
@@ -1500,11 +1718,34 @@ impl Writer {
         let folder = self.log.folder();
         let mut open = live_names(&folder);
         open.extend([self.name.clone(), raw_name(&self.name)]);
-        retention::clean_up(&folder, &self.log.template, days, self.log.now(), &open);
+        let now = || self.log.now();
+        let deleted = retention::clean_up(&folder, &self.log.template, days, now, &open);
+        // So that the check does not miss them (#154).
+        let root = self.log.root();
+        let there = integrity::on_disk(root, &folder);
+        let events = deleted
+            .iter()
+            .filter_map(|(name, at)| {
+                let file = integrity::record_name(root, &there.join(name))?;
+                let why = format!("kept for {days} days");
+                Some((*at, Event::Entry(Entry::Deleted { file, why })))
+            })
+            .collect();
+        self.log.record(root, events);
+    }
+
+    /// Hands the ends of the files to the record (#154), closed well or not:
+    /// after the last thing written to any of them.
+    fn record_ends(&mut self) {
+        let at = self.log.now();
+        self.text.record_end(&self.log, at);
+        if let Some(raw) = &mut self.raw {
+            raw.record_end(&self.log, at);
+        }
     }
 
     /// Flushes and closes what is open.
-    fn close(&mut self) -> Result<(), LogFailure> {
+    fn close_files(&mut self) -> Result<(), LogFailure> {
         let path = self.path();
         self.text
             .close()

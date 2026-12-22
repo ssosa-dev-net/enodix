@@ -56,7 +56,8 @@ pub enum ActivityKind {
     Script,
     /// A session log that could not be closed: the disk or share did not
     /// finish writing it in time, or closing it failed (#363). The file
-    /// may be missing its end.
+    /// may be missing its end. Or the record of the logs could not be
+    /// written for now (#154).
     Log,
 }
 
@@ -253,6 +254,22 @@ impl ActivityLog {
             what: format!("session log not closed: {reason}"),
             hosts: vec![session.to_string()],
             outcome: Some(file.display().to_string()),
+            digest: None,
+            workspace: None,
+            run: None,
+        })
+    }
+
+    /// Keeps that what is logged could not be entered in the record in
+    /// `folder`, for `reason` (#154): the logs themselves may be whole.
+    pub fn logs_not_recorded(&self, folder: &Path, reason: &str) -> Result<(), ActivityError> {
+        self.keep(&ActivityEntry {
+            at: now(),
+            kind: ActivityKind::Log,
+            operator: Some(Operator::here(&self.app_version)),
+            what: format!("record of the session logs not written, tried again: {reason}"),
+            hosts: Vec::new(),
+            outcome: Some(folder.display().to_string()),
             digest: None,
             workspace: None,
             run: None,

@@ -608,6 +608,7 @@ readable by anyone who can read your files:
 | Profiles and secrets, with the vault      | `<data folder>\credentials.vault`                     | Yes (see above)                         |
 | Profiles and secrets, without the vault   | Windows Credential Manager; on Linux the Secret Service | By the system, for your account       |
 | Session logs (on for every host by default) | `<local folder>\logs`, or the folder you chose in Preferences | No                          |
+| The record of the session logs (names of hosts and logs, sizes, hashes) | `integrity` in the log folder    | No, and not signed                      |
 | Kept job results (every host's output)    | `<local folder>\jobs`                                 | No                                      |
 | Config backups and their history          | `<local folder>\configs`                              | No                                      |
 | The workspace (hosts, folders, snippets, web links, jobs) | the folder you chose                  | No                                      |
@@ -629,10 +630,24 @@ readable by anyone who can read your files:
 
 Session logs, job results and config backups hold what the devices print.
 A configuration can contain secrets (SNMP communities, pre-shared keys,
-password hashes), and so can anything shown in a session. Encrypting them
-is not planned: leave that to the disk's own encryption. A password you type
+password hashes), and so can anything shown in a session. The app does not
+encrypt them and is not planned to: that is left to the disk's own
+encryption, BitLocker on Windows or LUKS on Linux. Turn it on for the disk
+these folders are on, and for the server if you log to a share. A disk's
+encryption protects a computer that is off or stolen, not files from a
+program or a person using your account while it runs. A password you type
 at a device's prompt is not shown on screen by the device, so it is not in
 the log.
+
+The app keeps a chain of SHA-256 hashes of the session logs beside them, a
+file per day, and can check the logs against it. The chain is not signed: it
+shows accidents and changes by someone who left the chain alone, but whoever
+can write the log folder can change a log and write a new chain that fits. It
+shows more only to someone who kept the hash of its last line where that
+person could not change it, and the lines after that one are theirs to judge:
+the check names what they say of the older logs
+([Checking that the logs were not changed](guide/sessions.md#checking-that-the-logs-were-not-changed)).
+Job results and config backups have no such chain.
 
 Telnet and raw TCP send everything, passwords included, in the clear. Such
 a session is marked unencrypted in its header, and such a host in a job's

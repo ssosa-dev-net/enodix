@@ -160,3 +160,90 @@ test("an approved suggestion is said, and one that cannot be used says why", asy
   );
   expect(document.querySelector("[data-log-suggestion-approve]")).toBeNull();
 });
+
+const CHECKED = {
+  folder: BASE.defaultFolder,
+  passed: true,
+  days: 2,
+  entries: 9,
+  unchanged: 3,
+  findings: [],
+  unfinished: [],
+  deleted: [],
+  earlier: [],
+  last: { file: "2026-12-22.jsonl", at: null, hash: "ab".repeat(32) },
+};
+
+async function runCheck() {
+  document.querySelector<HTMLButtonElement>("[data-log-check-run]")!.click();
+  flushSync();
+  await settle();
+}
+
+test("the logs are checked on request, and the last hash is shown to keep", async () => {
+  await start(BASE);
+  shell.answer("logs_check", () => ({
+    ...CHECKED,
+    unfinished: ["quick connect/r1/\u202Ea.log"],
+    earlier: ["b.log", "c.log"],
+  }));
+  expect(document.querySelector("[data-log-check]")).toBeNull();
+  await runCheck();
+  expect(text("[data-log-check=passed]")).toContain(
+    "3 logs unchanged since written",
+  );
+  expect(text("[data-log-check-uncovered]")).toContain("1 log with no end");
+  expect(text("[data-log-check-uncovered]")).toContain(
+    "quick connect/r1/\\u{202E}a.log",
+  );
+  expect(text("[data-log-check-earlier]")).toContain("2 logs from before");
+  expect(text("[data-log-check-last]")).toContain("9 entries of 2 days");
+  expect(text("[data-log-check-last]")).toContain("2026-12-22.jsonl");
+  expect(text("[data-log-check-last]")).toContain("ab".repeat(32));
+  expect(text("[data-log-check-last]")).toContain("not signed");
+});
+
+test("what is not as recorded is named, hidden characters written out", async () => {
+  await start(BASE);
+  const added = Array.from({ length: 24 }, (_, n) => ({
+    kind: "added",
+    file: `quick connect/r1/${n}.log`,
+    detail: "not in the record",
+  }));
+  shell.answer("logs_check", () => ({
+    ...CHECKED,
+    passed: false,
+    findings: [
+      {
+        kind: "missing",
+        file: "workspaces/lab/r1/\u202Egol.log",
+        detail: "in the record of 2026-12-22, but not in the folder",
+      },
+      ...added,
+    ],
+  }));
+  await runCheck();
+  expect(text("[data-log-check=differs]")).toContain("25 things are not");
+  expect(text("[data-log-check-finding=missing]")).toContain(
+    "workspaces/lab/r1/\\u{202E}gol.log",
+  );
+  expect(document.querySelectorAll("[data-log-check-finding]").length).toBe(20);
+  expect(text("[data-log-check=differs]")).toContain("And 5 more");
+});
+
+test("a folder that cannot be checked, or has no record yet, says so", async () => {
+  await start(BASE);
+  shell.answer("logs_check", () => ({
+    ...CHECKED,
+    passed: false,
+    days: 0,
+    last: null,
+  }));
+  await runCheck();
+  expect(text("[data-log-check=none]")).toContain("nothing to check");
+  shell.answer("logs_check", () => {
+    throw new Error("the logs cannot be checked: access denied");
+  });
+  await runCheck();
+  expect(text("[data-log-check=failed]")).toContain("access denied");
+});
