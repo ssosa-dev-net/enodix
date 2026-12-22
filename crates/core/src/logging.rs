@@ -53,7 +53,7 @@ pub use migrate::Migrated;
 pub use root::{approve_suggestion, choose_root, LogFolderSuggestion, LogRoot, LogRootSource};
 pub use template::{LogNameTemplate, NameValues, DEFAULT_TEMPLATE, FIELDS};
 
-use integrity::{Entry, Event};
+use integrity::{Entry, Event, Identity};
 #[cfg(windows)]
 pub(crate) use machine::system_user;
 pub(crate) use machine::this_machine;
@@ -1169,6 +1169,8 @@ struct Known {
     /// The file as it was started.
     file: String,
     id: String,
+    /// Which file of the disk it is.
+    identity: Option<Identity>,
 }
 
 impl Output {
@@ -1197,11 +1199,19 @@ impl Output {
     }
 
     /// Hands the end of the file, closed at `at`, to the record that has its
-    /// beginning (#154).
+    /// beginning (#154). Nothing may be written to it from now on: what reads
+    /// it back does so through this handle, and moves the place the next write
+    /// would go to.
     fn record_end(&mut self, log: &SessionLog, at: chrono::DateTime<chrono::Local>) {
-        let Some(Known { root, file, id }) = self.known.take() else {
+        let Some(known) = self.known.take() else {
             return;
         };
+        let Known {
+            root,
+            file,
+            id,
+            identity,
+        } = known;
         let event = match self.hash.take() {
             Some(hash) => Event::Entry(Entry::Finished {
                 file,
@@ -1217,6 +1227,7 @@ impl Output {
                     file,
                     id,
                     open: Arc::new(open),
+                    identity,
                 },
                 Err(_) => return,
             },
@@ -1354,6 +1365,7 @@ fn open_part(
                     root: root.to_path_buf(),
                     file: file.clone(),
                     id: id.clone(),
+                    identity: Identity::of(&output.file),
                 });
                 events.push((at, Event::Entry(Entry::Started { file, id })));
             }
@@ -1601,7 +1613,8 @@ impl Writer {
             let line = self.write_text(&line, at);
             result = result.and(line);
         }
-        let closed = self.close();
+        let closed = self.close_files();
+        self.record_ends();
         if let Err(failure) = result.and(closed) {
             list_not_closed(&self.log, &shared, &self.path(), &failure.reason);
             self.reporter.report(failure);
@@ -1671,7 +1684,10 @@ impl Writer {
             );
             self.write_text(&text, None)?;
         }
-        self.close()?;
+        // Not recorded if that fails: the log goes on in these files then, up
+        // to the line that says it gave up.
+        self.close_files()?;
+        self.record_ends();
         let previous = std::mem::replace(&mut self.name, opened.name);
         self.text = opened.text;
         self.raw = opened.raw;
@@ -1718,18 +1734,17 @@ impl Writer {
         self.log.record(root, events);
     }
 
-    /// Flushes and closes what is open, and hands its hash to the record
-    /// (#154), whether that worked or not.
-    fn close(&mut self) -> Result<(), LogFailure> {
-        let closed = self.close_files();
+    /// Hands the ends of the files to the record (#154), closed well or not:
+    /// after the last thing written to any of them.
+    fn record_ends(&mut self) {
         let at = self.log.now();
         self.text.record_end(&self.log, at);
         if let Some(raw) = &mut self.raw {
             raw.record_end(&self.log, at);
         }
-        closed
     }
 
+    /// Flushes and closes what is open.
     fn close_files(&mut self) -> Result<(), LogFailure> {
         let path = self.path();
         self.text

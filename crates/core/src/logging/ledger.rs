@@ -35,7 +35,7 @@
 //!   for those lines only that the two orders have differently
 //!   ([`Ledger::end`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use chrono::{DateTime, FixedOffset};
@@ -75,15 +75,16 @@ const ROOMS: usize = 4;
 #[derive(Clone)]
 pub(super) struct Names<T> {
     all: BTreeMap<String, T>,
-    /// The names by [`fold`], where the system ignores the case of letters.
-    alike: Option<BTreeMap<String, Vec<String>>>,
+    /// The names, each after its [`fold`], where the system ignores the case
+    /// of letters.
+    alike: Option<BTreeSet<(String, String)>>,
 }
 
 impl<T> Names<T> {
     pub(super) fn new(ignores_case: bool) -> Self {
         Self {
             all: BTreeMap::new(),
-            alike: ignores_case.then(BTreeMap::new),
+            alike: ignores_case.then(BTreeSet::new),
         }
     }
 
@@ -98,10 +99,11 @@ impl<T> Names<T> {
         if let Some((key, _)) = self.all.get_key_value(name) {
             return Some(key.clone());
         }
-        match self.alike.as_ref()?.get(&fold(name))?.as_slice() {
-            [one] => Some(one.clone()),
-            _ => None,
-        }
+        let first = (fold(name), String::new());
+        let mut alike = self.alike.as_ref()?.range(&first..);
+        let mut next = || alike.next().filter(|(fold, _)| *fold == first.0);
+        let (_, one) = next()?;
+        next().is_none().then(|| one.clone())
     }
 
     /// Whether two names are one for the system.
@@ -111,20 +113,21 @@ impl<T> Names<T> {
 
     /// The names that begin with `start`.
     pub(super) fn starting(&self, start: &str) -> Vec<String> {
-        fn from<'a, T>(
-            map: &'a BTreeMap<String, T>,
-            start: &'a str,
-        ) -> impl Iterator<Item = (&'a String, &'a T)> {
-            map.range(start.to_owned()..)
-                .take_while(move |(name, _)| name.starts_with(start))
-        }
         match &self.alike {
-            None => from(&self.all, start)
+            None => self
+                .all
+                .range(start.to_owned()..)
+                .take_while(|(name, _)| name.starts_with(start))
                 .map(|(name, _)| name.clone())
                 .collect(),
-            Some(alike) => from(alike, &fold(start))
-                .flat_map(|(_, names)| names.iter().cloned())
-                .collect(),
+            Some(alike) => {
+                let first = (fold(start), String::new());
+                alike
+                    .range(&first..)
+                    .take_while(|(fold, _)| fold.starts_with(&first.0))
+                    .map(|(_, name)| name.clone())
+                    .collect()
+            }
         }
     }
 
@@ -158,7 +161,7 @@ impl<T> Names<T> {
 
     pub(super) fn insert(&mut self, name: String, thing: T) {
         if let (Some(alike), false) = (&mut self.alike, self.all.contains_key(&name)) {
-            alike.entry(fold(&name)).or_default().push(name.clone());
+            alike.insert((fold(&name), name.clone()));
         }
         self.all.insert(name, thing);
     }
@@ -166,13 +169,7 @@ impl<T> Names<T> {
     fn remove(&mut self, key: &str) {
         self.all.remove(key);
         if let Some(alike) = &mut self.alike {
-            let fold = fold(key);
-            if let Some(names) = alike.get_mut(&fold) {
-                names.retain(|name| name != key);
-                if names.is_empty() {
-                    alike.remove(&fold);
-                }
-            }
+            alike.remove(&(fold(key), key.to_owned()));
         }
     }
 }
@@ -885,7 +882,10 @@ impl Ledger {
 
     fn leaves(&mut self, key: &str, log: usize) {
         let here = self.here.at(key);
-        here.retain(|other| *other != log);
+        // From the end: it is the last, unless it is one that is taken up.
+        if let Some(at) = here.iter().rposition(|other| *other == log) {
+            here.remove(at);
+        }
         if here.is_empty() {
             self.here.remove(key);
         }
@@ -897,13 +897,13 @@ impl Ledger {
     fn comes(&mut self, log: usize, name: &str, event: &Event) {
         if self.logs[log].state != State::Earlier {
             // One from before the record that did not leave the name is this
-            // one: the record begins while sessions log.
-            for other in self.named(name).to_vec() {
-                if self.can_be_taken_up(other) {
-                    self.logs[other].taken_up = true;
-                    let key = self.here.key(name).expect("it is there");
-                    self.leaves(&key, other);
-                }
+            // one: the record begins while sessions log. Only the first at a
+            // name can be one, as those are put only where nothing is.
+            let first = self.named(name).first().copied();
+            if let Some(other) = first.filter(|other| self.can_be_taken_up(*other)) {
+                self.logs[other].taken_up = true;
+                let key = self.here.key(name).expect("it is there");
+                self.leaves(&key, other);
             }
         }
         let crowded = !self.named(name).is_empty();

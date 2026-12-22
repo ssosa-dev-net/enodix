@@ -877,6 +877,87 @@ async fn a_log_that_gave_up_is_recorded_as_it_was_left() {
     assert!(record.contains("\"readBack\":true"), "{record}");
 }
 
+/// A disk that says only as a log is closed that it could not write it.
+struct FlushFails(File, bool);
+
+impl Write for FlushFails {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if std::mem::replace(&mut self.1, true) {
+            return Ok(());
+        }
+        Err(io::Error::other("the disk is full"))
+    }
+}
+
+/// A log that reached its size cannot be closed: it goes on in the same file
+/// up to the line that says it gave up, and only then is its end recorded.
+#[tokio::test]
+async fn a_log_that_cannot_be_closed_as_the_next_begins_keeps_what_it_holds() {
+    const SIZE: u64 = 4 << 20;
+    const LINES: usize = 500_000;
+    let server = TestSshServer::start().await;
+    let mut expected = format!("test-ssh$ lines {LINES}\n");
+    for n in 1..=LINES {
+        expected.push_str(&format!("line {n}\n"));
+    }
+    // The text file fails, or the raw one beside it.
+    for (raw, fails) in [(false, 0), (true, 0), (true, 1)] {
+        let temp = TempDir::new().unwrap();
+        let files = AtomicI64::new(0);
+        let log = LogFolder::new(temp.path())
+            .quick_log("r1")
+            .with_header(false)
+            .with_max_size(Some(SIZE))
+            .with_raw(raw)
+            .with_sink(move |file| -> Box<dyn Write + Send> {
+                if files.fetch_add(1, Ordering::SeqCst) == fails {
+                    Box::new(FlushFails(file, false))
+                } else {
+                    Box::new(file)
+                }
+            });
+        let mut session = open(&server, log).await;
+        let command = format!("lines {LINES}\r").into_bytes();
+        session.manager.write(session.id, command).unwrap();
+        loop {
+            match session.events.next().await.unwrap() {
+                SessionEvent::LogFailed(_) => break,
+                SessionEvent::Output(bytes) => session.events.acknowledge(bytes.len()),
+                other => panic!("expected the log to fail, got {other:?}"),
+            }
+        }
+        session.close().await;
+        assert!(wait_until_recorded(temp.path(), LONG));
+
+        let what = format!("raw {raw}, file {fails}");
+        let logs = logs_of(temp.path(), "r1");
+        let first = logs
+            .iter()
+            .find(|path| path.extension().is_some_and(|end| end == "log"));
+        let text = fs::read_to_string(first.unwrap()).unwrap();
+        let gave_up = text.find("§ --- the log gave up").expect("it says so");
+        let after = text[gave_up..].lines().count();
+        assert_eq!(after, 1, "{what}: it says so in the middle of the log");
+        let output = text[..gave_up].trim_end_matches('\n');
+        // The raw file is larger, and reaches the size first.
+        assert!(output.len() as u64 > SIZE / 2, "{what}: {}", output.len());
+        assert!(expected.starts_with(output), "{what}");
+        let whole = check(temp.path());
+        assert!(whole.passed, "{what}: {whole:?}");
+        // The files of the next part were begun, and nothing came of them.
+        let each = 1 + usize::from(raw);
+        assert_eq!(
+            (whole.unchanged, whole.unfinished.len()),
+            (each, each),
+            "{what}: {whole:?}"
+        );
+    }
+}
+
 /// A log moves with its host while it is written, another host gets that
 /// name and logs to a file of the same name, and then the first log cannot be
 /// written any more: what is recorded of it is what it holds, not the other.

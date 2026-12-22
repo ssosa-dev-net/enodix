@@ -415,6 +415,50 @@ fn a_few_lines_do_not_cost_the_check_its_memory() {
     assert_eq!(check.earlier.len(), 5_000);
 }
 
+/// Nor do many lines that all name one log, or names that differ only in
+/// their case (where the system ignores that): each was compared with all
+/// others.
+#[test]
+fn many_lines_about_one_name_do_not_cost_the_check_its_time() {
+    let id = |n: i64| format!("id{n}");
+    let name = "quick connect/r1/a.log";
+    let one = (0..60_000).map(|n| (n, started(name, &id(n))));
+    // By its time the last is the first: other orders are tried too.
+    let one = one.chain([(-1, started(name, "late"))]);
+    // Each letter of the name is a capital or not.
+    const CASES: i64 = 130_000;
+    let name = |n: i64| {
+        let letters = ('a'..='q').enumerate();
+        let letters = letters.map(|(bit, letter)| match (n >> bit) & 1 {
+            1 => letter.to_ascii_uppercase(),
+            _ => letter,
+        });
+        format!("quick connect/r1/{}.log", letters.collect::<String>())
+    };
+    let cases = (0..CASES).map(|n| (n, started(&name(n), &id(n))));
+    let cases = cases.chain((0..CASES).map(|n| (CASES + n, deleted(&name(n)))));
+    let mut slow = Vec::new();
+    for (what, lines, deleted) in [
+        ("one name", one.collect(), 0),
+        (
+            "names that differ in case",
+            cases.collect::<Vec<_>>(),
+            CASES,
+        ),
+    ] {
+        let temp = TempDir::new().unwrap();
+        write_record(temp.path(), &[vec![(-10, begin())], lines].concat());
+        let started = Instant::now();
+        let check = check_logs(temp.path(), None).unwrap();
+        let took = started.elapsed();
+        assert_eq!(check.deleted.len() as i64, deleted, "{what}");
+        if took > Duration::from_secs(60) {
+            slow.push((what, took));
+        }
+    }
+    assert!(slow.is_empty(), "{slow:?}");
+}
+
 /// A log the kept hash vouches for is replaced, and a line makes it one that
 /// was deleted before the record began: what is there now would be a log from
 /// before the record. Or one that was deleted by then is there again. Both
