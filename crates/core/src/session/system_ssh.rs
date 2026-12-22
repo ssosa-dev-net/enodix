@@ -535,8 +535,13 @@ pub fn find_program_in(program: &str, path: Option<&std::ffi::OsStr>) -> Option<
 }
 
 /// Whether `path` is a file that can be run (on Unix, with an execute bit).
-fn is_program(path: &Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
+pub(super) fn is_program(path: &Path) -> bool {
+    let metadata = fs::metadata(path);
+    // An app of the Microsoft Store is a link in `WindowsApps` that Windows
+    // starts but does not follow for anything else.
+    #[cfg(windows)]
+    let metadata = metadata.or_else(|_| fs::symlink_metadata(path));
+    let Ok(metadata) = metadata else {
         return false;
     };
     #[cfg(unix)]
