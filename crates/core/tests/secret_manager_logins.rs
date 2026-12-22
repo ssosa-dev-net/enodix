@@ -647,16 +647,130 @@ async fn a_job_asks_the_manager_for_nothing_once_its_definition_is_taken_back() 
     };
     let manager = manager();
     let (ran, ()) = tokio::join!(run(&manager, plan, options, WAIT * 2), taking_back);
-    let refused: Vec<&str> = ["Site/r1.yaml", "Site/r2.yaml"]
-        .into_iter()
-        .filter(|id| ran.state(id) != &HostState::Done)
-        .collect();
-    assert_eq!(refused.len(), 1, "{refused:?}");
-    let told = ran.failure(refused[0]);
-    assert!(told.contains("not approved"), "{told}");
+    for id in ["Site/r1.yaml", "Site/r2.yaml"] {
+        let told = ran.failure(id);
+        assert!(told.contains("not approved"), "{told}");
+    }
     let asked: usize = enables.iter().map(|enable| managed.asked_for(enable)).sum();
-    assert_eq!(asked, 1, "only for the host that ran");
-    assert_eq!(server.logins(), 1);
+    assert_eq!(asked, 1, "only for the host that had its turn");
+    assert_eq!(server.connections(), 0);
+}
+
+/// The definition taken back while the manager is asked for the password a
+/// host logs in with: whatever the job, nothing the definition says is sent
+/// to the device, nor a file to its folder.
+#[tokio::test]
+async fn a_job_sends_nothing_by_a_definition_taken_back_while_the_manager_is_asked() {
+    let definition = "mine:\n  prompt: 'r1[>#]'\n  show_config: show running-config\n  \
+                      privilege_command: enable\n  privilege_prompt: 'Password:'\n  \
+                      file_folder: /up\n";
+    for step in ["snippet", "backup", "file"] {
+        let server = TestSshServer::start_device("r1").await;
+        let managed = Managed::new(&[
+            ("_platforms.yaml", definition.into()),
+            ("_snippets.yaml", "Show: show hostname\n".into()),
+            ("r1.yaml", host(&server, "mine", "")),
+        ]);
+        let device = managed.lab.folder("device");
+        fs::create_dir(device.join("up")).unwrap();
+        server.serve_sftp(&device);
+        let image = managed.lab.folder("local").join("image.bin");
+        fs::write(&image, b"hello").unwrap();
+        managed
+            .managers
+            .script(OP, json!({ "stdout": PASSWORD, "until": "go" }));
+        let plan = managed.plan(
+            &folder(""),
+            &match step {
+                "snippet" => snippet("Show"),
+                "backup" => JobStep::ConfigBackup,
+                _ => JobStep::SendFile {
+                    file: image.to_string_lossy().into_owned(),
+                    destination: String::new(),
+                    overwrite: true,
+                },
+            },
+        );
+        let mut options = approved(&plan);
+        options.configs = Some(ConfigStore::new(managed.lab.folder("configs")));
+        let kept = KeptApprovals::new(
+            &options.approvals,
+            &AgentApprovals::in_memory(),
+            &RemoteForwardApprovals::in_memory(),
+        );
+        let taking_back = async {
+            managed.managers.called(OP, 1).await;
+            assert_eq!(kept.take_back_all().taken, 1);
+            managed.managers.go("go");
+        };
+        let manager = manager();
+        let (ran, ()) = tokio::join!(run(&manager, plan, options, WAIT * 2), taking_back);
+        let told = ran.failure("r1.yaml");
+        assert!(told.contains("not approved"), "{step}: {told}");
+        let output = &ran.result("r1.yaml").output;
+        assert!(!output.contains("enable"), "{step}: {output}");
+        assert!(!device.join("up/image.bin").exists(), "{step}");
+    }
+}
+
+/// The same for a backup on login: the approval of the backup taken back
+/// while the manager is asked for the enable secret.
+#[tokio::test]
+async fn a_backup_on_login_taken_back_while_the_manager_is_asked_sends_nothing() {
+    let server = TestSshServer::start_unprivileged_device("r1").await;
+    let managed = Managed::new(&[("r1.yaml", host(&server, "ios", "backup_on_login: true\n"))]);
+    managed.save(
+        "lab",
+        AuthDraft::Password { password: None },
+        Some(one_password(LOGIN)),
+        Some(one_password(ENABLE)),
+    );
+    managed.managers.script(
+        OP,
+        json!({ "answers": [
+            { "for": LOGIN, "stdout": PASSWORD },
+            { "for": ENABLE, "stdout": ENABLE_SECRET, "until": "go" },
+        ]}),
+    );
+    let gate = LoginBackupGate::new(Approvals::in_memory());
+    let backup = LoginBackup::plan(
+        &managed.lab.workspace,
+        &managed.profiles(),
+        &HostId::new("r1.yaml"),
+        SessionLogin::Profile,
+        ConfigStore::new(managed.lab.folder("configs")),
+        &gate,
+    )
+    .expect("it applies");
+    gate.approvals()
+        .approve_login_backup(backup.key().clone())
+        .unwrap();
+    let kept = KeptApprovals::new(
+        gate.approvals(),
+        &AgentApprovals::in_memory(),
+        &RemoteForwardApprovals::in_memory(),
+    );
+    let options = OpenOptions {
+        when_connected: Some(Arc::new(backup)),
+        ..OpenOptions::default()
+    };
+    let session = managed
+        .profiles()
+        .host_session(&HostId::new("r1.yaml"), SSH)
+        .unwrap();
+    let manager = manager();
+    let (_id, mut events) = manager.open_host(session, SIZE, options);
+    let taking_back = async {
+        managed.managers.called(OP, 2).await;
+        assert_eq!(kept.take_back_all().taken, 1);
+        managed.managers.go("go");
+    };
+    let (outcome, ()) = tokio::join!(backed_up(&mut events), taking_back);
+    let LoginBackupOutcome::Failed { reason } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(reason.contains("no longer approved"), "{reason}");
+    assert_eq!(server.shell_requests(), 1, "only the terminal's");
 }
 
 #[tokio::test]

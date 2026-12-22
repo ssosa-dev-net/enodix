@@ -1458,8 +1458,9 @@ kept dates.
 
 **Take back** removes that one; **Take all back…** asks first, then removes
 them all, for every workspace. The question comes back at the next
-connection (a reconnect in the same tab included), job or backup. A session
-that is already open keeps its forwards, the forwarded agent, its proxy
+connection (a reconnect in the same tab included), job or backup. A job that
+is running finishes the hosts it is at work on and refuses those still
+waiting. A session that is already open keeps its forwards, the forwarded agent, its proxy
 command, its anti-idle text and its log folder until it ends: close the tab,
 or stop a forward in the session's header, to end it now. Old logs stop being
 deleted at once, an open Files tab stops running the checksum command of a
@@ -1514,7 +1515,8 @@ set on a folder like the others:
   what you type is then all it does, but a pattern that matches too much
   hides more than passwords, commands included. One that is very long or
   slow to match is left out until you approve the definition, and while the
-  approvals kept on this computer cannot be read. Any other
+  approvals kept on this computer cannot be read: once they can be, it counts
+  again within a few seconds, in an open session too. Any other
   secret you type is shown and logged as typed, and so is a password the
   device asks for in other words, or one you type before the question is
   there. In `auto`, a device (or someone in the middle) that never offers to

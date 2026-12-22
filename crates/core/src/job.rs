@@ -1186,6 +1186,21 @@ fn platform_not_approved(platform: &PlatformInUse, then: &str) -> String {
     )
 }
 
+/// Why a host with `work` is not run as `approvals` are at this moment: the
+/// definition it goes by is a workspace's and not approved on this
+/// computer; `then` as in [`platform_not_approved`]. A host may wait long
+/// before it is used (for a place, a serial port, a secret manager), so a
+/// job looks once the host holds its place, and again right before the
+/// first thing the definition says goes to the device (#211).
+fn refused_platform(
+    approvals: &crate::approvals::Approvals,
+    work: &HostWork,
+    then: &str,
+) -> Option<String> {
+    let platform = work.platform.as_ref()?;
+    (!approvals.trusts(platform)).then(|| platform_not_approved(platform, then))
+}
+
 /// How a config backup fetches a host's configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BackupWork {

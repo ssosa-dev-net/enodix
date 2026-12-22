@@ -86,6 +86,10 @@ pub const MAX_OUTPUT: usize = 32 * 1024;
 const UNREADABLE_WAIT: Duration = Duration::from_secs(3);
 const UNREADABLE_PAUSE: Duration = Duration::from_millis(100);
 
+/// How often at least, for what is typed to be hidden ([`settled`]), which
+/// goes on for as long as they cannot be read.
+const UNREADABLE_LONG_PAUSE: Duration = Duration::from_secs(1);
+
 /// The username question when the platform sets none: `Username:`,
 /// `User Name:`, `login:`, `ceos1 login:`, `User:`.
 pub const DEFAULT_USERNAME_PROMPT: &str = r"(?i)([\w.\-]+ )?(user ?name|login|user)\s*:";
@@ -435,6 +439,10 @@ enum Question {
     UserPrompt,
     /// The privilege password question, right after that command.
     EnableSecret,
+    /// Any line, while a default stands in for one of the definition's
+    /// patterns ([`LoginWatch::stands_in`]): what it is cannot be told
+    /// before the approval is known, and nothing answers it as it is.
+    Unsure,
 }
 
 /// Where the watch is.
@@ -480,7 +488,9 @@ pub(super) struct LoginWatch {
     /// The patterns are held to the limits of a definition nobody approved
     /// ([`compiled`]), as its approval could not be read yet.
     limited: bool,
-    /// A default stands in for one of them that is over those limits.
+    /// A default stands in for one of them that is over those limits: no
+    /// line is then taken for what the patterns say, and the approval is
+    /// looked up for any ([`Question::Unsure`]).
     stands_in: bool,
 }
 
@@ -522,12 +532,8 @@ impl WholeLine {
         if whole.0.is_match("") {
             return Some(whole);
         }
-        let anywhere = Some(pattern)
-            .map(|parsed| without_line_start(parsed).to_string())
-            .and_then(|pattern| {
-                compiled(&pattern, limited)?;
-                compiled(&format!(r"\A(?:.*\W)?(?:{pattern})\z"), limited)
-            });
+        let pattern = without_line_start(pattern);
+        let anywhere = compiled(&format!(r"\A(?:.*\W)?(?:{pattern})\z"), limited);
         Some(anywhere.map_or(whole, Self))
     }
 
@@ -730,6 +736,10 @@ impl LoginWatch {
         if line.trim().is_empty() || (self.limited && line.len() > MAX_QUESTION_LINE) {
             return;
         }
+        if self.stands_in {
+            self.pending = Some((Question::Unsure, now + SETTLE));
+            return;
+        }
         match self.stage {
             Stage::Login => {
                 if self.prompt.matches(&line) {
@@ -782,8 +792,17 @@ impl LoginWatch {
     /// anything but Enter ends the watch, so that what the user does is
     /// never answered for them; Enter too while a question waits to be
     /// answered (it answers that question itself), and once the password
-    /// (or the privilege command) went.
+    /// (or the privilege command) went. While it cannot be told whether a
+    /// question waits, Enter takes the line as answered: only what the
+    /// device shows after it counts.
     pub(super) fn typed(&mut self, bytes: &[u8]) {
+        if matches!(self.pending, Some((Question::Unsure, _)))
+            && bytes.iter().all(|byte| matches!(byte, b'\r' | b'\n'))
+        {
+            self.pending = None;
+            self.text.clear_line();
+            return;
+        }
         let strict = self.pending.is_some() || self.answered.password || self.stage != Stage::Login;
         if bytes
             .iter()
@@ -833,6 +852,8 @@ impl LoginWatch {
             return None;
         }
         let answer = match question {
+            // Known by now, one way or the other ([`Self::found`]).
+            Question::Unsure => None,
             // Asked again: the login failed. The user takes over.
             Question::Username if self.answered.username => None,
             Question::Username => {
@@ -913,7 +934,8 @@ const MAX_UNAPPROVED_SIZE: usize = 256 * 1024;
 /// `password`, `passphrase` or `passcode`; also those two of a platform's
 /// definition the user has not approved, which can do no more than hide
 /// (#456). Its patterns are limited for that ([`compiled`]), as are those of
-/// one whose approval could not be read yet (#211). Stars a device echoes
+/// one whose approval could not be read yet, until it can be
+/// ([`Self::settle`], #211). Stars a device echoes
 /// after the question do not end it.
 ///
 /// A device that leaves the echo to the client may end no line of its own
@@ -924,6 +946,9 @@ const MAX_UNAPPROVED_SIZE: usize = 256 * 1024;
 /// what came since the last Enter is looked at by itself as well (#456).
 pub(super) struct SecretQuestion {
     questions: Vec<WholeLine>,
+    /// The patterns held to the limits of a definition nobody approved, and
+    /// the approval they wait for, as it could not be read yet.
+    unsettled: Option<(PlatformApproval, Vec<String>)>,
     /// What the device wrote.
     text: PlainText,
     /// The same since the last Enter sent.
@@ -944,11 +969,17 @@ impl SecretQuestion {
             .iter()
             .filter_map(|pattern| WholeLine::hiding(pattern, false))
             .collect();
+        let mut unsettled = None;
         if let Some(answers) = answers {
             let patterns = &answers.patterns;
             let used = [Some(&patterns.password), patterns.privilege_prompt.as_ref()];
             let used: Vec<&String> = used.into_iter().flatten().collect();
             let limited = answers.maybe_unapproved();
+            unsettled = answers
+                .approval
+                .clone()
+                .filter(|_| limited)
+                .map(|approval| (approval, used.iter().map(|p| p.to_string()).collect()));
             questions.extend(
                 used.iter()
                     .filter_map(|pattern| WholeLine::hiding(pattern, limited)),
@@ -963,10 +994,29 @@ impl SecretQuestion {
         }
         Self {
             questions,
+            unsettled,
             text: PlainText::new(),
             since_enter: PlainText::new(),
             still_asked: false,
         }
+    }
+
+    /// The approval to look up ([`settled`]) for its patterns to count
+    /// whatever their size; `None` once that is known.
+    pub(super) fn unsettled(&self) -> Option<&PlatformApproval> {
+        self.unsettled.as_ref().map(|(approval, _)| approval)
+    }
+
+    /// It is known whether the definition is approved: if so, its patterns
+    /// count whatever their size, at the line shown now too.
+    pub(super) fn settle(&mut self, approved: bool) {
+        let unsettled = self.unsettled.take().filter(|_| approved);
+        self.questions.extend(
+            unsettled
+                .into_iter()
+                .flat_map(|(_, patterns)| patterns)
+                .filter_map(|pattern| WholeLine::hiding(&pattern, false)),
+        );
     }
 
     /// The device sent `bytes` (in UTF-8, as the terminal gets them).
@@ -1080,9 +1130,7 @@ pub(super) async fn answerable(watch: Option<&LoginWatch>) -> Answerable {
 /// cannot be read are looked at again until `last`, then why they cannot.
 async fn look_up_until(approval: PlatformApproval, last: Instant) -> Result<bool, String> {
     loop {
-        let approval = approval.clone();
-        let looked = tokio::task::spawn_blocking(move || approval.look_up()).await;
-        let error = match looked.map_err(std::io::Error::other).flatten() {
+        let error = match looked_up(&approval).await {
             Ok(given) => return Ok(given),
             Err(error) => error,
         };
@@ -1091,6 +1139,30 @@ async fn look_up_until(approval: PlatformApproval, last: Instant) -> Result<bool
         }
         tokio::time::sleep(UNREADABLE_PAUSE).await;
     }
+}
+
+/// Resolves once it can be told whether `approval` is given, however long it
+/// cannot be; never without one. For [`SecretQuestion::settle`]: what is
+/// typed at a question may come long after the login watch ended.
+pub(super) async fn settled(approval: Option<PlatformApproval>) -> bool {
+    let Some(approval) = approval else {
+        return std::future::pending().await;
+    };
+    let mut pause = UNREADABLE_PAUSE;
+    loop {
+        if let Ok(given) = looked_up(&approval).await {
+            return given;
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(UNREADABLE_LONG_PAUSE);
+    }
+}
+
+/// Whether `approval` is given now, off the session's own turn.
+async fn looked_up(approval: &PlatformApproval) -> std::io::Result<bool> {
+    let approval = approval.clone();
+    let looked = tokio::task::spawn_blocking(move || approval.look_up()).await;
+    looked.map_err(std::io::Error::other).flatten()
 }
 
 /// `text` and Enter (a bare CR: telnet sends it as CR LF).
@@ -1449,6 +1521,36 @@ mod tests {
         own.found(&Answerable::Yes, now + SETTLE);
         own.output(b"\r\nOperator: ", now + SETTLE);
         assert_eq!(settled(&mut own, now + SETTLE).as_deref(), Some("admin\r"));
+    }
+
+    /// Nor is a line taken for anything by a default that stands in: not a
+    /// prompt, and Enter at it leaves what comes after it to be judged.
+    #[test]
+    fn a_line_is_not_judged_by_a_pattern_that_stands_in() {
+        let now = Instant::now();
+        let watch = || {
+            LoginWatch::new(maybe_approved(LoginPatterns {
+                username: r"[\w.-]{1,40} operator>".into(),
+                prompt: "never".into(),
+                ..LoginPatterns::default()
+            }))
+        };
+        let mut prompt_like = watch();
+        prompt_like.output(b"r1 operator>", now);
+        assert!(prompt_like.deadline().is_some());
+        prompt_like.found(&Answerable::Yes, now + SETTLE);
+        let answer = settled(&mut prompt_like, now + SETTLE);
+        assert_eq!(answer.as_deref(), Some("admin\r"));
+
+        let mut entered = watch();
+        entered.output(b"r1 operator>", now);
+        entered.typed(b"\r");
+        assert!(entered.watching());
+        assert!(entered.deadline().is_none());
+        entered.output(b"\r\nr1 operator>", now);
+        assert!(entered.deadline().is_some());
+        entered.typed(b"x");
+        assert!(!entered.watching());
     }
 
     #[test]

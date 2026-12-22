@@ -1470,6 +1470,159 @@ async fn approvals_that_cannot_be_read_as_a_session_is_worked_out_only_delay_the
     }
 }
 
+/// The same when the definition's username question is too large for one
+/// nobody approved, so that nothing knows the device's line for a question
+/// meanwhile: it is answered once the approvals can be read, and the
+/// session says why it was not if that lasts.
+#[tokio::test]
+async fn a_large_question_is_answered_once_the_approvals_can_be_read() {
+    let ports = VirtualSerialPorts::new();
+    let device = ports.add("COM3", "USB Serial Port");
+    let definition = OWN_QUESTIONS.replace("Operator:", r"[\w.-]{1,40} operator:");
+    let host = "platform: mine\nanswer_login: true\n";
+    let lab = Lab::new(&[
+        ("_platforms.yaml", definition),
+        ("sw1.yaml", serial_host("COM3", host)),
+    ]);
+    let manager = serial_manager(&ports);
+    let (id, mut events, file) = console_by_definition(&lab, &manager).await;
+    close(&manager, id, &mut events).await;
+    device.wait_until_closed().await;
+    for lasts in [false, true] {
+        let held = Unreadable::kinds()[0](&file);
+        let session = lab
+            .profiles()
+            .with_approvals(Approvals::in_data_folder(file.parent().unwrap()))
+            .host_session(&HostId::new("sw1.yaml"), HostWay::Serial)
+            .unwrap();
+        let (id, mut events) = manager.open_host(session, SIZE, OpenOptions::default());
+        connected(&mut events).await;
+        // Enter at a line that is no question leaves the login to it.
+        device.send(b"\r\nPress RETURN to get started").unwrap();
+        shown_for(&mut events, unanswered()).await;
+        manager.write(id, b"\r".to_vec()).unwrap();
+        device.received_ending_with(b"\r").await;
+        device.send(b"\r\nr1 operator: ").unwrap();
+        if lasts {
+            let (shown, answers) = shown_until(&mut events, b" ---\x1b[0m\r\n").await;
+            let shown = String::from_utf8_lossy(&shown).into_owned();
+            assert!(shown.contains("not answered"), "{shown}");
+            assert!(answers.is_empty(), "{answers:?}");
+            nothing_sent(&manager, id, &device).await;
+            drop(held);
+        } else {
+            shown_for(&mut events, unanswered()).await;
+            drop(held);
+            answered(&device, USERNAME).await;
+            device.send(b"\r\nWord: ").unwrap();
+            answered(&device, PASSWORD).await;
+        }
+        close(&manager, id, &mut events).await;
+        device.wait_until_closed().await;
+    }
+}
+
+/// A telnet session with local echo hides what is typed at the definition's
+/// own questions. One whose pattern is too large for a definition nobody
+/// approved is left out only while the approvals cannot be read: once they
+/// can be, it hides too, long after the login.
+#[tokio::test]
+async fn a_large_question_hides_what_is_typed_once_the_approvals_can_be_read() {
+    let answers: [&[u8]; 3] = [b"\r\nSwitch> ", b"\r\nr1 token: ", b"\r\nSwitch# "];
+    let device = RawDevice::answering(b"\r\nSwitch> ", &answers).await;
+    let definition = OWN_QUESTIONS.replace("Key:", r"[\w.-]{1,16} token:");
+    let host = "platform: mine\nanswer_login: true\nlocal_echo: on\n";
+    let lab = Lab::new(&[
+        ("_platforms.yaml", definition),
+        ("r1.yaml", telnet_host(device.port(), host)),
+    ]);
+    let data = lab.temp.path().join("data");
+    let approvals = Approvals::in_data_folder(&data);
+    approvals
+        .approve_platform(lab.workspace.platform("mine").unwrap())
+        .unwrap();
+    let held = Unreadable::kinds()[0](&data.join("approvals.json"));
+    let id = HostId::new("r1.yaml");
+    let session = lab
+        .profiles()
+        .with_approvals(approvals)
+        .host_session(&id, HostWay::Telnet)
+        .unwrap();
+    let options = OpenOptions {
+        log: lab.logs().host_log(&lab.workspace, &id),
+        ..OpenOptions::default()
+    };
+    let manager = support::manager();
+    let (id, mut events) = manager.open_host(session, SIZE, options);
+    connected(&mut events).await;
+    // Typed at, the login is the user's: no question asks about the
+    // approval any more.
+    shown_until(&mut events, b"Switch> ").await;
+    manager.write(id, b"show\r".to_vec()).unwrap();
+    shown_until(&mut events, b"Switch> ").await;
+    drop(held);
+    // They are looked at again every second at least.
+    shown_for(&mut events, Duration::from_secs(2)).await;
+    manager.write(id, b"enable\r".to_vec()).unwrap();
+    shown_until(&mut events, b"token: ").await;
+    manager.write(id, b"0815\r".to_vec()).unwrap();
+    let (shown, _) = shown_until(&mut events, b"Switch# ").await;
+    let shown = String::from_utf8_lossy(&shown).into_owned();
+    assert!(!shown.contains("0815"), "on screen: {shown:?}");
+    assert!(contains(&device.received(), "0815"), "sent to the device");
+    close(&manager, id, &mut events).await;
+    let logged = lab.logged();
+    assert!(logged.contains("enable"), "{logged:?}");
+    assert!(!logged.contains("0815"), "in the log: {logged:?}");
+}
+
+/// Of a definition nobody approved, such a pattern stays left out for the
+/// whole connection, whether the approvals could be read as it started or
+/// only later: the usual questions, answered meanwhile, are no approval.
+#[tokio::test]
+async fn a_large_question_of_a_definition_never_approved_stays_left_out() {
+    for unreadable in [Duration::ZERO, Duration::from_millis(1600)] {
+        let answers: [&[u8]; 4] = [
+            b"\r\nPassword: ",
+            b"\r\nSwitch> ",
+            b"\r\nr1 token: ",
+            b"\r\nSwitch# ",
+        ];
+        let device = RawDevice::answering(b"\r\nUsername: ", &answers).await;
+        let definition = OWN_QUESTIONS.replace("Key:", r"[\w.-]{1,16} token:");
+        let host = "platform: mine\nanswer_login: true\nlocal_echo: on\n";
+        let lab = Lab::new(&[
+            ("_platforms.yaml", definition),
+            ("r1.yaml", telnet_host(device.port(), host)),
+        ]);
+        let data = lab.temp.path().join("data");
+        let approvals = Approvals::in_data_folder(&data);
+        // The file is there, with something else in it.
+        approvals.approve_anti_idle_text("show clock").unwrap();
+        let held =
+            (!unreadable.is_zero()).then(|| Unreadable::kinds()[0](&data.join("approvals.json")));
+        let session = lab
+            .profiles()
+            .with_approvals(approvals)
+            .host_session(&HostId::new("r1.yaml"), HostWay::Telnet)
+            .unwrap();
+        let manager = support::manager();
+        let (id, mut events) = manager.open_host(session, SIZE, OpenOptions::default());
+        connected(&mut events).await;
+        shown_for(&mut events, unreadable).await;
+        drop(held);
+        // Both usual questions are answered from the profile.
+        shown_until(&mut events, b"Switch> ").await;
+        manager.write(id, b"enable\r".to_vec()).unwrap();
+        shown_until(&mut events, b"token: ").await;
+        manager.write(id, b"0815\r".to_vec()).unwrap();
+        let (shown, _) = shown_until(&mut events, b"Switch# ").await;
+        let shown = String::from_utf8_lossy(&shown).into_owned();
+        assert!(shown.contains("0815"), "{unreadable:?}: {shown:?}");
+        close(&manager, id, &mut events).await;
+    }
+}
+
 /// A definition nobody approved, with the approvals unreadable as the
 /// session is worked out: once they can be read, it is known not to be
 /// approved, and the usual questions are answered as for any other, but no

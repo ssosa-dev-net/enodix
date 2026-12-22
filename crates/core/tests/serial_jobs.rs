@@ -12,6 +12,7 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
+use enodix_core::approvals::KeptApprovals;
 use enodix_core::configs::{ConfigStore, SaveOutcome};
 use enodix_core::credentials::{CredentialProfile, ProfileAuth};
 use enodix_core::job::{
@@ -19,7 +20,8 @@ use enodix_core::job::{
     JobStep, LineKind, SkipReason,
 };
 use enodix_core::session::{
-    OutputOptions, SerialParameters, SerialTarget, SessionManager, SessionState, SessionTarget,
+    AgentApprovals, OutputOptions, RemoteForwardApprovals, SerialParameters, SerialTarget,
+    SessionManager, SessionState, SessionTarget,
 };
 use enodix_core::workspace::{HostId, Protocol};
 use support::console::{TestConsole, CLOCK, CONSOLE_CONFIG, ENABLE_SECRET, LOGGED_OUT};
@@ -185,6 +187,66 @@ async fn hosts_on_the_same_port_take_turns() {
         "each logged in after the other's logout"
     );
     assert_eq!(console.logouts(), 2);
+}
+
+/// The approval of the workspace's definition taken back while one host has
+/// the port: the one that waits for it is refused at its turn (#211). Taken
+/// back while a host logs in, no command of the definition's goes to the
+/// console, not even the one that logs out.
+#[tokio::test]
+async fn a_definition_taken_back_sends_nothing_more_to_a_console() {
+    let platforms = "ios:\n  ignored_lines: '^!'\n";
+    for at_the_login in [false, true] {
+        let ports = VirtualSerialPorts::new();
+        let console = TestConsole::start(ports.add("COM3", "USB Serial Port"));
+        let lab = lab(&[
+            ("_platforms.yaml", platforms.into()),
+            ("Site/a.yaml", console_host("COM3", "")),
+            ("Site/b.yaml", console_host("COM3", "")),
+        ]);
+        let plan = lab.plan(&folder("Site"), &snippet("Show clock"));
+        let options = approved(&plan);
+        let kept = KeptApprovals::new(
+            &options.approvals,
+            &AgentApprovals::in_memory(),
+            &RemoteForwardApprovals::in_memory(),
+        );
+        let job = job::start(&serial_manager(&ports), plan, options).unwrap();
+        let mut first: Option<HostId> = None;
+        let ran = follow(job, WITHIN, |_, event| {
+            let host = match event {
+                JobEvent::State {
+                    host,
+                    state: HostState::Running,
+                } if at_the_login => host,
+                JobEvent::Output { host, text } if text.contains("enable") => host,
+                _ => return,
+            };
+            if first.is_none() {
+                first = Some(host.clone());
+                assert_eq!(kept.take_back_all().taken, 1);
+            }
+        })
+        .await;
+        let first = first.expect("one host had the port");
+        let waited = match first.as_str() {
+            "Site/a.yaml" => "Site/b.yaml",
+            _ => "Site/a.yaml",
+        };
+        let told = ran.failure(waited);
+        assert!(told.contains("nothing was sent to it"), "{told}");
+        assert_eq!(console.logins().len(), 1);
+        if at_the_login {
+            let told = ran.failure(first.as_str());
+            assert!(told.contains("no command was sent to it"), "{told}");
+            let output = &ran.result(first.as_str()).output;
+            assert!(output.contains("may still be logged in"), "{output}");
+            assert_eq!((console.enables().len(), console.logouts()), (0, 0));
+        } else {
+            assert_eq!(ran.state(first.as_str()), &HostState::Done);
+            assert_eq!(console.logouts(), 1);
+        }
+    }
 }
 
 /// Two jobs started at once on the same console: the second waits for the
