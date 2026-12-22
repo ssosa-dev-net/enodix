@@ -1965,7 +1965,7 @@ impl Profiles<'_> {
             password,
             patterns,
         )
-        .approved_by(approval);
+        .under(approval);
         if host.settings.enter_enable.value {
             answers = answers.entering_enable(profile.enable_secret.clone());
         }
@@ -1975,7 +1975,9 @@ impl Profiles<'_> {
 
     /// The patterns `host`'s login questions and prompt are known by: its
     /// platform's, if built in or approved (with that approval, to be
-    /// looked up again at each connection, #211); else the defaults.
+    /// looked up again at each connection, #211); else the defaults. A
+    /// definition whose approval cannot be read now is given with it too:
+    /// it is looked up again before anything is answered by it.
     fn login_patterns(
         &self,
         host: &ResolvedHost,
@@ -1990,16 +1992,15 @@ impl Profiles<'_> {
         let approval = if listed.source == crate::platform::PlatformSource::BuiltIn {
             None
         } else {
-            let approval = self.approvals.as_ref().map(|approvals| {
-                crate::approvals::PlatformApproval::new(listed.into(), approvals.clone())
-            });
-            if !approval
-                .as_ref()
-                .is_some_and(crate::approvals::PlatformApproval::still_given)
-            {
+            let Some(approvals) = &self.approvals else {
+                return (patterns, None);
+            };
+            let approval =
+                crate::approvals::PlatformApproval::new(listed.into(), approvals.clone());
+            if matches!(approval.look_up(), Ok(false)) {
                 return (patterns, None);
             }
-            approval
+            Some(approval)
         };
         let definition = &listed.definition;
         patterns.prompt = definition.prompt.clone();

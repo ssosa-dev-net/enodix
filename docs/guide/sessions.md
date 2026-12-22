@@ -1346,7 +1346,8 @@ deleted at once, an open Files tab stops running the checksum command of a
 definition you took back, and an open telnet or serial session gives no
 further login answer by it. If the approvals cannot be read when its device
 asks (another program holds the file), the session waits about 3 seconds for
-them, then leaves the login to you and says why. An answer you gave for this tab or session only
+them, then leaves the login to you and says why; so does one you open or
+reconnect at such a moment. An answer you gave for this tab or session only
 is not in the list; it goes with the tab.
 
 ## Raw TCP and line options

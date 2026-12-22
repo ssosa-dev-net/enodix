@@ -1432,6 +1432,83 @@ async fn approvals_that_cannot_be_read_for_a_moment_only_delay_the_answer() {
     }
 }
 
+/// The same when the session is worked out while they cannot be read, as a
+/// new tab is and a reconnect to a host of the open workspace.
+#[tokio::test]
+async fn approvals_that_cannot_be_read_as_a_session_is_worked_out_only_delay_the_answer() {
+    for unreadable in Unreadable::kinds() {
+        let (ports, device, lab) = lab_by_definition();
+        let manager = serial_manager(&ports);
+        let (id, mut events, file) = console_by_definition(&lab, &manager).await;
+        close(&manager, id, &mut events).await;
+        device.wait_until_closed().await;
+        for new_tab in [false, true] {
+            let held = unreadable(&file);
+            let session = lab
+                .profiles()
+                .with_approvals(Approvals::in_data_folder(file.parent().unwrap()))
+                .host_session(&HostId::new("sw1.yaml"), HostWay::Serial)
+                .unwrap();
+            let options = OpenOptions::default();
+            let (id, mut events) = if new_tab {
+                manager.open_host(session, SIZE, options)
+            } else {
+                let events = manager.reconnect_host(id, session, SIZE, options);
+                (id, events.unwrap())
+            };
+            connected(&mut events).await;
+            device.send(b"\r\nOperator: ").unwrap();
+            let shown = shown_for(&mut events, unanswered()).await;
+            assert_eq!(String::from_utf8_lossy(&shown), "\r\nOperator: ");
+            drop(held);
+            answered(&device, USERNAME).await;
+            device.send(b"\r\nWord: ").unwrap();
+            answered(&device, PASSWORD).await;
+            close(&manager, id, &mut events).await;
+            device.wait_until_closed().await;
+        }
+    }
+}
+
+/// A definition nobody approved, with the approvals unreadable as the
+/// session is worked out: once they can be read, it is known not to be
+/// approved, and the usual questions are answered as for any other, but no
+/// command of the definition's is sent.
+#[tokio::test]
+async fn a_definition_found_not_approved_late_leaves_the_usual_questions_answered() {
+    let ports = VirtualSerialPorts::new();
+    let device = ports.add("COM3", "USB Serial Port");
+    let definition = "mine:\n  prompt: 'Switch[>#]'\n  privilege_command: enable\n  \
+                      privilege_prompt: 'Password:'\n";
+    let host = "platform: mine\nanswer_login: true\nenter_enable: true\n";
+    let lab = Lab::new(&[
+        ("_platforms.yaml", definition.into()),
+        ("sw1.yaml", serial_host("COM3", host)),
+    ]);
+    lab.enabling_profile(ENABLE_SECRET);
+    let approvals = Approvals::in_data_folder(&lab.temp.path().join("data"));
+    approvals.approve_anti_idle_text("show clock").unwrap();
+    let held = Unreadable::kinds()[0](&lab.temp.path().join("data").join("approvals.json"));
+    let session = lab
+        .profiles()
+        .with_approvals(approvals)
+        .host_session(&HostId::new("sw1.yaml"), HostWay::Serial)
+        .unwrap();
+    let manager = serial_manager(&ports);
+    let (id, mut events) = manager.open_host(session, SIZE, OpenOptions::default());
+    connected(&mut events).await;
+    device.send(b"\r\nUsername: ").unwrap();
+    shown_for(&mut events, unanswered()).await;
+    drop(held);
+    answered(&device, USERNAME).await;
+    device.send(b"\r\nPassword: ").unwrap();
+    answered(&device, PASSWORD).await;
+    device.send(b"\r\nSwitch>").unwrap();
+    shown_until(&mut events, b"Switch>").await;
+    shown_for(&mut events, unanswered()).await;
+    nothing_sent(&manager, id, &device).await;
+}
+
 /// They cannot be read for longer: nothing is answered, then or later, and
 /// the terminal and the log say why.
 #[tokio::test]

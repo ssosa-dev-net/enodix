@@ -1552,10 +1552,10 @@ The tab says after each save whether it approved.
   then fails, and the app says it could not get the lock.
 - **A file that cannot be read is never overwritten.** The list names it and
   says why. Nothing in it counts as approved until it can be read. When the
-  device of an open telnet or serial session asks for its login meanwhile
-  and the answer needs an approved platform definition, the session tries
-  again for about 3 seconds; then it answers nothing more and says why in
-  the terminal.
+  device of a telnet or serial session, open before or not, asks for its
+  login meanwhile and the host's platform definition needs an approval, the
+  session tries again for about 3 seconds; then it answers nothing more and
+  says why in the terminal.
 - **What a newer version of the app wrote stays.** The list names what it
   does not know, and taking all back leaves that alone.
 
