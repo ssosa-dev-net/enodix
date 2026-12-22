@@ -102,13 +102,9 @@ pub(crate) struct TabAnswer {
 /// device, Enter included, as if the user typed it. So it is never sent
 /// until the user agreed to this very text on this computer: always
 /// (`approvals.json`, by [digest](Self::digest), so a changed text asks
-/// again) or for the tab. A text that runs a guarded command
-/// ([`Self::guarded`]) is never sent and never asked about, nor is one
-/// with a key that brings back earlier text ([`Self::brings_back_text`]),
-/// as what it runs cannot be read from it, nor one with a character the
-/// session's encoding lacks: it would go out as `?`, the help key, which
-/// the guard did not see (#446). A text with a
-/// line break or another control character (NUL included), or with a character
+/// again) or for the tab. Some are never sent and never asked about
+/// ([`Self::refusal`]), one that runs a guarded command among them. A text
+/// with a line break or another control character (NUL included), or with a character
 /// that shows as nothing ([`Self::why_asked_every_time`]), is never
 /// remembered: it is asked about in each tab that would send it. Until
 /// the text is approved, or when it is refused, the session sends what it
@@ -212,6 +208,35 @@ impl AntiIdleText {
                 .any(|(at, escape)| escape_brings_back(&typed[at + escape.len()..]))
     }
 
+    /// Why the text is never sent nor asked about on a session that writes
+    /// in `encoding`, if it is not: it runs a guarded command
+    /// ([`Self::guarded`]); it holds a key that brings back earlier text
+    /// ([`Self::brings_back_text`]), so what it runs cannot be read from
+    /// it; or a character the encoding lacks, which would go out as `?`,
+    /// the help key, unseen by the guard (#446). Every refusal is here, for
+    /// what the session types while idle and for a break sequence (#136)
+    /// alike. Worded to follow "not sent:".
+    pub fn refusal(&self, encoding: Encoding) -> Option<String> {
+        if let Some(command) = self.guarded() {
+            return Some(format!(
+                "it runs {command}, a command that is guarded on this host"
+            ));
+        }
+        if self.brings_back_text() {
+            return Some(
+                "it holds a key that brings back earlier text, so what it runs cannot be known"
+                    .into(),
+            );
+        }
+        let missing = encoding.unencodable(&self.text);
+        (!missing.is_empty()).then(|| {
+            format!(
+                "the host's encoding cannot hold {}",
+                crate::paste::shown_characters(&missing)
+            )
+        })
+    }
+
     /// The SHA-256 of the text's UTF-8 bytes, lower-case hexadecimal: what
     /// an approval covers.
     pub fn digest(&self) -> String {
@@ -280,10 +305,10 @@ pub struct AntiIdleQuestion {
 }
 
 /// Whether the session may type `plan`'s text (#340): approved on this
-/// computer, or answered for this tab, else asked through `asker`. A
-/// guarded text, one that brings back earlier text and one that `encoding`
-/// (what the session writes in) cannot hold are refused without asking;
-/// nobody answering is a no.
+/// computer, or answered for this tab, else asked through `asker`. One that
+/// is never sent in `encoding`, what the session writes in
+/// ([`AntiIdleText::refusal`]), is refused without asking; nobody answering
+/// is a no.
 pub(super) async fn settle(
     plan: &AntiIdle,
     host: &str,
@@ -294,10 +319,7 @@ pub(super) async fn settle(
     let Some(text) = &plan.send else {
         return true;
     };
-    if text.guarded.is_some()
-        || text.brings_back_text()
-        || !encoding.unencodable(&text.text).is_empty()
-    {
+    if text.refusal(encoding).is_some() {
         return false;
     }
     let digest = text.digest();

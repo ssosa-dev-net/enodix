@@ -27,6 +27,7 @@
 //! Changes made outside the app are picked up by watching the folder
 //! ([`WorkspaceWatcher`]) and calling [`Workspace::refresh`].
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -680,13 +681,19 @@ impl ResolvedHost {
     }
 
     /// What Send break types in an SSH or raw TCP session to the host
-    /// (#136), checked against its command guard; `None` if nothing sets
-    /// one.
+    /// (#136), checked against its command guard, by itself and with the
+    /// anti-idle text its sessions may type; `None` if nothing sets one.
     pub fn break_sequence(&self) -> Option<BreakSequence> {
-        self.settings
-            .break_sequence
-            .as_ref()
-            .map(|text| BreakSequence::from(self.typed_text(&text.value)))
+        let text = self.settings.break_sequence.as_ref()?;
+        let sequence = BreakSequence::from(self.typed_text(&text.value));
+        let encoding = self.settings.encoding.value;
+        Some(match self.anti_idle().and_then(|idle| idle.send) {
+            // One that is never sent joins nothing.
+            Some(idle) if idle.refusal(encoding).is_none() => {
+                sequence.beside(&idle, &self.typed_text_guard())
+            }
+            _ => sequence,
+        })
     }
 
     /// A text the workspace has typed into the host: whether the host is
@@ -697,10 +704,16 @@ impl ResolvedHost {
             .environment
             .as_ref()
             .is_some_and(|environment| environment.value == Environment::Production);
-        let text = AntiIdleText::new(text).on_production(production);
+        AntiIdleText::new(text)
+            .on_production(production)
+            .guarded_by(&self.typed_text_guard())
+    }
+
+    /// The command guard such a text is checked against.
+    fn typed_text_guard(&self) -> Cow<'_, CommandGuard> {
         match &self.anti_idle_guard {
-            Some(guard) => text.guarded_by(guard),
-            None => text.guarded_by(&CommandGuard::everywhere()),
+            Some(guard) => Cow::Borrowed(guard),
+            None => Cow::Owned(CommandGuard::everywhere()),
         }
     }
 

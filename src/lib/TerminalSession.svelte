@@ -1055,7 +1055,8 @@
     }
     const requested = currentSize();
     reconnecting.reconnect(requested, automatic, confirmed).then(
-      (note) => {
+      ({ note, record }) => {
+        if (record) reconnecting.record = record;
         if (note) noteReconnect(note);
         // The terminal may have changed size while the shell was
         // reconnecting (the closed notice goes away at once): a resize

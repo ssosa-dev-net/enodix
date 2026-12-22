@@ -3815,6 +3815,35 @@ describe("a mapped Break (#101)", () => {
     expect(lines()).toContain("--- the break sequence was not sent: no ---");
   });
 
+  test("a reconnect takes the sequence the host sets by then", async () => {
+    shell.answer("session_break", () => question);
+    const records = [{ breakSequence: "~B x" }, {}];
+    shell.answer("session_reconnect", () => ({
+      consumer: 2,
+      note: null,
+      record: { ...opened(ID).record, ...records.shift() },
+    }));
+    const tab = await openTab();
+    await tab.connect();
+    const offered = () =>
+      tab.terminal.actions().find((action) => action.id === "send-break");
+    const again = async () => {
+      tab.events.closed("the connection was lost");
+      await settle();
+      tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+      await settle();
+      const calls = shell.called("session_reconnect");
+      const args = calls.at(-1)!.args as unknown as SessionChannels;
+      sessionEvents(args).connected();
+      await settle();
+    };
+    expect(offered()).toBeUndefined();
+    await again();
+    expect(offered()?.title).toContain("~B x");
+    await again();
+    expect(offered()).toBeUndefined();
+  });
+
   test("with no connected session the key is not taken", async () => {
     const tab = await openTab();
     expect(tab.terminal.sendBreakKey()).toBe(false);

@@ -13,8 +13,9 @@ use enodix_core::credentials::{MemoryStore, Profiles};
 use enodix_core::logging::LogFolder;
 use enodix_core::session::{
     BreakPlan, BreakQuestion, ModemProtocol, OpenOptions, ReceiveLimits, SessionError,
-    SessionEvent, SessionEvents, SessionId, SessionManager, SessionRecord, SessionState,
-    SessionTarget, TerminalSize, TransferAction, TransferRequest, TransferTimeouts, Transport,
+    SessionEvent, SessionEvents, SessionId, SessionManager, SessionRecord, SessionRecords,
+    SessionState, SessionTarget, TerminalSize, TransferAction, TransferRequest, TransferTimeouts,
+    Transport,
 };
 use enodix_core::workspace::{Effective, HostId, Origin, Settings, Workspace};
 use support::modem::Ended;
@@ -217,6 +218,76 @@ async fn one_that_runs_a_guarded_command_is_never_sent_nor_asked_about() {
     }
 }
 
+/// The rules of an anti-idle text are all of them (#462): one that makes a
+/// guarded command only when it is typed again, and one with a key that
+/// brings back earlier text.
+#[tokio::test]
+async fn one_that_completes_a_guarded_command_later_is_never_sent_nor_asked_about() {
+    let server = TestSshServer::start().await;
+    let approvals = Approvals::in_memory();
+    for (written, why) in [
+        ("load\\rre", "rel[oad]"),
+        ("\\x10load\\r", "earlier text"),
+        ("\\e[A", "earlier text"),
+    ] {
+        let settings = format!("break_sequence: \"{written}\"\n");
+        let mut console = Console::open(&server, &settings, &approvals).await;
+        let refused = sent(console.manager.plan_break(console.id).map(|_| ()));
+        assert!(refused.contains(why), "{written}: {refused}");
+        sent(console.manager.send_break(console.id));
+        assert_eq!(console.typed().await, "", "{written}");
+    }
+}
+
+/// The host's anti-idle text is typed into the same line, before the
+/// sequence or after it: together they must not make a guarded command.
+#[tokio::test]
+async fn one_that_makes_a_guarded_command_with_the_anti_idle_text_is_never_sent() {
+    let device = RawDevice::sending(vec![(Duration::ZERO, b"> ".to_vec())]).await;
+    let manager = support::manager().with_approvals(Approvals::in_memory());
+    for (settings, refused) in [
+        (
+            "anti_idle: 60\nanti_idle_send: \"load\\r\"\nbreak_sequence: re\n",
+            true,
+        ),
+        (
+            "anti_idle: 60\nanti_idle_send: re\nbreak_sequence: \"load\\r\"\n",
+            true,
+        ),
+        // An anti-idle text that is not typed joins nothing: none is sent
+        // without an interval, and never one refused itself.
+        ("anti_idle_send: \"load\\r\"\nbreak_sequence: re\n", false),
+        (
+            "anti_idle: 60\nanti_idle_send: \"reload\\r\"\nbreak_sequence: '~B'\n",
+            false,
+        ),
+        (
+            "anti_idle: 60\nanti_idle_send: ' '\nbreak_sequence: '~B'\n",
+            false,
+        ),
+    ] {
+        let (_temp, workspace) = workspace_of(&format!("address: 127.0.0.1\n{settings}"), "");
+        let raw = SessionTarget::Raw(device.telnet_target());
+        let (id, mut events) = manager.open_with(raw, SIZE, options_of(&workspace));
+        assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+        assert_eq!(next_state(&mut events).await, SessionState::Connected);
+        let plan = manager.plan_break(id);
+        if refused {
+            let why = sent(plan.map(|_| ()));
+            assert!(
+                why.contains("anti-idle") && why.contains("rel[oad]"),
+                "{why}"
+            );
+            sent(manager.send_break(id));
+        } else {
+            assert!(
+                matches!(plan, Ok(BreakPlan::Ask(_))),
+                "{settings}: {plan:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn one_the_host_s_encoding_cannot_hold_is_never_sent() {
     let server = TestSshServer::start().await;
@@ -373,6 +444,16 @@ fn the_setting_inherits_is_written_and_is_checked() {
     assert_eq!(record(Transport::Telnet).break_sequence, None);
     assert_eq!(record(Transport::Serial).break_sequence, None);
 
+    // Kept with the session, and what a reconnect connects it with (the
+    // telnet one sends its own break whatever the host sets).
+    let records = SessionRecords::new();
+    for (session, transport) in [
+        (SessionId(1), Transport::Ssh),
+        (SessionId(2), Transport::Telnet),
+    ] {
+        records.record(session, record(transport));
+    }
+
     let mut settings = Settings {
         break_sequence: Some("\r~B".into()),
         ..Settings::default()
@@ -382,6 +463,13 @@ fn the_setting_inherits_is_written_and_is_checked() {
         fs::read_to_string(root.join("DC/_folder.yaml")).unwrap(),
         "break_sequence: \"\\r~B\"\n"
     );
+    let again = |session, transport| {
+        let record = records.reconnected(session, transport, &workspace).unwrap();
+        assert_eq!(records.get(session), Some(record.clone()));
+        record.break_sequence
+    };
+    assert_eq!(again(SessionId(1), Transport::Ssh), Some("\\r~B".into()));
+    assert_eq!(again(SessionId(2), Transport::Telnet), None);
     settings.break_sequence = Some("x".repeat(33));
     assert!(workspace.write_folder_settings("DC", &settings).is_err());
     fs::write(

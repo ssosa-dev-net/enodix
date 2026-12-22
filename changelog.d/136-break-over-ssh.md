@@ -5,4 +5,5 @@ New
   server takes for a break, such as `~b`, and the menu and a key mapped to
   Break type it. As the workspace may be written by others, the app shows
   the text and asks before it first types it, and never sends one that runs
-  a guarded command [136].
+  a guarded command, by itself, typed again or together with the host's
+  anti-idle text. A reconnect takes the sequence the host sets then [136].

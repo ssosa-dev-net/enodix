@@ -498,8 +498,9 @@ export interface Session {
    * host connects as the host's settings and credential profile are now
    * (#130); a quick connection as it was made. Its events go to the same
    * handlers, starting with `connecting`. Resolves to a note for the
-   * terminal when it logs in otherwise than before (null: none); rejects
-   * with a `ReconnectFailure` when the host is gone or can no longer be
+   * terminal when it logs in otherwise than before (null: none), and what
+   * the app keeps of the session from then on, as its host is now (null:
+   * unchanged); rejects with a `ReconnectFailure` when the host is gone or can no longer be
    * reached that way, or the session is still open.
    */
   /** `automatic`: the automatic reconnect, which follows no change of
@@ -509,7 +510,7 @@ export interface Session {
     size: TerminalSize,
     automatic?: boolean,
     confirmed?: AddressChange[],
-  ): Promise<string | null>;
+  ): Promise<{ note: string | null; record: SessionRecord | null }>;
   /** Forgets the session (closing it if open), when its terminal goes. */
   discard(): void;
   /**
@@ -525,8 +526,9 @@ export interface Session {
    * answered (#220): a session is not given up before it is sent.
    */
   drained(): Promise<void>;
-  /** What the app keeps of the session, as any window shows it. */
-  readonly record: SessionRecord;
+  /** What the app keeps of the session, as any window shows it. A
+   * reconnect may bring another. */
+  record: SessionRecord;
   /**
    * For a session taken over from another window: what it had reported
    * to the windows before (#86). Null for a session opened here.
@@ -1111,6 +1113,7 @@ export async function openSession(
       const reconnected = await invoke<{
         consumer: number;
         note: string | null;
+        record: SessionRecord | null;
       }>("session_reconnect", {
         id,
         size,
@@ -1124,7 +1127,10 @@ export async function openSession(
         lost > 0
           ? `${lost} pasted ${lost === 1 ? "line was" : "lines were"} not sent: the connection they were for ended.`
           : null;
-      return [lostNote, reconnected.note].filter(Boolean).join(" ") || null;
+      return {
+        note: [lostNote, reconnected.note].filter(Boolean).join(" ") || null,
+        record: reconnected.record,
+      };
     },
     discard: () => {
       void stopSession(id, "session_discard");

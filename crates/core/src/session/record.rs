@@ -14,10 +14,11 @@ use crate::guard::CommandGuard;
 use crate::keys::KeyMap;
 use crate::layout::InputOrigin;
 use crate::paste::PasteSafety;
-use crate::workspace::{HostId, HostMove, Role, Workspace};
+use crate::workspace::{HostId, HostMove, ResolvedHost, Role, Workspace};
 
 /// A session's name, host and header facts, and its paste safety, as they
-/// were when it opened.
+/// were when it opened (its keys and break sequence: when it last connected,
+/// [`SessionRecords::reconnected`]).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRecord {
@@ -151,9 +152,7 @@ impl SessionRecord {
             insecure: None,
             local_echo: matches!(transport, Transport::Telnet | Transport::Raw)
                 && resolved.settings.local_echo.value == crate::workspace::LocalEcho::On,
-            break_sequence: matches!(transport, Transport::Ssh | Transport::Raw)
-                .then(|| resolved.break_sequence().map(|text| text.shown()))
-                .flatten(),
+            break_sequence: shown_break_sequence(&resolved, transport),
         })
     }
 
@@ -193,6 +192,15 @@ impl SessionRecord {
             None => self.guard.clone(),
         }
     }
+}
+
+/// What Send break types in a session over `transport` to `host`
+/// ([`SessionRecord::break_sequence`]).
+fn shown_break_sequence(host: &ResolvedHost, transport: Transport) -> Option<String> {
+    matches!(transport, Transport::Ssh | Transport::Raw)
+        .then(|| host.break_sequence())
+        .flatten()
+        .map(|sequence| sequence.shown())
 }
 
 /// Every session's record, by session id, until it is forgotten.
@@ -262,14 +270,19 @@ impl SessionRecords {
     }
 
     /// `session` connects again (a reconnect by hand, Enter on a closed
-    /// tab, or the automatic tries): its keys are what its host sets in
-    /// `workspace` now (#100), as its target is worked out again. A host no
+    /// tab, or the automatic tries), over the `transport` it had: its keys
+    /// (#100) and its break sequence (#136) are what its host sets in
+    /// `workspace` now, as its target is worked out again. A host no
     /// longer there, or a session of another workspace, keeps its own.
-    pub fn reconnected(&self, session: SessionId, workspace: &Workspace) {
+    /// Returns the record as it is then, for the session's window.
+    pub fn reconnected(
+        &self,
+        session: SessionId,
+        transport: Transport,
+        workspace: &Workspace,
+    ) -> Option<SessionRecord> {
         let mut records = self.lock();
-        let Some(record) = records.get_mut(&session) else {
-            return;
-        };
+        let record = records.get_mut(&session)?;
         if let Some(resolved) = record
             .host_in(workspace)
             .and_then(|host| workspace.resolve_host(host))
@@ -280,7 +293,9 @@ impl SessionRecords {
             } else {
                 keys.without_terminal()
             };
+            record.break_sequence = shown_break_sequence(&resolved, transport);
         }
+        Some(record.clone())
     }
 
     /// What `targets` get of `data`, input from the terminal of `origin`

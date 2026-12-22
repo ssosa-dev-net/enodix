@@ -1280,40 +1280,10 @@ The console server's own escape character (`Ctrl+]`, `~` after an Enter)
 may also stand in the file: turn it off for the port if transfers stop at
 the same place. While a transfer runs, the app still checks that a quiet
 telnet connection is alive, which puts nothing in the file, but types no
-anti-idle text, answers no login question, and holds a break as it holds
-what you type. If the connection drops, the transfer ends and the bar says
+anti-idle text, answers no login question, and holds a [break](#break) as it
+holds what you type. If the connection drops, the transfer ends and the bar says
 so. If you close the session, the device is told to stop first, as its
 console line stays up behind the console server.
-
-### Break
-
-**Send break** in the session's menu interrupts a device's boot, to reach
-ROMMON or a boot loader. What it sends depends on the session:
-
-- **Serial**: a break on the line, held for a moment.
-- **Telnet**: the BREAK command, which a console server turns into a break on
-  the device's line.
-- **SSH and raw TCP** sessions have no break of their own here (the SSH
-  library the app uses cannot send SSH's break request). Set the host's
-  **Break sequence** (`break_sequence`) to what your console server takes for
-  one, and **Send break** types it. Its manual says which: an Opengear takes
-  `~b` typed right after Enter, an Avocent ACS `~break`, unless someone
-  changed it there. A raw TCP port often has none. Without a break sequence
-  the entry is not in the menu.
-
-The sequence comes from the workspace, which others may write, and it is
-typed into the device exactly as if you typed it. So the first **Send break**
-shows it, control characters written out, and asks: **Always send** approves
-that text on this computer, **Send in this tab** holds for the tab and its
-reconnects, **Do not send** sends nothing. A changed text asks again. One
-with a line break or another control character is asked about in each tab.
-One that runs a [guarded command](#commands-that-take-a-device-down), or that
-the host's `encoding` cannot hold, is never sent; the terminal says why.
-
-It counts as typing: it stops a paste being sent, a snippet's steps or a
-script's hold on the session (and is then not sent itself: press it again),
-waits for the end of a file transfer, and stands in the session log where the
-device echoes it. It goes to this session only, also in the multi-send group.
 
 ### ZMODEM
 
@@ -1462,6 +1432,44 @@ set on a folder like the others:
   offers to echo gets the same treatment.
 
 Both apply to the next connection.
+
+## Break
+
+**Send break** in the session's menu interrupts a device's boot, to reach
+ROMMON or a boot loader. What it sends depends on the session:
+
+- **Serial**: a break on the line, held for a moment.
+- **Telnet**: the BREAK command, which a console server turns into a break on
+  the device's line.
+- **SSH and raw TCP** sessions have no break of their own here (the SSH
+  library the app uses cannot send SSH's break request). Set the host's
+  **Break sequence** (`break_sequence`) to what your console server takes for
+  one, and **Send break** types it. Its manual says which: an Opengear takes
+  `~b` typed right after Enter, an Avocent ACS `~break`, unless someone
+  changed it there. A raw TCP port often has none. Without a break sequence
+  the entry is not in the menu.
+
+The sequence comes from the workspace, which others may write, and it is
+typed into the device exactly as if you typed it. So the first **Send break**
+shows it, control characters written out, and asks: **Always send** approves
+that text on this computer, **Send in this tab** holds for the tab and its
+reconnects, **Do not send** sends nothing. A changed text asks again. One
+with a line break or another control character is asked about in each tab.
+A sequence is never sent, and the terminal says why, when an anti-idle text
+would not be (see
+[Commands that take a device down](#commands-that-take-a-device-down)): when
+it runs a guarded command, also only once it is typed again; when it holds a
+key that brings back earlier text; or when the host's `encoding` cannot hold
+it. Nor is it sent when it makes a guarded command together with the host's
+anti-idle text (`re`, with an anti-idle text of `load` and Enter).
+
+The session takes the host's sequence when it connects: after a change,
+reconnect the tab.
+
+It counts as typing: it stops a paste being sent, a snippet's steps or a
+script's hold on the session (and is then not sent itself: press it again),
+waits for the end of a file transfer, and stands in the session log where the
+device echoes it. It goes to this session only, also in the multi-send group.
 
 ## Telnet over TLS
 

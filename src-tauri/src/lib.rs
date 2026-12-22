@@ -4658,6 +4658,9 @@ struct Reconnected {
     /// When it logs in otherwise than the session did, or reconnects as
     /// made: what the terminal tells the user (#130).
     note: Option<String>,
+    /// What the app keeps of the session now, if it was worked out again:
+    /// its host's break sequence may be another (#136).
+    record: Option<SessionRecord>,
 }
 
 /// Why a reconnect did not start, as the interface shows it: the reason,
@@ -4728,6 +4731,7 @@ async fn session_reconnect(
     // Read before the login is: a lock meanwhile refuses to keep it (#96).
     let logins_as_of = manager.logins_generation();
     // A quick connection has no origin: it reconnects as made.
+    let mut record = None;
     let worked_out = match manager.origin(session).map_err(failed)? {
         None => None,
         Some(origin) => {
@@ -4758,9 +4762,11 @@ async fn session_reconnect(
                 }
                 Ok(Reconnection::AsMade { note }) => Some((None, note)),
                 Ok(Reconnection::Again(host)) => {
-                    // Its Backspace and Delete keys are the host's now (#100).
+                    // Its Backspace and Delete keys (#100) and its break
+                    // sequence (#136) are the host's now.
                     if let Some(workspace) = guard.as_ref() {
-                        records.reconnected(session, workspace);
+                        let transport = host.target.transport();
+                        record = records.reconnected(session, transport, workspace);
                     }
                     let options = open
                         .as_ref()
@@ -4809,6 +4815,7 @@ async fn session_reconnect(
     Ok(Reconnected {
         consumer: consumer.get(),
         note,
+        record,
     })
 }
 

@@ -11,23 +11,30 @@
 //! user sees it, control characters written out, before it is first typed,
 //! and approves it for the tab or for good on this computer; one with a
 //! line break or another control character is asked about in every tab; one
-//! that runs a guarded command, or that the session's encoding cannot hold,
-//! is never sent.
+//! that an anti-idle text may not be ([`AntiIdleText::refusal`]), or that
+//! may not be typed beside the host's own ([`BreakSequence::beside`]), is
+//! never sent.
 
 use serde::Serialize;
 
 use super::{AntiIdleText, SessionError};
 use crate::approvals::Approvals;
+use crate::guard::CommandGuard;
 use crate::workspace::Encoding;
 
 /// A host's break sequence (`break_sequence`), with what the user is told
 /// before it is first typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BreakSequence(AntiIdleText);
+pub struct BreakSequence {
+    text: AntiIdleText,
+    /// The sequence and the host's anti-idle text, one after the other
+    /// ([`Self::beside`]).
+    joined: Option<AntiIdleText>,
+}
 
 impl From<AntiIdleText> for BreakSequence {
     fn from(text: AntiIdleText) -> Self {
-        Self(text)
+        Self { text, joined: None }
     }
 }
 
@@ -75,6 +82,17 @@ struct TabYes {
 }
 
 impl BreakSequence {
+    /// The same sequence, for a session that types `anti_idle` while idle:
+    /// `re` and an anti-idle text of `load` and Enter run `reload` between
+    /// them, whichever comes first (checked against `guard` as it repeats,
+    /// [`AntiIdleText::guarded_by`]). The sequence is then never sent; the
+    /// anti-idle text still is.
+    pub(crate) fn beside(mut self, anti_idle: &AntiIdleText, guard: &CommandGuard) -> Self {
+        let joined = format!("{}{}", self.text.text(), anti_idle.text());
+        self.joined = Some(AntiIdleText::new(joined).guarded_by(guard));
+        self
+    }
+
     /// What sending it does, given the yeses of the tab and of this
     /// computer.
     pub(super) fn plan(
@@ -83,17 +101,13 @@ impl BreakSequence {
         yeses: &TabYeses,
         approvals: &Approvals,
     ) -> Result<BreakPlan, SessionError> {
-        let Self(text) = self;
-        if let Some(command) = text.guarded() {
-            return Err(SessionError::BreakRefused(format!(
-                "it runs {command}, a command that is guarded on this host"
-            )));
+        let Self { text, joined } = self;
+        if let Some(reason) = text.refusal(encoding) {
+            return Err(SessionError::BreakRefused(reason));
         }
-        let missing = encoding.unencodable(text.text());
-        if !missing.is_empty() {
+        if let Some(reason) = joined.as_ref().and_then(|both| both.refusal(encoding)) {
             return Err(SessionError::BreakRefused(format!(
-                "the host's encoding cannot hold {}",
-                crate::paste::shown_characters(&missing)
+                "typed before or after the host's anti-idle text, {reason}"
             )));
         }
         let digest = text.digest();
@@ -125,7 +139,7 @@ impl BreakSequence {
         yeses: &mut TabYeses,
         approvals: &Approvals,
     ) -> Result<(), SessionError> {
-        let Self(text) = self;
+        let text = &self.text;
         if text.digest() != digest {
             return Err(SessionError::BreakRefused(
                 "it is no longer the one you were shown".into(),
@@ -144,6 +158,6 @@ impl BreakSequence {
 
     /// The sequence as the user is shown it.
     pub fn shown(&self) -> String {
-        self.0.shown()
+        self.text.shown()
     }
 }
