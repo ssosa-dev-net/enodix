@@ -6,5 +6,30 @@
 # ones (the keychain, edge_inventory_scale) take about 50 s.
 slow-timeout = { period = "60s" }
 
+# On Linux the tests that open the Secret Service run one at a time.
+# gnome-keyring-daemon (46.1, Ubuntu 24.04's) has a race: with several
+# programs connecting at once it can answer one it holds no record of, and
+# aborts. D-Bus then starts another daemon, whose keyring is locked, and
+# every later keychain test fails with "the keyring is locked". The test of
+# several processes at once still starts its processes together, so it can
+# still end the daemon: it runs last, and then fails alone. A new test
+# binary that opens the real keychain goes in the second filter (the
+# headless binary's three open it through the binary they run).
+[test-groups]
+secret-service = { max-threads = 1 }
+
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "linux")'
+filter = "binary(keychain) & test(/^several_processes_using_the_keychain_at_once/)"
+priority = -100
+
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "linux")'
+filter = """
+binary(/^keychain/)
+| (package(enodix-cli) & (binary(approvals) | binary(credentials) | binary(jobs)))
+"""
+test-group = "secret-service"
+
 [profile.ci]
 fail-fast = false

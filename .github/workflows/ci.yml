@@ -118,6 +118,12 @@ jobs:
       # rather than skip if it did not start. With its password the locked
       # keyring test (tests/keychain_locked.rs) locks it and unlocks it again.
       # nextest runs the test binaries side by side, so that test runs alone, after the rest.
+      # The others that open the keyring take turns (.config/nextest.toml):
+      # the daemon can abort when several connect at once. If its name on
+      # the bus has another owner after them, it went away and D-Bus started
+      # a locked one: the step says so, as the tests only see a locked
+      # keyring. (keychain_locked starts a daemon of its own, so the check
+      # comes before it.)
       - name: Tests (with a Secret Service)
         if: runner.os == 'Linux'
         env:
@@ -127,8 +133,19 @@ jobs:
           export XDG_DATA_HOME="$RUNNER_TEMP/keyring-data"
           mkdir -p "$XDG_DATA_HOME"
           dbus-run-session -- sh -c '
-            printf %s "$ENODIX_TEST_KEYRING_PASSWORD" | gnome-keyring-daemon --unlock --components=secrets >/dev/null &&
-            cargo nextest run --workspace --no-fail-fast -E "not binary(keychain_locked)" &&
+            keyring() {
+              dbus-send --session --print-reply=literal --dest=org.freedesktop.DBus \
+                /org/freedesktop/DBus org.freedesktop.DBus.GetNameOwner string:org.freedesktop.secrets
+            }
+            printf %s "$ENODIX_TEST_KEYRING_PASSWORD" | gnome-keyring-daemon --unlock --components=secrets >/dev/null || exit 1
+            for _ in $(seq 100); do started=$(keyring 2>/dev/null) && break; sleep 0.1; done
+            [ -n "$started" ] || { echo "::error::no Secret Service on the session bus"; exit 1; }
+            cargo nextest run --workspace --no-fail-fast -E "not binary(keychain_locked)"
+            status=$?
+            if [ "$(keyring)" != "$started" ]; then
+              echo "::error title=gnome-keyring-daemon went away::It ended during the tests, and a new one starts locked: the keychain tests after that fail with \"the keyring is locked\" for that reason."
+            fi
+            [ $status = 0 ] || exit $status
             cargo nextest run -p enodix-core --test keychain_locked'
 
       # XMODEM, YMODEM and ZMODEM against the real lrzsz through a relay on a pty: opt

@@ -80,9 +80,11 @@ pub use forward_connection::{
 use input::{Input, InputQueue};
 pub use input::{INPUT_ROOM, MAX_INPUT_QUEUED};
 pub use local::{
-    local_environment, local_shell_for, local_shells, local_start_folder, pick_local_shell,
-    LocalShell, LocalTarget, CLI_VARIABLE, WORKSPACE_VARIABLE,
+    join_arguments, local_environment, local_shell_for, local_shells, local_start_folder,
+    pick_local_shell, split_arguments, LocalShell, LocalTarget, OwnShell, OwnShellRuns,
+    CLI_VARIABLE, WORKSPACE_VARIABLE,
 };
+pub(crate) use local::{own_name, read_own_shells};
 pub use login_answer::{
     LoginAnswered, LoginAnswers, LoginPatterns, DEFAULT_PASSWORD_PROMPT, DEFAULT_PROMPT,
     DEFAULT_USERNAME_PROMPT, MAX_OUTPUT as LOGIN_ANSWER_MAX_OUTPUT,
@@ -2834,7 +2836,7 @@ impl SessionManager {
                     })
                 }
                 SessionTarget::Serial(target) => serial::run(target, serial_ports, &mut link).await,
-                SessionTarget::Local(target) => local::run(target, &mut link).await,
+                SessionTarget::Local(target) => local::run_shell(target, &mut link).await,
                 SessionTarget::SystemSsh(target) => {
                     system_ssh::run(target, known_hosts, &mut link).await
                 }
@@ -3997,9 +3999,10 @@ impl Link {
         let Some(plan) = anti_idle.as_mut().filter(|plan| plan.send.is_some()) else {
             return true;
         };
+        let encoding = self.encoding;
         let (_prompter, mut asker, replies) = self.askers();
         let send = tokio::select! {
-            send = anti_idle::settle(plan, host, port, &mut asker) => send,
+            send = anti_idle::settle(plan, host, port, encoding, &mut asker) => send,
             () = self.close_requested(&replies) => return false,
         };
         if !send {

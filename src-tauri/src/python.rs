@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use enodix_core::data_folders::{self, DataFolders};
 use enodix_core::job::ScriptOptions;
 use enodix_core::python::{
-    self, create_environment, package_version, status, system_candidates, Library, PythonChoice,
-    PythonStatus, Setup, SetupCanceller, SetupOffer, SetupPlan, SetupProgress,
+    self, create_environment, package_version, setup_minimum_here, status, system_candidates,
+    Library, PythonChoice, PythonStatus, PythonVersion, Setup, SetupCanceller, SetupOffer,
+    SetupPlan, SetupProgress,
 };
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -126,18 +127,20 @@ impl PythonSetup {
             ),
             environment: self.folders.python_environment.clone(),
             wheel,
+            setup_minimum: setup_minimum_here(),
         }
     }
 }
 
 /// The chosen interpreter as it is now, with where the app's environment
-/// goes and the shipped wheel.
+/// goes, the shipped wheel and the oldest Python the setup takes.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PythonView {
     status: PythonStatus,
     environment: PathBuf,
     wheel: Option<PathBuf>,
+    setup_minimum: PythonVersion,
 }
 
 async fn blocking<T: Send + 'static>(

@@ -608,7 +608,8 @@ fn a_mapping_with_a_control_character_still_asks_where_a_paste_must() {
 // device runs it. Ctrl-U or Ctrl-C before `reload` clears the line and
 // runs `reload`; a rubbed-out character is gone. A mapped line asks for
 // it outside production too (the default rules), and the question names
-// the line as run, with no control character in it.
+// the line as run, with no control character in it. So is a `?`, which
+// shows help on IOS and stays out of the line (#446).
 #[test]
 fn the_guard_reads_a_mapped_line_as_the_device_runs_it() {
     let preferences = with_keymap(&[
@@ -617,9 +618,10 @@ fn the_guard_reads_a_mapped_line_as_the_device_runs_it() {
         ("F7", send("relx\\boad\\r")),
         ("F8", send("\\ereload\\r")),
         ("F9", send("show ver^Wreload\\r")),
+        ("F10", send("rel?oad\\r")),
     ]);
     let gate = PasteGate::new();
-    for chord in ["F5", "F6", "F7", "F8", "F9"] {
+    for chord in ["F5", "F6", "F7", "F8", "F9", "F10"] {
         let planned = gate.plan_mapped(
             SessionId(1),
             &mapped(&preferences, chord),
