@@ -72,8 +72,8 @@ use crate::session::{
 };
 use crate::workspace::{HostId, Protocol, ResolvedHost, Workspace};
 
-pub use job::TunnelPlanner;
 pub(crate) use job::{JobTunnels, OpenTunnels};
+pub use job::{TunnelPlanner, TunnelsWanted};
 pub use way::Way;
 
 /// How much of one tunnel's output may wait for its reader by default.
@@ -161,6 +161,19 @@ pub fn plan(
     ids: &[HostId],
     ports: &[u16],
 ) -> TunnelPlan {
+    plan_those(workspace, profiles, known_hosts, ids, ports, |_| Ok(()))
+}
+
+/// [`plan`], refusing those that `may` gives a reason against before any
+/// login is looked up for them.
+fn plan_those(
+    workspace: &Workspace,
+    profiles: &Profiles<'_>,
+    known_hosts: &KnownHosts,
+    ids: &[HostId],
+    ports: &[u16],
+    may: impl Fn(&ResolvedHost) -> Result<(), String>,
+) -> TunnelPlan {
     let ports: BTreeSet<u16> = ports.iter().copied().filter(|&port| port != 0).collect();
     let mut plan = TunnelPlan::default();
     for id in ids {
@@ -191,17 +204,19 @@ pub fn plan(
                 protocol.as_str()
             )),
             Err(error) => refused(format!("its jump hosts cannot be used: {error}")),
-            Ok(_) => match request(workspace, profiles, known_hosts, &host) {
-                Ok(mut request) => {
-                    request.ports = ports
-                        .iter()
-                        .copied()
-                        .filter(|&p| p != request.port)
-                        .collect();
-                    Planned::Ready(Box::new(request))
+            Ok(_) => {
+                match may(&host).and_then(|()| request(workspace, profiles, known_hosts, &host)) {
+                    Ok(mut request) => {
+                        request.ports = ports
+                            .iter()
+                            .copied()
+                            .filter(|&p| p != request.port)
+                            .collect();
+                        Planned::Ready(Box::new(request))
+                    }
+                    Err(reason) => refused(reason),
                 }
-                Err(reason) => refused(reason),
-            },
+            }
         };
         plan.hosts.push(planned);
     }

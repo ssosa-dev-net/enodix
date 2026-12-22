@@ -612,6 +612,48 @@ async fn a_running_job_goes_on_past_the_longest_time_of_a_login() {
     eventually("it closes", || bastion.connections_alive() == 0).await;
 }
 
+/// Nor does it log in to a jump host beyond that one more than once: the
+/// connection is the job's, though nobody else may use it.
+#[tokio::test]
+async fn a_job_past_that_time_logs_in_once_to_the_next_jump_host() {
+    let outer = TestSshServer::start().await;
+    let inner = TestSshServer::start().await;
+    let device = TestSshServer::start_device("r1").await;
+    let lab = Lab::new(&[
+        ("outer.yaml", asking(&outer)),
+        (
+            "inner.yaml",
+            format!("{}jump_host: outer.yaml\n", stored(&inner)),
+        ),
+        (
+            "Site/r01.yaml",
+            host(&device, "ios", "jump_host: outer.yaml\n"),
+        ),
+        (
+            "Site/r02.yaml",
+            host(&device, "ios", "jump_host: inner.yaml\n"),
+        ),
+        (
+            "Site/r03.yaml",
+            host(&device, "ios", "jump_host: inner.yaml\n"),
+        ),
+        ("_snippets.yaml", "Size: size\n".into()),
+    ]);
+    lab.put(profile("bastion", USERNAME));
+    let manager = support::manager();
+    let jumps = manager.shared_jumps();
+    let _tab = terminal(&lab, &manager).await;
+    let ends = after_the_first(&lab, &manager, || {
+        jumps.set_sharing(JumpSharing {
+            longest: Duration::ZERO,
+            ..JumpSharing::default()
+        });
+    })
+    .await;
+    assert_eq!(ends, vec![HostState::Done; 3]);
+    assert_eq!((outer.logins(), inner.logins()), (1, 1));
+}
+
 /// What let the connection in was taken back: the job's next hosts do not go
 /// over it, and have nobody to log in for them.
 #[tokio::test]

@@ -2642,7 +2642,14 @@ async fn connect_jumps_once(
             let stands = links
                 .iter()
                 .all(|link| link.lease().is_some_and(Lease::goes_on));
-            if now.len() > index || !stands {
+            // It may have waited for long: what it goes over is then too old
+            // to log in to the next jump host over it.
+            let too_old = matches!(turn, Turn::Again)
+                && !access.of_job()
+                && links
+                    .iter()
+                    .any(|link| link.lease().is_some_and(Lease::is_past));
+            if now.len() > index || !stands || too_old {
                 links = shared(now);
                 continue;
             }

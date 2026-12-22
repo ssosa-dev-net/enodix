@@ -731,6 +731,15 @@ impl Lease {
         stands
     }
 
+    /// Whether its login is too old for a new session.
+    pub(super) fn is_past(&self) -> bool {
+        self.pool.upgrade().is_some_and(|pool| {
+            let state = pool.state();
+            let retired = state.hops.get(&self.hop.id).and_then(|kept| kept.retired);
+            retired == Some(Retired::Old) || self.hop.oldest.is_past(state.sharing.longest)
+        })
+    }
+
     /// Whether the user closed the connection.
     pub(super) fn closed_here(&self) -> bool {
         self.hop.closed_here.load(Ordering::SeqCst)
@@ -1691,6 +1700,11 @@ impl JumpAccess {
         self.how.unattended
     }
 
+    /// Whether it is a job's, which goes on over what the job holds.
+    pub(super) fn of_job(&self) -> bool {
+        self.how.job.is_some()
+    }
+
     /// Whether it says in a pane what it goes over: a person looks at it.
     pub(super) fn has_a_reader(&self) -> bool {
         !self.how.unattended
@@ -2099,8 +2113,9 @@ impl Leading {
             let nobodys = outdated && self.access.how.job.is_none();
             let before_goes_on = before.is_none_or(|before| {
                 state.hops.get(&before.hop.id).is_some_and(|kept| {
-                    kept.retired
-                        .is_none_or(|why| matches!(why, Retired::Full | Retired::Outdated))
+                    kept.retired.is_none_or(|why| {
+                        matches!(why, Retired::Full | Retired::Outdated | Retired::Old)
+                    })
                 })
             });
             if !stands || retired || nobodys || !before_goes_on || !state.sharing.enabled {

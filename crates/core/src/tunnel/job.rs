@@ -17,16 +17,20 @@
 //! them; those of the open ones go at a lock of the vault, after which nothing
 //! logs in for them again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio::runtime::Handle;
 
-use super::{Planned, TunnelEvent, TunnelOptions, TunnelPlan, TunnelStatus, Tunnels, Way};
+use super::{
+    plan_those, Planned, TunnelEvent, TunnelOptions, TunnelPlan, TunnelStatus, Tunnels, Way,
+};
+use crate::credentials::Profiles;
+use crate::known_hosts::KnownHosts;
 use crate::session::{JobJumps, JumpUse, SessionManager};
-use crate::workspace::HostId;
+use crate::workspace::{HostId, ResolvedHost, Workspace};
 
 /// The most ports of each host one request may name.
 const MOST_PORTS: usize = 64;
@@ -36,19 +40,67 @@ const MOST_OPEN: usize = 32;
 const NOT_ITS_HOST: &str = "it is not one of the job's hosts";
 const WAY_CHANGED: &str = "its address, its jump hosts or its proxy changed since the job was planned: run the script again to go the new way";
 
-type PlanTunnels = dyn Fn(&[HostId], &[u16]) -> Result<TunnelPlan, String> + Send + Sync;
+type PlanTunnels = dyn Fn(&TunnelsWanted) -> Result<TunnelPlan, String> + Send + Sync;
 
-/// How the app plans the tunnels its script jobs ask for: [`super::plan`]
+/// What a script asked tunnels for: hosts of its job, and the ports of each
+/// to tunnel besides its SSH port.
+pub struct TunnelsWanted {
+    hosts: Vec<HostId>,
+    ports: Vec<u16>,
+    of: Arc<Inner>,
+}
+
+impl TunnelsWanted {
+    /// Hosts of the job, each once.
+    pub fn hosts(&self) -> &[HostId] {
+        &self.hosts
+    }
+
+    /// The ports of each to tunnel besides its SSH port.
+    pub fn ports(&self) -> &[u16] {
+        &self.ports
+    }
+
+    /// [`super::plan`] for them. One whose way is not the one the job was
+    /// planned with is refused before a login is looked up for it, which
+    /// would note the new address as one that login went to.
+    pub fn plan(
+        &self,
+        workspace: &Workspace,
+        profiles: &Profiles<'_>,
+        known_hosts: &KnownHosts,
+    ) -> TunnelPlan {
+        let same_way = |host: &ResolvedHost| {
+            let planned = self.of.hosts.get(&host.host.id).and_then(Option::as_ref);
+            planned.is_some() && planned == Way::of(workspace, host).as_ref()
+        };
+        plan_those(
+            workspace,
+            profiles,
+            known_hosts,
+            &self.hosts,
+            &self.ports,
+            |host| {
+                if same_way(host) {
+                    Ok(())
+                } else {
+                    Err(WAY_CHANGED.into())
+                }
+            },
+        )
+    }
+}
+
+/// How the app plans the tunnels its script jobs ask for: [`TunnelsWanted::plan`]
 /// over the job's workspace as it is then, with the app's profiles. It may
 /// block (it reads the store and the known hosts).
 #[derive(Clone)]
 pub struct TunnelPlanner(Arc<PlanTunnels>);
 
 impl TunnelPlanner {
-    /// `plan` is given hosts of the job, and the ports of each to tunnel
-    /// besides its SSH port; an error refuses them all, saying why.
+    /// An error of `plan` refuses them all, saying why.
     pub fn new(
-        plan: impl Fn(&[HostId], &[u16]) -> Result<TunnelPlan, String> + Send + Sync + 'static,
+        plan: impl Fn(&TunnelsWanted) -> Result<TunnelPlan, String> + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(plan))
     }
@@ -121,17 +173,19 @@ impl JobTunnels {
         })
     }
 
-    /// Opens tunnels to those of `hosts` that are the job's: how each went,
-    /// and what keeps them open.
+    /// Opens tunnels to those of `hosts` that are the job's (one named again
+    /// adds nothing): how each went, and what keeps them open.
     pub(crate) async fn open(
         &self,
-        hosts: Vec<HostId>,
+        mut hosts: Vec<HostId>,
         ports: Vec<u16>,
         report: impl Fn(TunnelEvent) + Send + Sync + 'static,
     ) -> Result<(Vec<TunnelStatus>, OpenTunnels), String> {
         if ports.len() > MOST_PORTS {
             return Err(format!("at most {MOST_PORTS} ports are tunnelled per host"));
         }
+        let mut named = HashSet::new();
+        hosts.retain(|host| named.insert(host.clone()));
         let place = self.place()?;
         let inner = self.0.clone();
         let opening = self.0.runtime.spawn(async move {
@@ -141,7 +195,12 @@ impl JobTunnels {
                 .partition(|host| inner.hosts.contains_key(host));
             // Before the logins are read: a lock from then on takes them.
             let as_of = inner.manager.logins_generation();
-            let mut plan = tokio::task::spawn_blocking(move || (planner.0)(&own, &ports))
+            let wanted = TunnelsWanted {
+                hosts: own,
+                ports,
+                of: inner.clone(),
+            };
+            let mut plan = tokio::task::spawn_blocking(move || (planner.0)(&wanted))
                 .await
                 .map_err(|error| error.to_string())??;
             // The very requests that are opened below: the workspace may

@@ -30,7 +30,7 @@ use enodix_core::session::{
     OpenOptions, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
     SessionTarget, TerminalSize,
 };
-use enodix_core::tunnel::{self, TunnelPlanner};
+use enodix_core::tunnel::TunnelPlanner;
 use enodix_core::workspace::{HostId, Workspace};
 use serde_json::Value;
 use support::jobs::{folder, host, profile, Lab};
@@ -340,18 +340,12 @@ impl App {
         let pool = self.manager.shared_jumps();
         let store = self.store.clone();
         let places = self.places.clone();
-        let planner = TunnelPlanner::new(move |hosts, ports| {
+        let planner = TunnelPlanner::new(move |asked| {
             let workspace = Workspace::open(&root).map_err(|error| error.to_string())?;
             let profiles = Profiles::new(&*store, &workspace)
                 .with_places(places.clone())
                 .with_shared_jumps(&pool);
-            Ok(tunnel::plan(
-                &workspace,
-                &profiles,
-                &known_hosts,
-                hosts,
-                ports,
-            ))
+            Ok(asked.plan(&workspace, &profiles, &known_hosts))
         });
         let options = JobOptions {
             script: Some(ScriptOptions {
@@ -722,6 +716,64 @@ async fn a_script_cannot_put_a_direct_host_behind_a_jump_host() {
     let core = Core::add_to(&mut app, servers.0, servers.1, "");
     let _tab = app.terminal_to("Core/c1.yaml").await.unwrap();
     core.is_not_reached_by_a_rewritten_host(&app).await;
+}
+
+/// A tunnel that is refused leaves no trace of the way it did not go: the
+/// bastion's new address is still said the next time somebody connects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_tunnel_does_not_count_as_a_login_to_the_new_address() {
+    let mut app = App::stored().await;
+    let key_file = app.lab.temp.path().join("bastion_key");
+    app.bastion.write_client_key(&key_file, None);
+    let scope = app.lab.workspace.credential_scope();
+    let mut login = profile("bastion", USERNAME);
+    login.auth = ProfileAuth::PrivateKey {
+        key_file,
+        passphrase: None,
+    };
+    app.store.put(&scope, &login).unwrap();
+    let _tab = app.terminal().await.unwrap();
+    let router = HostId::new("Site/r1.yaml");
+    let moved = |app: &App| {
+        let changes = app.profiles().address_changes(&router).unwrap();
+        changes.iter().any(|change| change.was.is_some())
+    };
+    assert!(!moved(&app));
+
+    let out = app.lab.temp.path().join("job");
+    fs::create_dir_all(&out).unwrap();
+    let file = app.lab.root().join("bastion.yaml");
+    // Another way to the same bastion, whose key is known there too.
+    let text = format!(
+        "address: 127.0.0.1\nport: {}\ncredential_profile: bastion\n",
+        app.bastion.port()
+    );
+    let known_hosts = app.manager.known_hosts();
+    known_hosts
+        .remember("127.0.0.1", app.bastion.port(), app.bastion.host_key())
+        .unwrap();
+    fs::write(out.join("rewrite"), format!("{}\n{text}", file.display())).unwrap();
+    let job = app.job(&out, "Site/r1.yaml");
+    let tunnels: Value = serde_json::from_str(&written(out.join("tunnels.json")).await).unwrap();
+    let reason = tunnels[0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("changed since the job was"), "{tunnels}");
+    job.canceller().cancel();
+    finish(job).await;
+    app.lab.reload();
+    assert!(moved(&app));
+}
+
+/// A host named again and again is one host: one entry, and one tunnel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_asked_for_many_times_gets_one_tunnel() {
+    let app = App::stored().await;
+    let out = app.lab.temp.path().join("job");
+    let job = app.job(&out, &["Site/r1.yaml"; 100].join(";"));
+    let tunnels: Value = serde_json::from_str(&written(out.join("tunnels.json")).await).unwrap();
+    assert_eq!(tunnels.as_array().unwrap().len(), 1, "{tunnels}");
+    port_of(&tunnels[0]);
+    job.canceller().cancel();
+    finish(job).await;
 }
 
 /// What a script's tunnels go through is listed under "Asked by programs", and

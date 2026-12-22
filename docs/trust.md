@@ -1315,6 +1315,11 @@ the script again. So a script cannot name another jump host in the file of one
 of its hosts and go over a login that you made for something else, or that its
 job was not given.
 
+If the app opens none of the tunnels, because the job's workspace is not the open
+one any more, say, `enodix-cli` says so on standard error and opens them itself,
+as outside the app: by the way the workspace has then, with the profiles of the
+job only, and never over a shared connection.
+
 A lock of the vault wipes the logins of the jump hosts and the proxy that the app
 holds for these tunnels: what is connected goes on, and the app does not log in
 for the script again. Each new connection to a port over a shared connection

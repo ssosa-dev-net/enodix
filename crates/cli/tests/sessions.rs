@@ -347,14 +347,14 @@ async fn a_scripts_tunnels_are_asked_of_the_app() {
         args: &["tunnel", "WORKSPACE", "--port", "443"],
         input: None,
     }];
-    let planner = TunnelPlanner::new(|hosts, ports| {
-        assert_eq!(ports, [443]);
+    let planner = TunnelPlanner::new(|asked| {
+        assert_eq!(asked.ports(), [443]);
         let refused = |host: &HostId| Planned::Refused {
             host: host.clone(),
             reason: "the app says so".into(),
         };
         Ok(TunnelPlan {
-            hosts: hosts.iter().map(refused).collect(),
+            hosts: asked.hosts().iter().map(refused).collect(),
         })
     });
     for (name, planner, reason) in [

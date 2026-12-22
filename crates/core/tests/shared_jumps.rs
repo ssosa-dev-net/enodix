@@ -951,16 +951,18 @@ async fn a_chain_closes_after_one_grace_time() {
     assert!(took < Duration::from_millis(2900), "{took:?}");
 }
 
-/// How long a login serves in the tests of its end: longer than a few
-/// logins take on a busy machine.
-const LONGEST: Duration = Duration::from_secs(4);
-
 /// Shared, but a login serves for `longest` only.
 fn at_most(longest: Duration) -> JumpSharing {
     JumpSharing {
         longest,
         ..JumpSharing::default()
     }
+}
+
+/// A login made since `started` is too old in a second at most: set once all
+/// that needs it is done, however long that took.
+fn soon_past(started: Instant) -> JumpSharing {
+    at_most(started.elapsed() + Duration::from_secs(1))
 }
 
 /// A code typed in the morning is not good for ever because a tab stays
@@ -972,13 +974,14 @@ async fn a_login_lets_nobody_new_in_after_its_longest_time() {
     let site = Site::two_behind(&bastion, &router, &switch);
     site.put(profile("bastion", OTP_USERNAME, PASSWORD));
     let jumps = site.manager.shared_jumps();
-    jumps.set_sharing(at_most(LONGEST));
+    let started = Instant::now();
     let mut first = site.open(site.ssh("router.yaml"));
     first.code().await;
     first.connected().await;
     // Used all the time, by one that shares it and by one that stays.
     site.terminal("switch.yaml").await.close();
     assert_eq!(bastion.logins(), 1);
+    jumps.set_sharing(soon_past(started));
 
     // Whoever shows the connections is told by then.
     let mut changes = jumps.changes();
@@ -990,6 +993,7 @@ async fn a_login_lets_nobody_new_in_after_its_longest_time() {
     told.await.expect("it takes nothing new, and says so");
     first.works().await;
 
+    jumps.set_sharing(JumpSharing::default());
     let mut second = site.open(site.ssh("switch.yaml"));
     second.code().await;
     second.connected().await;
@@ -1006,9 +1010,10 @@ async fn a_login_lets_nobody_new_in_after_its_longest_time() {
 async fn an_unused_connection_closes_at_its_longest_time() {
     let [bastion, router, switch] = three().await;
     let site = Site::two_behind(&bastion, &router, &switch);
-    site.manager.shared_jumps().set_sharing(at_most(LONGEST));
+    let started = Instant::now();
     site.terminal("router.yaml").await.close();
     assert_eq!(bastion.connections_alive(), 1);
+    site.manager.shared_jumps().set_sharing(soon_past(started));
     eventually("it closes", || bastion.connections_alive() == 0).await;
 }
 
@@ -1035,6 +1040,36 @@ async fn a_jump_host_beyond_one_ends_with_its_login() {
     assert_eq!((outer.logins(), inner.logins()), (2, 2));
     first.works().await;
     second.works().await;
+}
+
+/// A tab that waits for another's login to the second jump host does not go
+/// on over a login to the first that became too old meanwhile.
+#[tokio::test]
+async fn a_tab_that_waited_too_long_logs_in_from_the_start() {
+    let [outer, inner, router] = three().await;
+    let site = chain(&outer, &inner, &router);
+    site.put(profile("inner", OTP_USERNAME, PASSWORD));
+    let jumps = site.manager.shared_jumps();
+    let _outer = site.terminal("outer-device.yaml").await;
+    let first = site.open(site.ssh("router.yaml"));
+    eventually("the first logs in to the second jump host", || {
+        inner.connections() == 1
+    })
+    .await;
+    let mut second = site.open(site.ssh("router.yaml"));
+    second
+        .until("waits for the first", |event| {
+            matches!(event, SessionEvent::Waiting(Some(_))).then_some(())
+        })
+        .await;
+    jumps.set_sharing(at_most(Duration::ZERO));
+    // The pool acts on it, and what it took back stays so.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    jumps.set_sharing(JumpSharing::default());
+    first.close();
+    second.code().await;
+    second.connected().await;
+    assert_eq!(outer.logins(), 2);
 }
 
 /// Nobody can ask for more than the longest time.

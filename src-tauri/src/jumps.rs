@@ -11,7 +11,7 @@ use enodix_core::session::{
     HostKeyDecision, HostKeyQuestion, JumpLogin, JumpLoginAnswers, JumpLoginEvent, LoginPrompt,
     QuestionId, SessionManager, SharedJump, SharedJumpUse, SharedJumps, SharedJumpsInUse,
 };
-use enodix_core::tunnel::{self, TunnelPlanner};
+use enodix_core::tunnel::TunnelPlanner;
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{Emitter, Manager, State};
@@ -77,7 +77,7 @@ pub(super) fn close_on_exit(app: &AppHandle) {
 /// open one.
 pub(super) fn tunnel_planner(app: &AppHandle, root: String) -> TunnelPlanner {
     let app = app.clone();
-    TunnelPlanner::new(move |hosts, ports| {
+    TunnelPlanner::new(move |asked| {
         let shell = app.state::<Shell>();
         let known_hosts = app.state::<SessionManager>().known_hosts();
         let guard = shell.workspace();
@@ -86,13 +86,7 @@ pub(super) fn tunnel_planner(app: &AppHandle, root: String) -> TunnelPlanner {
             .filter(|workspace| workspace.root().display().to_string() == root)
             .ok_or("the job's workspace is not open in the app any more")?;
         let profiles = shell.profiles(workspace);
-        Ok(tunnel::plan(
-            workspace,
-            &profiles,
-            &known_hosts,
-            hosts,
-            ports,
-        ))
+        Ok(asked.plan(workspace, &profiles, &known_hosts))
     })
 }
 
