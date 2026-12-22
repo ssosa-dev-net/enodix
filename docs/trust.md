@@ -1551,7 +1551,11 @@ The tab says after each save whether it approved.
   this one up for a few seconds at most: what you were approving or taking back
   then fails, and the app says it could not get the lock.
 - **A file that cannot be read is never overwritten.** The list names it and
-  says why. Nothing in it counts as approved until it can be read.
+  says why. Nothing in it counts as approved until it can be read. When the
+  device of an open telnet or serial session asks for its login meanwhile
+  and the answer needs an approved platform definition, the session tries
+  again for about 3 seconds; then it answers nothing more and says why in
+  the terminal.
 - **What a newer version of the app wrote stays.** The list names what it
   does not know, and taking all back leaves that alone.
 
@@ -1699,7 +1703,9 @@ taken as its first and use the logins without asking.
   tab. A text that runs a command the command guard holds (`reload`,
   `write erase`, what the host's platform adds) is never sent and never
   asked about, also when control characters stand in it (a NUL after it,
-  a line cleared with Ctrl-U or erased with backspace before it). While
+  a line cleared with Ctrl-U or erased with backspace before it), nor is
+  one with a character the host's encoding cannot hold, which would reach
+  the device as `?`, the help key. While
   the card waits, the session waits too; opening many such hosts at once
   shows one card per tab. That covers SSH, telnet and raw TCP sessions alike, a raw port
   on this computer included. What a

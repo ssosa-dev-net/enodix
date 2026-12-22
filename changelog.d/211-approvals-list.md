@@ -19,7 +19,8 @@ Changed
   is no longer open. Whether old logs may be deleted is looked up before each
   deletion, a definition's checksum command before each upload's check, and
   its login questions before each answer, also on a console that was silent
-  until then [211].
+  until then. If the approvals cannot be read at that moment, the session
+  waits about 3 seconds for them, then says why it did not answer [211].
 - When another copy of the app hangs while it saves an approval, this one
   waits a few seconds, not 30, before it says that the approval could not be
   saved [211].

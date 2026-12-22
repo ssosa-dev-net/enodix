@@ -11,6 +11,7 @@
     cancelSetup,
     findPython,
     planSetup,
+    python,
     refreshPython,
     runSetup,
     versionText,
@@ -41,6 +42,8 @@
   let result = $state("");
   let cancelling = $state(false);
   let outputBox = $state<HTMLElement>();
+  /** The oldest Python the core takes here; null until it has said. */
+  const minimum = $derived(python.view?.setupMinimum ?? null);
 
   findPython().then(
     (found) => {
@@ -113,7 +116,13 @@
     <h2 id="python-setup-title">The app's Python environment</h2>
 
     {#if step === "finding"}
-      <p>Looking for Python 3.10 or newer…</p>
+      <p>
+        {#if minimum}
+          Looking for Python {minimum.major}.{minimum.minor} or newer…
+        {:else}
+          Looking for Python…
+        {/if}
+      </p>
     {:else if step === "offer" && offer}
       <dl>
         <dt>Python found</dt>

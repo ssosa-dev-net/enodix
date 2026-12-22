@@ -333,14 +333,18 @@ fn an_approval_of_a_workspace_that_cannot_be_read_now_is_not_said_to_be_unknown(
         let list = KeptApprovals::in_data_folder(&data).list(&ApprovalNames::of_workspaces(known));
         values(one(&list, ApprovalKind::LoginBackup), "Workspace")[0].to_owned()
     };
-    // Every one on the list was read, and it is none of them: a folder
-    // that has no id yet can own no approval either.
+    // Every one on the list was read, and none has the id now. A folder
+    // without one may have had it (a share not mounted, a branch without
+    // the file), so the approval is not said to be of none of them.
     fs::create_dir_all(temp.path().join("new")).unwrap();
     let no_id = temp.path().join("no-id");
     fs::create_dir_all(&no_id).unwrap();
     fs::write(no_id.join("_workspace.yaml"), "log_folder: logs\n").unwrap();
     let text = named(&state_with(&["here", "new", "no-id"]));
-    assert!(text.contains("not in this computer's list"), "{text}");
+    assert!(
+        text.contains("none of the workspaces on this computer's list has this id now"),
+        "{text}"
+    );
 
     let bare = temp.path().join("damaged");
     fs::create_dir_all(&bare).unwrap();
@@ -352,7 +356,7 @@ fn an_approval_of_a_workspace_that_cannot_be_read_now_is_not_said_to_be_unknown(
         "unplugged",
         "damaged",
     ]));
-    assert!(!text.contains("not in this computer's list"), "{text}");
+    assert!(!text.contains("on this computer's list"), "{text}");
     assert!(text.contains("id w1"), "{text}");
     assert!(text.contains("unplugged (") && text.contains("damaged ("));
     for readable in ["here (", "new (", "no-id ("] {
