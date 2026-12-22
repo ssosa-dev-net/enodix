@@ -3476,26 +3476,32 @@ impl SessionManager {
     /// a break of its own, types the host's break sequence, or nothing
     /// before the user said yes to that sequence ([`Self::approve_break`]).
     pub fn plan_break(&self, id: SessionId) -> Result<BreakPlan, SessionError> {
-        let sessions = self.inner.sessions();
-        let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
-        match entry.target.transport() {
-            Transport::Serial | Transport::Telnet => return Ok(BreakPlan::Signal),
-            Transport::Local => return Err(SessionError::BreakUnsupported),
-            Transport::Ssh | Transport::Raw => {}
-        }
-        let sequence = entry
-            .options
-            .break_sequence
-            .as_ref()
-            .ok_or(SessionError::BreakUnsupported)?;
-        // What is typed before the shell is there would be dropped.
-        if !open_session(&sessions, id)?
-            .connected
-            .load(Ordering::Acquire)
-        {
-            return Err(SessionError::NotConnected);
-        }
-        sequence.plan(entry.encoding, &entry.break_yeses, &self.inner.approvals)
+        // The file of approvals is read once the sessions are let go: what
+        // is typed in any tab waits for them.
+        let (sequence, encoding, yes) = {
+            let sessions = self.inner.sessions();
+            let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
+            match entry.target.transport() {
+                Transport::Serial | Transport::Telnet => return Ok(BreakPlan::Signal),
+                Transport::Local => return Err(SessionError::BreakUnsupported),
+                Transport::Ssh | Transport::Raw => {}
+            }
+            let sequence = entry
+                .options
+                .break_sequence
+                .as_ref()
+                .ok_or(SessionError::BreakUnsupported)?;
+            // What is typed before the shell is there would be dropped.
+            if !open_session(&sessions, id)?
+                .connected
+                .load(Ordering::Acquire)
+            {
+                return Err(SessionError::NotConnected);
+            }
+            let yes = entry.break_yeses.cover(sequence);
+            (sequence.clone(), entry.encoding, yes)
+        };
+        sequence.plan(encoding, yes, &self.inner.approvals)
     }
 
     /// The user's yes to the break sequence of the session `id` that
@@ -3508,19 +3514,20 @@ impl SessionManager {
         digest: &str,
         always: bool,
     ) -> Result<(), SessionError> {
-        let mut sessions = self.inner.sessions();
-        let entry = sessions.get_mut(&id).ok_or(SessionError::NotFound)?;
-        let sequence = entry
-            .options
-            .break_sequence
-            .as_ref()
-            .ok_or(SessionError::BreakUnsupported)?;
-        sequence.approve(
-            digest,
-            always,
-            &mut entry.break_yeses,
-            &self.inner.approvals,
-        )
+        let sequence = {
+            let sessions = self.inner.sessions();
+            let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
+            entry.options.break_sequence.clone()
+        }
+        .ok_or(SessionError::BreakUnsupported)?;
+        // Not with the sessions held: a save may wait for another copy of
+        // the app, and what is typed in any tab waits for them.
+        if let Some(yes) = sequence.approve(digest, always, &self.inner.approvals)? {
+            let mut sessions = self.inner.sessions();
+            let entry = sessions.get_mut(&id).ok_or(SessionError::NotFound)?;
+            entry.break_yeses.add(yes);
+        }
+        Ok(())
     }
 
     /// Starts sending or receiving files with XMODEM, YMODEM (#47) or

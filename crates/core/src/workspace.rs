@@ -27,13 +27,13 @@
 //! Changes made outside the app are picked up by watching the folder
 //! ([`WorkspaceWatcher`]) and calling [`Workspace::refresh`].
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -273,8 +273,9 @@ pub struct Workspace {
     highlights: Vec<ListedRule>,
     /// `highlights` compiled.
     highlighter: Highlighter,
-    /// The built-in platform definitions, then the workspace's own.
-    platforms: Vec<ListedPlatform>,
+    /// The built-in platform definitions, then the workspace's own; shared
+    /// with each [`ResolvedHost`].
+    platforms: Arc<Vec<ListedPlatform>>,
     /// The snippets, in file order.
     snippets: Vec<Snippet>,
     /// The snippets each platform pins to the button bar (#107).
@@ -465,12 +466,11 @@ impl Host {
 pub struct ResolvedHost {
     pub host: Host,
     pub settings: EffectiveSettings,
-    /// What is guarded on it (#120), for a host that would type an
-    /// anti-idle text (#340) or a break sequence (#136): a text that runs a
-    /// guarded command is never typed. Worked out with the workspace's platform definitions, which
-    /// the settings alone lack.
+    /// The workspace's platform definitions: what is guarded on the host
+    /// (#120) is worked out from them once it would type an anti-idle text
+    /// (#340) or a break sequence (#136), not for every host resolved.
     #[serde(skip)]
-    pub(crate) anti_idle_guard: Option<CommandGuard>,
+    pub(crate) platforms: Arc<Vec<ListedPlatform>>,
 }
 
 impl ResolvedHost {
@@ -677,7 +677,7 @@ impl ResolvedHost {
                 .settings
                 .anti_idle_send
                 .as_ref()
-                .map(|text| self.typed_text(&text.value)),
+                .map(|text| self.typed_text(&text.value, &self.typed_text_guard())),
         })
     }
 
@@ -686,20 +686,25 @@ impl ResolvedHost {
     /// anti-idle text its sessions may type; `None` if nothing sets one.
     pub fn break_sequence(&self) -> Option<BreakSequence> {
         let text = self.settings.break_sequence.as_ref()?;
-        let sequence = BreakSequence::from(self.typed_text(&text.value));
+        let guard = self.typed_text_guard();
+        let sequence = BreakSequence::from(self.typed_text(&text.value, &guard));
         let encoding = self.settings.encoding.value;
-        Some(match self.anti_idle().and_then(|idle| idle.send) {
-            // One that is never sent joins nothing.
-            Some(idle) if idle.refusal(encoding).is_none() => {
-                sequence.beside(&idle, &self.typed_text_guard())
-            }
-            _ => sequence,
-        })
+        // Without an interval no anti-idle text is typed.
+        let idle = self.settings.anti_idle.value.duration();
+        let idle = idle.and(self.settings.anti_idle_send.as_ref());
+        Some(
+            match idle.map(|text| self.typed_text(&text.value, &guard)) {
+                // One that is never sent joins nothing.
+                Some(idle) if idle.refusal(encoding).is_none() => sequence.beside(&idle, &guard),
+                _ => sequence,
+            },
+        )
     }
 
     /// A text the workspace has typed into the host: whether the host is
-    /// production, and whether the text runs a guarded command.
-    fn typed_text(&self, text: &str) -> AntiIdleText {
+    /// production, and whether the text runs a command of `guard`, the
+    /// host's ([`Self::typed_text_guard`]).
+    fn typed_text(&self, text: &str, guard: &CommandGuard) -> AntiIdleText {
         let production = self
             .settings
             .environment
@@ -707,15 +712,13 @@ impl ResolvedHost {
             .is_some_and(|environment| environment.value == Environment::Production);
         AntiIdleText::new(text)
             .on_production(production)
-            .guarded_by(&self.typed_text_guard())
+            .guarded_by(guard)
     }
 
     /// The command guard such a text is checked against.
-    fn typed_text_guard(&self) -> Cow<'_, CommandGuard> {
-        match &self.anti_idle_guard {
-            Some(guard) => Cow::Borrowed(guard),
-            None => Cow::Owned(CommandGuard::everywhere()),
-        }
+    fn typed_text_guard(&self) -> CommandGuard {
+        let platform = self.settings.platform.as_ref();
+        CommandGuard::for_platform(platform.map(|p| p.value.as_str()), &self.platforms)
     }
 
     fn connect_timeout(&self) -> Duration {
@@ -861,7 +864,7 @@ impl Workspace {
         let filters = load_filters(&root, &mut problems);
         let highlights = load_highlights(&root, &mut problems);
         let highlighter = compile_highlights(&highlights);
-        let platforms = load_platforms(&root, &mut problems);
+        let platforms = Arc::new(load_platforms(&root, &mut problems));
         let snippets = load_snippets(&root, &mut problems);
         let buttons = load_buttons(&root, &mut problems);
         let jobs = load_jobs(&root, &mut problems);
@@ -1638,17 +1641,10 @@ impl Workspace {
             tags: &host.tags,
         });
         let settings = settings::resolve(&levels);
-        // Only a host that would type a text of its settings needs its guard.
-        let anti_idle_guard = (settings.break_sequence.is_some()
-            || settings.anti_idle.value.duration().is_some() && settings.anti_idle_send.is_some())
-        .then(|| {
-            let platform = settings.platform.as_ref().map(|p| p.value.as_str());
-            CommandGuard::for_platform(platform, &self.platforms)
-        });
         Some(ResolvedHost {
             host: host.clone(),
             settings,
-            anti_idle_guard,
+            platforms: self.platforms.clone(),
         })
     }
 

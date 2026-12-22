@@ -1933,17 +1933,30 @@ taken as its first and use the logins without asking.
   `^P`, `^N`, `^R`, `^Y`, `^_`, a shell's Escape with `p`, `n`, `<`, `.` or
   `_`): what it runs cannot be read from it. A shell's `!!`, which does the
   same, is not looked for, nor are the keys of a shell set to `vi`. Nor is
-  one with a key that moves the cursor or edits inside the line (`^A`, `^B`,
-  `^D`, `^E`, `^F`, `^K`, `^T`, `^X`, or Escape, with which the arrows, Home,
-  End, Delete and a shell's word keys begin) on a line that has every letter
-  of such a command, in whatever order: `load`, `^A` and `re` run `reload`.
-  Nor is one with a character the host's encoding
-  cannot hold, which would reach the device as `?`, the help key. Its break
+  one with another control key when such a command could be made of its
+  letters. The app does not follow what the key does, as devices differ:
+  with one that may take letters away (backspace, `^?`, `^D`, `^K`, `^T`,
+  `^U`, `^W`, `^X`, Escape) the text is refused when it has every letter of
+  the command, in whatever order; with one that moves the cursor or takes the
+  next key (`^A`, `^E`, `^V`, `^]`), when the parts between the keys could
+  make it (`load`, `^A` and `re`). Only a backspace right after what it rubs
+  out, and `^U` alone, are read as they work, and the backspace only where no
+  escape or key before it may have taken that character (`~b` and a
+  backspace). Nor is one that makes the
+  command once a console server took its escape out of it (`~breload`, where
+  it takes `~b`): up to five characters after a `~` or another mark that
+  begins a line, up to three after a control key. This is a check beside your
+  approval, not a proof: it does not know an escape that is a letter or takes
+  more, a command the guard does not know, or what a menu or a key of your
+  device's own does with the text. So read the text on the card. Nor is
+  a text sent with a character the host's encoding cannot hold: it would reach
+  the device as `?`, the help key. Its break
   sequence (`break_sequence`), which **Send break** types into an SSH or raw
   TCP session, is held to the same rules and approved apart from anti-idle
-  texts; nor is it sent when it makes such a command together with the
-  host's anti-idle text (`re` after `load` and Enter), in any order of up to
-  four of the two, and nothing of it is
+  texts; nor is it sent when it could make such a command together with the
+  host's anti-idle text (`re` after `load` and Enter). With a control key in
+  either the two are read as one text, however often each is typed; without
+  one, in any order of up to four of the two. Nothing of it is
   sent before you press **Send break** and say yes to the text shown. While
   the anti-idle card waits, the session waits too; opening many such hosts at once
   shows one card per tab. That covers SSH, telnet and raw TCP sessions alike, a raw port

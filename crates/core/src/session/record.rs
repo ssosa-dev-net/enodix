@@ -9,7 +9,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
 
-use super::{SessionId, Transport};
+use super::{AntiIdleText, SessionId, Transport};
 use crate::guard::CommandGuard;
 use crate::keys::KeyMap;
 use crate::layout::InputOrigin;
@@ -198,9 +198,9 @@ impl SessionRecord {
 /// ([`SessionRecord::break_sequence`]).
 fn shown_break_sequence(host: &ResolvedHost, transport: Transport) -> Option<String> {
     matches!(transport, Transport::Ssh | Transport::Raw)
-        .then(|| host.break_sequence())
+        .then_some(host.settings.break_sequence.as_ref())
         .flatten()
-        .map(|sequence| sequence.shown())
+        .map(|text| AntiIdleText::new(text.value.as_str()).shown())
 }
 
 /// Every session's record, by session id, until it is forgotten.
@@ -281,12 +281,14 @@ impl SessionRecords {
         transport: Transport,
         workspace: &Workspace,
     ) -> Option<SessionRecord> {
+        // Worked out before the records are held: typed keys wait for them.
+        let resolved = self
+            .get(session)?
+            .host_in(workspace)
+            .and_then(|host| workspace.resolve_host(host));
         let mut records = self.lock();
         let record = records.get_mut(&session)?;
-        if let Some(resolved) = record
-            .host_in(workspace)
-            .and_then(|host| workspace.resolve_host(host))
-        {
+        if let Some(resolved) = resolved {
             let keys = KeyMap::of(&resolved.settings);
             record.keys = if record.keys.terminal.is_some() {
                 keys

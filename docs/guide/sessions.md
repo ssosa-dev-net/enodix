@@ -655,15 +655,33 @@ is read as it joins up: `"load\rre"` leaves `re` on the line, and the next
 time completes `reload`. Never typed either is a text with a key that
 brings back earlier text, as what it runs cannot be read from it: the up
 and down arrows, `^P`, `^N` and `^R` (the history), `^Y` and `^_` (what was
-cut or undone), and a shell's Escape with `p`, `n`, `<`, `.` or `_`. The
-same goes for a key that moves the cursor or edits inside the line (`^A`,
-`^B`, `^D`, `^E`, `^F`, `^K`, `^T`, `^X`, or Escape, which begins the arrows,
-Home, End and Delete) when the letters on its line could make one of these
-commands in any order: `load`, `^A` and `re` run `reload`. `^A` and `b`, as a
-console server may take them, make none. Nor is
-a text with a character the host's `encoding` cannot hold: it would reach
-the device as `?`, the help key. Any other anti-idle text is typed only once
-you approve it on this computer (see [Inventory](inventory.md)).
+cut or undone), and a shell's Escape with `p`, `n`, `<`, `.` or `_`.
+
+A text with any other control key is not typed either when one of these
+commands could be made of its letters, as devices differ in what a key does:
+
+- With a key that may take letters away (backspace, `^?`, `^D`, `^K`, `^T`,
+  `^U`, `^W`, `^X`, or Escape, which begins the arrows and Delete), or a
+  control key and a tab, it is enough that the text has all the letters of
+  the shortest form, in any order.
+- With another key (`^A`, `^E`, `^V`, `^]`), the parts of the text between
+  the keys must make the command: `load`, `^A` and `re` run `reload`, and so
+  do `re`, `^]` and `xload` where `^]` takes the `x`.
+- A backspace right after the character it rubs out, and `^U` with no other
+  control key, are read as they work. Not so a backspace after a character
+  that a console server or a key may have taken (`~b` and a backspace): it
+  rubs out another one, so it counts as a key that takes letters away.
+
+Nor can the escape of a console server hide a command: `~breload` is
+`reload` once the server took `~b`. The text is read without up to five
+characters after a `~` or another mark that begins a line, and up to three
+after a control key. What console servers take for a break (`~b`, `~break`,
+`^A` or `^Z` and `b`, `^E` and `cl0`, `^]` and `send brk`) makes none of
+these commands. An escape that is a letter is not known for one.
+
+Nor is a text typed with a character the host's `encoding` cannot hold: it
+would reach the device as `?`, the help key. Any other anti-idle text is typed
+only once you approve it on this computer (see [Inventory](inventory.md)).
 
 Short forms count down to the shortest the app knows. On every host:
 `rel`, `wr e`, `era start`, `req sys reb`, `form`. Each platform's own
@@ -1602,13 +1620,18 @@ with a line break or another control character is asked about in each tab.
 A sequence is never sent, and the terminal says why, when an anti-idle text
 would not be (see
 [Commands that take a device down](#commands-that-take-a-device-down)): when
-it runs a guarded command, also only once it is typed again; when it holds a
-key that brings back earlier text, or one that moves the cursor and the
-letters of a guarded command; or when the host's `encoding` cannot hold
-it. Nor is it sent when it makes a guarded command together with the host's
-anti-idle text, whichever comes first and also when you press **Send break**
-again in between (`re`, with an anti-idle text of `load` and Enter). The app
-checks every order of the two, up to four in a row.
+it runs a guarded command, also only once it is typed again or once the
+console server took its escape out of it; when it holds a key that brings
+back earlier text, or a control key with which its letters could make a
+guarded command; or when the host's `encoding` cannot hold it. Nor is it sent
+when it could make one together with the host's anti-idle text, in any order
+(`re`, with an anti-idle text of `load` and Enter): the two are read by the
+same rules, as one text, also when you said no to the anti-idle text. Then
+change the anti-idle text (`anti_idle_send`): Enter or a blank goes with every
+sequence above, and so do `show clock`, `show version` and `show users` with
+Enter. A key that may take letters away, as an arrow or a backspace alone,
+often does not. The two may hold 16 control keys, tabs and marks (`;`, `&`,
+`|`, `?`) between them; with more the sequence is not sent.
 
 The session takes the host's sequence when it connects: after a change,
 reconnect the tab.

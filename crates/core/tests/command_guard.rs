@@ -7,6 +7,7 @@
 mod support;
 
 use std::fs;
+use std::time::{Duration, Instant};
 
 use enodix_core::approvals::Approvals;
 use enodix_core::guard::{asks, CommandGuard, GuardSource, GuardedCommand, EVERYWHERE};
@@ -278,6 +279,54 @@ fn a_badly_written_addition_is_a_problem_of_the_platforms_file() {
     );
     // Its host keeps every host's commands.
     assert!(matched(&guard_of(&workspace, "own.yaml"), "reload").is_some());
+}
+
+/// A definition adds so many commands at most: more is a problem that says
+/// so, those within the limit are guarded all the same, and a file full of
+/// them makes nothing slow.
+#[test]
+fn too_many_additions_are_a_problem_and_make_nothing_slow() {
+    let of = |count: usize| {
+        let commands: String = (0..count).map(|n| format!("    - nuke{n}\n")).collect();
+        workspace(
+            &format!("mine:\n  prompt: '>'\n  guarded_commands:\n{commands}"),
+            &[("own.yaml", Some("mine"))],
+        )
+    };
+    let (_temp, most) = of(1_000);
+    assert!(most.problems().is_empty(), "{:?}", most.problems());
+    assert!(matched(&guard_of(&most, "own.yaml"), "nuke999").is_some());
+
+    let (temp, _) = of(20_000);
+    fs::write(
+        temp.path().join("own.yaml"),
+        "address: 192.0.2.1\nplatform: mine\nbreak_sequence: '~b'\nanti_idle: 60\nanti_idle_send: ' '\n",
+    )
+    .unwrap();
+    let more = Workspace::open(temp.path()).unwrap();
+    assert!(
+        more.problems()
+            .iter()
+            .any(|p| p.message.contains("guarded_commands") && p.message.contains("1000")),
+        "{:?}",
+        more.problems()
+    );
+    let guard = guard_of(&more, "own.yaml");
+    assert!(matched(&guard, "nuke999").is_some());
+    assert!(matched(&guard, "reload").is_some());
+
+    let own = HostId::new("own.yaml");
+    let started = Instant::now();
+    for _ in 0..20 {
+        more.resolve_host(&own).unwrap();
+    }
+    let resolved = started.elapsed();
+    let started = Instant::now();
+    assert!(more.resolve_host(&own).unwrap().break_sequence().is_some());
+    let checked = started.elapsed();
+    println!("20 resolved in {resolved:?}, one checked in {checked:?}");
+    assert!(resolved < Duration::from_secs(2), "{resolved:?}");
+    assert!(checked < Duration::from_secs(1), "{checked:?}");
 }
 
 // --- Pastes ---

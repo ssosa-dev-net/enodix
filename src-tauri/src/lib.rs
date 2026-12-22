@@ -5912,8 +5912,9 @@ struct BreakApproval {
 /// and the call is made again with their `approval`. As the user's typing,
 /// a break takes the session back from a script that drives it (#161); a
 /// typed one, as any key, also stops a snippet's steps, and is itself not
-/// sent when it did either.
-#[tauri::command]
+/// sent when it did either. Not on the window's thread: keeping a yes may
+/// wait for another copy of the app that is saving one.
+#[tauri::command(async)]
 fn session_break(
     manager: State<'_, SessionManager>,
     runs: State<'_, StepRuns>,

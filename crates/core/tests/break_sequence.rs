@@ -6,7 +6,7 @@
 mod support;
 
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use enodix_core::approvals::{ApprovalKind, Approvals, KeptApprovals};
 use enodix_core::credentials::{MemoryStore, Profiles};
@@ -352,6 +352,222 @@ async fn one_that_makes_a_guarded_command_with_the_anti_idle_text_is_never_sent(
             );
         }
     }
+}
+
+/// What Send break says on a session to a host of `platform` with this
+/// break sequence and this anti-idle text: why it is never sent, or `None`
+/// when it is asked about.
+async fn refused_beside(
+    device: &RawDevice,
+    platform: &str,
+    sequence: &str,
+    anti_idle: &str,
+) -> Option<String> {
+    // YAML takes DEL only written out.
+    let del = ["\\", "x7f"].concat();
+    let quoted = |text: &str| serde_json::to_string(text).unwrap().replace('\u{7f}', &del);
+    let platform = match platform {
+        "" => String::new(),
+        platform => format!("platform: {platform}\n"),
+    };
+    let (_temp, workspace) = workspace_of(
+        &format!(
+            "address: 127.0.0.1\n{platform}anti_idle: 60\nanti_idle_send: {}\nbreak_sequence: {}\n",
+            quoted(anti_idle),
+            quoted(sequence)
+        ),
+        "",
+    );
+    let manager = support::manager();
+    let raw = SessionTarget::Raw(device.telnet_target());
+    let (id, mut events) = manager.open_with(raw, SIZE, options_of(&workspace));
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    match manager.plan_break(id) {
+        Ok(BreakPlan::Ask(_)) => None,
+        other => Some(sent(other.map(|_| ()))),
+    }
+}
+
+/// The two in any order and however often: a key that rubs out leaves of
+/// one what the other completes, and a console server takes its escape out
+/// from between them. The message names the setting that is easy to change.
+#[tokio::test]
+async fn one_that_makes_a_guarded_command_in_the_long_run_is_never_sent() {
+    let device = RawDevice::sending(vec![(Duration::ZERO, b"> ".to_vec())]).await;
+    for (sequence, anti_idle) in [
+        // Three intervals rub out the three `x`, and the next press of
+        // Send break types `load` after the `re`.
+        ("load\rrexxx", "\u{7f}"),
+        ("load\rrexxxxxxxxxxxxxxxxx", "\u{7f}"),
+        ("\u{7f}", "load\rrexxx"),
+        ("\u{8}", "load\rrexxx"),
+        ("\u{17}", "load\rre-x"),
+        // The escape in one, the command split over the two.
+        ("\r~bre", "load\r"),
+        ("\r~", "breload\r"),
+        ("load\r", "\r~bre"),
+        ("\u{1a}", "breload\r"),
+        // A key that takes the next one.
+        ("re\u{16}", "\u{7f}load\r"),
+        ("re\u{1d}", "xload\r"),
+        // The console server takes `~b`, so each interval rubs out an `x`.
+        ("load\rrexxx", "~b\u{7f}"),
+        ("load\rrexxx", "~break\u{7f}"),
+        ("load\rrexxx", "~.\u{8}"),
+        ("load\rrexxx", "#b\u{7f}"),
+        ("load\rrexxx", "?b\u{7f}"),
+        ("~b\u{7f}", "load\rrexxx"),
+        // The escape at the end of one, what it takes in the other.
+        ("load\rrexxx~", "b\u{7f}"),
+        ("load\rrexxx~bre", "ak\u{7f}"),
+    ] {
+        for platform in ["", "ios", "eos", "junos"] {
+            let why = refused_beside(&device, platform, sequence, anti_idle)
+                .await
+                .unwrap_or_else(|| panic!("{platform:?} {sequence:?} {anti_idle:?}: asked about"));
+            assert!(
+                why.contains("guarded") && why.contains("anti_idle_send"),
+                "{platform:?} {sequence:?} {anti_idle:?}: {why}"
+            );
+        }
+    }
+}
+
+/// What console servers take for a break works beside what usually keeps a
+/// session from being logged out, on every platform.
+#[tokio::test]
+async fn an_ordinary_one_is_asked_about_beside_an_ordinary_anti_idle_text() {
+    let device = RawDevice::sending(vec![(Duration::ZERO, b"> ".to_vec())]).await;
+    let mut refused = Vec::new();
+    for platform in ["", "srlinux", "eos", "frr", "ios", "nxos", "junos"] {
+        for sequence in [
+            "~b",
+            "\r~b",
+            "~break",
+            "~.",
+            "\u{1}b",
+            "\u{1a}b",
+            "\u{5}cl0",
+            "\u{1d}send brk",
+            "\u{1d}send brk\r",
+            "\u{1c}",
+            "\r ",
+        ] {
+            for anti_idle in [
+                "\r",
+                " ",
+                " \r",
+                " \u{8}",
+                "show clock\r",
+                "show version\r",
+                "show users\r",
+            ] {
+                if let Some(why) = refused_beside(&device, platform, sequence, anti_idle).await {
+                    refused.push(format!("{platform:?} {sequence:?} {anti_idle:?}: {why}"));
+                }
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{refused:#?}");
+}
+
+/// The texts come from files other people write, and are checked while a
+/// session opens: the worst of them take no time a user would notice.
+#[test]
+fn the_longest_texts_are_checked_at_once() {
+    let most = 1_000;
+    let own: String = (0..most).map(|n| format!("    - nuke{n} all\n")).collect();
+    let platforms = format!("mine:\n  prompt: '>'\n  guarded_commands:\n{own}");
+    // As long as a text may be: 256 bytes, and 32.
+    let mut texts: Vec<(String, String)> = [
+        ";?\\t\\x01",
+        ";?\\t\\x15",
+        ";?\\t \\b",
+        ";?\\t|",
+        "relod \\x01",
+        "relod;\\t?",
+        "sudo ",
+        "\\x01a",
+        "\\e[1;",
+    ]
+    .into_iter()
+    .map(|piece| {
+        let bytes = serde_norway::from_str::<String>(&format!("\"{piece}\"")).unwrap();
+        (
+            piece.repeat(256 / bytes.len()),
+            piece.repeat(32 / bytes.len()),
+        )
+    })
+    .collect();
+    // As many marks as are read, and every letter of the commands.
+    for mark in [";", "?", "\\t", "\\x15", " \\b", "\\x01", "~"] {
+        texts.push((
+            format!("ekun 0123456789 all;{mark}do;").repeat(5),
+            format!("{mark}sudo sudo sudo sudo sudo"),
+        ));
+    }
+    for (anti_idle, sequence) in texts {
+        let settings = format!(
+            "address: 127.0.0.1\nplatform: mine\nanti_idle: 60\nanti_idle_send: \"{anti_idle}\"\nbreak_sequence: \"{sequence}\"\n",
+        );
+        let (_temp, workspace) = workspace_of(&settings, &platforms);
+        let started = Instant::now();
+        assert!(options_of(&workspace).break_sequence.is_some());
+        let took = started.elapsed();
+        println!("{sequence}: {took:?}");
+        assert!(took < Duration::from_secs(3), "{sequence}: {took:?}");
+    }
+}
+
+/// 'Always send', and the look-up before the first approval was ever kept,
+/// wait for the file of approvals when another copy of the app hangs while
+/// it saves one: no other tab waits with them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_for_good_that_waits_for_the_file_holds_no_other_session_up() {
+    let device = RawDevice::sending(vec![(Duration::ZERO, b"> ".to_vec())]).await;
+    let data = TempDir::new().unwrap();
+    let approvals = Approvals::in_data_folder(data.path());
+    let manager = support::manager().with_approvals(approvals.clone());
+    let (_temp, workspace) = workspace_of("address: 127.0.0.1\nbreak_sequence: '~B'\n", "");
+    let mut ids = Vec::new();
+    let mut kept = Vec::new();
+    for _ in 0..3 {
+        let raw = SessionTarget::Raw(device.telnet_target());
+        let (id, mut events) = manager.open_with(raw, SIZE, options_of(&workspace));
+        assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+        assert_eq!(next_state(&mut events).await, SessionState::Connected);
+        ids.push(id);
+        kept.push(events);
+    }
+    let (asking, looking, typing) = (ids[0], ids[1], ids[2]);
+    let BreakPlan::Ask(question) = manager.plan_break(asking).unwrap() else {
+        panic!("not asked");
+    };
+    let hung = fs::File::create(data.path().join("approvals.json.lock")).unwrap();
+    hung.lock().unwrap();
+
+    let saving = std::thread::spawn({
+        let manager = manager.clone();
+        move || manager.approve_break(asking, &question.digest, true)
+    });
+    let planning = std::thread::spawn({
+        let manager = manager.clone();
+        move || manager.plan_break(looking)
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    manager.write(typing, b"x".to_vec()).unwrap();
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+    assert!(!saving.is_finished(), "the save did not wait");
+
+    // It could not be kept, so it holds for that tab alone.
+    saving.join().unwrap().unwrap();
+    assert!(matches!(planning.join().unwrap(), Ok(BreakPlan::Ask(_))));
+    hung.unlock().unwrap();
+    assert_eq!(manager.plan_break(asking), Ok(BreakPlan::Type("~B".into())));
+    assert!(matches!(manager.plan_break(looking), Ok(BreakPlan::Ask(_))));
 }
 
 #[tokio::test]

@@ -76,8 +76,24 @@ pub enum BreakPlan {
 #[derive(Debug, Default)]
 pub(super) struct TabYeses(Vec<TabYes>);
 
+impl TabYeses {
+    /// Whether one of them covers `sequence`.
+    pub(super) fn cover(&self, sequence: &BreakSequence) -> bool {
+        let text = &sequence.text;
+        let digest = text.digest();
+        self.0
+            .iter()
+            .any(|yes| yes.digest == digest && (yes.production || !text.production()))
+    }
+
+    pub(super) fn add(&mut self, yes: TabYes) {
+        self.0.push(yes);
+    }
+}
+
+/// One of them.
 #[derive(Debug)]
-struct TabYes {
+pub(super) struct TabYes {
     digest: String,
     /// Whether the host was production then: a yes given before it became
     /// one does not hold.
@@ -87,21 +103,20 @@ struct TabYes {
 impl BreakSequence {
     /// The same sequence, for a session that types `anti_idle` while idle:
     /// `re` and an anti-idle text of `load` and Enter run `reload` between
-    /// them. Either may come first, and Send break be pressed more than
-    /// once in between (checked against `guard` in every order,
-    /// [`AntiIdleText::refusal_beside`]). The sequence is then never sent;
+    /// them. Either may come first, and each more than once
+    /// ([`AntiIdleText::refusal_beside`]). The sequence is then never sent;
     /// the anti-idle text still is.
     pub(crate) fn beside(mut self, anti_idle: &AntiIdleText, guard: &CommandGuard) -> Self {
         self.refused_beside = self.text.refusal_beside(anti_idle, guard);
         self
     }
 
-    /// What sending it does, given the yeses of the tab and of this
-    /// computer.
+    /// What sending it does, given whether the tab said yes to it, and the
+    /// yeses of this computer.
     pub(super) fn plan(
         &self,
         encoding: Encoding,
-        yeses: &TabYeses,
+        tab_said_yes: bool,
         approvals: &Approvals,
     ) -> Result<BreakPlan, SessionError> {
         let Self {
@@ -114,16 +129,14 @@ impl BreakSequence {
         if let Some(reason) = refused_beside {
             return Err(SessionError::BreakRefused(format!(
                 "typed before or after the host's anti-idle text, or pressed again in between, \
-                 {reason}"
+                 {reason}. Change the host's anti-idle text (anti_idle_send), to a blank or \
+                 Enter, say"
             )));
         }
         let digest = text.digest();
         let once_only = text.why_asked_every_time();
-        let approved = once_only.is_none() && approvals.break_sequence_approved(&digest)
-            || yeses
-                .0
-                .iter()
-                .any(|yes| yes.digest == digest && (yes.production || !text.production()));
+        let approved =
+            tab_said_yes || once_only.is_none() && approvals.break_sequence_approved(&digest);
         Ok(if approved {
             BreakPlan::Type(text.text().to_owned())
         } else {
@@ -138,14 +151,14 @@ impl BreakSequence {
     }
 
     /// The user's yes to the sequence they were shown, named by its
-    /// `digest`: for the tab, and `always` for this computer.
+    /// `digest`: with `always` kept for this computer, else, or when it
+    /// cannot be kept, the yes to [add](TabYeses::add) to the tab's.
     pub(super) fn approve(
         &self,
         digest: &str,
         always: bool,
-        yeses: &mut TabYeses,
         approvals: &Approvals,
-    ) -> Result<(), SessionError> {
+    ) -> Result<Option<TabYes>, SessionError> {
         let text = &self.text;
         if text.digest() != digest {
             return Err(SessionError::BreakRefused(
@@ -158,15 +171,14 @@ impl BreakSequence {
         {
             // Not the tab's yes too: the next Send break looks it up, so
             // that it asks once taken back (#211).
-            return Ok(());
+            return Ok(None);
         }
         // One that could not be kept is still sent in this tab, and asked
         // about again in the next.
-        yeses.0.push(TabYes {
+        Ok(Some(TabYes {
             digest: digest.to_owned(),
             production: text.production(),
-        });
-        Ok(())
+        }))
     }
 
     /// The sequence as the user is shown it.
