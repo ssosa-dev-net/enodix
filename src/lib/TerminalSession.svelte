@@ -138,6 +138,7 @@
     type TransferStatus,
   } from "./modem";
   import { sizeText } from "./files";
+  import BreakCheck from "./BreakCheck.svelte";
   import {
     recordDiscard,
     recordStart,
@@ -180,6 +181,8 @@
     stopAutoReconnect,
     type AgentForwardingDecision,
     type AgentForwardingQuestion,
+    type BreakApproval,
+    type BreakQuestion,
     type RemoteForwardDecision,
     type RemoteForwardQuestion,
     logTicketNeeded,
@@ -382,6 +385,7 @@
       addressQuestion ||
       pasteQuestion ||
       stepsQuestion ||
+      breakQuestion ||
       ticketQuestion
     )
       return "Not while a question about the session is open";
@@ -1372,17 +1376,62 @@
 
   /**
    * Sends Break for a mapped key (#101), by the same command as the menu's
-   * Send break. A session that has no break (SSH, a local shell) says so on
-   * the terminal. Returns whether the key was taken (connected).
+   * Send break. A session that has no break (a local shell, or SSH or raw
+   * TCP to a host with no break sequence) says so on the terminal. Returns
+   * whether the key was taken (connected).
    */
   export function sendBreakKey(): boolean {
     if (!session || status.state !== "connected") return false;
-    if (session.transport !== "serial" && session.transport !== "telnet") {
-      noteReconnect("--- no break on this kind of session ---");
-      return true;
-    }
-    session.sendBreak();
+    if (hasBreak) void sendBreak();
+    else
+      noteReconnect(
+        session.transport === "local"
+          ? "--- no break on this kind of session ---"
+          : "--- no break: the host sets no break sequence ---",
+      );
     return true;
+  }
+
+  /** Whether the session can send a break: its own, or its host's break
+   * sequence (#136). */
+  const hasBreak = $derived(
+    session?.transport === "serial" ||
+      session?.transport === "telnet" ||
+      session?.record.breakSequence !== undefined,
+  );
+  /** The break sequence waiting for the user's yes. */
+  let breakQuestion = $state<BreakQuestion | null>(null);
+  /** Whether a paste is on its way to the session (set up on mount). */
+  let pasteOnItsWay: () => boolean = () => false;
+
+  /** Sends a break; a break sequence is asked about first, unless
+   * approved, and is typing: it stops a paste being sent, as a key does,
+   * and is then not sent. */
+  async function sendBreak(approval?: BreakApproval) {
+    const to = session;
+    if (!to) return;
+    if (to.record.breakSequence !== undefined) {
+      if (pasteRun) {
+        stopPasteNow();
+        return;
+      }
+      if (pasteOnItsWay()) {
+        noteReconnect("--- break not sent: a paste is on its way ---");
+        return;
+      }
+    }
+    try {
+      const asked = await to.sendBreak(approval);
+      if (session === to && status.state === "connected") breakQuestion = asked;
+    } catch (reason) {
+      noteReconnect(`--- ${reason} ---`);
+    }
+  }
+
+  function answerBreak(approval?: BreakApproval) {
+    breakQuestion = null;
+    if (approval) void sendBreak(approval);
+    xterm?.focus();
   }
 
   /** The terminal's columns and rows, for the window's status line. */
@@ -1604,20 +1653,19 @@
         },
       });
     }
-    if (
-      (session?.transport === "serial" || session?.transport === "telnet") &&
-      status.state === "connected"
-    ) {
+    if (hasBreak && status.state === "connected") {
       list.push({
         id: "send-break",
         label: "Send break",
         title:
-          session?.transport === "telnet"
-            ? "Send the telnet BREAK command (a terminal server turns it into a break on the console line)"
-            : "Send a break signal on the line (to interrupt a device's boot)",
+          session?.record.breakSequence !== undefined
+            ? `Type the host's break sequence, ${session.record.breakSequence} (the console server turns it into a break on the console line)`
+            : session?.transport === "telnet"
+              ? "Send the telnet BREAK command (a terminal server turns it into a break on the console line)"
+              : "Send a break signal on the line (to interrupt a device's boot)",
         attributes: { "data-send-break": "" },
         run: () => {
-          session?.sendBreak();
+          void sendBreak();
           back();
         },
       });
@@ -2112,6 +2160,7 @@
     // keys are held cancels the pastes they wait for (their lines not sent
     // yet), as a key does while the bar shows.
     const holds = new Set<Hold>();
+    pasteOnItsWay = () => holds.size > 0;
     let held: { piece: Input; waits: Hold[] }[] = [];
     let heldNoted = false;
     let heldTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2673,6 +2722,7 @@
                     stepsQuestion.answer(false);
                     stepsQuestion = null;
                   }
+                  if (state.state === "closed") breakQuestion = null;
                 },
                 onPrompt: (asked) =>
                   (prompt = { prompt: asked, key: ++prompts }),
@@ -3498,6 +3548,17 @@
           xterm?.focus();
         }}
       />
+    {/if}
+    {#if breakQuestion && status.state === "connected"}
+      {@const asked = breakQuestion}
+      {#key asked}
+        <BreakCheck
+          question={asked}
+          target={name}
+          onsend={(always) => answerBreak({ digest: asked.digest, always })}
+          oncancel={() => answerBreak()}
+        />
+      {/key}
     {/if}
     {#if stepsQuestion}
       <StepsConfirm

@@ -1888,6 +1888,7 @@ async fn second_channel(run: &LabRun, device: &Device) -> Result<String, String>
         login_banner: false,
         forwards: Vec::new(),
         encoding: Default::default(),
+        break_sequence: None,
         forward_agent_without_asking: false,
         own_forwards: false,
     };
@@ -2238,6 +2239,7 @@ async fn login_banner(run: &LabRun, device: &Device) -> Result<String, String> {
             login_banner: shown,
             forwards: Vec::new(),
             encoding: Default::default(),
+            break_sequence: None,
             forward_agent_without_asking: false,
             own_forwards: false,
         };
@@ -3075,6 +3077,7 @@ impl<'a> Conversation<'a> {
             login_banner: false,
             forwards: Vec::new(),
             encoding: Default::default(),
+            break_sequence: None,
             forward_agent_without_asking: false,
             own_forwards: false,
         };

@@ -25,6 +25,7 @@ import {
   type FakeShell,
   type SessionChannels,
 } from "../test/shell";
+import { CARD_HOLD_MS } from "./cardHold.svelte";
 
 const PLANS = plans as {
   text: string;
@@ -114,6 +115,7 @@ interface Terminal {
     id: string;
     shortcut?: string;
     checked?: boolean;
+    title?: string;
     run(): void;
   }[];
   typeKeys(chunks: string[]): boolean;
@@ -152,6 +154,8 @@ async function openTab(
     onrecorded?: (steps: unknown) => void;
     /** The record says local echo is on (#357). */
     localEcho?: boolean;
+    /** The record's break sequence (#136). */
+    breakSequence?: string;
   } = {},
 ) {
   const answer = () => {
@@ -159,7 +163,11 @@ async function openTab(
     return {
       ...made,
       transport: props.transport ?? "ssh",
-      record: { ...made.record, localEcho: props.localEcho },
+      record: {
+        ...made.record,
+        localEcho: props.localEcho,
+        breakSequence: props.breakSequence,
+      },
     };
   };
   const open = pending<unknown>();
@@ -3723,7 +3731,7 @@ describe("a mapped Break (#101)", () => {
     });
   }
 
-  test("on an ssh session says there is none and sends nothing", async () => {
+  test("on an ssh session with no break sequence says so and sends nothing", async () => {
     const tab = await openTab();
     await tab.connect();
 
@@ -3731,7 +3739,80 @@ describe("a mapped Break (#101)", () => {
     await settle();
 
     expect(shell.called("session_break")).toEqual([]);
-    expect(lines()).toContain("--- no break on this kind of session ---");
+    expect(lines()).toContain(
+      "--- no break: the host sets no break sequence ---",
+    );
+    expect(tab.terminal.actions().map((action) => action.id)).not.toContain(
+      "send-break",
+    );
+  });
+
+  // The host's break sequence (#136), asked about before it is typed.
+  const question = {
+    digest: "d1",
+    shown: "~B x",
+    bytes: 4,
+    production: true,
+    cannotRemember: null as string | null,
+  };
+  const card = () => document.querySelector<HTMLElement>("[data-break-check]");
+  const press = async (answer: string) => {
+    await new Promise((done) => setTimeout(done, CARD_HOLD_MS + 50));
+    const button = card()!.querySelector<HTMLButtonElement>(
+      `[data-break-answer=${answer}]`,
+    )!;
+    button.dispatchEvent(
+      new MouseEvent("mousedown", { bubbles: true, detail: 1 }),
+    );
+    button.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    await settle();
+  };
+  const approvals = () =>
+    shell.called("session_break").map((call) => call.args.approval);
+
+  test("over ssh shows the host's sequence first, and sends it once the user says yes", async () => {
+    shell.answer("session_break", (args) =>
+      args.approval === null ? question : null,
+    );
+    const tab = await openTab({ breakSequence: "~B x" });
+    await tab.connect();
+    const entry = tab.terminal
+      .actions()
+      .find((action) => action.id === "send-break")!;
+    expect(entry.title).toContain("~B x");
+    entry.run();
+    await settle();
+    expect(approvals()).toEqual([null]);
+    expect(card()?.dataset.breakCheck).toBe("production");
+    expect(card()?.querySelector("[data-break-text]")?.textContent).toBe(
+      "~B␠x",
+    );
+
+    await press("cancel");
+    expect(card()).toBeNull();
+    expect(approvals()).toEqual([null]);
+
+    entry.run();
+    await settle();
+    await press("always");
+    expect(card()).toBeNull();
+    expect(approvals()).toEqual([null, null, { digest: "d1", always: true }]);
+  });
+
+  test("a sequence that cannot be approved for good offers this tab only, and a refusal is said", async () => {
+    shell.answer("session_break", (args) => {
+      if (args.approval !== null) throw "the break sequence was not sent: no";
+      return { ...question, cannotRemember: "it holds a line break" };
+    });
+    const tab = await openTab({ breakSequence: "~B x" });
+    await tab.connect();
+    tab.terminal.sendBreakKey();
+    await settle();
+    expect(card()?.querySelector("[data-break-answer=always]")).toBeNull();
+    expect(card()?.textContent).toContain("it holds a line break");
+    await press("tab");
+    expect(approvals().at(-1)).toEqual({ digest: "d1", always: false });
+    expect(lines()).toContain("--- the break sequence was not sent: no ---");
   });
 
   test("with no connected session the key is not taken", async () => {

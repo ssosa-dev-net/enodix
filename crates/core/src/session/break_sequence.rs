@@ -1,0 +1,149 @@
+//! Break in a session that has none of its own (#136): what a console
+//! server takes for a break on the line behind it (`~b`, say), typed into
+//! the session.
+//!
+//! RFC 4335 has a `break` request for SSH, but `russh` 0.65.4 has no public
+//! call that sends it: a channel's messages are a closed list without it,
+//! and the session's own writer is private. So a host names the sequence
+//! instead (`break_sequence`). A workspace is files other people write, and
+//! the sequence is typed into the device as if the user typed it: it is
+//! held to the rules of an anti-idle text ([`AntiIdleText`], #340). The
+//! user sees it, control characters written out, before it is first typed,
+//! and approves it for the tab or for good on this computer; one with a
+//! line break or another control character is asked about in every tab; one
+//! that runs a guarded command, or that the session's encoding cannot hold,
+//! is never sent.
+
+use serde::Serialize;
+
+use super::{AntiIdleText, SessionError};
+use crate::approvals::Approvals;
+use crate::workspace::Encoding;
+
+/// A host's break sequence (`break_sequence`), with what the user is told
+/// before it is first typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreakSequence(AntiIdleText);
+
+impl From<AntiIdleText> for BreakSequence {
+    fn from(text: AntiIdleText) -> Self {
+        Self(text)
+    }
+}
+
+/// A break sequence the user is asked about before it is typed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BreakQuestion {
+    /// What a yes covers ([`super::SessionManager::approve_break`]): the
+    /// SHA-256 of the sequence.
+    pub digest: String,
+    /// The sequence, control characters written out
+    /// ([`AntiIdleText::shown`]).
+    pub shown: String,
+    /// Its length in bytes.
+    pub bytes: usize,
+    /// The host is production.
+    pub production: bool,
+    /// Why it cannot be approved for good, if it cannot.
+    pub cannot_remember: Option<String>,
+}
+
+/// What sending a break on a session does now
+/// ([`super::SessionManager::plan_break`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BreakPlan {
+    /// The session's own: a break on the serial line, telnet's BREAK.
+    Signal,
+    /// This text is typed: the host's break sequence, approved.
+    Type(String),
+    /// The host's break sequence waits for the user's yes.
+    Ask(BreakQuestion),
+}
+
+/// The break sequences the user said yes to in one tab, kept across its
+/// reconnects.
+#[derive(Debug, Default)]
+pub(super) struct TabYeses(Vec<TabYes>);
+
+#[derive(Debug)]
+struct TabYes {
+    digest: String,
+    /// Whether the host was production then: a yes given before it became
+    /// one does not hold.
+    production: bool,
+}
+
+impl BreakSequence {
+    /// What sending it does, given the yeses of the tab and of this
+    /// computer.
+    pub(super) fn plan(
+        &self,
+        encoding: Encoding,
+        yeses: &TabYeses,
+        approvals: &Approvals,
+    ) -> Result<BreakPlan, SessionError> {
+        let Self(text) = self;
+        if let Some(command) = text.guarded() {
+            return Err(SessionError::BreakRefused(format!(
+                "it runs {command}, a command that is guarded on this host"
+            )));
+        }
+        let missing = encoding.unencodable(text.text());
+        if !missing.is_empty() {
+            return Err(SessionError::BreakRefused(format!(
+                "the host's encoding cannot hold {}",
+                crate::paste::shown_characters(&missing)
+            )));
+        }
+        let digest = text.digest();
+        let once_only = text.why_asked_every_time();
+        let approved = once_only.is_none() && approvals.break_sequence_approved(&digest)
+            || yeses
+                .0
+                .iter()
+                .any(|yes| yes.digest == digest && (yes.production || !text.production()));
+        Ok(if approved {
+            BreakPlan::Type(text.text().to_owned())
+        } else {
+            BreakPlan::Ask(BreakQuestion {
+                digest,
+                shown: text.shown(),
+                bytes: text.text().len(),
+                production: text.production(),
+                cannot_remember: once_only.map(str::to_owned),
+            })
+        })
+    }
+
+    /// The user's yes to the sequence they were shown, named by its
+    /// `digest`: for the tab, and `always` for this computer.
+    pub(super) fn approve(
+        &self,
+        digest: &str,
+        always: bool,
+        yeses: &mut TabYeses,
+        approvals: &Approvals,
+    ) -> Result<(), SessionError> {
+        let Self(text) = self;
+        if text.digest() != digest {
+            return Err(SessionError::BreakRefused(
+                "it is no longer the one you were shown".into(),
+            ));
+        }
+        yeses.0.push(TabYes {
+            digest: digest.to_owned(),
+            production: text.production(),
+        });
+        if always && text.why_asked_every_time().is_none() {
+            // Not kept: it is still sent in this tab, and asked again.
+            let _ = approvals.approve_break_sequence(text.text());
+        }
+        Ok(())
+    }
+
+    /// The sequence as the user is shown it.
+    pub fn shown(&self) -> String {
+        self.0.shown()
+    }
+}

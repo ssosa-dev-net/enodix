@@ -57,6 +57,10 @@ pub struct SessionRecord {
     /// the session itself shows what is typed, so the header says so.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub local_echo: bool,
+    /// What Send break types in it, control characters written out (#136):
+    /// for an SSH or raw TCP session whose host sets a break sequence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub break_sequence: Option<String>,
 }
 
 impl SessionRecord {
@@ -77,6 +81,7 @@ impl SessionRecord {
             role: None,
             insecure: None,
             local_echo: false,
+            break_sequence: None,
         }
     }
 
@@ -146,6 +151,9 @@ impl SessionRecord {
             insecure: None,
             local_echo: matches!(transport, Transport::Telnet | Transport::Raw)
                 && resolved.settings.local_echo.value == crate::workspace::LocalEcho::On,
+            break_sequence: matches!(transport, Transport::Ssh | Transport::Raw)
+                .then(|| resolved.break_sequence().map(|text| text.shown()))
+                .flatten(),
         })
     }
 

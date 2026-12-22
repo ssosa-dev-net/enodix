@@ -21424,6 +21424,66 @@ async function telnet({
     "a workspace's anti-idle text was asked about, written out and marked production, before it was typed, and approved once for good",
   );
 
+  // Break where the session has none of its own (#136): Send break shows
+  // the host's break sequence first, types nothing on Do not send, and
+  // types it once approved, for good without asking again. A raw session
+  // to the telnet server, which echoes what it is typed.
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: raw\nbreak_sequence: "~b"\n`,
+  );
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await openHostEditor(evaluate);
+  await until("the break_sequence setting in the host editor", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-break_sequence]`)})?.value === "~b"`,
+    ),
+  );
+  await closeHostEditor(evaluate);
+  await doubleClick(hostRow);
+  await loginPrompt();
+  const breakCard = `${SHOWN_SESSION} [data-break-check]`;
+  const askBreak = async () => {
+    await sessionAction(evaluate, "send-break");
+    await until("the break card, its buttons ready", () =>
+      exists(`${breakCard} [data-break-answer=cancel]:not(:disabled)`),
+    );
+  };
+  const breakCardGone = () =>
+    until("the break card gone", async () => !(await exists(breakCard)));
+  await askBreak();
+  const shownBreak = (await text(`${breakCard} [data-break-text]`)).trim();
+  if (shownBreak !== "~b") {
+    fail(`the break card shows the text "${shownBreak}"`);
+  }
+  await until("Do not send focused on the break card", () =>
+    evaluate(
+      `document.activeElement?.matches(${JSON.stringify(`${breakCard} [data-break-answer=cancel]`)}) === true`,
+    ),
+  );
+  await screenshot("break-sequence");
+  await mouseClick(evaluate, `${breakCard} [data-break-answer=cancel]`);
+  await breakCardGone();
+  if ((await screen()).includes("~b")) {
+    fail("the break sequence was typed after Do not send");
+  }
+  await askBreak();
+  await mouseClick(evaluate, `${breakCard} [data-break-answer=always]`);
+  await breakCardGone();
+  await until("the break sequence typed", async () =>
+    (await screen()).includes("~b"),
+  );
+  await sessionAction(evaluate, "send-break");
+  await until("the approved break sequence typed without asking", async () =>
+    (await screen()).includes("~b~b"),
+  );
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  step(
+    "Send break on a session with no break of its own showed the host's break sequence, typed nothing on Do not send, and typed it once approved",
+  );
+
   // Through a proxy (#127): a SOCKS5 proxy here carries the telnet
   // connection, and is sent the device's name to resolve (nothing else
   // resolves it). The host's details, the host editor and the session's

@@ -23,6 +23,7 @@
     MAX_LOG_KEEP_DAYS,
     MAX_LOG_MAX_SIZE_MIB,
     MAX_ANTI_IDLE_SEND_BYTES,
+    MAX_BREAK_SEQUENCE_BYTES,
     MAX_BACKUP_KEEP_VERSIONS,
     MAX_INTERVAL_SECONDS,
     MAX_KEEPALIVE_MAX,
@@ -142,6 +143,21 @@
       ? null
       : value.replace(/\\([\\rnt])/g, (_, c: string) =>
           c === "r" ? "\r" : c === "n" ? "\n" : c === "t" ? "\t" : "\\",
+        );
+  /** A break sequence as the field shows it: any other control character
+   * as \xNN too. */
+  const escapeBreak = (value: string | null) =>
+    escapeSend(value).replace(
+      /[\x00-\x1f\x7f]/g,
+      (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`,
+    );
+  const unescapeBreak = (value: string) =>
+    value === ""
+      ? null
+      : value.replace(
+          /\\(?:x([0-7][0-9a-f])|[\\rnt])/gi,
+          (all, hex?: string) =>
+            hex ? String.fromCharCode(parseInt(hex, 16)) : unescapeSend(all)!,
         );
   const show = (value: unknown) =>
     typeof value === "boolean" ? (value ? "on" : "off") : String(value);
@@ -426,6 +442,32 @@
         "something harmless, such as a single space. It is " +
         "never sent to a session in the multi-send group or while a snippet's " +
         "steps run, and never in a job. A serial line ignores it.",
+    },
+    {
+      key: "break_sequence",
+      label: "Break sequence (SSH, raw TCP)",
+      input: { kind: "text" },
+      own: (s) => escapeBreak(s.break_sequence),
+      set: (s, v) => ({ ...s, break_sequence: unescapeBreak(v) }),
+      effective: (e) =>
+        e.break_sequence && {
+          ...e.break_sequence,
+          value: escapeBreak(e.break_sequence.value),
+        },
+      unset: "none, so there is no Send break",
+      warns: true,
+      validate: (value) =>
+        new TextEncoder().encode(unescapeBreak(value) ?? "").length >
+        MAX_BREAK_SEQUENCE_BYTES
+          ? `The break sequence can be at most ${MAX_BREAK_SEQUENCE_BYTES} bytes.`
+          : null,
+      note:
+        "What the console server takes for a break on the device's line, such as " +
+        "~b: Send break types it into an SSH or raw TCP session, exactly as if " +
+        "you typed it, and shows it to you before the first time. Write \\r, " +
+        "\\n, \\t for those keys, \\x1d for a control character and \\\\ for a " +
+        "backslash. Telnet and serial sessions send a break of their own and " +
+        "ignore it. Applies to the next connection.",
     },
     {
       key: "logging",

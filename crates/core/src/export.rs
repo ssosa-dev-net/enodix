@@ -479,6 +479,7 @@ fn dropped_settings(settings: &Settings) -> Vec<&'static str> {
         ("keepalive_max", settings.keepalive_max.is_some()),
         ("anti_idle", settings.anti_idle.is_some()),
         ("anti_idle_send", settings.anti_idle_send.is_some()),
+        ("break_sequence", settings.break_sequence.is_some()),
         ("verify_uploads", settings.verify_uploads.is_some()),
         ("auto_reconnect", settings.auto_reconnect.is_some()),
         ("log_timestamps", settings.log_timestamps.is_some()),

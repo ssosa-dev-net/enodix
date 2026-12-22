@@ -1628,8 +1628,11 @@ check imports nothing before it has taken that folder off Python's path.
   asked about, also when control characters stand in it (a NUL after it,
   a line cleared with Ctrl-U or erased with backspace before it), nor is
   one with a character the host's encoding cannot hold, which would reach
-  the device as `?`, the help key. While
-  the card waits, the session waits too; opening many such hosts at once
+  the device as `?`, the help key. Its break sequence (`break_sequence`),
+  which **Send break** types into an SSH or raw TCP session, is held to the
+  same rules and approved apart from anti-idle texts; nothing of it is sent
+  before you press **Send break** and say yes to the text shown. While
+  the anti-idle card waits, the session waits too; opening many such hosts at once
   shows one card per tab. That covers SSH, telnet and raw TCP sessions alike, a raw port
   on this computer included. What a
   workspace can still cause: the snippets you choose to run send what

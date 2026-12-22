@@ -43,9 +43,9 @@ use crate::highlight::{HighlightRule, HighlightSource, Highlighter, ListedRule};
 use crate::names;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformName, PlatformSource};
 use crate::session::{
-    AntiIdle, AntiIdleText, Keepalive, ProxyAddress, ProxyCommandSpec, ProxyRoute, ProxySetting,
-    SerialParameters, SerialTarget, SshAuth, SshTarget, TelnetTarget, TelnetTls, DEFAULT_SSH_PORT,
-    DEFAULT_TELNET_PORT, DEFAULT_TELNET_TLS_PORT,
+    AntiIdle, AntiIdleText, BreakSequence, Keepalive, ProxyAddress, ProxyCommandSpec, ProxyRoute,
+    ProxySetting, SerialParameters, SerialTarget, SshAuth, SshTarget, TelnetTarget, TelnetTls,
+    DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT, DEFAULT_TELNET_TLS_PORT,
 };
 use crate::template::{MissingVariables, Variables};
 
@@ -93,21 +93,21 @@ use search::SearchIndex;
 pub use search::{FieldMatch, FilterView, SearchHit, SearchResults};
 use settings::{
     apply_settings, settings_read, Level, AGENT_FORWARDING, ANSWER_LOGIN, ANTI_IDLE,
-    ANTI_IDLE_SEND, AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, BUTTONS, CONNECT_TIMEOUT,
-    CREDENTIAL_PROFILE, DELETE_KEY, ENCODING, ENTER_ENABLE, ENTER_SENDS, ENVIRONMENT, FORWARDS,
-    JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX, LEGACY_CRYPTO, LOCAL_ECHO, LOGGING, LOG_ACTIONS,
-    LOG_HEADER, LOG_KEEP_DAYS, LOG_MAX_SIZE, LOG_RAW, LOG_ROTATE_DAILY, LOG_TIMESTAMPS,
-    LOG_TIME_ZONE, PASTE_LINE_DELAY, PASTE_WAIT_PROMPT, PLATFORM, PORT, PROTOCOL, PROXY,
-    PROXY_COMMAND, PROXY_LOGIN, SERIAL, TELNET_TLS, TERMINAL_TYPE, TLS_CA_FILE, VERIFY_UPLOADS,
-    WEB_LINKS,
+    ANTI_IDLE_SEND, AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, BREAK_SEQUENCE, BUTTONS,
+    CONNECT_TIMEOUT, CREDENTIAL_PROFILE, DELETE_KEY, ENCODING, ENTER_ENABLE, ENTER_SENDS,
+    ENVIRONMENT, FORWARDS, JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX, LEGACY_CRYPTO, LOCAL_ECHO, LOGGING,
+    LOG_ACTIONS, LOG_HEADER, LOG_KEEP_DAYS, LOG_MAX_SIZE, LOG_RAW, LOG_ROTATE_DAILY,
+    LOG_TIMESTAMPS, LOG_TIME_ZONE, PASTE_LINE_DELAY, PASTE_WAIT_PROMPT, PLATFORM, PORT, PROTOCOL,
+    PROXY, PROXY_COMMAND, PROXY_LOGIN, SERIAL, TELNET_TLS, TERMINAL_TYPE, TLS_CA_FILE,
+    VERIFY_UPLOADS, WEB_LINKS,
 };
 pub use settings::{
     checked_forwards, BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings,
     Encoding, EnterSends, Environment, FlowControl, ForwardSetting, Interval, LocalEcho,
     LogTimeZone, Origin, Parity, Protocol, SerialSettings, Settings, TerminalType, WebLink,
     DEFAULT_BAUD_RATE, DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_DATA_BITS, DEFAULT_STOP_BITS,
-    FORWARD_OFF, MAX_ANTI_IDLE_SEND_BYTES, MAX_CONNECT_TIMEOUT_SECONDS, MAX_INTERVAL_SECONDS,
-    MAX_KEEPALIVE_MAX,
+    FORWARD_OFF, MAX_ANTI_IDLE_SEND_BYTES, MAX_BREAK_SEQUENCE_BYTES, MAX_CONNECT_TIMEOUT_SECONDS,
+    MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
 };
 pub use snippets::{ExpandError, Snippet, SNIPPETS_FILE};
 pub use watch::{Changes, WatchError, WatchOptions, WorkspaceWatcher};
@@ -136,7 +136,7 @@ const CUSTOM: &str = "custom";
 /// Where the app puts a built-in key that a host file does not have yet:
 /// right after the nearest key before it in this list that the file has.
 /// Keys the app does not know stay where they are.
-pub const HOST_KEY_ORDER: [&str; 58] = [
+pub const HOST_KEY_ORDER: [&str; 59] = [
     NAME,
     ADDRESS,
     PROTOCOL,
@@ -155,6 +155,7 @@ pub const HOST_KEY_ORDER: [&str; 58] = [
     KEEPALIVE_MAX,
     ANTI_IDLE,
     ANTI_IDLE_SEND,
+    BREAK_SEQUENCE,
     LOGGING,
     VERIFY_UPLOADS,
     AUTO_RECONNECT,
@@ -198,7 +199,7 @@ pub const HOST_KEY_ORDER: [&str; 58] = [
 ];
 
 /// The same for a folder's settings file.
-pub const FOLDER_KEY_ORDER: [&str; 46] = [
+pub const FOLDER_KEY_ORDER: [&str; 47] = [
     DESCRIPTION,
     TAGS,
     PLATFORM,
@@ -218,6 +219,7 @@ pub const FOLDER_KEY_ORDER: [&str; 46] = [
     KEEPALIVE_MAX,
     ANTI_IDLE,
     ANTI_IDLE_SEND,
+    BREAK_SEQUENCE,
     LOGGING,
     VERIFY_UPLOADS,
     AUTO_RECONNECT,
@@ -462,8 +464,8 @@ pub struct ResolvedHost {
     pub host: Host,
     pub settings: EffectiveSettings,
     /// What is guarded on it (#120), for a host that would type an
-    /// anti-idle text (#340): a text that runs a guarded command is never
-    /// typed. Worked out with the workspace's platform definitions, which
+    /// anti-idle text (#340) or a break sequence (#136): a text that runs a
+    /// guarded command is never typed. Worked out with the workspace's platform definitions, which
     /// the settings alone lack.
     #[serde(skip)]
     pub(crate) anti_idle_guard: Option<CommandGuard>,
@@ -669,19 +671,37 @@ impl ResolvedHost {
         let every = self.settings.anti_idle.value.duration()?;
         Some(AntiIdle {
             every,
-            send: self.settings.anti_idle_send.as_ref().map(|text| {
-                let production = self
-                    .settings
-                    .environment
-                    .as_ref()
-                    .is_some_and(|environment| environment.value == Environment::Production);
-                let text = AntiIdleText::new(text.value.clone()).on_production(production);
-                match &self.anti_idle_guard {
-                    Some(guard) => text.guarded_by(guard),
-                    None => text.guarded_by(&CommandGuard::everywhere()),
-                }
-            }),
+            send: self
+                .settings
+                .anti_idle_send
+                .as_ref()
+                .map(|text| self.typed_text(&text.value)),
         })
+    }
+
+    /// What Send break types in an SSH or raw TCP session to the host
+    /// (#136), checked against its command guard; `None` if nothing sets
+    /// one.
+    pub fn break_sequence(&self) -> Option<BreakSequence> {
+        self.settings
+            .break_sequence
+            .as_ref()
+            .map(|text| BreakSequence::from(self.typed_text(&text.value)))
+    }
+
+    /// A text the workspace has typed into the host: whether the host is
+    /// production, and whether the text runs a guarded command.
+    fn typed_text(&self, text: &str) -> AntiIdleText {
+        let production = self
+            .settings
+            .environment
+            .as_ref()
+            .is_some_and(|environment| environment.value == Environment::Production);
+        let text = AntiIdleText::new(text).on_production(production);
+        match &self.anti_idle_guard {
+            Some(guard) => text.guarded_by(guard),
+            None => text.guarded_by(&CommandGuard::everywhere()),
+        }
     }
 
     fn connect_timeout(&self) -> Duration {
@@ -1569,9 +1589,9 @@ impl Workspace {
             tags: &host.tags,
         });
         let settings = settings::resolve(&levels);
-        // Only a host that would type an anti-idle text needs its guard.
-        let anti_idle_guard = (settings.anti_idle.value.duration().is_some()
-            && settings.anti_idle_send.is_some())
+        // Only a host that would type a text of its settings needs its guard.
+        let anti_idle_guard = (settings.break_sequence.is_some()
+            || settings.anti_idle.value.duration().is_some() && settings.anti_idle_send.is_some())
         .then(|| {
             let platform = settings.platform.as_ref().map(|p| p.value.as_str());
             CommandGuard::for_platform(platform, &self.platforms)

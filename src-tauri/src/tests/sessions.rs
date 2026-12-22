@@ -87,6 +87,68 @@ fn an_ssh_host_opens_asks_for_its_key_and_logs_in_with_its_profile() {
     session.close();
 }
 
+/// Send break over SSH (#136): the first call answers the question and
+/// sends nothing, one with the yes to the text shown types it, and from
+/// then on the call alone does.
+#[test]
+fn a_break_over_ssh_asks_about_the_host_s_sequence_and_then_types_it() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&[(
+        "r1.yaml",
+        format!(
+            "address: 127.0.0.1\nport: {}\ncredential_profile: lab\nbreak_sequence: '~B'\n",
+            server.port()
+        ),
+    )]);
+    let app = TestApp::start();
+    open(&app, &root);
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    let mut session = app.open_session(json!({ "kind": "host", "id": host("r1.yaml") }));
+    assert_eq!(session.opened["record"]["breakSequence"], "~B");
+    let question = session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "question": question["id"], "decision": "trustOnce" }),
+    );
+    session.connected();
+    session.output_showing(&String::from_utf8_lossy(PROMPT));
+
+    let ask = json!({ "id": session.id, "approval": null });
+    let question = app.call("session_break", ask.clone());
+    assert_eq!(question["shown"], "~B", "{question}");
+    let other = json!({ "digest": "0".repeat(64), "always": true });
+    assert!(app
+        .invoke(
+            "session_break",
+            json!({ "id": session.id, "approval": other })
+        )
+        .is_err());
+    session.type_text("one\r");
+    let shown = session.output_showing("one");
+    assert!(!shown.contains("~B"), "{shown}");
+
+    let yes = json!({ "digest": question["digest"], "always": false });
+    let sent = app.call(
+        "session_break",
+        json!({ "id": session.id, "approval": yes }),
+    );
+    assert_eq!(sent, Value::Null);
+    assert_eq!(app.call("session_break", ask), Value::Null);
+    session.type_text("two\r");
+    session.output_showing("~B~Btwo");
+    session.close();
+}
+
 #[test]
 fn a_remote_forward_answer_names_its_question_and_the_forward_shown() {
     // #350: the command needs the question's id and the forward it showed;
