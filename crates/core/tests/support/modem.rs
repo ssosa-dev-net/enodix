@@ -60,6 +60,22 @@ pub struct Faults {
     /// is lost on the line: the device sends the EOT again, as a sender
     /// whose wait ran out, and needs that one acknowledged.
     pub lose_eot_ack: Option<usize>,
+    /// Receiving, answers a block that came in damaged (its number or its
+    /// check is wrong) with a NAK once the line is quiet, as a device does:
+    /// a line that changes bytes (#136). Otherwise that is the test's
+    /// failure.
+    pub refuse_damaged: bool,
+    /// Sending YMODEM, the headers name no size.
+    pub no_size: bool,
+    /// Sending, the file (of a batch, the last one) never ends: its data
+    /// comes round again and again.
+    pub endless: bool,
+    /// Sending YMODEM, a header not answered after this long goes out
+    /// again, this many times, as a sender whose wait ran out does.
+    pub resend_header: Option<(Duration, u32)>,
+    /// Receiving, the device says nothing at first and only listens for
+    /// this long ([`Seen::before`]).
+    pub listen_first: Option<Duration>,
 }
 
 /// A byte lost on the line: byte `index` of data block `block` (0 is its
@@ -101,6 +117,9 @@ pub struct Seen {
     pub crc: bool,
     /// The YMODEM headers, as sent or received (name, size field).
     pub headers: Vec<(String, String)>,
+    /// What the device received before it asked for the file
+    /// ([`Faults::listen_first`]).
+    pub before: Vec<u8>,
     /// What the device received after the transfer ended, for a short
     /// while (typed input held during it, a cancel's backspaces).
     pub after: Vec<u8>,
@@ -143,39 +162,51 @@ impl ModemDevice {
         faults: Faults,
     ) -> tokio::task::JoinHandle<Seen> {
         let line = device.line().expect("the device has no line");
-        tokio::task::spawn_blocking(move || {
-            let mut device = ModemDevice {
-                line,
-                pending: VecDeque::new(),
-                faults,
-                blocks: 0,
-                block_sizes: Vec::new(),
-                damaged: false,
-                start_damaged: false,
-                drops: faults.drop_byte.map_or(0, |drop| drop.times),
-                crc: false,
-                headers: Vec::new(),
-            };
-            let ended = match role {
-                Role::ReceiveXmodem => device.receive(false),
-                Role::ReceiveYmodem => device.receive(true),
-                Role::SendXmodem { data, large } => device.send_xmodem(&data, large),
-                Role::SendYmodem { files } => device.send_ymodem(&files),
-            };
-            let after = if ended == Ended::Silent {
-                Vec::new()
-            } else {
-                device.drain(Duration::from_millis(500))
-            };
-            Seen {
-                ended,
-                blocks: device.blocks,
-                block_sizes: device.block_sizes,
-                crc: device.crc,
-                headers: device.headers,
-                after,
-            }
-        })
+        tokio::task::spawn_blocking(move || Self::play(line, role, faults))
+    }
+
+    /// Plays `role` on `line` until it ends: what it saw.
+    pub fn play(line: TcpStream, role: Role, faults: Faults) -> Seen {
+        let mut device = ModemDevice {
+            line,
+            pending: VecDeque::new(),
+            faults,
+            blocks: 0,
+            block_sizes: Vec::new(),
+            damaged: false,
+            start_damaged: false,
+            drops: faults.drop_byte.map_or(0, |drop| drop.times),
+            crc: false,
+            headers: Vec::new(),
+        };
+        let before = faults
+            .listen_first
+            .map(|limit| device.drain(limit))
+            .unwrap_or_default();
+        if before.windows(2).any(|pair| pair == [CAN, CAN]) {
+            // A cancel while it only listened: taken once it reads.
+            device.pending.extend(&before);
+        }
+        let ended = match role {
+            Role::ReceiveXmodem => device.receive(false),
+            Role::ReceiveYmodem => device.receive(true),
+            Role::SendXmodem { data, large } => device.send_xmodem(&data, large),
+            Role::SendYmodem { files } => device.send_ymodem(&files),
+        };
+        let after = if ended == Ended::Silent {
+            Vec::new()
+        } else {
+            device.drain(Duration::from_millis(500))
+        };
+        Seen {
+            ended,
+            blocks: device.blocks,
+            block_sizes: device.block_sizes,
+            crc: device.crc,
+            headers: device.headers,
+            before,
+            after,
+        }
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -347,6 +378,22 @@ impl ModemDevice {
                 // A start request still on its way, or noise.
                 _ => continue,
             };
+            if self.faults.refuse_damaged {
+                let check = if self.crc { 2 } else { 1 };
+                let rest: Vec<u8> = (0..2 + size + check)
+                    .map_while(|_| self.byte(Duration::from_millis(200)))
+                    .collect();
+                let whole = self.crc
+                    && rest.len() == 4 + size
+                    && rest[0] == !rest[1]
+                    && crc16(&rest[2..2 + size]).to_be_bytes() == rest[2 + size..];
+                if whole {
+                    return Some((rest[0], rest[2..2 + size].to_vec()));
+                }
+                self.drain(Duration::from_millis(100));
+                self.write(&[NAK]);
+                continue;
+            }
             let header = self.bytes(2);
             let data = self.bytes(size);
             assert_eq!(header[0], !header[1], "a block number and its complement");
@@ -408,6 +455,7 @@ impl ModemDevice {
             packet.push(checksum(data));
         }
         let mut first = true;
+        let mut resend = self.faults.resend_header.filter(|_| !counted);
         loop {
             let mut sent = packet.clone();
             if damage && first {
@@ -424,6 +472,10 @@ impl ModemDevice {
                 if let Some(after) = drop.resend_after {
                     wait = after;
                 }
+            }
+            if let Some((after, times)) = resend.as_mut().filter(|(_, times)| *times > 0) {
+                *times -= 1;
+                wait = *after;
             }
             first = false;
             self.write(&sent);
@@ -459,10 +511,21 @@ impl ModemDevice {
     }
 
     /// Sends `data` in blocks from block 1, then EOT (twice for YMODEM).
-    /// `lose_ack`: the EOT's ACK is lost once ([`Faults::lose_eot_ack`]).
-    fn put_file(&mut self, data: &[u8], large: bool, batch: bool, lose_ack: bool) -> Option<Ended> {
+    /// `lose_ack`: the EOT's ACK is lost once ([`Faults::lose_eot_ack`]);
+    /// `last`: the last file, which [`Faults::endless`] never ends.
+    fn put_file(
+        &mut self,
+        data: &[u8],
+        large: bool,
+        batch: bool,
+        lose_ack: bool,
+        last: bool,
+    ) -> Option<Ended> {
+        let endless = last && self.faults.endless;
         let size = if large && self.crc { 1024 } else { 128 };
-        for (index, chunk) in data.chunks(size).enumerate() {
+        let rounds = if endless { usize::MAX } else { 1 };
+        let chunks = (0..rounds).flat_map(|_| data.chunks(size));
+        for (index, chunk) in chunks.enumerate() {
             if let Some(ended) = self.stop_before(self.blocks + 1) {
                 return Some(ended);
             }
@@ -503,7 +566,7 @@ impl ModemDevice {
             return Ended::CancelledBySession;
         };
         self.crc = crc;
-        self.put_file(data, large, false, false)
+        self.put_file(data, large, false, false, true)
             .unwrap_or(Ended::Done(Vec::new()))
     }
 
@@ -513,7 +576,11 @@ impl ModemDevice {
                 return Ended::CancelledBySession;
             };
             self.crc = crc;
-            let field = (data.len() + self.faults.overstate_size).to_string();
+            let field = if self.faults.no_size {
+                String::new()
+            } else {
+                (data.len() + self.faults.overstate_size).to_string()
+            };
             let mut header = name.as_bytes().to_vec();
             header.push(0);
             header.extend_from_slice(field.as_bytes());
@@ -526,7 +593,8 @@ impl ModemDevice {
                 return Ended::CancelledBySession;
             }
             let lose_ack = self.faults.lose_eot_ack == Some(index);
-            if let Some(ended) = self.put_file(data, true, true, lose_ack) {
+            if let Some(ended) = self.put_file(data, true, true, lose_ack, index + 1 == files.len())
+            {
                 return ended;
             }
         }

@@ -1,7 +1,7 @@
 //! ZMODEM over an SSH session (#135): `sz` and `rz` run in the test
 //! server's shell (a device of `support::zmodem` the channel is relayed
 //! to), offered, then received and sent, and the shell's prompt back
-//! after; telnet sessions and the other protocols over SSH are refused.
+//! after. The other protocols over SSH are in `console_server_transfer.rs`.
 
 mod support;
 
@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use enodix_core::session::{
     ModemProtocol, ReceiveLimits, SessionEvent, SessionEvents, SessionId, SessionManager,
-    SessionState, SessionTarget, TerminalSize, TransferAction, TransferDirection, TransferError,
-    TransferQuestion, TransferRequest, TransferState, TransferStatus, TransferTimeouts,
+    SessionState, SessionTarget, TerminalSize, TransferAction, TransferDirection, TransferQuestion,
+    TransferRequest, TransferState, TransferStatus, TransferTimeouts,
 };
 use support::zmodem::ZEnded;
 use support::{next_state, output_ending_with, TestSshServer, PROMPT, WAIT};
@@ -238,22 +238,4 @@ async fn a_flooding_rz_cannot_make_the_session_queue_without_end() {
         "the session sent {} bytes",
         seen[0].received
     );
-}
-
-#[tokio::test]
-async fn only_zmodem_runs_over_ssh() {
-    let server = TestSshServer::start().await;
-    let manager = support::manager();
-    let (id, _events) = open_shell(&manager, &server).await;
-    let folder = tempfile::tempdir().unwrap();
-    let refused = manager
-        .start_transfer(
-            id,
-            TransferRequest {
-                protocol: ModemProtocol::Ymodem,
-                ..request(TransferAction::Receive(folder.path().into()))
-            },
-        )
-        .await;
-    assert_eq!(refused, Err(TransferError::Unsupported));
 }

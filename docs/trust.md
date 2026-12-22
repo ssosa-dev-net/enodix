@@ -1999,6 +1999,12 @@ taken as its first and use the logins without asking.
   as nothing or turns the text around (U+202E can make `cfg.exe` read as
   `exe.gfc`). ZMODEM and YMODEM receives skip such a file by the same rule
   and list it, and the TFTP, SFTP and FTP servers refuse it.
+- **What a device sends with ZMODEM, YMODEM or XMODEM.** Only you start a
+  receive, but then the device decides what comes. A receive takes 1 GiB
+  and 100 files and asks before more; a file of no stated size, as every
+  XMODEM one, ends the transfer past that and is removed. 16 MiB are kept
+  free on the disk. Files of a batch that came whole before stay in the
+  folder you chose.
 - **The TFTP server while it runs.** TFTP has no login and no
   encryption. Whoever can send from an allowed address (or any address,
   if you ticked it), forged or not, can fetch every file of the served

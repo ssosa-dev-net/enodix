@@ -21,6 +21,7 @@
 //! | `pause <ms>` | prints nothing for `<ms>` milliseconds, then the prompt |
 //! | `terminal length 0` | prints nothing (paging off, for jobs, #134)      |
 //! | `show running-config` | prints [`TELNET_CONFIG`] (for config backups, #134) |
+//! | `rx`, `sx <n>`, `rb`, `sb <n>`, `rz`, `sz ...` | a file transfer program ([`super::transfer_programs`]) |
 //! | `exit`      | closes the connection                                    |
 //! | other       | prints [`UNKNOWN_COMMAND`] and the line as received      |
 //!
@@ -30,6 +31,12 @@
 //! BSD telnetd and IOS do, and counted ([`TestTelnetServer::probes`]).
 //! Output goes through a small bounded queue, so a client that stops
 //! reading stops a flood once the TCP buffers fill, as on a real device.
+//!
+//! A transfer program's bytes go through the telnet layer as a strict
+//! server's do (#136): unchanged in a direction the BINARY option (RFC 856)
+//! is agreed for, else as an NVT's, seven bits wide, CR LF one Enter and
+//! CR NUL a bare CR. What the server makes of the client's request for
+//! BINARY is [`BinaryMode`].
 //!
 //! Login takes [`USERNAME`] and [`PASSWORD`]; anything else prints
 //! [`LOGIN_INCORRECT`] and asks again. The password is never echoed. Each
@@ -52,6 +59,9 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 
+use super::modem::Seen;
+use super::transfer_programs::{Program, Record, Relayed};
+use super::zmodem::ZSeen;
 use super::{CTRL_C, FLOOD_LINE, INTERRUPTED, PASSWORD, USERNAME};
 
 pub const TELNET_PROMPT: &[u8] = b"test-telnet> ";
@@ -77,6 +87,7 @@ const WONT: u8 = 252;
 const WILL: u8 = 251;
 const SB: u8 = 250;
 const SE: u8 = 240;
+const BINARY: u8 = 0;
 const ECHO: u8 = 1;
 const SGA: u8 = 3;
 const TTYPE: u8 = 24;
@@ -104,6 +115,23 @@ pub enum EchoMode {
     Careless,
 }
 
+/// What the server makes of `WILL BINARY` and `DO BINARY` (RFC 856).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BinaryMode {
+    /// Agrees to both.
+    #[default]
+    Agrees,
+    /// Refuses both.
+    Refuses,
+    /// Takes binary data, but refuses to send it.
+    TakesOnly,
+    /// Never answers.
+    Silent,
+    /// Agrees to both, and turns both off again by itself once it took
+    /// this many bytes for a transfer program.
+    WithdrawsAfter(usize),
+}
+
 /// The pause between the pieces of a banner given in pieces.
 pub const BANNER_PAUSE: Duration = Duration::from_millis(60);
 
@@ -121,6 +149,10 @@ pub struct TestTelnetServer {
     logins: Arc<Mutex<Vec<Login>>>,
     enables: Secrets,
     handshakes: Arc<AtomicUsize>,
+    binary_mode: Arc<Mutex<BinaryMode>>,
+    binary: Arc<Mutex<(bool, bool)>>,
+    transfers: Arc<Record>,
+    before_breaks: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestTelnetServer {
@@ -203,6 +235,12 @@ impl TestTelnetServer {
         let enables = Secrets::default();
         let enabled = enables.clone();
         let banner = Arc::new(banner);
+        let binary_mode = Arc::<Mutex<BinaryMode>>::default();
+        let binary = Arc::<Mutex<(bool, bool)>>::default();
+        let transfers = Arc::<Record>::default();
+        let files = (binary_mode.clone(), binary.clone(), transfers.clone());
+        let before_breaks = Arc::<Mutex<Vec<String>>>::default();
+        let broken = before_breaks.clone();
         let handshakes = Arc::<AtomicUsize>::default();
         let shaken = handshakes.clone();
         let task = tokio::spawn(async move {
@@ -213,6 +251,10 @@ impl TestTelnetServer {
                     nops: nopped.clone(),
                     logins: tried.clone(),
                     enables: enabled.clone(),
+                    binary_mode: files.0.clone(),
+                    binary: files.1.clone(),
+                    transfers: files.2.clone(),
+                    before_breaks: broken.clone(),
                 };
                 let banner = banner.clone();
                 match tls.clone() {
@@ -240,7 +282,38 @@ impl TestTelnetServer {
             logins,
             enables,
             handshakes,
+            binary_mode,
+            binary,
+            transfers,
+            before_breaks,
         }
+    }
+
+    /// For each `IAC BRK`, on every connection, the last eight bytes of
+    /// data the client sent before it: where in what it typed it stands.
+    pub fn before_breaks(&self) -> Vec<String> {
+        self.before_breaks.lock().unwrap().clone()
+    }
+
+    /// From now on, what the server makes of a request for BINARY.
+    pub fn set_binary(&self, mode: BinaryMode) {
+        *self.binary_mode.lock().unwrap() = mode;
+    }
+
+    /// Whether BINARY is on, on the last connection to change it: for what
+    /// the client sends, and for what the server sends.
+    pub fn binary(&self) -> (bool, bool) {
+        *self.binary.lock().unwrap()
+    }
+
+    /// What each XMODEM or YMODEM program run in a shell saw, once it ended.
+    pub fn modem_seen(&self) -> Vec<Seen> {
+        self.transfers.modem()
+    }
+
+    /// What each ZMODEM program run in a shell saw, once it ended.
+    pub fn zmodem_seen(&self) -> Vec<ZSeen> {
+        self.transfers.zmodem()
     }
 
     /// How many TLS handshakes finished, over every connection (#133).
@@ -332,6 +405,9 @@ struct Device {
     terminal_type: String,
     /// How many `IAC BRK` came.
     breaks: usize,
+    /// The data the client sent, and where in it each break came.
+    heard: Vec<u8>,
+    before_breaks: Arc<Mutex<Vec<String>>>,
     /// Set while a flood runs; dropping it stops the flood.
     flood: Option<tokio::sync::oneshot::Sender<()>>,
     mode: EchoMode,
@@ -348,6 +424,19 @@ struct Device {
     enables: Secrets,
     /// `enable` was answered with [`ENABLE_SECRET`].
     privileged: bool,
+    binary_mode: Arc<Mutex<BinaryMode>>,
+    /// Whether the client's data is binary, and the server's.
+    binary: Arc<Mutex<(bool, bool)>>,
+    /// Held while data for the client is encoded and queued, so that BINARY
+    /// never changes between the two; whether the server's data is binary.
+    sends_binary: Arc<tokio::sync::Mutex<bool>>,
+    transfers: Arc<Record>,
+    /// The transfer program running.
+    program: Option<Relayed>,
+    /// What the client sent for it and is not handed on yet.
+    for_program: Vec<u8>,
+    /// How much it was given in all.
+    given: usize,
 }
 
 /// What the server counts over its connections.
@@ -356,6 +445,10 @@ struct Counters {
     nops: Arc<AtomicUsize>,
     logins: Arc<Mutex<Vec<Login>>>,
     enables: Secrets,
+    binary_mode: Arc<Mutex<BinaryMode>>,
+    binary: Arc<Mutex<(bool, bool)>>,
+    transfers: Arc<Record>,
+    before_breaks: Arc<Mutex<Vec<String>>>,
 }
 
 async fn serve(
@@ -370,7 +463,13 @@ async fn serve(
         nops,
         logins,
         enables,
+        binary_mode,
+        binary,
+        transfers,
+        before_breaks,
     } = counters;
+    // Agreed for each connection.
+    *binary.lock().unwrap() = (false, false);
     let (mut reader, writer) = tokio::io::split(socket);
     // Bounded, so that a flood waits for the client like a real device.
     let (output, queued) = mpsc::channel(4);
@@ -387,6 +486,8 @@ async fn serve(
         rows: 0,
         terminal_type: String::new(),
         breaks: 0,
+        heard: Vec::new(),
+        before_breaks,
         flood: None,
         mode,
         asks,
@@ -395,6 +496,13 @@ async fn serve(
         logins,
         enables,
         privileged: false,
+        binary_mode,
+        binary,
+        sends_binary: Arc::default(),
+        transfers,
+        program: None,
+        for_program: Vec::new(),
+        given: 0,
     };
     let mut greeting = if asks {
         vec![IAC, DO, TTYPE, IAC, DO, NAWS]
@@ -433,19 +541,43 @@ async fn serve(
             match device.receive(byte).await {
                 Ok(true) => {}
                 // `exit`, or the client went away.
-                Ok(false) | Err(()) => return,
+                Ok(false) | Err(()) => {
+                    // What came for a program before that still reaches it.
+                    let _ = device.hand_on().await;
+                    return;
+                }
             }
+        }
+        if device.hand_on().await.is_err() {
+            return;
         }
     }
 }
 
 async fn write_out(mut writer: impl AsyncWrite + Unpin, mut queued: mpsc::Receiver<Vec<u8>>) {
     while let Some(bytes) = queued.recv().await {
+        // Nothing to write is the end: the device cut the connection.
+        if bytes.is_empty() {
+            break;
+        }
         if writer.write_all(&bytes).await.is_err() {
             return;
         }
     }
     let _ = writer.shutdown().await;
+}
+
+/// What a transfer program says, as a network virtual terminal's output:
+/// seven bits wide, a CR not before a LF followed by a NUL.
+fn as_nvt(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for (at, &byte) in data.iter().enumerate() {
+        out.push(byte & 0x7F);
+        if byte & 0x7F == b'\r' && data.get(at + 1) != Some(&b'\n') {
+            out.push(0);
+        }
+    }
+    out
 }
 
 /// Doubles every `IAC` in data, as telnet requires.
@@ -468,6 +600,9 @@ impl Device {
     /// Takes one byte from the client; `false` once the connection should
     /// close.
     async fn receive(&mut self, byte: u8) -> Result<bool, ()> {
+        if matches!(self.parse, Parse::Data | Parse::Cr) && byte != IAC {
+            self.heard.push(byte);
+        }
         match self.parse {
             Parse::Data => self.data(byte).await,
             Parse::Cr => {
@@ -481,8 +616,19 @@ impl Device {
             Parse::Iac => {
                 self.parse = Parse::Data;
                 match byte {
+                    IAC if self.program.is_some() => {
+                        self.program_byte(IAC);
+                        return Ok(true);
+                    }
                     IAC => return self.character(IAC).await,
-                    BRK => self.breaks += 1,
+                    BRK => {
+                        self.breaks += 1;
+                        let last = &self.heard[self.heard.len().saturating_sub(8)..];
+                        self.before_breaks
+                            .lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(last).into_owned());
+                    }
                     NOP => {
                         self.nops.fetch_add(1, Ordering::SeqCst);
                     }
@@ -523,10 +669,104 @@ impl Device {
         }
     }
 
+    /// A byte of data for the transfer program running.
+    fn program_byte(&mut self, byte: u8) {
+        let binary = self.binary.lock().unwrap().0;
+        self.for_program
+            .push(if binary { byte } else { byte & 0x7F });
+    }
+
+    /// Gives the transfer program what came for it.
+    async fn hand_on(&mut self) -> Result<(), ()> {
+        if self.for_program.is_empty() {
+            return Ok(());
+        }
+        let bytes = std::mem::take(&mut self.for_program);
+        let Some(program) = &self.program else {
+            return Ok(());
+        };
+        program.write(&bytes);
+        self.given += bytes.len();
+        let mode = *self.binary_mode.lock().unwrap();
+        if matches!(mode, BinaryMode::WithdrawsAfter(most) if self.given >= most)
+            && self.binary() == (true, true)
+        {
+            self.set_client_binary(false);
+            self.send(vec![IAC, DONT, BINARY]).await?;
+            self.set_own_binary(false).await?;
+        }
+        Ok(())
+    }
+
+    fn binary(&self) -> (bool, bool) {
+        *self.binary.lock().unwrap()
+    }
+
+    fn set_client_binary(&self, on: bool) {
+        self.binary.lock().unwrap().0 = on;
+    }
+
+    /// Says `WILL` or `WONT BINARY`: what follows is so.
+    async fn set_own_binary(&self, on: bool) -> Result<(), ()> {
+        let mut sends = self.sends_binary.lock().await;
+        *sends = on;
+        self.binary.lock().unwrap().1 = on;
+        self.send(vec![IAC, if on { WILL } else { WONT }, BINARY])
+            .await
+    }
+
+    /// Runs `program`: what it says goes to the client, then the prompt (or
+    /// the connection goes).
+    fn start_program(&mut self, program: Program) {
+        let cuts = program.cuts;
+        let relayed = program.run(self.transfers.clone()).unwrap();
+        let (mut said, done) = relayed.reader().unwrap();
+        self.program = Some(relayed);
+        self.given = 0;
+        let output = self.output.clone();
+        let sends_binary = self.sends_binary.clone();
+        let prompt = self.prompt();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; 8192];
+            while let Ok(count) = said.read(&mut buffer).await {
+                if count == 0 {
+                    break;
+                }
+                let binary = sends_binary.lock().await;
+                let bytes = if *binary {
+                    escape(&buffer[..count])
+                } else {
+                    as_nvt(&buffer[..count])
+                };
+                if output.send(bytes).await.is_err() {
+                    break;
+                }
+            }
+            done.store(true, Ordering::SeqCst);
+            let _ = output
+                .send(if cuts {
+                    Vec::new()
+                } else {
+                    [b"\r\n", prompt].concat()
+                })
+                .await;
+        });
+    }
+
     async fn data(&mut self, byte: u8) -> Result<bool, ()> {
+        if self.program.as_ref().is_some_and(Relayed::ended) {
+            self.program = None;
+        }
         match byte {
             IAC => {
                 self.parse = Parse::Iac;
+                Ok(true)
+            }
+            _ if self.program.is_some() => {
+                if byte == b'\r' && !self.binary().0 {
+                    self.parse = Parse::Cr;
+                }
+                self.program_byte(byte);
                 Ok(true)
             }
             b'\r' => {
@@ -559,6 +799,32 @@ impl Device {
                 self.echoing = false;
                 self.send(vec![IAC, WONT, ECHO]).await?;
             }
+            (WILL | DO, BINARY) => {
+                let mode = *self.binary_mode.lock().unwrap();
+                match (verb, mode) {
+                    (_, BinaryMode::Silent) => {}
+                    (WILL, BinaryMode::Refuses) => self.send(vec![IAC, DONT, BINARY]).await?,
+                    (WILL, _) => {
+                        if !self.binary().0 {
+                            self.set_client_binary(true);
+                            self.send(vec![IAC, DO, BINARY]).await?;
+                        }
+                    }
+                    (_, BinaryMode::Refuses | BinaryMode::TakesOnly) => {
+                        self.send(vec![IAC, WONT, BINARY]).await?;
+                    }
+                    _ => {
+                        if !self.binary().1 {
+                            self.set_own_binary(true).await?;
+                        }
+                    }
+                }
+            }
+            (WONT, BINARY) if self.binary().0 => {
+                self.set_client_binary(false);
+                self.send(vec![IAC, DONT, BINARY]).await?;
+            }
+            (DONT, BINARY) if self.binary().1 => self.set_own_binary(false).await?,
             // Acknowledgements, and options it does not care about.
             _ => {}
         }
@@ -691,6 +957,10 @@ impl Device {
 
     /// Runs a shell command; `false` closes the connection.
     async fn run(&mut self, line: &[u8]) -> Result<bool, ()> {
+        if let Some(program) = Program::parse(&String::from_utf8_lossy(line)) {
+            self.start_program(program);
+            return Ok(true);
+        }
         let mut reply = match line {
             b"size" => format!("{}x{}\r\n", self.cols, self.rows).into_bytes(),
             b"term" => format!("{}\r\n", self.terminal_type).into_bytes(),

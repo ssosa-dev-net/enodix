@@ -1,5 +1,5 @@
-//! XMODEM and YMODEM file transfers on a serial session (#47), and
-//! ZMODEM on serial and SSH sessions (#135, `zmodem.rs`).
+//! XMODEM, YMODEM (#47) and ZMODEM (#135, `zmodem.rs`) file transfers on
+//! serial, SSH, telnet and raw TCP sessions (#136).
 //!
 //! The protocols are the ones consoles still speak to load an image or a
 //! config over the console port: XMODEM with its checksum, its CRC-16 and
@@ -7,8 +7,8 @@
 //! name and size and sends several files in one batch.
 //!
 //! [`Transfer`] is the protocol engine. It does no input or output of its
-//! own on the line: the serial transport (`serial.rs`) gives it what the
-//! device sent ([`Transfer::received`]) and the time when its deadline
+//! own on the line: the transport (`serial.rs`, `ssh.rs`,
+//! `telnet/files.rs`) gives it what the device sent ([`Transfer::received`]) and the time when its deadline
 //! passes ([`Transfer::tick`]), and writes out what it has to send
 //! ([`Transfer::take_output`]). While a transfer runs the session's output
 //! belongs to it: nothing reaches the terminal, and typed input waits
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::{QuestionId, SessionError};
+use super::{CloseReason, QuestionId, QuestionIds, SessionError};
 
 mod zmodem;
 
@@ -72,7 +72,7 @@ const EOT_QUIET: Duration = Duration::from_millis(250);
 /// empty header that ends a batch, before taking the batch as done.
 const END_OF_BATCH_WAIT: Duration = Duration::from_secs(2);
 
-/// The file transfer protocols a serial session speaks.
+/// The file transfer protocols a session speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ModemProtocol {
@@ -129,15 +129,18 @@ pub struct TransferRequest {
     /// other protocols, and a part file left before is never touched.
     #[serde(default)]
     pub resume: bool,
-    /// ZMODEM receiving: what the device may write before the user is
-    /// asked again, and the room kept free on the disk (#351).
+    /// Receiving: what the device may write before the user is asked
+    /// again (or the transfer ends), and the room kept free on the disk
+    /// (#351, #136).
     #[serde(default)]
     pub limits: ReceiveLimits,
 }
 
-/// What a ZMODEM receive takes before it asks the user again, and the
-/// room it keeps free on the disk (#351). A device is untrusted: the sizes
-/// and counts it states only make it ask sooner, never take more.
+/// What a receive takes before it asks the user again, and the room it
+/// keeps free on the disk (#351; XMODEM's and YMODEM's too, #136). A
+/// device is untrusted: the sizes and counts it states only make it ask
+/// sooner, never take more. XMODEM states nothing, so its one file is
+/// never asked about: past `bytes` the transfer ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ReceiveLimits {
@@ -148,9 +151,10 @@ pub struct ReceiveLimits {
     /// The files taken, skipped or cut short, before the user is asked
     /// whether to take more; never past [`MAX_RECEIVE_FILES`].
     pub files: usize,
-    /// The room left free on the disk beside each file: a file is skipped,
-    /// before it is made, unless the disk has its size (stated, or what is
-    /// left of `bytes`) and this.
+    /// The room left free on the disk beside each file: before it is made,
+    /// the disk must have its size (stated, or what is left of `bytes`, up
+    /// to 64 MiB) and this. ZMODEM skips a file there is no room for;
+    /// XMODEM does not start, and YMODEM, which cannot skip one, ends.
     pub keep_free: u64,
 }
 
@@ -168,11 +172,128 @@ impl Default for ReceiveLimits {
 pub const DEFAULT_RECEIVE_BYTES: u64 = 1024 * 1024 * 1024;
 /// [`ReceiveLimits::files`] unless the user says otherwise.
 pub const DEFAULT_RECEIVE_FILES: usize = 100;
-/// The most files one ZMODEM receive takes (or skips), whatever the user
-/// says.
+/// The most files one receive takes (or skips), whatever the user says.
 pub const MAX_RECEIVE_FILES: usize = 10_000;
 
-/// What a ZMODEM receive asks the user, holding the device's next file
+/// The room a file of no stated size needs free on the disk (beside the
+/// room kept free), at most: asking for all of a receive's total (1 GiB)
+/// would refuse every such file on a disk with less free.
+const UNSIZED_ROOM: u64 = 64 * 1024 * 1024;
+
+/// How often, in bytes written, an XMODEM or YMODEM receive looks again
+/// whether the disk still has the room to keep free.
+const ROOM_CHECK: u64 = 1024 * 1024;
+
+/// What a receive may still take: its limits as they stand (#351).
+struct Allowance {
+    /// Raised by each yes.
+    limits: ReceiveLimits,
+    /// What each yes adds: the limits first asked for (files; bytes beside
+    /// the larger file's own).
+    more_files: usize,
+    more_bytes: u64,
+    /// The bytes written in this transfer, towards `limits.bytes`.
+    taken: u64,
+}
+
+impl Allowance {
+    fn new(limits: ReceiveLimits) -> Self {
+        let limits = ReceiveLimits {
+            files: limits.files.clamp(1, MAX_RECEIVE_FILES),
+            ..limits
+        };
+        Self {
+            limits,
+            more_files: limits.files,
+            more_bytes: limits.bytes,
+            taken: 0,
+        }
+    }
+
+    fn left(&self) -> u64 {
+        self.limits.bytes.saturating_sub(self.taken)
+    }
+
+    /// The question a file waits on before it is taken, if any: `counted`
+    /// files came before it.
+    fn too_many(&self, counted: usize) -> Option<TransferQuestion> {
+        (counted >= self.limits.files).then(|| TransferQuestion::MoreFiles {
+            id: QuestionIds.next(),
+            files: counted,
+        })
+    }
+
+    /// The same for its size: larger than what is left, or of no stated
+    /// size with nothing left (it would end the batch at its first block).
+    fn too_large(&self, name: &str, size: Option<u64>) -> Option<TransferQuestion> {
+        let left = self.left();
+        size.map_or(left == 0, |size| size > left)
+            .then(|| TransferQuestion::Larger {
+                id: QuestionIds.next(),
+                file: name.to_string(),
+                size,
+                left,
+            })
+    }
+
+    /// The user's yes to `question`: as much again as first allowed, beside
+    /// the larger file itself.
+    fn allow_more(&mut self, question: &TransferQuestion) {
+        match question {
+            TransferQuestion::MoreFiles { .. } => {
+                self.limits.files = self
+                    .limits
+                    .files
+                    .saturating_add(self.more_files)
+                    .min(MAX_RECEIVE_FILES);
+            }
+            TransferQuestion::Larger { size, .. } => {
+                self.limits.bytes = self
+                    .taken
+                    .saturating_add(size.unwrap_or(0))
+                    .saturating_add(self.more_bytes)
+                    .max(self.limits.bytes);
+            }
+        }
+    }
+
+    /// Counts `bytes` about to be written of `file`; why not, if they pass
+    /// the total.
+    fn take(&mut self, bytes: u64, file: &str) -> Result<(), String> {
+        match self.taken.checked_add(bytes) {
+            Some(taken) if taken <= self.limits.bytes => {
+                self.taken = taken;
+                Ok(())
+            }
+            _ => Err(format!(
+                "the device sent more than the {} bytes this receive takes; {file} is not kept",
+                self.limits.bytes
+            )),
+        }
+    }
+
+    /// What is still to come of a file of no stated size, for
+    /// [`Allowance::no_room`]: it is bounded by the total as it comes.
+    fn unsized_room(&self) -> u64 {
+        self.left().min(UNSIZED_ROOM)
+    }
+
+    /// Why the disk of `folder` cannot take `coming` bytes more beside the
+    /// room kept free, as the TFTP server asks; `None` if it can (or does
+    /// not say).
+    fn no_room(&self, folder: &Path, coming: u64) -> Option<String> {
+        let needed = coming.saturating_add(self.limits.keep_free);
+        let free = crate::serve::names::free_space(folder)?;
+        (free < needed).then(|| {
+            format!(
+                "not enough free space ({free} bytes free, {needed} needed with the {} kept free)",
+                self.limits.keep_free
+            )
+        })
+    }
+}
+
+/// What a ZMODEM or YMODEM receive asks the user, holding the device's next file
 /// until answered ([`super::SessionManager::answer_transfer`]): the device
 /// is kept waiting meanwhile, at most [`TransferTimeouts::start`]. Each
 /// question has an `id` of its own; an answer naming another (a second
@@ -186,7 +307,8 @@ pub enum TransferQuestion {
     /// The device says `file` is `size` bytes, more than the `left` of the
     /// receive's total, or states no size when nothing is `left`: take
     /// it? Yes takes it, and as much again as the total first allowed; no
-    /// skips the file.
+    /// skips the file (ZMODEM) or ends the transfer (YMODEM, which cannot
+    /// skip one).
     Larger {
         id: QuestionId,
         file: String,
@@ -338,12 +460,13 @@ pub struct TransferStatus {
     /// ZMODEM receiving with [`TransferRequest::resume`]: the part file a
     /// file cut short was kept in, to go on with next time.
     pub kept: Vec<PathBuf>,
-    /// ZMODEM receiving: the limits as they stand (raised by each yes).
+    /// Receiving: the limits as they stand (raised by each yes).
     pub limits: Option<ReceiveLimits>,
     /// ZMODEM receiving: what the device said its batch holds, where it
     /// says.
     pub announced: Option<Announced>,
-    /// ZMODEM receiving: what the user is asked now, the transfer holding.
+    /// ZMODEM and YMODEM receiving: what the user is asked now, the
+    /// transfer holding.
     pub question: Option<TransferQuestion>,
 }
 
@@ -352,11 +475,8 @@ pub struct TransferStatus {
 pub enum TransferError {
     #[error(transparent)]
     Session(#[from] SessionError),
-    /// XMODEM and YMODEM run on serial sessions only, ZMODEM on serial
-    /// and SSH sessions.
-    #[error(
-        "XMODEM and YMODEM transfer files on serial sessions only, ZMODEM on serial and SSH sessions"
-    )]
+    /// A local shell, or the system ssh tab, which runs as one.
+    #[error("only serial, SSH, telnet and raw TCP sessions transfer files")]
     Unsupported,
     /// The session runs a transfer already.
     #[error("a transfer is already running on this session")]
@@ -423,9 +543,18 @@ pub(super) fn cancel_sequence() -> Vec<u8> {
     bytes
 }
 
-/// A file transfer in progress on a serial session.
+/// What a failure of the line says over SSH when not one block passed
+/// (#136): the shell's PTY may change bytes on the way, which no message
+/// of the device would tell.
+const OVER_SSH: &str = "no block got through: the terminal (PTY) the console server gives an SSH \
+     login may change bytes (CR into LF, control characters); use a port or a command of it that \
+     passes them unchanged";
+
+/// A file transfer in progress on a session.
 pub(super) struct Transfer {
     protocol: ModemProtocol,
+    /// Over an SSH shell: see [`OVER_SSH`].
+    over_ssh: bool,
     timeouts: TransferTimeouts,
     side: Side,
     status: TransferStatus,
@@ -507,17 +636,19 @@ impl Transfer {
                 )
             }
             TransferAction::Receive(to) => (
-                Side::Receive(Box::new(Receiver::new(protocol, to)?)),
+                Side::Receive(Box::new(Receiver::new(protocol, to, request.limits)?)),
                 TransferDirection::Receive,
                 None,
             ),
         };
         let limits = match &side {
             Side::ZmodemReceive(receiver) => Some(receiver.limits()),
-            _ => None,
+            Side::Receive(receiver) => Some(receiver.allowance.limits),
+            Side::Send(_) | Side::ZmodemSend(_) => None,
         };
         Ok(Self {
             protocol,
+            over_ssh: false,
             timeouts: request.timeouts,
             side,
             status: TransferStatus {
@@ -548,6 +679,20 @@ impl Transfer {
             unread: Vec::new(),
             unread_at: 0,
         })
+    }
+
+    /// The transfer goes over an SSH shell: a failure with no block passed
+    /// says what may be wrong there. ZMODEM's too: `rz` and `sz` set the PTY
+    /// they run on to pass bytes unchanged, but not the console server's
+    /// when they run on the device behind it.
+    pub(super) fn over_ssh(mut self) -> Self {
+        self.over_ssh = true;
+        self
+    }
+
+    /// How long the device is given for one answer.
+    pub(super) fn reply_wait(&self) -> Duration {
+        self.timeouts.reply
     }
 
     /// Starts: a receiver asks for the first block, a sender waits to be
@@ -651,8 +796,7 @@ impl Transfer {
         if self.ended() {
             return;
         }
-        self.output.extend(cancel_sequence());
-        self.end(TransferState::Cancelled { by_device: false });
+        self.stop();
         self.close_if_ended();
     }
 
@@ -664,8 +808,10 @@ impl Transfer {
             return;
         }
         let mut side = std::mem::replace(&mut self.side, Side::Send(Sender::new(Vec::new())));
-        if let Side::ZmodemReceive(receiver) = &mut side {
-            receiver.answer(self, question, yes, now);
+        match &mut side {
+            Side::ZmodemReceive(receiver) => receiver.answer(self, question, yes, now),
+            Side::Receive(receiver) => receiver.answer(self, question, yes, now),
+            Side::Send(_) | Side::ZmodemSend(_) => {}
         }
         self.side = side;
         self.close_if_ended();
@@ -679,6 +825,19 @@ impl Transfer {
         }
         self.fail(reason);
         self.close_if_ended();
+    }
+
+    /// The session ended for `reason`: by the user, that is a cancel; else
+    /// the transfer failed with it.
+    pub(super) fn cut_short(&mut self, reason: &CloseReason) {
+        self.give_up(match reason {
+            CloseReason::ClosedLocally => return self.cancel(),
+            CloseReason::RemoteExited { .. } => {
+                "the device closed the connection before the transfer ended"
+            }
+            CloseReason::PortLost { .. } => "the serial port was lost before the transfer ended",
+            _ => "the connection was lost before the transfer ended",
+        });
     }
 
     /// What to send to the device now.
@@ -752,6 +911,44 @@ impl Transfer {
         self.end(TransferState::Failed {
             reason: reason.into(),
         });
+    }
+
+    /// [`Transfer::fail`] for what the line may be to blame for: what was
+    /// sent came damaged, or was never answered.
+    fn fail_on_line(&mut self, reason: impl Into<String>) {
+        let mut reason = reason.into();
+        if self.over_ssh && self.status.blocks == 0 {
+            reason = format!("{reason}; {OVER_SSH}");
+        }
+        self.fail(reason);
+    }
+
+    /// Asks the user `question`, the transfer holding.
+    fn ask(&mut self, question: TransferQuestion) {
+        self.status.question = Some(question);
+        self.changed = true;
+    }
+
+    /// The question waiting, taken as answered, if it is the one named
+    /// `id`: the answer to another (a second click, or one made before this
+    /// question showed) is dropped, this one still asked.
+    fn answered(&mut self, id: QuestionId) -> Option<TransferQuestion> {
+        let answered = self.status.question.take_if(|asked| asked.id() == id)?;
+        self.changed = true;
+        Some(answered)
+    }
+
+    /// The user's no to a question that ends the transfer.
+    fn stop(&mut self) {
+        self.output.extend(cancel_sequence());
+        self.end(TransferState::Cancelled { by_device: false });
+    }
+
+    /// The files of the batch so far, skipped ones counted.
+    fn counted(&self) -> usize {
+        self.status
+            .files_done
+            .saturating_add(self.status.files_skipped)
     }
 
     /// A run of CAN bytes between blocks means the device cancelled.
@@ -963,7 +1160,7 @@ impl Sender {
                 if sent == Sent::Eot {
                     transfer.fail(end_not_confirmed(transfer, "kept refusing"));
                 } else {
-                    transfer.fail("the device kept refusing the file's blocks");
+                    transfer.fail_on_line("the device kept refusing the file's blocks");
                 }
                 return;
             }
@@ -1047,11 +1244,17 @@ impl Sender {
     fn timed_out(&mut self, transfer: &mut Transfer, now: Instant) {
         match std::mem::replace(&mut self.phase, SendPhase::DataRequest) {
             SendPhase::HeaderRequest | SendPhase::DataRequest => {
-                transfer.fail(format!(
+                let reason = format!(
                     "the device did not ask for the file within {}; start its {} receive first",
                     seconds(transfer.timeouts.start),
                     transfer.protocol.name()
-                ));
+                );
+                if transfer.status.state == TransferState::Running {
+                    // It took a header, and then never asked for the data.
+                    transfer.fail_on_line(reason);
+                } else {
+                    transfer.fail(reason);
+                }
             }
             // lrzsz's `rb` (and receivers like it) end without
             // acknowledging the empty header: every file is through.
@@ -1066,7 +1269,7 @@ impl Sender {
                     if sent == Sent::Eot {
                         transfer.fail(end_not_confirmed(transfer, "did not confirm"));
                     } else {
-                        transfer.fail("the device stopped answering");
+                        transfer.fail_on_line("the device stopped answering");
                     }
                 } else {
                     self.put(transfer, sent, packet, now);
@@ -1126,7 +1329,7 @@ impl ReceiveFile {
     /// A file that replaces `path` once complete, written beside it as
     /// `.<name>.part` (or `.<name>.2.part` and so on, if taken) meanwhile.
     fn replacing(path: PathBuf) -> io::Result<Self> {
-        let folder = path.parent().unwrap_or(Path::new("."));
+        let folder = folder_of(&path);
         let name = path
             .file_name()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file name"))?
@@ -1159,24 +1362,33 @@ impl ReceiveFile {
         })
     }
 
-    /// Takes a block's data; returns how many bytes of the file it held.
-    fn take(&mut self, data: &[u8]) -> io::Result<u64> {
-        match self.size {
-            Some(size) => {
-                let left = size.saturating_sub(self.written);
-                let useful = data.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-                self.file.write_all(&data[..useful])?;
-                self.written += useful as u64;
-                Ok(useful as u64)
-            }
-            None => {
-                if let Some(last) = self.last.replace(data.to_vec()) {
-                    self.file.write_all(&last)?;
-                }
-                self.written += data.len() as u64;
-                Ok(data.len() as u64)
-            }
+    /// How many bytes of a block's data are the file's: past the size its
+    /// header said, all is padding.
+    fn useful(&self, data: &[u8]) -> usize {
+        self.size.map_or(data.len(), |size| {
+            let left = size.saturating_sub(self.written);
+            data.len().min(usize::try_from(left).unwrap_or(usize::MAX))
+        })
+    }
+
+    /// Takes a block's data, the file's part of it.
+    fn take(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.size.is_some() {
+            self.file.write_all(data)?;
+        } else if let Some(last) = self.last.replace(data.to_vec()) {
+            self.file.write_all(&last)?;
         }
+        self.written += data.len() as u64;
+        Ok(())
+    }
+
+    /// Its name, as the messages say it.
+    fn name(&self) -> String {
+        self.path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
     }
 
     /// The end of the file: the held block without its padding, then the
@@ -1207,7 +1419,7 @@ impl ReceiveFile {
             if self.written < size {
                 return Err(format!(
                     "{} ended after {} of its {size} bytes",
-                    self.path.file_name().unwrap_or_default().to_string_lossy(),
+                    self.name(),
                     self.written
                 ));
             }
@@ -1243,6 +1455,12 @@ enum Expect {
 
 struct Receiver {
     to: PathBuf,
+    allowance: Allowance,
+    /// Bytes written since the disk's room was last looked at.
+    unchecked: u64,
+    /// YMODEM: a file's header held while the user is asked about it, and
+    /// since when.
+    held: Option<(Vec<u8>, Instant)>,
     /// XMODEM: the file already created at `to`.
     xmodem_file: Option<ReceiveFile>,
     current: Option<ReceiveFile>,
@@ -1283,7 +1501,12 @@ impl Drop for Receiver {
 }
 
 impl Receiver {
-    fn new(protocol: ModemProtocol, to: PathBuf) -> Result<Self, TransferError> {
+    fn new(
+        protocol: ModemProtocol,
+        to: PathBuf,
+        limits: ReceiveLimits,
+    ) -> Result<Self, TransferError> {
+        let allowance = Allowance::new(limits);
         let xmodem_file = if protocol.batch() {
             if !to.is_dir() {
                 return Err(file_error(&to, "not a folder"));
@@ -1293,10 +1516,16 @@ impl Receiver {
             if to.is_dir() {
                 return Err(file_error(&to, "a folder, not a file"));
             }
+            if let Some(reason) = allowance.no_room(folder_of(&to), allowance.unsized_room()) {
+                return Err(file_error(&to, reason));
+            }
             Some(ReceiveFile::replacing(to.clone()).map_err(|error| file_error(&to, error))?)
         };
         Ok(Self {
             to,
+            allowance,
+            unchecked: 0,
+            held: None,
             xmodem_file,
             current: None,
             skipping: false,
@@ -1340,6 +1569,9 @@ impl Receiver {
     }
 
     fn byte(&mut self, transfer: &mut Transfer, byte: u8, now: Instant) {
+        if self.held.is_some() {
+            return self.while_asked(transfer, byte);
+        }
         if let Some(since) = self.purging {
             // The line is not quiet yet; noise that never stops is given
             // up on after the reply timeout.
@@ -1383,7 +1615,7 @@ impl Receiver {
     /// After a read: a block half in waits [`TransferTimeouts::reply`] for
     /// the rest.
     fn after_input(&mut self, transfer: &mut Transfer, now: Instant) {
-        if !self.buffer.is_empty() {
+        if !self.buffer.is_empty() && self.held.is_none() {
             transfer.deadline = now + transfer.timeouts.reply;
         }
     }
@@ -1451,7 +1683,8 @@ impl Receiver {
         self.tries += 1;
         transfer.retried();
         if self.tries > transfer.timeouts.retries {
-            transfer.fail("too many damaged blocks; is the line clean, and its speed right?");
+            transfer
+                .fail_on_line("too many damaged blocks; is the line clean, and its speed right?");
             return;
         }
         transfer.send(&[NAK]);
@@ -1474,6 +1707,15 @@ impl Receiver {
             transfer.send(&[ACK]);
             transfer.end(TransferState::Done);
             return;
+        }
+        let counted = transfer.counted();
+        if counted >= MAX_RECEIVE_FILES {
+            return transfer.fail(format!(
+                "the device sent more than {MAX_RECEIVE_FILES} files"
+            ));
+        }
+        if let Some(question) = self.allowance.too_many(counted) {
+            return self.hold(transfer, data, question, now);
         }
         let given = &data[..name_end];
         let size = data.get(name_end + 1..).and_then(|rest| {
@@ -1504,6 +1746,13 @@ impl Receiver {
                 return;
             }
         };
+        if let Some(question) = self.allowance.too_large(&name, size) {
+            return self.hold(transfer, data, question, now);
+        }
+        let coming = size.unwrap_or_else(|| self.allowance.unsized_room());
+        if let Some(reason) = self.allowance.no_room(&self.to, coming) {
+            return transfer.fail(format!("{name}: {reason}"));
+        }
         let file = match free_file(&self.to, &name, size) {
             Ok(file) => file,
             Err(error) => {
@@ -1528,6 +1777,61 @@ impl Receiver {
         transfer.deadline = now + transfer.timeouts.reply;
     }
 
+    /// Holds the header of the file offered (its block's `data`) and asks
+    /// the user `question`. The device gets no answer meanwhile: it says
+    /// the header again as its own wait runs out.
+    fn hold(
+        &mut self,
+        transfer: &mut Transfer,
+        data: &[u8],
+        question: TransferQuestion,
+        now: Instant,
+    ) {
+        self.held = Some((data.to_vec(), now));
+        transfer.ask(question);
+        transfer.deadline = now + transfer.timeouts.start;
+    }
+
+    /// A byte while the user is asked: the header said again is dropped, a
+    /// cancel is not.
+    fn while_asked(&mut self, transfer: &mut Transfer, byte: u8) {
+        if self.buffer.is_empty() {
+            if !transfer.cancel_byte(byte) && matches!(byte, SOH | STX) {
+                self.buffer.push(byte);
+            }
+            return;
+        }
+        self.buffer.push(byte);
+        if self.buffer.len() == self.packet_length(self.buffer[0]) {
+            self.buffer.clear();
+        }
+    }
+
+    /// The user's answer to the question asked, if it names it.
+    fn answer(&mut self, transfer: &mut Transfer, id: QuestionId, yes: bool, now: Instant) {
+        if self.held.is_none() {
+            return;
+        }
+        let Some(question) = transfer.answered(id) else {
+            return;
+        };
+        let Some((header, _)) = self.held.take() else {
+            return;
+        };
+        if !yes {
+            // YMODEM cannot skip a file: the sender would send all of it.
+            return transfer.stop();
+        }
+        self.allowance.allow_more(&question);
+        transfer.status.limits = Some(self.allowance.limits);
+        if self.buffer.is_empty() {
+            self.header(transfer, &header, now);
+        } else {
+            // Half of the header said again is in: answered once it is whole.
+            transfer.deadline = now + transfer.timeouts.reply;
+        }
+    }
+
     fn data(&mut self, transfer: &mut Transfer, data: &[u8], now: Instant) {
         self.tries = 0;
         let file = if transfer.protocol.batch() {
@@ -1547,19 +1851,34 @@ impl Receiver {
             transfer.fail("a block came before the file's header");
             return;
         };
-        match file.take(data) {
-            Ok(bytes) => {
-                transfer.status.blocks += 1;
-                transfer.status.file_bytes += bytes;
-                transfer.status.bytes += bytes;
-                transfer.changed = true;
-            }
-            Err(error) => {
-                let reason = format!("cannot write {}: {error}", file.path.display());
-                transfer.fail(reason);
-                return;
-            }
+        let data = &data[..file.useful(data)];
+        let bytes = data.len() as u64;
+        // Never past the total, whatever the device said of the file (or
+        // did not), nor into the room kept free as it grows.
+        self.unchecked += bytes;
+        let refused = self
+            .allowance
+            .take(bytes, &file.name())
+            .err()
+            .or_else(|| {
+                if self.unchecked < ROOM_CHECK {
+                    return None;
+                }
+                self.unchecked = 0;
+                let reason = self.allowance.no_room(folder_of(&file.path), 0)?;
+                Some(format!("{}: {reason}; it is not kept", file.name()))
+            })
+            .or_else(|| {
+                let error = file.take(data).err()?;
+                Some(format!("cannot write {}: {error}", file.path.display()))
+            });
+        if let Some(reason) = refused {
+            return transfer.fail(reason);
         }
+        transfer.status.blocks += 1;
+        transfer.status.file_bytes += bytes;
+        transfer.status.bytes += bytes;
+        transfer.changed = true;
         self.number = self.number.wrapping_add(1);
         self.expect = Expect::Data;
         transfer.send(&[ACK]);
@@ -1623,6 +1942,13 @@ impl Receiver {
     }
 
     fn timed_out(&mut self, transfer: &mut Transfer, now: Instant) {
+        if let Some((_, since)) = self.held {
+            transfer.deadline = since + transfer.timeouts.start;
+            if now >= transfer.deadline {
+                transfer.fail(no_answer(transfer));
+            }
+            return;
+        }
         if self.purging.take().is_some() {
             self.refuse(transfer, now);
             return;
@@ -1639,11 +1965,17 @@ impl Receiver {
                 } else {
                     "the device did not start sending"
                 };
-                transfer.fail(format!(
+                let reason = format!(
                     "{what} within {}; start its {} send first",
                     seconds(transfer.timeouts.start),
                     transfer.protocol.name()
-                ));
+                );
+                if self.answered {
+                    // Something came, never a whole block.
+                    transfer.fail_on_line(reason);
+                } else {
+                    transfer.fail(reason);
+                }
             } else {
                 self.ask(transfer, now);
             }
@@ -1652,7 +1984,7 @@ impl Receiver {
         self.tries += 1;
         transfer.retried();
         if self.tries > transfer.timeouts.retries {
-            transfer.fail("the device stopped sending");
+            transfer.fail_on_line("the device stopped sending");
             return;
         }
         let ask = if self.expect == Expect::Header {
@@ -1673,6 +2005,21 @@ impl Receiver {
             file.discard();
         }
     }
+}
+
+/// Why a receive ended whose question nobody answered.
+fn no_answer(transfer: &Transfer) -> String {
+    format!(
+        "no answer within {}; the transfer stopped",
+        seconds(transfer.timeouts.start)
+    )
+}
+
+/// The folder `path` is in, for a name alone the current one.
+fn folder_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 fn create_new(path: &Path) -> io::Result<File> {
@@ -1718,5 +2065,42 @@ mod tests {
     #[test]
     fn crc16_is_the_xmodem_one() {
         assert_eq!(crc16(b"123456789"), 0x31C3);
+    }
+
+    /// The disk filling up while a file of no stated size grows (by another
+    /// program, say) ends the receive, though the room was there at its
+    /// start: here the room to keep rises instead.
+    #[test]
+    fn a_growing_file_stops_once_the_room_to_keep_free_is_gone() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut transfer = Transfer::new(TransferRequest {
+            protocol: ModemProtocol::Xmodem1k,
+            action: TransferAction::Receive(folder.path().join("image.bin")),
+            timeouts: TransferTimeouts::default(),
+            resume: false,
+            limits: ReceiveLimits {
+                keep_free: 0,
+                ..ReceiveLimits::default()
+            },
+        })
+        .unwrap();
+        let now = Instant::now();
+        transfer.start(now);
+        transfer.received(&packet(1, &[7; 1024], true), now);
+        let Side::Receive(receiver) = &mut transfer.side else {
+            panic!("a receive");
+        };
+        receiver.allowance.limits.keep_free = u64::MAX;
+        let mut blocks = 1u64;
+        while !transfer.ended() {
+            blocks += 1;
+            assert!(blocks <= ROOM_CHECK / 1024, "it was not looked at again");
+            transfer.received(&packet(blocks as u8, &[7; 1024], true), now);
+        }
+        let TransferState::Failed { reason } = transfer.take_status().unwrap().state else {
+            panic!("it should have failed");
+        };
+        assert!(reason.contains("not enough free space"), "{reason}");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
     }
 }

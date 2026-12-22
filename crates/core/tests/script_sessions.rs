@@ -230,6 +230,51 @@ impl Lab {
     }
 }
 
+/// A script's send during a file transfer (#136) waits for its end, as what
+/// the user types does: none of it lands in the file.
+#[tokio::test]
+async fn a_send_during_a_file_transfer_waits_for_its_end() {
+    use enodix_core::session::{ModemProtocol, TransferAction, TransferRequest};
+    let mut lab = Lab::new();
+    let (id, shown) = lab.open("r1", None).await;
+    let (_grant, run) = lab.run();
+    lab.granted(&run, &["r1"]).await;
+    lab.manager.write(id, b"rx-slow\r".to_vec()).unwrap();
+    shown.shows("rx-slow\r\n").await;
+    let file = lab._temp.path().join("image.bin");
+    std::fs::write(&file, vec![0x55; 3000]).unwrap();
+    let request = TransferRequest {
+        protocol: ModemProtocol::Xmodem1k,
+        action: TransferAction::Send(vec![file]),
+        timeouts: Default::default(),
+        resume: false,
+        limits: Default::default(),
+    };
+    lab.manager.start_transfer(id, request).await.unwrap();
+    let scripts = lab.scripts.clone();
+    let sending =
+        tokio::spawn(async move { scripts.send(&run, id, "from-the-script", true).await });
+
+    let until = Instant::now() + WAIT;
+    let seen = loop {
+        if let Some(seen) = lab.servers[0].quirks().modem_seen().first() {
+            break seen.clone();
+        }
+        assert!(Instant::now() < until, "the transfer never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let support::modem::Ended::Done(files) = &seen.ended else {
+        panic!("{seen:?}");
+    };
+    let mut padded = vec![0x55; 3000];
+    padded.resize(3072, support::modem::SUB);
+    assert_eq!(files[0].1, padded);
+    assert_eq!(seen.before, b"");
+    let after = String::from_utf8_lossy(&seen.after).into_owned();
+    assert!(after.starts_with("from-the-script"), "{after:?}");
+    sending.await.unwrap().unwrap();
+}
+
 fn refusal<T: std::fmt::Debug>(result: Result<T, ScriptError>) -> String {
     result.unwrap_err().to_string()
 }

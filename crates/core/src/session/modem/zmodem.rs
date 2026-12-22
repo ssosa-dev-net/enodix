@@ -22,10 +22,10 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::super::{QuestionId, QuestionIds};
+use super::super::QuestionId;
 use super::{
-    crc16, create_new, seconds, Announced, ReceiveLimits, SendFile, Transfer, TransferDirection,
-    TransferQuestion, TransferState, MAX_RECEIVE_FILES,
+    crc16, create_new, no_answer, seconds, Allowance, Announced, ReceiveLimits, SendFile, Transfer,
+    TransferDirection, TransferQuestion, TransferState, MAX_RECEIVE_FILES,
 };
 
 const ZPAD: u8 = b'*';
@@ -89,10 +89,6 @@ const CANCEL_RUN: usize = 5;
 /// (19 bytes more), must fit the 255 bytes of a name on every system;
 /// a longer one is skipped, not the batch failed.
 const MAX_NAME: usize = 255 - 19;
-/// The room a file of no stated size needs free on the disk (beside the
-/// room kept free), at most: asking for all of a receive's total (1 GiB)
-/// would skip every such file on a disk with less free.
-const UNSIZED_ROOM: u64 = 64 * 1024 * 1024;
 /// How long a receiver waits for the sender's closing "OO".
 const OVER_AND_OUT: Duration = Duration::from_secs(1);
 /// How many times a sender says ZFIN before taking the batch as done.
@@ -920,7 +916,8 @@ impl Sender {
                     self.tries += 1;
                     transfer.retried();
                     if self.tries > transfer.timeouts.retries {
-                        return transfer.fail("the device kept asking for the file's data again");
+                        return transfer
+                            .fail_on_line("the device kept asking for the file's data again");
                     }
                 } else if position > 0 {
                     // The device has the start of it: the rest goes.
@@ -1078,7 +1075,7 @@ impl Sender {
         self.tries += 1;
         transfer.retried();
         if self.tries > transfer.timeouts.retries {
-            return transfer.fail("the device stopped answering");
+            return transfer.fail_on_line("the device stopped answering");
         }
         match self.phase {
             SendPhase::Init => self.ask(transfer, now),
@@ -1326,14 +1323,11 @@ pub(super) struct Receiver {
     /// The ZFILE subpacket, once in.
     tries: u32,
     asking_since: Instant,
-    /// The limits as they stand, raised by each yes (#351).
-    limits: ReceiveLimits,
-    /// What each yes adds: the limits first asked for (files; bytes beside
-    /// the larger file's own).
-    more_files: usize,
-    more_bytes: u64,
-    /// The bytes written in this transfer, towards `limits.bytes`.
-    taken: u64,
+    /// What it may still take (#351).
+    allowance: Allowance,
+    /// Whether a frame came damaged: the device sends, so the line may be
+    /// what is wrong.
+    came_damaged: bool,
     /// The file cut short passed the total, or could not be written (a
     /// full disk): its part file goes, resume or not.
     over_total: bool,
@@ -1349,10 +1343,6 @@ impl Drop for Receiver {
 
 impl Receiver {
     pub(super) fn new(folder: PathBuf, resume: bool, limits: ReceiveLimits) -> Self {
-        let limits = ReceiveLimits {
-            files: limits.files.clamp(1, MAX_RECEIVE_FILES),
-            ..limits
-        };
         Self {
             folder,
             resume,
@@ -1362,10 +1352,8 @@ impl Receiver {
             reading: None,
             tries: 0,
             asking_since: Instant::now(),
-            limits,
-            more_files: limits.files,
-            more_bytes: limits.bytes,
-            taken: 0,
+            allowance: Allowance::new(limits),
+            came_damaged: false,
             over_total: false,
             held: Vec::new(),
         }
@@ -1373,7 +1361,7 @@ impl Receiver {
 
     /// The limits as they stand.
     pub(super) fn limits(&self) -> ReceiveLimits {
-        self.limits
+        self.allowance.limits
     }
 
     #[cfg(test)]
@@ -1412,9 +1400,13 @@ impl Receiver {
         match self.decoder.feed(byte) {
             Some(Event::Header(header)) => self.header(transfer, header, now),
             Some(Event::Data { data, end }) => self.data(transfer, &data, end, now),
-            Some(Event::BadData) => self.damaged(transfer, now),
+            Some(Event::BadData) => {
+                self.came_damaged = true;
+                self.damaged(transfer, now);
+            }
             Some(Event::Cancel) => transfer.end(TransferState::Cancelled { by_device: true }),
-            Some(Event::BadHeader) | None => {}
+            Some(Event::BadHeader) => self.came_damaged = true,
+            None => {}
         }
     }
 
@@ -1518,10 +1510,7 @@ impl Receiver {
         if !matches!(self.phase, ReceivePhase::Init) {
             return;
         }
-        let counted = transfer
-            .status
-            .files_done
-            .saturating_add(transfer.status.files_skipped);
+        let counted = transfer.counted();
         if counted >= MAX_RECEIVE_FILES {
             return transfer.fail(format!(
                 "the device sent more than {MAX_RECEIVE_FILES} files"
@@ -1565,16 +1554,8 @@ impl Receiver {
                 transfer.changed = true;
             }
         }
-        if counted >= self.limits.files {
-            return self.hold(
-                transfer,
-                info,
-                TransferQuestion::MoreFiles {
-                    id: QuestionIds.next(),
-                    files: counted,
-                },
-                now,
-            );
+        if let Some(question) = self.allowance.too_many(counted) {
+            return self.hold(transfer, info, question, now);
         }
         let name = match checked_name(given) {
             Ok(name) => name,
@@ -1586,23 +1567,13 @@ impl Receiver {
             let reason = format!("{name}: larger than the 4 GiB ZMODEM can send");
             return self.refuse(transfer, reason, now);
         }
-        let left = self.limits.bytes.saturating_sub(self.taken);
-        // Larger than what is left, or of no stated size with nothing left
-        // (it would fail the batch at its first block): asked.
-        if size.map_or(left == 0, |size| size > left) {
-            let question = TransferQuestion::Larger {
-                id: QuestionIds.next(),
-                file: name,
-                size,
-                left,
-            };
+        if let Some(question) = self.allowance.too_large(&name, size) {
             return self.hold(transfer, info, question, now);
         }
-        // Room for it on the disk, as the TFTP server asks, beside the room
-        // kept free: what is still to come of its stated size (less the part
-        // file it goes on with), or for a file of no stated size what is
-        // left of the total up to `UNSIZED_ROOM` (it is bounded by the total
-        // as it comes, and a full disk fails it and removes its part file).
+        // Room for it on the disk beside the room kept free: what is still
+        // to come of its stated size (less the part file it goes on with),
+        // or some for a file of no stated size (a full disk fails it and
+        // removes its part file).
         let coming = match size {
             Some(size) => size.saturating_sub(Incoming::resumable(
                 &self.folder,
@@ -1610,18 +1581,10 @@ impl Receiver {
                 (size, modified),
                 self.resume,
             )),
-            None => left.min(UNSIZED_ROOM),
+            None => self.allowance.unsized_room(),
         };
-        let needed = coming.saturating_add(self.limits.keep_free);
-        if let Some(free) = crate::serve::names::free_space(&self.folder) {
-            if free < needed {
-                let reason = format!(
-                    "{name}: not enough free space ({free} bytes free, {needed} needed with \
-                     the {} kept free)",
-                    self.limits.keep_free
-                );
-                return self.refuse(transfer, reason, now);
-            }
+        if let Some(reason) = self.allowance.no_room(&self.folder, coming) {
+            return self.refuse(transfer, format!("{name}: {reason}"), now);
         }
         let incoming = match Incoming::open(&self.folder, &name, (size, modified), self.resume) {
             Ok(incoming) => incoming,
@@ -1649,27 +1612,18 @@ impl Receiver {
         let Some(file) = &mut self.current else {
             return;
         };
-        let taken = self
-            .taken
-            .checked_add(data.len() as u64)
-            .filter(|taken| *taken <= self.limits.bytes);
-        let Some(taken) = taken else {
+        if let Err(reason) = self.allowance.take(data.len() as u64, &file.name) {
             // Past the total: the transfer ends, and what it wrote of the
             // file goes, resume or not.
             self.over_total = true;
-            let reason = format!(
-                "the device sent more than the {} bytes this receive takes; {} is not kept",
-                self.limits.bytes, file.name
-            );
             return transfer.fail(reason);
-        };
+        }
         if let Err(reason) = file.write(data) {
             // The disk full, say: what it holds of the file is no use to
             // keep.
             self.over_total = true;
             return transfer.fail(reason);
         }
-        self.taken = taken;
         self.tries = 0;
         transfer.status.blocks += 1;
         transfer.status.file_bytes = file.written;
@@ -1742,7 +1696,7 @@ impl Receiver {
         self.tries += 1;
         transfer.retried();
         if self.tries > transfer.timeouts.retries {
-            return transfer.fail("too many damaged frames; is the line clean?");
+            return transfer.fail_on_line("too many damaged frames; is the line clean?");
         }
         let position = self.current.as_ref().map_or(0, |file| file.written);
         transfer.send(&hex_header(Header::at(ZRPOS, position)));
@@ -1754,10 +1708,7 @@ impl Receiver {
             ReceivePhase::Closing { .. } => transfer.end(TransferState::Done),
             ReceivePhase::Asking { since } => {
                 if now >= since + transfer.timeouts.start {
-                    transfer.fail(format!(
-                        "no answer within {}; the transfer stopped",
-                        seconds(transfer.timeouts.start)
-                    ));
+                    transfer.fail(no_answer(transfer));
                 } else {
                     self.keep_offering(transfer, since, now);
                 }
@@ -1769,10 +1720,15 @@ impl Receiver {
                     } else {
                         "the device did not start sending"
                     };
-                    transfer.fail(format!(
+                    let reason = format!(
                         "{what} within {}; start its sz first",
                         seconds(transfer.timeouts.start)
-                    ));
+                    );
+                    if self.came_damaged {
+                        transfer.fail_on_line(reason);
+                    } else {
+                        transfer.fail(reason);
+                    }
                 } else {
                     self.ask(transfer, now);
                 }
@@ -1781,7 +1737,7 @@ impl Receiver {
                 self.tries += 1;
                 transfer.retried();
                 if self.tries > transfer.timeouts.retries {
-                    return transfer.fail("the device stopped sending");
+                    return transfer.fail_on_line("the device stopped sending");
                 }
                 self.decoder.hunt();
                 self.reading = None;
@@ -1839,8 +1795,7 @@ impl Receiver {
     ) {
         self.held = info.to_vec();
         self.phase = ReceivePhase::Asking { since: now };
-        transfer.status.question = Some(question);
-        transfer.changed = true;
+        transfer.ask(question);
         transfer.deadline = now + REQUEST_INTERVAL.min(transfer.timeouts.reply);
     }
 
@@ -1863,42 +1818,19 @@ impl Receiver {
         if !matches!(self.phase, ReceivePhase::Asking { .. }) {
             return;
         }
-        // Another question's answer (a second click, or one made before
-        // this question showed): dropped, this one still asked.
-        if transfer.status.question.as_ref().map(TransferQuestion::id) != Some(id) {
-            return;
-        }
-        let Some(question) = transfer.status.question.take() else {
+        let Some(question) = transfer.answered(id) else {
             return;
         };
         let info = std::mem::take(&mut self.held);
-        transfer.changed = true;
         self.phase = ReceivePhase::Init;
         self.asking_since = now;
         match (question, yes) {
-            (TransferQuestion::MoreFiles { .. }, true) => {
-                self.limits.files = self
-                    .limits
-                    .files
-                    .saturating_add(self.more_files)
-                    .min(MAX_RECEIVE_FILES);
-                transfer.status.limits = Some(self.limits);
+            (question, true) => {
+                self.allowance.allow_more(&question);
+                transfer.status.limits = Some(self.allowance.limits);
                 self.file(transfer, &info, now);
             }
-            (TransferQuestion::MoreFiles { .. }, false) => {
-                transfer.output.extend(super::cancel_sequence());
-                transfer.end(TransferState::Cancelled { by_device: false });
-            }
-            (TransferQuestion::Larger { size, .. }, true) => {
-                // It, and as much again as first allowed.
-                self.limits.bytes = self
-                    .taken
-                    .saturating_add(size.unwrap_or(0))
-                    .saturating_add(self.more_bytes)
-                    .max(self.limits.bytes);
-                transfer.status.limits = Some(self.limits);
-                self.file(transfer, &info, now);
-            }
+            (TransferQuestion::MoreFiles { .. }, false) => transfer.stop(),
             (TransferQuestion::Larger { file, size, .. }, false) => {
                 let reason = match size {
                     Some(size) => format!("{file}: {size} bytes, more than you agreed to take"),
