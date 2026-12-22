@@ -89,19 +89,30 @@ pub fn sweep_leftovers() {
 
 /// Removes the test prefixes whose every entry was last written more than
 /// `age` ago: a prefix with one younger entry is a running test's, and is
-/// kept whole. A prefix is removed through [`KeychainStore::remove_all`]
-/// (so it takes turns with every other process), and only if every name
-/// under it starts with the prefix exactly as written (Credential
-/// Manager's filter ignores case). Returns how many prefixes were removed.
+/// kept whole. Each entry is deleted by its name as Windows gives it, in
+/// turn with every other process, so that one the app's own removal cannot
+/// take ([`UndeletableEntry`]) goes too; and only if every name under the
+/// prefix starts with it exactly as written (Credential Manager's filter
+/// ignores case). A prefix that cannot be removed does not keep the others
+/// from it. Returns how many prefixes were removed, or the last error.
 #[cfg(windows)]
 pub fn sweep(age: Duration) -> Result<usize, String> {
+    sweep_under(TEST_PREFIX, age)
+}
+
+/// [`sweep`] of the prefixes that start with `start`.
+#[cfg(windows)]
+pub fn sweep_under(start: &str, age: Duration) -> Result<usize, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
     // Per prefix: whether every entry is old and named exactly so.
     let mut prefixes: BTreeMap<String, bool> = BTreeMap::new();
-    for (target, written) in entries(&format!("{TEST_PREFIX}*"))? {
+    for Found {
+        target, written, ..
+    } in entries(&format!("{start}*"))?
+    {
         let Some(prefix) = prefix_of(&target) else {
             continue;
         };
@@ -109,31 +120,60 @@ pub fn sweep(age: Duration) -> Result<usize, String> {
         *prefixes.entry(prefix.to_owned()).or_insert(true) &= old;
     }
     let mut removed = 0;
-    for (prefix, all_old) in prefixes {
-        if !all_old {
-            continue;
+    let mut failed = None;
+    for (prefix, _) in prefixes.into_iter().filter(|(_, all_old)| *all_old) {
+        match remove_prefix(&prefix) {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            // The others would wait as long for nothing.
+            Err(error) if error == NO_TURN => return Err(error),
+            Err(error) => failed = Some(format!("{prefix}: {error}")),
         }
-        // The filter ignores case: every name it matches must start with
-        // the prefix exactly, or the prefix is left alone.
-        let exact = [format!("{prefix}:*"), format!("{prefix}.secret:*")]
-            .iter()
-            .map(|filter| entries(filter))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .all(|(target, _)| {
-                target.starts_with(&format!("{prefix}:"))
-                    || target.starts_with(&format!("{prefix}.secret:"))
-            });
-        if !exact {
-            continue;
-        }
-        KeychainStore::new(prefix)
-            .remove_all()
-            .map_err(|error| error.to_string())?;
-        removed += 1;
     }
-    Ok(removed)
+    failed.map_or(Ok(removed), Err)
+}
+
+/// Deletes every entry under `prefix`; `false`, and none, if the filter
+/// also matches a name that does not start with it exactly as written.
+#[cfg(windows)]
+fn remove_prefix(prefix: &str) -> Result<bool, String> {
+    // The filter ignores case: every name it matches must start with
+    // the prefix exactly, or the prefix is left alone.
+    let mut found = entries(&format!("{prefix}:*"))?;
+    found.extend(entries(&format!("{prefix}.secret:*"))?);
+    let exact = found.iter().all(|entry| {
+        entry.target.starts_with(&format!("{prefix}:"))
+            || entry.target.starts_with(&format!("{prefix}.secret:"))
+    });
+    if !exact {
+        return Ok(false);
+    }
+    for entry in &found {
+        delete_exactly(&entry.name)?;
+    }
+    Ok(true)
+}
+
+/// Deletes the generic credential of that NUL-terminated name, in turn; one
+/// that is gone already is no error. Only under [`TEST_PREFIX`].
+#[cfg(windows)]
+fn delete_exactly(name: &[u16]) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
+    use windows_sys::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
+
+    let start: Vec<u16> = TEST_PREFIX.encode_utf16().collect();
+    assert!(name.starts_with(&start) && name.ends_with(&[0]));
+    in_turn(|| {
+        // SAFETY: a NUL-terminated name.
+        if unsafe { CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) } != 0 {
+            return Ok(());
+        }
+        // SAFETY: no preconditions.
+        match unsafe { GetLastError() } {
+            ERROR_NOT_FOUND => Ok(()),
+            code => Err(std::io::Error::from_raw_os_error(code as i32).to_string()),
+        }
+    })?
 }
 
 /// The prefix a test entry's name was written under: what comes before the
@@ -151,7 +191,8 @@ pub fn prefix_of(target: &str) -> Option<&str> {
 
 /// An entry under a test prefix that a [`KeychainStore`] lists and cannot
 /// remove: its name holds half a surrogate pair, which no Rust string can,
-/// so a delete by the name listed finds nothing. Removed when dropped.
+/// so a delete by the name listed finds nothing. Removed when dropped, and
+/// by [`sweep`] when the test was killed.
 #[cfg(windows)]
 #[allow(dead_code)]
 pub struct UndeletableEntry(Vec<u16>);
@@ -188,17 +229,30 @@ impl UndeletableEntry {
 #[cfg(windows)]
 impl Drop for UndeletableEntry {
     fn drop(&mut self) {
-        use windows_sys::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
-        // SAFETY: a NUL-terminated name.
-        let _ = in_turn(|| unsafe { CredDeleteW(self.0.as_ptr(), CRED_TYPE_GENERIC, 0) });
+        let _ = delete_exactly(&self.0);
     }
+}
+
+/// A generic credential of Credential Manager, without its secret.
+#[cfg(windows)]
+pub struct Found {
+    /// Its name, as well as a Rust string can hold it.
+    pub target: String,
+    /// Its name as Windows gives it, NUL-terminated.
+    name: Vec<u16>,
+    /// When it was last written, in seconds since 1970.
+    pub written: u64,
 }
 
 /// [`entries_out_of_turn`], in turn ([`in_turn`]).
 #[cfg(windows)]
-pub fn entries(filter: &str) -> Result<Vec<(String, u64)>, String> {
+pub fn entries(filter: &str) -> Result<Vec<Found>, String> {
     in_turn(|| entries_out_of_turn(filter))?
 }
+
+/// What [`in_turn`] says when another process keeps its turn.
+#[cfg(windows)]
+const NO_TURN: &str = "no turn at Credential Manager in 30 s";
 
 /// Makes `call` while holding the mutex the app holds around each call
 /// (`TURN` in `credentials/keychain.rs`): even a list made while another
@@ -227,7 +281,7 @@ fn in_turn<T>(call: impl FnOnce() -> T) -> Result<T, String> {
     let made = if taken {
         Ok(call())
     } else {
-        Err("no turn at Credential Manager in 30 s".into())
+        Err(NO_TURN.into())
     };
     // SAFETY: ours; released only when it was taken, by this thread.
     unsafe {
@@ -244,7 +298,7 @@ fn in_turn<T>(call: impl FnOnce() -> T) -> Result<T, String> {
 /// Their secrets are not looked at. Holds no turn, as another program
 /// would: [`entries`] is the one to use, but to play such a program.
 #[cfg(windows)]
-pub fn entries_out_of_turn(filter: &str) -> Result<Vec<(String, u64)>, String> {
+pub fn entries_out_of_turn(filter: &str) -> Result<Vec<Found>, String> {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
     use windows_sys::Win32::Security::Credentials::{
         CredEnumerateW, CredFree, CREDENTIALW, CRED_TYPE_GENERIC,
@@ -277,12 +331,17 @@ pub fn entries_out_of_turn(filter: &str) -> Result<Vec<(String, u64)>, String> {
             .map(|credential| {
                 let name = credential.TargetName;
                 let length = (0..).take_while(|&i| *name.add(i) != 0).count();
-                let target = String::from_utf16_lossy(std::slice::from_raw_parts(name, length));
+                let name = std::slice::from_raw_parts(name, length + 1).to_vec();
+                let target = String::from_utf16_lossy(&name[..length]);
                 let time = credential.LastWritten;
                 let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
                 // 100 ns ticks since 1601 to seconds since 1970.
                 let written = (ticks / 10_000_000).saturating_sub(11_644_473_600);
-                (target, written)
+                Found {
+                    target,
+                    name,
+                    written,
+                }
             })
             .collect()
     };

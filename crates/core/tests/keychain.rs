@@ -552,6 +552,38 @@ fn an_entry_that_stays_is_said_after_a_few_seconds() {
     );
 }
 
+/// A login saved while everything is being removed is not one of those the
+/// user was told would go (another copy of the app, with another data
+/// folder, saves into the same keychain): it is kept, and said.
+#[test]
+fn a_login_saved_while_everything_is_removed_is_kept() {
+    if !keychain_here() {
+        return;
+    }
+    let keychain = TestKeychain::new();
+    let store = &keychain.store;
+    store.put(SCOPE_A, &password_profile("core", "pw")).unwrap();
+    let removed = std::thread::scope(|scope| {
+        let removing = scope.spawn(|| store.remove_everything());
+        let until = Instant::now() + Duration::from_secs(30);
+        while store.get(SCOPE_A, "core").unwrap().is_some() {
+            assert!(Instant::now() < until, "nothing was removed");
+        }
+        store
+            .put(SCOPE_B, &password_profile("late", "pw-late"))
+            .unwrap();
+        removing.join().unwrap()
+    });
+    // Saved before the last look, it is said; after it, all had gone.
+    if let Err(error) = removed {
+        assert!(error.to_string().contains("saved meanwhile"), "{error}");
+    }
+    assert_eq!(
+        store.get(SCOPE_B, "late").unwrap(),
+        Some(password_profile("late", "pw-late"))
+    );
+}
+
 // What killed test processes leave (#138).
 
 #[test]
@@ -607,6 +639,36 @@ fn the_sweep_keeps_what_a_running_test_wrote() {
             secrets: 1
         }
     );
+}
+
+/// An entry the app's own removal cannot take is swept too, and the
+/// prefixes after it are.
+#[cfg(windows)]
+#[test]
+fn the_sweep_takes_an_entry_the_app_cannot_remove() {
+    if !keychain_here() {
+        return;
+    }
+    let whole = TestKeychain::new();
+    let first = TestKeychain::with_prefix(format!("{}-a", whole.prefix));
+    let second = TestKeychain::with_prefix(format!("{}-b", whole.prefix));
+    let _stays = UndeletableEntry::written(&first.prefix);
+    second
+        .store
+        .put(SCOPE_A, &password_profile("core", "pw"))
+        .unwrap();
+    // Written more than no whole second ago.
+    std::thread::sleep(Duration::from_millis(1100));
+
+    let swept = support::keychain::sweep_under(&whole.prefix, Duration::ZERO);
+
+    assert_eq!(swept, Ok(2));
+    for keychain in [&first, &second] {
+        assert_eq!(
+            keychain.store.count_all().unwrap(),
+            RemovedEntries::default()
+        );
+    }
 }
 
 // Several processes using the keychain at once (#138).

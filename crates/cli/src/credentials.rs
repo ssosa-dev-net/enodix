@@ -23,7 +23,7 @@ use enodix_core::app_state::resolved_path;
 use enodix_core::credentials::{
     vault_file, vault_missing, vault_record_file, AgentApproval, AgentEndpoint, AgentStore,
     CredentialStore, HostCredentials, KeychainStore, LoginPlaces, NamedSecret, ProfileError,
-    Profiles, RemovedEntries, Secrets, Vault, VaultError, VaultStatus,
+    Profiles, RemovedEntries, Secrets, StoreError, Vault, VaultError, VaultStatus,
 };
 use enodix_core::data_folders::{name_in_use, NameFolders, NameInUse, FORMER_IDENTIFIERS};
 use enodix_core::inventory::Limit;
@@ -296,37 +296,25 @@ pub fn clear_keychain(args: &[String]) -> Result<(), Failure> {
         ));
     }
     let stores = keychains();
-    let mut found = RemovedEntries::default();
-    // Every name is gone through, also after one that could not be emptied.
-    let mut failed = None;
-    for store in &stores {
-        let of_store = if confirmed {
-            store.remove_all()
-        } else {
-            store.count_all()
-        };
-        match of_store {
-            Ok(of_store) => {
-                found.profiles += of_store.profiles;
-                found.secrets += of_store.secrets;
-            }
-            Err(error) => failed = failed.or(Some(error)),
-        }
-    }
-    if let Some(error) = failed {
-        return Err(Failure::Error(error.to_string()));
-    }
+    let failed = |error: StoreError| Failure::Error(error.to_string());
     if !confirmed {
+        let mut found = RemovedEntries::default();
+        for store in &stores {
+            let of_store = store.count_all().map_err(failed)?;
+            found.profiles += of_store.profiles;
+            found.secrets += of_store.secrets;
+        }
         return Err(Failure::Error(format!(
             "this would remove {} and {} from the keychain, of every workspace; nothing was removed: run it with --yes to remove them",
             counted(found.profiles, "credential profile"),
             counted(found.secrets, "named secret"),
         )));
     }
+    let removed = KeychainStore::remove_all_of(&stores).map_err(failed)?;
     print(&format!(
         "removed {} and {} from the keychain\n",
-        counted(found.profiles, "credential profile"),
-        counted(found.secrets, "named secret"),
+        counted(removed.profiles, "credential profile"),
+        counted(removed.secrets, "named secret"),
     ))
 }
 

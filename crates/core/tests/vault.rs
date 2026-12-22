@@ -930,6 +930,75 @@ fn a_removal_refused_that_was_made_all_the_same_loses_nothing() {
     nothing_moved(&data, &store, &keychain, &everything);
 }
 
+/// A keychain that removes an entry, says it did not, and answers nothing
+/// after that (a Secret Service that ends): nobody can tell what it still
+/// holds, so the vault, which has everything, is kept. It is not asked
+/// about each entry: a keychain that hangs takes seconds for each answer.
+#[test]
+fn a_keychain_that_stops_answering_after_a_removal_keeps_the_vault() {
+    let data = DataFolder::new();
+    let keychain = FailingStore::new(Failures {
+        delete_refused_yet_made: Some(1),
+        reads_fail_after_refusal: true,
+        ..Failures::default()
+    });
+    let everything = filled_keychain(&keychain);
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+
+    let error = store.turn_on(MASTER, MASTER).unwrap_err();
+    assert!(error.to_string().contains("is kept and in use"), "{error}");
+    assert_eq!(store.status(), VaultStatus::Unlocked);
+    assert_eq!(store.contents().unwrap().sorted(), everything);
+    assert!(
+        keychain.reads_refused() <= 2,
+        "asked {} times after it stopped answering",
+        keychain.reads_refused()
+    );
+}
+
+/// An entry put back in the keychain can be undone as a removal can: the
+/// vault goes only once a later look finds them all.
+#[test]
+fn an_entry_put_back_and_undone_keeps_the_vault() {
+    let data = DataFolder::new();
+    // Two are removed, the others never; the first put back is undone.
+    let keychain = FailingStore::new(Failures {
+        deletes_after: Some(2),
+        put_undone: Some(5),
+        settles_within: Duration::from_millis(200),
+        ..Failures::default()
+    });
+    let everything = filled_keychain(&keychain);
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+
+    let error = store.turn_on(MASTER, MASTER).unwrap_err();
+    assert!(error.to_string().contains("is kept and in use"), "{error}");
+    assert_eq!(store.status(), VaultStatus::Unlocked);
+    assert_eq!(store.contents().unwrap().sorted(), everything);
+}
+
+#[test]
+fn an_entry_moved_back_to_the_keychain_and_undone_keeps_the_vault() {
+    let data = DataFolder::new();
+    // The five of filling, then those of turning off.
+    let keychain = FailingStore::new(Failures {
+        put_undone: Some(6),
+        settles_within: Duration::from_millis(200),
+        ..Failures::default()
+    });
+    let everything = filled_keychain(&keychain);
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+    store.turn_on(MASTER, MASTER).unwrap();
+
+    let error = store.turn_off(MASTER).unwrap_err();
+    assert!(error.to_string().contains("the vault stays on"), "{error}");
+    assert_eq!(store.status(), VaultStatus::Unlocked);
+    assert_eq!(
+        unlocked(&data.vault()).contents().unwrap().sorted(),
+        everything
+    );
+}
+
 /// The app over another data folder has the same keychain and not the same
 /// vault: what it saves while this one empties the keychain is in no vault.
 #[test]
