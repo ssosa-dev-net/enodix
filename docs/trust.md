@@ -160,8 +160,9 @@ app wrote), and
 those of the former names, `dev.enodix.app`
 (up to 0.8.1) and the `dev.enodix` of test builds that were never
 released, named the same way; the uninstaller runs it when you tick its
-data box. Without `--yes` it only says how many entries it would remove,
-and removes nothing.
+data box. It looks again after removing, and fails if an entry is still
+there after a few seconds of trying. Without `--yes` it only says how many
+entries it would remove, and removes nothing.
 
 ### The move from the former name
 

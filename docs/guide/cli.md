@@ -608,8 +608,9 @@ profiles and named secrets, of every workspace) enodix keeps in Windows
 Credential Manager (on Linux, in the Secret Service of the session it runs
 in), under its name, under the name it had up to 0.8.1 and
 under the one only test builds had, and says how many. Without `--yes` it only says how many
-it would remove, and removes nothing. The vault is not touched. The
-uninstaller runs it when you tick the data box (see [Uninstall](install.md#uninstall)).
+it would remove, and removes nothing. It ends with status 1, saying how
+many are left, if some are still there after a few seconds of trying. The
+vault is not touched. The uninstaller runs it when you tick the data box (see [Uninstall](install.md#uninstall)).
 
 ## Remove the scheduled tasks
 

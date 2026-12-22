@@ -30,7 +30,11 @@
 //! other process names (#138): every call here takes turns with every
 //! other process of this program through one named mutex, and a write or
 //! delete is read back in its turn (a program that does not take turns can
-//! still undo it, now or a moment later).
+//! still undo it, now or a moment later, even one that only reads or lists,
+//! #464: [`KeychainStore::remove_all`] looks again and removes again).
+
+use std::collections::BTreeSet;
+use std::time::Duration;
 
 use super::{
     CredentialProfile, CredentialStore, ScopedProfile, ScopedSecret, SecretValue, StoreContents,
@@ -107,19 +111,59 @@ impl KeychainStore {
     /// of every scope (every workspace), readable or not. Entries under any
     /// other name are not touched. What an uninstall that deletes the app's
     /// data runs (`enodix-cli clear-keychain`).
+    ///
+    /// Done only once a list shows nothing left. Credential Manager can
+    /// undo a removal a moment after it was made
+    /// ([`CredentialStore::settles_within`], #464): the list is taken after
+    /// that moment, and what it still shows is removed again, for a few
+    /// seconds; then it is an error that says how many stay.
     pub fn remove_all(&self) -> Result<RemovedEntries, StoreError> {
-        let mut removed = RemovedEntries::default();
-        for target in os::targets(&format!("{}:*", self.prefix))? {
-            if os::delete(&target)? {
-                removed.profiles += 1;
+        let mut removal = super::Removal::from(self);
+        // By name: an entry removed twice is one entry.
+        let (mut profiles, mut secrets) = (BTreeSet::new(), BTreeSet::new());
+        let mut refused = None;
+        loop {
+            let left = [
+                os::targets(&format!("{}:*", self.prefix))?,
+                os::targets(&format!("{}.secret:*", self.prefix))?,
+            ];
+            let count = left[0].len() + left[1].len();
+            if count == 0 {
+                return Ok(RemovedEntries {
+                    profiles: profiles.len(),
+                    secrets: secrets.len(),
+                });
             }
-        }
-        for target in os::targets(&format!("{}.secret:*", self.prefix))? {
-            if os::delete(&target)? {
-                removed.secrets += 1;
+            if !removal.again(count) {
+                let still = super::still_there(left[0].len(), left[1].len());
+                return Err(match refused {
+                    Some(StoreError(why)) => StoreError(format!("{still} ({why})")),
+                    None => StoreError(still),
+                });
             }
+            refused = None;
+            let [left_profiles, left_secrets] = left;
+            for (targets, removed) in [(left_profiles, &mut profiles), (left_secrets, &mut secrets)]
+            {
+                for target in targets {
+                    match os::delete(&target) {
+                        Ok(true) => {
+                            removed.insert(target);
+                        }
+                        Ok(false) => {}
+                        // Read back right after, the entry was still there:
+                        // the next list says whether it went after all.
+                        Err(error) if removal.retries() => {
+                            removed.insert(target);
+                            refused = Some(error);
+                            break;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            removal.settle();
         }
-        Ok(removed)
     }
 
     /// How many entries [`remove_all`](Self::remove_all) would remove now,
@@ -471,18 +515,14 @@ impl CredentialStore for KeychainStore {
         Ok(())
     }
 
-    /// [`remove_all`](Self::remove_all), readable entries or not, then
-    /// counted again: nothing may be left.
+    /// [`remove_all`](Self::remove_all), readable entries or not: it fails
+    /// if anything is left.
     fn remove_everything(&self) -> Result<(), StoreError> {
-        self.remove_all()?;
-        let left = self.count_all()?;
-        if left.profiles + left.secrets > 0 {
-            return Err(StoreError(format!(
-                "{} are still there after being removed",
-                super::counted(left.profiles, left.secrets)
-            )));
-        }
-        Ok(())
+        self.remove_all().map(drop)
+    }
+
+    fn settles_within(&self) -> Duration {
+        os::SETTLES_WITHIN
     }
 }
 
@@ -513,6 +553,12 @@ mod os {
     use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
     use super::{Blob, EntryKind, StoreError};
+
+    /// How long a change can take to show, or be undone, after the call that
+    /// made it was over, when a program that does not hold [`Turn`] calls
+    /// Credential Manager at the same moment, if only to list or read
+    /// (#464). Every such change measured showed within 102 ms.
+    pub const SETTLES_WITHIN: std::time::Duration = std::time::Duration::from_millis(250);
 
     pub fn unavailable() -> Option<String> {
         None
@@ -963,6 +1009,9 @@ mod os {
         });
     }
 
+    /// A change is there at once.
+    pub const SETTLES_WITHIN: std::time::Duration = std::time::Duration::ZERO;
+
     pub fn unavailable() -> Option<String> {
         connection().err()
     }
@@ -1266,6 +1315,9 @@ mod os {
 #[cfg(not(any(windows, target_os = "linux")))]
 mod os {
     use super::{Blob, EntryKind, StoreError};
+
+    /// A change is there at once.
+    pub const SETTLES_WITHIN: std::time::Duration = std::time::Duration::ZERO;
 
     pub fn unavailable() -> Option<String> {
         Some("this system's keychain is not supported yet".into())

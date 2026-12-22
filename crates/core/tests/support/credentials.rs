@@ -32,6 +32,15 @@ pub struct Failures {
     pub reads: bool,
     /// Deletes say they removed the entry and keep it.
     pub deletes_kept: bool,
+    /// The first this many deletes say they removed the entry and keep it:
+    /// the change was undone (#464).
+    pub deletes_undone: usize,
+    /// Only this delete (counting from 0) fails, and the entry goes all the
+    /// same.
+    pub delete_refused_yet_made: Option<usize>,
+    /// How long a change takes to show
+    /// ([`CredentialStore::settles_within`]).
+    pub settles_within: Duration,
     /// [`CredentialStore::check_fits`] refuses a profile whose password is
     /// longer than this, with [`TOO_LARGE`].
     pub largest_password: Option<usize>,
@@ -130,8 +139,17 @@ impl FailingStore {
         self.puts.load(Ordering::SeqCst)
     }
 
-    fn deleting(&self) -> Result<(), StoreError> {
-        counted(&self.deletes, self.failures.deletes_after).map(drop)
+    /// Counts one more delete: whether the entry goes, and what is said.
+    fn deleting(&self) -> Result<(bool, Result<(), StoreError>), StoreError> {
+        let done = counted(&self.deletes, self.failures.deletes_after)?;
+        let kept = self.failures.deletes_kept || done < self.failures.deletes_undone;
+        let said = match self.failures.delete_refused_yet_made {
+            Some(refused) if refused == done => {
+                Err(StoreError("the keychain says it is still there".into()))
+            }
+            _ => Ok(()),
+        };
+        Ok((!kept, said))
     }
 
     fn reading(&self) -> Result<(), StoreError> {
@@ -177,11 +195,13 @@ impl CredentialStore for FailingStore {
     }
 
     fn delete(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
-        self.deleting()?;
-        if self.failures.deletes_kept {
-            return Ok(self.inner.get(scope, name)?.is_some());
-        }
-        self.inner.delete(scope, name)
+        let (goes, said) = self.deleting()?;
+        let found = if goes {
+            self.inner.delete(scope, name)?
+        } else {
+            self.inner.get(scope, name)?.is_some()
+        };
+        said.map(|()| found)
     }
 
     fn secret_names(&self, scope: &str) -> Result<Vec<String>, StoreError> {
@@ -200,11 +220,13 @@ impl CredentialStore for FailingStore {
     }
 
     fn delete_secret(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
-        self.deleting()?;
-        if self.failures.deletes_kept {
-            return Ok(self.inner.get_secret(scope, name)?.is_some());
-        }
-        self.inner.delete_secret(scope, name)
+        let (goes, said) = self.deleting()?;
+        let found = if goes {
+            self.inner.delete_secret(scope, name)?
+        } else {
+            self.inner.get_secret(scope, name)?.is_some()
+        };
+        said.map(|()| found)
     }
 
     /// Stops at the gate, if any, once the listing is taken: what is put
@@ -234,5 +256,9 @@ impl CredentialStore for FailingStore {
             return Err(StoreError(TOO_LARGE.into()));
         }
         Ok(())
+    }
+
+    fn settles_within(&self) -> Duration {
+        self.failures.settles_within
     }
 }

@@ -149,11 +149,102 @@ pub fn prefix_of(target: &str) -> Option<&str> {
     (prefix.len() > TEST_PREFIX.len()).then_some(prefix)
 }
 
-/// The name and last-written time (seconds since 1970) of every generic
-/// credential matching `filter`, which must start with [`TEST_PREFIX`].
-/// Their secrets are not looked at.
+/// An entry under a test prefix that a [`KeychainStore`] lists and cannot
+/// remove: its name holds half a surrogate pair, which no Rust string can,
+/// so a delete by the name listed finds nothing. Removed when dropped.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub struct UndeletableEntry(Vec<u16>);
+
+#[cfg(windows)]
+#[allow(dead_code)]
+impl UndeletableEntry {
+    pub fn written(prefix: &str) -> Self {
+        use windows_sys::Win32::Security::Credentials::{
+            CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+        };
+
+        assert!(prefix.starts_with(TEST_PREFIX), "{prefix}");
+        let mut target: Vec<u16> = format!("{prefix}:stays:").encode_utf16().collect();
+        target.extend([0xD800, 0]);
+        let mut username = [u16::from(b'x'), 0];
+        let credential = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: target.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            UserName: username.as_mut_ptr(),
+            ..CREDENTIALW::default()
+        };
+        in_turn(|| {
+            // SAFETY: every pointer is valid for the call.
+            let written = unsafe { CredWriteW(&credential, 0) };
+            assert_ne!(written, 0, "{}", std::io::Error::last_os_error());
+        })
+        .unwrap();
+        Self(target)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for UndeletableEntry {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
+        // SAFETY: a NUL-terminated name.
+        let _ = in_turn(|| unsafe { CredDeleteW(self.0.as_ptr(), CRED_TYPE_GENERIC, 0) });
+    }
+}
+
+/// [`entries_out_of_turn`], in turn ([`in_turn`]).
 #[cfg(windows)]
 pub fn entries(filter: &str) -> Result<Vec<(String, u64)>, String> {
+    in_turn(|| entries_out_of_turn(filter))?
+}
+
+/// Makes `call` while holding the mutex the app holds around each call
+/// (`TURN` in `credentials/keychain.rs`): even a list made while another
+/// process saves or deletes can undo that change (#464), so tests that
+/// call Credential Manager themselves take turns too.
+#[cfg(windows)]
+fn in_turn<T>(call: impl FnOnce() -> T) -> Result<T, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+
+    let name: Vec<u16> = r"Local\enodix-credential-manager"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: a NUL-terminated name, default security, not owned on
+    // creation; released if taken, and closed, below.
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if mutex.is_null() {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: a mutex handle of ours.
+    let taken = matches!(
+        unsafe { WaitForSingleObject(mutex, 30_000) },
+        WAIT_OBJECT_0 | WAIT_ABANDONED
+    );
+    let made = if taken {
+        Ok(call())
+    } else {
+        Err("no turn at Credential Manager in 30 s".into())
+    };
+    // SAFETY: ours; released only when it was taken, by this thread.
+    unsafe {
+        if taken {
+            ReleaseMutex(mutex);
+        }
+        CloseHandle(mutex);
+    }
+    made
+}
+
+/// The name and last-written time (seconds since 1970) of every generic
+/// credential matching `filter`, which must start with [`TEST_PREFIX`].
+/// Their secrets are not looked at. Holds no turn, as another program
+/// would: [`entries`] is the one to use, but to play such a program.
+#[cfg(windows)]
+pub fn entries_out_of_turn(filter: &str) -> Result<Vec<(String, u64)>, String> {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
     use windows_sys::Win32::Security::Credentials::{
         CredEnumerateW, CredFree, CREDENTIALW, CRED_TYPE_GENERIC,

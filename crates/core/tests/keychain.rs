@@ -16,7 +16,7 @@ mod support;
 
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
     vault_file, ActiveStore, AuthDraft, CredentialProfile, CredentialStore, KeychainStore,
@@ -25,7 +25,7 @@ use enodix_core::credentials::{
 };
 use enodix_core::workspace::Workspace;
 #[cfg(windows)]
-use support::keychain::LEFTOVER_AGE;
+use support::keychain::{entries_out_of_turn, UndeletableEntry, LEFTOVER_AGE};
 use support::keychain::{keychain_here, prefix_of, sweep_leftovers, TEST_PREFIX};
 use support::processes;
 
@@ -516,6 +516,42 @@ fn everything_under_the_prefix_is_removed_and_nothing_else() {
     assert_eq!(store.count_all().unwrap(), again);
 }
 
+/// An entry that no removal takes away is not said to be gone: removing
+/// goes on for a few seconds, then says how many stay (#464).
+#[cfg(windows)]
+#[test]
+fn an_entry_that_stays_is_said_after_a_few_seconds() {
+    if !keychain_here() {
+        return;
+    }
+    let keychain = TestKeychain::new();
+    put_logins(&keychain.store);
+    let stays = UndeletableEntry::written(&keychain.prefix);
+    let started = Instant::now();
+    let error = keychain.store.remove_all().unwrap_err();
+    let took = started.elapsed();
+    assert!(
+        error
+            .to_string()
+            .contains("1 profile and 0 secrets are still there after being removed"),
+        "{error}"
+    );
+    assert!(took >= Duration::from_secs(3), "gave up after {took:?}");
+    assert_eq!(keychain.store.remove_everything().unwrap_err(), error);
+    assert_eq!(
+        keychain.store.count_all().unwrap(),
+        RemovedEntries {
+            profiles: 1,
+            secrets: 0
+        }
+    );
+    drop(stays);
+    assert_eq!(
+        keychain.store.count_all().unwrap(),
+        RemovedEntries::default()
+    );
+}
+
 // What killed test processes leave (#138).
 
 #[test]
@@ -577,6 +613,10 @@ fn the_sweep_keeps_what_a_running_test_wrote() {
 
 /// The role of a helper that uses the keychain under its own prefix.
 const KEYCHAIN_USER: &str = "keychain-user";
+/// The role of a helper that lists Credential Manager without taking
+/// turns, as any other program does, until it is ended.
+#[cfg(windows)]
+const OTHER_PROGRAM: &str = "other-program";
 /// The helper's prefix and how many rounds it plays.
 const PREFIX_VARIABLE: &str = "ENODIX_TEST_KEYCHAIN_PREFIX";
 const ROUNDS_VARIABLE: &str = "ENODIX_TEST_KEYCHAIN_ROUNDS";
@@ -585,6 +625,12 @@ const ROUNDS_VARIABLE: &str = "ENODIX_TEST_KEYCHAIN_ROUNDS";
 const INCONSISTENT: &str = "inconsistent";
 const REFUSED: &str = "refused";
 const FINISHED: &str = "finished";
+/// What it prints when removed entries went from the list only a moment
+/// after they were removed, with how long that took.
+const LATE: &str = "late";
+/// How long removed entries may still be listed (#464): what stays longer
+/// was not removed.
+const LATE_AT_MOST: Duration = Duration::from_secs(2);
 
 #[test]
 fn helper() {
@@ -595,6 +641,16 @@ fn helper() {
         let keychain = TestKeychain::with_prefix(prefix);
         use_the_keychain(&keychain.store, rounds);
         drop(keychain);
+        std::process::exit(0);
+    }
+    #[cfg(windows)]
+    if processes::role().as_deref() == Some(OTHER_PROGRAM) {
+        let prefix = std::env::var(PREFIX_VARIABLE).unwrap();
+        // Bounded, should the test that ends it be killed.
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(120) {
+            let _ = entries_out_of_turn(&format!("{prefix}*"));
+        }
         std::process::exit(0);
     }
 }
@@ -708,12 +764,26 @@ fn use_the_keychain(store: &KeychainStore, rounds: usize) {
                 .map(password)
                 .map_err(|e| e.to_string()),
         );
+        // A program that takes no turns can hold up a removal for a moment
+        // (#464): then how long it took is said; an entry that stays fails.
+        let removed = Instant::now();
+        let mut left = store.count_all();
+        while left.as_ref().is_ok_and(|l| *l != RemovedEntries::default())
+            && removed.elapsed() < LATE_AT_MOST
+        {
+            std::thread::sleep(Duration::from_millis(5));
+            left = store.count_all();
+            if left == Ok(RemovedEntries::default()) {
+                println!(
+                    "{LATE} listed after deleting for {} ms",
+                    removed.elapsed().as_millis()
+                );
+            }
+        }
         check(
             "listed after deleting",
             "0 0".into(),
-            store
-                .count_all()
-                .map(|left| format!("{} {}", left.profiles, left.secrets))
+            left.map(|left| format!("{} {}", left.profiles, left.secrets))
                 .map_err(|e| e.to_string()),
         );
     }
@@ -746,6 +816,8 @@ fn several_processes_use_the_keychain(processes: usize, rounds: usize) -> Vec<St
         for line in printed.lines() {
             if line.starts_with(INCONSISTENT) || line.starts_with(REFUSED) {
                 problems.push(line.to_owned());
+            } else if line.starts_with(LATE) {
+                eprintln!("{line}");
             } else if line.starts_with(FINISHED) {
                 finished += 1;
                 eprintln!("{line}");
@@ -792,6 +864,62 @@ fn several_processes_using_the_keychain_at_once_each_read_back_what_they_wrote_u
         number("ENODIX_TEST_KEYCHAIN_PROCESSES", 16),
         number("ENODIX_TEST_KEYCHAIN_STRESS_ROUNDS", 100),
     );
+    assert!(
+        problems.is_empty(),
+        "{} problems: {problems:#?}",
+        problems.len()
+    );
+}
+
+/// The reproduction of #464: while other programs list Credential Manager
+/// without taking turns, Windows undoes some removals, a moment later or for
+/// good. What [`KeychainStore::remove_all`] says is gone is gone, and stays
+/// gone. Run by hand (`cargo test -p enodix-core --test keychain
+/// other_programs_list -- --ignored --nocapture`): the load also undoes
+/// changes of whatever else uses Credential Manager meanwhile.
+#[cfg(windows)]
+#[test]
+#[ignore = "undoes other programs' changes in Credential Manager: run by hand"]
+fn what_is_removed_stays_removed_while_other_programs_list() {
+    let keychain = TestKeychain::new();
+    let store = &keychain.store;
+    let pids = tempfile::TempDir::new().unwrap();
+    let mut others: Vec<_> = (0..4)
+        .map(|_| {
+            processes::helper(OTHER_PROGRAM, pids.path())
+                .env(PREFIX_VARIABLE, &keychain.prefix)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut problems = Vec::new();
+    let mut slowest = Duration::ZERO;
+    let rounds = 60;
+    for round in 0..rounds {
+        // A save can be undone as well, and then says so.
+        for scope in [SCOPE_A, SCOPE_B] {
+            let _ = store.put(scope, &password_profile("core", "pw"));
+            let _ = store.put_secret(scope, "Token", &SecretValue::new("t0ken"));
+        }
+        let started = Instant::now();
+        if let Err(error) = store.remove_all() {
+            problems.push(format!("round {round}: {error}"));
+        }
+        slowest = slowest.max(started.elapsed());
+        for after in [0, 200] {
+            std::thread::sleep(Duration::from_millis(after));
+            let left = store.count_all().unwrap();
+            if left != RemovedEntries::default() {
+                problems.push(format!("round {round}, {after} ms later: {left:?}"));
+            }
+        }
+    }
+    for other in &mut others {
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+    eprintln!("{rounds} rounds, the slowest removal {slowest:?}");
     assert!(
         problems.is_empty(),
         "{} problems: {problems:#?}",

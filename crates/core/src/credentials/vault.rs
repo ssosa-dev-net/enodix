@@ -1696,13 +1696,57 @@ impl ActiveStore {
             }
         })?;
         *vault.body() = fresh;
-        for entry in &copies.0.profiles {
+        Self::remove_moved(keychain, &copies.0, &mut Wiping::default())
+    }
+
+    /// Removes `moved`, which the vault holds, from `keychain` and lists it
+    /// again: it must be empty (a delete that says done is not taken at its
+    /// word). Where a removal can be undone a moment later (Windows, #464)
+    /// what came back is removed again, for a bounded time; an entry that
+    /// is not one of `moved` never is: another program saved it meanwhile,
+    /// and the vault does not have it. Adds each entry it removed to
+    /// `removed`.
+    fn remove_moved(
+        keychain: &dyn CredentialStore,
+        moved: &StoreContents,
+        removed: &mut Wiping,
+    ) -> Result<(), StoreError> {
+        let mut removal = super::Removal::from(keychain);
+        let mut left = Wiping(moved.clone());
+        let mut refused = None;
+        loop {
+            let ours = left.0.profiles.iter().all(|e| moved.profiles.contains(e))
+                && left.0.secrets.iter().all(|e| moved.secrets.contains(e));
+            if !ours || !removal.again(left.0.profiles.len() + left.0.secrets.len()) {
+                return refused.map_or_else(|| super::left_over(&left.0), Err);
+            }
+            refused = Self::remove_each(keychain, &left.0, &mut removed.0).err();
+            if let (Some(error), false) = (&refused, removal.retries()) {
+                return Err(error.clone());
+            }
+            removal.settle();
+            left = Wiping(keychain.contents()?);
+            if left.0.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Removes each of `entries` up to the first that is refused.
+    fn remove_each(
+        keychain: &dyn CredentialStore,
+        entries: &StoreContents,
+        removed: &mut StoreContents,
+    ) -> Result<(), StoreError> {
+        for entry in &entries.profiles {
             keychain.delete(&entry.scope, &entry.profile.name)?;
+            removed.profiles.push(entry.clone());
         }
-        for entry in &copies.0.secrets {
+        for entry in &entries.secrets {
             keychain.delete_secret(&entry.scope, &entry.name)?;
+            removed.secrets.push(entry.clone());
         }
-        super::left_over(&Wiping(keychain.contents()?).0)
+        Ok(())
     }
 
     /// Turns the vault on: creates it with `password` (typed twice, the
@@ -1771,35 +1815,37 @@ impl ActiveStore {
         Ok(())
     }
 
-    /// Removes `contents` from `keychain` and lists it again: it must be
-    /// empty (a delete that says done is not taken at its word). On a
-    /// failure puts back what was already removed, so that the keychain is
-    /// complete again.
+    /// Removes `contents` from `keychain` ([`remove_moved`](Self::remove_moved)).
+    /// On a failure puts back what is not there any more, so that the
+    /// keychain is complete again: what was removed, and an entry whose
+    /// removal was refused and that went all the same. An entry that is
+    /// there is left as it is: it came back, or another program saved it.
     fn empty_keychain(keychain: &dyn CredentialStore, contents: &StoreContents) -> Emptied {
         let mut removed = Wiping::default();
-        let mut remove = || -> Result<(), StoreError> {
-            for entry in &contents.profiles {
-                keychain.delete(&entry.scope, &entry.profile.name)?;
-                removed.0.profiles.push(entry.clone());
-            }
-            for entry in &contents.secrets {
-                keychain.delete_secret(&entry.scope, &entry.name)?;
-                removed.0.secrets.push(entry.clone());
-            }
-            super::left_over(&Wiping(keychain.contents()?).0)
-        };
-        let Err(error) = remove() else {
+        let Err(error) = Self::remove_moved(keychain, contents, &mut removed) else {
             return Emptied::All;
         };
         let removed = &removed.0;
         let mut restored = true;
-        for entry in &removed.profiles {
-            restored &= keychain.put(&entry.scope, &entry.profile).is_ok();
+        for entry in &contents.profiles {
+            let gone = match keychain.get(&entry.scope, &entry.profile.name) {
+                Ok(found) => found.is_none(),
+                Err(_) => removed.profiles.contains(entry),
+            };
+            if gone {
+                restored &= keychain.put(&entry.scope, &entry.profile).is_ok();
+            }
         }
-        for entry in &removed.secrets {
-            restored &= keychain
-                .put_secret(&entry.scope, &entry.name, &entry.value)
-                .is_ok();
+        for entry in &contents.secrets {
+            let gone = match keychain.get_secret(&entry.scope, &entry.name) {
+                Ok(found) => found.is_none(),
+                Err(_) => removed.secrets.contains(entry),
+            };
+            if gone {
+                restored &= keychain
+                    .put_secret(&entry.scope, &entry.name, &entry.value)
+                    .is_ok();
+            }
         }
         if restored {
             Emptied::Restored(error)
