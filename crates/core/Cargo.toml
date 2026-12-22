@@ -30,6 +30,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 notify = "8"
 # Highlight rules' patterns.
 regex = "1"
+# Their syntax, to take the start anchors out of a platform's question
+# (#456); already in the tree through regex.
+regex-syntax = "0.8"
 # The update check's one request (the release manifest). The same reqwest and
 # rustls (`ring` provider, the system's certificate store, the system proxy)
 # as tauri-plugin-updater, so there is one TLS stack and no extra build tools.

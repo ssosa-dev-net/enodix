@@ -1508,7 +1508,8 @@ set on a folder like the others:
   answered from its profile, the platform's own password and privilege
   questions) is neither shown nor logged; only the line end is. The
   platform's own questions count at the end of a line too, after a prompt
-  or a refusal (`Bad token. Token:`), and even when its definition comes
+  or a refusal (`Bad token. Token:`), whether or not their pattern begins
+  with `^`, and even when its definition comes
   from the workspace and you have not approved it on this computer: hiding
   what you type is then all it does, but a pattern that matches too much
   hides more than passwords, commands included. One that is very long or

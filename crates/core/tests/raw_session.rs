@@ -495,6 +495,27 @@ async fn local_echo_hides_what_is_typed_at_a_question_after_an_enter_the_device_
         told.kept_out("0815", case.name);
         told.shows_the_command(case.name);
     }
+
+    // The same with a pattern that asks for the start of the line, and for
+    // the blank after the question.
+    for question in [r"(?i)^token:\s*$", "^PIN:|^Token:", "Token: $"] {
+        let definition = OWN_QUESTIONS.replace("'Token:'", &format!("'{question}'"));
+        for approved in [Definition::Approved, Definition::NotApproved] {
+            let device =
+                RawDevice::answering(b"r1> ", &[b"Token: ", b"Bad token. Token: ", b"\r\nr1# "])
+                    .await;
+            let steps = [
+                ("", "r1> "),
+                ("enable\r", "Token: "),
+                ("0815\r", "Bad token. Token: "),
+                ("0815\r", "r1# "),
+            ];
+            let definition = (definition.as_str(), approved);
+            let told = own_questions(&device, definition, Some("stored"), &steps).await;
+            told.kept_out("0815", question);
+            told.shows_the_command(question);
+        }
+    }
 }
 
 /// The same at a question with a letter outside ASCII, on a host that
