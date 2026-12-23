@@ -299,6 +299,12 @@ pub struct Settings {
     /// Only ever read from a file: never written, never sent.
     #[serde(skip)]
     pub unusable_forwards: Vec<String>,
+    /// Whether the `environment` set here cannot be read (its value, or
+    /// the whole file): what is below then counts as production, unless
+    /// something nearer sets its own, until the file is put right (#514).
+    /// Only ever read from a file: never written, never sent.
+    #[serde(skip)]
+    pub unusable_environment: bool,
     /// The snippets pinned to the button bar here, by name, in order (#107).
     pub buttons: Vec<String>,
     pub serial: SerialSettings,
@@ -864,7 +870,12 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         backup_on_login: or_default(nearest(levels, |s| s.backup_on_login), false),
         backup_keep_versions: or_default(nearest(levels, |s| s.backup_keep_versions), 0),
         backup_keep_days: or_default(nearest(levels, |s| s.backup_keep_days), 0),
-        environment: nearest(levels, |s| s.environment),
+        // One that cannot be read may have said production (#514): a
+        // question too many is the safe side.
+        environment: nearest(levels, |s| {
+            s.environment
+                .or(s.unusable_environment.then_some(Environment::Production))
+        }),
         paste_line_delay: or_default(nearest(levels, |s| s.paste_line_delay), 0),
         paste_wait_prompt: or_default(nearest(levels, |s| s.paste_wait_prompt), 0),
         terminal_type: or_default(
@@ -925,6 +936,16 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
 
 // Reading.
 
+/// What was read of the settings of a document, each key by itself.
+struct ReadSettings {
+    /// Without the keys that cannot be used.
+    settings: Settings,
+    /// Why each of those keys cannot be used.
+    unusable: Vec<String>,
+    /// Why each forward left out of `settings` cannot be (#126).
+    forwards: Vec<String>,
+}
+
 /// The settings a document sets, every one as written: a forward that
 /// cannot be used is an error (what an import checks).
 pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, String> {
@@ -935,106 +956,205 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
     }
 }
 
-/// The settings a host file or folder settings file sets, and what was
-/// left out of them, each saying why. A forward that cannot be used is
-/// left out alone (#126): the file's other settings (a folder's jump host,
-/// credential profile, proxy) still count for every host below it, and the
-/// workspace's problems name the forward.
+/// The settings a host file sets, and the forwards left out of them, each
+/// saying why. A forward that cannot be used is left out alone (#126), and
+/// the workspace's problems name it; any other key that cannot be used is
+/// an error, and the host is not loaded.
 pub(super) fn settings_read(document: &Mapping) -> Result<(Settings, Vec<String>), String> {
+    let read = read_each(document);
+    match read.unusable.into_iter().next() {
+        Some(problem) => Err(problem),
+        None => Ok((read.settings, read.forwards)),
+    }
+}
+
+/// The settings a folder settings file sets, and what was left out of
+/// them, each saying why. A key that cannot be used is left out alone
+/// (#514): the file's other settings (the environment, the jump host, the
+/// credential profile) still count for every host below it.
+pub(super) fn folder_settings_read(document: &Mapping) -> (Settings, Vec<String>) {
+    let read = read_each(document);
+    let environment = format!("`{ENVIRONMENT}` ");
+    let mut problems: Vec<String> = read
+        .unusable
+        .into_iter()
+        .map(|problem| {
+            if problem.starts_with(&environment) {
+                format!("{problem}; {COUNTS_AS_PRODUCTION}")
+            } else {
+                left_out(&problem)
+            }
+        })
+        .collect();
+    problems.extend(read.forwards);
+    (read.settings, problems)
+}
+
+/// What an environment that cannot be read means for the hosts below.
+pub(super) const COUNTS_AS_PRODUCTION: &str =
+    "until it is put right, the hosts below count as production";
+
+/// `problem`, of one key of a folder settings file, and what it costs.
+pub(super) fn left_out(problem: &str) -> String {
+    format!("{problem}; it is left out, the rest of the file counts")
+}
+
+/// `read`'s value, or none with its error added to `unusable`.
+fn usable<T: Default>(read: Result<T, String>, unusable: &mut Vec<String>) -> T {
+    read.unwrap_or_else(|problem| {
+        unusable.push(problem);
+        T::default()
+    })
+}
+
+/// Reads each setting of `document` by itself.
+fn read_each(document: &Mapping) -> ReadSettings {
     let mut dropped = Vec::new();
-    let (forwards, unusable_forwards) = read_forwards(document, &mut dropped)?;
+    let mut errors = Vec::new();
+    let unusable = &mut errors;
+    let (forwards, unusable_forwards) = read_forwards(document, &mut dropped, unusable);
     let serial = match document.get(SERIAL) {
         None | Some(Value::Null) => SerialSettings::default(),
-        Some(Value::Mapping(serial)) => serial_from_mapping(serial)?,
-        Some(_) => return Err(format!("`{SERIAL}` must map serial parameters to values")),
+        Some(Value::Mapping(serial)) => serial_from_mapping(serial, unusable),
+        Some(_) => {
+            unusable.push(format!("`{SERIAL}` must map serial parameters to values"));
+            SerialSettings::default()
+        }
     };
-    let proxy = read_proxy(document)?;
-    let proxy_command = read_proxy_command(document)?;
+    let mut proxy = usable(read_proxy(document), unusable);
+    let mut proxy_command = usable(read_proxy_command(document), unusable);
     if proxy.is_some() && proxy_command.is_some() {
-        return Err(both_proxies());
+        unusable.push(both_proxies());
+        (proxy, proxy_command) = (None, None);
     }
-    Ok(Settings {
-        protocol: read_choice(document, PROTOCOL, Protocol::parse, Protocol::expected)?,
-        port: read_port(document)?,
-        credential_profile: optional_text(document, CREDENTIAL_PROFILE)?,
-        jump_host: optional_text(document, JUMP_HOST)?,
-        legacy_crypto: read_flag(document, LEGACY_CRYPTO)?,
-        agent_forwarding: read_flag(document, AGENT_FORWARDING)?,
-        answer_login: read_flag(document, ANSWER_LOGIN)?,
-        enter_enable: read_flag(document, ENTER_ENABLE)?,
-        connect_timeout: read_connect_timeout(document)?,
-        keepalive: read_interval(document, KEEPALIVE)?,
-        keepalive_max: read_keepalive_max(document)?,
-        anti_idle: read_interval(document, ANTI_IDLE)?,
-        anti_idle_send: read_typed_text(document, ANTI_IDLE_SEND, MAX_ANTI_IDLE_SEND_BYTES)?,
-        break_sequence: read_typed_text(document, BREAK_SEQUENCE, MAX_BREAK_SEQUENCE_BYTES)?,
-        logging: read_flag(document, LOGGING)?,
-        verify_uploads: read_on_off(document, VERIFY_UPLOADS)?,
-        auto_reconnect: read_flag(document, AUTO_RECONNECT)?,
-        log_timestamps: read_flag(document, LOG_TIMESTAMPS)?,
-        log_time_zone: read_choice(
-            document,
-            LOG_TIME_ZONE,
-            LogTimeZone::parse,
-            LogTimeZone::expected,
-        )?,
-        log_header: read_flag(document, LOG_HEADER)?,
-        log_rotate_daily: read_flag(document, LOG_ROTATE_DAILY)?,
-        log_max_size: read_log_max_size(document)?,
-        log_keep_days: read_keep(document, LOG_KEEP_DAYS, MAX_LOG_KEEP_DAYS, "days")?,
-        log_raw: read_flag(document, LOG_RAW)?,
-        log_actions: read_flag(document, LOG_ACTIONS)?,
-        backup_on_login: read_flag(document, BACKUP_ON_LOGIN)?,
-        backup_keep_versions: read_keep(
-            document,
-            BACKUP_KEEP_VERSIONS,
-            MAX_BACKUP_KEEP_VERSIONS,
-            "versions",
-        )?,
-        backup_keep_days: read_keep(document, BACKUP_KEEP_DAYS, MAX_BACKUP_KEEP_DAYS, "days")?,
-        environment: read_choice(
-            document,
-            ENVIRONMENT,
-            Environment::parse,
-            Environment::expected,
-        )?,
-        paste_line_delay: read_paste_line_delay(document)?,
-        paste_wait_prompt: read_paste_wait_prompt(document)?,
-        terminal_type: read_choice(
-            document,
-            TERMINAL_TYPE,
-            TerminalType::parse,
-            TerminalType::expected,
-        )?,
-        encoding: read_choice(document, ENCODING, Encoding::parse, Encoding::expected)?,
-        backspace: read_choice(
-            document,
-            BACKSPACE,
-            BackspaceKey::parse,
-            BackspaceKey::expected,
-        )?,
-        delete_key: read_choice(document, DELETE_KEY, DeleteKey::parse, DeleteKey::expected)?,
-        enter_sends: read_choice(
-            document,
-            ENTER_SENDS,
-            EnterSends::parse,
-            EnterSends::expected,
-        )?,
-        local_echo: read_choice(document, LOCAL_ECHO, LocalEcho::parse, LocalEcho::expected)?,
+    let environment = read_choice(
+        document,
+        ENVIRONMENT,
+        Environment::parse,
+        Environment::expected,
+    );
+    let unusable_environment = environment.is_err();
+    let settings = Settings {
+        protocol: usable(
+            read_choice(document, PROTOCOL, Protocol::parse, Protocol::expected),
+            unusable,
+        ),
+        port: usable(read_port(document), unusable),
+        credential_profile: usable(optional_text(document, CREDENTIAL_PROFILE), unusable),
+        jump_host: usable(optional_text(document, JUMP_HOST), unusable),
+        legacy_crypto: usable(read_flag(document, LEGACY_CRYPTO), unusable),
+        agent_forwarding: usable(read_flag(document, AGENT_FORWARDING), unusable),
+        answer_login: usable(read_flag(document, ANSWER_LOGIN), unusable),
+        enter_enable: usable(read_flag(document, ENTER_ENABLE), unusable),
+        connect_timeout: usable(read_connect_timeout(document), unusable),
+        keepalive: usable(read_interval(document, KEEPALIVE), unusable),
+        keepalive_max: usable(read_keepalive_max(document), unusable),
+        anti_idle: usable(read_interval(document, ANTI_IDLE), unusable),
+        anti_idle_send: usable(
+            read_typed_text(document, ANTI_IDLE_SEND, MAX_ANTI_IDLE_SEND_BYTES),
+            unusable,
+        ),
+        break_sequence: usable(
+            read_typed_text(document, BREAK_SEQUENCE, MAX_BREAK_SEQUENCE_BYTES),
+            unusable,
+        ),
+        logging: usable(read_flag(document, LOGGING), unusable),
+        verify_uploads: usable(read_on_off(document, VERIFY_UPLOADS), unusable),
+        auto_reconnect: usable(read_flag(document, AUTO_RECONNECT), unusable),
+        log_timestamps: usable(read_flag(document, LOG_TIMESTAMPS), unusable),
+        log_time_zone: usable(
+            read_choice(
+                document,
+                LOG_TIME_ZONE,
+                LogTimeZone::parse,
+                LogTimeZone::expected,
+            ),
+            unusable,
+        ),
+        log_header: usable(read_flag(document, LOG_HEADER), unusable),
+        log_rotate_daily: usable(read_flag(document, LOG_ROTATE_DAILY), unusable),
+        log_max_size: usable(read_log_max_size(document), unusable),
+        log_keep_days: usable(
+            read_keep(document, LOG_KEEP_DAYS, MAX_LOG_KEEP_DAYS, "days"),
+            unusable,
+        ),
+        log_raw: usable(read_flag(document, LOG_RAW), unusable),
+        log_actions: usable(read_flag(document, LOG_ACTIONS), unusable),
+        backup_on_login: usable(read_flag(document, BACKUP_ON_LOGIN), unusable),
+        backup_keep_versions: usable(
+            read_keep(
+                document,
+                BACKUP_KEEP_VERSIONS,
+                MAX_BACKUP_KEEP_VERSIONS,
+                "versions",
+            ),
+            unusable,
+        ),
+        backup_keep_days: usable(
+            read_keep(document, BACKUP_KEEP_DAYS, MAX_BACKUP_KEEP_DAYS, "days"),
+            unusable,
+        ),
+        environment: usable(environment, unusable),
+        unusable_environment,
+        paste_line_delay: usable(read_paste_line_delay(document), unusable),
+        paste_wait_prompt: usable(read_paste_wait_prompt(document), unusable),
+        terminal_type: usable(
+            read_choice(
+                document,
+                TERMINAL_TYPE,
+                TerminalType::parse,
+                TerminalType::expected,
+            ),
+            unusable,
+        ),
+        encoding: usable(
+            read_choice(document, ENCODING, Encoding::parse, Encoding::expected),
+            unusable,
+        ),
+        backspace: usable(
+            read_choice(
+                document,
+                BACKSPACE,
+                BackspaceKey::parse,
+                BackspaceKey::expected,
+            ),
+            unusable,
+        ),
+        delete_key: usable(
+            read_choice(document, DELETE_KEY, DeleteKey::parse, DeleteKey::expected),
+            unusable,
+        ),
+        enter_sends: usable(
+            read_choice(
+                document,
+                ENTER_SENDS,
+                EnterSends::parse,
+                EnterSends::expected,
+            ),
+            unusable,
+        ),
+        local_echo: usable(
+            read_choice(document, LOCAL_ECHO, LocalEcho::parse, LocalEcho::expected),
+            unusable,
+        ),
         // Read as host files always did: a number is its text, blank unset.
-        telnet_tls: read_flag(document, TELNET_TLS)?,
-        tls_ca_file: detail_text(document, TLS_CA_FILE)?,
+        telnet_tls: usable(read_flag(document, TELNET_TLS), unusable),
+        tls_ca_file: usable(detail_text(document, TLS_CA_FILE), unusable),
         proxy,
-        proxy_login: read_proxy_login(document)?,
+        proxy_login: usable(read_proxy_login(document), unusable),
         proxy_command,
-        platform: detail_text(document, PLATFORM)?,
-        web_links: read_web_links(document)?,
+        platform: usable(detail_text(document, PLATFORM), unusable),
+        web_links: usable(read_web_links(document), unusable),
         forwards,
         unusable_forwards,
-        buttons: read_buttons(document)?,
+        buttons: usable(read_buttons(document), unusable),
         serial,
-    })
-    .map(|settings| (settings, dropped))
+    };
+    ReadSettings {
+        settings,
+        unusable: errors,
+        forwards: dropped,
+    }
 }
 
 /// A `proxy` setting (#127), checked; `off` (or `false`, as some YAML
@@ -1241,7 +1361,9 @@ fn paste_wait_prompt_error(what: &str) -> String {
     )
 }
 
-fn serial_from_mapping(serial: &Mapping) -> Result<SerialSettings, String> {
+/// The serial parameters of `serial`, each read by itself; why one cannot
+/// be used is added to `unusable`.
+fn serial_from_mapping(serial: &Mapping, unusable: &mut Vec<String>) -> SerialSettings {
     let key = |name: &str| format!("{SERIAL}.{name}");
     let number = |name: &str, low: u64, high: u64| -> Result<Option<u64>, String> {
         match serial.get(name) {
@@ -1264,36 +1386,39 @@ fn serial_from_mapping(serial: &Mapping) -> Result<SerialSettings, String> {
         })
     };
     let port_error = || format!("`{}` {SERIAL_PORT_RULE}", key(SERIAL_PORT));
-    let port = optional_text(serial, SERIAL_PORT).map_err(|_| port_error())?;
     // Only a port's name, of either system (#90): the file may be shared
     // between Windows and Linux computers.
-    if port
-        .as_deref()
-        .is_some_and(|port| !PortNameRule::fits_any(port))
-    {
-        return Err(port_error());
-    }
-    Ok(SerialSettings {
-        port,
-        baud_rate: number(BAUD_RATE, 1, u64::from(u32::MAX))?.map(|n| n as u32),
-        data_bits: number(DATA_BITS, 5, 8)?.map(|n| n as u8),
-        parity: read_choice(serial, PARITY, Parity::parse, Parity::expected)
-            .map_err(|_| format!("`{}` must be {}", key(PARITY), Parity::expected()))?,
-        stop_bits: number(STOP_BITS, 1, 2)?.map(|n| n as u8),
-        flow_control: read_choice(
-            serial,
-            FLOW_CONTROL,
-            FlowControl::parse,
-            FlowControl::expected,
-        )
-        .map_err(|_| {
-            format!(
-                "`{}` must be {}",
-                key(FLOW_CONTROL),
-                FlowControl::expected()
+    let port = match optional_text(serial, SERIAL_PORT) {
+        Ok(port) if port.as_deref().is_none_or(PortNameRule::fits_any) => Ok(port),
+        _ => Err(port_error()),
+    };
+    SerialSettings {
+        port: usable(port, unusable),
+        baud_rate: usable(number(BAUD_RATE, 1, u64::from(u32::MAX)), unusable).map(|n| n as u32),
+        data_bits: usable(number(DATA_BITS, 5, 8), unusable).map(|n| n as u8),
+        parity: usable(
+            read_choice(serial, PARITY, Parity::parse, Parity::expected)
+                .map_err(|_| format!("`{}` must be {}", key(PARITY), Parity::expected())),
+            unusable,
+        ),
+        stop_bits: usable(number(STOP_BITS, 1, 2), unusable).map(|n| n as u8),
+        flow_control: usable(
+            read_choice(
+                serial,
+                FLOW_CONTROL,
+                FlowControl::parse,
+                FlowControl::expected,
             )
-        })?,
-    })
+            .map_err(|_| {
+                format!(
+                    "`{}` must be {}",
+                    key(FLOW_CONTROL),
+                    FlowControl::expected()
+                )
+            }),
+            unusable,
+        ),
+    }
 }
 
 fn read_choice<T>(
@@ -1359,23 +1484,20 @@ fn read_buttons(document: &Mapping) -> Result<Vec<String>, String> {
 
 /// The forwards a document sets, and the names of those that cannot be
 /// used. One that cannot be used (an odd target host, a port out of range)
-/// is left out, never opened, and said in `dropped`; a `forwards` that is
-/// not a mapping of names to text is an error.
+/// is left out, never opened, and said in `dropped`; one that is not a
+/// name and its text, or a `forwards` that is no mapping, is left out and
+/// said in `errors`.
 fn read_forwards(
     document: &Mapping,
     dropped: &mut Vec<String>,
-) -> Result<(Vec<ForwardSetting>, Vec<String>), String> {
-    let error = || {
-        format!(
-            "`{FORWARDS}` must map forward names to forwards, such as `gui: L 8443:10.0.0.1:443` \
-             or `proxy: D 1080`"
-        )
-    };
+    errors: &mut Vec<String>,
+) -> (Vec<ForwardSetting>, Vec<String>) {
+    let mut read = Vec::new();
+    let mut unusable = Vec::new();
+    let mut malformed = false;
     match document.get(FORWARDS) {
-        None | Some(Value::Null) => Ok((Vec::new(), Vec::new())),
+        None | Some(Value::Null) => {}
         Some(Value::Mapping(forwards)) => {
-            let mut read = Vec::new();
-            let mut unusable = Vec::new();
             for (name, forward) in forwards {
                 match (name, forward) {
                     (Value::String(name), Value::String(forward)) if !name.trim().is_empty() => {
@@ -1391,13 +1513,22 @@ fn read_forwards(
                             _ => read.push(setting),
                         }
                     }
-                    _ => return Err(error()),
+                    (name, _) => {
+                        malformed = true;
+                        unusable.extend(name.as_str().map(|name| name.trim().to_owned()));
+                    }
                 }
             }
-            Ok((read, unusable))
         }
-        Some(_) => Err(error()),
+        Some(_) => malformed = true,
     }
+    if malformed {
+        errors.push(format!(
+            "`{FORWARDS}` must map forward names to forwards, such as `gui: L 8443:10.0.0.1:443` \
+             or `proxy: D 1080`"
+        ));
+    }
+    (read, unusable)
 }
 
 // Writing.
@@ -1619,6 +1750,7 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
         web_links,
         forwards,
         unusable_forwards: Vec::new(),
+        unusable_environment: false,
         buttons: super::buttons::clean(&edit.buttons),
         serial: SerialSettings {
             port: normalize(edit.serial.port.as_deref()),
@@ -1821,24 +1953,29 @@ pub(super) fn apply_settings(
             .and_then(Value::as_mapping)
             .cloned()
             .unwrap_or_default();
-        let parameters: [(&str, Option<Value>); 6] = [
-            (SERIAL_PORT, edit.serial.port.clone().map(Value::from)),
-            (BAUD_RATE, edit.serial.baud_rate.map(Value::from)),
-            (DATA_BITS, edit.serial.data_bits.map(Value::from)),
-            (PARITY, text(edit.serial.parity.map(Parity::as_str))),
-            (STOP_BITS, edit.serial.stop_bits.map(Value::from)),
-            (
-                FLOW_CONTROL,
-                text(edit.serial.flow_control.map(FlowControl::as_str)),
-            ),
-        ];
-        for (key, value) in parameters {
+        let parameters = |serial: &SerialSettings| -> [(&'static str, Option<Value>); 6] {
+            [
+                (SERIAL_PORT, serial.port.clone().map(Value::from)),
+                (BAUD_RATE, serial.baud_rate.map(Value::from)),
+                (DATA_BITS, serial.data_bits.map(Value::from)),
+                (PARITY, text(serial.parity.map(Parity::as_str))),
+                (STOP_BITS, serial.stop_bits.map(Value::from)),
+                (
+                    FLOW_CONTROL,
+                    text(serial.flow_control.map(FlowControl::as_str)),
+                ),
+            ]
+        };
+        let old = parameters(&current.serial);
+        for ((key, value), (_, old)) in parameters(&edit.serial).into_iter().zip(old) {
+            // One left as it is keeps its exact form, also when it cannot
+            // be used and so is in neither (#514).
+            if value == old {
+                continue;
+            }
             match value {
                 Some(value) => {
-                    // A number keeps its exact form if unchanged.
-                    if serial.get(key) != Some(&value) {
-                        serial.insert(key.into(), value);
-                    }
+                    serial.insert(key.into(), value);
                 }
                 None => {
                     serial.shift_remove(key);
@@ -1916,7 +2053,11 @@ fn unusable_forwards(document: &Mapping) -> Vec<(String, (Value, Value))> {
                 matches!(setting.port_forward(), Some(Err(_)))
                     .then(|| (setting.name, (name.clone(), forward.clone())))
             }
-            _ => None,
+            // Not a name and its text at all.
+            _ => Some((
+                name.as_str().unwrap_or_default().trim().to_owned(),
+                (name.clone(), forward.clone()),
+            )),
         })
         .collect()
 }
