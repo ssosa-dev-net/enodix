@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::Command;
 
 use enodix_core::configs::{mask_config, mask_secrets, ConfigStore, MaskRules, SaveOutcome, MASK};
+use enodix_core::platform::built_in_platforms;
 use enodix_core::workspace::HostId;
 use tempfile::TempDir;
 
@@ -715,6 +716,261 @@ line vty\n",
             }
         }
         assert_eq!(mask_secrets(&masked.text), masked.text, "{platform}: twice");
+    }
+}
+
+// #489: a word that only describes the secret was masked in its place.
+
+/// Asserts that masking `line` leaves nothing of the secrets planted in it
+/// (`Pr0be`, `C0FFEE`), gives `expected`, and reports the line or not.
+fn hides(line: &str, expected: &str, reported: bool) {
+    let masked = mask_config(line, &MaskRules::default());
+    assert_eq!(masked.text, expected, "for {line:?}");
+    assert!(!holds_a_planted_secret(&masked.text), "for {line:?}");
+    assert_eq!(
+        !masked.may_hold_secret.is_empty(),
+        reported,
+        "reported, for {line:?}"
+    );
+    let again = mask_config(&masked.text, &MaskRules::default());
+    assert_eq!(again.text, masked.text, "twice for {line:?}");
+    assert!(again.may_hold_secret.is_empty(), "twice for {line:?}");
+}
+
+/// The words the fixtures and tests plant as secrets.
+fn holds_a_planted_secret(text: &str) -> bool {
+    text.contains("Pr0be") || text.contains("C0FFEE")
+}
+
+#[test]
+fn the_word_that_describes_a_secret_is_not_taken_for_it() {
+    for (line, expected) in [
+        // FRR.
+        ("isis password clear Pr0beSecret", "isis password clear <masked>"),
+        ("isis password md5 Pr0beSecret", "isis password md5 <masked>"),
+        ("area-password clear Pr0beSecret", "area-password clear <masked>"),
+        ("area-password md5 Pr0beSecret", "area-password md5 <masked>"),
+        ("domain-password md5 Pr0beSecret", "domain-password md5 <masked>"),
+        // IOS-XR.
+        (
+            "snmp-server community clear Pr0beSecret RO",
+            "snmp-server community clear <masked> RO",
+        ),
+        (
+            "snmp-server host 10.0.0.1 traps version 2c encrypted Pr0beSecret",
+            "snmp-server host 10.0.0.1 traps version 2c encrypted <masked>",
+        ),
+        (
+            "snmp-server user u g v3 auth sha clear Pr0beA priv aes 128 encrypted Pr0beB SystemOwner",
+            "snmp-server user u g v3 auth sha clear <masked> priv aes 128 encrypted <masked> SystemOwner",
+        ),
+        (
+            "  key-string password 0822455DC0FFEE",
+            "  key-string password <masked>",
+        ),
+        (
+            " hello-password hmac-md5 encrypted 0822455DC0FFEE",
+            " hello-password hmac-md5 encrypted <masked>",
+        ),
+        // FortiOS.
+        ("set password ENC Pr0beCipher==", "set password ENC <masked>"),
+        ("set psksecret ENC Pr0beCipher==", "set psksecret ENC <masked>"),
+        ("set auth-pwd ENC Pr0beCipher==", "set auth-pwd ENC <masked>"),
+        // PAN-OS.
+        (
+            "pre-shared-key key -AQ==Pr0beCipher",
+            "pre-shared-key key <masked>",
+        ),
+        // AOS-CX.
+        (
+            "user admin group administrators password ciphertext AQBPr0beCipher",
+            "user admin group administrators password ciphertext <masked>",
+        ),
+        (
+            "tacacs-server host 10.0.0.5 key ciphertext AQBPr0beCipher",
+            "tacacs-server host 10.0.0.5 key ciphertext <masked>",
+        ),
+        // A line's own password: everything after the word.
+        ("password ciphertext AQBPr0beCipher", "password <masked>"),
+        ("password md5 Pr0beSecret", "password <masked>"),
+    ] {
+        hides(line, expected, false);
+    }
+}
+
+#[test]
+fn commands_that_no_rule_knew() {
+    for (line, expected) in [
+        (
+            "ip rip authentication string Pr0beSecret",
+            "ip rip authentication string <masked>",
+        ),
+        (
+            "ip nhrp authentication Pr0beKey",
+            "ip nhrp authentication <masked>",
+        ),
+        (
+            "client 10.1.1.1 server-key Pr0beSecret",
+            "client 10.1.1.1 server-key <masked>",
+        ),
+        (
+            "client 10.1.1.1 server-key 7 08C0FFEE0A",
+            "client 10.1.1.1 server-key 7 <masked>",
+        ),
+        (
+            "snmp-server user bob network-operator auth sha-256 Pr0beSecret priv aes-128 Pr0beKey localizedV2key",
+            "snmp-server user bob network-operator auth sha-256 <masked> priv aes-128 <masked> localizedV2key",
+        ),
+        (
+            "ip pim hello-authentication ah-md5 3 Pr0beSecret",
+            "ip pim hello-authentication ah-md5 3 <masked>",
+        ),
+        (
+            "exec /usr/bin/TerminAttr -cvaddr=10.1.1.1:9910 -cvauth=key,Pr0beSecret -cvvrf=MGMT",
+            "exec /usr/bin/TerminAttr -cvaddr=10.1.1.1:9910 -cvauth=key,<masked> -cvvrf=MGMT",
+        ),
+        // RouterOS, on a menu with no word of its own for a secret.
+        (
+            "/user add name=bob password=\"Pr0be Secret\" group=full",
+            "/user add name=bob password=<masked> group=full",
+        ),
+    ] {
+        hides(line, expected, false);
+    }
+}
+
+#[test]
+fn a_word_not_known_to_follow_a_secret_is_masked_with_the_rest_and_reported() {
+    for (line, expected) in [
+        // RouterOS: `add` is taken for the secret.
+        (
+            "/ppp secret add name=bob password=Pr0beSecret",
+            "/ppp secret <masked>",
+        ),
+        // A describing word nobody has told the rules about.
+        (
+            "neighbor 10.0.0.2 password obfuscated Pr0beSecret",
+            "neighbor 10.0.0.2 password <masked>",
+        ),
+        (
+            "snmp-server community obfuscated Pr0beSecret RO",
+            "snmp-server community <masked>",
+        ),
+        (
+            "snmp-server user u g v3 auth blake2 Pr0beA priv aes 128 Pr0beB",
+            "snmp-server user u g v3 auth <masked>",
+        ),
+        // Clear text with a space, and characters that end a word.
+        (
+            "username bob password two Pr0beWords",
+            "username bob password <masked>",
+        ),
+        (
+            "username bob password semi;Pr0be",
+            "username bob password <masked>",
+        ),
+        (
+            "username bob password semi; Pr0be",
+            "username bob password <masked>; <masked>",
+        ),
+        (
+            "username bob password brace{Pr0be",
+            "username bob password <masked>",
+        ),
+        // A known word keeps its place, what is unknown after it goes.
+        (
+            "username bob password 5 Pr0beA role admin Pr0beB",
+            "username bob password 5 <masked> role admin <masked>",
+        ),
+        // What only the check finds is held to the same.
+        (
+            " authentication local pre-share key two Pr0beWords",
+            " authentication local pre-share key <masked>",
+        ),
+        (
+            "ip foo authentication Pr0beSecret",
+            "ip foo authentication <masked>",
+        ),
+        ("set ppk-secret Pr0beSecret", "set ppk-secret <masked>"),
+    ] {
+        let reported = !line.contains("ppk-secret");
+        hides(line, expected, reported);
+    }
+}
+
+#[test]
+fn a_secret_that_reads_like_a_describing_word_is_masked() {
+    for (line, expected) in [
+        ("isis password clear", "isis password <masked>"),
+        (
+            "neighbor 10.0.0.2 password md5",
+            "neighbor 10.0.0.2 password <masked>",
+        ),
+        // The community is `string`, or `string` describes one named `RO`.
+        (
+            "snmp-server community string RO",
+            "snmp-server community <masked>",
+        ),
+    ] {
+        hides(line, expected, false);
+    }
+}
+
+#[test]
+fn how_a_protocol_authenticates_is_no_secret() {
+    for line in [
+        "ip ospf authentication message-digest",
+        "ip rip authentication mode md5",
+        "ip rip authentication key-chain KC",
+        "isis authentication mode md5 level-1",
+        "standby 1 authentication md5 key-chain KC",
+        "area 0 authentication message-digest",
+        "aaa authentication login default group tacacs+ local",
+        "ip http authentication local",
+        "ppp authentication chap",
+        "password minimum length 8",
+        "ssh key rsa 2048",
+        "mka pre-shared-key key-chain KC",
+    ] {
+        hides(line, line, false);
+    }
+}
+
+/// A configuration of each built-in platform with secrets planted in it, in
+/// the forms its vendor documents: `fixtures/masking/<platform>.cfg`. Every
+/// secret holds `Pr0be` or, where it is hexadecimal, `C0FFEE`. A platform
+/// without its file fails here: a new one (#160) comes with its own.
+#[test]
+fn no_planted_secret_of_a_built_in_platform_is_left() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/masking");
+    for platform in built_in_platforms() {
+        let name = platform.definition.name;
+        let file = folder.join(format!("{name}.cfg"));
+        let text = fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("{name} needs {}: {error}", file.display()));
+        assert!(holds_a_planted_secret(&text), "{name}: nothing planted");
+        let masked = mask_config(&text, &MaskRules::default());
+        assert_eq!(
+            text.lines().count(),
+            masked.text.lines().count(),
+            "{name}: lines added or dropped"
+        );
+        for (number, (line, kept)) in text.lines().zip(masked.text.lines()).enumerate() {
+            let at = format!("{name}, line {}: {line:?} became {kept:?}", number + 1);
+            assert!(!holds_a_planted_secret(kept), "{at}");
+            if holds_a_planted_secret(line) {
+                assert!(kept.contains(MASK), "{at}");
+            } else {
+                assert_eq!(line, kept, "{name}: a line without a secret changed");
+            }
+            assert!(
+                !masked.may_hold_secret.contains(&(number + 1)),
+                "reported, though a rule should know it: {at}"
+            );
+        }
+        let again = mask_config(&masked.text, &MaskRules::default());
+        assert_eq!(again.text, masked.text, "{name}: twice");
+        assert!(again.may_hold_secret.is_empty(), "{name}: twice");
     }
 }
 
