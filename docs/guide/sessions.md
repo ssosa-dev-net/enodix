@@ -837,9 +837,11 @@ moved to the wrong one: move them by hand into the folder of the workspace they
 belong to. Renaming a host still takes its logs along.
 
 The log has the text the terminal showed, line by line, without control
-sequences. A password you type is not echoed by the device, so it is not in
-the log; anything a device does print is, including configurations with
-secrets. [Trust](../trust.md) lists where every file is kept.
+sequences. A line longer than the window is wide is one line in the log, so a
+long command is there as you sent it. A password you type is not echoed by the
+device, so it is not in the log; anything a device does print is, including
+configurations with secrets. [Trust](../trust.md) lists where every file is
+kept.
 
 Each log starts with a few `#` lines that say what it is: the host's name and
 id, its address and port, the protocol, the jump hosts, the user name on the
