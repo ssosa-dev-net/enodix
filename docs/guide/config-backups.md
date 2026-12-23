@@ -229,11 +229,14 @@ version that is kept still holds every line, ignored ones included.
 The built-in platforms already ignore their usual noise, for example:
 
 - `ios`: `Building configuration`, `Current configuration :`, the last-change
-  and NVRAM comments, `ntp clock-period`;
+  (or `! No configuration change since last restart`) and NVRAM comments,
+  `ntp clock-period`, and the `Load for five secs` and `Time source is` lines
+  that `exec prompt timestamp` adds;
 - `eos`: the `! Command`, `! Time` and `! device` comments;
 - `nxos`: the `!Command`, `!Running configuration last done at` and `!Time`
   lines;
-- `junos`: `## Last commit:` and `{master…` lines;
+- `junos`: `## Last commit:` and the line with the member's role, such as
+  `{master:0}` or `{primary:node0}`;
 - `frr`: `Building configuration`;
 - `srlinux`: the `--{ running }--` line.
 
@@ -243,7 +246,7 @@ Each line is matched on its own, and the pattern is a regular expression:
 
 ```yaml
 ios:
-  ignored_lines: '^(Building configuration|Current configuration :|! Last configuration change|! NVRAM config last updated|ntp clock-period|! Last commit)'
+  ignored_lines: '^(Building configuration|Current configuration :|! Last configuration change|! [Nn]o configuration change since|! NVRAM config last updated|ntp clock-period|Load for five secs|Time source is|! Last commit)'
 ```
 
 ## The Config backups view
