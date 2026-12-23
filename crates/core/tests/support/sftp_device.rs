@@ -2,6 +2,7 @@
 //! connects to the server as a device would, logs in with a password (or
 //! tries a key), fetches and sends files over SFTP, and tries what a
 //! hostile device could: a shell, a command, a forward, agent forwarding.
+//! [`RawSftp`] sends SFTP requests without waiting for their answers.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -11,6 +12,7 @@ use russh::client::{self, AuthResult, Handle};
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::ChannelMsg;
 use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::{Init, Packet};
 
 /// How long a step may take before the test fails.
 const WAIT: Duration = Duration::from_secs(20);
@@ -23,6 +25,21 @@ pub struct SftpDevice {
 
 pub struct Client {
     host_key: Arc<Mutex<Option<String>>>,
+}
+
+/// How a device takes what the server sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Takes {
+    /// As fast as it is read.
+    AsRead,
+    /// Everything at once, kept until it is read.
+    Everything,
+    /// One byte: it gives its channel no more room, though the connection
+    /// goes on (with a keepalive every 200 ms).
+    OneByte,
+    /// Its channel has room for all of it, but once it is not read, the
+    /// device no longer reads its connection.
+    NothingUnread,
 }
 
 impl client::Handler for Client {
@@ -54,6 +71,12 @@ pub enum Unreached {
 impl SftpDevice {
     /// Connects to `server` (no login yet).
     pub async fn connect(server: SocketAddr) -> Result<Self, Unreached> {
+        Self::connect_taking(server, Takes::AsRead).await
+    }
+
+    /// Connects to `server` as a device that takes what it is sent as
+    /// `takes` says (no login yet).
+    pub async fn connect_taking(server: SocketAddr, takes: Takes) -> Result<Self, Unreached> {
         let socket = match tokio::net::TcpStream::connect(server).await {
             Ok(socket) => socket,
             Err(_) => return Err(Unreached::Refused),
@@ -62,10 +85,23 @@ impl SftpDevice {
         let client = Client {
             host_key: host_key.clone(),
         };
-        let config = Arc::new(client::Config {
+        let mut config = client::Config {
             inactivity_timeout: Some(WAIT),
             ..Default::default()
-        });
+        };
+        match takes {
+            Takes::AsRead => {}
+            Takes::Everything => config.channel_buffer_size = 100_000,
+            Takes::OneByte => {
+                // A window of 1 is never opened again: russh does so once
+                // less than half is left.
+                config.window_size = 1;
+                config.keepalive_interval = Some(Duration::from_millis(200));
+                config.keepalive_max = 0;
+            }
+            Takes::NothingUnread => config.window_size = 1 << 30,
+        }
+        let config = Arc::new(config);
         match tokio::time::timeout(WAIT, client::connect_stream(config, socket, client)).await {
             Ok(Ok(handle)) => Ok(Self { handle, host_key }),
             Ok(Err(error)) => Err(Unreached::Closed(error.to_string())),
@@ -124,6 +160,30 @@ impl SftpDevice {
             .await
             .map_err(|_| "no answer".to_string())?
             .map_err(|error| error.to_string())
+    }
+
+    /// Opens an SFTP session whose requests are sent as they come; the
+    /// first answer is the server's version.
+    pub async fn raw_sftp(&self) -> RawSftp {
+        let mut channel = self.handle.channel_open_session().await.unwrap();
+        channel.request_subsystem(true, "sftp").await.unwrap();
+        assert!(granted(&mut channel).await, "SFTP was refused");
+        let mut raw = RawSftp {
+            channel,
+            received: Vec::new(),
+        };
+        raw.send(vec![Packet::Init(Init::default())]).await;
+        raw
+    }
+
+    /// Opens a session and sends `count` messages on it, never asking for
+    /// a subsystem.
+    pub async fn talk_on_a_session(&self, count: usize) -> russh::Channel<client::Msg> {
+        let channel = self.handle.channel_open_session().await.unwrap();
+        for _ in 0..count {
+            channel.data_bytes(&b"hello"[..]).await.unwrap();
+        }
+        channel
     }
 
     /// Asks for a shell: whether it was granted.
@@ -206,6 +266,52 @@ impl SftpDevice {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         self.handle.is_closed()
+    }
+}
+
+/// An SFTP session, packet by packet.
+pub struct RawSftp {
+    channel: russh::Channel<client::Msg>,
+    /// What was received and is no whole answer yet.
+    received: Vec<u8>,
+}
+
+impl RawSftp {
+    /// Sends `requests` together, waiting for no answer.
+    pub async fn send(&mut self, requests: Vec<Packet>) {
+        self.try_send(requests).await.expect("not sent");
+    }
+
+    /// Sends `requests` on a connection the server may close.
+    pub async fn try_send(&mut self, requests: Vec<Packet>) -> Result<(), String> {
+        let mut bytes = Vec::new();
+        for request in requests {
+            bytes.extend_from_slice(&bytes::Bytes::try_from(request).unwrap());
+        }
+        tokio::time::timeout(WAIT, self.channel.data_bytes(bytes))
+            .await
+            .map_err(|_| "the requests did not go".to_string())?
+            .map_err(|error| error.to_string())
+    }
+
+    /// The next answer.
+    pub async fn answer(&mut self) -> Packet {
+        loop {
+            if let Some((length, rest)) = self.received.split_first_chunk::<4>() {
+                let length = u32::from_be_bytes(*length) as usize;
+                if rest.len() >= length {
+                    let mut packet = bytes::Bytes::copy_from_slice(&rest[..length]);
+                    self.received.drain(..4 + length);
+                    return Packet::try_from(&mut packet).unwrap();
+                }
+            }
+            match tokio::time::timeout(WAIT, self.channel.wait()).await {
+                Ok(Some(ChannelMsg::Data { data })) => self.received.extend_from_slice(&data),
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the session ended"),
+                Err(_) => panic!("no answer"),
+            }
+        }
     }
 }
 
