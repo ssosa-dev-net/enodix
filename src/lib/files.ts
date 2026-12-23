@@ -217,7 +217,13 @@ export const startFolder = (
  * the other; both copies what is missing and the newer file. */
 export type SyncMode = "up" | "down" | "both";
 
-export type SyncReason = "new" | "size" | "newer" | "targetNewer";
+export type SyncReason =
+  | "new"
+  | "size"
+  | "newer"
+  | "targetNewer"
+  /** Its last upload failed its checksum: sent again (#522). */
+  | "failedCheck";
 
 export interface SyncItem {
   path: string;

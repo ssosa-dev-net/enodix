@@ -16,9 +16,10 @@
 //!   after a download the local file's size is compared with what the
 //!   device said (SFTP's stat, SCP's header); an SCP upload cannot be
 //!   checked, and its outcome says so;
-//! - an SFTP upload is written under a temporary name beside the target
-//!   and renamed over it when whole, so a failure or a cancel leaves the
-//!   file that was there (#168). Where the device cannot rename over an
+//! - an SFTP upload is written under a temporary name beside the target,
+//!   checked there ([`Transfer::check`], #522) and renamed over it when
+//!   whole, so a failure or a cancel leaves the file that was there
+//!   (#168). Where the device cannot rename over an
 //!   existing file, the old file is renamed aside first, the new one
 //!   renamed into place, and only then the old one deleted; any failure
 //!   in between puts the old file back, or names where both are. A
@@ -60,9 +61,10 @@ use sha2::Digest;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
+use super::failed_uploads::Device;
 use super::scp::{checked, DeviceTime};
 use super::sftp::file_error;
-use super::verify::{verify_upload, Algorithm, UploadCheck, Verification};
+use super::verify::{verify_upload, Algorithm, Checked, UploadCheck, Verification};
 use super::{
     FileConnection, FileError, Files, Lost, NoSftp, Protocol, RemoteEntry, Scp, ScpError, Sftp,
     Space,
@@ -124,7 +126,8 @@ pub struct Transfer {
     /// [`Transfers::resume`] can go on from it. Without it the partial file
     /// is removed.
     pub keep_part: bool,
-    /// How an upload is checked on the device once it is sent (#166), and
+    /// How an upload is checked on the device once it is sent (#166),
+    /// before it is renamed into place where it is (#522), and
     /// a download that went on from a part once it is whole (#359).
     /// Nothing by default.
     pub check: UploadCheck,
@@ -435,8 +438,8 @@ pub enum Partial {
     /// device or the `.part` file beside the target, to go on from.
     #[error("the partial file was kept as {part}: the transfer can go on from it")]
     Kept { part: String },
-    /// An upload whose checksum on the device differs (#166): the whole
-    /// file is there, as it was sent.
+    /// An upload written to its own name whose checksum on the device
+    /// differs (#166): the whole file is there, as it was sent.
     #[error("the file as it was sent is on the device")]
     SentWhole,
     #[error("the partial local file was removed")]
@@ -648,6 +651,12 @@ pub trait Connect: Send + Sync + 'static {
         None
     }
 
+    /// The device it connects to, for the note of an upload that failed its
+    /// check (#522). `None`: nothing is noted.
+    fn device(&self) -> Option<Device> {
+        None
+    }
+
     /// Wipes and drops the login it connects with (#96: the vault was
     /// locked); its later connections are refused. Nothing by default.
     fn forget_login(&self) {}
@@ -656,6 +665,10 @@ pub trait Connect: Send + Sync + 'static {
 impl Connect for Scp {
     fn no_sftp(&self) -> Option<NoSftp> {
         Some(Scp::no_sftp(self))
+    }
+
+    fn device(&self) -> Option<Device> {
+        Some(Scp::device(self))
     }
 
     fn forget_login(&self) {
@@ -1987,7 +2000,7 @@ async fn run(
     let transferring = async {
         match (&link.inner, transfer.direction) {
             (LinkInner::Sftp { sftp, .. }, Direction::Upload) => {
-                sftp_upload(sftp, local, remote, transfer, &progress, cancel).await
+                sftp_upload(link, sftp, local, remote, transfer, &progress, cancel).await
             }
             (LinkInner::Sftp { sftp, .. }, Direction::Download) => {
                 sftp_download(link, sftp, remote, local, transfer, &progress, cancel).await
@@ -2018,10 +2031,21 @@ async fn run(
     };
     match outcome {
         Outcome::Done(done) if transfer.direction == Direction::Upload => {
-            if matches!(transfer.check, UploadCheck::Command(_)) {
-                progress.verifying();
+            let sent = done.bytes;
+            // Checked already when it was before it got its name (#522).
+            let outcome = if done.verification == Verification::Off {
+                if matches!(transfer.check, UploadCheck::Command(_)) {
+                    progress.verifying();
+                }
+                verify_upload(link, &transfer.check, remote, done, checking).await
+            } else {
+                Outcome::Done(done)
+            };
+            match &outcome {
+                Outcome::Done(_) => link.forget_failed_upload(remote).await,
+                _ => link.note_failed_upload(remote, sent).await,
             }
-            verify_upload(link, &transfer.check, remote, done, checking).await
+            outcome
         }
         outcome => outcome,
     }
@@ -2718,6 +2742,23 @@ async fn leave_upload(sftp: &Sftp, keep: bool, temp: &str, worth_keeping: bool) 
     }
 }
 
+/// Checks the upload to `remote` while it is still at its temporary name
+/// `temp` (#522). A name the command cannot be given is refused as it is
+/// for the file itself, in the words about that name.
+async fn check_unplaced(
+    link: &Link,
+    command: &super::verify::ChecksumCommand,
+    remote: &str,
+    temp: &str,
+    hashes: &Hashes,
+    cancel: watch::Receiver<bool>,
+) -> Checked {
+    match super::verify::command_line(&command.template, remote) {
+        Ok(_) => super::verify::ask(link, command, temp, Some(hashes), cancel).await,
+        Err(reason) => Checked::Is(Verification::NotVerified { reason }),
+    }
+}
+
 /// The folder part of a path on the device.
 fn remote_folder(remote: &str) -> &str {
     match remote.rfind('/') {
@@ -2728,6 +2769,7 @@ fn remote_folder(remote: &str) -> &str {
 }
 
 async fn sftp_upload(
+    link: &Link,
     sftp: &Sftp,
     local: &Path,
     remote: &str,
@@ -3007,7 +3049,7 @@ async fn sftp_upload(
     };
     let stat = tokio::select! {
         biased;
-        () = cancelled(cancel) => None,
+        () = cancelled(cancel.clone()) => None,
         stat = while_connected(sftp, stat) => Some(stat),
     };
     let size = match stat {
@@ -3026,6 +3068,39 @@ async fn sftp_upload(
             partial: remove_remote(sftp, &temp).await,
         },
         found => {
+            let hashes = hasher.finish();
+            // Checked before it gets its name (#522): a copy that did not
+            // arrive as it was sent never replaces anything. What stays
+            // `Off` here is checked at its name (`run`).
+            let mut verification = Verification::Off;
+            if let (UploadCheck::Command(command), false) = (&options.check, in_place) {
+                progress.verifying();
+                match check_unplaced(link, command, remote, &temp, &hashes, cancel).await {
+                    Checked::Is(checked) => verification = checked,
+                    Checked::Unread(_) => {}
+                    Checked::Differs(error) => {
+                        return Outcome::Failed {
+                            error,
+                            partial: remove_remote(sftp, &temp).await,
+                        }
+                    }
+                    Checked::Cancelled if progress.keeping() && worth_keeping => {
+                        return Outcome::Cancelled {
+                            partial: Partial::Kept { part: temp },
+                        }
+                    }
+                    Checked::Cancelled => return cancelled_upload(sftp, &temp).await,
+                }
+                // Lost while it was checked: the copy is whole, but not at
+                // its name.
+                if let Some(lost) = sftp.lost_reason() {
+                    let keep = progress.keeping();
+                    return Outcome::Failed {
+                        error: TransferError::Lost(lost),
+                        partial: leave_upload(sftp, keep, &temp, worth_keeping).await,
+                    };
+                }
+            }
             // Not cancellable from here: the file is whole. It keeps the
             // permissions of the file it replaces (not its owner).
             let placed = if in_place {
@@ -3052,14 +3127,14 @@ async fn sftp_upload(
                 }
                 Ok(placed) => Outcome::Done(Done {
                     bytes: sent,
-                    hashes: Some(hasher.finish()),
+                    hashes: Some(hashes),
                     size: if found.is_some() {
                         SizeCheck::Checked
                     } else {
                         SizeCheck::NotChecked
                     },
                     placed,
-                    verification: Verification::Off,
+                    verification,
                     time: TimeKept::NotAsked,
                     restarted,
                 }),

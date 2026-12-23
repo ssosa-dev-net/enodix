@@ -18,6 +18,11 @@
 //! time is left alone and listed (it is not for the tool to say which is
 //! right).
 //!
+//! A file on the device whose upload failed its checksum
+//! (`super::super::failed_uploads`, #522) is not a copy of anything, whatever
+//! its size and time say, until it is sent again or found to be right: it is
+//! sent again, or left alone and listed, and never copied from the device.
+//!
 //! A file is the same when its size is and its time is within
 //! [`TIME_TOLERANCE`] (devices keep seconds, some file systems two). A file
 //! that is copied is given the time of its source afterwards, or the next
@@ -45,10 +50,12 @@ use super::folder::{
 use super::{
     bad_name, join_path, local_path, BrowseError, BrowserId, FileBrowsers, NotEnoughSpace, PlanId,
 };
-use crate::files::sftp::{EntryKind, FileError};
-use crate::files::transfer::{Direction, Expected, Seen, Transfer, TransferWatch};
+use crate::files::failed_uploads::seconds;
+use crate::files::sftp::{EntryKind, FileError, Sftp};
+use crate::files::transfer::{Direction, Expected, Link, Seen, Transfer, TransferWatch};
 use crate::files::{Protocol, Skipped};
 use crate::files::{FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX};
+use crate::known_hosts::FailedUpload;
 
 /// How far apart two times may be and still be the same: a device keeps
 /// seconds, a FAT disk two.
@@ -104,6 +111,9 @@ pub enum SyncReason {
     /// A mirror overwrites a file whose time is newer than the source's:
     /// shown apart because it may not be expected.
     TargetNewer,
+    /// The device's file is there, but its last upload failed its checksum
+    /// (#522).
+    FailedCheck,
 }
 
 /// A file the plan would copy.
@@ -392,6 +402,60 @@ fn compare(mode: SyncMode, local: &Entry, remote: &Entry) -> Verdict {
     }
 }
 
+/// Why a file whose upload failed its checksum is left alone (#522).
+const FAILED_CHECK: &str =
+    "its last upload failed its checksum, so the device's file may be damaged: it is not copied \
+     from the device; send it again, or delete it there";
+
+/// The uploads to the device that failed their check, by path (#522).
+struct FailedChecks(HashMap<String, FailedUpload>);
+
+impl FailedChecks {
+    /// Those on the device of `link`; with none, it is asked nothing.
+    /// `root` is the folder compared, `canonical` as the device names it.
+    async fn of(link: &Link, sftp: &Sftp, root: &str) -> Result<(Self, String), BrowseError> {
+        let failed = link.failed_uploads().await.map_err(|error| {
+            bad_name(&format!(
+                "which uploads failed their checksum is not known, so nothing is compared: {error}"
+            ))
+        })?;
+        let canonical = match failed.is_empty() {
+            true => None,
+            false => sftp.canonical(root).await.ok(),
+        };
+        let by_path = failed.into_iter().map(|each| (each.path.clone(), each));
+        Ok((
+            Self(by_path.collect()),
+            canonical.unwrap_or_else(|| root.to_owned()),
+        ))
+    }
+
+    /// The note of the file at `path`, if it still holds for a file of
+    /// `size` there: one of another size is another file.
+    fn at(&self, path: &str, size: Option<u64>) -> Option<&FailedUpload> {
+        self.0
+            .get(path)
+            .filter(|failed| size.is_none_or(|size| size == failed.size))
+    }
+}
+
+/// What to do about a file on both sides whose upload `failed` its
+/// checksum: a mirror up sends it again, and so does both ways while the
+/// device's file is as that upload left it. One written since may be good
+/// or not, and is left alone, as in a mirror down.
+fn compare_failed(mode: SyncMode, failed: &FailedUpload, remote: &Entry) -> Verdict {
+    let modified = remote.modified.and_then(seconds);
+    let as_left = match (failed.modified, modified) {
+        (Some(then), Some(now)) => then == now,
+        _ => true,
+    };
+    match mode {
+        SyncMode::Up => Verdict::Copy(Direction::Upload, SyncReason::FailedCheck),
+        SyncMode::Both if as_left => Verdict::Copy(Direction::Upload, SyncReason::FailedCheck),
+        SyncMode::Both | SyncMode::Down => Verdict::Conflict(FAILED_CHECK),
+    }
+}
+
 /// Whether a name only on `side` goes to the other side in `mode`.
 fn goes_across(mode: SyncMode, side: Side) -> bool {
     match mode {
@@ -511,6 +575,8 @@ impl FileBrowsers {
         if root.kind != EntryKind::Folder {
             return Err(bad_name(&format!("{remote} is not a folder on the device")));
         }
+
+        let (failed, noted_root) = FailedChecks::of(&link, &browser.sftp, remote).await?;
 
         let mut found = Found::default();
         let mut pending = vec![Pending {
@@ -654,7 +720,11 @@ impl FileBrowsers {
                                     found.far_apart += 1;
                                 }
                             }
-                            match compare(mode, &l, &r) {
+                            let verdict = match failed.at(&join_path(&noted_root, &shown), r.size) {
+                                Some(failed) => compare_failed(mode, failed, &r),
+                                None => compare(mode, &l, &r),
+                            };
+                            match verdict {
                                 Verdict::Same => found.same += 1,
                                 Verdict::Copy(direction, reason) => {
                                     let (size, modified, target) = match direction {
@@ -732,7 +802,13 @@ impl FileBrowsers {
                     }
                     (None, Some(entry)) => {
                         let folder = matches!(entry.kind, Kind::Folder);
-                        if goes_across(mode, Side::Remote) {
+                        let noted = join_path(&noted_root, &shown);
+                        if goes_across(mode, Side::Remote)
+                            && !folder
+                            && failed.at(&noted, entry.size).is_some()
+                        {
+                            found.walk.skip(shown, FAILED_CHECK);
+                        } else if goes_across(mode, Side::Remote) {
                             if folder {
                                 if at.depth + 1 >= MAX_DEPTH {
                                     found
@@ -953,6 +1029,10 @@ impl FileBrowsers {
             });
         }
         let browser = self.browser(stored.browser)?;
+        // An upload may have failed its check since the comparison (#522).
+        let (_, link) = self.link(stored.browser)?;
+        let (failed, noted_root) =
+            FailedChecks::of(&link, &browser.sftp, &stored.remote_root).await?;
         match tokio::fs::symlink_metadata(&stored.local_root).await {
             Ok(metadata) if !is_link(&metadata) && metadata.is_dir() => {}
             _ => {
@@ -1012,6 +1092,19 @@ impl FileBrowsers {
                     path: copy.rel,
                     reason,
                 });
+                continue;
+            }
+            let noted = join_path(&noted_root, &copy.rel);
+            if copy.direction == Direction::Download && failed.at(&noted, Some(copy.size)).is_some()
+            {
+                changed += 1;
+                skipped_count += 1;
+                if skipped.len() < SHOWN_MAX {
+                    skipped.push(Skipped {
+                        path: copy.rel,
+                        reason: FAILED_CHECK.to_owned(),
+                    });
+                }
                 continue;
             }
             // The target must still be what the comparison saw; the engine

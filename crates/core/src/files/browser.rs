@@ -1856,6 +1856,10 @@ impl Connect for Asking {
     fn no_sftp(&self) -> Option<super::NoSftp> {
         Some(self.scp.no_sftp())
     }
+
+    fn device(&self) -> Option<super::Device> {
+        Some(self.scp.device())
+    }
 }
 
 /// Why a transfer whose login needs the user ends once its tab is closed.
