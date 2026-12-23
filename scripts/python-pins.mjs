@@ -74,10 +74,10 @@ writeFileSync(
 /** The platforms (as uv names them) and Pythons the setup takes: the oldest
  * of each is the core's `setup_minimum` (crates/core/src/python.rs). */
 const SUPPORTED = {
-  "x86_64-pc-windows-msvc": ["3.10", "3.11", "3.12", "3.13", "3.14"],
-  "aarch64-pc-windows-msvc": ["3.12", "3.13", "3.14"],
-  "x86_64-manylinux_2_28": ["3.10", "3.11", "3.12", "3.13", "3.14"],
-  "aarch64-manylinux_2_28": ["3.10", "3.11", "3.12", "3.13", "3.14"],
+  "x86_64-pc-windows-msvc": ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"],
+  "aarch64-pc-windows-msvc": ["3.12", "3.13", "3.14", "3.15"],
+  "x86_64-manylinux_2_28": ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"],
+  "aarch64-manylinux_2_28": ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"],
 };
 const check = join(ROOT, "target", "python-pins");
 mkdirSync(check, { recursive: true });

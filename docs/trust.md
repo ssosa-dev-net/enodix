@@ -1887,9 +1887,9 @@ configuration (its index, its proxy). They are installed at the versions
 the app was tested with (`python/constraints.txt`, built into it), which
 lists the SHA-256 of each file: `pip` refuses a file with another one, so
 an index or mirror that serves something else under a listed version makes
-the setup fail. Setting the environment up again installs and checks every
-listed file again, also in an environment that an older version of the app
-made. Only ready-made packages are installed, so no package's
+the setup fail. Setting the environment up again installs and checks again
+the libraries you tick and what they need; others already there stay as
+they are. Only ready-made packages are installed, so no package's
 build code runs on your computer. pyeapi (NAPALM's) is published as a
 source package only: the app ships a ready-made package of it, made in the
 release build from the published source, and `pip` checks its SHA-256 the
