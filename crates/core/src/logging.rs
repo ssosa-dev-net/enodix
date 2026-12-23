@@ -2522,22 +2522,22 @@ impl PlainText {
             self.settle(out);
             self.end_line(out);
         } else {
-            self.down();
+            self.down(1);
         }
     }
 
-    /// Moves the cursor to the line's next row, if it has one.
-    fn down(&mut self) {
-        let below = &self.rows[self.row + 1..];
-        if below.is_empty() {
-            return;
+    /// Moves the cursor `by` rows down, at most to the line's last.
+    fn down(&mut self, by: usize) {
+        let to = self.row.saturating_add(by).min(self.rows.len() - 1);
+        if to > self.row && self.maybe_ended.is_none() {
+            // Looked for once a move, from the bottom: device output decides
+            // how far and how often the cursor moves.
+            let shown = |row: &Vec<char>| row.iter().rev().any(|c| *c != ' ');
+            let blank_from = self.rows.iter().rposition(shown).map_or(0, |last| last + 1);
+            let ended = blank_from.max(self.row + 1);
+            self.maybe_ended = (ended <= to).then_some(ended);
         }
-        // Not looked at again once found: device output decides how often
-        // the cursor moves.
-        if self.maybe_ended.is_none() && below.iter().flatten().all(|c| *c == ' ') {
-            self.maybe_ended = Some(self.row + 1);
-        }
-        self.row += 1;
+        self.row = to;
     }
 
     /// Ends the line where a move down may have ended it, if the cursor is
@@ -2611,7 +2611,7 @@ impl PlainText {
                 self.backed_over = false;
             }
             // zsh ends an edited line with it.
-            'B' => (0..count().min(self.rows.len())).for_each(|_| self.down()),
+            'B' => self.down(count()),
             'C' => self.column = self.column.saturating_add(count()).min(self.columns - 1),
             'D' if wraps => {
                 self.column = self.column.min(self.columns - 1).saturating_sub(count());
