@@ -400,7 +400,10 @@ impl From<&Status> for TransferState {
                     }),
                     _ => None,
                 },
-                left_out: matches!(error, TransferError::TargetChanged { .. }),
+                left_out: matches!(
+                    error,
+                    TransferError::TargetChanged { .. } | TransferError::UploadUnproven { .. }
+                ),
             },
             Status::Finished(Outcome::Cancelled { partial }) => Self::Cancelled {
                 partial: partial.to_string(),
@@ -1563,7 +1566,10 @@ impl FileBrowsers {
         let path = join_path(folder, name);
         match kind {
             EntryKind::Folder => browser.sftp.delete_folder(&path).await?,
-            _ => browser.sftp.delete_file(&path).await?,
+            _ => {
+                let (_, link) = self.link(id)?;
+                delete_file(&link, &browser.sftp, &path).await?;
+            }
         }
         Ok(listing(&browser.sftp, folder).await?)
     }
@@ -1580,6 +1586,18 @@ impl FileBrowsers {
         browser.sftp.make_folder(&join_path(folder, name)).await?;
         Ok(listing(&browser.sftp, folder).await?)
     }
+}
+
+/// Deletes the file at `path` on the device, and the note that its upload
+/// failed its check (#522).
+async fn delete_file(link: &Link, sftp: &Sftp, path: &str) -> Result<(), FileError> {
+    // Read first: a device may not say the path of a file that is gone.
+    let note = link.upload_note(path).await.ok().flatten();
+    sftp.delete_file(path).await?;
+    if let Some(note) = note {
+        link.forget_upload(&note.path).await;
+    }
+    Ok(())
 }
 
 /// Takes the browser `id` off `slots`, to close it. The login kept to

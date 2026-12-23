@@ -539,7 +539,7 @@ pub(super) async fn verify_upload(
                 Err(error) => {
                     return Outcome::Failed {
                         error,
-                        partial: Partial::SentWhole,
+                        partial: Partial::SentWhole { unnoted: None },
                     }
                 }
             }

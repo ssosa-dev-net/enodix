@@ -48,8 +48,8 @@ pub use certificates::{
     FILE_NAME as CERTIFICATES_FILE_NAME,
 };
 
-pub(crate) use failed_uploads::FailedUpload;
 pub use failed_uploads::FILE_NAME as FAILED_UPLOADS_FILE_NAME;
+pub(crate) use failed_uploads::{FailedUpload, Sent};
 
 use std::fs;
 use std::io;

@@ -2,13 +2,14 @@
 //! the known hosts ([`KnownHosts::failed_uploads`]), so that every Files
 //! tab, job and copy of the app that reaches a device sees them.
 //!
-//! Only a file at its own name is noted. An SFTP upload checked under its
+//! Only a file at its own name is noted, first as being checked and then, if
+//! it is not what was sent, as failed. An SFTP upload checked under its
 //! temporary name is removed when it is not what was sent, and needs none.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::transfer::{Link, LinkInner};
-use crate::known_hosts::{FailedUpload, KnownHosts};
+use super::transfer::{Link, LinkInner, TransferError};
+use crate::known_hosts::{FailedUpload, KnownHosts, Sent};
 use crate::session::SshTarget;
 
 /// A device, as the known hosts name it.
@@ -71,15 +72,22 @@ impl Link {
 
     /// `path` as the notes name it: the device's own name for it, where it
     /// says one.
-    async fn noted_path(&self, path: &str) -> String {
-        match &self.inner {
-            LinkInner::Sftp { sftp, .. } => sftp.canonical(path).await.ok(),
-            LinkInner::Scp(_) => None,
+    async fn noted_path(&self, path: &str) -> Result<String, TransferError> {
+        let LinkInner::Sftp { sftp, .. } = &self.inner else {
+            return Ok(path.to_owned());
+        };
+        match sftp.canonical(path).await {
+            Ok(path) => Ok(path),
+            Err(_) => match sftp.lost_reason() {
+                // What the note is under is not known, not that there is none.
+                Some(lost) => Err(TransferError::Lost(lost)),
+                None => Ok(path.to_owned()),
+            },
         }
-        .unwrap_or_else(|| path.to_owned())
     }
 
-    /// The device's uploads that failed their check, by path.
+    /// The device's uploads that failed their check or are being checked, by
+    /// path.
     pub(super) async fn failed_uploads(&self) -> Result<Vec<FailedUpload>, String> {
         match self.device() {
             Some(device) => device.failed_uploads().await,
@@ -87,52 +95,110 @@ impl Link {
         }
     }
 
-    /// Whether the file at `path`, of `size` bytes, is one whose upload
-    /// failed its check. A record that cannot be read is an error.
-    pub(crate) async fn upload_failed_check(&self, path: &str, size: u64) -> Result<bool, String> {
-        let failed = self.failed_uploads().await?;
-        if failed.is_empty() {
-            return Ok(false);
+    /// The note of the file at `path`, if there is one: whatever is there
+    /// now, nothing says that it is good. An error when that cannot be told.
+    /// Costs the device nothing when it has no notes at all.
+    pub(crate) async fn upload_note(
+        &self,
+        path: &str,
+    ) -> Result<Option<FailedUpload>, TransferError> {
+        let notes = self.failed_uploads().await.map_err(|error| {
+            TransferError::Local(format!(
+                "which uploads failed their checksum is not known: {error}"
+            ))
+        })?;
+        if notes.is_empty() {
+            return Ok(None);
         }
-        let path = self.noted_path(path).await;
-        Ok(failed
-            .iter()
-            .any(|upload| upload.path == path && upload.size == size))
+        let path = self.noted_path(path).await?;
+        Ok(notes.into_iter().find(|note| note.path == path))
     }
 
-    /// Notes that the upload of `size` bytes at `path` failed its check. A
-    /// note that cannot be saved is let go: the transfer has failed, and
-    /// says so.
-    pub(super) async fn note_failed_upload(&self, path: &str, size: u64) {
-        let Some(device) = self.device() else {
-            return;
-        };
+    /// Before the check of an upload of `size` bytes at `path`: with
+    /// `at_its_name`, the file has its own name already, and is noted as
+    /// being checked until [`Link::check_ended`] says what came of it.
+    pub(super) async fn check_begins(&self, path: &str, size: u64, at_its_name: bool) -> Began {
+        let before = self.upload_note(path).await.ok().flatten();
+        if before.is_none() && !at_its_name {
+            return Began::default();
+        }
         let modified = match self.stat(path).await {
             Ok(Some(entry)) => entry.modified.and_then(seconds),
             _ => None,
         };
-        let path = self.noted_path(path).await;
-        let _ = device
+        let mut began = Began {
+            sent: Some(Sent {
+                path: match &before {
+                    Some(note) => note.path.clone(),
+                    None => self
+                        .noted_path(path)
+                        .await
+                        .unwrap_or_else(|_| path.to_owned()),
+                },
+                size,
+                modified,
+                checking: true,
+            }),
+            failed_before: before.as_ref().is_some_and(|note| !note.checking),
+            noted: before.is_some(),
+        };
+        if at_its_name {
+            began.noted |= self.note_upload(began.sent.clone()).await.is_ok();
+        }
+        began
+    }
+
+    /// After that check. A file found to be what was sent, or that nobody
+    /// asked to check, has no note any more. One that failed is noted, and so
+    /// is one that failed before and was not checked now (`Verdict::Unknown`).
+    /// An error when a file that failed is not noted: why.
+    pub(super) async fn check_ended(&self, began: Began, verdict: Verdict) -> Result<(), String> {
+        let Some(sent) = began.sent else {
+            return Ok(());
+        };
+        let failed = match verdict {
+            Verdict::Good => false,
+            Verdict::Unknown => began.failed_before,
+            Verdict::Bad => true,
+        };
+        if !failed {
+            if began.noted {
+                self.forget_upload(&sent.path).await;
+            }
+            return Ok(());
+        }
+        let sent = Sent {
+            checking: false,
+            ..sent
+        };
+        match self.note_upload(Some(sent)).await {
+            // The note that it was being checked stays, and does the same.
+            Err(_) if began.noted => Ok(()),
+            saved => saved,
+        }
+    }
+
+    async fn note_upload(&self, sent: Option<Sent>) -> Result<(), String> {
+        let (Some(device), Some(sent)) = (self.device(), sent) else {
+            return Ok(());
+        };
+        device
             .with(move |device| {
                 device
                     .known_hosts
-                    .note_failed_upload(&device.host, device.port, &path, size, modified)
+                    .note_failed_upload(&device.host, device.port, sent)
                     .map_err(|error| error.to_string())
             })
-            .await;
+            .await
     }
 
-    /// Forgets the note of the file at `path`: it was sent again, or was
-    /// found to be what it should be. Costs the device nothing when there is
-    /// no note of it at all.
-    pub(crate) async fn forget_failed_upload(&self, path: &str) {
+    /// Forgets the note `path` (as a note names it): the file was sent again,
+    /// was deleted, or was found to be what it should be.
+    pub(crate) async fn forget_upload(&self, path: &str) {
         let Some(device) = self.device() else {
             return;
         };
-        if !matches!(device.failed_uploads().await, Ok(failed) if !failed.is_empty()) {
-            return;
-        }
-        let path = self.noted_path(path).await;
+        let path = path.to_owned();
         let _ = device
             .with(move |device| {
                 device
@@ -142,4 +208,26 @@ impl Link {
             })
             .await;
     }
+}
+
+/// What was noted when the check of an upload began.
+#[derive(Default)]
+pub(super) struct Began {
+    /// The upload; `None` when there is nothing to note or forget.
+    sent: Option<Sent>,
+    /// The file's upload before this one failed its check.
+    failed_before: bool,
+    /// There is a note of the file.
+    noted: bool,
+}
+
+/// What the check of an upload says of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Verdict {
+    /// It is what was sent, or no check was wanted.
+    Good,
+    /// A check was wanted and gave no answer.
+    Unknown,
+    /// It is not what was sent.
+    Bad,
 }

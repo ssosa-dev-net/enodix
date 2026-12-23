@@ -61,7 +61,7 @@ use sha2::Digest;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
-use super::failed_uploads::Device;
+use super::failed_uploads::{Device, Verdict};
 use super::scp::{checked, DeviceTime};
 use super::sftp::file_error;
 use super::verify::{verify_upload, Algorithm, Checked, UploadCheck, Verification};
@@ -440,8 +440,11 @@ pub enum Partial {
     Kept { part: String },
     /// An upload written to its own name whose checksum on the device
     /// differs (#166): the whole file is there, as it was sent.
-    #[error("the file as it was sent is on the device")]
-    SentWhole,
+    #[error("the file as it was sent is on the device{}", not_noted(.unnoted))]
+    SentWhole {
+        /// Why Synchronise and file jobs will not know of it (#522).
+        unnoted: Option<String>,
+    },
     #[error("the partial local file was removed")]
     RemovedLocally,
     /// The transfer stopped on a fault in the app before it could say
@@ -466,6 +469,10 @@ pub enum TransferError {
     Scp(ScpError),
     #[error("the connection was lost: {0}")]
     Lost(Lost),
+    /// Lost while the device worked out an SFTP upload's checksum, before
+    /// the file got its name (#522).
+    #[error("the connection was lost while the device worked out the checksum, before the file was put in place: {0}. If this happens each time, turn \"Check uploads on the device\" off for the host")]
+    LostWhileChecked(Lost),
     /// No byte moved for the stall limit (three connect timeouts).
     #[error("no byte moved for {} s: the device stopped answering", .after.as_secs())]
     Stalled { after: Duration },
@@ -514,6 +521,12 @@ pub enum TransferError {
     /// was moved.
     #[error("{path} changed since the comparison: not copied")]
     TargetChanged { path: String },
+    /// A synchronisation's copy from the device of a file whose last upload
+    /// failed its checksum, or is still being checked (#522): looked at just
+    /// before it starts and again before it is put in place. Nothing here was
+    /// changed.
+    #[error("{reason}")]
+    UploadUnproven { reason: &'static str },
     /// Connecting for an SCP transfer failed.
     #[error("could not connect for the transfer: {0}")]
     Connect(String),
@@ -535,6 +548,16 @@ pub enum TransferError {
     /// The host's next transfer goes on (#347).
     #[error("the transfer stopped on a fault in the app ({0})")]
     Fault(String),
+}
+
+/// The words for a damaged file that could not be noted.
+fn not_noted(reason: &Option<String>) -> String {
+    match reason {
+        None => String::new(),
+        Some(reason) => format!(
+            "; that could not be noted ({reason}), so do not copy it back: a later Synchronise will not know that it is damaged"
+        ),
+    }
 }
 
 /// The words for what other transfers under way want of the free room.
@@ -563,7 +586,11 @@ impl TransferError {
     fn connection_gone(&self) -> bool {
         matches!(
             self,
-            Self::Lost(_) | Self::Connect(_) | Self::SessionRefused(_) | Self::NoLogin(_)
+            Self::Lost(_)
+                | Self::LostWhileChecked(_)
+                | Self::Connect(_)
+                | Self::SessionRefused(_)
+                | Self::NoLogin(_)
         )
     }
 }
@@ -1989,7 +2016,7 @@ async fn run(
     // A synchronisation's copy starts only while its target is what the
     // plan saw (#359): a file edited since then is not overwritten.
     if let (Some(expected), LinkInner::Sftp { sftp, .. }) = (transfer.expect, &link.inner) {
-        if let Err(error) = target_as_expected(sftp, transfer, expected).await {
+        if let Err(error) = target_as_expected(link, sftp, transfer, expected).await {
             return Outcome::Failed {
                 error,
                 partial: Partial::Nothing,
@@ -2031,19 +2058,34 @@ async fn run(
     };
     match outcome {
         Outcome::Done(done) if transfer.direction == Direction::Upload => {
-            let sent = done.bytes;
+            let asked = matches!(transfer.check, UploadCheck::Command(_));
             // Checked already when it was before it got its name (#522).
-            let outcome = if done.verification == Verification::Off {
-                if matches!(transfer.check, UploadCheck::Command(_)) {
+            let checked = done.verification != Verification::Off;
+            let began = link
+                .check_begins(remote, done.bytes, asked && !checked)
+                .await;
+            let mut outcome = if checked {
+                Outcome::Done(done)
+            } else {
+                if asked {
                     progress.verifying();
                 }
                 verify_upload(link, &transfer.check, remote, done, checking).await
-            } else {
-                Outcome::Done(done)
             };
-            match &outcome {
-                Outcome::Done(_) => link.forget_failed_upload(remote).await,
-                _ => link.note_failed_upload(remote, sent).await,
+            let verdict = match &outcome {
+                Outcome::Done(done) => match done.verification {
+                    Verification::NotVerified { .. } if asked => Verdict::Unknown,
+                    _ => Verdict::Good,
+                },
+                _ => Verdict::Bad,
+            };
+            let noted = link.check_ended(began, verdict).await;
+            if let Outcome::Failed {
+                partial: Partial::SentWhole { unnoted },
+                ..
+            } = &mut outcome
+            {
+                *unnoted = noted.err();
             }
             outcome
         }
@@ -2055,9 +2097,13 @@ async fn run(
 /// expects ([`Transfer::expect`]; `Ok` when it expects nothing), looked at
 /// again just before the copy is put in place (#359): an edit made during
 /// a long copy is not overwritten.
-async fn still_as_expected(sftp: &Sftp, transfer: &Transfer) -> Result<(), TransferError> {
+async fn still_as_expected(
+    link: &Link,
+    sftp: &Sftp,
+    transfer: &Transfer,
+) -> Result<(), TransferError> {
     match transfer.expect {
-        Some(expected) => target_as_expected(sftp, transfer, expected).await,
+        Some(expected) => target_as_expected(link, sftp, transfer, expected).await,
         None => Ok(()),
     }
 }
@@ -2065,12 +2111,21 @@ async fn still_as_expected(sftp: &Sftp, transfer: &Transfer) -> Result<(), Trans
 /// Whether the target of `transfer` is still `expected`, looked at just
 /// before it starts and again before the copy is put in place (#359),
 /// without following a link: the device's file for an upload, the local
-/// file for a download.
+/// file for a download. A download's source must not be an upload that
+/// failed its check or is being checked (#522).
 async fn target_as_expected(
+    link: &Link,
     sftp: &Sftp,
     transfer: &Transfer,
     expected: Expected,
 ) -> Result<(), TransferError> {
+    if transfer.direction == Direction::Download {
+        if let Some(note) = link.upload_note(&transfer.remote).await? {
+            return Err(TransferError::UploadUnproven {
+                reason: note.why_left_alone(),
+            });
+        }
+    }
     let now = match transfer.direction {
         Direction::Upload => match device_step(sftp, sftp.lstat(&transfer.remote)).await {
             Ok(entry) => Some((
@@ -3096,7 +3151,7 @@ async fn sftp_upload(
                 if let Some(lost) = sftp.lost_reason() {
                     let keep = progress.keeping();
                     return Outcome::Failed {
-                        error: TransferError::Lost(lost),
+                        error: TransferError::LostWhileChecked(lost),
                         partial: leave_upload(sftp, keep, &temp, worth_keeping).await,
                     };
                 }
@@ -3109,7 +3164,7 @@ async fn sftp_upload(
                     None => Placed::InPlace,
                 })
             } else {
-                if let Err(error) = still_as_expected(sftp, options).await {
+                if let Err(error) = still_as_expected(link, sftp, options).await {
                     return Outcome::Failed {
                         error,
                         partial: remove_remote(sftp, &temp).await,
@@ -3347,7 +3402,7 @@ async fn sftp_download(
     // The local file is looked at again before the part replaces it.
     let mut changed = None;
     if let Some(Ok(_)) = &copied {
-        changed = still_as_expected(sftp, options).await.err();
+        changed = still_as_expected(link, sftp, options).await.err();
     }
     let outcome = match copied {
         None => Outcome::Cancelled {

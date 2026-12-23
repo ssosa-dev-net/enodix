@@ -2,7 +2,9 @@
 //! port: files that are on a device under their own name but did not arrive
 //! as they were sent. Until such a file is sent again or found to be right,
 //! nothing may take it for a good copy: a synchronisation never copies it
-//! back, and a file job never counts it as already there.
+//! back, and a file job never counts it as already there. A file at its own
+//! name whose check is still under way is noted too
+//! ([`FailedUpload::checking`]), as nobody knows yet.
 //!
 //! They live beside the known host keys, as those are what this computer
 //! knows of a device whichever workspace, window or job reaches it, in a
@@ -22,7 +24,7 @@ pub const FILE_NAME: &str = "failed_uploads";
 /// How many are kept: the oldest go first.
 const KEPT: usize = 1000;
 
-/// One upload that failed its check.
+/// One upload that failed its check, or is being checked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FailedUpload {
     /// The device, as the known hosts name it (`host` or `[host]:port`).
@@ -35,6 +37,33 @@ pub(crate) struct FailedUpload {
     /// says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) modified: Option<u64>,
+    /// Its check has not ended: it is under way, or was cut short with the
+    /// app.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) checking: bool,
+}
+
+impl FailedUpload {
+    /// Why a synchronisation leaves the file alone.
+    pub(crate) fn why_left_alone(&self) -> &'static str {
+        if self.checking {
+            "its upload is still being checked on the device, or its check was cut short, so the \
+             device's file may be damaged: it is not copied; compare again when the check is over, \
+             or send the file again"
+        } else {
+            "its last upload failed its checksum, so the device's file may be damaged: it is not \
+             copied from the device; send it again, or delete it there"
+        }
+    }
+}
+
+/// What a note says of a file, beside the device it is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sent {
+    pub path: String,
+    pub size: u64,
+    pub modified: Option<u64>,
+    pub checking: bool,
 }
 
 fn entry(line: &str) -> Option<FailedUpload> {
@@ -57,25 +86,25 @@ impl KnownHosts {
             .collect())
     }
 
-    /// Notes that the file at `path` on `host` at `port`, of `size` bytes
-    /// and written at `modified`, did not arrive as it was sent.
+    /// Notes that the file `sent` to `host` at `port` did not arrive as it
+    /// was sent, or is being checked. It takes the place of the file's last
+    /// note.
     pub(crate) fn note_failed_upload(
         &self,
         host: &str,
         port: u16,
-        path: &str,
-        size: u64,
-        modified: Option<u64>,
+        sent: Sent,
     ) -> Result<(), KnownHostsError> {
         let upload = FailedUpload {
             host: pattern(host, port),
-            path: path.to_owned(),
-            size,
-            modified,
+            path: sent.path,
+            size: sent.size,
+            modified: sent.modified,
+            checking: sent.checking,
         };
         let line = serde_json::to_string(&upload).expect("a note is plain JSON");
         self.failed().change(|lines| {
-            lines.retain(|line| !is_of(line, &upload.host, path));
+            lines.retain(|line| !is_of(line, &upload.host, &upload.path));
             lines.push(line);
             let old = lines.len().saturating_sub(KEPT);
             lines.drain(..old);
@@ -117,16 +146,21 @@ mod tests {
         let file = folder.path().join(FILE_NAME);
         std::fs::write(&file, "not a note\n").unwrap();
         let known = || KnownHosts::in_data_folder(folder.path());
-        known()
-            .note_failed_upload("R1", 2222, "/a.bin", 5, Some(10))
-            .unwrap();
-        known()
-            .note_failed_upload("r1", 22, "/a.bin", 6, None)
-            .unwrap();
-        known()
-            .note_failed_upload("r1", 2222, "/a.bin", 7, Some(11))
-            .unwrap();
+        let note = |host, port, size, modified, checking| {
+            let sent = Sent {
+                path: "/a.bin".into(),
+                size,
+                modified,
+                checking,
+            };
+            known().note_failed_upload(host, port, sent).unwrap();
+        };
         let of = |port| known().failed_uploads("r1", port).unwrap();
+        note("R1", 2222, 5, Some(10), true);
+        assert!(of(2222)[0].checking);
+        note("r1", 22, 6, None, false);
+        note("r1", 2222, 7, Some(11), false);
+        assert!(!of(2222)[0].checking);
         assert_eq!(of(2222).len(), 1, "the later note replaced the first");
         assert_eq!((of(2222)[0].size, of(2222)[0].modified), (7, Some(11)));
         assert_eq!((of(22)[0].size, of(22)[0].modified), (6, None));

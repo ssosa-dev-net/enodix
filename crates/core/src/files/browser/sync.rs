@@ -22,6 +22,9 @@
 //! (`super::super::failed_uploads`, #522) is not a copy of anything, whatever
 //! its size and time say, until it is sent again or found to be right: it is
 //! sent again, or left alone and listed, and never copied from the device.
+//! One whose check is under way is left alone too, and as a check may begin
+//! after the plan, the engine looks once more as each copy starts and before
+//! it is put in place.
 //!
 //! A file is the same when its size is and its time is within
 //! [`TIME_TOLERANCE`] (devices keep seconds, some file systems two). A file
@@ -402,12 +405,8 @@ fn compare(mode: SyncMode, local: &Entry, remote: &Entry) -> Verdict {
     }
 }
 
-/// Why a file whose upload failed its checksum is left alone (#522).
-const FAILED_CHECK: &str =
-    "its last upload failed its checksum, so the device's file may be damaged: it is not copied \
-     from the device; send it again, or delete it there";
-
-/// The uploads to the device that failed their check, by path (#522).
+/// The uploads to the device that failed their check or are being checked, by
+/// path (#522).
 struct FailedChecks(HashMap<String, FailedUpload>);
 
 impl FailedChecks {
@@ -430,29 +429,35 @@ impl FailedChecks {
         ))
     }
 
-    /// The note of the file at `path`, if it still holds for a file of
-    /// `size` there: one of another size is another file.
-    fn at(&self, path: &str, size: Option<u64>) -> Option<&FailedUpload> {
-        self.0
-            .get(path)
-            .filter(|failed| size.is_none_or(|size| size == failed.size))
+    /// The note of the file at `path`, whatever is there now: a later upload
+    /// that was cut short leaves another size, and is no better.
+    fn at(&self, path: &str) -> Option<&FailedUpload> {
+        self.0.get(path)
     }
 }
 
-/// What to do about a file on both sides whose upload `failed` its
-/// checksum: a mirror up sends it again, and so does both ways while the
-/// device's file is as that upload left it. One written since may be good
-/// or not, and is left alone, as in a mirror down.
-fn compare_failed(mode: SyncMode, failed: &FailedUpload, remote: &Entry) -> Verdict {
-    let modified = remote.modified.and_then(seconds);
-    let as_left = match (failed.modified, modified) {
+/// Whether the device's file is what the noted upload left there.
+fn as_left(note: &FailedUpload, remote: &Entry) -> bool {
+    let same_time = match (note.modified, remote.modified.and_then(seconds)) {
         (Some(then), Some(now)) => then == now,
         _ => true,
     };
+    same_time && remote.size.is_none_or(|size| size == note.size)
+}
+
+/// What to do about a file on both sides that has a `note`. One that failed
+/// its checksum is sent again by a mirror up, and by both ways while the
+/// device's file is as that upload left it: one written since may be good or
+/// not, and is left alone, as in a mirror down. One that is being checked is
+/// left alone in every mode.
+fn compare_noted(mode: SyncMode, note: &FailedUpload, remote: &Entry) -> Verdict {
     match mode {
+        _ if note.checking => Verdict::Conflict(note.why_left_alone()),
         SyncMode::Up => Verdict::Copy(Direction::Upload, SyncReason::FailedCheck),
-        SyncMode::Both if as_left => Verdict::Copy(Direction::Upload, SyncReason::FailedCheck),
-        SyncMode::Both | SyncMode::Down => Verdict::Conflict(FAILED_CHECK),
+        SyncMode::Both if as_left(note, remote) => {
+            Verdict::Copy(Direction::Upload, SyncReason::FailedCheck)
+        }
+        SyncMode::Both | SyncMode::Down => Verdict::Conflict(note.why_left_alone()),
     }
 }
 
@@ -720,8 +725,8 @@ impl FileBrowsers {
                                     found.far_apart += 1;
                                 }
                             }
-                            let verdict = match failed.at(&join_path(&noted_root, &shown), r.size) {
-                                Some(failed) => compare_failed(mode, failed, &r),
+                            let verdict = match failed.at(&join_path(&noted_root, &shown)) {
+                                Some(note) => compare_noted(mode, note, &r),
                                 None => compare(mode, &l, &r),
                             };
                             match verdict {
@@ -802,13 +807,11 @@ impl FileBrowsers {
                     }
                     (None, Some(entry)) => {
                         let folder = matches!(entry.kind, Kind::Folder);
-                        let noted = join_path(&noted_root, &shown);
-                        if goes_across(mode, Side::Remote)
-                            && !folder
-                            && failed.at(&noted, entry.size).is_some()
-                        {
-                            found.walk.skip(shown, FAILED_CHECK);
-                        } else if goes_across(mode, Side::Remote) {
+                        let note = failed.at(&join_path(&noted_root, &shown));
+                        let across = goes_across(mode, Side::Remote);
+                        if let (true, false, Some(note)) = (across, folder, note) {
+                            found.walk.skip(shown, note.why_left_alone());
+                        } else if across {
                             if folder {
                                 if at.depth + 1 >= MAX_DEPTH {
                                     found
@@ -1094,19 +1097,26 @@ impl FileBrowsers {
                 });
                 continue;
             }
-            let noted = join_path(&noted_root, &copy.rel);
-            if copy.direction == Direction::Download && failed.at(&noted, Some(copy.size)).is_some()
+            let note = failed.at(&join_path(&noted_root, &copy.rel));
+            if let Some(note) =
+                note.filter(|note| note.checking || copy.direction == Direction::Download)
             {
                 changed += 1;
                 skipped_count += 1;
                 if skipped.len() < SHOWN_MAX {
                     skipped.push(Skipped {
                         path: copy.rel,
-                        reason: FAILED_CHECK.to_owned(),
+                        reason: note.why_left_alone().to_owned(),
                     });
                 }
                 continue;
             }
+            // The damaged file an upload left is nothing to keep: on a device
+            // that cannot rename it is written over.
+            let over_damaged = match (note, &copy.target) {
+                (Some(note), Some(target)) => as_left(note, target),
+                _ => false,
+            };
             // The target must still be what the comparison saw; the engine
             // looks again just before the copy starts (#359).
             match target_changed(&browser.sftp, &stored.remote_root, &copy, &mut remote_cache).await
@@ -1148,6 +1158,7 @@ impl FileBrowsers {
                 Direction::Upload => Transfer::upload(copy.local, copy.remote),
                 Direction::Download => Transfer::download(copy.remote, copy.local),
             };
+            let transfer = transfer.in_place(over_damaged);
             transfers.push((copy.rel, transfer.ignore_space(anyway).expecting(expected)));
         }
         let added = if transfers.is_empty() {
@@ -1260,6 +1271,7 @@ impl FileBrowsers {
             return;
         }
         let browser = self.browser(sync.browser).ok();
+        let link = self.link(sync.browser).ok().map(|(_, link)| link);
         // Both roots must still be what they were: a folder moved away and a
         // link left in its place would take the deletions elsewhere.
         let root_moved = match tokio::fs::symlink_metadata(&sync.local_root).await {
@@ -1290,7 +1302,7 @@ impl FileBrowsers {
                 remote_root: &sync.remote_root,
             };
             match delete_one(
-                browser.as_deref(),
+                browser.as_deref().zip(link.as_ref()),
                 delete,
                 &way,
                 &mut local_checked,
@@ -1496,7 +1508,7 @@ fn clock_warning(found: &Found) -> Option<String> {
 /// Deletes one planned file or (empty) folder, if it is still as planned and
 /// nothing on its way is a link now.
 async fn delete_one(
-    browser: Option<&super::Browser>,
+    device: Option<(&super::Browser, &Link)>,
     delete: &StoredDelete,
     way: &Way<'_>,
     local_checked: &mut HashMap<String, Option<String>>,
@@ -1527,7 +1539,8 @@ async fn delete_one(
             done.map_err(|error| error.to_string())
         }
         Target::Remote(path) => {
-            let sftp = &browser.ok_or("not connected")?.sftp;
+            let (browser, link) = device.ok_or("not connected")?;
+            let sftp = &browser.sftp;
             let entry = remote_walk(sftp, way.remote_root, &delete.rel, remote_cache)
                 .await?
                 .ok_or_else(changed)?;
@@ -1544,7 +1557,7 @@ async fn delete_one(
             let done = if delete.folder {
                 sftp.delete_folder(path).await
             } else {
-                sftp.delete_file(path).await
+                super::delete_file(link, sftp, path).await
             };
             done.map_err(|error| error.to_string())
         }

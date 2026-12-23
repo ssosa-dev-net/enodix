@@ -208,11 +208,6 @@ impl SftpQuirks {
         self.fail_renames_from(1);
     }
 
-    /// Renames work again, as if [`Self::refuse_rename`] was never asked.
-    pub fn rename_again(&self) {
-        self.fail_renames_from.store(0, Ordering::SeqCst);
-    }
-
     /// Only the `n`th rename asked of the server from now on fails (the
     /// first is 1).
     pub fn fail_rename_at(&self, n: usize) {

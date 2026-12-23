@@ -184,7 +184,8 @@ hidden files included, each with its size, time and permissions.
   is never copied from the device, whatever its time says. A mirror up sends
   it again. Both ways does too, unless the file was written to on the device
   since: then, as in a mirror down or when there is no local file, it is
-  listed as left alone. Send it again, or delete it on the device.
+  listed as left alone. Send it again, or delete it on the device. A file
+  whose upload is still being checked is left alone too, in every direction.
 
   **Partial files.** The hidden partial file a cancelled or failed transfer
   kept (`.<name>.part` here, `.<name>.part-<digits>` on the device) is never
@@ -577,15 +578,25 @@ gets.
 
 Cancelling an SFTP upload while it is checked leaves the old file in place,
 as cancelling it earlier does. A device whose command cannot open the hidden
-name is asked once more when the file has its own name.
+name is asked once more when the file has its own name: on such a device a
+damaged file has already replaced the old one when the check finds it.
 
-When a damaged file is left under its own name, the app remembers it (in
-`failed_uploads` in its data folder: the device's address, the path, the
-size and the time) until the file is sent again or a file job finds that its
-checksum is right. Until then a file job never counts it as already there,
-and **Synchronise** never copies it from the device: a mirror up and both
-ways send it again, and where that is not possible it is listed as left
-alone.
+If the connection is lost while the device works out the checksum, the
+transfer fails and says so, and the file keeps its hidden name. If a device
+closes the connection each time, turn the check off for the host (below).
+
+While a file is checked under its own name, and when it turns out damaged
+there, the app remembers it (in `failed_uploads` in its data folder: the
+device's address, the path, the size and the time). A file job then never
+counts it as already there, and **Synchronise** never copies it from the
+device: a mirror up and both ways send it again, and where that is not
+possible it is listed as left alone. This ends when:
+
+- the file is sent again and checked (or sent with the check off, or to a
+  platform with no checksum command). A check that is cancelled or gives no
+  answer does not end it;
+- a file job finds that its checksum is right;
+- it is deleted in the Files tab or by **Synchronise**.
 
 The built-in platforms:
 
@@ -954,7 +965,9 @@ Which device platforms and versions this was tried on is in the
   the file without the blank is never fetched in its place.
 - **A damaged file renamed on the device is not recognised.** The app
   remembers a failed upload by its path, so under another name the file is
-  one like any other to Synchronise.
+  one like any other to Synchronise. The path stays remembered: a good file
+  put there by something else is not copied from the device until you send,
+  or delete, the file there.
 - **The checksum commands are mostly unchecked on the lab.** What each
   platform runs is in the table above; the lab check (`lab_upload_checksum`)
   says which of them a device answers over an exec channel, and a device

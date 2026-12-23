@@ -521,7 +521,9 @@ impl Sender {
                 };
                 match check(link, &command, remote, hashes, cancel).await {
                     Ok(Verification::Verified { algorithm, hash }) => {
-                        link.forget_failed_upload(remote).await;
+                        if let Ok(Some(note)) = link.upload_note(remote).await {
+                            link.forget_upload(&note.path).await;
+                        }
                         self.line(&format!(
                             "{remote} is already there with the same size ({size} bytes): nothing sent."
                         ));
@@ -545,19 +547,23 @@ impl Sender {
                 }
             }
         };
-        match link.upload_failed_check(remote, size).await {
-            Ok(false) => {
+        match link.upload_note(remote).await {
+            Ok(None) => {
                 self.line(&format!(
                     "{remote} is already there: same size ({size} bytes), not verified. Nothing sent."
                 ));
                 self.line(&format!("Not verified on the device: {reason}."));
                 HostState::AlreadyThere
             }
-            Ok(true) => failed(format!(
-                "the file is there with the same size ({size} bytes), but its last upload failed its checksum and it could not be checked now ({reason}); tick overwrite to send it again"
+            Ok(Some(note)) => failed(format!(
+                "the file is there with the same size ({size} bytes), but its last upload {} and it could not be checked now ({reason}); tick overwrite to send it again",
+                match note.checking {
+                    true => "was never checked to its end",
+                    false => "failed its checksum",
+                }
             )),
             Err(error) => failed(format!(
-                "the file is there with the same size ({size} bytes), but it could not be checked ({reason}), and whether its last upload failed its checksum is not known: {error}"
+                "the file is there with the same size ({size} bytes), but it could not be checked ({reason}), and nor what became of its last upload: {error}"
             )),
         }
     }
