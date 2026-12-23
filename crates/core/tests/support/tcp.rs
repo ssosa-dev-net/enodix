@@ -4,6 +4,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -20,6 +21,8 @@ enum Mode {
     File(usize),
     /// Ends its sending half at once and goes on reading.
     Take,
+    /// Sends a line every 50 ms until the connection ends.
+    Ticks,
 }
 
 pub struct TcpService {
@@ -52,6 +55,11 @@ impl TcpService {
     /// goes on reading.
     pub async fn take() -> Self {
         Self::start(Mode::Take).await
+    }
+
+    /// A service that sends a line every 50 ms until its connection ends.
+    pub async fn ticks() -> Self {
+        Self::start(Mode::Ticks).await
     }
 
     async fn start(mode: Mode) -> Self {
@@ -96,6 +104,17 @@ impl TcpService {
                                 taken.fetch_add(n, Ordering::SeqCst);
                             }
                         }
+                        Mode::Ticks => loop {
+                            if socket.write_all(b"tick\n").await.is_err() {
+                                return;
+                            }
+                            let pause = Duration::from_millis(50);
+                            match tokio::time::timeout(pause, socket.read(&mut buffer)).await {
+                                Ok(Ok(0) | Err(_)) => return,
+                                Ok(Ok(_)) => tokio::time::sleep(pause).await,
+                                Err(_) => {}
+                            }
+                        },
                         Mode::Flood(bytes) | Mode::File(bytes) => {
                             let chunk = vec![b'x'; 32 * 1024];
                             let mut left = bytes;

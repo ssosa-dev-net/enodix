@@ -235,6 +235,35 @@ async fn a_service_that_ends_its_sending_half_gets_what_the_program_sends() {
     assert_eq!(service.received(), SENT);
 }
 
+/// A program that goes away while what it sent waits for a device that takes
+/// no more leaves no connection behind, though the device still sends
+/// (#517).
+#[tokio::test]
+async fn a_program_that_goes_away_while_its_upload_waits_ends_the_connection() {
+    // Takes one byte of each channel, and never makes room for another.
+    let server = TestSshServer::start_tuned(|config| config.window_size = 1).await;
+    let service = TcpService::ticks().await;
+    let manager = support::manager();
+    let spec = format!("L 0:127.0.0.1:{}", service.port());
+    let (id, _events) = open(&manager, server.target(), vec![forward("log", &spec)]).await;
+    let port = listening(&statuses(&manager, id)[0]);
+
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    assert_eq!(banner(&mut socket).await, "tick");
+    socket.write_all(&[b'x'; 64 * 1024]).await.unwrap();
+    // While its program is there, it stays.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(server.quirks().forwards_open(), 1);
+    drop(socket);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while server.quirks().forwards_open() > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the connection was kept though its program has gone");
+}
+
 #[tokio::test]
 async fn a_dynamic_forward_is_a_socks5_proxy_through_the_device() {
     let server = TestSshServer::start().await;
