@@ -245,11 +245,11 @@ enodix-cli run C:\Work\inventory "Madrid versions"
 enodix-cli run C:\Work\inventory "Madrid versions" --host Europe/Madrid/core-r1.yaml --json
 ```
 
-- `run` takes a saved job by name (the **Jobs** view saves them): a
-  snippet, sending a file or fetching one. A job that runs a Python script
-  is refused for now. Without a limit it runs on the job's own folder,
-  filter or host; `--folder`, `--filter` or `--host` narrow it to those of
-  its hosts they also name.
+- `run` takes a saved job by name (the **Jobs** view saves them). It runs a
+  job that holds a snippet, with lines or with steps; one that holds a
+  Python script is refused for now. Without a limit it runs on the job's
+  own folder, filter or host; `--folder`, `--filter` or `--host` narrow it
+  to those of its hosts they also name.
 - `backup` backs up the hosts in `--folder`, `--filter` or `--host`, or
   every host of the workspace without one.
 - Both keep the run with the app's runs (the **Jobs** view lists it) and
@@ -280,8 +280,7 @@ decided up front:
   While the app is running, the app asks you to give the logins out, as
   for any program. A scheduled run suits logins kept in the keychain (the
   vault off) best.
-- A snippet with steps is refused, as in a job from the app, and so is a
-  job whose snippet needs a value nobody filled in.
+- A job whose snippet needs a value nobody filled in is refused.
 
 ### Look first: `--plan` and `--expect-digest`
 
@@ -295,10 +294,8 @@ certificate authorities it trusts; the serial line's speed, bits, parity
 and flow control; every jump host with its address, port, login name and
 kind of login; the proxy or proxy command; the credential profile and
 login name; legacy algorithms and agent forwarding; the connect,
-keepalive, quiet and longest-command times), every line,
-where a file goes or comes from and how an upload is checked, and for a
-file job the file's name, size, time and content (its SHA-256: the run
-refuses to send other bytes, even at the same size and time). It is the same from one run to the next until something changes.
+keepalive, quiet and longest-command times), and every line. It is the
+same from one run to the next until something changes.
 
 ```powershell
 enodix-cli run C:\Work\inventory "Reset BGP" --plan --confirm-guarded
