@@ -4601,9 +4601,8 @@ impl Link {
                 if let Some(answer) = answer(&command) {
                     return Some(answer);
                 }
-                match command {
-                    Command::Close => return None,
-                    _ => {}
+                if let Command::Close = command {
+                    return None;
                 }
             }
         };
