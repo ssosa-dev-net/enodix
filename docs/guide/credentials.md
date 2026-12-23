@@ -580,9 +580,11 @@ system keychain itself.
   those names mean the item's own.
 - Profiles and secrets belong to this computer. They do not travel with the
   workspace, so each person on a team sets up their own.
-- A new host that names an existing profile is not asked about: its first
-  login is to whatever address its file gives. Read a pulled change that
-  adds hosts as you would any other.
+- The first time a workspace is opened here, its hosts are taken as they
+  are, and a login goes to whatever address each file gives. A host file
+  this computer has not seen after that (one a pull added, or renamed
+  outside the app) gets no stored password before your yes, see
+  [When a host's address changes](#when-a-hosts-address-changes).
 - A forgotten master password cannot be recovered.
 - A vault that is not unlocked in the running app cannot be used by an
   unattended script run with no terminal; it is refused with a message
