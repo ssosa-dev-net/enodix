@@ -948,23 +948,26 @@ session can do there anything you could type, within the checks above.
 ## What a config backup runs in your git repository
 
 With a [config git store](guide/config-backups.md#keep-a-copy-in-a-git-repository)
-set in Preferences, a config backup that changed a file runs the system's
-`git` as you to commit it, and `git` runs that repository's hooks. A hook is a
-program: it runs with everything you can do. This also holds for a backup on
-login, and for one started by a schedule with nobody there. The app does not
-show you the hooks or ask about them. The repository's own `.git/config` can
-name programs for `git` to run as well, such as a filter or a signing program.
+set in Preferences, every config backup runs the system's `git` as you, and
+commits when a file changed. `git` runs that repository's hooks: most of them
+at the commit, a few at every backup. A hook is a program: it runs with
+everything you can do. This also holds for a backup on login, and for one
+started by a schedule with nobody there. The app does not show you the hooks
+or ask about them. The repository's own `.git/config` can name programs for
+`git` to run as well, such as a filter or a signing program.
 
 So whoever can write to the repository's `.git` folder decides what runs as
-you at the next backup. Hooks do not come with a clone or a pull, unless you
-pointed `core.hooksPath` at a folder inside the repository, and `git` by
-default refuses a repository that belongs to another user. What is left is a
-repository of yours in a folder that others can write to.
+you at the next backup. Hooks do not come with a clone or a pull, and `git` by
+default refuses a repository that belongs to another user. A pull can still
+change what runs if you pointed `core.hooksPath` at a folder inside the
+repository, or if a hook of yours runs a script or reads settings kept in it.
+Otherwise, what is left is a repository of yours in a folder that others can
+write to.
 
 **Use a repository that only you can write to**, on this computer and not in a
-shared folder, and share it with `git push`. The app leaves hooks on because
-they are useful here: one that looks for secrets before each commit is a good
-second check beside [masking](guide/config-backups.md#mask-secrets).
+shared or synced folder, and share it with `git push`. The app leaves hooks on
+because they are useful here: one that looks for secrets before each commit is
+a good second check beside [masking](guide/config-backups.md#mask-secrets).
 
 ## The paste question
 
