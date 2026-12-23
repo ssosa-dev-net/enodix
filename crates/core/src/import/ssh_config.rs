@@ -593,8 +593,9 @@ fn parse_line(raw: &str, line: usize) -> Option<Line> {
 
 /// Values separated by spaces, a quoted one (`"` or `'`) taken whole. With
 /// `comments`, a `#` that starts a value outside quotes ends the line; one
-/// inside a value (`sw#1`) is part of it. A `'` that no other one closes is
-/// a plain character (`C:\Users\O'Brien`).
+/// inside a value (`sw#1`) is part of it. A `'` inside a value, or one that
+/// no other closes, is a plain character (`C:\Users\O'Brien`), where `ssh`
+/// refuses the line or takes it as a quote.
 fn split_args(text: &str, comments: bool) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
@@ -607,7 +608,7 @@ fn split_args(text: &str, comments: bool) -> Vec<String> {
                 quote = Some(c);
                 any = true;
             }
-            '\'' if quote.is_none() && text[at + 1..].contains('\'') => {
+            '\'' if quote.is_none() && !any && text[at + 1..].contains('\'') => {
                 quote = Some(c);
                 any = true;
             }
@@ -1787,7 +1788,7 @@ mod tests {
             ("Port", &["2222".to_string()][..])
         );
         assert!(parse_line("   # a comment", 1).is_none());
-        let line = parse_line("IdentityFile C:\\Users\\O'Brien\\id # his", 1).unwrap();
+        let line = parse_line("IdentityFile C:\\Users\\O'Brien\\id # Bob's", 1).unwrap();
         assert_eq!(line.args, ["C:\\Users\\O'Brien\\id"]);
         assert!(parse_line("", 1).is_none());
     }
