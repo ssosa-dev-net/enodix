@@ -15,11 +15,17 @@ enum Mode {
     Echo(&'static str),
     /// Sends that many bytes, then waits for the client to go away.
     Flood(usize),
+    /// Sends that many bytes, then closes, as a server whose answer ends
+    /// with its connection.
+    File(usize),
+    /// Ends its sending half at once and goes on reading.
+    Take,
 }
 
 pub struct TcpService {
     port: u16,
     accepted: Arc<AtomicUsize>,
+    received: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -36,15 +42,30 @@ impl TcpService {
         Self::start(Mode::Flood(bytes)).await
     }
 
+    /// A service that sends `bytes` bytes to each connection, then closes
+    /// it.
+    pub async fn file(bytes: usize) -> Self {
+        Self::start(Mode::File(bytes)).await
+    }
+
+    /// A service that ends its sending half of each connection at once and
+    /// goes on reading.
+    pub async fn take() -> Self {
+        Self::start(Mode::Take).await
+    }
+
     async fn start(mode: Mode) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let accepted = Arc::new(AtomicUsize::new(0));
         let counted = accepted.clone();
+        let received = Arc::new(AtomicUsize::new(0));
+        let taken = received.clone();
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             while let Ok((mut socket, _)) = listener.accept().await {
                 counted.fetch_add(1, Ordering::SeqCst);
+                let taken = taken.clone();
                 connections.spawn(async move {
                     let mut buffer = vec![0; 32 * 1024];
                     match mode {
@@ -67,7 +88,15 @@ impl TcpService {
                                 }
                             }
                         }
-                        Mode::Flood(bytes) => {
+                        Mode::Take => {
+                            if socket.shutdown().await.is_err() {
+                                return;
+                            }
+                            while let Ok(n @ 1..) = socket.read(&mut buffer).await {
+                                taken.fetch_add(n, Ordering::SeqCst);
+                            }
+                        }
+                        Mode::Flood(bytes) | Mode::File(bytes) => {
                             let chunk = vec![b'x'; 32 * 1024];
                             let mut left = bytes;
                             while left > 0 {
@@ -76,6 +105,9 @@ impl TcpService {
                                     return;
                                 }
                                 left -= n;
+                            }
+                            if matches!(mode, Mode::File(_)) {
+                                return;
                             }
                             while matches!(socket.read(&mut buffer).await, Ok(n) if n > 0) {}
                         }
@@ -86,12 +118,19 @@ impl TcpService {
         Self {
             port,
             accepted,
+            received,
             task,
         }
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// How many bytes a service of [`Self::take`] has read, over all its
+    /// connections.
+    pub fn received(&self) -> usize {
+        self.received.load(Ordering::SeqCst)
     }
 
     /// How many connections it accepted.

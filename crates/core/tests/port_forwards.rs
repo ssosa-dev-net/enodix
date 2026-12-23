@@ -177,6 +177,64 @@ async fn a_local_forward_reaches_a_service_as_the_device_does() {
     assert_eq!(server.connections_open(), 1);
 }
 
+/// A download that the device sends faster than the program reads it arrives
+/// whole, and only then ends (#517).
+#[tokio::test]
+async fn a_program_that_reads_slowly_gets_all_of_it() {
+    const SENT: usize = 24 * 1024 * 1024;
+    let server = TestSshServer::start().await;
+    let service = TcpService::file(SENT).await;
+    let manager = support::manager();
+    let spec = format!("L 0:127.0.0.1:{}", service.port());
+    let (id, _events) = open(&manager, server.target(), vec![forward("gui", &spec)]).await;
+    let port = listening(&statuses(&manager, id)[0]);
+
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    // Meanwhile the device sends all it can.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut buffer = vec![0; 256 * 1024];
+    let mut got = 0;
+    loop {
+        let read = tokio::time::timeout(WAIT, socket.read(&mut buffer))
+            .await
+            .expect("the rest never came")
+            .unwrap();
+        if read == 0 {
+            break;
+        }
+        got += read;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(got, SENT);
+    assert_eq!(statuses(&manager, id)[0].last_failure, None);
+}
+
+/// A service that has nothing more to say, and says so, still gets what the
+/// program sends (#517).
+#[tokio::test]
+async fn a_service_that_ends_its_sending_half_gets_what_the_program_sends() {
+    const SENT: usize = 10_000_000;
+    let server = TestSshServer::start().await;
+    let service = TcpService::take().await;
+    let manager = support::manager();
+    let spec = format!("L 0:127.0.0.1:{}", service.port());
+    let (id, _events) = open(&manager, server.target(), vec![forward("log", &spec)]).await;
+    let port = listening(&statuses(&manager, id)[0]);
+
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    assert_eq!(until_closed(&mut socket).await, b"");
+    socket.write_all(&vec![b'x'; SENT]).await.unwrap();
+    socket.shutdown().await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while service.received() < SENT {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("it got {} bytes", service.received()));
+    assert_eq!(service.received(), SENT);
+}
+
 #[tokio::test]
 async fn a_dynamic_forward_is_a_socks5_proxy_through_the_device() {
     let server = TestSshServer::start().await;

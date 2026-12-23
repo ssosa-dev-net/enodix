@@ -1414,6 +1414,13 @@ hosts, with no second login), and closes them when it ends.
   (or the host the forward names, as this computer reaches it). Use it to
   let a device fetch a file from a web server on your computer.
 
+A program may read more slowly than the device sends: what it has not read
+yet waits in the app, and it gets all of it. The app cannot slow the device
+down meanwhile, so there is a limit. A connection ends when more than 32 MiB
+wait and the program reads nothing for a minute, or when more than 256 MiB
+wait (512 MiB over all of the session's forwards). The program then sees a
+connection reset, never an ordinary end, and the list below says why.
+
 While a forward is open the header shows **Forwarding n**. Clicking it lists
 every open forward of every session, where each one listens, and why the last
 connection through it failed if one did ("the device could not reach

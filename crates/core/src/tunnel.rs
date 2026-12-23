@@ -33,11 +33,11 @@
 //! Hosts behind the same chain share its connections, whatever the port; a
 //! chain that has dropped is connected again on the next connection, and
 //! a failure on another port than SSH's names it. Each channel's output is
-//! drained into its own buffer
-//! at once (russh blocks the whole connection while one channel's messages
-//! are not taken, so one slow reader would stall every tunnel of the
-//! chain); a reader that lets more than [`TunnelOptions::buffer_limit`]
-//! wait loses its connection, with a [`TunnelEvent::Failed`] saying so.
+//! drained into its own buffer at once (russh blocks the whole connection
+//! while one channel's messages are not taken, so one slow reader would
+//! stall every tunnel of the chain). A program that reads slowly gets all of
+//! it; one that lets too much wait unread ([`TunnelOptions::unread`]) has
+//! its connection reset, with a [`TunnelEvent::Failed`] saying so.
 //!
 //! The tunnels the app opens for its script jobs (#125) use connections it
 //! shares, so each new connection looks again at the chain it goes over
@@ -53,22 +53,23 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
+use bytes::Buf;
 use russh::ChannelMsg;
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::credentials::Profiles;
 use crate::known_hosts::KnownHosts;
 use crate::session::{
     open_first_hop_unattended, open_jump_chain_unattended, FullHops, HeldLogins, JumpConnections,
-    JumpHost, JumpUse, LockGate, Proxy, SessionManager, SshAuth,
+    JumpHost, JumpUse, LockGate, Proxy, SessionManager, SshAuth, Unread, UnreadLimits,
 };
 use crate::workspace::{HostId, Protocol, ResolvedHost, Workspace};
 
@@ -76,23 +77,13 @@ pub(crate) use job::{JobTunnels, OpenTunnels};
 pub use job::{TunnelPlanner, TunnelsWanted};
 pub use way::Way;
 
-/// How much of one tunnel's output may wait for its reader by default.
-pub const DEFAULT_BUFFER_LIMIT: usize = 8 * 1024 * 1024;
-
 /// How the tunnels behave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TunnelOptions {
-    /// How many bytes of a connection's output may wait for the program
-    /// that reads it; more, and that connection is closed.
-    pub buffer_limit: usize,
-}
-
-impl Default for TunnelOptions {
-    fn default() -> Self {
-        Self {
-            buffer_limit: DEFAULT_BUFFER_LIMIT,
-        }
-    }
+    /// How much of a connection's output may wait for the program that
+    /// reads it; more, and that connection is reset. All the connections
+    /// over one chain count for [`UnreadLimits::total`].
+    pub unread: UnreadLimits,
 }
 
 /// A host to tunnel to, as planned.
@@ -377,6 +368,8 @@ struct Chain {
     connected: Mutex<Option<Arc<JumpConnections>>>,
     /// How it uses connections others share (#125).
     jumps: JumpUse,
+    /// What waits unread over all the connections it carries.
+    unread: Arc<AtomicUsize>,
 }
 
 /// The jump hosts of a chain with their logins, and the proxy with its.
@@ -413,6 +406,7 @@ impl Chain {
             gate: vault.map(|(manager, as_of)| manager.lock_gate(as_of)),
             connected: Mutex::new(None),
             jumps,
+            unread: Arc::default(),
         });
         if let Some((manager, as_of)) = vault {
             let held: Arc<dyn HeldLogins> = chain.clone();
@@ -761,8 +755,8 @@ async fn carry(
     // In a task of its own, told when this one is aborted: the channel is
     // closed then, though others go on using the jump host's connection.
     let (_carrying, dropped) = tokio::sync::oneshot::channel::<()>();
-    let limit = options.buffer_limit;
-    let carried = tokio::spawn(pump_until(socket, channel, limit, dropped))
+    let unread = Unread::new(options.unread, chain.unread.clone());
+    let carried = tokio::spawn(pump_until(socket, channel, unread, dropped))
         .await
         .unwrap_or(Ok(()));
     if let Some(name) = connections.lost() {
@@ -795,92 +789,165 @@ where
     }
 }
 
-/// Moves bytes both ways between `socket` and `channel` until the device
-/// side ends (or either breaks). The device's output is taken from the
-/// channel at once, whatever the socket's reader does, and waits in a
-/// buffer of at most `limit` bytes.
+/// What a message of the device costs while it waits, besides its bytes: a
+/// device that sends them one by one counts as what it takes.
+const MESSAGE_COST: usize = 128;
+
+/// Moves bytes both ways between `socket` and `channel` until both sides
+/// have sent all they had (each may end first, as `ssh -L` lets it), or
+/// either breaks. The device's output is taken from the channel at once,
+/// whatever the socket's reader does, and waits here, counted in `unread`:
+/// past its limits the program's connection is reset, so that the program
+/// does not take what it got for all there was (#517).
 pub(crate) async fn pump(
     socket: TcpStream,
     channel: russh::Channel<russh::client::Msg>,
-    limit: usize,
+    unread: Unread,
 ) -> Result<(), String> {
     let (_kept, dropped) = tokio::sync::oneshot::channel::<()>();
-    pump_until(socket, channel, limit, dropped).await
+    pump_until(socket, channel, unread, dropped).await
 }
 
 /// [`pump`], ended (and the channel closed) once the sender of `dropped`
 /// is gone.
 pub(crate) async fn pump_until(
-    socket: TcpStream,
+    mut socket: TcpStream,
     channel: russh::Channel<russh::client::Msg>,
-    limit: usize,
+    unread: Unread,
     dropped: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), String> {
     let _ = socket.set_nodelay(true);
-    let (mut from_device, to_device) = channel.split();
-    let (mut from_client, mut to_client) = socket.into_split();
-    let waiting = Arc::new(AtomicUsize::new(0));
-    let (queue, mut queued) = mpsc::unbounded_channel();
+    let (from_device, to_device) = channel.split();
+    let not_read = move_bytes(&mut socket, from_device, &to_device, &unread, dropped).await;
+    if not_read {
+        // Reset, not ended: an ordinary end would pass for the end of what
+        // the device sent.
+        let _ = socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO));
+    }
+    drop(socket);
+    let _ = to_device.close().await;
+    if not_read {
+        return Err(format!(
+            "the program did not read its output in time: more than {} KiB waited, so its \
+             connection was reset",
+            unread.passed() / 1024
+        ));
+    }
+    Ok(())
+}
 
-    // `Err(None)`: over without anything to report (the program went away).
-    let drain = {
-        let waiting = waiting.clone();
-        async move {
-            loop {
-                match from_device.wait().await {
-                    Some(ChannelMsg::Data { data }) => {
-                        let now = waiting.fetch_add(data.len(), Ordering::SeqCst) + data.len();
-                        if now > limit {
-                            return Err(Some(format!(
-                                "the program using the tunnel did not read its output: more than \
-                                 {} KiB waited, so its connection was closed",
-                                limit / 1024
-                            )));
-                        }
-                        if queue.send(data).is_err() {
-                            return Err(None);
-                        }
+/// Moves the bytes of [`pump_until`] until it is over: `true` if that is
+/// because the program did not read them. The channel's read half goes with
+/// it: held on to, its queue would fill, and stop all else its connection
+/// carries.
+async fn move_bytes(
+    socket: &mut TcpStream,
+    mut from_device: russh::ChannelReadHalf,
+    to_device: &russh::ChannelWriteHalf<russh::client::Msg>,
+    unread: &Unread,
+    mut dropped: tokio::sync::oneshot::Receiver<()>,
+) -> bool {
+    let (mut from_client, mut to_client) = socket.split();
+    let (queue, mut queued) = mpsc::unbounded_channel::<bytes::Bytes>();
+    let (closed, mut is_closed) = watch::channel(());
+
+    // Until the channel closes; `false` once too much waits.
+    let arriving = async move {
+        let mut queue = Some(queue);
+        loop {
+            match from_device.wait().await {
+                Some(ChannelMsg::Data { data }) => {
+                    let Some(to) = &queue else { continue };
+                    let cost = data.len() + MESSAGE_COST;
+                    unread.add(cost);
+                    if unread.is_too_much() {
+                        return false;
                     }
-                    Some(ChannelMsg::Eof | ChannelMsg::Close) | None => return Ok(()),
-                    Some(_) => {}
+                    if to.send(data).is_err() {
+                        // The program takes no more.
+                        unread.take(cost);
+                        queue = None;
+                    }
                 }
+                // It may still read what the program sends.
+                Some(ChannelMsg::Eof) => queue = None,
+                Some(ChannelMsg::Close) | None => break,
+                Some(_) => {}
             }
         }
+        drop(queue);
+        drop(closed);
+        true
     };
-    let write = async move {
-        while let Some(data) = queued.recv().await {
-            to_client.write_all(&data).await.map_err(|_| None)?;
-            waiting.fetch_sub(data.len(), Ordering::SeqCst);
-        }
-        let _ = to_client.shutdown().await;
-        Ok::<(), Option<String>>(())
-    };
-    let up = async {
-        let mut buffer = vec![0; 32 * 1024];
-        loop {
-            match from_client.read(&mut buffer).await {
-                Ok(0) => {
-                    // Half closed: the device side decides when it is over.
-                    let _ = to_device.eof().await;
-                    std::future::pending::<()>().await;
-                }
-                Ok(n) => {
-                    if to_device.data(&buffer[..n]).await.is_err() {
+    // Until the program has all the device sent, or takes no more.
+    let writing = async move {
+        while let Some(mut data) = queued.recv().await {
+            while !data.is_empty() {
+                match to_client.write(&data).await {
+                    Ok(written) if written > 0 => {
+                        data.advance(written);
+                        unread.take(written);
+                    }
+                    _ => {
+                        unread.take(data.len() + MESSAGE_COST);
+                        queued.close();
+                        while let Ok(data) = queued.try_recv() {
+                            unread.take(data.len() + MESSAGE_COST);
+                        }
                         return;
                     }
                 }
-                Err(_) => return,
+            }
+            unread.take(MESSAGE_COST);
+        }
+        let _ = to_client.shutdown().await;
+    };
+    // Until the program has sent all it had; `false` if it broke off.
+    let sending = async {
+        let mut buffer = vec![0; 32 * 1024];
+        let mut open = true;
+        loop {
+            match from_client.read(&mut buffer).await {
+                Ok(0) => break,
+                // Still read once the channel is closed: a socket closed
+                // with something unread is reset, and what the program has
+                // not received yet is lost.
+                Ok(_) if !open => {}
+                Ok(n) => {
+                    open = tokio::select! {
+                        sent = to_device.data(&buffer[..n]) => sent.is_ok(),
+                        // A send that waits for room is not told.
+                        _ = is_closed.changed() => false,
+                    };
+                }
+                Err(_) => return false,
             }
         }
+        if open {
+            let _ = to_device.eof().await;
+        }
+        true
     };
-    let ended = tokio::select! {
-        ended = async { tokio::try_join!(drain, write).map(|_| ()) } => ended,
-        () = up => Ok(()),
-        _ = dropped => Ok(()),
-    };
-    let _ = to_device.close().await;
-    match ended {
-        Ok(()) | Err(None) => Ok(()),
-        Err(Some(reason)) => Err(reason),
+    tokio::pin!(arriving, writing, sending);
+    let (mut closed, mut written, mut sent) = (false, false, false);
+    while !(written && (sent || closed)) {
+        tokio::select! {
+            within = &mut arriving, if !closed => {
+                if !within {
+                    return true;
+                }
+                closed = true;
+            }
+            () = &mut writing, if !written => written = true,
+            ended = &mut sending, if !sent => {
+                if !ended {
+                    return false;
+                }
+                sent = true;
+            }
+            () = unread.stalled() => return true,
+            _ = &mut dropped => return false,
+        }
     }
+    false
 }
