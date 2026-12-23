@@ -588,8 +588,9 @@ the lines sent ("2 of 5 lines sent") and has **Stop**. Each line is sent
 once the one before it was handed to the connection (the SSH channel,
 the network socket or the serial port driver), so the bar stays as long
 as lines wait for room there. Typing a key in the terminal (Ctrl+C too)
-stops it, and that key is not sent; so does disconnecting or closing the
-tab. The dim line "Paste stopped: 2 of 5 lines were sent." says how far
+stops it, and that key is not sent; so does a key typed in another member of
+its [multi-send group](multi-send.md#type-once), and disconnecting or closing
+the tab. The dim line "Paste stopped: 2 of 5 lines were sent." says how far
 it got. "Sent" means handed to the connection, not run by the device:
 what the connection or the device has already buffered still runs, and
 lines already sent cannot be taken back (see [Limits](#limits)). If the
