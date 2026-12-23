@@ -946,6 +946,17 @@ fn plain_text_survives_huge_cursor_moves_and_endless_lines() {
 }
 
 #[test]
+fn plain_text_survives_the_largest_count_a_device_can_send() {
+    for last in ['A', 'B', 'C', 'D', 'G', 'P', 'X', '@'] {
+        for columns in [0, 2, 80] {
+            let text = format!("abc\r\x1b[C\x1b[{}{last}\r\nend\r\n", usize::MAX);
+            let text = plain_at(columns, &[text.as_bytes()]);
+            assert!(text.ends_with("end\n"), "{last}: {text:?}");
+        }
+    }
+}
+
+#[test]
 fn plain_text_handles_sequences_and_characters_split_across_reads() {
     assert_eq!(
         plain(&[
@@ -1149,6 +1160,31 @@ fn a_wrapped_line_does_not_grow_without_bound() {
         );
         assert!(text.len() < 20_000, "{} bytes", text.len());
     }
+}
+
+#[tokio::test]
+async fn a_character_cut_short_at_the_end_comes_before_the_footer() {
+    let server = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[("r1.yaml", host(&server, ""))]);
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path());
+    let manager = support::manager();
+    let (session, mut events) = open(&manager, &logs, &workspace, "r1.yaml");
+    connected(&mut events).await;
+    // Typed, so echoed: the first of the two bytes of a character.
+    manager.write(session, b"abc\xc3".to_vec()).unwrap();
+    output_ending_with(&mut events, b"abc\xc3").await;
+    manager.close(session).unwrap();
+    closed(&mut events).await;
+
+    let log = the_log_in(
+        &logs
+            .host_folder(&workspace, &HostId::new("r1.yaml"))
+            .unwrap(),
+    );
+    let body = support::log_body(&log);
+    assert_eq!(body, "test-ssh$ abc\u{fffd}\n");
+    assert!(log.ends_with("(or when the app quit)\n"), "{log}");
 }
 
 #[tokio::test]

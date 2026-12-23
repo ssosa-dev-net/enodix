@@ -529,7 +529,7 @@ impl LogNotes {
         if queue.abandoned || queue.closed {
             return false;
         }
-        queue.push_own(text, chrono::Local::now(), stamped);
+        queue.push_own(Kind::Note, text, chrono::Local::now(), stamped);
         drop(queue);
         shared.ready.notify_one();
         true
@@ -951,12 +951,21 @@ struct Message {
     at: chrono::DateTime<chrono::Local>,
     /// Whether each line is stamped with `at`.
     stamped: bool,
-    /// Text of the log's own (the footer), written as it is after the
-    /// unfinished line of output, not taken for output.
-    raw: bool,
-    /// The terminal's new width, for the output after it (#540): the
-    /// message holds nothing else.
-    columns: Option<u32>,
+    kind: Kind,
+}
+
+/// What a [`Message`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// What the session showed.
+    Output,
+    /// A line of the log's own (what the app did), written as it is after
+    /// the unfinished line of output, which goes on after it.
+    Note,
+    /// The log's last lines, written as they are after all the output.
+    Footer,
+    /// The terminal's new width, for the output after it (#540); no bytes.
+    Columns(u32),
 }
 
 impl Message {
@@ -1000,7 +1009,8 @@ pub fn finish_with_the_app(limit: Duration) -> bool {
         let mut queue = shared.lock();
         if log.header && !queue.closed && !queue.abandoned {
             let reason = reason_text(&CloseReason::ClosedLocally);
-            queue.push_own(footer(log.now(), log.zone, &reason), log.now(), false);
+            let footer = footer(log.now(), log.zone, &reason);
+            queue.push_own(Kind::Footer, footer, log.now(), false);
         }
         drop(queue);
         shared.close();
@@ -1057,7 +1067,13 @@ struct Queue {
 impl Queue {
     /// Queues text of the log's own, not counted against the limits (a few
     /// lines); `stamped`: with the time before it, as output is.
-    fn push_own(&mut self, text: String, at: chrono::DateTime<chrono::Local>, stamped: bool) {
+    fn push_own(
+        &mut self,
+        kind: Kind,
+        text: String,
+        at: chrono::DateTime<chrono::Local>,
+        stamped: bool,
+    ) {
         self.bytes += text.len();
         TOTAL_QUEUED.fetch_add(text.len(), Ordering::AcqRel);
         self.messages.push_back(Message {
@@ -1065,8 +1081,7 @@ impl Queue {
             received: None,
             at,
             stamped,
-            raw: true,
-            columns: None,
+            kind,
         });
     }
 }
@@ -1139,7 +1154,7 @@ impl Shared {
                 let output = queue
                     .messages
                     .iter()
-                    .filter(|message| !message.raw)
+                    .filter(|message| message.kind == Kind::Output)
                     .map(|message| message.bytes.len())
                     .sum::<usize>()
                     + also;
@@ -1562,8 +1577,7 @@ impl Logger {
             received: received.map(<[u8]>::to_vec),
             at: self.log.now(),
             stamped: self.timestamps,
-            raw: false,
-            columns: None,
+            kind: Kind::Output,
         });
         drop(queue);
         self.shared.ready.notify_one();
@@ -1583,7 +1597,7 @@ impl Logger {
         }
         // Dragging a window's edge sends many: with no output between them
         // the last one counts, so they do not pile up behind a slow disk.
-        if let Some(waiting) = queue.messages.back_mut().and_then(|m| m.columns.as_mut()) {
+        if let Some(Kind::Columns(waiting)) = queue.messages.back_mut().map(|m| &mut m.kind) {
             *waiting = columns;
             return;
         }
@@ -1592,16 +1606,15 @@ impl Logger {
             received: None,
             at: self.log.now(),
             stamped: false,
-            raw: false,
-            columns: Some(columns),
+            kind: Kind::Columns(columns),
         });
         drop(queue);
         self.shared.ready.notify_one();
     }
 
-    /// Queues text of the log's own, unless the log gave up or was finished
+    /// Queues the footer, unless the log gave up or was finished
     /// ([`finish_with_the_app`]).
-    fn queue_raw(&mut self, text: String) {
+    fn queue_footer(&mut self, text: String) {
         if self.stopped {
             return;
         }
@@ -1610,7 +1623,7 @@ impl Logger {
             self.stopped = true;
             return;
         }
-        queue.push_own(text, self.log.now(), false);
+        queue.push_own(Kind::Footer, text, self.log.now(), false);
         drop(queue);
         self.shared.ready.notify_one();
     }
@@ -1636,7 +1649,7 @@ impl Logger {
             // Behind the output, on the same thread: written before the
             // file is closed, lost only with the rest if the disk hangs.
             let footer = footer(self.log.now(), self.log.zone, &reason_text(reason));
-            self.queue_raw(footer);
+            self.queue_footer(footer);
         }
         self.shared.close();
         if let Some(done) = self.done.take() {
@@ -1668,7 +1681,7 @@ impl Writer {
         if result.is_ok() {
             while let Some(message) = shared.next() {
                 if let Err(failure) = self.handle(&message) {
-                    if !message.raw {
+                    if message.kind == Kind::Output {
                         failed = message.bytes.len();
                     }
                     result = Err(failure);
@@ -1723,14 +1736,18 @@ impl Writer {
     }
 
     fn handle(&mut self, message: &Message) -> Result<(), LogFailure> {
-        if let Some(columns) = message.columns {
-            self.plain.set_columns(columns);
-            return Ok(());
-        }
-        if message.raw {
-            // After the line the device left unfinished, which goes on after
-            // it where it was in the terminal.
-            let rest = device_text(&self.plain.take_unfinished());
+        let rest = match message.kind {
+            Kind::Output => None,
+            Kind::Note => Some(self.plain.take_unfinished()),
+            Kind::Footer => Some(self.plain.finish()),
+            Kind::Columns(columns) => {
+                self.plain.set_columns(columns);
+                return Ok(());
+            }
+        };
+        if let Some(rest) = rest {
+            // After the line the device left unfinished.
+            let rest = device_text(&rest);
             let at = self.log.timestamps.then(|| self.log.now());
             let text = String::from_utf8_lossy(&message.bytes).into_owned();
             // A note of the app's (#153) is stamped as the lines are.
@@ -2515,8 +2532,10 @@ impl PlainText {
         if below.is_empty() {
             return;
         }
-        if below.iter().flatten().all(|c| *c == ' ') {
-            self.maybe_ended.get_or_insert(self.row + 1);
+        // Not looked at again once found: device output decides how often
+        // the cursor moves.
+        if self.maybe_ended.is_none() && below.iter().flatten().all(|c| *c == ' ') {
+            self.maybe_ended = Some(self.row + 1);
         }
         self.row += 1;
     }
@@ -2593,12 +2612,15 @@ impl PlainText {
             }
             // zsh ends an edited line with it.
             'B' => (0..count().min(self.rows.len())).for_each(|_| self.down()),
-            'C' => self.column = (self.column + count()).min(self.columns - 1),
-            'D' => self.column = self.column.min(self.columns - 1).saturating_sub(count()),
+            'C' => self.column = self.column.saturating_add(count()).min(self.columns - 1),
+            'D' if wraps => {
+                self.column = self.column.min(self.columns - 1).saturating_sub(count());
+            }
+            'D' => self.column = self.column.saturating_sub(count()),
             'G' => self.column = count().min(self.columns) - 1,
             // Erase characters: blanks over them.
             'X' => {
-                let end = (self.column + count()).min(row.len());
+                let end = self.column.saturating_add(count()).min(row.len());
                 if self.column < end {
                     row[self.column..end].fill(' ');
                 }
@@ -2607,7 +2629,7 @@ impl PlainText {
             'P' => {
                 if self.column < row.len() {
                     let width = row.len();
-                    let end = (self.column + count()).min(width);
+                    let end = self.column.saturating_add(count()).min(width);
                     row.drain(self.column..end);
                     if !last_row {
                         row.resize(width, ' ');
