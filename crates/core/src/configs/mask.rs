@@ -14,7 +14,7 @@
 //!   is masked to the end of the text. This is the one place lines are
 //!   dropped: the rest of the text keeps its lines.
 //! - **Rules**, one line at a time, keeping everything around the secret
-//!   (the command, the type, the rest of the line), so a masked
+//!   (the command, the type, what is known to follow it), so a masked
 //!   configuration still reads and diffs like the real one, except that a
 //!   changed secret is no change. The type slot takes what the platforms
 //!   print (`0`, `7`, `8a`, `sha512`) and the words that describe a secret
@@ -88,6 +88,9 @@ const DESCRIBING: &[&str] = &[
     "key",
 ];
 
+/// The most types and describing words looked for before one value.
+const MOST_TYPES: usize = 4;
+
 /// Words that follow `authentication` or `authentication md5` and name
 /// where the key is, not the key.
 const KEY_ELSEWHERE: &[&str] = &["key-string", "key-chain", "keychain"];
@@ -105,12 +108,14 @@ const NOT_A_SECRET: &[&str] = &[
     "minimum-lower-cases",
     "minimum-punctuations",
     "minimum-reuse",
+    "minimum-character-changes",
+    "minimum-lifetime",
+    "maximum-lifetime",
     "change-type",
     "change-interval",
     "encryption",
     "policy",
     "address",
-    "hostname",
     "set-key",
     "chain",
     "config-key",
@@ -382,6 +387,21 @@ fn rules() -> &'static [Rule] {
                     .to_string(),
                 is_bare_password,
             ),
+            // IOS `mpls ldp password option 1 for ACL 7 x`, `ip msdp password
+            // peer 10.0.0.1 7 x`.
+            rule(
+                format!(
+                    r"(?i)(\b(?:ldp\s+password\s+(?:fallback|option\s+\d+\s+for\s+\S+)|msdp\s+password\s+peer\s+\S+)\s+{t})({v})"
+                ),
+                always,
+            ),
+            // EOS `shared-key 8a x`, `passphrase 8a x`.
+            rule(
+                format!(r"(?i)((?:^|\s)(?:shared-key|passphrase)\s+{t})({v})"),
+                always,
+            ),
+            // IOS TrustSec `sap pmk x mode-list gcm-encrypt`.
+            rule(format!(r"(?i)(\bsap\s+pmk\s+)({v})"), always),
             // `password [level n] [0|5|7|8|8a|9] x`, `secret [sha512|scrypt|0..9] x`:
             // enable, username, line, bgp neighbor, ppp, ospf, tacacs...
             rule(
@@ -527,7 +547,7 @@ fn rules() -> &'static [Rule] {
             // `encryption ipsec spi 256 esp aes-cbc 128 x sha1 x`.
             rule(
                 format!(
-                    r"(?i)(\bspi\s+\d+\s+esp\s+(?:aes-cbc\s+\d+|3des|des)\s+{t})({v})"
+                    r"(?i)(\bspi\s+\d+\s+esp\s+(?:aes-cbc\s+\d+|aes-\d+-cbc|3des-cbc|3des|des-cbc|des)\s+{t})({v})"
                 ),
                 always,
             ),
@@ -561,8 +581,9 @@ fn rules() -> &'static [Rule] {
                 ),
                 always,
             ),
-            // A login in a URL: `ftp://user:pass@host/`.
-            whole(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)([^\s@/]+)(@)".to_string()),
+            // A login in a URL: `ftp://user:pass@host/`, up to the last `@`,
+            // since the password may hold one.
+            whole(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)(\S+)(@)".to_string()),
             // A certificate or key in base64 on one line (VyOS `pki`):
             // DER always starts `MII`.
             whole(r#"()(["']?MII[A-Za-z0-9+/=]{20,}["']?)"#.to_string()),
@@ -585,16 +606,73 @@ fn is_free_text(line: &str) -> bool {
             first.to_ascii_lowercase().as_str(),
             "description" | "remark" | "alias" | "banner" | "comment"
         )
+        || free_text_later().is_match(line)
 }
 
-/// Whether a rule's value is exempt: right after the command word, a word
-/// that is no secret (`password encryption aes`); after a type or a level
-/// (`password 0 encryption`) it is the secret.
-fn exempt(captures: &Captures) -> bool {
-    let value = &captures[2];
+/// Free text that does not start its line but is all that follows:
+/// `neighbor 10.0.0.1 description x`, `10 remark x`, Junos `set ...
+/// description "x"`.
+fn free_text_later() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(
+            r#"(?ix)^\s*(?:
+            neighbor\s+\S+\s+description\s
+            | (?:access-list\s+\S+\s+)?(?:\d+\s+)?remark\s
+            | set\s[^"']*\sdescription\s+(?:"[^"]*"|'[^']*'|\S+)\s*$
+            )"#,
+        )
+        .expect("a valid pattern")
+    })
+}
+
+/// Where a word that names a secret is followed by a setting of several
+/// words, not the secret: the group is empty, at the first of them. What
+/// secret comes after them, a rule of its own masks.
+fn settings() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(
+            r"(?ix)
+            \bldp\s+password\s+() (?:required|rollover|fallback|option\s+\d+\s+for)\b
+            | \bmsdp\s+password\s+() peer\s
+            | \bsxp\s.*\bpassword\s+() (?:default|none)\b
+            | \bpassword\s+() shared-secret\s+() profile\s
+            | \bshared-secret\s+() profile\s
+            | \b(?:area|domain)-password\s+() key-chain\s
+            | \bpassphrase\s+() (?:lifetime|warntime|gracetime)\s",
+        )
+        .expect("a valid pattern")
+    })
+}
+
+/// Whether the word at `at` starts one of [`settings`].
+fn is_setting(text: &str, at: usize) -> bool {
+    settings()
+        .captures_iter(text)
+        .flat_map(|captures| {
+            captures
+                .iter()
+                .skip(1)
+                .flatten()
+                .map(|group| group.start())
+                .collect::<Vec<_>>()
+        })
+        .any(|start| start == at)
+}
+
+/// Whether a rule's value in `text` is exempt: right after the command
+/// word, a word that is no secret (`password encryption aes`); after a type
+/// or a level (`password 0 encryption`) it is the secret.
+fn exempt(text: &str, captures: &Captures) -> bool {
+    let value = captures.get(2).expect("a rule's second group");
+    let (at, end, value) = (value.start(), value.end(), value.as_str());
     // `password = <masked>`: the `name = value` rule was here.
-    if value.starts_with('=') && captures[0].trim_end().ends_with(value) {
-        return value == "=" || value.contains(MASK);
+    if value.starts_with('=') {
+        return value.contains(MASK) || (value == "=" && text[end..].trim() == MASK);
+    }
+    if is_setting(text, at) {
+        return true;
     }
     let last = captures[1]
         .split_whitespace()
@@ -610,24 +688,31 @@ fn exempt(captures: &Captures) -> bool {
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    if KEY_ELSEWHERE.contains(&first.as_str())
-        && captures[1].to_ascii_lowercase().contains("authentication ")
-    {
+    if KEY_ELSEWHERE.contains(&first.as_str()) && may_name_a_chain().is_match(&captures[1]) {
         return true;
     }
-    directly && NOT_A_SECRET.contains(&first.as_str())
+    (directly && NOT_A_SECRET.contains(&first.as_str()))
+        || (last == "pre-shared-key" && first == "hostname")
 }
 
-/// `prefix` without its last word when that word may be the secret itself:
-/// it reads like a description, but `value` is a word that follows a
-/// secret (`community string RO`: the community is `string`).
-fn without_a_doubtful_type<'a>(prefix: &'a str, value: &str) -> &'a str {
+/// What a key chain's name may follow in place of a key.
+fn may_name_a_chain() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r"(?i)\bauthentication\s|\bldp\s+password\s").expect("a valid pattern")
+    })
+}
+
+/// `prefix`, before `value` on the line `text`, without its last word when
+/// that word may be the secret itself: it reads like a type, but `value`
+/// is a word that follows a secret (`community 42 RO`: the community is
+/// `42`). Both are masked then, since either may be the secret.
+fn without_a_doubtful_type<'a>(text: &str, prefix: &'a str, value: &str, last: bool) -> &'a str {
     let trimmed = prefix.trim_end();
     let start = trimmed.rfind(char::is_whitespace).map_or(0, |at| {
         at + trimmed[at..].chars().next().map_or(0, char::len_utf8)
     });
-    let describes = DESCRIBING.contains(&trimmed[start..].to_ascii_lowercase().as_str());
-    if start > 0 && describes && tail::follows_a_secret(&value.to_ascii_lowercase()) {
+    if start > 0 && is_qualifier(&trimmed[start..]) && tail::follows_a_secret(text, value, last) {
         &prefix[..start]
     } else {
         prefix
@@ -646,14 +731,16 @@ fn mask_line(line: &str) -> (String, bool) {
             continue;
         }
         let keep = |captures: &Captures| {
-            if exempt(captures) {
+            if exempt(&text, captures) {
                 return captures[0].to_string();
             }
             let after = captures.get(3).map_or("", |m| m.as_str());
             if rule.whole {
                 return format!("{}{MASK}{after}", &captures[1]);
             }
-            let before = without_a_doubtful_type(&captures[1], &captures[2]);
+            let end = captures.get(2).map_or(text.len(), |value| value.end());
+            let last = text[end..].trim().is_empty();
+            let before = without_a_doubtful_type(&text, &captures[1], &captures[2], last);
             format!("{before}{SECRET}{after}")
         };
         text = rule.pattern.replace_all(&text, keep).into_owned();
@@ -738,9 +825,13 @@ fn names(word: &str, words: &[&str], snmp: bool) -> Names {
         "key" => Names::Key,
         "community" if snmp => Names::Secret,
         "authentication" if is_interface_authentication(words) => Names::Authentication,
-        "server-key" | "pre-shared-key" | "hello-authentication" | "passwd" | "psksecret" => {
-            Names::Secret
-        }
+        "server-key"
+        | "pre-shared-key"
+        | "hello-authentication"
+        | "passwd"
+        | "psksecret"
+        | "passphrase"
+        | "shared-key" => Names::Secret,
         // `area-password`, `ppk-secret` too.
         _ if lower == "password"
             || lower == "secret"
@@ -833,7 +924,11 @@ fn unmasked(line: &str) -> (Vec<Span>, Vec<Span>) {
         forms.push((value.start(), value.end()));
     }
     let mut named = Vec::new();
-    let snmp = line.to_ascii_lowercase().contains("snmp");
+    let lower = line.to_ascii_lowercase();
+    let snmp = lower.contains("snmp");
+    // `ntp server 10.0.0.1 key 1 prefer`, `key-chain KC key 1 ...`.
+    let numbers_its_keys =
+        lower.contains("ntp ") || lower.contains("key-chain") || lower.contains("keychain");
     let spans: Vec<_> = word_spans().find_iter(line).collect();
     let words: Vec<&str> = spans.iter().map(|word| word.as_str()).collect();
     for (index, word) in words.iter().enumerate() {
@@ -847,6 +942,7 @@ fn unmasked(line: &str) -> (Vec<Span>, Vec<Span>) {
             // single digit may be a type too (`key 7 x`).
             if words.get(next).is_some_and(|w| is_number(w))
                 && !(words[next].len() == 1
+                    && !numbers_its_keys
                     && words
                         .get(next + 1)
                         .is_some_and(|w| !KEY_HOLDS.contains(&w.to_ascii_lowercase().as_str())))
@@ -873,20 +969,26 @@ fn unmasked(line: &str) -> (Vec<Span>, Vec<Span>) {
         }
         // The types and describing words before a value; the last word of a
         // line is the value.
-        while words
-            .get(next)
-            .is_some_and(|w| is_qualifier(w) || w.to_ascii_lowercase().starts_with("ah-"))
-            && words.get(next + 1).is_some()
-        {
-            next += 1;
+        for _ in 0..MOST_TYPES {
+            if words
+                .get(next)
+                .is_some_and(|w| is_qualifier(w) || w.to_ascii_lowercase().starts_with("ah-"))
+                && words.get(next + 1).is_some()
+            {
+                next += 1;
+            }
         }
         let Some(value) = words.get(next) else {
             continue;
         };
+        if is_setting(line, spans[next].start()) {
+            continue;
+        }
         let lower = value.trim_end_matches(';').to_ascii_lowercase();
         // After a type, a keyword is the secret (`key encrypted policy`).
         let direct = next == index + 1 || kind == Names::Authentication;
         let kept = (check_keeps(value) && (direct || !is_keyword(value)))
+            || (word.eq_ignore_ascii_case("pre-shared-key") && lower == "hostname")
             || (kind == Names::Authentication
                 && (AUTHENTICATION_KEEPS.contains(&lower.as_str())
                     || lower.parse::<std::net::Ipv4Addr>().is_ok()));

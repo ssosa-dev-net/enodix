@@ -829,6 +829,44 @@ fn commands_that_no_rule_knew() {
             "exec /usr/bin/TerminAttr -cvaddr=10.1.1.1:9910 -cvauth=key,Pr0beSecret -cvvrf=MGMT",
             "exec /usr/bin/TerminAttr -cvaddr=10.1.1.1:9910 -cvauth=key,<masked> -cvvrf=MGMT",
         ),
+        (
+            "snmp-server host 10.0.0.1 version 2c Pr0beTrap call-home nhrp dot1x",
+            "snmp-server host 10.0.0.1 version 2c <masked> call-home nhrp dot1x",
+        ),
+        (
+            "mpls ldp password option 1 for ACL 7 0822455DC0FFEE",
+            "mpls ldp password option 1 for ACL 7 <masked>",
+        ),
+        (
+            "mpls ldp password fallback 7 08C0FFEE0A",
+            "mpls ldp password fallback 7 <masked>",
+        ),
+        (
+            "ip msdp password peer 10.0.0.1 7 08C0FFEE0A",
+            "ip msdp password peer 10.0.0.1 7 <masked>",
+        ),
+        (
+            "authentication username bob password 7 08C0FFEE0A realm lab",
+            "authentication username bob password 7 <masked> realm lab",
+        ),
+        ("shared-key 8a Pr0beKey==", "shared-key 8a <masked>"),
+        ("passphrase 7 08C0FFEE0A", "passphrase 7 <masked>"),
+        (
+            "secret 1 7 08C0FFEE0A receive-lifetime 2024-01-01 00:00:00 infinite transmit-lifetime infinite",
+            "secret 1 7 <masked> receive-lifetime 2024-01-01 00:00:00 infinite transmit-lifetime infinite",
+        ),
+        (
+            "ospfv3 encryption ipsec spi 10 esp aes-128-cbc C0FFEE md5 C0FFEE",
+            "ospfv3 encryption ipsec spi 10 esp aes-128-cbc <masked> md5 <masked>",
+        ),
+        (
+            "sap pmk C0FFEE01 mode-list gcm-encrypt gmac",
+            "sap pmk <masked> mode-list gcm-encrypt gmac",
+        ),
+        (
+            "copy run ftp://bob:p@Pr0beA/x@10.0.0.1/r1.cfg",
+            "copy run ftp://bob:<masked>@10.0.0.1/r1.cfg",
+        ),
         // RouterOS, on a menu with no word of its own for a secret.
         (
             "/user add name=bob password=\"Pr0be Secret\" group=full",
@@ -891,6 +929,11 @@ fn a_word_not_known_to_follow_a_secret_is_masked_with_the_rest_and_reported() {
             "ip foo authentication Pr0beSecret",
             "ip foo authentication <masked>",
         ),
+        // A word that follows a secret on other lines only.
+        (
+            "neighbor 10.0.0.2 password my view Pr0be",
+            "neighbor 10.0.0.2 password <masked>",
+        ),
         ("set ppk-secret Pr0beSecret", "set ppk-secret <masked>"),
     ] {
         let reported = !line.contains("ppk-secret");
@@ -906,6 +949,8 @@ fn a_secret_that_reads_like_a_describing_word_is_masked() {
             "neighbor 10.0.0.2 password md5",
             "neighbor 10.0.0.2 password <masked>",
         ),
+        ("enable secret hostname", "enable secret <masked>"),
+        ("tacacs-server key hostname", "tacacs-server key <masked>"),
         // The community is `string`, or `string` describes one named `RO`.
         (
             "snmp-server community string RO",
@@ -931,6 +976,21 @@ fn how_a_protocol_authenticates_is_no_secret() {
         "password minimum length 8",
         "ssh key rsa 2048",
         "mka pre-shared-key key-chain KC",
+        "ntp server 10.0.0.1 key 1 prefer",
+        "ntp server vrf Mgmt-intf 10.0.0.1 key 2 source Loopback0",
+        "set system ntp server 10.0.0.1 key 1 version 4",
+        "set security authentication-key-chains key-chain KC key 1 key-name 0011",
+        "set system login password maximum-lifetime 90",
+        "mpls ldp password required for ACL",
+        "mpls ldp password option 1 for ACL key-chain KC",
+        "mpls ldp password rollover duration 5",
+        "cts sxp connection peer 10.0.0.1 source 10.0.0.2 password default mode local speaker",
+        "area-password key-chain KC authenticate snp validate",
+        "session shared-secret profile P",
+        "neighbor 10.0.0.2 password shared-secret profile P algorithm aes-128-cmac-96",
+        "neighbor 10.0.0.1 description password reset pending",
+        "10 remark key servers in site B",
+        "set interfaces ge-0/0/0 description \"secret lab uplink to core1\"",
     ] {
         hides(line, line, false);
     }
