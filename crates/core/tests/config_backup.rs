@@ -834,16 +834,19 @@ fn ios_prompt_timestamps_make_no_new_version() {
     let config = |load: &str, time: &str, name: &str| {
         format!(
             "Load for five secs: {load}; one minute: 1%; five minutes: 1%\n\
-             Time source is NTP, {time} UTC Wed Dec 23 2026\n\
+             {time} UTC Wed Dec 23 2026\n\
              \n\
              Building configuration...\n\nhostname {name}\nend\n"
         )
     };
-    let before = config("1%/0%", "10:00:00.123", "r1");
-    let later = config("7%/2%", "11:00:00.456", "r1");
-    assert!(!is_a_new_version("ios", &before, &later));
-    let renamed = config("7%/2%", "11:00:00.456", "r2");
-    assert!(is_a_new_version("ios", &before, &renamed));
+    // The second form is a clock that nothing has set yet.
+    for source in ["Time source is NTP, ", "No time source, *"] {
+        let before = config("1%/0%", &format!("{source}10:00:00.123"), "r1");
+        let later = config("7%/2%", &format!("{source}11:00:00.456"), "r1");
+        assert!(!is_a_new_version("ios", &before, &later), "{source}");
+        let renamed = config("7%/2%", &format!("{source}11:00:00.456"), "r2");
+        assert!(is_a_new_version("ios", &before, &renamed), "{source}");
+    }
 }
 
 /// A reload replaces the last-change comment (#529).

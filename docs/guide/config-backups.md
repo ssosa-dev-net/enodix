@@ -230,8 +230,8 @@ The built-in platforms already ignore their usual noise, for example:
 
 - `ios`: `Building configuration`, `Current configuration :`, the last-change
   (or `! No configuration change since last restart`) and NVRAM comments,
-  `ntp clock-period`, and the `Load for five secs` and `Time source is` lines
-  that `exec prompt timestamp` adds;
+  `ntp clock-period`, and the `Load for five secs` and `Time source is` (or
+  `No time source`) lines that `exec prompt timestamp` adds;
 - `eos`: the `! Command`, `! Time` and `! device` comments;
 - `nxos`: the `!Command`, `!Running configuration last done at` and `!Time`
   lines;
@@ -246,7 +246,7 @@ Each line is matched on its own, and the pattern is a regular expression:
 
 ```yaml
 ios:
-  ignored_lines: '^(Building configuration|Current configuration :|! Last configuration change|! [Nn]o configuration change since|! NVRAM config last updated|ntp clock-period|Load for five secs|Time source is|! Last commit)'
+  ignored_lines: '^(Building configuration|Current configuration :|! Last configuration change|! [Nn]o configuration change since|! NVRAM config last updated|ntp clock-period|Load for five secs|Time source is|No time source,|! Last commit)'
 ```
 
 ## The Config backups view
