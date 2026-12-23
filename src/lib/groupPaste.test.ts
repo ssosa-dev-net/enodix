@@ -177,6 +177,28 @@ describe("a group paste", () => {
     ]);
   });
 
+  test("a member's part with no terminal here is told to the core as over (#536)", async () => {
+    const { lines, failures } = pastingWindow();
+    const part = (tab: number, session: number) =>
+      shell.emit("group-paste-lines", {
+        tab,
+        session,
+        lines: ["conf t\n", "end\n"],
+        lineDelayMs: 0,
+        token: "token-4",
+      });
+    const over = () => shell.called("paste_part_over").map((call) => call.args);
+    await part(1, 11);
+    await settle();
+    expect(lines.map((each) => each.session)).toEqual([11]);
+    expect(over()).toEqual([]);
+    // One with no terminal here (it moved away): nothing of it is coming.
+    await part(3, 13);
+    await settle();
+    expect(failures).toHaveLength(1);
+    expect(over()).toEqual([{ token: "token-4", session: 13 }]);
+  });
+
   test("answered Cancel sends nothing", async () => {
     const { paste, questions, failures } = pastingWindow();
     paste.paste(1, "reload\n");

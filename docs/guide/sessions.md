@@ -610,8 +610,8 @@ without a prompt (banner `motd` text, a `[confirm]` or `[yes/no]` question,
 `load merge terminal`, a heredoc) times out and stops the paste: a known
 limit, so leave the setting at 0 for such text. A paste to the
 [multi-send](multi-send.md) group keeps only the line delay; its Stop, or a
-key typed in a member's terminal, stops every member's paste, also members
-shown in another window.
+key typed in any member's terminal (also one that has all its lines), stops
+every member's paste, also members shown in another window.
 
 Text of more than one line that the system enters for you (an input method,
 dictation, clipboard history, a tool that types) is a paste too, with the

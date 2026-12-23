@@ -24,6 +24,7 @@ import {
   controlLinesOf,
   forgetPaste,
   guardedLines,
+  pastePartOver,
   planGroupPaste,
   planSessionsPaste,
   type ShownControlLine,
@@ -209,6 +210,7 @@ export class GroupPaste {
   }: GroupPasteLines) {
     const terminal = this.#terminal(tab, session);
     if (!terminal) {
+      pastePartOver(token, session);
       this.hooks.failed(
         "a member moved away as the paste arrived and did not get it",
       );
@@ -345,6 +347,7 @@ export class GroupPaste {
     for (const [index, each] of sessions.entries()) {
       const terminal = this.#terminal(each.tab, each.session);
       if (!terminal) {
+        pastePartOver(plan.token, each.session);
         failed(`${each.name} closed before it got the paste`);
         continue;
       }

@@ -3502,6 +3502,11 @@ impl SessionManager {
         self.inner.sessions().get(&id).map(|entry| entry.connection)
     }
 
+    /// [`Self::connection`], while the session `id` is connected on it.
+    pub fn connected_on(&self, id: SessionId) -> Option<u64> {
+        self.connection(id).filter(|_| self.is_connected(id))
+    }
+
     /// The encoding the session `id`'s latest connection writes in, as
     /// it was when it connected (a later edit of its host waits for the
     /// next connection): UTF-8 for a local session and a second channel,

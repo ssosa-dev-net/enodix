@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use enodix_core::guard::CommandGuard;
+use enodix_core::layout::{InputOrigin, WindowId, Windows};
 use enodix_core::paste::{
     is_mouse_report, is_typing, PasteGate, PasteRefused, PasteRules, PasteSafety, PasteToken,
     SessionNow, MAX_TYPED_BYTES,
@@ -624,4 +625,146 @@ fn an_x10_mouse_report_whose_bytes_read_as_nel_is_a_mouse_report() {
     assert!(!is_mouse_report(
         "\x1b[M\x20\x20".repeat(MAX_TYPED_BYTES / 6 + 1).as_bytes()
     ));
+}
+
+/// The text of the pastes a key stops.
+const TWO: &str = "a\nb\n";
+
+/// Sends `lines` of the paste of `token` to `session`.
+fn send(gate: &PasteGate, token: &PasteToken, session: SessionId, group: Option<u64>, lines: &str) {
+    for line in lines.split_terminator('\n') {
+        let data = format!("{line}\r");
+        gate.pasted(Some(token), session, data.as_bytes(), group, lab())
+            .unwrap();
+    }
+}
+
+/// A group paste of `text` to R1 and R2 at revision 7.
+fn to_two(gate: &PasteGate, text: &str) -> PasteToken {
+    let members = [(R1, Some(text), lab()), (R2, Some(text), lab())];
+    gate.plan_group(&members, PasteRules::OFF, 7).token
+}
+
+/// Every session is still on the connection the plans saw.
+fn still_connected(_: SessionId) -> Option<u64> {
+    Some(1)
+}
+
+/// What a key typed in R1 stops, R1 and R2 being the group at revision 7.
+fn key_in_r1(gate: &PasteGate) -> Vec<PasteToken> {
+    gate.stop_for_key(R1, &[R1, R2], 7, still_connected)
+}
+
+#[test]
+fn a_key_in_a_member_that_has_its_lines_stops_the_others_in_any_window() {
+    // #536: one member in each of two windows, the first one done.
+    let mut windows = Windows::new();
+    let other = windows.open_session_window();
+    for (window, session) in [(WindowId::MAIN, R1), (other, R2), (WindowId::MAIN, R3)] {
+        let tab = windows.layout_mut(window).unwrap().open_tab();
+        windows.attach_session(window, tab, session).unwrap();
+        if session != R3 {
+            windows.join_group(window, tab).unwrap();
+        }
+    }
+    let revision = windows.group_revision();
+    let gate = PasteGate::new();
+    let key = |session| {
+        let targets = windows.input_targets(session, InputOrigin::Typed);
+        gate.stop_for_key(session, &targets, revision, still_connected)
+    };
+    let members = [(R1, Some(TWO), lab()), (R2, Some(TWO), lab())];
+    let token = gate.plan_group(&members, PasteRules::OFF, revision).token;
+    send(&gate, &token, R1, Some(revision), "a\nb\n");
+    send(&gate, &token, R2, Some(revision), "a\n");
+
+    // The tab outside the group types for itself: it stops nothing.
+    assert_eq!(key(R3), vec![]);
+    // The key in the member that is done is the Stop for the other one.
+    assert_eq!(key(R1), vec![token.clone()]);
+    assert_eq!(
+        gate.pasted(Some(&token), R2, b"b\r", Some(revision), lab()),
+        Err(PasteRefused::Stopped)
+    );
+    // The next key is typing again, in either window.
+    assert_eq!(key(R1), vec![]);
+    assert_eq!(key(R2), vec![]);
+}
+
+#[test]
+fn a_key_stops_every_paste_that_runs() {
+    let gate = PasteGate::new();
+    let mut running = vec![to_two(&gate, TWO), to_two(&gate, TWO)];
+    for token in &running {
+        send(&gate, token, R1, Some(7), "a\nb\n");
+    }
+    let mut stopped = key_in_r1(&gate);
+    for tokens in [&mut running, &mut stopped] {
+        tokens.sort_by_key(|token| token.as_str().to_owned());
+    }
+    assert_eq!(stopped, running);
+}
+
+#[test]
+fn a_key_stops_a_paste_to_the_sessions_shown_and_one_it_would_land_in() {
+    let gate = PasteGate::new();
+    // To the sessions a window shows (#119), no group: a key in the one
+    // that is done stops the other, though it would not reach it.
+    let shown = gate
+        .plan_sessions(&[(R1, TWO, lab()), (R2, TWO, lab())], PasteRules::OFF)
+        .token;
+    send(&gate, &shown, R1, None, "a\nb\n");
+    assert_eq!(gate.stop_for_key(R3, &[R3], 7, still_connected), vec![]);
+    assert_eq!(
+        gate.stop_for_key(R1, &[R1], 7, still_connected),
+        vec![shown]
+    );
+    // Into R2 alone: a key in R1 stops it only while it would go there.
+    let alone = gate.plan(R2, TWO, lab(), PasteRules::OFF).token;
+    send(&gate, &alone, R2, None, "a\n");
+    assert_eq!(gate.stop_for_key(R1, &[R1], 7, still_connected), vec![]);
+    assert_eq!(key_in_r1(&gate), vec![alone]);
+}
+
+#[test]
+fn a_key_is_typing_when_no_paste_has_lines_to_send() {
+    let gate = PasteGate::new();
+    // Nothing of it went out yet: the key goes before it.
+    to_two(&gate, TWO);
+    assert_eq!(key_in_r1(&gate), vec![]);
+    // One line each: sent at once, nothing to stop.
+    let line = to_two(&gate, "show clock\n");
+    send(&gate, &line, R1, Some(7), "show clock\n");
+    assert_eq!(key_in_r1(&gate), vec![]);
+    // Sent whole to every member.
+    let whole = to_two(&gate, TWO);
+    send(&gate, &whole, R1, Some(7), TWO);
+    send(&gate, &whole, R2, Some(7), TWO);
+    assert_eq!(key_in_r1(&gate), vec![]);
+    // The group changed since: its lines are refused anyway.
+    let old = to_two(&gate, TWO);
+    send(&gate, &old, R1, Some(7), "a\n");
+    assert_eq!(gate.stop_for_key(R1, &[R1, R2], 8, still_connected), vec![]);
+}
+
+#[test]
+fn a_part_that_ended_early_does_not_keep_a_paste_running() {
+    let gate = PasteGate::new();
+    // R2's window had no terminal for its part: it says so.
+    let token = to_two(&gate, TWO);
+    send(&gate, &token, R1, Some(7), "a\n");
+    gate.part_over(&token, R2);
+    // R1 still has a line to get, and gets it.
+    send(&gate, &token, R1, Some(7), "b\n");
+    assert_eq!(key_in_r1(&gate), vec![]);
+
+    // R2 closed, or is on a later connection: it gets no more lines.
+    for now in [None, Some(2)] {
+        let token = to_two(&gate, TWO);
+        send(&gate, &token, R1, Some(7), TWO);
+        let connection = |session| if session == R2 { now } else { Some(1) };
+        assert_eq!(gate.stop_for_key(R1, &[R1, R2], 7, connection), vec![]);
+        // While it is on the one it was planned for, the paste runs.
+        assert_eq!(key_in_r1(&gate), vec![token]);
+    }
 }
