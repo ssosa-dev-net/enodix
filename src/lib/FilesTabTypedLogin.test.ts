@@ -8,7 +8,9 @@ import type { Channel } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import FilesTab from "./FilesTab.svelte";
 import { profiles } from "./profiles.svelte";
+import { inventory } from "./inventory.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { workspaceView } from "../test/workspace";
 import type { BrowserEvent, Listing } from "./files";
 
 let target: HTMLElement;
@@ -42,6 +44,7 @@ const change = {
 
 beforeEach(() => {
   shell = fakeShell();
+  inventory.workspace = workspaceView("/ws");
   events = [];
   shell.answer("files_open", (args) => {
     events.push(args.onEvent as Channel<BrowserEvent>);
@@ -62,6 +65,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  inventory.workspace = null;
   if (shown) unmount(shown);
   shown = null;
   target.remove();
@@ -199,7 +203,7 @@ test("a jump host's stored login on the same card is kept for it", async () => {
   await click(reconnect);
   await click("[data-address-check=go]");
   expect(shell.called("login_address_accept").map((call) => call.args)).toEqual(
-    [{ id: "r1", changes: [change, jump] }],
+    [{ workspace: "/ws", id: "r1", changes: [change, jump] }],
   );
   expect(calls().at(-1)!.confirmed).toEqual([change, jump]);
 });

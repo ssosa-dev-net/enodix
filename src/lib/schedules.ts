@@ -129,12 +129,14 @@ export function dismissScheduleCheck() {
 
 /** Plans `work` as its scheduled run will, for the user to review. */
 export function planSchedule(
+  workspace: string,
   work: ScheduledWork,
   limit: ScheduleLimit,
   production: boolean,
   guarded: boolean,
 ) {
   return invoke<SchedulePlan>("schedule_plan", {
+    workspace,
     work,
     limit,
     production,
@@ -143,20 +145,20 @@ export function planSchedule(
 }
 
 /** Sets `schedule` (refused if its plan is no longer the one shown). */
-export function setSchedule(schedule: NewSchedule) {
-  return invoke<Schedule>("schedule_set", { schedule });
+export function setSchedule(workspace: string, schedule: NewSchedule) {
+  return invoke<Schedule>("schedule_set", { workspace, schedule });
 }
 
-export function removeSchedule(id: string) {
-  return invoke<void>("schedule_remove", { id });
+export function removeSchedule(workspace: string, id: string) {
+  return invoke<void>("schedule_remove", { workspace, id });
 }
 
 /**
  * Moves the schedule `id` to the folder the workspace is open from now
  * (refused while its own folder still holds the workspace).
  */
-export function moveScheduleHere(id: string) {
-  return invoke<Schedule>("schedule_move_here", { id });
+export function moveScheduleHere(workspace: string, id: string) {
+  return invoke<Schedule>("schedule_move_here", { workspace, id });
 }
 
 /** What a schedule runs, in words. */

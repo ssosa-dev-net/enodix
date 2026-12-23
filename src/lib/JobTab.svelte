@@ -42,7 +42,7 @@
   import JumpLoginCards from "./JumpLoginCards.svelte";
   import { JumpLogin } from "./jumpLogin.svelte";
   import { jobDrafts, showPlan, started } from "./jobTabs.svelte";
-  import { inventory } from "./inventory.svelte";
+  import { inventory, workspaceHere } from "./inventory.svelte";
   import PlatformReview from "./PlatformReview.svelte";
   import GuardedLines from "./GuardedLines.svelte";
   import { preferences } from "./preferences.svelte";
@@ -63,6 +63,8 @@
   }
 
   let { subject, onclose }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const draft = untrack(() => jobDrafts[subject]);
   const target = draft.target;
@@ -312,7 +314,7 @@
   /** Plans with the answers so far; asks for missing variables first. */
   function preflight() {
     return attempt(async () => {
-      const planned = await planJob(target, jobStep(), settings);
+      const planned = await planJob(workspace, target, jobStep(), settings);
       // The plan shown before is forgotten by the shell.
       showPlan(subject, planned.id);
       // A number the user changed is kept when planning again.
@@ -377,7 +379,11 @@
   async function approve(platform: PlatformInUse) {
     let approved = false;
     await attempt(async () => {
-      await approvePlatform(platform.definition.name, platform.digest);
+      await approvePlatform(
+        workspace,
+        platform.definition.name,
+        platform.digest,
+      );
       approved = true;
       approvalsChanged();
     });
@@ -1260,7 +1266,7 @@
           data-job="detach"
           title="Show the run in a window of its own; this tab closes"
           onclick={() =>
-            detachRun(run).then(
+            detachRun(workspace, run).then(
               () => close(true),
               (reason) => (error = String(reason)),
             )}>Open in window</button
@@ -1375,7 +1381,7 @@
           data-job="detach"
           title="Show the run in a window of its own; this tab closes"
           onclick={() =>
-            detachRun(run).then(
+            detachRun(workspace, run).then(
               () => close(true),
               (reason) => (error = String(reason)),
             )}>Open in window</button

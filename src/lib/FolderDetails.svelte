@@ -36,6 +36,7 @@
     saveFolderSettings,
     setFolderDescription,
     setFolderTags,
+    workspaceHere,
   } from "./inventory.svelte";
   import { allHosts, type Folder } from "./workspace";
 
@@ -44,6 +45,8 @@
   }
 
   let { folder }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const item = $derived({ kind: "folder" as const, path: folder.path });
   const isRoot = $derived(folder.path === "");
@@ -200,7 +203,8 @@
             name="folder-name"
             value={folder.name}
             spellcheck="false"
-            onchange={(event) => renameTo(item, event.currentTarget.value)}
+            onchange={(event) =>
+              renameTo(workspace, item, event.currentTarget.value)}
           />
           <CopyButton value={folder.name} what="name" />
         </span>
@@ -212,7 +216,7 @@
       settings={folder.settings}
       effective={effective.current}
       {hostIds}
-      onchange={(change) => saveFolderSettings(folder.path, change)}
+      onchange={(change) => saveFolderSettings(workspace, folder.path, change)}
     />
   </section>
 
@@ -224,7 +228,7 @@
       settings={folder.settings}
       effective={effective.current}
       {hostIds}
-      onchange={(change) => saveFolderSettings(folder.path, change)}
+      onchange={(change) => saveFolderSettings(workspace, folder.path, change)}
     />
   </section>
 
@@ -233,7 +237,7 @@
       tags={folder.tags}
       effective={effective.current?.tags ?? null}
       {item}
-      onchange={(change) => setFolderTags(folder.path, change)}
+      onchange={(change) => setFolderTags(workspace, folder.path, change)}
     />
   </div>
 
@@ -246,8 +250,11 @@
         rows="4"
         value={folder.description ?? ""}
         onchange={(event) =>
-          setFolderDescription(folder.path, event.currentTarget.value)}
-      ></textarea>
+          setFolderDescription(
+            workspace,
+            folder.path,
+            event.currentTarget.value,
+          )}></textarea>
       <CopyButton value={folder.description ?? ""} what="description" />
     </span>
   </section>

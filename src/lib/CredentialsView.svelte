@@ -25,7 +25,8 @@
     type AgentRequest,
     type ProfileSummary,
   } from "./credentials";
-  import { inventory } from "./inventory.svelte";
+  import { inventory, workspaceHere } from "./inventory.svelte";
+  import { closesWithWorkspace } from "./leftBehind.svelte";
   import { openView } from "./views";
   import ProfileForm from "./ProfileForm.svelte";
   import {
@@ -49,7 +50,29 @@
     | { kind: "secret"; name: string | null }
     | { kind: "deleteSecret"; name: string };
 
+  /** The workspace whose profiles and secrets these are (#518): the view
+   * is shown afresh for another one, its open form with it. */
+  const here = workspaceHere();
+
   let mode = $state<Mode>({ kind: "list" });
+  /** What the form open is headed; null for the lists. */
+  const heading = $derived.by(() => {
+    switch (mode.kind) {
+      case "list":
+        return null;
+      case "edit":
+        return mode.profile
+          ? `Edit ${mode.profile.name}`
+          : mode.name
+            ? `Set up ${mode.name}`
+            : "New credential profile";
+      case "secret":
+        return mode.name ? `Replace the value of ${mode.name}` : "New secret";
+      default:
+        return `Delete ${mode.name}`;
+    }
+  });
+  closesWithWorkspace(() => heading && `“${heading}” in Credentials`);
   /** What the credential agent was asked lately (#95), newest first. */
   let asked = $state<AgentRequest[]>([]);
   /** How many of them the list shows. */
@@ -121,12 +144,12 @@
   const list = () => (mode = { kind: "list" });
 
   async function remove(name: string) {
-    error = await deleteProfile(name);
+    error = await deleteProfile(here, name);
     mode = { kind: "list" };
   }
 
   async function removeSecret(name: string) {
-    error = await deleteSecret(name);
+    error = await deleteSecret(here, name);
     mode = { kind: "list" };
   }
 
@@ -137,7 +160,7 @@
     );
 
   async function markProxy(name: string, on: boolean) {
-    error = await markProxyLogin(name, on);
+    error = await markProxyLogin(here, name, on);
   }
 
   // Escape inside a form goes back to the lists (a form's own Escape, such
@@ -171,15 +194,10 @@
     </p>
   {:else if mode.kind === "edit"}
     <div class="form">
-      <h3 class="title" data-credentials-form="profile">
-        {mode.profile
-          ? `Edit ${mode.profile.name}`
-          : mode.name
-            ? `Set up ${mode.name}`
-            : "New credential profile"}
-      </h3>
+      <h3 class="title" data-credentials-form="profile">{heading}</h3>
       {#key mode}
         <ProfileForm
+          workspace={here}
           profile={mode.profile}
           fixedName={mode.name}
           confirm="Save"
@@ -190,18 +208,21 @@
     </div>
   {:else if mode.kind === "secret"}
     <div class="form">
-      <h3 class="title" data-credentials-form="secret">
-        {mode.name ? `Replace the value of ${mode.name}` : "New secret"}
-      </h3>
+      <h3 class="title" data-credentials-form="secret">{heading}</h3>
       {#key mode}
-        <SecretForm replacing={mode.name} onsaved={list} oncancel={list} />
+        <SecretForm
+          workspace={here}
+          replacing={mode.name}
+          onsaved={list}
+          oncancel={list}
+        />
       {/key}
     </div>
   {:else if mode.kind === "delete" || mode.kind === "deleteSecret"}
     {@const name = mode.name}
     {@const secret = mode.kind === "deleteSecret"}
     <div class="form" data-credentials-confirm={secret ? "secret" : "profile"}>
-      <h3 class="title">Delete {name}</h3>
+      <h3 class="title">{heading}</h3>
       <p class="hint">
         {secret
           ? `Delete the secret ${name} and its value from this computer?`

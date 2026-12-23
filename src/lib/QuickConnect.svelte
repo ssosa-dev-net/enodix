@@ -2,6 +2,7 @@
   import Search from "@lucide/svelte/icons/search";
   import SerialPortList from "./SerialPortList.svelte";
   import { pickKeyFile } from "./credentials";
+  import { closesWithWorkspace } from "./leftBehind.svelte";
   import { heldSetting } from "./policy.svelte";
   import {
     DEFAULT_SERIAL_PARAMETERS,
@@ -20,6 +21,8 @@
     /** The hosts of the open workspace a connection can go through: none
      * without a workspace, which hides the choice (#132). */
     jumpHosts?: { id: string; name: string }[];
+    /** The open workspace, which has them, by its root; null: none. */
+    workspace?: string | null;
     onconnect: (target: QuickConnectTarget) => void;
     /** Opens a serial session on `port`, without an inventory host. */
     onserial: (port: string, parameters: SerialParameters) => void;
@@ -36,6 +39,7 @@
     onlocal,
     onpalette,
     jumpHosts = [],
+    workspace = null,
   }: Props = $props();
   const uid = $props.id();
 
@@ -65,8 +69,22 @@
   /** How SSH logs in (#132). */
   let login = $state<"password" | "key" | "agent">("password");
   let keyFile = $state("");
-  /** The id of the jump host picked; empty: none. */
-  let jumpHost = $state("");
+  /** The jump host picked, with the workspace it is a host of: not picked
+   * any more once another is open, whose host of that id is another device
+   * (#518). */
+  let picked = $state<{ workspace: string; id: string } | null>(null);
+  const jumpHost = $derived(
+    picked !== null && picked.workspace === workspace ? picked.id : "",
+  );
+  closesWithWorkspace(() => {
+    const through = jumpHosts.find((each) => each.id === jumpHost);
+    return through ? `the jump host ${through.name} in Quick connect` : null;
+  });
+  /** What a target says of the jump host picked. */
+  const through = () =>
+    jumpHost === ""
+      ? { jumpHost: null, workspace: null }
+      : { jumpHost, workspace };
   let legacyCrypto = $state(false);
   /** Decided by the organisation's policy (#176): shown locked. */
   const heldLegacy = $derived(heldSetting("legacy_crypto"));
@@ -109,7 +127,7 @@
           : login === "key"
             ? { kind: "key", keyFile: keyFile.trim() }
             : { kind: "agent" },
-      jumpHost: jumpHost || null,
+      ...through(),
       legacyCrypto: heldLegacy?.value ?? legacyCrypto,
       terminalType,
     });
@@ -121,7 +139,7 @@
       protocol: "telnet",
       host: host.trim(),
       port: telnetPort,
-      jumpHost: jumpHost || null,
+      ...through(),
       terminalType,
     });
   }
@@ -176,7 +194,13 @@
   {#if jumpHosts.length > 0}
     <label>
       Jump host
-      <select name="jump-host" bind:value={jumpHost}>
+      <select
+        name="jump-host"
+        bind:value={
+          () => jumpHost,
+          (id) => (picked = id && workspace ? { workspace, id } : null)
+        }
+      >
         <option value="">None</option>
         {#each jumpHosts as each (each.id)}
           <option value={each.id}>{each.name}</option>

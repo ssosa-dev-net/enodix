@@ -110,8 +110,11 @@ export function logSettings(): Promise<LogSettings> {
 }
 
 /** Approves the log folder the open workspace suggests, as shown. */
-export function approveLogFolder(path: string): Promise<void> {
-  return invoke("log_folder_approve", { path });
+export function approveLogFolder(
+  workspace: string,
+  path: string,
+): Promise<void> {
+  return invoke("log_folder_approve", { workspace, path });
 }
 
 export function previewLogFileName(template: string): Promise<LogNamePreview> {

@@ -196,6 +196,7 @@ test("a schedule is set only after its plan is shown, with that plan's digest", 
   await settle();
   flushSync();
   expect(shell.called("schedule_plan")[0].args).toEqual({
+    workspace: "C:/ws",
     work: { kind: "savedJob", name: "Greet" },
     limit: { kind: "all" },
     production: false,
@@ -330,6 +331,7 @@ test("removing a schedule asks first", async () => {
   await settle();
   flushSync();
   expect(shell.called("schedule_remove")[0].args).toEqual({
+    workspace: "C:/ws",
     id: "0123456789abcdef",
   });
   expect(document.querySelector("[data-schedules-empty]")).not.toBeNull();
@@ -382,6 +384,7 @@ test("a schedule of another copy of the workspace is listed as such, and one who
   await settle();
   flushSync();
   expect(shell.called("schedule_move_here")[0].args).toEqual({
+    workspace: "C:/ws",
     id: "fedcba9876543210",
   });
   const moved = document.querySelector("[data-schedule='fedcba9876543210']")!;

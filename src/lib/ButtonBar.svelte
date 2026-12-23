@@ -74,6 +74,7 @@
     const wanted = source;
     // Any edit of the workspace can change the pins or the snippets.
     void inventory.workspace?.revision;
+    const workspace = inventory.workspace?.root ?? "";
     void reload;
     if (wanted === null) {
       buttons = [];
@@ -83,7 +84,7 @@
     const found =
       "session" in wanted
         ? sessionButtons(wanted.session)
-        : snippetButtons(wanted.host);
+        : snippetButtons(workspace, wanted.host);
     found.then(
       (list) => {
         if (!stale) buttons = list;

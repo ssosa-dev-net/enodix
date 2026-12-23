@@ -7,8 +7,8 @@ import App from "./App.svelte";
 import { setActiveTransfers } from "./lib/fileTransfers.svelte";
 import { renameTo, setWorkspace } from "./lib/inventory.svelte";
 import type { Layout } from "./lib/layout";
-import type { WorkspaceView } from "./lib/workspace";
 import { fakeShell, settle, type FakeShell } from "./test/shell";
+import { workspaceView } from "./test/workspace";
 
 // jsdom lays nothing out: the shown tab scrolls into view as a no-op.
 Element.prototype.scrollIntoView = () => {};
@@ -38,30 +38,12 @@ function layout(revision: number, files: Record<number, string>): Layout {
 }
 
 /** The workspace open, holding `hosts`. */
-function workspace(revision: number, hosts: string[]): WorkspaceView {
-  return {
+const workspace = (revision: number, hosts: string[]) =>
+  workspaceView(
+    "/ws",
+    hosts.map((id) => ({ id })),
     revision,
-    root: "/ws",
-    tree: {
-      name: "Lab",
-      path: "",
-      folders: [],
-      hosts: hosts.map((id) => ({ id, name: id, settings: {} })),
-    },
-    roles: [],
-    host_roles: {},
-    reconnecting_hosts: [],
-    host_safety: {},
-    filters: [],
-    highlight_rules: [],
-    platforms: [],
-    platform_names: {},
-    snippets: [],
-    saved_jobs: [],
-    problems: [],
-    unavailable: null,
-  } as unknown as WorkspaceView;
-}
+  );
 
 beforeEach(() => {
   shell = fakeShell();
@@ -135,7 +117,7 @@ async function renameToTheDeletedOne() {
     layout: layout(3, { 2: "r2" }),
     created: null,
   }));
-  await renameTo({ kind: "host", id: "r1" }, "old");
+  await renameTo("/ws", { kind: "host", id: "r1" }, "old");
   await settle();
   flushSync();
   const edits = shell.called("layout_edit").map((call) => call.args.edit);

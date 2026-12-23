@@ -52,6 +52,17 @@
     }
   }
 
+  // Another workspace opened: the lists opened here are the other one's, and
+  // their yes with them (#518).
+  let listed: string | null | undefined = undefined;
+  $effect.pre(() => {
+    if (root === listed) return;
+    listed = root;
+    waiting = [];
+    message = "";
+    fold();
+  });
+
   $effect(() => {
     void revision;
     // A profile set up, changed or the vault unlocked changes what waits.
@@ -123,9 +134,10 @@
   }
 
   async function accept(changes: AddressChange[]) {
+    if (root === null) return;
     busy = true;
     try {
-      await acceptLogins(changes);
+      await acceptLogins(root, changes);
       message = "";
     } catch (error) {
       message = String(error);

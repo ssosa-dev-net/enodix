@@ -42,7 +42,10 @@ beforeEach(() => {
   shell.answer("profiles_list", () => listed(stored));
   shell.answer("credential_agent_decisions", () => []);
   shell.answer("credential_agent_requests", () => []);
-  inventory.workspace = { tree: { name: "lab" } } as unknown as WorkspaceView;
+  inventory.workspace = {
+    root: "/ws",
+    tree: { name: "lab" },
+  } as unknown as WorkspaceView;
   // What the window fetched before: the profile without its passphrase.
   profiles.view = listed(false);
   target = document.createElement("div");
@@ -147,6 +150,7 @@ test("a secret is marked as a proxy login in the list, and unmarked", async () =
   toggle("corp-proxy").click();
   await settle();
   expect(shell.called("secret_proxy_login").at(-1)?.args).toEqual({
+    workspace: "/ws",
     name: "corp-proxy",
     proxyLogin: false,
   });

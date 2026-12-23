@@ -243,6 +243,8 @@
     address: string | null;
     /** The jump host the session goes through; null: none. */
     jumpHost: string | null;
+    /** The workspace its host is in, by its root; null: not a host of one. */
+    workspace: string | null;
     /** Told the terminal's columns and rows whenever they change. */
     onsize?: (size: { cols: number; rows: number }) => void;
     /** The role of the session's host, if it has one. */
@@ -334,6 +336,7 @@
     title,
     address,
     jumpHost,
+    workspace,
     onsize,
     role,
     safety,
@@ -1095,7 +1098,7 @@
   /** The user said yes to the address changes `asked` (#93): kept, then
    * a reconnect that names them. */
   function confirmAddress(asked: AddressChanges) {
-    void acceptLoginAddress(asked).then(
+    void acceptLoginAddress(workspace ?? "", asked).then(
       () => {
         addressQuestion = null;
         reconnect(false, asked.changes);

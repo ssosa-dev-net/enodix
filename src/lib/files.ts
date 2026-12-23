@@ -85,6 +85,7 @@ export type BrowserEvent =
  * as it is: kept ones go to a new address only once it is among
  * `confirmed`. */
 export function openFiles(
+  workspace: string,
   host: string,
   credentials: TypedLogin | null,
   folder: string | null,
@@ -93,6 +94,7 @@ export function openFiles(
   onevent: (event: BrowserEvent) => void,
 ) {
   return invoke<number>("files_open", {
+    workspace,
     host,
     credentials,
     folder,

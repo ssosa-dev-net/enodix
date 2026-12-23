@@ -167,6 +167,7 @@
     targetFolder,
     trackFilterView,
     workspaceChanged,
+    workspaceHere,
     type Item,
   } from "./lib/inventory.svelte";
   import {
@@ -175,8 +176,12 @@
     type AddressChange,
   } from "./lib/credentials";
   import { trackHighlightRules } from "./lib/highlight.svelte";
+  import { belongsElsewhere } from "./lib/madeFor";
+  import { leftBehind, openForms } from "./lib/leftBehind.svelte";
+  import LeftBehindNotice from "./lib/LeftBehindNotice.svelte";
   import {
     followProfiles,
+    forgetProfiles,
     profiles,
     refreshProfiles,
   } from "./lib/profiles.svelte";
@@ -279,6 +284,8 @@
     | { kind: "quick" }
     | {
         kind: "prompt";
+        /** The workspace the host is in, by its root (#518). */
+        workspace: string;
         host: Host;
         /** The protocol the user chose; null: the host's own. */
         protocol: Protocol | null;
@@ -290,6 +297,7 @@
         /** Its stored password would go to a new address (#93): asked
          * in the pane before anything is sent. */
         kind: "moved";
+        workspace: string;
         host: Host;
         protocol: Protocol | null;
         changes: AddressChange[];
@@ -326,9 +334,10 @@
     /**
      * A tab brought back by a restored layout (#104), not connected: it
      * shows its closed bar until the user connects it. Whether its host is
-     * production is the core's word.
+     * production is the core's word. `workspace`: the one whose layout it
+     * is of, by its root.
      */
-    restored?: { production: boolean };
+    restored?: { production: boolean; workspace: string };
   }
 
   let name = $state("");
@@ -406,6 +415,8 @@
     name: string;
     names: string[];
     group: boolean;
+    /** The workspace whose snippet it is, by its root (#518). */
+    workspace: string;
   } | null>(null);
   /** Tabs waiting for the user's yes before joining the group (#36). */
   let joining = $state<{
@@ -573,7 +584,12 @@
   /** Shows `view` in a tab (its own if open). */
   function openViewTab(view: ViewRef) {
     requestKeys();
-    void edit({ kind: "openView", view: view.view, subject: view.subject });
+    void edit({
+      kind: "openView",
+      view: view.view,
+      subject: view.subject,
+      workspace: inventory.workspace?.root ?? null,
+    });
   }
   setViewOpener(openViewTab);
 
@@ -588,7 +604,8 @@
   $effect(() =>
     onHostsMoved((moves, root) => {
       untrack(() => {
-        const tree = inventory.workspace?.tree;
+        const shown = inventory.workspace;
+        const tree = shown?.root === root ? shown.tree : null;
         for (const session of Object.values(sessions)) {
           if (session.workspace !== root || session.hostId === null) continue;
           const moved = moves.find((move) => move.from === session.hostId);
@@ -597,6 +614,8 @@
           const host = tree ? findHost(tree, moved.to) : null;
           if (session.profileLogin && host) session.profileLogin.host = host;
         }
+        // The view tabs are of the workspace shown.
+        if (inventory.workspace?.root !== root) return;
         for (const item of viewTabs) {
           if (
             (item.view !== "configs" &&
@@ -964,7 +983,9 @@
   let layoutOffered = $state<OfferedLayout | null>(null);
   /** The names of the layouts saved for the open workspace. */
   let savedLayouts = $state<string[]>([]);
-  let savingLayout = $state(false);
+  /** The workspace the layout being named is saved for, by its root; null:
+   * none is. */
+  let savingLayout = $state<string | null>(null);
   let saveLayoutError = $state<string | null>(null);
 
   // The offer is the open workspace's: asked again when it changes.
@@ -1010,9 +1031,11 @@
    * it left closed shows as production from then on.
    */
   async function connectClosed(tabs: TabId[], named: TabId | null) {
+    // The core releases none whose workspace is not open any more (#518).
+    const workspace = sessions[tabs[0]]?.restored?.workspace ?? "";
     let result;
     try {
-      result = await connectRestored(tabs, named);
+      result = await connectRestored(workspace, tabs, named);
     } catch (error) {
       inventory.editError = `The tabs could not be connected: ${error}`;
       return;
@@ -1038,7 +1061,10 @@
       const { target } = session.source;
       if (throughJumpHost(target)) {
         const hostId = session.hostId;
-        resolveSettings({ kind: "host", id: hostId }).then(
+        resolveSettings(session.workspace ?? "", {
+          kind: "host",
+          id: hostId,
+        }).then(
           (settings) => {
             const jump = jumpHostOf(hostId, settings);
             if (sessions[tab]) sessions[tab].jumpHost = jump;
@@ -1050,19 +1076,19 @@
     requestKeys();
   }
 
-  /** The tab as a session of this page, closed. */
-  function closedSession(restored: RestoredTab): OpenSession | null {
+  /** The tab as a session of this page, closed; `workspace`: the one whose
+   * layout it is of, by its root. */
+  function closedSession(
+    restored: RestoredTab,
+    workspace: string,
+  ): OpenSession | null {
     const saved = restored.saved;
     if (saved.kind === "host") {
-      const root = inventory.workspace?.root ?? null;
+      const id = saved.host;
       const target: ConnectTarget =
-        saved.protocol === "telnet"
-          ? { kind: "telnet", id: saved.host }
-          : saved.protocol === "raw"
-            ? { kind: "raw", id: saved.host }
-            : saved.protocol === "serial"
-              ? { kind: "serial", id: saved.host }
-              : { kind: "host", id: saved.host, credentials: null };
+        saved.protocol === "own"
+          ? { kind: "host", workspace, id, credentials: null }
+          : { kind: saved.protocol, workspace, id };
       const host = inventory.workspace
         ? findHost(inventory.workspace.tree, saved.host)
         : null;
@@ -1074,10 +1100,10 @@
         address: host ? addressBesides(host, title) : null,
         jumpHost: null,
         hostId: saved.host,
-        workspace: root,
+        workspace,
         safety: hostSafety(saved.host) ?? NO_SAFETY,
         role: hostRole(saved.host),
-        restored: { production: restored.production },
+        restored: { production: restored.production, workspace },
       };
     }
     if (saved.kind === "local") {
@@ -1097,7 +1123,7 @@
         workspace: null,
         safety: NO_SAFETY,
         role: null,
-        restored: { production: false },
+        restored: { production: false, workspace },
       };
     }
     return null;
@@ -1118,9 +1144,10 @@
         "Close the open sessions first: opening a layout replaces the tabs.";
       return;
     }
+    const workspace = workspaceHere();
     let restored;
     try {
-      restored = await restoreLayout(source);
+      restored = await restoreLayout(workspace, source);
     } catch (error) {
       inventory.editError = `The layout could not be opened: ${error}`;
       return;
@@ -1133,7 +1160,7 @@
       delete sizes[tab];
     }
     for (const tab of restored.tabs) {
-      const session = closedSession(tab);
+      const session = closedSession(tab, workspace);
       if (session) sessions[tab.tab] = session;
     }
     adopt(restored.layout);
@@ -1151,14 +1178,14 @@
     void dismissLayoutOffer().catch(() => {});
   }
 
-  async function saveLayoutAs(name: string) {
+  async function saveLayoutAs(workspace: string, name: string) {
     try {
-      await saveLayoutNamed(name);
+      await saveLayoutNamed(workspace, name);
     } catch (error) {
       saveLayoutError = String(error);
       return;
     }
-    savingLayout = false;
+    savingLayout = null;
     saveLayoutError = null;
     savedLayouts = await layoutNames().catch(() => savedLayouts);
     requestKeys();
@@ -1166,7 +1193,7 @@
 
   async function forgetLayout(name: string) {
     try {
-      await deleteLayoutNamed(name);
+      await deleteLayoutNamed(workspaceHere(), name);
     } catch (error) {
       inventory.editError = `The layout could not be deleted: ${error}`;
     }
@@ -1253,7 +1280,7 @@
             icon: Save,
             run: () => {
               saveLayoutError = null;
-              savingLayout = true;
+              savingLayout = workspaceHere();
             },
           },
           ...savedLayouts.flatMap((name) => [
@@ -2103,28 +2130,73 @@
     } catch (error) {
       return String(error);
     }
-    // Reopening the same workspace leaves its sessions where they are.
-    if (choice === "close" && current && next.root !== current.root) {
+    // Reopening the same workspace leaves everything where it is.
+    const left = current && next.root !== current.root ? current.root : null;
+    const closed = left === null ? [] : closingWithWorkspace();
+    if (choice === "close" && left !== null) {
       for (const tab of tabs)
         await edit({ kind: "closeTab", tab }, undefined, false);
-      await closeWorkspaceSessionsElsewhere(current.root).catch((error) => {
+      await closeWorkspaceSessionsElsewhere(left).catch((error) => {
         inventory.editError = `Cannot close the sessions in session windows: ${error}`;
       });
     }
     // The Files tabs of session windows name hosts of the workspace left:
     // they close whatever was chosen about the sessions (#167).
-    if (current && next.root !== current.root)
+    if (left !== null)
       await closeSessionWindowFiles().catch((error) => {
         inventory.editError = `Cannot close the Files tabs in session windows: ${error}`;
       });
     settled();
-    // Saved or discarded above; what is left belongs to no host now.
-    if (current && next.root !== current.root) revertAll();
+    if (left !== null) {
+      // Saved or discarded above; what is left belongs to no host now.
+      revertAll();
+      await closeLeftBehind();
+      leftBehind.current =
+        closed.length > 0 ? { left, opened: next.root, closed } : null;
+    }
     setWorkspace(next);
     inventory.openError = null;
     switcher = false;
     requestKeys(mark);
     return null;
+  }
+
+  /** What `closeLeftBehind` is about to close, as the notice names it. */
+  function closingWithWorkspace(): string[] {
+    const closing: string[] = [];
+    if (closedTabs.length === 1)
+      closing.push(`the closed tab ${sessions[closedTabs[0]].name}`);
+    else if (closedTabs.length > 1)
+      closing.push(`${closedTabs.length} closed tabs`);
+    // The connect view shows in the active pane alone.
+    if (activePane?.active === null) {
+      if (view.kind === "prompt")
+        closing.push(`the login form of ${view.host.name}`);
+      if (view.kind === "moved")
+        closing.push(`the question about the address of ${view.host.name}`);
+    }
+    if (asking) closing.push(`the question about the snippet ${asking.name}`);
+    return [...closing, ...openForms()];
+  }
+
+  /**
+   * Closes what was made for the workspace just left (#518): the closed
+   * tabs of its restored layout, the login form in the connect view, the
+   * question or the menu open. They name hosts and logins that the one
+   * opened can have too, for other devices. The forms of the side view and
+   * of the Platforms and Highlight rules tabs start afresh as it shows
+   * (`{#key}`); the core refuses what slips through.
+   */
+  async function closeLeftBehind() {
+    view = { kind: "quick" };
+    asking = null;
+    tabMenu = null;
+    savingLayout = null;
+    inventory.dialog = null;
+    inventory.palette = false;
+    forgetProfiles();
+    for (const tab of closedTabs)
+      await edit({ kind: "closeTab", tab }, undefined, false);
   }
 
   /**
@@ -2188,14 +2260,19 @@
     if (target.kind !== "quick" && target.kind !== "quickTelnet")
       return undefined;
     return () =>
-      saveQuickHost(targetFolder(), target.host, {
-        address: target.host,
-        protocol: target.protocol,
-        port: target.port,
-        jumpHost: target.jumpHost,
-        legacyCrypto: target.kind === "quick" && target.legacyCrypto,
-        terminalType: target.terminalType,
-      });
+      saveQuickHost(
+        targetFolder(),
+        target.host,
+        {
+          address: target.host,
+          protocol: target.protocol,
+          port: target.port,
+          jumpHost: target.jumpHost,
+          legacyCrypto: target.kind === "quick" && target.legacyCrypto,
+          terminalType: target.terminalType,
+        },
+        target.workspace,
+      );
   }
 
   /** A serial console on `port`, without an inventory host. */
@@ -2223,14 +2300,19 @@
     mark?: number,
   ) {
     const hostId = "id" in target ? target.id : null;
-    const workspace = hostId ? (inventory.workspace?.root ?? null) : null;
+    const workspace = "id" in target ? target.workspace : null;
+    const shown = inventory.workspace;
     const host =
-      hostId && inventory.workspace
-        ? findHost(inventory.workspace.tree, hostId)
+      hostId && shown && shown.root === workspace
+        ? findHost(shown.tree, hostId)
         : null;
     askForKeys(mark);
     void edit(
-      { kind: "openTab", saved: savedOf(target, name) ?? undefined },
+      {
+        kind: "openTab",
+        saved: savedOf(target, name) ?? undefined,
+        workspace,
+      },
       (tab) => {
         sessions[tab] = {
           source: { kind: "target", target, name, title },
@@ -2245,8 +2327,8 @@
           profileLogin,
         };
         // Serial and a local shell never go through one (`throughJumpHost`).
-        if (hostId && throughJumpHost(target)) {
-          resolveSettings({ kind: "host", id: hostId }).then(
+        if (hostId && workspace !== null && throughJumpHost(target)) {
+          resolveSettings(workspace, { kind: "host", id: hostId }).then(
             (settings) => {
               const jump = jumpHostOf(hostId, settings);
               if (sessions[tab]) sessions[tab].jumpHost = jump;
@@ -2389,35 +2471,45 @@
    * `quiet` (several hosts at once, #147): the selection stays, and a host
    * whose credentials would have to be asked is not opened and not asked
    * about (one connect view cannot hold several); the answer is false then.
+   * `workspace`: the one the host is in, by its root.
    */
   async function prompt(
     host: Host,
     protocol: Protocol | null = null,
     quiet = false,
+    workspace: string = workspaceHere(),
   ): Promise<boolean> {
     if (!quiet) select({ kind: "host", id: host.id });
     const mark = keyMark();
     let login;
     try {
-      login = await hostLogin(host.id, protocol);
+      login = await hostLogin(workspace, host.id, protocol);
     } catch (error) {
       // The profiles cannot be read (the keychain refused, say): say so,
       // and let the user log in by hand meanwhile.
       inventory.editError = `Cannot read the credential profiles: ${error}`;
       login = { kind: "prompt" } as const;
     }
+    // Another workspace opened meanwhile: nothing is asked for a host it
+    // does not have, or has as another device (#518).
+    const shown = inventory.workspace?.root ?? null;
+    if (shown !== workspace) {
+      inventory.editError = belongsElsewhere(host.name, workspace, shown);
+      return false;
+    }
     if (login.kind === "moved") {
       // Several at once: not opened, and not asked about here.
       if (quiet) return false;
       void showConnectView({
         kind: "moved",
+        workspace,
         host,
         protocol,
         changes: login.changes,
       });
       return true;
     }
-    const connection = hostConnection(host, login);
+    const connection = hostConnection(workspace, host, login);
     if (connection) {
       const { target, title, username } = connection;
       connect(
@@ -2431,7 +2523,13 @@
     }
     if (quiet) return false;
     const missingProfile = login.kind === "notSetUp" ? login.profile : null;
-    void showConnectView({ kind: "prompt", host, protocol, missingProfile });
+    void showConnectView({
+      kind: "prompt",
+      workspace,
+      host,
+      protocol,
+      missingProfile,
+    });
     return true;
   }
 
@@ -2456,13 +2554,15 @@
    * after the profile (its SSH agent, or its security key) could not log in.
    */
   function passwordLogin(tab: TabId, session: OpenSession) {
-    const login = session.profileLogin;
+    const { profileLogin: login, workspace } = session;
     // Its host can only be reached through its own workspace.
-    if (!login || liveHost(session) === null) return undefined;
+    if (!login || workspace === null || liveHost(session) === null)
+      return undefined;
     return async (reason: string) => {
       await dismiss(tab);
       view = {
         kind: "prompt",
+        workspace,
         host: login.host,
         // Only SSH sessions log in with an agent or a key.
         protocol: "ssh",
@@ -2479,14 +2579,15 @@
    * host of the open workspace.
    */
   function systemSsh(tab: TabId, session: OpenSession) {
+    const { workspace } = session;
     const id = liveHost(session);
     const tree = inventory.workspace?.tree;
     const host = id !== null && tree ? findHost(tree, id) : null;
-    if (!host) return undefined;
+    if (!host || workspace === null) return undefined;
     return async () => {
       await dismiss(tab);
       connect(
-        { kind: "systemSsh", id: host.id },
+        { kind: "systemSsh", workspace, id: host.id },
         host.name,
         `${host.name} (system ssh)`,
       );
@@ -2505,7 +2606,7 @@
       return;
     }
     try {
-      await sendSnippetTo(target, name);
+      await sendSnippetTo(workspaceHere(), target, name);
     } catch (error) {
       inventory.editError = `Cannot send ${name} to ${target.name}: ${error}`;
     }
@@ -2515,8 +2616,19 @@
   // details sheet on a session's host, or the password login after its
   // SSH agent did not work. Only for a host of the open workspace.
   void onMainWindowRequest(async (request) => {
-    const tree = inventory.workspace?.tree;
-    const host = tree ? findHost(tree, request.host) : null;
+    const { workspace } = request;
+    const shown = inventory.workspace;
+    // Asked before another workspace opened: its host of that id is
+    // another device (#518).
+    if (shown?.root !== workspace) {
+      inventory.editError = belongsElsewhere(
+        request.record?.name ?? request.host,
+        workspace,
+        shown?.root ?? null,
+      );
+      return;
+    }
+    const host = findHost(shown.tree, request.host);
     if (!host) {
       inventory.editError = `${request.record?.name ?? "The session"}: its host is not in the open workspace.`;
       return;
@@ -2529,7 +2641,7 @@
     // here; that window closes its own tab.
     if (request.kind === "systemSsh") {
       connect(
-        { kind: "systemSsh", id: host.id },
+        { kind: "systemSsh", workspace, id: host.id },
         host.name,
         `${host.name} (system ssh)`,
       );
@@ -2543,13 +2655,14 @@
     }
     let username: string | null = null;
     try {
-      const login = await hostLogin(host.id, "ssh");
+      const login = await hostLogin(workspace, host.id, "ssh");
       if (login.kind === "profile") username = login.username;
     } catch {
       // The profiles cannot be read: log in by hand.
     }
     await showConnectView({
       kind: "prompt",
+      workspace,
       host,
       protocol: "ssh",
       missingProfile: null,
@@ -2565,13 +2678,15 @@
    * lines go through the terminal's paste path, one by one. `group`:
    * whether it goes to the multi-send group, decided when it is first sent
    * (#123): a snippet begun outside the group stays the tab's, and one
-   * begun in it is the group's.
+   * begun in it is the group's. `workspace`: the one whose snippet it is,
+   * by its root, likewise.
    */
   async function sendSnippet(
     name: string,
     answers: Record<string, string> = {},
     tab: TabId | null = snippetTab,
     group: boolean = tab !== null && inGroup(tab),
+    workspace: string = workspaceHere(),
   ) {
     const session = tab === null ? undefined : sessions[tab];
     if (tab === null || !session || states[tab] !== "connected") {
@@ -2579,20 +2694,31 @@
       return;
     }
     if (group) {
-      await sendSnippetToGroup(name, answers, tab);
+      await sendSnippetToGroup(workspace, name, answers, tab);
       return;
     }
     const mark = keyMark();
     let expansion;
     try {
       // A host of another workspace gives no values: all are asked for.
-      expansion = await expandSnippet(name, liveHost(session), answers);
+      expansion = await expandSnippet(
+        workspace,
+        name,
+        liveHost(session),
+        answers,
+      );
     } catch (error) {
       inventory.editError = `Cannot send ${name}: ${error}`;
       return;
     }
     if (expansion.kind === "missing") {
-      asking = { tab, name, names: expansion.names, group: false };
+      asking = {
+        tab,
+        name,
+        names: expansion.names,
+        group: false,
+        workspace,
+      };
       return;
     }
     if (expansion.kind === "steps") {
@@ -2622,6 +2748,7 @@
    * through the group's paste path.
    */
   async function sendSnippetToGroup(
+    workspace: string,
     name: string,
     answers: Record<string, string>,
     tab: TabId,
@@ -2632,13 +2759,24 @@
     try {
       // Refused (called off) if the tab is no longer a member.
       receiving = await groupPaste.receiving(tab);
-      expansion = await expandForMembers(name, receiving.members, answers);
+      expansion = await expandForMembers(
+        workspace,
+        name,
+        receiving.members,
+        answers,
+      );
     } catch (error) {
       inventory.editError = `Cannot send ${name}: ${error}`;
       return;
     }
     if (expansion.kind === "missing") {
-      asking = { tab, name, names: expansion.names, group: true };
+      asking = {
+        tab,
+        name,
+        names: expansion.names,
+        group: true,
+        workspace,
+      };
       return;
     }
     groupPaste.pasteEach(tab, receiving, expansion.texts);
@@ -2900,34 +3038,38 @@
         data-side-view={sideView}
         bind:offsetWidth={shownLeft}
       >
-        {#if sideView === "hosts"}
-          <div class="hosts-area" class:under-sheet={detailsShown}>
-            <HostsView
-              onopen={() => (switcher = true)}
-              onconnect={prompt}
-              ondetails={showDetails}
+        <!-- Shown afresh for another workspace (#518): its forms, menus and
+             lists are for the one they were opened in. -->
+        {#key inventory.workspace?.root}
+          {#if sideView === "hosts"}
+            <div class="hosts-area" class:under-sheet={detailsShown}>
+              <HostsView
+                onopen={() => (switcher = true)}
+                onconnect={prompt}
+                ondetails={showDetails}
+              />
+            </div>
+            {#if detailsShown}
+              <DetailsSheet
+                {host}
+                {folder}
+                onconnect={prompt}
+                onclose={closeDetails}
+              />
+            {/if}
+          {:else if sideView === "snippets"}
+            <SnippetsView
+              target={snippetTarget}
+              onsend={(snippet) => void sendSnippetFromView(snippet)}
             />
-          </div>
-          {#if detailsShown}
-            <DetailsSheet
-              {host}
-              {folder}
-              onconnect={prompt}
-              onclose={closeDetails}
-            />
+          {:else if sideView === "jobs"}
+            <JobsSideView />
+          {:else if sideView === "credentials"}
+            <CredentialsView />
+          {:else}
+            <BackupsView />
           {/if}
-        {:else if sideView === "snippets"}
-          <SnippetsView
-            target={snippetTarget}
-            onsend={(snippet) => void sendSnippetFromView(snippet)}
-          />
-        {:else if sideView === "jobs"}
-          <JobsSideView />
-        {:else if sideView === "credentials"}
-          <CredentialsView />
-        {:else}
-          <BackupsView />
-        {/if}
+        {/key}
       </aside>
     {/if}
 
@@ -2987,6 +3129,7 @@
                 title={session.title}
                 address={session.address}
                 jumpHost={session.jumpHost}
+                workspace={session.workspace}
                 onsize={(size) => (sizes[tab] = size)}
                 role={roleOf(session)}
                 safety={safetyOf(session)}
@@ -3034,16 +3177,22 @@
               />
             {/if}
             {#if asking?.tab === tab}
-              {@const { name: snippet, names, group } = asking}
+              {@const { name: snippet, names, group, workspace } = asking}
               <SnippetVariables
                 {snippet}
                 target={group ? groupName() : session.name}
                 {names}
                 onsend={(answers) => {
                   // Read before clearing `asking`, which these come from.
-                  const send = { snippet, tab, group };
+                  const send = { snippet, tab, group, workspace };
                   asking = null;
-                  void sendSnippet(send.snippet, answers, send.tab, send.group);
+                  void sendSnippet(
+                    send.snippet,
+                    answers,
+                    send.tab,
+                    send.group,
+                    send.workspace,
+                  );
                 }}
                 oncancel={() => {
                   asking = null;
@@ -3155,12 +3304,17 @@
                 }}
               />
             {:else if item.view === "platforms" && inventory.workspace}
-              <Lazy
-                load={views.loadPlatforms}
-                props={{ onclose: () => closeViewTab(item.tab, true) }}
-              />
+              <!-- Its form is for this workspace's definitions (#518). -->
+              {#key inventory.workspace.root}
+                <Lazy
+                  load={views.loadPlatforms}
+                  props={{ onclose: () => closeViewTab(item.tab, true) }}
+                />
+              {/key}
             {:else if item.view === "highlights"}
-              <HighlightRules onclose={() => closeViewTab(item.tab, true)} />
+              {#key inventory.workspace?.root}
+                <HighlightRules onclose={() => closeViewTab(item.tab, true)} />
+              {/key}
             {:else if item.view === "enrich" && item.subject && inventory.workspace}
               <Lazy
                 load={views.loadEnrichReview}
@@ -3280,15 +3434,16 @@
             style:height="{connectRect.height}px"
           >
             {#if view.kind === "moved"}
-              {@const host = view.host}
-              {@const protocol = view.protocol}
-              {@const changes = view.changes}
+              {@const { workspace, host, protocol, changes } = view}
               {#key host.id}
                 <AddressCheck
                   {changes}
                   ongo={() =>
-                    void acceptLoginAddress({ host: host.id, changes }).then(
-                      () => prompt(host, protocol),
+                    void acceptLoginAddress(workspace, {
+                      host: host.id,
+                      changes,
+                    }).then(
+                      () => prompt(host, protocol, false, workspace),
                       (error) => {
                         inventory.editError = `The new address of ${host.name} could not be kept: ${error}`;
                         view = { kind: "quick" };
@@ -3298,21 +3453,21 @@
                 />
               {/key}
             {:else if view.kind === "prompt"}
-              {@const host = view.host}
-              {@const protocol = view.protocol}
+              {@const { workspace, host, protocol } = view}
               {#key host.id}
                 <CredentialsPrompt
+                  {workspace}
                   {host}
                   missingProfile={view.missingProfile}
                   fallback={view.fallback}
                   oncancel={() => (view = { kind: "quick" })}
                   onconnect={(credentials) =>
                     connect(
-                      { kind: "host", id: host.id, credentials },
+                      { kind: "host", workspace, id: host.id, credentials },
                       host.name,
                       `${credentials.username}@${host.name}`,
                     )}
-                  onprofile={() => prompt(host, protocol)}
+                  onprofile={() => prompt(host, protocol, false, workspace)}
                 />
               {/key}
             {:else if !inventory.workspace}
@@ -3328,6 +3483,7 @@
               <QuickConnect
                 {name}
                 jumpHosts={quickJumpHosts}
+                workspace={inventory.workspace.root}
                 onpalette={() => (inventory.palette = true)}
                 onconnect={quickConnect}
                 onserial={quickSerial}
@@ -3408,9 +3564,9 @@
   <SaveLayout
     taken={savedLayouts}
     error={saveLayoutError}
-    onsave={(name) => void saveLayoutAs(name)}
+    onsave={(name) => void saveLayoutAs(savingLayout ?? "", name)}
     oncancel={() => {
-      savingLayout = false;
+      savingLayout = null;
       requestKeys();
     }}
   />
@@ -3447,6 +3603,7 @@
       >
     </JobNotice>
   {/if}
+  <LeftBehindNotice />
   {#if jobNotice}
     {@const notice = jobNotice}
     <JobNotice role="status" data-job-still-running={notice.run}>

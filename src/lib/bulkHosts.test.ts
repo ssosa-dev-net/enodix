@@ -196,6 +196,7 @@ describe("connecting to a selection", () => {
     choose("connect-all");
     await settle();
     expect(shell.called("hosts_connect_plan")[0].args).toEqual({
+      workspace: "C:/ws",
       selection: {
         kind: "hosts",
         ids: ["Madrid/r1.yaml", "Madrid/r2.yaml"],
@@ -212,6 +213,7 @@ describe("connecting to a selection", () => {
     choose("connect-all");
     await settle();
     expect(shell.called("hosts_connect_plan")[0].args).toEqual({
+      workspace: "C:/ws",
       selection: { kind: "folder", path: "Madrid" },
     });
     expect(opened).toEqual(PLAN.hosts);
@@ -345,6 +347,7 @@ describe("editing a setting of several hosts", () => {
     const result = await first.onconfirm({ setting: "port", value: " 2222 " });
     expect(result).toBeNull();
     expect(shell.called("hosts_setting_plan")[0].args).toEqual({
+      workspace: "C:/ws",
       ids,
       edit: { setting: "port", value: "2222" },
     });
@@ -357,6 +360,7 @@ describe("editing a setting of several hosts", () => {
     expect(review.message).toContain("1 host already has it");
     expect(await review.onconfirm({})).toBeNull();
     expect(shell.called("hosts_setting_write")[0].args).toEqual({
+      workspace: "C:/ws",
       ids,
       setting: { setting: "port", value: "2222" },
     });
@@ -373,6 +377,7 @@ describe("editing a setting of several hosts", () => {
     choose("edit-setting");
     await dialog()!.onconfirm({ setting: "port", value: "  " });
     expect(shell.called("hosts_setting_plan")[0].args).toEqual({
+      workspace: "C:/ws",
       ids,
       edit: { setting: "port", value: null },
     });
@@ -452,6 +457,7 @@ describe("moving several hosts", () => {
     expect(request.title).toBe("Move 2 hosts");
     expect(await request.onconfirm({ folder: "Paris" })).toBeNull();
     expect(shell.called("hosts_move")[0].args).toEqual({
+      workspace: "C:/ws",
       ids: ["Madrid/r1.yaml", "Paris/p1.yaml"],
       folder: "Paris",
     });
@@ -504,7 +510,10 @@ describe("deleting several hosts", () => {
     rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
     choose("delete");
     expect(await dialog()!.onconfirm({})).toBeNull();
-    expect(shell.called("hosts_delete")[0].args).toEqual({ ids });
+    expect(shell.called("hosts_delete")[0].args).toEqual({
+      workspace: "C:/ws",
+      ids,
+    });
     expect(inventory.several).toEqual([]);
     expect(inventory.editError).toBeNull();
   });

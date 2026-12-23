@@ -6,7 +6,9 @@
     deleteHighlightRule,
     inventory,
     saveHighlightRule,
+    workspaceHere,
   } from "./inventory.svelte";
+  import { closesWithWorkspace } from "./leftBehind.svelte";
   import {
     changePreferences,
     highlightColor,
@@ -25,6 +27,8 @@
   }
 
   let { onclose }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const rules = $derived(currentRules());
   const editable = $derived(inventory.workspace !== null);
@@ -35,6 +39,15 @@
     builtIn: boolean;
     rule: HighlightRule;
   } | null>(null);
+  closesWithWorkspace(() =>
+    editing === null
+      ? null
+      : `the form for ${
+          editing.previous === null
+            ? "a new highlight rule"
+            : `the highlight rule ${editing.previous}`
+        }`,
+  );
   let error = $state<string | null>(null);
   /** The custom colour field shows when the colour is not a palette name. */
   const custom = $derived(
@@ -67,14 +80,18 @@
 
   function toggle(listed: ListedRule, enabled: boolean) {
     void run(() =>
-      saveHighlightRule(listed.rule.name, { ...listed.rule, enabled }),
+      saveHighlightRule(workspace, listed.rule.name, {
+        ...listed.rule,
+        enabled,
+      }),
     );
   }
 
   async function save() {
     if (!editing) return;
     const { previous, rule } = editing;
-    if (await run(() => saveHighlightRule(previous, rule))) editing = null;
+    if (await run(() => saveHighlightRule(workspace, previous, rule)))
+      editing = null;
   }
 
   function edit(listed: ListedRule) {
@@ -238,16 +255,18 @@
                 <button
                   data-rule="delete"
                   onclick={() =>
-                    void run(() => deleteHighlightRule(listed.rule.name))}
-                  >Delete</button
+                    void run(() =>
+                      deleteHighlightRule(workspace, listed.rule.name),
+                    )}>Delete</button
                 >
               {:else if listed.source === "changed"}
                 <button
                   data-rule="reset"
                   title="Back to the built-in rule"
                   onclick={() =>
-                    void run(() => deleteHighlightRule(listed.rule.name))}
-                  >Reset</button
+                    void run(() =>
+                      deleteHighlightRule(workspace, listed.rule.name),
+                    )}>Reset</button
                 >
               {/if}
             {/if}

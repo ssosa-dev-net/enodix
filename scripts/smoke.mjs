@@ -4624,6 +4624,12 @@ async function invokeShell(evaluate, command, args = {}) {
   return result.value;
 }
 
+/** The open workspace's folder as the shell has it: what a command that
+ * names something of a workspace says it was made for (#518). */
+async function openRoot(evaluate) {
+  return (await invokeShell(evaluate, "workspace_current")).root;
+}
+
 /** Ends `app` and starts it again (with `env` added to its environment);
  * resolves to the new one and its page. */
 async function restartApp(app, devtools, env = {}) {
@@ -9146,12 +9152,13 @@ async function exportHosts({ evaluate, step }) {
     evaluate(`!document.querySelector("[data-add-entries]")`),
   );
 
+  const root = await openRoot(evaluate);
   // The command's promise is awaited: plain `evaluate` returns it unsettled.
   const invoke = async (path, conditions) => {
     const { result, exceptionDetails } = await evaluate.devtools.send(
       "Runtime.evaluate",
       {
-        expression: `window.__TAURI_INTERNALS__.invoke("hosts_export", { filter: { name: "", conditions: ${json(conditions)} }, path: ${json(path)} })`,
+        expression: `window.__TAURI_INTERNALS__.invoke("hosts_export", { workspace: ${json(root)}, filter: { name: "", conditions: ${json(conditions)} }, path: ${json(path)} })`,
         awaitPromise: true,
         returnByValue: true,
       },
@@ -9972,8 +9979,9 @@ async function detachedRunWindow({ evaluate, exists, clickOn, run, step }) {
  */
 async function closingTheMainWindow({ app, evaluate, step }) {
   const label = "run-2000-01-01_00-00-00";
+  const root = JSON.stringify(await openRoot(evaluate));
   await evaluate(
-    `window.__TAURI_INTERNALS__.invoke("window_detach_run", { run: "2000-01-01_00-00-00" })`,
+    `window.__TAURI_INTERNALS__.invoke("window_detach_run", { workspace: ${root}, run: "2000-01-01_00-00-00" })`,
   );
   const window = await connectWindow(label);
   await until("the gone run's window says so", () =>
@@ -9985,7 +9993,7 @@ async function closingTheMainWindow({ app, evaluate, step }) {
   // A config history window too (#78), for a host the workspace may lack.
   const host = "Jobs/jobs-r1.yaml";
   await evaluate(
-    `window.__TAURI_INTERNALS__.invoke("window_detach_configs", { host: ${JSON.stringify(host)} })`,
+    `window.__TAURI_INTERNALS__.invoke("window_detach_configs", { workspace: ${root}, host: ${JSON.stringify(host)} })`,
   );
   const configWindow = await connectWindow(
     `config-${Buffer.from(host, "utf8").toString("hex")}`,
@@ -10747,6 +10755,7 @@ async function quittingWithLiveSessions({ app, evaluate, devtools, step }) {
   // Planned once the app has read the snippet (a refusal is tried again).
   const planned = await until("the job to close on planned", async () => {
     const plan = await invokeIn(evaluate, "job_plan", {
+      workspace: await openRoot(evaluate),
       target: { kind: "hosts", ids: ["Jobs/jobs-r1.yaml"] },
       step: { kind: "snippet", name: "Close check", answers: {} },
     });
@@ -11645,7 +11654,7 @@ async function jobs({
       exists(`${JOBS_SIDE} [data-run-cancel="${hangRun}"]`),
     ).catch(() => fail("the Jobs view offers no cancel for the running job"));
     await evaluate(
-      `window.__TAURI_INTERNALS__.invoke("window_detach_run", { run: ${json(hangRun)} })`,
+      `window.__TAURI_INTERNALS__.invoke("window_detach_run", { workspace: ${json(await openRoot(evaluate))}, run: ${json(hangRun)} })`,
     );
     const other = await connectWindow(`run-${hangRun}`);
     const inWindow = (selector) =>
@@ -12469,7 +12478,7 @@ async function jobs({
     );
     if (await exists(history)) fail("closing the window opened a tab");
     await evaluate(
-      `window.__TAURI_INTERNALS__.invoke("window_detach_configs", { host: ${json(backupHost)} })`,
+      `window.__TAURI_INTERNALS__.invoke("window_detach_configs", { workspace: ${json(await openRoot(evaluate))}, host: ${json(backupHost)} })`,
     );
     configWindow = await connectWindow(configLabel);
     await until("the history's window again", () =>
@@ -16941,7 +16950,13 @@ async function workspaces({
   if (!(await exists(slot))) fail("the kept session's tab is gone");
   step("the switcher switched back on Enter, without asking");
 
-  // Leaving again, closing the session this time.
+  // Leaving again, closing the session this time. The login form open for
+  // one of its hosts closes too (#518): the other workspace can have a host
+  // of that name, for another device. A notice says so.
+  await doubleClick(hostButton);
+  await until("the login form", async () =>
+    (await text("main h2")).includes("ws-r1"),
+  );
   await openSwitcher();
   await clickOn(`[data-workspace=${json(second)}]`);
   await until("the keep-or-close question", () =>
@@ -16957,8 +16972,24 @@ async function workspaces({
     "the session window closed with its session",
     async () => !(await windowOpen(away.label)),
   );
+  const closed = await until("what closed with the workspace", () =>
+    text("[data-left-behind]"),
+  );
+  if (
+    !closed.includes("smoke-workspace") ||
+    !closed.includes("the login form of ws-r1")
+  )
+    fail(`the notice of what closed says: ${closed}`);
+  if ((await text("main h2"))?.includes("ws-r1"))
+    fail("the login form of the workspace left stayed open");
+  await screenshot("workspace-left-behind");
+  await clickOn("[data-left-behind-dismiss]");
+  await until(
+    "the notice gone",
+    async () => !(await exists("[data-left-behind]")),
+  );
   step(
-    "switching with live sessions closed them when asked to, the session window's too",
+    "switching with live sessions closed them when asked to, the session window's too, and the login form of one of its hosts, as a notice said",
   );
 
   // A folder of other things typed in the switcher is asked about first
@@ -19313,8 +19344,9 @@ async function credentialProfiles({
   // server listens on 127.0.0.1 only, so the new address (127.0.0.2) is
   // one nothing answers at: the try fails, and the move back is confirmed
   // the same way and connects.
-  const hostLogin = () =>
+  const hostLogin = async () =>
     invokeShell(evaluate, "host_login", {
+      workspace: await openRoot(evaluate),
       id: "Lab/smoke-r1.yaml",
       protocol: null,
     });

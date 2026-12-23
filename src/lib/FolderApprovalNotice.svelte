@@ -24,20 +24,23 @@
     onapproved: () => void;
   } = $props();
 
-  let access = $state<FolderAccess | null>(null);
+  /** What the core said of the folder `root`, the open one then. */
+  let answer = $state<{ root: string; access: FolderAccess } | null>(null);
+  const access = $derived(answer?.root === root ? answer.access : null);
   /** The folder and identifier the user said "not now" to. */
   let dismissed = $state<string | null>(null);
   let message = $state("");
 
   $effect(() => {
     void revision;
-    if (root === null) {
-      access = null;
+    const asking = root;
+    if (asking === null) {
+      answer = null;
       return;
     }
     folderAccess().then(
-      (found) => (access = found),
-      () => (access = null),
+      (found) => (answer = { root: asking, access: found }),
+      () => (answer = null),
     );
   });
 
@@ -48,9 +51,11 @@
   );
 
   async function approve() {
+    const asking = root;
+    if (asking === null) return;
     try {
-      await approveFolder();
-      access = { kind: "approved" };
+      await approveFolder(asking);
+      answer = { root: asking, access: { kind: "approved" } };
       message = "";
       onapproved();
     } catch (error) {

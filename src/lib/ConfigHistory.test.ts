@@ -6,16 +6,20 @@ import { afterEach, beforeEach, expect, test } from "vitest";
 import ConfigHistory from "./ConfigHistory.svelte";
 import ConfigSearchPanel from "./ConfigSearchPanel.svelte";
 import type { ConfigSearchResults } from "./jobs";
+import { inventory } from "./inventory.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { workspaceView } from "../test/workspace";
 
 let component: ReturnType<typeof mount> | null = null;
 let shell: FakeShell;
 
 beforeEach(() => {
   shell = fakeShell();
+  inventory.workspace = workspaceView("/ws");
 });
 
 afterEach(() => {
+  inventory.workspace = null;
   if (component) unmount(component);
   component = null;
   document.body.innerHTML = "";
@@ -62,6 +66,7 @@ test("a search asks for literal, case-insensitive text by default and shows each
   await settle();
 
   expect(shell.called("config_search")[0].args).toEqual({
+    workspace: "/ws",
     search: { query: "edge", regex: false, caseSensitive: false, context: 2 },
   });
   const hit = document.querySelector("[data-config-match]")!;
@@ -94,6 +99,7 @@ test("the regex and match-case options are sent, and a cap is said", async () =>
   await settle();
 
   expect(shell.called("config_search")[0].args).toEqual({
+    workspace: "/ws",
     search: { query: "^ deny", regex: true, caseSensitive: true, context: 2 },
   });
   const summary = document.querySelector("[data-config-search-summary]")!;
@@ -166,6 +172,7 @@ test("a host's latest version is compared with another host's", async () => {
   await settle();
 
   expect(shell.called("config_compare_hosts")[0].args).toEqual({
+    workspace: "/ws",
     first: "r1.yaml",
     second: "r2.yaml",
   });
@@ -253,6 +260,7 @@ test("copying a version asks the core for its text to leave the app", async () =
     .click();
   await settle();
   expect(shell.called("config_text_for_export")[0].args).toEqual({
+    workspace: "/ws",
     host: "r1.yaml",
     version: "2026-05-01_10-00-00Z",
   });

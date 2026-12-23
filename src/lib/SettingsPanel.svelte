@@ -19,6 +19,7 @@
     isOwn,
     platformDefinition,
     type Item,
+    workspaceHere,
   } from "./inventory.svelte";
   import { tick } from "svelte";
   import { profileNames, profiles } from "./profiles.svelte";
@@ -71,6 +72,8 @@
 
   let { item, settings, saved, effective, hostIds, onchange, part }: Props =
     $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const uid = $props.id();
   /** Which groups of inherited settings are shown, by group. */
@@ -967,7 +970,7 @@
   );
   async function refreshAsks(host: string) {
     try {
-      asks = (await retentionAsks(host)) ?? [];
+      asks = (await retentionAsks(workspace, host)) ?? [];
       askError = null;
     } catch (error) {
       asks = [];
@@ -987,9 +990,14 @@
     if (item.kind !== "host") return;
     try {
       if (ask.held) {
-        await deleteHeldRetention(item.id, ask.value, ask.wouldDelete);
+        await deleteHeldRetention(
+          workspace,
+          item.id,
+          ask.value,
+          ask.wouldDelete,
+        );
       } else {
-        await approveRetention(item.id, ask.kind, ask.value);
+        await approveRetention(workspace, item.id, ask.kind, ask.value);
         approvalsChanged();
       }
     } catch (error) {

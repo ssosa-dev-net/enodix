@@ -30,11 +30,17 @@ async function openTab() {
     props: {
       source: {
         kind: "target",
-        target: { kind: "host", id: "edge-1", credentials: null },
+        target: {
+          kind: "host",
+          workspace: "/ws",
+          id: "edge-1",
+          credentials: null,
+        },
         name: "edge-1",
         title: "admin@edge-1",
       },
       tab: 1,
+      workspace: "/ws",
       groupSize: null,
       ongrouppaste: () => {},
       title: "admin@edge-1",

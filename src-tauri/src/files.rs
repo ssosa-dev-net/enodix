@@ -18,12 +18,12 @@ use enodix_core::files::{
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{HostKeyDecision, HostWay, QuestionId, TypedLogin};
-use enodix_core::workspace::HostId;
+use enodix_core::workspace::{HostId, MadeFor};
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::State;
 
-use super::{calling_window, with_open_profiles, Prompted, ReconnectFailure, Shell, WebviewWindow};
+use super::{calling_window, with_profiles_of, Prompted, ReconnectFailure, Shell, WebviewWindow};
 
 /// The open browsers, and the trusted host keys they check against (the
 /// sessions' own).
@@ -48,6 +48,7 @@ pub(super) async fn files_open(
     window: WebviewWindow,
     shell: State<'_, Shell>,
     files: State<'_, FileTabs>,
+    workspace: MadeFor,
     host: HostId,
     credentials: Option<Prompted>,
     folder: Option<String>,
@@ -60,7 +61,7 @@ pub(super) async fn files_open(
         credentials.map(|Prompted { username, password }| TypedLogin { username, password });
     // A lock while the login is read keeps nothing of it (#96).
     let as_of = files.browsers.locks();
-    let session = with_open_profiles(&shell, |profiles| {
+    let session = with_profiles_of(&shell, &workspace, |profiles| {
         profiles.files_refusal(&host)?;
         let again = before.filter(|_| typed.is_none()).and_then(|before| {
             let confirmed = confirmed.as_deref().unwrap_or_default();
@@ -73,21 +74,14 @@ pub(super) async fn files_open(
     })??;
     // Held until the browser is there, so that a rename finds it (#463).
     let guard = shell.workspace();
-    let workspace = guard.as_ref();
-    if workspace.is_none_or(|workspace| workspace.host(&host).is_none()) {
+    let workspace = workspace.among(guard.as_ref()).map_err(String::from)?;
+    if workspace.host(&host).is_none() {
         return Err(String::from("the host was renamed or removed: connect again").into());
     }
-    let (start, platform, check) = {
-        let start = folder.or_else(|| {
-            workspace.and_then(|workspace| workspace.host_file_folder(&host).map(str::to_owned))
-        });
-        let platform = workspace.and_then(|workspace| workspace.host_platform(&host).cloned());
-        // How an upload is checked on the device afterwards (#166).
-        let check = workspace
-            .map(|workspace| workspace.upload_check(&host, &shell.approvals))
-            .unwrap_or_default();
-        (start, platform, check)
-    };
+    let start = folder.or_else(|| workspace.host_file_folder(&host).map(str::to_owned));
+    let platform = workspace.host_platform(&host).cloned();
+    // How an upload is checked on the device afterwards (#166).
+    let check = workspace.upload_check(&host, &shell.approvals);
     let settings = BrowseSettings {
         start,
         platform: platform.as_ref(),

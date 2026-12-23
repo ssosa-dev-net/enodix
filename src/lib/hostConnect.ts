@@ -14,37 +14,38 @@ export interface HostConnection {
 }
 
 /**
- * How `host` connects, given its `login`: over telnet, raw TCP or serial at once
+ * How `host`, of the workspace at `workspace`, connects, given its `login`: over telnet, raw TCP or serial at once
  * (the device asks for the login in the terminal), over SSH at once with
  * its credential profile. Null when its credentials must be asked first
  * (or its profile set up), which only the main window does.
  */
 export function hostConnection(
+  workspace: string,
   host: Host,
   login: HostLogin,
 ): HostConnection | null {
   switch (login.kind) {
     case "telnet":
       return {
-        target: { kind: "telnet", id: host.id },
+        target: { kind: "telnet", workspace, id: host.id },
         title: `${host.name} (telnet)`,
         username: null,
       };
     case "raw":
       return {
-        target: { kind: "raw", id: host.id },
+        target: { kind: "raw", workspace, id: host.id },
         title: `${host.name} (raw)`,
         username: null,
       };
     case "serial":
       return {
-        target: { kind: "serial", id: host.id },
+        target: { kind: "serial", workspace, id: host.id },
         title: `${host.name} (serial)`,
         username: null,
       };
     case "profile":
       return {
-        target: { kind: "host", id: host.id, credentials: null },
+        target: { kind: "host", workspace, id: host.id, credentials: null },
         title: `${login.username}@${host.name}`,
         username: login.username,
       };

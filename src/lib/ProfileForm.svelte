@@ -13,6 +13,9 @@
   import TurnOnVaultForm from "./TurnOnVaultForm.svelte";
 
   interface Props {
+    /** The workspace the profile is of, by its root: the one open when the
+     * form was opened. */
+    workspace: string;
     /** The profile being changed; null creates one. */
     profile: ProfileSummary | null;
     /** A name to create the profile under, which cannot be changed. */
@@ -23,7 +26,8 @@
     oncancel: () => void;
   }
 
-  let { profile, fixedName, confirm, onsaved, oncancel }: Props = $props();
+  let { workspace, profile, fixedName, confirm, onsaved, oncancel }: Props =
+    $props();
 
   // The form's own copy, filled from the profile once.
   const initial = untrack(() => profile);
@@ -212,7 +216,12 @@
 
   async function save() {
     busy = true;
-    error = await saveProfile(initial?.name ?? null, draft(), managed());
+    error = await saveProfile(
+      workspace,
+      initial?.name ?? null,
+      draft(),
+      managed(),
+    );
     busy = false;
     if (error === null) onsaved(name.trim());
   }

@@ -1,0 +1,43 @@
+// Which workspace something was made for (#518). Two workspaces can hold
+// the same `core-sw1.yaml`, for another device, so what names a host, a
+// profile or a secret says the root of the workspace it was made for
+// (`workspaceHere`), and the core refuses it while another one is open.
+// Here are the words for what the interface refuses itself, before it asks
+// the core.
+
+/** The folder's own name, as a workspace is called on screen. */
+function workspaceName(root: string): string {
+  const name = root
+    .replace(/[\\/]+$/, "")
+    .split(/[\\/]/)
+    .pop();
+  return name || root;
+}
+
+/** Two workspaces, given by their roots, as they are called on screen: by
+ * their folders' names, or by their paths when those are the same. */
+export function tellApart(one: string, other: string): [string, string] {
+  const names: [string, string] = [workspaceName(one), workspaceName(other)];
+  return names[0] === names[1] ? [one, other] : names;
+}
+
+/**
+ * Why `what`, made for the workspace at `workspace`, does nothing while the
+ * one at `open` is open (null: none is), and which one to open. `where` says
+ * in which window, when it is not the one the words are shown in.
+ */
+export function belongsElsewhere(
+  what: string,
+  workspace: string,
+  open: string | null,
+  where = "",
+): string {
+  const [wanted, now] =
+    open === null
+      ? [workspaceName(workspace), "no workspace"]
+      : tellApart(workspace, open);
+  return (
+    `${what} belongs to the workspace ${wanted}, but ${now} is open now. ` +
+    `Open ${wanted}${where} first.`
+  );
+}

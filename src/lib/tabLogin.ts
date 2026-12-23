@@ -63,7 +63,7 @@ export const typedLogin = ([username, password]: string[]): TypedLogin => ({
  * typed login. The yes to the typed one is for this connection only (it is
  * given to it as `confirmed`); a jump host's stored one is kept, as from a
  * terminal. */
-export async function acceptForTab(asked: AddressChanges) {
+export async function acceptForTab(workspace: string, asked: AddressChanges) {
   if (asked.changes.some((change) => change.profile))
-    await acceptLoginAddress(asked);
+    await acceptLoginAddress(workspace, asked);
 }

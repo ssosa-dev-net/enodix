@@ -5,6 +5,8 @@
   import type { Host } from "./workspace";
 
   interface Props {
+    /** The workspace the host is in, by its root. */
+    workspace: string;
     host: Host;
     /**
      * The credential profile the host uses that is not set up on this
@@ -23,6 +25,7 @@
   }
 
   let {
+    workspace,
     host,
     missingProfile,
     fallback,
@@ -32,7 +35,10 @@
   }: Props = $props();
 
   // The port the session will use: the resolved one, else SSH's default.
-  const effective = effectiveSettings(() => ({ kind: "host", id: host.id }));
+  const effective = effectiveSettings(
+    () => ({ kind: "host", id: host.id }),
+    untrack(() => workspace),
+  );
 
   let username = $state(untrack(() => fallback?.username) ?? "");
   let password = $state("");
@@ -65,6 +71,7 @@
         for the next time.
       </p>
       <ProfileForm
+        {workspace}
         profile={null}
         fixedName={missingProfile}
         confirm="Save and connect"

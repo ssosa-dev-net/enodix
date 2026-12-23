@@ -24,7 +24,7 @@
   } from "./jobs";
   import { liveJob, liveJobs } from "./jobs.svelte";
   import { runTitles } from "./jobTabs.svelte";
-  import { inventory, openJob } from "./inventory.svelte";
+  import { inventory, openJob, workspaceHere } from "./inventory.svelte";
   import SaveJobForm from "./SaveJobForm.svelte";
   import { sizeText } from "./files";
   import { pickWorkspaceFolder } from "./workspace";
@@ -46,6 +46,8 @@
   }
 
   let { run: selected, onclose, detached = false }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   let list = $state<RunList | null>(null);
   /** Runs the shell says are still running (by id). */
@@ -136,7 +138,7 @@
       return;
     }
     void liveJobs.revision;
-    runOutput({ run: id, host: shown }).then(
+    runOutput(workspace, { run: id, host: shown }).then(
       (text) => {
         if (selected === id && host === shown) output = text;
       },
@@ -236,7 +238,7 @@
     const id = selected;
     if (!id) return;
     return attempt(async () => {
-      hits = query.trim() ? await searchRun(id, query) : null;
+      hits = query.trim() ? await searchRun(workspace, id, query) : null;
     });
   }
 
@@ -274,6 +276,7 @@
     const id = run.id;
     return attempt(async () => {
       diff = await compareOutputs(
+        workspace,
         { run: id, host: compareOld },
         { run: otherRun, host: otherHost },
       );
@@ -289,7 +292,7 @@
     const id = selected;
     if (!id || !exportFolder.trim()) return;
     return attempt(async () => {
-      const copy = await exportRun(id, exportFolder.trim());
+      const copy = await exportRun(workspace, id, exportFolder.trim());
       notice = `Saved to ${copy}`;
     });
   }
@@ -298,7 +301,7 @@
     const id = selected;
     if (!id) return;
     return attempt(async () => {
-      await deleteRun(id);
+      await deleteRun(workspace, id);
       confirmingDelete = false;
       // The Jobs side view lists it no more.
       liveJobs.revision += 1;
@@ -311,7 +314,7 @@
     const entry = run;
     if (!id || !entry) return;
     return attempt(async () => {
-      const { target, plan } = await planAgain(id);
+      const { target, plan } = await planAgain(workspace, id);
       openJob(target, targetLabel(entry), plan);
     });
   }
@@ -320,7 +323,7 @@
     const id = selected;
     if (!id) return;
     return attempt(async () => {
-      await detachRun(id);
+      await detachRun(workspace, id);
       onclose();
     });
   }

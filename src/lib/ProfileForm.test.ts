@@ -67,6 +67,7 @@ async function open(profile: ProfileSummary) {
   shown = mount(ProfileForm, {
     target,
     props: {
+      workspace: "/ws",
       profile,
       confirm: "Save",
       onsaved: () => {},
@@ -190,6 +191,7 @@ test("a password can be kept in a secret manager, by reference", async () => {
   await type("profile-enable-secret-field", "enable");
   await save();
   expect(saved()).toEqual({
+    workspace: "/ws",
     previous: "lab",
     draft: {
       name: "lab",

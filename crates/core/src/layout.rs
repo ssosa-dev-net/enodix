@@ -34,7 +34,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::workspace::{HostId, HostMove};
+use crate::workspace::{HostId, HostMove, MadeFor};
 
 pub use answers::{Answered, PageAnswers, PAGE_ANSWER_WAIT, PAGE_ASK_EVERY};
 pub use closing::{close_workspace_sessions, live_in_session_windows, WorkspaceClosed};
@@ -227,6 +227,10 @@ pub struct Layout {
     /// what a saved layout keeps of it.
     #[serde(skip)]
     descriptions: BTreeMap<TabId, SavedTab>,
+    /// Which workspace the host or snippet a tab names is in, as the
+    /// interface told (#518): [`saved`] keeps no tab for another one.
+    #[serde(skip)]
+    made_for: BTreeMap<TabId, MadeFor>,
     /// Tabs a restore made that no session may open in yet: the core
     /// releases them ([`Windows::release_restored`]), never the window.
     #[serde(skip)]
@@ -260,6 +264,7 @@ impl Layout {
             kinds: BTreeMap::new(),
             labels: BTreeMap::new(),
             descriptions: BTreeMap::new(),
+            made_for: BTreeMap::new(),
             pending: BTreeSet::new(),
             revision: 0,
             next_id: 2,
@@ -645,6 +650,7 @@ impl Layout {
     fn forget(&mut self, tab: TabId) {
         self.kinds.remove(&tab);
         self.descriptions.remove(&tab);
+        self.made_for.remove(&tab);
         self.labels.remove(&tab);
         self.pending.remove(&tab);
     }

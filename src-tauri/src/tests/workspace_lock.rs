@@ -715,7 +715,7 @@ fn quote_of(tokens: &impl quote::ToTokens) -> String {
 }
 
 /// The shell's source files, outside its tests.
-fn shell_sources() -> Vec<(String, String)> {
+pub fn shell_sources() -> Vec<(String, String)> {
     fn walk(folder: &Path, root: &Path, files: &mut Vec<(String, String)>) {
         let mut entries: Vec<PathBuf> = fs::read_dir(folder)
             .unwrap()
@@ -773,6 +773,7 @@ fn the_shell_never_locks_the_workspace_while_it_holds_it() {
     for locker in [
         "local_start",
         "read",
+        "read_of",
         "edit",
         "with_profiles",
         "host_made",
@@ -783,7 +784,12 @@ fn the_shell_never_locks_the_workspace_while_it_holds_it() {
             "{locker} locks the workspace"
         );
     }
-    for (helper, closure) in [("read", 1), ("edit", 1), ("with_open_profiles", 1)] {
+    for (helper, closure) in [
+        ("read", 1),
+        ("read_of", 2),
+        ("edit", 2),
+        ("with_profiles_of", 2),
+    ] {
         assert!(
             checked
                 .under_lock

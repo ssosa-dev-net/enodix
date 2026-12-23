@@ -22,6 +22,7 @@ function open(jumpHosts: { id: string; name: string }[] = []) {
     props: {
       name: "enodix",
       jumpHosts,
+      workspace: jumpHosts.length > 0 ? "/a" : null,
       onconnect,
       onserial: () => {},
       onlocal: () => {},
@@ -72,6 +73,7 @@ test("SSH with a password sends it as typed, with no jump host and the defaults"
     username: "admin",
     login: { kind: "password", password: "secret" },
     jumpHost: null,
+    workspace: null,
     legacyCrypto: false,
     terminalType: "xterm-256color",
   });
@@ -137,6 +139,7 @@ test("the jump host is offered only with a workspace's hosts, and sent by id", (
   submit("form");
   expect(onconnect.mock.calls[0][0]).toMatchObject({
     jumpHost: "Site/bastion.yaml",
+    workspace: "/a",
   });
 });
 
@@ -151,6 +154,7 @@ test("telnet takes a host and a port, 23 unless changed", () => {
     host: "console1",
     port: 23,
     jumpHost: null,
+    workspace: null,
     terminalType: "xterm-256color",
   });
 
@@ -162,6 +166,7 @@ test("telnet takes a host and a port, 23 unless changed", () => {
     host: "console1",
     port: 2001,
     jumpHost: "core.yaml",
+    workspace: "/a",
     terminalType: "xterm-256color",
   });
 });

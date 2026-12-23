@@ -14,10 +14,13 @@ import {
   onHostsMoved,
   renameHostOrSay,
   saveHostOrSay,
+  workspaceHere,
 } from "./inventory.svelte";
 import { findHost, type Host, type Settings } from "./workspace";
 
 interface Draft {
+  /** The workspace the host is in: the one shown at the first edit. */
+  workspace: string;
   /** The host as saved when the first edit was made. */
   base: Host;
   /** The host with the edits. */
@@ -111,6 +114,7 @@ function followMoves() {
       const name =
         copy.edited.name === copy.base.name && saved ? saved.name : null;
       drafts[to] = {
+        workspace: copy.workspace,
         base: { ...copy.base, id: to, ...(name ? { name } : {}) },
         edited: { ...copy.edited, id: to, ...(name ? { name } : {}) },
         error: copy.error,
@@ -171,6 +175,7 @@ export function edit(
 ) {
   followMoves();
   drafts[host.id] ??= {
+    workspace: workspaceHere(),
     base: $state.snapshot(host) as Host,
     edited: $state.snapshot(host) as Host,
     error: null,
@@ -190,9 +195,11 @@ export function revert(id: string) {
   delete drafts[id];
 }
 
-/** Drops every draft (another workspace opened). */
+/** Drops every draft, and where hosts went (another workspace opened: its
+ * host of the same id went nowhere). */
 export function revertAll() {
   for (const id of Object.keys(drafts)) delete drafts[id];
+  movedTo.clear();
 }
 
 /**
@@ -229,7 +236,7 @@ export async function save(id: string): Promise<boolean> {
   const nameChanged = fields.includes("name");
   const others = fields.filter((field) => field !== "name");
   if (others.length > 0) {
-    const error = await saveHostOrSay(id, (saved) => {
+    const error = await saveHostOrSay(draft.workspace, id, (saved) => {
       const changes = withFields(saved, written, others);
       return { ...changes, name: saved.name, id: saved.id };
     });
@@ -239,7 +246,7 @@ export async function save(id: string): Promise<boolean> {
     }
   }
   if (nameChanged) {
-    const error = await renameHostOrSay(id, written.name);
+    const error = await renameHostOrSay(draft.workspace, id, written.name);
     if (error) {
       // The other fields are saved: what is left is the name, and any
       // edits made meanwhile.

@@ -12,6 +12,7 @@ import { stateText, type JobStep, type ShownPlan } from "./jobs";
 import type { PlatformInUse, WorkspaceView } from "./workspace";
 import { inventory } from "./inventory.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { workspaceView } from "../test/workspace";
 
 const MINE: PlatformInUse = {
   definition: {
@@ -84,9 +85,11 @@ let component: ReturnType<typeof mount> | null = null;
 
 beforeEach(() => {
   shell = fakeShell();
+  inventory.workspace = workspaceView("/ws");
 });
 
 afterEach(() => {
+  inventory.workspace = null;
   if (component) unmount(component);
   component = null;
   document.body.innerHTML = "";
@@ -143,7 +146,7 @@ for (const [kind, step] of [
       .click();
     await settle();
     expect(shell.called("platform_approve").map((call) => call.args)).toEqual([
-      { name: "mine", digest: MINE.digest },
+      { workspace: "/ws", name: "mine", digest: MINE.digest },
     ]);
     // The list of approvals in Preferences reads it (#211).
     expect(approvalChanges.count).toBe(changes + 1);

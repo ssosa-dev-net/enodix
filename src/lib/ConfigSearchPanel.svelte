@@ -5,7 +5,7 @@
   // number and line with a few lines around it; invisible and bidi
   // characters are written out (`visible`). A host opens its history.
   import { searchConfigs, type ConfigSearchResults } from "./jobs";
-  import { inventory } from "./inventory.svelte";
+  import { inventory, workspaceHere } from "./inventory.svelte";
   import { findHost } from "./workspace";
   import { visible } from "./visible";
 
@@ -15,6 +15,8 @@
   }
 
   let { onopen }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   let query = $state("");
   let regex = $state(false);
@@ -37,7 +39,7 @@
     busy = true;
     error = null;
     try {
-      results = await searchConfigs({ query, regex, caseSensitive });
+      results = await searchConfigs(workspace, { query, regex, caseSensitive });
       searched = query;
     } catch (reason) {
       results = null;

@@ -3,7 +3,7 @@
   // to and how each file is named, both per computer. A workspace may
   // suggest a folder; logs go there only after this user's yes.
   import { approvalChanges, approvalsChanged } from "./approvals.svelte";
-  import { inventory } from "./inventory.svelte";
+  import { inventory, workspaceHere } from "./inventory.svelte";
   import LogCopies from "./LogCopies.svelte";
   import {
     approveLogFolder,
@@ -21,13 +21,19 @@
   const current = $derived(preferences.current);
 
   let settings = $state<LogSettings | null>(null);
+  /** The workspace whose suggestion `settings` holds (#518). */
+  let suggestedBy = "";
   let failed = $state<string | null>(null);
   let template = $state(preferences.current.logFileName);
   let preview = $state<LogNamePreview | null>(null);
 
   async function reload() {
+    const root = workspaceHere();
     try {
-      settings = await logSettings();
+      const found = await logSettings();
+      if (root !== workspaceHere()) return;
+      settings = found;
+      suggestedBy = root;
       failed = null;
     } catch (error) {
       failed = String(error);
@@ -85,7 +91,7 @@
 
   async function approve(path: string) {
     try {
-      await approveLogFolder(path);
+      await approveLogFolder(suggestedBy, path);
       failed = null;
       approvalsChanged();
     } catch (error) {

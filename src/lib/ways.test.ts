@@ -38,16 +38,29 @@ describe("the host's own way in", () => {
 
 describe("which tabs name the host's jump host in their header", () => {
   it("the system ssh tab does, as SSH, telnet and raw (#129)", () => {
-    expect(throughJumpHost({ kind: "systemSsh", id: "r1.yaml" })).toBe(true);
-    expect(throughJumpHost({ kind: "telnet", id: "r1.yaml" })).toBe(true);
-    expect(throughJumpHost({ kind: "raw", id: "r1.yaml" })).toBe(true);
     expect(
-      throughJumpHost({ kind: "host", id: "r1.yaml", credentials: null }),
+      throughJumpHost({ kind: "systemSsh", workspace: "/ws", id: "r1.yaml" }),
+    ).toBe(true);
+    expect(
+      throughJumpHost({ kind: "telnet", workspace: "/ws", id: "r1.yaml" }),
+    ).toBe(true);
+    expect(
+      throughJumpHost({ kind: "raw", workspace: "/ws", id: "r1.yaml" }),
+    ).toBe(true);
+    expect(
+      throughJumpHost({
+        kind: "host",
+        workspace: "/ws",
+        id: "r1.yaml",
+        credentials: null,
+      }),
     ).toBe(true);
   });
 
   it("serial and a local shell do not", () => {
-    expect(throughJumpHost({ kind: "serial", id: "r1.yaml" })).toBe(false);
+    expect(
+      throughJumpHost({ kind: "serial", workspace: "/ws", id: "r1.yaml" }),
+    ).toBe(false);
     expect(throughJumpHost({ kind: "local", shell: null })).toBe(false);
   });
 });
