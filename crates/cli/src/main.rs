@@ -129,8 +129,8 @@ netbox      reads the devices of a NetBox (or, with --nautobot, a Nautobot) at
             into. The address must be https (plain http only for this
             computer) and its certificate is always checked: --ca-file adds a
             PEM file of certificates to trust.
-run         runs a saved job of the workspace (a snippet, sending or fetching
-            a file; not a Python script) as {PRODUCT} would, with no window:
+run         runs a saved job of the workspace (a snippet, with lines or with
+            steps; not a Python script) as {PRODUCT} would, with no window:
             on its own target, or on those of its hosts the limit names.
 backup      backs up the configuration of the hosts in the limit (all of
             them without one), as {PRODUCT}'s config backup does.
