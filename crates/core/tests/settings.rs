@@ -929,7 +929,6 @@ fn a_bad_value_in_a_folder_file_is_left_out_alone() {
         "terminal_type: ghostty",
         "serial: COM3",
         "web_links: [https://x/]",
-        "forwards: [1080]",
         "tags: spain",
         "description: [a]",
     ] {
@@ -1000,6 +999,11 @@ fn each_bad_value_of_a_folder_file_is_named() {
         .map(|forward| forward.value.name.as_str())
         .collect();
     assert_eq!(forwards, ["gui"]);
+    assert!(
+        problems.iter().any(|p| p.contains("`forwards` must ")
+            && p.ends_with("; what is not one is left out, the rest of the file counts")),
+        "{problems:?}"
+    );
     assert_eq!((settings.proxy, settings.proxy_command), (None, None));
     // Nothing is wrong with the environment, which it does not set.
     assert_eq!(settings.environment, None);
@@ -1125,5 +1129,61 @@ fn saving_a_folders_settings_keeps_what_could_not_be_used_as_written() {
     assert_eq!(
         environment(&workspace),
         Some(from(Environment::Lab, folder("Site")))
+    );
+}
+
+#[test]
+fn a_telnet_tls_that_cannot_be_read_never_sends_the_login_in_clear() {
+    let (_temp, workspace) =
+        site("protocol: telnet\ntelnet_tls: yes\nanswer_login: true\ncredential_profile: ops\n");
+    let host = resolved(&workspace, "Site/r1.yaml");
+    assert_eq!(host.settings.telnet_tls, from(true, folder("Site")));
+    let target = host.telnet_target();
+    assert!(target.tls.is_some());
+    assert_eq!(target.port, 992);
+    assert_eq!(
+        said(&workspace),
+        [
+            "Site/_folder.yaml: `telnet_tls` must be true or false; until it is put right, it \
+          counts as true"
+        ]
+    );
+}
+
+#[test]
+fn a_nearer_folder_file_that_breaks_overrides_the_environment_further_up() {
+    let (temp, mut workspace) = site("environment: lab\n");
+    let environment = |workspace: &Workspace| {
+        resolved(workspace, "Site/Rack/sw1.yaml")
+            .settings
+            .environment
+    };
+    assert_eq!(
+        environment(&workspace),
+        Some(from(Environment::Lab, folder("Site")))
+    );
+    // It breaks while the workspace is open.
+    fs::write(
+        temp.path().join("Site/Rack/_folder.yaml"),
+        "<<<<<<< HEAD\nport: 22\n",
+    )
+    .unwrap();
+    assert!(workspace.refresh().unwrap());
+    assert_eq!(
+        environment(&workspace),
+        Some(from(Environment::Production, folder("Site/Rack")))
+    );
+}
+
+#[test]
+fn renaming_the_jump_host_of_a_folder_file_with_a_bad_value_rewrites_it() {
+    let (temp, mut workspace) = site("jump_host: gw.yaml\nkeepalive: 30s # slow line\n");
+    let moved = workspace
+        .rename_host(&HostId::new("gw.yaml"), "bastion")
+        .unwrap();
+    assert!(moved.rewritten.contains(&"Site/_folder.yaml".to_string()));
+    assert_eq!(
+        fs::read_to_string(temp.path().join("Site/_folder.yaml")).unwrap(),
+        "jump_host: bastion.yaml\nkeepalive: 30s # slow line\n"
     );
 }

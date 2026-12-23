@@ -732,7 +732,8 @@ impl ResolvedHost {
     }
 }
 
-/// A file that could not be loaded, and why.
+/// A file that could not be loaded, or something in it that could not be
+/// used, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Problem {
     /// The file (or directory) relative to the workspace root, `/`-separated.

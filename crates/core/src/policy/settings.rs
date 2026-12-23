@@ -247,6 +247,7 @@ impl Policy {
             forwards: _,
             unusable_forwards: _,
             unusable_environment: _,
+            unusable_telnet_tls: _,
             logging: _,
             log_keep_days: _,
             // No policy: how a device is reached and talked to.

@@ -3281,7 +3281,7 @@ async function main() {
   );
   // One line at the foot of the Hosts view, which opens the list.
   await until("the malformed file reported", async () =>
-    (await text("[data-problems]")).includes("could not be loaded"),
+    (await text("[data-problems]")).includes("in the workspace's files"),
   );
   {
     // Only the identity file is added (as by every release since #25).
@@ -3302,7 +3302,7 @@ async function main() {
   }
   step("opening the workspace changed none of its files");
   await until("the malformed file reported, still", async () =>
-    (await text("[data-problems]")).includes("could not be loaded"),
+    (await text("[data-problems]")).includes("in the workspace's files"),
   );
   await mouseClick(evaluate, `[data-problems]`);
   await until("the malformed file listed", async () =>

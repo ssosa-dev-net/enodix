@@ -1060,10 +1060,25 @@
     return null;
   }
 
-  /** What an overridden setting starts from: what applies now. */
+  /**
+   * Whether the item's file sets `row` to something the app cannot read,
+   * and what applies is assumed in its place (#514): it comes from the item
+   * itself, which holds no value for it.
+   */
+  function unread(row: Row): boolean {
+    const applied = effective ? row.effective(effective) : null;
+    return (
+      applied !== null &&
+      isOwn(applied.origin, item) &&
+      row.own(saved ?? settings) === ""
+    );
+  }
+
+  /** What an overridden setting starts from: what applies now, unless it is
+   * only assumed (choosing that very value must count as a change). */
   function prefill(row: Row): string {
     const applied = effective ? row.effective(effective) : null;
-    return applied ? show(applied.value) : "";
+    return applied && !unread(row) ? show(applied.value) : "";
   }
 
   /** The control of `row`. */
@@ -1209,7 +1224,11 @@
               <span class="chip-value">…</span>
             {:else if applied}
               <span class="chip-value">{show(applied.value)}</span>
-              <span class="chip-origin">{inheritedFrom(applied.origin)}</span>
+              <span class="chip-origin"
+                >{unread(row)
+                  ? "Assumed: the file's value cannot be read"
+                  : inheritedFrom(applied.origin)}</span
+              >
             {:else}
               <span class="chip-value">{row.unset ?? "not set"}</span>
             {/if}

@@ -7,4 +7,5 @@ Fixed
   read, such as after a git merge that left its marks, those hosts count as
   production until it is put right. A job's pre-flight list names the file and
   the hosts below it, and a `_folder.yml`, which is never read, is listed as a
-  problem [514].
+  problem. The line at the foot of the Hosts view counts problems, no longer
+  "files that could not be loaded" [514].

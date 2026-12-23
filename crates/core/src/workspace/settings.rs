@@ -305,6 +305,11 @@ pub struct Settings {
     /// Only ever read from a file: never written, never sent.
     #[serde(skip)]
     pub unusable_environment: bool,
+    /// Whether the `telnet_tls` set here cannot be read: it then counts as
+    /// on, so that a login is never sent in clear for a slip in the file
+    /// (#514). Only ever read from a file: never written, never sent.
+    #[serde(skip)]
+    pub unusable_telnet_tls: bool,
     /// The snippets pinned to the button bar here, by name, in order (#107).
     pub buttons: Vec<String>,
     pub serial: SerialSettings,
@@ -887,7 +892,12 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         delete_key: or_default(nearest(levels, |s| s.delete_key), DeleteKey::default()),
         enter_sends: or_default(nearest(levels, |s| s.enter_sends), EnterSends::default()),
         local_echo: or_default(nearest(levels, |s| s.local_echo), LocalEcho::default()),
-        telnet_tls: or_default(nearest(levels, |s| s.telnet_tls), false),
+        telnet_tls: or_default(
+            nearest(levels, |s| {
+                s.telnet_tls.or(s.unusable_telnet_tls.then_some(true))
+            }),
+            false,
+        ),
         tls_ca_file: nearest(levels, |s| s.tls_ca_file.clone()),
         // The nearer of `proxy` and `proxy_command` counts (#127).
         proxy: nearest(levels, |s| {
@@ -974,13 +984,18 @@ pub(super) fn settings_read(document: &Mapping) -> Result<(Settings, Vec<String>
 /// credential profile) still count for every host below it.
 pub(super) fn folder_settings_read(document: &Mapping) -> (Settings, Vec<String>) {
     let read = read_each(document);
-    let environment = format!("`{ENVIRONMENT}` ");
     let mut problems: Vec<String> = read
         .unusable
         .into_iter()
         .map(|problem| {
-            if problem.starts_with(&environment) {
+            let about = |key: &str| problem.starts_with(&format!("`{key}` must "));
+            if about(ENVIRONMENT) {
                 format!("{problem}; {COUNTS_AS_PRODUCTION}")
+            } else if about(TELNET_TLS) {
+                format!("{problem}; until it is put right, it counts as true")
+            } else if about(FORWARDS) {
+                // The well-formed ones beside it are used.
+                format!("{problem}; what is not one is left out, the rest of the file counts")
             } else {
                 left_out(&problem)
             }
@@ -1034,6 +1049,8 @@ fn read_each(document: &Mapping) -> ReadSettings {
         Environment::expected,
     );
     let unusable_environment = environment.is_err();
+    let telnet_tls = read_flag(document, TELNET_TLS);
+    let unusable_telnet_tls = telnet_tls.is_err();
     let settings = Settings {
         protocol: usable(
             read_choice(document, PROTOCOL, Protocol::parse, Protocol::expected),
@@ -1137,12 +1154,13 @@ fn read_each(document: &Mapping) -> ReadSettings {
             read_choice(document, LOCAL_ECHO, LocalEcho::parse, LocalEcho::expected),
             unusable,
         ),
-        // Read as host files always did: a number is its text, blank unset.
-        telnet_tls: usable(read_flag(document, TELNET_TLS), unusable),
+        telnet_tls: usable(telnet_tls, unusable),
+        unusable_telnet_tls,
         tls_ca_file: usable(detail_text(document, TLS_CA_FILE), unusable),
         proxy,
         proxy_login: usable(read_proxy_login(document), unusable),
         proxy_command,
+        // Read as host files always did: a number is its text, blank unset.
         platform: usable(detail_text(document, PLATFORM), unusable),
         web_links: usable(read_web_links(document), unusable),
         forwards,
@@ -1751,6 +1769,7 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
         forwards,
         unusable_forwards: Vec::new(),
         unusable_environment: false,
+        unusable_telnet_tls: false,
         buttons: super::buttons::clean(&edit.buttons),
         serial: SerialSettings {
             port: normalize(edit.serial.port.as_deref()),
