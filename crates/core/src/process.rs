@@ -195,6 +195,10 @@ pub(crate) fn start(command: &mut Command) -> io::Result<Tree> {
     start_telling(command, |_| {})
 }
 
+/// Whether a program runs for a moment before [`start_telling`] can name its
+/// processes: not on Windows, which starts it suspended.
+pub(crate) const RUNS_BEFORE_IT_IS_KNOWN: bool = cfg!(not(windows));
+
 /// [`start`], calling `tell` with the program's processes as the credential
 /// agent recognises them (`None`: they are not held together) as soon as
 /// they can be named: on Windows before the program runs at all; elsewhere

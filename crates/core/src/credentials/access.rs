@@ -31,12 +31,13 @@
 //! started the asker is still shown on the question, as the system
 //! reports it, for the user's information only.
 //!
-//! A job's program can run, and ask, a moment before the app knows its
-//! processes (#486). So a request that comes while a job is starting waits
-//! until they are known, whoever makes it and whatever it asks for
-//! ([`AgentAccess::jobs_known`]), for [`STARTING_WAIT`] at most; only then
-//! is it decided on. Waiting is all that this adds: one whose wait was in
-//! vain is not put to the user, as it may be the job's.
+//! Except on Windows, a job's program can run, and ask, a moment before the
+//! app knows its processes (#486). So whatever is asked for while a job is
+//! starting waits until they are known, for [`STARTING_WAIT`] at most, and is
+//! only then decided on ([`AgentAccess::jobs_known`]); only the processes of
+//! a job that is known already do not wait. A request that waited in vain may
+//! be the job's: it is refused, never put to the user, and an approval it
+//! shows is not looked at.
 //!
 //! A token that is unknown, of a job that ended, or shown by a program
 //! outside its job is refused outright: never treated as no token.
@@ -60,7 +61,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -69,6 +72,7 @@ use tokio::sync::Notify;
 
 use super::SecretLookups;
 use crate::names;
+use crate::process::{self, Tree};
 use crate::script_sessions::{GrantedSession, ScriptRun};
 use crate::session::SessionId;
 use crate::tunnel::{JobTunnels, TunnelState, TunnelStatus};
@@ -537,20 +541,17 @@ impl Default for State {
 
 impl State {
     /// The jobs being started whose processes are to be known before a
-    /// request of `asker` showing `token` is decided on (#486), by their
-    /// grants' ids. None for a process of a job that is known, nor with a
-    /// token that is no running job's: these are decided on at once.
-    fn starting_for(&self, asker: &Asker, token: Option<&AgentToken>) -> Vec<u64> {
+    /// request of `asker` is decided on (#486), by their grants' ids. None
+    /// for a process of a job that is known. What it shows does not matter: a
+    /// script that shows an old token is still its job's, not a stranger.
+    fn starting_for(&self, asker: &Asker) -> Vec<u64> {
         let starting: Vec<u64> = self
             .grants
             .values()
             .filter(|grant| matches!(grant.held, Held::Starting))
             .map(|grant| grant.id)
             .collect();
-        if starting.is_empty()
-            || token.is_some_and(|token| !self.grants.contains_key(token))
-            || self.grants.values().any(|grant| grant.has(asker))
-        {
+        if starting.is_empty() || self.grants.values().any(|grant| grant.has(asker)) {
             return Vec::new();
         }
         starting
@@ -922,12 +923,12 @@ impl AgentAccess {
     }
 
     /// Waits until the processes of every job that is being started now are
-    /// known, or the job is given up (#486): a request of `asker` showing
-    /// `token` is decided on only then, as it may be one of theirs. `false`
-    /// if they were not known within [`STARTING_WAIT`]. A job started later
-    /// is not waited for: the asker ran before it.
-    pub(crate) async fn jobs_known(&self, asker: &Asker, token: Option<&AgentToken>) -> bool {
-        let starting = self.lock().starting_for(asker, token);
+    /// known, or the job is given up (#486): a request of `asker` is decided
+    /// on only then, as it may be one of theirs. `false` if they were not
+    /// known within [`STARTING_WAIT`]. A job started later is not waited for:
+    /// the asker ran before it.
+    pub(crate) async fn jobs_known(&self, asker: &Asker) -> bool {
+        let starting = self.lock().starting_for(asker);
         if starting.is_empty() {
             return true;
         }
@@ -1111,9 +1112,9 @@ impl AgentAccess {
     /// Whether `asker`, showing `token` and `approval`, may have the
     /// `kind` called `name` in `scope`: `Ok` if so (with the approval a
     /// yes just handed out, if one did), else why not. `known` is what
-    /// [`Self::jobs_known`] said of it. The request is kept
-    /// and reported either way: refused at once, else once the store has
-    /// answered ([`Self::answered`]).
+    /// [`Self::jobs_known`] said of it. The request is kept and reported
+    /// either way: refused at once, else once the store has answered
+    /// ([`Self::answered`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn check(
         &self,
@@ -1717,6 +1718,16 @@ impl JobGrant {
         )
     }
 
+    /// Starts the job's program `command`: its processes, and only they, are
+    /// answered from then on. Where it runs before they are known, whatever is
+    /// asked meanwhile waits (#486).
+    pub(crate) fn start(&self, command: &mut Command) -> io::Result<Tree> {
+        if process::RUNS_BEFORE_IT_IS_KNOWN {
+            self.starting();
+        }
+        process::start_telling(command, |members| self.admit(members))
+    }
+
     /// The job's processes are about to be started: until [`Self::admit`]
     /// says which they are, or this is dropped, a request that may be one of
     /// theirs waits (#486).
@@ -2129,6 +2140,24 @@ mod tests {
             caller: None,
             ancestors: Vec::new(),
         }
+    }
+
+    /// A job that runs does not wait for another one to start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_known_job_does_not_wait_for_one_that_starts() {
+        let access = AgentAccess::new();
+        let starting = access.grant("a", "s", []);
+        starting.starting();
+        let us = peer::of_process(Some(std::process::id()));
+        // Asked once: known at once, or not.
+        let known = |asker| tokio::time::timeout(Duration::ZERO, access.jobs_known(asker));
+        assert!(known(&us).await.is_err(), "it may be the job's");
+        let running = access.grant("b", "s", []);
+        // SAFETY: no arguments, cannot fail.
+        running.admit(Some(Members::Group(unsafe { libc::getpgrp() })));
+        assert_eq!(known(&us).await, Ok(true));
+        assert!(known(&somebody()).await.is_err(), "a stranger may be");
     }
 
     #[test]

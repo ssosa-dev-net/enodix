@@ -338,21 +338,6 @@ impl Answer {
     }
 }
 
-impl Request {
-    /// The token it shows, if any.
-    fn token(&self) -> Option<AgentToken> {
-        let token = match self {
-            Self::Status => &None,
-            Self::Profile { token, .. }
-            | Self::Secret { token, .. }
-            | Self::Fetch { token, .. }
-            | Self::Session { token, .. }
-            | Self::Tunnels { token, .. } => token,
-        };
-        token.as_deref().map(AgentToken::from_text)
-    }
-}
-
 /// What the agent answers `asker`'s `request` with, from `store`, as
 /// `access` allows; `known` is what [`AgentAccess::jobs_known`] said of it.
 fn answer(
@@ -762,7 +747,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite>(
         // whatever it asks for, it is decided on once they are.
         let known = match &request {
             Ok(request) if !too_long && !matches!(request, Request::Status) => {
-                access.jobs_known(&asker, request.token().as_ref()).await
+                access.jobs_known(&asker).await
             }
             _ => true,
         };
@@ -1917,11 +1902,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use tempfile::TempDir;
 
-    use super::super::access::{JobGrant, REFUSED, STARTING_WAIT};
+    use super::super::access::{JobGrant, REFUSED};
     use super::super::MemoryStore;
     use super::*;
 
@@ -2105,26 +2090,61 @@ mod tests {
         assert!(refused.contains(REFUSED), "{refused}");
     }
 
-    /// A token that is no job's is not worth waiting for, and a job that
-    /// runs does not wait for another one to start.
+    /// A job's script that shows an old token as it starts is refused as the
+    /// job's own process, not taken for a stranger with a stolen one.
+    #[cfg(unix)]
     #[test]
-    fn what_is_settled_already_does_not_wait_for_a_job_to_start() {
+    fn an_old_token_shown_as_a_job_starts_is_not_a_strangers() {
         let app = App::new();
-        let _starting = app.starting();
-        let asked = Instant::now();
-        let unknown = app.login(Some(AgentToken::from_text("0".repeat(64))));
-        assert!(unknown.recv_timeout(WITHIN).unwrap().is_err());
-        #[cfg(unix)]
-        {
-            let running = app.starting();
-            running.admit(us());
-            for token in [Some(running.token().clone()), None] {
-                let answer = app.login(token).recv_timeout(WITHIN).unwrap();
-                assert_eq!(answer.unwrap(), "lab-user");
-            }
+        let old = app.starting().token().clone();
+        let grant = app.starting();
+        let answer = app.login(Some(old));
+        waits(&answer);
+        grant.admit(us());
+        let why = answer.recv_timeout(WITHIN).unwrap().unwrap_err();
+        assert!(why.contains("not known"), "{why}");
+        assert!(!app.access.recent()[0].outside);
+    }
+
+    /// Starting a job's program holds back what is asked until the program's
+    /// processes are known: here it takes a while to start.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_decided_while_a_jobs_program_is_being_started() {
+        use std::os::unix::process::CommandExt;
+
+        let app = App::new();
+        let grant = Arc::new(app.access.grant("job", SCOPE, ["lab".to_string()]));
+        let (started, go_on) = (std::io::pipe().unwrap(), std::io::pipe().unwrap());
+        let folder = app.endpoint.path().parent().unwrap();
+        let mut command = crate::python::quiet_command("true".as_ref(), folder);
+        let (mut says, mut waits_for) = (started.1, go_on.0);
+        // SAFETY: only reads and writes a pipe between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                says.write_all(b"s")?;
+                waits_for.read_exact(&mut [0])
+            });
         }
-        assert!(asked.elapsed() < STARTING_WAIT, "{:?}", asked.elapsed());
+        let starting = {
+            let grant = grant.clone();
+            thread::spawn(move || grant.start(&mut command).map(|mut tree| tree.stop()))
+        };
+        (&started.0).read_exact(&mut [0]).unwrap();
+        // This process is not one of the program's.
+        let answers = [app.login(Some(grant.token().clone())), app.login(None)];
+        for answer in &answers {
+            waits(answer);
+        }
         assert_eq!(app.asked(), 0);
+
+        (&go_on.1).write_all(b"g").unwrap();
+        starting.join().unwrap().unwrap();
+        let [thief, stranger] = answers.map(|answer| answer.recv_timeout(WITHIN).unwrap());
+        let why = thief.unwrap_err();
+        assert!(why.contains("not one of the job's processes"), "{why}");
+        assert_eq!(stranger.unwrap(), "lab-user");
+        assert_eq!(app.asked(), 1);
     }
 
     /// The wait has an end. What asks may still be the job's, so it is

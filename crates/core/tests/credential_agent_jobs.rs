@@ -340,6 +340,20 @@ async fn finish(job: &mut Job) -> JobReport {
     }
 }
 
+/// The app knows the processes of `job`: until then its token is refused as
+/// that of a job that has not started.
+async fn runs(job: &mut Job) {
+    loop {
+        let event = tokio::time::timeout(WAIT, job.next())
+            .await
+            .expect("the job starts")
+            .expect("the job reports that it runs");
+        if matches!(event, JobEvent::State { state, .. } if state == HostState::Running) {
+            return;
+        }
+    }
+}
+
 fn answers(out: &Path) -> Vec<String> {
     read_when_there(&out.join("answers.txt"))
         .lines()
@@ -481,6 +495,7 @@ async fn another_jobs_token_gives_nothing_even_while_that_job_runs() {
     );
     let token_a = a.join("token.txt");
     read_when_there(&token_a);
+    runs(&mut job_a).await;
 
     // Job B, on Other (profile other), asks for lab with A's token, and
     // for other with A's token too: neither is given.
