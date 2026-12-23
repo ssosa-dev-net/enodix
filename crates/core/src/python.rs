@@ -7,7 +7,7 @@
 //!
 //! - **The app's own environment** ([`Setup::Managed`]): [`SetupOffer::find`]
 //!   looks for a Python 3.10 or newer on the system ([`system_candidates`];
-//!   3.11 or newer for a Windows ARM64 Python, [`setup_minimum`]),
+//!   3.12 or newer for a Windows ARM64 Python, [`setup_minimum`]),
 //!   the user ticks the libraries wanted ([`Library`]), and
 //!   [`SetupOffer::plan`] lists everything that will be installed
 //!   ([`SetupPlan::installs`]): the app's own package from the wheel shipped
@@ -152,16 +152,18 @@ pub const WINDOWS_ARM64: &str = "win-arm64";
 
 /// The oldest Python the app's own environment can be made from, for an
 /// interpreter of `platform` (`sysconfig.get_platform()`, `None` when the
-/// check did not say): [`MIN_VERSION`], except 3.11 for a Windows ARM64
-/// Python. The setup installs only wheels, and the cryptography wheels for
+/// check did not say): [`MIN_VERSION`], except 3.12 for a Windows ARM64
+/// Python. The setup installs only wheels, and the PyYAML wheels for
 /// Windows ARM64 (the version `python/constraints.txt` pins, which
-/// Netmiko and NAPALM need) start at CPython 3.11 (#172); with 3.10, pip
-/// would fail late with a resolver error.
+/// Netmiko and NAPALM need) start at CPython 3.12 (#501; cryptography's at
+/// 3.11, #172); with an older one, pip would fail late with a resolver
+/// error. `npm run python:pins` checks that every version from here on has
+/// its wheels.
 pub fn setup_minimum(platform: Option<&str>) -> PythonVersion {
     if platform == Some(WINDOWS_ARM64) {
         PythonVersion {
             major: 3,
-            minor: 11,
+            minor: 12,
             patch: 0,
         }
     } else {
@@ -431,12 +433,12 @@ pub enum FindError {
 
 const MIN_VERSION_SHORT: &str = "3.10";
 
-/// Why a Windows ARM64 Python needs 3.11, in the setup's messages.
-const WINDOWS_ARM64_REASON: &str = "the cryptography package that Netmiko and NAPALM need has \
-     Windows ARM64 builds only for Python 3.11 and newer";
+/// Why a Windows ARM64 Python needs 3.12, in the setup's messages.
+const WINDOWS_ARM64_REASON: &str = "the PyYAML package that Netmiko and NAPALM need has \
+     Windows ARM64 builds only for Python 3.12 and newer";
 
 /// The first candidate that is new enough for the app's own environment:
-/// Python 3.10 or newer, 3.11 or newer for a Windows ARM64 Python
+/// Python 3.10 or newer, 3.12 or newer for a Windows ARM64 Python
 /// ([`setup_minimum`]).
 pub fn find_python(candidates: &[Candidate]) -> Result<Interpreter, FindError> {
     let mut too_old: Vec<String> = Vec::new();
@@ -798,7 +800,7 @@ pub struct SetupOffer {
 
 impl SetupOffer {
     /// Finds a Python new enough for the environment among `candidates`
-    /// ([`find_python`]: 3.10 or newer, 3.11 for Windows ARM64) and the wheel of
+    /// ([`find_python`]: 3.10 or newer, 3.12 for Windows ARM64) and the wheel of
     /// `app_version` in `wheel_folder`, for an environment in the folder
     /// `environment` (the app's: `DataFolders::python_environment`, since
     /// #128 in the local data folder). Installs nothing.
@@ -1056,8 +1058,11 @@ pub fn create_environment(
             interpreter,
             // Only what the list names, only the files it has the hash of,
             // and only from wheels: a release without wheels for this
-            // Python fails at once instead of being built.
+            // Python fails at once instead of being built. What an
+            // environment has already is installed again: pip checks no
+            // hash of it (an older app version may have put it there).
             pip(&[
+                OsStr::new("--force-reinstall"),
                 OsStr::new("--require-hashes"),
                 OsStr::new("--only-binary=:all:"),
                 OsStr::new("--requirement"),

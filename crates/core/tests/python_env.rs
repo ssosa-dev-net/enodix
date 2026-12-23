@@ -253,7 +253,7 @@ fn finding_no_python_or_only_old_ones_says_which() {
 #[test]
 fn the_setup_names_the_oldest_python_it_takes_on_this_computer() {
     let expected = if cfg!(all(windows, target_arch = "aarch64")) {
-        "3.11"
+        "3.12"
     } else {
         "3.10"
     };
@@ -268,27 +268,27 @@ fn the_setup_names_the_oldest_python_it_takes_on_this_computer() {
     );
 }
 
-/// On Windows ARM64 the setup needs Python 3.11 (#172): the cryptography
+/// On Windows ARM64 the setup needs Python 3.12 (#172, #501): the PyYAML
 /// wheels for that platform start there, and the setup installs only
 /// wheels. The rule follows the interpreter's own platform: an x64 Python
 /// on the same computer installs x64 wheels and keeps 3.10.
 #[test]
-fn a_windows_arm64_python_needs_3_11_for_the_apps_environment() {
+fn a_windows_arm64_python_needs_3_12_for_the_apps_environment() {
     let folder = TempDir::new().unwrap();
-    let arm_310 =
-        FakePython::answering_on(folder.path(), "arm310", "3.10.11", None, Some("win-arm64"));
-    let error = find_python(&[arm_310.candidate()]).unwrap_err();
+    let arm_old =
+        FakePython::answering_on(folder.path(), "armold", "3.11.9", None, Some("win-arm64"));
+    let error = find_python(&[arm_old.candidate()]).unwrap_err();
     assert!(matches!(error, FindError::TooOld { .. }), "{error:?}");
     let message = error.to_string();
-    assert!(message.contains("Only Python 3.10.11"), "{message}");
+    assert!(message.contains("Only Python 3.11.9"), "{message}");
     assert!(message.contains("Windows ARM64"), "{message}");
-    assert!(message.contains("3.11 or newer"), "{message}");
-    assert!(message.contains("cryptography"), "{message}");
+    assert!(message.contains("3.12 or newer"), "{message}");
+    assert!(message.contains("PyYAML"), "{message}");
     assert!(!message.contains("3.10 or newer"), "{message}");
 
     // Reached through the offer too, before the wheel is looked for.
     let error = SetupOffer::find(
-        &[arm_310.candidate()],
+        &[arm_old.candidate()],
         &folder.path().join("env"),
         &folder.path().join("no-wheel-here"),
         EXPECTED,
@@ -300,16 +300,16 @@ fn a_windows_arm64_python_needs_3_11_for_the_apps_environment() {
     );
 
     // An x64 Python 3.10 (on any computer) is still enough, and so is an
-    // ARM64 3.11, and the first new enough one is taken.
+    // ARM64 3.12, and the first new enough one is taken.
     let x64_310 =
         FakePython::answering_on(folder.path(), "x64310", "3.10.11", None, Some("win-amd64"));
-    let found = find_python(&[arm_310.candidate(), x64_310.candidate()]).unwrap();
+    let found = find_python(&[arm_old.candidate(), x64_310.candidate()]).unwrap();
     assert_eq!(found.executable, x64_310.path);
     assert_eq!(found.platform.as_deref(), Some("win-amd64"));
-    let arm_311 =
-        FakePython::answering_on(folder.path(), "arm311", "3.11.9", None, Some("win-arm64"));
-    let found = find_python(&[arm_310.candidate(), arm_311.candidate()]).unwrap();
-    assert_eq!(found.executable, arm_311.path);
+    let arm_312 =
+        FakePython::answering_on(folder.path(), "arm312", "3.12.4", None, Some("win-arm64"));
+    let found = find_python(&[arm_old.candidate(), arm_312.candidate()]).unwrap();
+    assert_eq!(found.executable, arm_312.path);
     assert_eq!(found.platform.as_deref(), Some("win-arm64"));
     // Linux on ARM64 keeps 3.10.
     let linux_arm = FakePython::answering_on(
@@ -323,14 +323,14 @@ fn a_windows_arm64_python_needs_3_11_for_the_apps_environment() {
 
     // With an old x64 Python as well, the message gives both rules.
     let old = FakePython::answering(folder.path(), "old", "3.9.1", None);
-    let message = find_python(&[old.candidate(), arm_310.candidate()])
+    let message = find_python(&[old.candidate(), arm_old.candidate()])
         .unwrap_err()
         .to_string();
     assert!(message.contains("3.9.1"), "{message}");
-    assert!(message.contains("3.10.11"), "{message}");
+    assert!(message.contains("3.11.9"), "{message}");
     assert!(message.contains("3.10 or newer is needed"), "{message}");
     assert!(
-        message.contains("3.11 or newer for a Windows ARM64"),
+        message.contains("3.12 or newer for a Windows ARM64"),
         "{message}"
     );
 
@@ -804,13 +804,28 @@ fn the_setup_installs_only_listed_files_of_what_the_libraries_need() {
         )
         .unwrap_or_else(|error| panic!("{error}"));
         let asked = fs::read_to_string(folder.path().join("asked")).unwrap();
-        for option in ["--require-hashes", "--only-binary=:all:"] {
+        for option in [
+            "--require-hashes",
+            "--only-binary=:all:",
+            // pip checks no hash of what the environment has already.
+            "--force-reinstall",
+        ] {
             assert!(asked.contains(option), "{asked}");
         }
         assert!(!asked.contains("--no-binary"), "{asked}");
         let entries = pinned_entries(&fs::read_to_string(folder.path().join("list")).unwrap());
         for entry in &entries {
             assert!(entry.contains("--hash=sha256:"), "{entry}");
+        }
+        // Everything asked for is in the list.
+        for asked in &plan.installs[1..] {
+            let name = asked.name.split(['>', '<']).next().unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.starts_with(&format!("{name}=="))),
+                "{name} is not in the list"
+            );
         }
         entries
             .iter()
@@ -848,6 +863,9 @@ fn the_setup_installs_only_listed_files_of_what_the_libraries_need() {
     has(&napalm, &["napalm", "lxml", "netaddr"]);
     has(&napalm, &[format!("./{}", pyeapi_wheel()).as_str()]);
     lacks(&napalm, &["pyeapi", "nornir"]);
+
+    // Everything the setup offers.
+    installed(&Library::ALL);
 }
 
 /// Without the pyeapi wheel the app ships, NAPALM cannot be installed: said
