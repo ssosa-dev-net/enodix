@@ -143,9 +143,12 @@ FunctionEnd
     ; program's saved logins. The binary honours it only with --test-run
     ; (#98), and without it clear-keychain refuses to run while it is set,
     ; so both variables are taken out of the environment the binary
-    ; inherits: only the app's entries go.
+    ; inherits: only the app's entries go. ENODIX_DATA_DIR too: with it the
+    ; binary would remove the logins of that data folder in place of the
+    ; installed app's (#519).
     System::Call 'kernel32::SetEnvironmentVariable(t "ENODIX_KEYCHAIN_PREFIX", p 0)'
     System::Call 'kernel32::SetEnvironmentVariable(t "ENODIX_FORMER_KEYCHAIN_PREFIXES", p 0)'
+    System::Call 'kernel32::SetEnvironmentVariable(t "ENODIX_DATA_DIR", p 0)'
     nsExec::ExecToLog '"$INSTDIR\${ENODIX_CLI}" clear-keychain --yes'
     Pop $0
     ${If} $0 != "0"

@@ -203,3 +203,13 @@ fn the_session_s_locked_hint_becoming_true_locks_the_vault() {
     assert!(app.computer_event(event));
     assert_eq!(app.call("vault_status", json!({})), "locked");
 }
+
+/// The logins of other copies of the app in the keychain (#519): the store
+/// of these tests is this app's alone, so there are none, and none move.
+#[test]
+fn a_store_no_other_copy_uses_has_no_logins_of_others() {
+    let none = json!({ "profiles": 0, "secrets": 0 });
+    let (app, _saver) = app_with_the_vault_on();
+    assert_eq!(app.call("vault_other_logins", json!({})), none);
+    assert_eq!(app.call("vault_take_in_others", json!({})), none);
+}

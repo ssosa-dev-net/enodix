@@ -476,6 +476,15 @@ it, nobody can recover what is in the vault. The same section lets you
 **Change the master password…** and **Turn off the vault…** (everything moves
 back to Credential Manager).
 
+A copy of the app with [a data folder of its
+own](install.md#a-data-folder-of-your-own-portable-installs-separate-profiles)
+moves its own logins only. When Credential Manager also holds logins of the
+installed app, the form says how many and asks: **Leave them there** (chosen
+as it starts), or **Move them into this vault too**, after which the
+installed app no longer finds them. One that has the same name in both with
+another value stays in both places. Unlocking the vault later never takes
+them.
+
 ### Locking and unlocking
 
 With the vault on, the app asks for the master password when it starts, on an

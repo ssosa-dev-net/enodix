@@ -136,6 +136,13 @@ lower case>`. The credential's secret is the profile (or the secret) as
 JSON, passwords included. You can see the entries under **Control Panel,
 Credential Manager, Windows Credentials**.
 
+A copy of the app with a data folder of its own (`ENODIX_DATA_DIR`) names its
+entries `<identifier>.data-<id>:...` and `<identifier>.data-<id>.secret:...`
+in the same way. The id is random and written in `keychain-names.json` in
+that folder, which holds no login. It keeps copies from changing or removing
+each other's logins; it does not keep them secret from each other, as any
+program running as you can read every entry.
+
 They are stored for your account on this computer only: they do not roam
 to other computers with a roaming profile. Windows protects them with your
 logon, so another Windows user cannot read them, but any program running
@@ -192,7 +199,9 @@ app wrote), and
 those of the former names, `dev.enodix.app`
 (up to 0.8.1) and the `dev.enodix` of test builds that were never
 released, named the same way; the uninstaller runs it when you tick its
-data box. It looks again after removing, and fails if an entry is still
+data box. The entries of a data folder of its own stay: with
+`ENODIX_DATA_DIR` set to that folder the command removes those, and only
+those. It looks again after removing, and fails if an entry is still
 there after a few seconds of trying. Without `--yes` it only says how many
 entries it would remove, and removes nothing.
 
@@ -252,7 +261,9 @@ name.
 ### The vault (if you turn it on)
 
 **Preferences, Security** turns the vault on. The app then moves every
-profile and secret out of Credential Manager into one file,
+profile and secret of its own (not those of a copy with another data folder,
+unless you ask for the installed app's in the form) out of Credential Manager
+into one file,
 `<data folder>\credentials.vault`, and deletes them from Credential
 Manager once the file has been read back and compared; then it lists
 Credential Manager again, and if anything is still there it puts back what

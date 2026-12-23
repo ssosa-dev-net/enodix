@@ -117,6 +117,7 @@ pub struct FailingStore {
     refused_a_delete: Arc<AtomicBool>,
     undone: Arc<Mutex<Vec<UndonePut>>>,
     gate: Option<Gate>,
+    others: Option<Arc<FailingStore>>,
 }
 
 /// A put to undo ([`Failures::put_undone`]).
@@ -138,6 +139,16 @@ impl FailingStore {
             refused_a_delete: Arc::default(),
             undone: Arc::default(),
             gate: None,
+            others: None,
+        }
+    }
+
+    /// The store of a copy of the app that shares its keychain with
+    /// `others` ([`CredentialStore::others`]).
+    pub fn beside(self, others: &FailingStore) -> Self {
+        Self {
+            others: Some(Arc::new(others.clone())),
+            ..self
         }
     }
 
@@ -322,5 +333,11 @@ impl CredentialStore for FailingStore {
 
     fn settles_within(&self) -> Duration {
         self.failures.settles_within
+    }
+
+    fn others(&self) -> Option<&dyn CredentialStore> {
+        self.others
+            .as_deref()
+            .map(|others| others as &dyn CredentialStore)
     }
 }

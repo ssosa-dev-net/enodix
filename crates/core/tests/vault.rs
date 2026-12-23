@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
     prepare_workspace, vault_file, ActiveStore, AuthDraft, CredentialProfile, CredentialStore,
-    KdfParams, MemoryStore, ProfileAuth, ProfileDraft, ProfileError, Profiles, ScopedProfile,
-    ScopedSecret, SecretValue, Secrets, StoreContents, Vault, VaultError, VaultStatus, VAULT_FILE,
-    VAULT_LOCK_FILE,
+    KdfParams, MemoryStore, OtherLogins, ProfileAuth, ProfileDraft, ProfileError, Profiles,
+    ScopedProfile, ScopedSecret, SecretValue, Secrets, StoreContents, Vault, VaultError,
+    VaultStatus, VAULT_FILE, VAULT_LOCK_FILE,
 };
 use enodix_core::session::{SessionState, SessionTarget, TerminalSize};
 use enodix_core::workspace::{HostId, Workspace};
@@ -791,6 +791,105 @@ fn turning_off_with_an_entry_the_keychain_cannot_hold_says_so_before_moving_anyt
         unlocked(&data.vault()).contents().unwrap().profiles.len(),
         everything.profiles.len() + 1
     );
+}
+
+/// A copy with its vault on, beside another that has `theirs` in the same
+/// keychain (#519).
+fn vault_on_beside(data: &DataFolder, theirs: &FailingStore) -> ActiveStore {
+    let keychain = FailingStore::new(Failures::default()).beside(theirs);
+    keychain
+        .put(SCOPE_A, &password_profile("mine", "pw"))
+        .unwrap();
+    let store = ActiveStore::new(Box::new(keychain), data.vault());
+    store.turn_on(MASTER, MASTER).unwrap();
+    store
+}
+
+/// What another copy keeps in the keychain stays through everything this
+/// one does with its vault, until the user asks for it.
+#[test]
+fn the_logins_of_another_copy_stay_in_the_keychain_until_asked_for() {
+    let data = DataFolder::new();
+    let theirs = FailingStore::new(Failures::default());
+    let everything = filled_keychain(&theirs);
+    let store = vault_on_beside(&data, &theirs);
+    let there = OtherLogins {
+        profiles: everything.profiles.len(),
+        secrets: everything.secrets.len(),
+    };
+    assert_eq!(store.others_in_keychain().unwrap(), there);
+    store.lock().unwrap();
+    // A locked vault can take nothing in.
+    assert_eq!(store.take_in_others().unwrap_err(), VaultError::Locked);
+    store.unlock(MASTER).unwrap();
+    store.turn_off(MASTER).unwrap();
+    // Nor one that is off.
+    assert!(store.take_in_others().is_err());
+    store.turn_on(MASTER, MASTER).unwrap();
+    assert_eq!(theirs.held(), everything);
+    assert_eq!(store.contents().unwrap().profiles.len(), 1);
+
+    assert_eq!(store.take_in_others().unwrap(), OtherLogins::default());
+    assert!(theirs.held().is_empty());
+    let held = store.contents().unwrap();
+    assert_eq!(held.profiles.len(), there.profiles + 1);
+    assert_eq!(held.secrets.len(), there.secrets);
+}
+
+/// A login of another copy leaves the keychain only once the vault's file
+/// has it, and what the keychain does not give up is said.
+#[test]
+fn logins_of_another_copy_the_keychain_cannot_give_up_are_in_the_vault_and_said() {
+    let data = DataFolder::new();
+    let theirs = FailingStore::new(Failures {
+        deletes_after: Some(2),
+        ..Failures::default()
+    });
+    let everything = filled_keychain(&theirs);
+    let store = vault_on_beside(&data, &theirs);
+    let said = store.take_in_others().unwrap_err().to_string();
+    assert!(said.contains("still in the keychain"), "{said}");
+    let left = theirs.held();
+    assert_eq!(
+        left.profiles.len() + left.secrets.len(),
+        everything.profiles.len() + everything.secrets.len() - 2
+    );
+    let next_launch = ActiveStore::new(Box::new(MemoryStore::new()), data.vault());
+    next_launch.unlock(MASTER).unwrap();
+    let held = next_launch.contents().unwrap();
+    assert!(everything
+        .profiles
+        .iter()
+        .all(|entry| held.profiles.contains(entry)));
+    assert!(everything
+        .secrets
+        .iter()
+        .all(|entry| held.secrets.contains(entry)));
+
+    // One that cannot be listed gives nothing, and one whose removals are
+    // undone a moment later (#464) is emptied all the same.
+    let theirs = FailingStore::new(Failures {
+        contents: true,
+        ..Failures::default()
+    });
+    theirs
+        .put(SCOPE_A, &password_profile("theirs", "pw"))
+        .unwrap();
+    let data = DataFolder::new();
+    let store = vault_on_beside(&data, &theirs);
+    assert!(store.others_in_keychain().is_err());
+    assert!(store.take_in_others().is_err());
+    assert_eq!(theirs.held().profiles.len(), 1);
+    assert_eq!(store.contents().unwrap().profiles.len(), 1);
+    let theirs = settling(Failures {
+        deletes_undone: 3,
+        ..Failures::default()
+    });
+    filled_keychain(&theirs);
+    let data = DataFolder::new();
+    let store = vault_on_beside(&data, &theirs);
+    assert_eq!(store.take_in_others().unwrap(), OtherLogins::default());
+    assert!(theirs.held().is_empty());
 }
 
 #[test]

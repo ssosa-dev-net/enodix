@@ -656,6 +656,86 @@ fn clear_keychain_removes_every_saved_login_and_only_those() {
     );
 }
 
+/// A data folder with names of its own in the keychain (#519): the binary
+/// reads the logins under them, and `clear-keychain` with that folder
+/// removes those only. Without a data folder (the uninstaller) it removes
+/// the installed app's, and leaves those of such a folder.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_data_folder_with_names_of_its_own_in_the_keychain_is_apart_from_the_installed_app() {
+    use enodix_core::credentials::{FolderKeychain, KeychainStore, KEYCHAIN_NAMES_FILE};
+
+    /// Removes everything under its prefix when dropped.
+    struct Cleanup(KeychainStore);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.0.remove_all();
+        }
+    }
+
+    if !keychain_support::keychain_here() {
+        return;
+    }
+    keychain_support::sweep_leftovers();
+    let setup = Setup::new();
+    let installed = Cleanup(KeychainStore::new(setup.keychain_prefix.clone()));
+    let mut theirs = profiles().remove(0);
+    theirs.username = "installed".into();
+    installed.0.put(SCOPE, &theirs).unwrap();
+    let username =
+        || answered(&setup.run(&["credentials", setup.ws(), "site/r1.yaml"]))["username"].clone();
+    // The app has not given the folder names yet, and the binary does not.
+    assert_eq!(username(), "installed");
+    let own = |setup: &Setup| FolderKeychain::own_names(&setup.keychain_prefix, &setup.data);
+    assert!(own(&setup).unwrap().is_none());
+
+    // The app starts with the folder.
+    let app = FolderKeychain::new(setup.keychain_prefix.clone(), &setup.data).with_own_names(&[]);
+    let own = Cleanup(own(&setup).unwrap().expect("names of its own"));
+    fill(&app);
+    assert_eq!(username(), "admin");
+    check_everything_served(&setup);
+
+    // The uninstaller's run, with an installed app's folders of this test's.
+    let system = setup.data.parent().unwrap().join("system");
+    let mut uninstall = setup.command(&["clear-keychain", "--yes"]);
+    uninstall
+        .env_remove("ENODIX_DATA_DIR")
+        .env("APPDATA", system.join("Roaming"))
+        .env("LOCALAPPDATA", system.join("Local"))
+        .env("XDG_DATA_HOME", &system);
+    without_terminal(&mut uninstall);
+    let output = uninstall.output().expect("the binary starts");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "removed 1 credential profile and 0 named secrets from the keychain\n",
+        "{}",
+        stderr(&output)
+    );
+    assert!(installed.0.contents().unwrap().is_empty());
+    assert_eq!(own.0.contents().unwrap().sorted(), contents().sorted());
+
+    installed.0.put(SCOPE, &theirs).unwrap();
+    refused(
+        &setup.run(&["clear-keychain"]),
+        "this would remove 3 credential profiles and 1 named secret from the keychain",
+    );
+    let output = setup.run(&["clear-keychain", "--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(own.0.contents().unwrap().is_empty());
+    assert_eq!(installed.0.contents().unwrap().profiles.len(), 1);
+
+    // With the names out of sight, neither reads or removes the others'.
+    fs::write(setup.data.join(KEYCHAIN_NAMES_FILE), "{").unwrap();
+    for args in [
+        &["credentials", setup.ws(), "site/r1.yaml"][..],
+        &["clear-keychain", "--yes"][..],
+    ] {
+        refused(&setup.run(args), "is damaged");
+    }
+    assert_eq!(installed.0.contents().unwrap().profiles.len(), 1);
+}
+
 /// Without a keychain (on Linux, no Secret Service in the session):
 /// nothing to remove.
 #[cfg(not(windows))]

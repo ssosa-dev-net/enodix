@@ -19,6 +19,11 @@
 //! [`ActiveStore`] is the store the app uses: the keychain while there is no
 //! vault file, the vault (locked until [`ActiveStore::unlock`]) while there
 //! is one. Which one follows from the file existing, never from a setting.
+//! What moves between the two is this copy's own: other copies of the app,
+//! with other data folders, keep theirs in the same keychain under other
+//! names ([`FolderKeychain`](super::FolderKeychain), #519), and nothing here
+//! touches those unless the user asks for it
+//! ([`ActiveStore::take_in_others`]).
 //!
 //! Copies of the app (and the command line) share the file. Every write of
 //! it (a change, turning on, changing the master password, turning off,
@@ -87,6 +92,13 @@ pub fn vault_record_file(local_folder: &Path) -> PathBuf {
 /// rather than read the keychain in the vault's place.
 pub fn vault_missing(vault: &Path, record: &Path) -> bool {
     !Vault::exists(vault) && matches!(read_record(record), Recorded::Found(_))
+}
+
+/// Whether the vault is on: its file is there now, or its record says so. A
+/// plain look that waits for nobody, so also for a caller that may hold the
+/// vault's lock.
+pub(super) fn is_on(vault: &Path, record: &Path) -> bool {
+    present(vault) || matches!(read_record(record), Recorded::Found(_))
 }
 
 /// What the record says.
@@ -335,6 +347,20 @@ struct PlainIn {
 }
 
 impl Body {
+    /// Takes in each of `contents` there is none of the same name of here.
+    fn take_lacking(&mut self, contents: &StoreContents) {
+        for entry in &contents.profiles {
+            self.profiles
+                .entry(key(&entry.scope, &entry.profile.name))
+                .or_insert_with(|| entry.profile.clone());
+        }
+        for entry in &contents.secrets {
+            self.secrets
+                .entry(key(&entry.scope, &entry.name))
+                .or_insert_with(|| (entry.name.clone(), entry.value.clone()));
+        }
+    }
+
     /// Ready to be saved once more: the counter raised, an id made if it has
     /// none.
     fn advance(&mut self) {
@@ -998,7 +1024,7 @@ fn open(sealed: &Sealed, key: &[u8; 32]) -> Result<Body, VaultError> {
 /// never part of one. Each write has a temporary file of its own
 /// (`<file>.<process>-<count>.tmp`), so that two copies of the app writing
 /// at once never write into the same one.
-fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(
@@ -1238,6 +1264,23 @@ pub enum VaultStatus {
     Missing,
 }
 
+/// How many logins the keychain holds that are not this copy's
+/// ([`ActiveStore::others_in_keychain`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct OtherLogins {
+    pub profiles: usize,
+    pub secrets: usize,
+}
+
+impl OtherLogins {
+    fn of(contents: &StoreContents) -> Self {
+        Self {
+            profiles: contents.profiles.len(),
+            secrets: contents.secrets.len(),
+        }
+    }
+}
+
 /// How emptying the keychain went.
 enum Emptied {
     All,
@@ -1264,6 +1307,24 @@ fn holds(all: &StoreContents, some: &StoreContents) -> bool {
         .iter()
         .all(|entry| all.profiles.contains(entry))
         && some.secrets.iter().all(|entry| all.secrets.contains(entry))
+}
+
+/// The entries of `some` that `all` has with the same value.
+fn held_by(all: &StoreContents, some: &StoreContents) -> Wiping {
+    Wiping(StoreContents {
+        profiles: some
+            .profiles
+            .iter()
+            .filter(|entry| all.profiles.contains(entry))
+            .cloned()
+            .collect(),
+        secrets: some
+            .secrets
+            .iter()
+            .filter(|entry| all.secrets.contains(entry))
+            .cloned()
+            .collect(),
+    })
 }
 
 /// The entries of `contents` that `there` has none of the same name for.
@@ -1629,10 +1690,10 @@ impl ActiveStore {
     ///
     /// Then puts right what a turn on cut short left in the keychain (see
     /// [`ActiveStore::turn_on`]): with the vault on, the keychain holds
-    /// nothing. An entry the vault has too is the vault's (the copy is the
-    /// older); one it lacks is moved into it. Only what the keychain could
-    /// not give up stays there (said on the standard error; the unlock
-    /// stands), to be tried again at the next unlock.
+    /// nothing of this copy's. An entry the vault has too is the vault's
+    /// (the copy is the older); one it lacks is moved into it. Only what the
+    /// keychain could not give up stays there (said on the standard error;
+    /// the unlock stands), to be tried again at the next unlock.
     ///
     /// The key is derived, and the keychain's copies taken back, before the
     /// store's state is held (#355): [`Self::status`] and every other call
@@ -1719,20 +1780,87 @@ impl ActiveStore {
         if copies.0.is_empty() {
             return Ok(());
         }
-        let ((), fresh) = vault.change_under(&lock, |body| {
-            for entry in &copies.0.profiles {
-                body.profiles
-                    .entry(key(&entry.scope, &entry.profile.name))
-                    .or_insert_with(|| entry.profile.clone());
-            }
-            for entry in &copies.0.secrets {
-                body.secrets
-                    .entry(key(&entry.scope, &entry.name))
-                    .or_insert_with(|| (entry.name.clone(), entry.value.clone()));
-            }
-        })?;
+        let ((), fresh) = vault.change_under(&lock, |body| body.take_lacking(&copies.0))?;
         *vault.body() = fresh;
         Self::remove_moved(keychain, &copies.0)
+    }
+
+    /// What the keychain holds that is not this copy's, where that is known
+    /// ([`CredentialStore::others`], #519): the logins of the installed app,
+    /// seen from a copy with a data folder of its own. Those the copy saved
+    /// itself before it had names of its own are among them. None for the
+    /// installed app, whose keychain has no others it could tell of.
+    pub fn others_in_keychain(&self) -> Result<OtherLogins, StoreError> {
+        let (keychain, _) = self.keychain();
+        match keychain.others() {
+            Some(others) => Ok(OtherLogins::of(&Wiping(others.contents()?).0)),
+            None => Ok(OtherLogins::default()),
+        }
+    }
+
+    /// Moves those logins into the unlocked vault too, which the user asked
+    /// for: whoever used them in the keychain finds them there no more. Each
+    /// the vault lacks is written into it, and only then are those it holds
+    /// removed from the keychain. One the vault has under the same name with
+    /// another value is neither changed here nor removed there: which of the
+    /// two is right only the user can tell. Returns how many stay for that.
+    ///
+    /// On a failure to remove, the vault holds them all, and some are still
+    /// in the keychain.
+    pub fn take_in_others(&self) -> Result<OtherLogins, VaultError> {
+        let (keychain, _) = self.keychain();
+        let Some(others) = keychain.others() else {
+            return Ok(OtherLogins::default());
+        };
+        let state = self.state();
+        let vault = unlocked_vault(&state)?;
+        let lock = WriteLock::take(&self.vault_file)?;
+        let there = Wiping(others.contents()?);
+        if there.0.is_empty() {
+            return Ok(OtherLogins::default());
+        }
+        let (held, fresh) = vault.change_under(&lock, |body| {
+            body.take_lacking(&there.0);
+            Wiping(body.contents())
+        })?;
+        *vault.body() = fresh;
+        let moved = held_by(&held.0, &there.0);
+        Self::remove_from_others(others, &moved.0).map_err(|error| {
+            VaultError::Store(StoreError(format!(
+                "the vault holds the other profiles and secrets of the keychain too, but some of them are still in the keychain: {error}"
+            )))
+        })?;
+        let (all, taken) = (OtherLogins::of(&there.0), OtherLogins::of(&moved.0));
+        Ok(OtherLogins {
+            profiles: all.profiles - taken.profiles,
+            secrets: all.secrets - taken.secrets,
+        })
+    }
+
+    /// Removes each of `moved` from `others`, and again if it comes back
+    /// ([`remove_moved`](Self::remove_moved)). Anything else there is left
+    /// alone: one of the same name with another value was saved meanwhile.
+    fn remove_from_others(
+        others: &dyn CredentialStore,
+        moved: &StoreContents,
+    ) -> Result<(), StoreError> {
+        let mut removal = super::Removal::from(others);
+        let mut refused = None;
+        loop {
+            let there = Wiping(others.contents()?);
+            let left = held_by(&there.0, moved);
+            if left.0.is_empty() {
+                return Ok(());
+            }
+            if !removal.again(left.0.profiles.len() + left.0.secrets.len()) {
+                return refused.map_or_else(|| super::left_over(&left.0), Err);
+            }
+            refused = Self::remove_each(others, &left.0).err();
+            if let (Some(error), false) = (&refused, removal.retries()) {
+                return Err(error.clone());
+            }
+            removal.settle();
+        }
     }
 
     /// Removes `moved`, which the vault holds, from `keychain` and lists it
@@ -1781,12 +1909,13 @@ impl ActiveStore {
 
     /// Turns the vault on: creates it with `password` (typed twice, the
     /// second time as `repeated`), copies every profile and secret of every
-    /// scope from the keychain into it, reads them back, and only then
-    /// removes them from the keychain. On a failure the keychain keeps
-    /// everything it had and there is no vault file; only if the keychain
-    /// can neither remove nor take back its entries is the vault kept (and
-    /// used), as the one place that has them all. The vault is unlocked
-    /// afterwards.
+    /// scope this copy has in the keychain into it, reads them back, and
+    /// only then removes them from the keychain. Those of other copies stay
+    /// there ([`others_in_keychain`](Self::others_in_keychain)). On a
+    /// failure the keychain keeps everything it had and there is no vault
+    /// file; only if the keychain can neither remove nor take back its
+    /// entries is the vault kept (and used), as the one place that has them
+    /// all. The vault is unlocked afterwards.
     ///
     /// The order, and what a crash at each point leaves: the vault file is
     /// written whole beside its place, flushed to the disk and renamed into

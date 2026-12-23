@@ -136,8 +136,9 @@ The app keeps its data in your user's folders (listed under
 [Uninstall](#uninstall)). Set the environment variable `ENODIX_DATA_DIR` to
 a folder before starting the app, and it keeps everything there instead:
 settings, the vault, known host keys, approvals, logs, job results, config
-backups and the Python environment. Saved logins stay in the system's
-keychain.
+backups and the Python environment. Saved logins are in the system's
+keychain, not in that folder, unless you [turn the vault
+on](credentials.md#turn-the-vault-on) there.
 
 - **A portable install**: unpack the portable zip on a USB stick and start
   it from a small script that sets `ENODIX_DATA_DIR` to a folder beside it,
@@ -154,6 +155,49 @@ Whoever can write that folder can give the app approvals and trusted host
 keys, as for your own data folder: keep it somewhere only you can write.
 `enodix-cli`, and the shells and scripts the app starts, use the same
 folder.
+
+### What copies on one computer share
+
+Nothing you save or change in a copy with a data folder of its own reaches
+the installed app or a copy with another data folder:
+
+| What                                            | Shared                                         |
+| ----------------------------------------------- | ---------------------------------------------- |
+| Settings, approvals, known host keys, the vault | No: they are in the data folder                |
+| Saved logins (credential profiles and secrets)  | No: each has names of its own in the keychain  |
+| Workspaces                                      | Yes, if you open the same workspace folder     |
+| The computer's [policy](policy.md)              | Yes                                            |
+
+- **A new data folder starts with no logins.** Set up in it those it needs.
+- **The logins stay on the computer** when the data folder is on a USB
+  stick: on another computer, set them up again, or turn the vault on, which
+  is a file in the data folder and travels with it.
+- **A copy of a data folder** gets names of its own when you start the app
+  with it, and starts with the logins the first one has then. The first one
+  has to be where it was at that start, or the app takes the copy for the
+  same folder, moved, and both use the same logins. A folder you move keeps
+  its logins.
+- **To remove the logins of one data folder**, before you delete it, run
+  `enodix-cli clear-keychain --yes` with `ENODIX_DATA_DIR` set to it ([The
+  headless binary](cli.md#remove-every-saved-login)). Uninstalling enodix
+  leaves them.
+- The names follow from the file `keychain-names.json` in the data folder.
+  It holds no login. Without it a data folder is a new one, and its logins in
+  the keychain are out of its sight.
+
+Up to 0.9.0 the installed app and every such copy shared one set of logins,
+and turning on the vault in one took the logins of all into it. The first
+time a later version starts with a data folder that was in use before, it
+copies the logins of the workspaces used there to the folder's own names.
+The installed app keeps its own too, so from then on a password changed in
+one is not changed in the other. When you turn the vault on in such a copy,
+it asks whether to leave the installed app's logins in the keychain, or to
+move them into this vault too.
+
+If an earlier version already moved the installed app's logins into the
+vault of a copy, they stay in that vault: set them up in the installed app
+again. Or, before you update that copy, turn its vault off with the earlier
+version: that puts every login back where the installed app finds it.
 
 ## Updates
 
@@ -242,7 +286,8 @@ page. That deletes:
   log folder in Preferences, which is never deleted), config backups, kept job
   results, the Python environment and the window's web view data;
 - the saved logins (credential profiles and named secrets) in Windows
-  Credential Manager, the entries whose names start with `dev.enodix.enodix`;
+  Credential Manager, the entries whose names start with
+  `dev.enodix.enodix:` or `dev.enodix.enodix.secret:`;
 - what is left under the name used up to 0.8.1, `dev.enodix.app`: the
   note in place of each of the two folders above, and its Credential
   Manager entries;
@@ -250,7 +295,10 @@ page. That deletes:
   remembers the program folder.
 
 What always stays: your workspace folders, files you downloaded from
-devices, and a Python bridge you installed with `pip`. If you uninstalled
+devices, a Python bridge you installed with `pip`, and [data folders of your
+own](#a-data-folder-of-your-own-portable-installs-separate-profiles) with
+their saved logins (entries whose names start with
+`dev.enodix.enodix.data-`). If you uninstalled
 without ticking the box, delete the two folders above by hand, and the
 Credential Manager entries in **Control Panel, Credential Manager, Windows
 Credentials**. Running `enodix-cli clear-keychain --yes` before you
