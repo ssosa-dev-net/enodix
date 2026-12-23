@@ -849,6 +849,36 @@ fn commands_that_no_rule_knew() {
             "authentication username bob password 7 08C0FFEE0A realm lab",
             "authentication username bob password 7 <masked> realm lab",
         ),
+        (
+            "mpls ldp vrf X password fallback 7 08C0FFEE0A",
+            "mpls ldp vrf X password fallback 7 <masked>",
+        ),
+        (
+            "ip msdp vrf X password peer 10.0.0.1 7 08C0FFEE0A",
+            "ip msdp vrf X password peer 10.0.0.1 7 <masked>",
+        ),
+        // Inside `router isis`, EOS.
+        (
+            "   authentication key 7 0822455DC0FFEE level-1",
+            "   authentication key 7 <masked> level-1",
+        ),
+        (
+            "   authentication key-id 1 algorithm sha-256 key 7 0822455DC0FFEE level-2",
+            "   authentication key-id 1 algorithm sha-256 key 7 <masked> level-2",
+        ),
+        (
+            "ospfv3 authentication ipsec spi 10 md5 passphrase 7 08C0FFEE0A",
+            "ospfv3 authentication ipsec spi 10 md5 passphrase 7 <masked>",
+        ),
+        // Close to a setting, but not one.
+        (
+            "cts sxp default password none-Pr0be",
+            "cts sxp default password <masked>",
+        ),
+        (
+            "mpls ldp password required-Pr0be",
+            "mpls ldp password <masked>",
+        ),
         ("shared-key 8a Pr0beKey==", "shared-key 8a <masked>"),
         ("passphrase 7 08C0FFEE0A", "passphrase 7 <masked>"),
         (
@@ -934,6 +964,10 @@ fn a_word_not_known_to_follow_a_secret_is_masked_with_the_rest_and_reported() {
             "neighbor 10.0.0.2 password my view Pr0be",
             "neighbor 10.0.0.2 password <masked>",
         ),
+        (
+            "set system login user bob password Pr0be description admin",
+            "set system login user bob password <masked>",
+        ),
         ("set ppk-secret Pr0beSecret", "set ppk-secret <masked>"),
     ] {
         let reported = !line.contains("ppk-secret");
@@ -951,6 +985,10 @@ fn a_secret_that_reads_like_a_describing_word_is_masked() {
         ),
         ("enable secret hostname", "enable secret <masked>"),
         ("tacacs-server key hostname", "tacacs-server key <masked>"),
+        (
+            "snmp-server host 10.0.0.1 version 2c config bgp",
+            "snmp-server host 10.0.0.1 version 2c <masked> bgp",
+        ),
         // The community is `string`, or `string` describes one named `RO`.
         (
             "snmp-server community string RO",
@@ -984,6 +1022,11 @@ fn how_a_protocol_authenticates_is_no_secret() {
         "mpls ldp password required for ACL",
         "mpls ldp password option 1 for ACL key-chain KC",
         "mpls ldp password rollover duration 5",
+        "mpls ldp vrf X password required",
+        "mpls ldp vrf X password required for ACL",
+        " sequence 10 remark key servers in site B",
+        "ip prefix-list P description key servers",
+        "            server 10.0.0.1 key 1 prefer;",
         "cts sxp connection peer 10.0.0.1 source 10.0.0.2 password default mode local speaker",
         "area-password key-chain KC authenticate snp validate",
         "session shared-secret profile P",

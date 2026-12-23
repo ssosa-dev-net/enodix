@@ -165,8 +165,8 @@ of WireGuard and VyOS. What is masked:
 - whatever a host's platform adds with `secret_patterns` (see
   [`_platforms.yaml`](inventory.md#_platformsyaml)).
 
-Description, remark and comment lines are left alone, a neighbor's
-description too.
+Description, remark and comment lines are left alone, and so are a
+neighbor's description and a Junos `set ... description`.
 
 After a secret, only words known to follow one there stay on the line (`RO` and
 its access list, `role network-admin`, `address 203.0.113.1`). From the

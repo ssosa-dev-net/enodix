@@ -103,7 +103,14 @@ const KEY: Known = Known {
 
 /// IOS TrustSec `sap pmk x mode-list gcm-encrypt gmac`.
 const SAP: Known = Known {
-    alone: &["mode-list", "gcm-encrypt", "gmac", "null", "no-encap"],
+    alone: &[
+        "mode-list",
+        "gcm",
+        "gcm-encrypt",
+        "gmac",
+        "null",
+        "no-encap",
+    ],
     with_one: &[],
 };
 
@@ -243,7 +250,7 @@ fn is_cipher(word: &str) -> bool {
 }
 
 /// The kind of line, for what follows a secret there.
-struct Line {
+pub(super) struct Line {
     snmp: bool,
     snmp_host: bool,
     ospf: bool,
@@ -253,7 +260,7 @@ struct Line {
 }
 
 impl Line {
-    fn of(text: &str) -> Self {
+    pub(super) fn of(text: &str) -> Self {
         let lower = text.to_ascii_lowercase();
         let has = |word: &str| lower.contains(word);
         let snmp = has("snmp");
@@ -264,7 +271,12 @@ impl Line {
             (has("user"), &USER),
             (has("radius") || has("tacacs") || has("server"), &SERVER),
             (pre_shared, &PRE_SHARED),
-            (has("isis") || has("-password"), &ISIS),
+            (
+                has("isis")
+                    || has("-password")
+                    || lower.trim_start().starts_with("authentication key"),
+                &ISIS,
+            ),
             (has("key"), &KEY),
             (has("sap pmk"), &SAP),
         ] {
@@ -295,9 +307,12 @@ impl Line {
             .any(|known| known.with_one.contains(&word))
     }
 
-    /// Whether `word` follows a secret on this line, or starts what does.
-    fn follows(&self, word: &str, last: bool) -> bool {
-        let word = word.trim_end_matches(';');
+    /// Whether `word` (the line's `last` or not) follows a secret on this
+    /// line, or starts what does. The word before it, which reads like a
+    /// type, may then be the secret (`community 42 RO`).
+    pub(super) fn follows(&self, word: &str, last: bool) -> bool {
+        let word = word.trim_end_matches(';').to_ascii_lowercase();
+        let word = word.as_str();
         self.is_alone(word)
             || self.takes_one(word)
             || NEXT_SECRET.contains(&word)
@@ -355,13 +370,6 @@ impl Line {
         }
         self.is_ntp_type(word, words.len() == 1).then_some(1)
     }
-}
-
-/// Whether `value`, taken for a secret on the line `text`, is a word that
-/// follows one there. The word before it, which reads like a type, may
-/// then be the secret (`community 42 RO`, `community string RO`).
-pub(super) fn follows_a_secret(text: &str, value: &str, last: bool) -> bool {
-    Line::of(text).follows(&value.to_ascii_lowercase(), last)
 }
 
 /// `text`, whose secrets the rules have replaced by [`SECRET`], with the

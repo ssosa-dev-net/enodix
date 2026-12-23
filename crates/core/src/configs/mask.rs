@@ -40,6 +40,7 @@
 
 mod tail;
 
+use std::cell::OnceCell;
 use std::sync::OnceLock;
 
 use regex::{Captures, Regex};
@@ -391,7 +392,7 @@ fn rules() -> &'static [Rule] {
             // peer 10.0.0.1 7 x`.
             rule(
                 format!(
-                    r"(?i)(\b(?:ldp\s+password\s+(?:fallback|option\s+\d+\s+for\s+\S+)|msdp\s+password\s+peer\s+\S+)\s+{t})({v})"
+                    r"(?i)(\b(?:ldp\s+(?:vrf\s+\S+\s+)?password\s+(?:fallback|option\s+\d+\s+for\s+\S+)|msdp\s+(?:vrf\s+\S+\s+)?password\s+peer\s+\S+)\s+{t})({v})"
                 ),
                 always,
             ),
@@ -552,7 +553,7 @@ fn rules() -> &'static [Rule] {
                 always,
             ),
             rule(
-                format!(r"(?i)(\bspi\s+\d+\s(?:.*?\s)?(?:md5|sha1)\s+{t})({v})"),
+                format!(r"(?i)(\bspi\s+\d+\s(?:.*?\s)?(?:md5|sha1)\s+(?:passphrase\s+)?{t})({v})"),
                 always,
             ),
             // A crypto map's manual keys: `set session-key inbound ah 300 x`.
@@ -606,7 +607,15 @@ fn is_free_text(line: &str) -> bool {
             first.to_ascii_lowercase().as_str(),
             "description" | "remark" | "alias" | "banner" | "comment"
         )
-        || free_text_later().is_match(line)
+        || free_text_later().captures(line).is_some_and(|found| {
+            // A secret may come before it on the line: the rules look.
+            found.name("before").is_none_or(|before| {
+                let lower = before.as_str().to_ascii_lowercase();
+                !["passw", "passphrase", "secret", "key", "community", "psk"]
+                    .iter()
+                    .any(|word| lower.contains(word))
+            })
+        })
 }
 
 /// Free text that does not start its line but is all that follows:
@@ -618,8 +627,9 @@ fn free_text_later() -> &'static Regex {
         Regex::new(
             r#"(?ix)^\s*(?:
             neighbor\s+\S+\s+description\s
-            | (?:access-list\s+\S+\s+)?(?:\d+\s+)?remark\s
-            | set\s[^"']*\sdescription\s+(?:"[^"]*"|'[^']*'|\S+)\s*$
+            | (?:ip|ipv6)\s+prefix-list\s+\S+\s+description\s
+            | (?:(?:ipv6\s+)?access-list\s+\S+\s+)?(?:(?:sequence\s+)?\d+\s+)?remark\s
+            | set\s(?P<before>[^"']*)\sdescription\s+(?:"[^"]*"|'[^']*'|\S+)\s*$
             )"#,
         )
         .expect("a valid pattern")
@@ -634,9 +644,10 @@ fn settings() -> &'static Regex {
     PATTERN.get_or_init(|| {
         Regex::new(
             r"(?ix)
-            \bldp\s+password\s+() (?:required|rollover|fallback|option\s+\d+\s+for)\b
-            | \bmsdp\s+password\s+() peer\s
-            | \bsxp\s.*\bpassword\s+() (?:default|none)\b
+            \bldp\s+(?:vrf\s+\S+\s+)?password\s+()
+                (?:required|rollover|fallback|option\s+\d+\s+for)(?:\s|$)
+            | \bmsdp\s+(?:vrf\s+\S+\s+)?password\s+() peer\s
+            | \bsxp\s+connection\s+peer\s.*\spassword\s+() (?:default|none)(?:\s|$)
             | \bpassword\s+() shared-secret\s+() profile\s
             | \bshared-secret\s+() profile\s
             | \b(?:area|domain)-password\s+() key-chain\s
@@ -646,8 +657,8 @@ fn settings() -> &'static Regex {
     })
 }
 
-/// Whether the word at `at` starts one of [`settings`].
-fn is_setting(text: &str, at: usize) -> bool {
+/// Where in `text` one of [`settings`] starts.
+fn settings_in(text: &str) -> Vec<usize> {
     settings()
         .captures_iter(text)
         .flat_map(|captures| {
@@ -658,20 +669,54 @@ fn is_setting(text: &str, at: usize) -> bool {
                 .map(|group| group.start())
                 .collect::<Vec<_>>()
         })
-        .any(|start| start == at)
+        .collect()
 }
 
-/// Whether a rule's value in `text` is exempt: right after the command
+/// What the rules ask about a whole line, found once, when first asked.
+struct Whole<'a> {
+    text: &'a str,
+    settings: OnceCell<Vec<usize>>,
+    line: OnceCell<tail::Line>,
+}
+
+impl<'a> Whole<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            settings: OnceCell::new(),
+            line: OnceCell::new(),
+        }
+    }
+
+    /// Whether the word at `at` starts one of [`settings`].
+    fn is_setting(&self, at: usize) -> bool {
+        self.settings
+            .get_or_init(|| settings_in(self.text))
+            .binary_search(&at)
+            .is_ok()
+    }
+
+    /// Whether the value at `start` to `end`, taken for a secret, is a
+    /// word that follows one ([`tail::Line::follows`]).
+    fn follows_a_secret(&self, start: usize, end: usize) -> bool {
+        let last = end >= self.text.trim_end().len();
+        self.line
+            .get_or_init(|| tail::Line::of(self.text))
+            .follows(&self.text[start..end], last)
+    }
+}
+
+/// Whether a rule's value is exempt: right after the command
 /// word, a word that is no secret (`password encryption aes`); after a type
 /// or a level (`password 0 encryption`) it is the secret.
-fn exempt(text: &str, captures: &Captures) -> bool {
+fn exempt(whole: &Whole, captures: &Captures) -> bool {
     let value = captures.get(2).expect("a rule's second group");
     let (at, end, value) = (value.start(), value.end(), value.as_str());
     // `password = <masked>`: the `name = value` rule was here.
     if value.starts_with('=') {
-        return value.contains(MASK) || (value == "=" && text[end..].trim() == MASK);
+        return value.contains(MASK) || (value == "=" && whole.text[end..].trim() == MASK);
     }
-    if is_setting(text, at) {
+    if whole.is_setting(at) {
         return true;
     }
     let last = captures[1]
@@ -699,20 +744,33 @@ fn exempt(text: &str, captures: &Captures) -> bool {
 fn may_name_a_chain() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
-        Regex::new(r"(?i)\bauthentication\s|\bldp\s+password\s").expect("a valid pattern")
+        Regex::new(r"(?i)\bauthentication\s|\bldp\s+(?:vrf\s+\S+\s+)?password\s")
+            .expect("a valid pattern")
     })
 }
 
-/// `prefix`, before `value` on the line `text`, without its last word when
-/// that word may be the secret itself: it reads like a type, but `value`
-/// is a word that follows a secret (`community 42 RO`: the community is
-/// `42`). Both are masked then, since either may be the secret.
-fn without_a_doubtful_type<'a>(text: &str, prefix: &'a str, value: &str, last: bool) -> &'a str {
-    let trimmed = prefix.trim_end();
-    let start = trimmed.rfind(char::is_whitespace).map_or(0, |at| {
-        at + trimmed[at..].chars().next().map_or(0, char::len_utf8)
-    });
-    if start > 0 && is_qualifier(&trimmed[start..]) && tail::follows_a_secret(text, value, last) {
+/// The first group of `captures`, without its last word when that word may
+/// be the secret itself: it reads like a type, but the value after it is a
+/// word that follows a secret (`community 42 RO`: the community is `42`).
+/// Both are masked then, since either may be the secret.
+fn without_a_doubtful_type<'a>(whole: &Whole, captures: &'a Captures) -> &'a str {
+    let prefix = captures.get(1).map_or("", |prefix| prefix.as_str());
+    let last_word = |text: &str| {
+        let text = text.trim_end();
+        text.rfind(char::is_whitespace).map_or(0, |at| {
+            at + text[at..].chars().next().map_or(0, char::len_utf8)
+        })
+    };
+    let start = last_word(prefix);
+    let before = prefix[..start].trim_end();
+    // The `2c` of `version 2c` is no type.
+    let version = before[last_word(before)..].eq_ignore_ascii_case("version");
+    let value = captures.get(2).expect("a rule's second group");
+    if start > 0
+        && !version
+        && is_qualifier(prefix[start..].trim_end())
+        && whole.follows_a_secret(value.start(), value.end())
+    {
         &prefix[..start]
     } else {
         prefix
@@ -730,17 +788,16 @@ fn mask_line(line: &str) -> (String, bool) {
         if !(rule.only)(&text) {
             continue;
         }
+        let whole = Whole::new(&text);
         let keep = |captures: &Captures| {
-            if exempt(&text, captures) {
+            if exempt(&whole, captures) {
                 return captures[0].to_string();
             }
             let after = captures.get(3).map_or("", |m| m.as_str());
             if rule.whole {
                 return format!("{}{MASK}{after}", &captures[1]);
             }
-            let end = captures.get(2).map_or(text.len(), |value| value.end());
-            let last = text[end..].trim().is_empty();
-            let before = without_a_doubtful_type(&text, &captures[1], &captures[2], last);
+            let before = without_a_doubtful_type(&whole, captures);
             format!("{before}{SECRET}{after}")
         };
         text = rule.pattern.replace_all(&text, keep).into_owned();
@@ -894,6 +951,12 @@ const KEY_HOLDS: &[&str] = &[
     "type",
     "index",
     "{",
+    // The number is of an NTP server's key.
+    "prefer",
+    "version",
+    "source",
+    "iburst",
+    "burst",
 ];
 
 /// Words between `pre-shared-key` and its key: whose it is, or its form.
@@ -924,6 +987,7 @@ fn unmasked(line: &str) -> (Vec<Span>, Vec<Span>) {
         forms.push((value.start(), value.end()));
     }
     let mut named = Vec::new();
+    let settings = settings_in(line);
     let lower = line.to_ascii_lowercase();
     let snmp = lower.contains("snmp");
     // `ntp server 10.0.0.1 key 1 prefer`, `key-chain KC key 1 ...`.
@@ -943,9 +1007,9 @@ fn unmasked(line: &str) -> (Vec<Span>, Vec<Span>) {
             if words.get(next).is_some_and(|w| is_number(w))
                 && !(words[next].len() == 1
                     && !numbers_its_keys
-                    && words
-                        .get(next + 1)
-                        .is_some_and(|w| !KEY_HOLDS.contains(&w.to_ascii_lowercase().as_str())))
+                    && words.get(next + 1).is_some_and(|w| {
+                        !KEY_HOLDS.contains(&w.trim_end_matches(';').to_ascii_lowercase().as_str())
+                    }))
             {
                 continue;
             }
@@ -981,7 +1045,7 @@ fn unmasked(line: &str) -> (Vec<Span>, Vec<Span>) {
         let Some(value) = words.get(next) else {
             continue;
         };
-        if is_setting(line, spans[next].start()) {
+        if settings.binary_search(&spans[next].start()).is_ok() {
             continue;
         }
         let lower = value.trim_end_matches(';').to_ascii_lowercase();
