@@ -84,6 +84,10 @@ commit.
 - Only those files are committed. Other changes in the repository, staged or
   not, stay as they are. Your own git configuration applies: your name and
   email for the commit, your hooks and signing.
+- The repository's hooks are programs that run as you at each commit, also in
+  a scheduled backup. Use a repository that only you can write to, and share
+  it with `git push` (see
+  [What a config backup runs in your git repository](../trust.md#what-a-config-backup-runs-in-your-git-repository)).
 - The app never pushes, pulls or changes branches; pushing is your own git
   business. The folder must already be a repository (`git init`), named by
   its full path and at its top: a subfolder of another repository is
