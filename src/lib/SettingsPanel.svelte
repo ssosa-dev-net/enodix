@@ -1061,13 +1061,15 @@
   }
 
   /**
-   * Whether the item's file sets `row` to something the app cannot read,
-   * and what applies is assumed in its place (#514): it comes from the item
-   * itself, which holds no value for it.
+   * Whether the folder's file sets `row` to something the app cannot read,
+   * and what applies is assumed in its place (#514): it comes from the
+   * folder itself, which holds no value for it. A host with such a value is
+   * not loaded at all.
    */
   function unread(row: Row): boolean {
     const applied = effective ? row.effective(effective) : null;
     return (
+      item.kind === "folder" &&
       applied !== null &&
       isOwn(applied.origin, item) &&
       row.own(saved ?? settings) === ""
@@ -1394,6 +1396,7 @@
   <!-- A retention question (#357) is never folded away. -->
   {@const isSet = (row: Row) =>
     row.own(settings) !== "" ||
+    unread(row) ||
     asks.some((ask) => ask.setting === row.key) ||
     (saved !== undefined && row.own(saved) !== row.own(settings))}
   {@const mine = fold ? rows.filter(isSet) : rows}
