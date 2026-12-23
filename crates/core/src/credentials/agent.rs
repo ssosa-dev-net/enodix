@@ -338,12 +338,28 @@ impl Answer {
     }
 }
 
+impl Request {
+    /// The token it shows, if any.
+    fn token(&self) -> Option<AgentToken> {
+        let token = match self {
+            Self::Status => &None,
+            Self::Profile { token, .. }
+            | Self::Secret { token, .. }
+            | Self::Fetch { token, .. }
+            | Self::Session { token, .. }
+            | Self::Tunnels { token, .. } => token,
+        };
+        token.as_deref().map(AgentToken::from_text)
+    }
+}
+
 /// What the agent answers `asker`'s `request` with, from `store`, as
-/// `access` allows.
+/// `access` allows; `known` is what [`AgentAccess::jobs_known`] said of it.
 fn answer(
     store: &dyn CredentialStore,
     access: &AgentAccess,
     asker: &Asker,
+    known: bool,
     request: Request,
 ) -> Answer {
     let mut fetch = None;
@@ -391,6 +407,7 @@ fn answer(
     let approval = approval.map(AgentApproval::from_text);
     let verdict = match access.check(
         asker,
+        known,
         token.as_ref(),
         approval.as_ref(),
         kind,
@@ -741,6 +758,14 @@ async fn serve_connection<S: AsyncRead + AsyncWrite>(
         let request = serde_json::from_slice::<Request>(&line);
         // A script's line may be a secret it types.
         line.zeroize();
+        // It may come from a job whose processes are not known yet (#486):
+        // whatever it asks for, it is decided on once they are.
+        let known = match &request {
+            Ok(request) if !too_long && !matches!(request, Request::Status) => {
+                access.jobs_known(&asker, request.token().as_ref()).await
+            }
+            _ => true,
+        };
         if let (false, Ok(Request::Tunnels { .. })) = (too_long, &request) {
             let Ok(Request::Tunnels {
                 token,
@@ -780,7 +805,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite>(
                 let access = access.clone();
                 let asker = asker.clone();
                 tokio::task::spawn_blocking(move || {
-                    answer(store.as_ref(), &access, &asker, request)
+                    answer(store.as_ref(), &access, &asker, known, request)
                 })
                 .await
                 .unwrap_or_else(|error| Answer::Failed {
@@ -1881,5 +1906,246 @@ impl fmt::Debug for NamedSecret {
 impl Drop for NamedSecret {
     fn drop(&mut self) {
         self.value.wipe();
+    }
+}
+
+/// Requests that come while a job is being started, the moment made long on
+/// purpose (#486). The rest of the agent is tested from outside
+/// (`tests/credential_agent*.rs`).
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use tempfile::TempDir;
+
+    use super::super::access::{JobGrant, REFUSED, STARTING_WAIT};
+    use super::super::MemoryStore;
+    use super::*;
+
+    const SCOPE: &str = "starting-test";
+    /// Long enough for a request that is not held back to be answered.
+    const A_MOMENT: Duration = Duration::from_millis(400);
+    /// How long an answer that comes may take on a busy machine.
+    const WITHIN: Duration = Duration::from_secs(60);
+
+    /// The app with its workspace open, a job of it about to be started, and
+    /// how often the user was asked (the answer is yes).
+    struct App {
+        _data: TempDir,
+        endpoint: AgentEndpoint,
+        access: Arc<AgentAccess>,
+        questions: Arc<AtomicUsize>,
+        _agent: AgentServer,
+    }
+
+    impl App {
+        fn new() -> Self {
+            let data = TempDir::new().unwrap();
+            let store = MemoryStore::new();
+            let lab = CredentialProfile {
+                name: "lab".into(),
+                username: "lab-user".into(),
+                auth: ProfileAuth::Password {
+                    password: "lab-password".into(),
+                },
+                enable_secret: None,
+            };
+            store.put(SCOPE, &lab).unwrap();
+            store
+                .put_secret(SCOPE, "netbox", &SecretValue::new("t0ken"))
+                .unwrap();
+            let access = AgentAccess::open_to(SCOPE);
+            let questions = Arc::new(AtomicUsize::new(0));
+            let (asked, answering) = (questions.clone(), Arc::downgrade(&access));
+            access.on_question(move |question| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                answering
+                    .upgrade()
+                    .is_some_and(|access| access.answer_question(question.id, true))
+            });
+            let endpoint = AgentEndpoint::for_data_folder(data.path());
+            let agent =
+                AgentServer::start(endpoint.clone(), Arc::new(store), access.clone()).unwrap();
+            Self {
+                _data: data,
+                endpoint,
+                access,
+                questions,
+                _agent: agent,
+            }
+        }
+
+        /// A job whose program is being started now.
+        fn starting(&self) -> JobGrant {
+            let grant = self.access.grant("job", SCOPE, ["lab".to_string()]);
+            grant.starting();
+            grant
+        }
+
+        fn asked(&self) -> usize {
+            self.questions.load(Ordering::SeqCst)
+        }
+
+        /// Asks for the login with `token` from this process, on a thread of
+        /// its own: what comes of it.
+        fn login(&self, token: Option<AgentToken>) -> mpsc::Receiver<Result<String, String>> {
+            let endpoint = self.endpoint.clone();
+            asks(move || {
+                let store = AgentStore::connect_with(&endpoint, token).unwrap().unwrap();
+                let profile = store.get(SCOPE, "lab").map_err(|error| error.0)?;
+                Ok(profile.expect("it is there").username.clone())
+            })
+        }
+    }
+
+    fn asks<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+        let (sender, answer) = mpsc::channel();
+        thread::spawn(move || sender.send(ask()));
+        answer
+    }
+
+    fn waits<T: fmt::Debug>(answer: &mpsc::Receiver<T>) {
+        let early = answer.recv_timeout(A_MOMENT);
+        assert!(early.is_err(), "answered before the job started: {early:?}");
+    }
+
+    /// This process's group, as if it were the job's: this process asks as
+    /// one of the job's. Windows starts no program before it is known
+    /// (`process.rs`).
+    #[cfg(unix)]
+    fn us() -> Option<super::super::Members> {
+        // SAFETY: no arguments, cannot fail.
+        Some(super::super::Members::Group(unsafe { libc::getpgrp() }))
+    }
+
+    /// Whatever a job's process asks for as it starts, with its token or
+    /// without: it waits, and gets what it would get later. None of it is
+    /// put to the user, or taken for a stranger's.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_job_asks_for_as_it_starts_is_answered_once_it_is_known() {
+        let app = App::new();
+        let grant = app.starting();
+        let own = || Some(grant.token().clone());
+        let logins = [app.login(own()), app.login(None)];
+        let secrets = [own(), None].map(|token| {
+            let endpoint = app.endpoint.clone();
+            asks(move || {
+                let store = AgentStore::connect_with(&endpoint, token).unwrap().unwrap();
+                let secret = store.get_secret(SCOPE, "netbox");
+                secret.map(|value| value.unwrap().expose().to_string())
+            })
+        });
+        let sessions = [own(), None].map(|token| {
+            let endpoint = app.endpoint.clone();
+            asks(move || {
+                let sessions = AgentSessions::connect_with(&endpoint, token).unwrap();
+                sessions.unwrap().list().unwrap_err().to_string()
+            })
+        });
+        let (endpoint, token) = (app.endpoint.clone(), grant.token().clone());
+        let tunnels = asks(move || {
+            let hosts = [HostId::new("r1.yaml")];
+            let refused = AgentTunnels::open(&endpoint, &token, &hosts, &[]);
+            refused.expect_err("there are none").to_string()
+        });
+        waits(&tunnels);
+        for answer in &logins {
+            waits(answer);
+        }
+        for answer in &secrets {
+            waits(answer);
+        }
+        for answer in &sessions {
+            waits(answer);
+        }
+
+        grant.admit(us());
+        for answer in logins {
+            assert_eq!(answer.recv_timeout(WITHIN).unwrap().unwrap(), "lab-user");
+        }
+        for answer in secrets {
+            assert_eq!(answer.recv_timeout(WITHIN).unwrap().unwrap(), "t0ken");
+        }
+        // This app offers neither: what it says to one of the job's own.
+        let [with, without] = sessions.map(|answer| answer.recv_timeout(WITHIN).unwrap());
+        assert!(with.contains("offers no live sessions"), "{with}");
+        assert!(without.contains("none was shown"), "{without}");
+        let tunnels = tunnels.recv_timeout(WITHIN).unwrap();
+        assert!(tunnels.contains("opens no tunnels"), "{tunnels}");
+
+        assert_eq!(app.asked(), 0);
+        let recent = app.access.recent();
+        assert_eq!(recent.len(), 7, "{recent:?}");
+        for request in recent {
+            assert_eq!(request.job.as_deref(), Some("job"), "{request:?}");
+            assert!(!request.outside, "{request:?}");
+        }
+    }
+
+    /// A program outside the job waits too, and is then answered as ever:
+    /// after the user's yes, or not at all with the job's token.
+    #[test]
+    fn a_stranger_is_answered_as_ever_once_the_job_is_given_up() {
+        let app = App::new();
+        let grant = app.starting();
+        let stranger = app.login(None);
+        let thief = app.login(Some(grant.token().clone()));
+        waits(&stranger);
+        waits(&thief);
+        assert_eq!(app.asked(), 0);
+
+        drop(grant);
+        assert_eq!(stranger.recv_timeout(WITHIN).unwrap().unwrap(), "lab-user");
+        assert_eq!(app.asked(), 1);
+        let refused = thief.recv_timeout(WITHIN).unwrap().unwrap_err();
+        assert!(refused.contains(REFUSED), "{refused}");
+    }
+
+    /// A token that is no job's is not worth waiting for, and a job that
+    /// runs does not wait for another one to start.
+    #[test]
+    fn what_is_settled_already_does_not_wait_for_a_job_to_start() {
+        let app = App::new();
+        let _starting = app.starting();
+        let asked = Instant::now();
+        let unknown = app.login(Some(AgentToken::from_text("0".repeat(64))));
+        assert!(unknown.recv_timeout(WITHIN).unwrap().is_err());
+        #[cfg(unix)]
+        {
+            let running = app.starting();
+            running.admit(us());
+            for token in [Some(running.token().clone()), None] {
+                let answer = app.login(token).recv_timeout(WITHIN).unwrap();
+                assert_eq!(answer.unwrap(), "lab-user");
+            }
+        }
+        assert!(asked.elapsed() < STARTING_WAIT, "{:?}", asked.elapsed());
+        assert_eq!(app.asked(), 0);
+    }
+
+    /// The wait has an end. What asks may still be the job's, so it is
+    /// refused, never put to the user.
+    #[test]
+    fn a_job_that_takes_too_long_to_start_is_not_waited_for() {
+        let app = App::new();
+        let grant = app.starting();
+        let answers = [None, Some(grant.token().clone())].map(|token| app.login(token));
+        for answer in answers {
+            assert!(answer.recv_timeout(WITHIN).unwrap().is_err());
+        }
+        assert_eq!(app.asked(), 0);
+        let mut why: Vec<_> = app.access.recent().into_iter().map(|r| r.refused).collect();
+        why.sort();
+        assert_eq!(
+            why.iter().flatten().collect::<Vec<_>>(),
+            [
+                "a job was being started, and its processes were not known in time",
+                "the job has not started",
+            ]
+        );
     }
 }

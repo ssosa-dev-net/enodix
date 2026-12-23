@@ -9,9 +9,10 @@
 //!   its own that ends its processes when its last handle closes
 //!   (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and only then runs, so that
 //!   nothing it starts is outside the job (a process cannot leave it: the
-//!   job allows no breakaway). [`Tree::stop`] ends the job's processes;
-//!   the only handle is the [`Tree`]'s, which the system closes when this
-//!   process ends however it ends.
+//!   job allows no breakaway), and whoever must know its processes knows
+//!   them before it runs ([`start_telling`]). [`Tree::stop`] ends the job's
+//!   processes; the only handle is the [`Tree`]'s, which the system closes
+//!   when this process ends however it ends.
 //! - Elsewhere the program leads a session and process group of its own
 //!   ([`crate::python::quiet_command`]), and a keeper forked into that
 //!   group before the program runs waits on a pipe whose only writing end
@@ -167,7 +168,7 @@ mod linux {
 impl Tree {
     /// The program and the processes it starts, as the credential agent
     /// recognises them (#95); `None` when they are not held together.
-    pub(crate) fn members(&self) -> Option<crate::credentials::Members> {
+    fn members(&self) -> Option<crate::credentials::Members> {
         #[cfg(windows)]
         {
             self.job
@@ -191,13 +192,28 @@ impl Tree {
 /// until it runs its own program): that passes in a moment, so it is tried
 /// again for a while.
 pub(crate) fn start(command: &mut Command) -> io::Result<Tree> {
+    start_telling(command, |_| {})
+}
+
+/// [`start`], calling `tell` with the program's processes as the credential
+/// agent recognises them (`None`: they are not held together) as soon as
+/// they can be named: on Windows before the program runs at all; elsewhere
+/// it runs already, as its start is known only once it does (#486). Not
+/// called for a program that could not be started; one that could not be
+/// let run (Windows) is ended after it.
+pub(crate) fn start_telling(
+    command: &mut Command,
+    tell: impl FnOnce(Option<crate::credentials::Members>),
+) -> io::Result<Tree> {
     #[cfg(windows)]
     {
-        windows::start(command)
+        windows::start(command, tell)
     }
     #[cfg(unix)]
     {
-        unix::start(command)
+        let tree = unix::start(command)?;
+        tell(tree.members());
+        Ok(tree)
     }
 }
 
@@ -225,11 +241,14 @@ mod windows {
 
     use super::{Tree, NO_WINDOW};
 
-    pub(super) fn start(command: &mut Command) -> io::Result<Tree> {
+    pub(super) fn start(
+        command: &mut Command,
+        tell: impl FnOnce(Option<crate::credentials::Members>),
+    ) -> io::Result<Tree> {
         // Suspended until it is in the job, so that nothing it starts
-        // escapes the job.
+        // escapes the job, and until `tell` knows it.
         command.creation_flags(NO_WINDOW | CREATE_SUSPENDED);
-        let mut child = command.spawn()?;
+        let child = command.spawn()?;
         let job = new_job().and_then(|job| {
             // SAFETY: both handles are open (the child's until it is
             // waited for, which has not happened).
@@ -246,15 +265,17 @@ mod windows {
                 "a started program is not held with the processes it starts ({error}): it may outlive the app"
             );
         }
-        if let Err(error) = resume(&child) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-        Ok(Tree {
+        let mut tree = Tree {
             child,
             job: job.ok().map(std::sync::Arc::new),
-        })
+        };
+        tell(tree.members());
+        if let Err(error) = resume(&tree.child) {
+            let _ = tree.child.kill();
+            let _ = tree.child.wait();
+            return Err(error);
+        }
+        Ok(tree)
     }
 
     /// A job object that ends its processes when its last handle closes.
@@ -454,5 +475,33 @@ mod unix {
         libc::c_int::try_from(limit.rlim_cur)
             .unwrap_or(MOST_DESCRIPTORS)
             .min(MOST_DESCRIPTORS)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::ffi::OsStr;
+    use std::time::Duration;
+
+    use super::*;
+
+    /// The program does nothing until whoever must know its processes does
+    /// (#486): a script cannot ask the agent before it is known.
+    #[test]
+    fn a_program_runs_only_once_its_processes_are_told() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let ran = folder.path().join("ran.txt");
+        let mut command = crate::python::quiet_command(OsStr::new("cmd.exe"), folder.path());
+        command.args(["/C", "echo ran> ran.txt"]);
+        let mut told = None;
+        let mut tree = start_telling(&mut command, |members| {
+            // Long enough for a program that runs to have written it.
+            std::thread::sleep(Duration::from_millis(500));
+            told = Some((members.is_some(), ran.exists()));
+        })
+        .unwrap();
+        assert_eq!(told, Some((true, false)));
+        assert!(tree.child.wait().unwrap().success());
+        assert!(ran.exists());
     }
 }

@@ -31,6 +31,13 @@
 //! started the asker is still shown on the question, as the system
 //! reports it, for the user's information only.
 //!
+//! A job's program can run, and ask, a moment before the app knows its
+//! processes (#486). So a request that comes while a job is starting waits
+//! until they are known, whoever makes it and whatever it asks for
+//! ([`AgentAccess::jobs_known`]), for [`STARTING_WAIT`] at most; only then
+//! is it decided on. Waiting is all that this adds: one whose wait was in
+//! vain is not put to the user, as it may be the job's.
+//!
 //! A token that is unknown, of a job that ended, or shown by a program
 //! outside its job is refused outright: never treated as no token.
 //!
@@ -58,6 +65,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use tokio::sync::Notify;
 
 use super::SecretLookups;
 use crate::names;
@@ -85,6 +93,11 @@ pub const REFUSAL_DELAY: Duration = Duration::from_millis(25);
 /// How long a request from outside every job waits for the user's answer
 /// before it is refused.
 pub const QUESTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a request that comes while a job is starting waits at most for
+/// the job's processes to be known (#486). It takes a moment, unless the
+/// machine is overloaded.
+pub(crate) const STARTING_WAIT: Duration = Duration::from_secs(5);
 
 /// How many requests may wait for the user's answer at once, all programs
 /// together; more are refused at once (the agent's threads are not all
@@ -380,6 +393,9 @@ impl Asker {
 enum Held {
     /// The job's processes have not started yet.
     NotStarted,
+    /// They are being started: they may run already, and not be known yet
+    /// (#486).
+    Starting,
     /// They run, held together as `Members`.
     Members(Members),
     /// They run, but are not held together (no job object could be made,
@@ -520,6 +536,33 @@ impl Default for State {
 }
 
 impl State {
+    /// The jobs being started whose processes are to be known before a
+    /// request of `asker` showing `token` is decided on (#486), by their
+    /// grants' ids. None for a process of a job that is known, nor with a
+    /// token that is no running job's: these are decided on at once.
+    fn starting_for(&self, asker: &Asker, token: Option<&AgentToken>) -> Vec<u64> {
+        let starting: Vec<u64> = self
+            .grants
+            .values()
+            .filter(|grant| matches!(grant.held, Held::Starting))
+            .map(|grant| grant.id)
+            .collect();
+        if starting.is_empty()
+            || token.is_some_and(|token| !self.grants.contains_key(token))
+            || self.grants.values().any(|grant| grant.has(asker))
+        {
+            return Vec::new();
+        }
+        starting
+    }
+
+    /// Whether one of the jobs `ids` is still being started.
+    fn still_starting(&self, ids: &[u64]) -> bool {
+        self.grants
+            .values()
+            .any(|grant| matches!(grant.held, Held::Starting) && ids.contains(&grant.id))
+    }
+
     /// The running job's grant `id`.
     fn grant_of(&mut self, id: u64) -> Option<&mut Grant> {
         self.grants.values_mut().find(|grant| grant.id == id)
@@ -605,6 +648,8 @@ pub struct AgentAccess {
     state: Mutex<State>,
     /// Woken when the user answers a question.
     answers: Condvar,
+    /// Woken when a job's processes are known, or its grant ends (#486).
+    started: Notify,
     listener: Mutex<Option<Listener>>,
     questioner: Mutex<Option<Questioner>>,
     closer: Mutex<Option<Closer>>,
@@ -876,6 +921,30 @@ impl AgentAccess {
         }
     }
 
+    /// Waits until the processes of every job that is being started now are
+    /// known, or the job is given up (#486): a request of `asker` showing
+    /// `token` is decided on only then, as it may be one of theirs. `false`
+    /// if they were not known within [`STARTING_WAIT`]. A job started later
+    /// is not waited for: the asker ran before it.
+    pub(crate) async fn jobs_known(&self, asker: &Asker, token: Option<&AgentToken>) -> bool {
+        let starting = self.lock().starting_for(asker, token);
+        if starting.is_empty() {
+            return true;
+        }
+        let known = async {
+            loop {
+                // Listening before looking: no wake is missed between them.
+                let mut woken = std::pin::pin!(self.started.notified());
+                woken.as_mut().enable();
+                if !self.lock().still_starting(&starting) {
+                    return;
+                }
+                woken.await;
+            }
+        };
+        tokio::time::timeout(STARTING_WAIT, known).await.is_ok()
+    }
+
     /// The script run `asker` belongs to, proven by `token` (#161): only a
     /// process of a running job, showing that job's own token, may reach
     /// the app's live sessions. No token, a token of another job or of none,
@@ -1041,12 +1110,15 @@ impl AgentAccess {
 
     /// Whether `asker`, showing `token` and `approval`, may have the
     /// `kind` called `name` in `scope`: `Ok` if so (with the approval a
-    /// yes just handed out, if one did), else why not. The request is kept
+    /// yes just handed out, if one did), else why not. `known` is what
+    /// [`Self::jobs_known`] said of it. The request is kept
     /// and reported either way: refused at once, else once the store has
     /// answered ([`Self::answered`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn check(
         &self,
         asker: &Asker,
+        known: bool,
         token: Option<&AgentToken>,
         approval: Option<&AgentApproval>,
         kind: AgentRequestKind,
@@ -1056,6 +1128,14 @@ impl AgentAccess {
         let (job, outside, decision) = {
             let state = self.lock();
             decide(&state, asker, token, approval, kind, scope, name)
+        };
+        let decision = match decision {
+            // It may be a process of a job that is still not known: that
+            // gets its job's logins only, and is never the user's question.
+            Decision::Allow | Decision::Ask if outside && !known => Decision::Refuse(
+                "a job was being started, and its processes were not known in time".into(),
+            ),
+            decision => decision,
         };
         let mut verdict = Verdict {
             job,
@@ -1504,7 +1584,7 @@ fn decide(
                 ),
                 Some(grant) => {
                     let why = match &grant.held {
-                        Held::NotStarted => "the job has not started".to_string(),
+                        Held::NotStarted | Held::Starting => "the job has not started".to_string(),
                         Held::Unheld => unheld().to_string(),
                         Held::Members(_) => {
                             "the asking program is not one of the job's processes".to_string()
@@ -1637,6 +1717,15 @@ impl JobGrant {
         )
     }
 
+    /// The job's processes are about to be started: until [`Self::admit`]
+    /// says which they are, or this is dropped, a request that may be one of
+    /// theirs waits (#486).
+    pub(crate) fn starting(&self) {
+        if let Some(grant) = self.access.lock().grants.get_mut(&self.token) {
+            grant.held = Held::Starting;
+        }
+    }
+
     /// The job's processes are started, held together as `members`
     /// (`None`: they could not be): from now on they, and only they, are
     /// answered.
@@ -1647,12 +1736,14 @@ impl JobGrant {
                 None => Held::Unheld,
             };
         }
+        self.access.started.notify_waiters();
     }
 }
 
 impl Drop for JobGrant {
     fn drop(&mut self) {
         let grant = self.access.lock().grants.remove(&self.token);
+        self.access.started.notify_waiters();
         if let Some(grant) = grant {
             if let Some(lookups) = grant.lookups {
                 lookups.end();
@@ -2047,6 +2138,7 @@ mod tests {
         let why = access
             .check(
                 &somebody(),
+                true,
                 Some(grant.token()),
                 None,
                 AgentRequestKind::Profile,
@@ -2059,6 +2151,7 @@ mod tests {
         let why = access
             .check(
                 &somebody(),
+                true,
                 Some(grant.token()),
                 None,
                 AgentRequestKind::Profile,
