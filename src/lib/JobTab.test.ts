@@ -4,10 +4,11 @@
 // job and a file job into the definition's file folder.
 
 import { mount, unmount } from "svelte";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import JobTab from "./JobTab.svelte";
 import { approvalChanges } from "./approvals.svelte";
-import { addDraft, type JobKind } from "./jobTabs.svelte";
+import { addDraft, jobDrafts, type JobKind } from "./jobTabs.svelte";
+import { apply, liveJobs } from "./jobs.svelte";
 import { stateText, type JobStep, type ShownPlan } from "./jobs";
 import type { PlatformInUse, WorkspaceView } from "./workspace";
 import { inventory } from "./inventory.svelte";
@@ -651,6 +652,7 @@ test("a host waiting for its serial port says which (#134)", () => {
         done: "Done",
         alreadyThere: "Already there",
         failed: "Failed",
+        notTried: "Not tried",
         cancelled: "Cancelled",
       },
     ),
@@ -804,4 +806,112 @@ test("a snippet with steps shows its steps and how each host runs them, and pre-
   } finally {
     inventory.workspace = null;
   }
+});
+
+describe("a password one host refuses is not sent to the others (#488)", () => {
+  /** A pre-flight of r1, r2 and r3. */
+  function three(): ShownPlan {
+    const plan = planned(1, SNIPPET, true);
+    plan.hosts = ["r1", "r2", "r3"].map((name) => ({
+      ...plan.hosts[0],
+      id: `${name}.yaml`,
+      name,
+    }));
+    return plan;
+  }
+
+  const anyway = () =>
+    document.querySelector<HTMLInputElement>('[name="job-go-on-anyway"]');
+
+  beforeEach(() => {
+    liveJobs.jobs = [];
+    shell.answer("jobs_live", () => []);
+    shell.answer("jobs_forget_finished", () => null);
+    shell.answer("job_start", () => ({ id: 1, run: "run-1" }));
+  });
+
+  test("the hosts that were not tried say so, and Go on anyway plans them again", async () => {
+    const again = {
+      ...three(),
+      id: 7,
+      hosts: three().hosts.slice(1),
+    } as ShownPlan;
+    shell.answer("job_run_again", () => ({
+      target: { kind: "hosts", ids: ["r2.yaml", "r3.yaml"] },
+      plan: again,
+    }));
+    mountPlan(three());
+    await settle();
+    expect(anyway()?.checked).toBe(false);
+    start().click();
+    await settle();
+    expect(shell.called("job_start")[0]?.args).toMatchObject({
+      goOnAnyway: false,
+    });
+
+    const reason = "r1 refused the password";
+    const live = liveJobs.jobs.find((job) => job.id === 1)!;
+    const refused = "the device refused the login";
+    apply(live, {
+      kind: "state",
+      host: "r1.yaml",
+      state: { kind: "failed", reason: refused },
+    });
+    for (const host of ["r2.yaml", "r3.yaml"])
+      apply(live, { kind: "state", host, state: { kind: "notTried", reason } });
+    await settle();
+    // Not offered while hosts still run.
+    expect(document.querySelector("[data-job-not-tried]")).toBeNull();
+    live.finished = true;
+    await settle();
+
+    const row = document.querySelector('[data-job-result="r2.yaml"]');
+    expect(row?.textContent).toContain("Not tried");
+    expect(row?.querySelector("[data-job-reason]")?.textContent).toBe(reason);
+    expect(document.body.textContent?.replace(/\s+/g, " ")).toContain(
+      "0 done, 1 failed, 2 not tried of 3.",
+    );
+    expect(
+      document.querySelector("[data-job-not-tried]")?.textContent,
+    ).toContain("2 hosts were not tried");
+
+    document.querySelector<HTMLButtonElement>("[data-job=anyway]")!.click();
+    await settle();
+    expect(shell.called("job_run_again")[0]?.args).toEqual({
+      run: "run-1",
+      notTried: true,
+    });
+    const draft = Object.values(jobDrafts).find(
+      (draft) => draft.planned?.id === 7,
+    );
+    expect(draft?.goOnAnyway).toBe(true);
+    expect(draft?.label).toBe("2 hosts");
+  });
+
+  test("a pre-flight opened with it has the box ticked, and starts so", async () => {
+    const subject = addDraft({
+      kind: "snippet",
+      target: { kind: "hosts", ids: ["r2.yaml", "r3.yaml"] },
+      label: "2 hosts",
+      planned: three(),
+      goOnAnyway: true,
+    });
+    component = mount(JobTab, {
+      target: document.body.appendChild(document.createElement("div")),
+      props: { subject, onclose: () => {} },
+    });
+    await settle();
+    expect(anyway()?.checked).toBe(true);
+    start().click();
+    await settle();
+    expect(shell.called("job_start")[0]?.args).toMatchObject({
+      goOnAnyway: true,
+    });
+  });
+
+  test("a job on one host has nothing to go on with", async () => {
+    mountPlan(planned(1, SNIPPET, true));
+    await settle();
+    expect(anyway()).toBeNull();
+  });
 });

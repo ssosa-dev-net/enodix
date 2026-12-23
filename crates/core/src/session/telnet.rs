@@ -241,7 +241,8 @@ pub(super) async fn run(
     let answers = link.login_answers_now();
     let mut secret = (target.line.local_echo != LocalEcho::Off)
         .then(|| login_answer::SecretQuestion::new(answers.as_ref()));
-    let mut login = answers.and_then(login_answer::LoginWatch::of);
+    let mut login =
+        answers.and_then(|answers| link.login_watch(answers, &target.host, target.port));
     // Whether the definition is approved, for what is typed to be hidden,
     // if that could not be read now; it may be long after the login.
     let unsettled = secret
@@ -376,6 +377,10 @@ pub(super) async fn run(
                         break CloseReason::ClosedLocally;
                     }
                     link.report(SessionEvent::LoginAnswered(answered));
+                }
+                let held = login.as_mut().and_then(login_answer::LoginWatch::held);
+                if let Some(reason) = held.and_then(|why| link.login_held(why)) {
+                    break reason;
                 }
             }
             // What was typed during a transfer goes before anything else.

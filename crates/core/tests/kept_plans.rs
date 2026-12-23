@@ -349,6 +349,7 @@ fn a_started_jobs_record_holds_no_login() {
         &JobEvent::Finished(JobReport {
             hosts: Vec::new(),
             file: None,
+            logins: Vec::new(),
         }),
     );
 

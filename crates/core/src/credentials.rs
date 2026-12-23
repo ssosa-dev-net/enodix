@@ -1255,11 +1255,22 @@ impl<'a> Profiles<'a> {
     }
 
     /// The profile `name` is another now, or gone: nothing new goes over a
-    /// jump host's connection that logged in with it (#125).
+    /// jump host's connection that logged in with it (#125), and a schedule
+    /// held because of its password tries it again (#488).
     fn no_longer_as(&self, name: &str) {
         if let Some((jumps, _)) = &self.shared_jumps {
             jumps.profile_changed(&self.scope, name);
         }
+        if let Some(places) = &self.places {
+            // Not kept: the schedule stays held until it is started by hand.
+            let _ = places.profile_changed(&self.scope, name);
+        }
+    }
+
+    /// When the profile `name` was last saved, renamed or deleted on this
+    /// computer, as far as that is kept ([`Self::with_places`]; #488).
+    pub fn changed_at(&self, name: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        self.places.as_ref()?.profile_changed_at(&self.scope, name)
     }
 
     /// How the host `id` logs in over the protocol its settings resolve

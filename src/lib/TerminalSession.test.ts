@@ -157,6 +157,8 @@ async function openTab(
     /** The record's break sequence (#136). */
     breakSequence?: string;
     onpasswordlogin?: (reason: string) => void;
+    /** It is one of several opened in one go, at that time (#488). */
+    together?: number;
   } = {},
 ) {
   const answer = () => {
@@ -187,6 +189,7 @@ async function openTab(
         target: { kind: "host", id: "edge-1", credentials: null },
         name: "edge-1",
         title: "admin@edge-1",
+        together: props.together,
       },
       tab: 1,
       groupSize: props.groupSize ?? null,
@@ -3953,6 +3956,13 @@ describe("a login answered from the credential profile (#131)", () => {
   });
 });
 
+test("a tab opened with others says how long ago they were asked for (#488)", async () => {
+  await openTab({ together: performance.now() - 1500 });
+  const { together } = shell.called("session_open")[0].args;
+  expect(together).toBeGreaterThanOrEqual(1500);
+  expect(Number.isInteger(together)).toBe(true);
+});
+
 describe("a session over a shared connection to a jump host (#125)", () => {
   const marker = () =>
     document.querySelector<HTMLElement>("[data-session-shared-jump]");
@@ -3973,6 +3983,7 @@ describe("a session over a shared connection to a jump host (#125)", () => {
     expect(marker()?.textContent?.trim()).toBe("shared connection");
     expect(marker()?.title).toContain("bastion as admin, logged in at");
     expect(shell.called("session_open")[0].args.restored).toBe(false);
+    expect(shell.called("session_open")[0].args.together).toBeNull();
 
     // Its menu closes them, asking first.
     shell.answer("shared_jumps_in_use", () => ({

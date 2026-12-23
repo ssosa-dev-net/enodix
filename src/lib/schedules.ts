@@ -234,14 +234,18 @@ export function lastOutcome(
   const failed = run.hosts.filter(
     (host) => host.state.kind === "failed" || host.state.kind === "cancelled",
   ).length;
-  const done = run.hosts.length - failed;
-  return failed > 0
-    ? {
-        run,
-        kind: "failed",
-        text: `${done} done, ${failed} failed`,
-        needsReview: false,
-      }
+  // Held, as a host refused the password in this run or the last (#488).
+  const notTried = run.hosts.filter(
+    (host) => host.state.kind === "notTried",
+  ).length;
+  const done = run.hosts.length - failed - notTried;
+  const text = [
+    `${done} done`,
+    ...(failed ? [`${failed} failed`] : []),
+    ...(notTried ? [`${notTried} not tried`] : []),
+  ].join(", ");
+  return failed + notTried > 0
+    ? { run, kind: "failed", text, needsReview: false }
     : { run, kind: "ok", text: `${done} done`, needsReview: false };
 }
 

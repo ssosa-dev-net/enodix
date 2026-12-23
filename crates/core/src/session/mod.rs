@@ -22,6 +22,8 @@ mod jump_login;
 pub(crate) mod kept_login;
 mod local;
 mod login_answer;
+mod login_gate;
+mod login_methods;
 mod modem;
 mod origin;
 mod output;
@@ -101,6 +103,9 @@ pub use login_answer::{
     DEFAULT_USERNAME_PROMPT, MAX_OUTPUT as LOGIN_ANSWER_MAX_OUTPUT,
     MAX_TIME as LOGIN_ANSWER_MAX_TIME, SETTLE as LOGIN_ANSWER_SETTLE,
 };
+pub use login_gate::{HeldLogin, NotTried};
+pub(crate) use login_gate::{LoginGate, LoginRun, ProfileOutcome};
+pub use login_methods::{LoginMethods, FILE_NAME as LOGIN_METHODS_FILE};
 pub use modem::{
     Announced, ModemProtocol, ReceiveLimits, TransferAction, TransferDirection, TransferError,
     TransferQuestion, TransferRequest, TransferState, TransferStatus, TransferTimeouts,
@@ -1474,6 +1479,11 @@ pub enum OpenError {
     /// started.
     #[error("{0}")]
     Forbidden(Forbidden),
+    /// The login's password was not sent (#488): another host that logs in
+    /// with it, of the same job or opened at the same time, did not take
+    /// it, and sending it to every host could lock the account.
+    #[error("not tried: {0}")]
+    NotTried(NotTried),
 }
 
 /// The step of opening a session at which the device (or the jump host
@@ -1623,6 +1633,10 @@ impl OpenError {
                 crate::known_hosts::certificate_entry_name(host, *port),
                 crate::known_hosts::CERTIFICATES_FILE_NAME,
             ),
+            Self::NotTried(_) => "Change the password in the Credentials view, then connect \
+                again. If this device has another account of its own, connect to it by itself: \
+                a host you connect to by hand is always tried."
+                .into(),
             Self::JumpHost { name, error } => {
                 return error.advice().map(|advice| {
                     let mut chars = advice.chars();
@@ -1718,9 +1732,22 @@ impl OpenError {
     /// asked again by itself.
     pub(crate) fn nothing_was_sent(&self) -> bool {
         match self {
-            Self::SecretManager(_) | Self::SecurityKey { .. } => true,
+            Self::SecretManager(_) | Self::SecurityKey { .. } | Self::NotTried(_) => true,
             Self::JumpHost { error, .. } => error.nothing_was_sent(),
             _ => self.allows_auto_reconnect(),
+        }
+    }
+
+    /// Why it was not tried, for one whose password another host did not
+    /// take (#488): the login of the host itself, or of a jump host on the
+    /// way.
+    pub fn not_tried(&self) -> Option<String> {
+        match self {
+            Self::NotTried(why) => Some(why.to_string()),
+            Self::JumpHost { name, error } => error
+                .not_tried()
+                .map(|why| format!("{why}, which the jump host {name} asks for too")),
+            _ => None,
         }
     }
 
@@ -1965,6 +1992,9 @@ struct Inner {
     step_runs: SessionSet,
     /// The connections to jump hosts its sessions share (#125).
     shared_jumps: SharedJumps,
+    /// What the logins that nobody sits at ask before they send a stored
+    /// password (#488).
+    login_gate: LoginGate,
     /// The serial ports jobs hold (#134), by name: one job's host at a
     /// time on each ([`SessionManager::claim_serial_port`]).
     serial_claims: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -2207,6 +2237,7 @@ impl SessionManager {
                 multi_send: MultiSendSessions::default(),
                 step_runs: SessionSet::default(),
                 shared_jumps: SharedJumps::new(),
+                login_gate: LoginGate::new(LoginMethods::in_memory()),
                 serial_claims: Mutex::default(),
                 held_logins: Mutex::default(),
             }),
@@ -2261,6 +2292,22 @@ impl SessionManager {
             .expect("the pause is set on a new manager")
             .group_line_pause = pause;
         self
+    }
+
+    /// This manager, keeping how each device took a stored password in
+    /// `methods` (by default, in memory only, #488). Call it on a new
+    /// manager, before cloning it.
+    pub fn with_login_methods(mut self, methods: LoginMethods) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("login methods are set on a new manager")
+            .login_gate = LoginGate::new(methods);
+        self
+    }
+
+    /// What the logins of its jobs ask before they send a stored password
+    /// (#488).
+    pub(crate) fn login_gate(&self) -> &LoginGate {
+        &self.inner.login_gate
     }
 
     /// The sessions in the multi-send group, which anti-idle strings are
@@ -3072,11 +3119,9 @@ impl SessionManager {
         if !automatic {
             entry.jump_closes = JumpAccess::closes_now(entry.target.jump_hosts());
         }
-        let jumps = JumpAccess::new(
-            entry.options.jumps.take_for_opening(),
-            automatic,
-            entry.jump_closes,
-        );
+        let mut how = entry.options.jumps.take_for_opening();
+        how.log_in_through(&self.inner.login_gate, automatic, entry.origin.as_ref());
+        let jumps = JumpAccess::new(how, automatic, entry.jump_closes);
         let logins_as_of = self.logins_generation();
         // A connection that would send a stored login once the user has
         // answered a card ends if the vault locks meanwhile (#355).
@@ -3179,6 +3224,9 @@ impl SessionManager {
                 }
                 SessionTarget::Telnet(mut target) | SessionTarget::Raw(mut target) => 'telnet: {
                     let (host, port) = (target.host.clone(), target.port);
+                    if let Some(held) = link.console_held(&host, port) {
+                        break 'telnet held;
+                    }
                     if !link
                         .settle_anti_idle(&mut target.anti_idle, &host, port)
                         .await
@@ -3193,7 +3241,10 @@ impl SessionManager {
                         port: target.port.trim().to_string(),
                     })
                 }
-                SessionTarget::Serial(target) => serial::run(target, serial_ports, &mut link).await,
+                SessionTarget::Serial(target) => match link.console_held(target.port.trim(), 0) {
+                    Some(held) => held,
+                    None => serial::run(target, serial_ports, &mut link).await,
+                },
                 SessionTarget::Local(target) => local::run_shell(target, &mut link).await,
                 SessionTarget::SystemSsh(target) => {
                     system_ssh::run(target, known_hosts, &mut link).await
@@ -4145,10 +4196,6 @@ impl LockGate {
 }
 
 impl Link {
-    /// A watch of this connection's first output for the device's login
-    /// questions, if the session answers them (#131). The answers move
-    /// into it: once the watch ends (30 s at most) they are wiped, not
-    /// kept for the life of the connection (#355).
     /// Whether the vault was locked since this connection's login was
     /// read: its login watch answers nothing more (#355).
     fn login_locked(&self) -> bool {
@@ -4210,9 +4257,64 @@ impl Link {
         }
     }
 
-    fn login_watch(&mut self) -> Option<login_answer::LoginWatch> {
-        self.login_answers_now()
-            .and_then(login_answer::LoginWatch::of)
+    /// A watch of this connection's first output for the device's login
+    /// questions, if the session answers them with `answers` (#131). The
+    /// answers move into it: once the watch ends (30 s at most) they are
+    /// wiped, not kept for the life of the connection (#355). The device is
+    /// at `host` and `port` (a serial port's name, and 0).
+    fn login_watch(
+        &self,
+        answers: LoginAnswers,
+        host: &str,
+        port: u16,
+    ) -> Option<login_answer::LoginWatch> {
+        let pass = self.console_pass(&answers, host, port);
+        login_answer::LoginWatch::of(answers).map(|watch| watch.through(pass))
+    }
+
+    /// The way of the password in `answers` through the gate (#488), unless
+    /// a person asked for this one login.
+    fn console_pass(
+        &self,
+        answers: &LoginAnswers,
+        host: &str,
+        port: u16,
+    ) -> Option<login_gate::LoginPass> {
+        let run = self.jumps.logins().filter(|run| !run.is_by_hand())?;
+        Some(run.pass(&login_gate::StoredLogin {
+            console: true,
+            host,
+            port,
+            username: &answers.username,
+            password: answers.password()?,
+            jump_host: None,
+        }))
+    }
+
+    /// Why a console is not connected to at all (#488): a job's, whose
+    /// password another host did not take.
+    fn console_held(&self, host: &str, port: u16) -> Option<CloseReason> {
+        if !self.jumps.unattended() {
+            return None;
+        }
+        let answers = self.login_answers.as_ref()?;
+        match self.console_pass(answers, host, port)?.look(false) {
+            login_gate::Look::Held(why) => Some(CloseReason::Failed(OpenError::NotTried(why))),
+            login_gate::Look::Go | login_gate::Look::Wait(_) => None,
+        }
+    }
+
+    /// The device's login question is left as it is, as another host did not
+    /// take the password (#488): the session ends, unless a person is there
+    /// to answer it.
+    fn login_held(&mut self, why: NotTried) -> Option<CloseReason> {
+        if self.jumps.unattended() {
+            return Some(CloseReason::Failed(OpenError::NotTried(why)));
+        }
+        self.say(&format!(
+            "the login was not answered: {why}, and sending it to every host could lock the account"
+        ));
+        None
     }
 
     /// The login answers for the connection that starts now, taken out: by
@@ -4353,6 +4455,8 @@ impl Link {
             ids,
             password_refused: Arc::default(),
             trying: None,
+            pass: None,
+            again: None,
             automatic: self.automatic,
             jumps: self.jumps.clone(),
             attended: self.attended && !self.jumps.unattended(),
@@ -4711,6 +4815,8 @@ pub(crate) async fn open_jump_chain_unattended(
         ids,
         password_refused: Arc::default(),
         trying: None,
+        pass: None,
+        again: None,
         automatic: false,
         jumps: jumps.clone(),
         attended: false,
@@ -4795,6 +4901,13 @@ struct Prompter {
     password_refused: Arc<AtomicBool>,
     /// The secret manager's password the hop being logged in to gets (#177).
     trying: Option<Arc<TriedPassword>>,
+    /// The stored password of the hop being logged in to, on its way
+    /// through the gate (#488). `None`: it has none, or nothing holds it.
+    pass: Option<login_gate::LoginPass>,
+    /// Set once a device hung up while the login waited for another to find
+    /// out about the password, before anything of it went (#488): how often,
+    /// and whether it is to be connected to again.
+    again: Option<login_gate::ConnectAgain>,
     /// The session reconnects by itself: a hop's secret manager is asked
     /// only once the hop answers (#468).
     automatic: bool,
@@ -4853,9 +4966,12 @@ impl UserWait {
 impl Prompter {
     /// The server being logged in to does not take the login's own
     /// password; a jump host's is another login's.
-    fn refused_password(&self) {
+    fn refused_password(&mut self) {
         if self.jump_host.is_none() {
             self.password_refused.store(true, Ordering::SeqCst);
+        }
+        if let Some(pass) = &mut self.pass {
+            pass.refused();
         }
         // At once: the question that follows may stay open a while.
         if let Some(tried) = &self.trying {

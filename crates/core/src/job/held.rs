@@ -19,9 +19,10 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::gated::{self, ProfileLogin};
 use super::{HostWork, PlannedHost};
 use crate::credentials::SecretLookups;
-use crate::session::{HeldLogins, SessionManager};
+use crate::session::{HeldLogins, LoginRun, SessionManager};
 
 /// Why a host of a running job did not connect after the vault was locked.
 pub const HOST_VAULT_LOCKED: &str =
@@ -44,17 +45,25 @@ pub(super) struct JobLogins {
     /// out.
     as_of: u64,
     hosts: Vec<Mutex<Slot>>,
+    /// The hosts' places in the plan, in the order they start (#488).
+    order: Vec<usize>,
+    /// What the logins ask before they send a password (#488).
+    run: LoginRun,
 }
 
 impl JobLogins {
     /// Moves the logins out of `hosts` (whose works keep everything else)
     /// into the job's, which `manager` drops when the vault is locked. If
-    /// it was locked since `as_of`, they are dropped at once.
+    /// it was locked since `as_of`, they are dropped at once. The logins go
+    /// through `run`.
     pub(super) fn hold(
         manager: &SessionManager,
         as_of: u64,
         hosts: &mut [PlannedHost],
+        run: LoginRun,
     ) -> Arc<Self> {
+        let mut order: Vec<usize> = (0..hosts.len()).collect();
+        order.sort_by_cached_key(|&index| !gated::worked_before(&run, &hosts[index].work));
         // What a secret manager keeps is asked for once in the job (#177).
         let mut lookups: Option<SecretLookups> = None;
         let slots = hosts
@@ -73,6 +82,8 @@ impl JobLogins {
             manager: manager.clone(),
             as_of,
             hosts: slots,
+            order,
+            run,
         });
         let held: Arc<dyn HeldLogins> = logins.clone();
         if manager.hold_logins(Arc::downgrade(&held), as_of) {
@@ -85,6 +96,22 @@ impl JobLogins {
     /// ([`SessionManager::open_with_as_of`]).
     pub(super) fn as_of(&self) -> u64 {
         self.as_of
+    }
+
+    /// `hosts`, the plan's, with their places in it, in the order they
+    /// start: those whose login was accepted before go first, since the
+    /// first one's password may hold the others' (#488).
+    pub(super) fn likeliest_first(&self, hosts: Vec<PlannedHost>) -> Vec<(usize, PlannedHost)> {
+        let mut hosts: Vec<Option<PlannedHost>> = hosts.into_iter().map(Some).collect();
+        self.order
+            .iter()
+            .filter_map(|&index| Some((index, hosts.get_mut(index)?.take()?)))
+            .collect()
+    }
+
+    /// What the logins with each credential profile came to so far (#488).
+    pub(super) fn outcomes(&self) -> Vec<ProfileLogin> {
+        gated::profile_logins(&self.run)
     }
 
     /// Whether the vault was locked since the plan was worked out: a
@@ -194,12 +221,22 @@ mod tests {
         }
     }
 
+    fn a_run(manager: &SessionManager) -> LoginRun {
+        let as_of = manager.logins_generation();
+        manager.login_gate().job(false, manager.lock_gate(as_of))
+    }
+
     #[test]
     fn held_logins_leave_the_hosts_and_a_lock_wipes_every_slot() {
         let manager = SessionManager::new(KnownHosts::in_memory());
         let mut hosts = planned_hosts();
         assert!(hosts.iter().all(|host| host.work.holds_logins()));
-        let logins = JobLogins::hold(&manager, manager.logins_generation(), &mut hosts);
+        let logins = JobLogins::hold(
+            &manager,
+            manager.logins_generation(),
+            &mut hosts,
+            a_run(&manager),
+        );
         for host in &hosts {
             assert!(!host.work.holds_logins(), "{} keeps a login", host.id);
             assert!(host.work.lines.is_empty());
@@ -244,7 +281,7 @@ mod tests {
         let as_of = manager.logins_generation();
         manager.forget_logins();
         let mut hosts = planned_hosts();
-        let logins = JobLogins::hold(&manager, as_of, &mut hosts);
+        let logins = JobLogins::hold(&manager, as_of, &mut hosts, a_run(&manager));
         for slot in &logins.hosts {
             assert!(matches!(*slot.lock().unwrap(), Slot::Forgotten));
         }

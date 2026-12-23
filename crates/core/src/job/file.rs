@@ -21,6 +21,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
 
+use super::gated;
 use super::held::JobLogins;
 use super::{
     HostResult, HostState, JobEvent, JobPlan, JobReport, PlannedFile, PlannedHost, SentFile,
@@ -71,10 +72,9 @@ pub(super) fn spawn(
     });
     let room = Arc::new(Semaphore::new(parallel));
     let transfers = Transfers::new();
-    let tasks: Vec<_> = plan
-        .hosts
+    let mut tasks: Vec<_> = logins
+        .likeliest_first(plan.hosts)
         .into_iter()
-        .enumerate()
         .map(|(index, host)| {
             let named = (host.id.clone(), host.name.clone());
             let login = (logins.clone(), index);
@@ -83,7 +83,7 @@ pub(super) fn spawn(
                 events: events.clone(),
                 transfers: transfers.clone(),
                 known_hosts: known_hosts.clone(),
-                jumps: JumpUse::of_job(jumps),
+                jumps: JumpUse::of_job(jumps).for_host(&host.name, host.work.profile.as_deref()),
                 file: file.clone(),
                 reference: reference.clone(),
                 overwrite,
@@ -91,14 +91,16 @@ pub(super) fn spawn(
                 approvals: approvals.clone(),
             };
             (
+                index,
                 named,
                 tokio::spawn(sender.run(host, login, room.clone(), cancel.clone())),
             )
         })
         .collect();
+    tasks.sort_by_key(|(index, ..)| *index);
     tokio::spawn(async move {
         let mut hosts = Vec::with_capacity(tasks.len());
-        for ((id, name), task) in tasks {
+        for (_, (id, name), task) in tasks {
             let result = task.await.unwrap_or_else(|error| {
                 let state = HostState::Failed {
                     reason: format!("the job stopped on this host: {error}"),
@@ -139,6 +141,7 @@ pub(super) fn spawn(
         let _ = events.send(JobEvent::Finished(JobReport {
             hosts,
             file: Some(file),
+            logins: logins.outcomes(),
         }));
     });
 }
@@ -265,7 +268,7 @@ pub(super) async fn open_link(
     let connection =
         FileConnection::open_unattended_using(target, known_hosts.clone(), jumps.clone())
             .await
-            .map_err(|error| failed(error.to_string()))?;
+            .map_err(|error| gated::not_opened(&error))?;
     // A lock while it logged in (#96): the connection is not the
     // manager's, so nothing refused it; it is closed before it is used.
     if logins.locked() {

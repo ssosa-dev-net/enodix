@@ -57,6 +57,7 @@ use russh::Disconnect;
 use tokio::sync::{mpsc, watch};
 
 use super::hop_channel::HopCut;
+use super::login_gate::{LoginGate, LoginRun};
 use super::proxy_command::{CommandGuard, ProxyCommandKey};
 use super::ssh::{self, Client};
 use super::{
@@ -271,6 +272,13 @@ pub struct JumpUse {
     /// refused a moment ago is not tried again.
     restored: bool,
     job: Option<JobJumps>,
+    /// Since when it is opened with others the user asked for in one go
+    /// (#488).
+    together: Option<Instant>,
+    /// What its logins ask before they send a stored password (#488):
+    /// `None` until it is opened, and for one that a person asked for and
+    /// no manager opens (a file connection, a tunnel).
+    logins: Option<LoginRun>,
 }
 
 impl JumpUse {
@@ -287,7 +295,47 @@ impl JumpUse {
     pub(super) fn take_for_opening(&mut self) -> Self {
         let now = self.clone();
         self.restored = false;
+        self.together = None;
         now
+    }
+
+    /// The same, for one of many tabs that the user asked for in one go
+    /// `ago` (#488): one of them finds out whether a stored password is
+    /// right before the others send it.
+    pub fn together(self, ago: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            together: Some(now.checked_sub(ago).unwrap_or(now)),
+            ..self
+        }
+    }
+
+    /// The same, for the host `name` that logs in with `profile` (#488).
+    pub(crate) fn for_host(mut self, name: &str, profile: Option<&str>) -> Self {
+        self.logins = self.logins.map(|run| run.for_host(name, profile));
+        self
+    }
+
+    /// It is opened now by a manager whose gate is `gate`, to a workspace
+    /// host if `origin` says which (#488).
+    pub(super) fn log_in_through(
+        &mut self,
+        gate: &LoginGate,
+        automatic: bool,
+        origin: Option<&super::HostOrigin>,
+    ) {
+        if self.logins.is_some() {
+            return;
+        }
+        let run = match self.together {
+            _ if automatic => gate.by_itself(),
+            Some(since) => gate.together(since),
+            None => gate.by_hand(),
+        };
+        self.logins = Some(match origin {
+            Some(origin) => run.for_host(origin.name(), None),
+            None => run,
+        });
     }
 
     /// For a connection nobody answers questions for.
@@ -310,8 +358,9 @@ impl JumpUse {
     pub(crate) fn of_job(job: &JobJumps) -> Self {
         Self {
             unattended: true,
-            restored: false,
             job: Some(job.clone()),
+            logins: job.0.logins.get().cloned(),
+            ..Self::default()
         }
     }
 }
@@ -338,6 +387,9 @@ struct JobJumpsInner {
     failed: Mutex<HashMap<HopKey, OpenError>>,
     /// Whose login the plan was reviewed with, by way.
     users: Mutex<HashMap<HopKey, String>>,
+    /// What the job's logins ask before they send a stored password
+    /// (#488), once it starts.
+    logins: OnceLock<LoginRun>,
 }
 
 impl Default for JobJumps {
@@ -355,7 +407,13 @@ impl JobJumps {
             held: Mutex::default(),
             failed: Mutex::default(),
             users: Mutex::default(),
+            logins: OnceLock::new(),
         }))
+    }
+
+    /// The job's logins go through `run` (#488).
+    pub(crate) fn log_in_through(&self, run: LoginRun) {
+        let _ = self.0.logins.set(run);
     }
 
     /// Who it is among the users of a connection.
@@ -1709,6 +1767,11 @@ impl JumpAccess {
         self.how.job.is_some()
     }
 
+    /// What its logins ask before they send a stored password (#488).
+    pub(super) fn logins(&self) -> Option<&LoginRun> {
+        self.how.logins.as_ref()
+    }
+
     /// Whether it says in a pane what it goes over: a person looks at it.
     pub(super) fn has_a_reader(&self) -> bool {
         !self.how.unattended
@@ -1755,7 +1818,7 @@ pub(super) enum Turn {
     /// Look again: someone else logged in, or gave up.
     Again,
     /// Log in.
-    Login(Leading),
+    Login(Box<Leading>),
 }
 
 impl<'a> Way<'a> {
@@ -1912,7 +1975,7 @@ impl<'a> Way<'a> {
                         },
                     );
                     *locked(&self.access.asked) = Asked::default();
-                    return Ok(Turn::Login(Leading {
+                    return Ok(Turn::Login(Box::new(Leading {
                         pool: self.pool.clone(),
                         id,
                         key,
@@ -1922,7 +1985,7 @@ impl<'a> Way<'a> {
                         closed,
                         access: self.access.clone(),
                         over: false,
-                    }));
+                    })));
                 }
             }
         };

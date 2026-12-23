@@ -94,6 +94,11 @@ impl Setup {
     /// Serves the profile `lab` (the device's login) as the running app
     /// would.
     fn serve(&self) -> AgentServer {
+        self.serve_password("s3cret")
+    }
+
+    /// The same, with `password` in the profile.
+    fn serve_password(&self, password: &str) -> AgentServer {
         let store = MemoryStore::new();
         store
             .put(
@@ -102,7 +107,7 @@ impl Setup {
                     name: "lab".into(),
                     username: "admin".into(),
                     auth: ProfileAuth::Password {
-                        password: "s3cret".into(),
+                        password: password.into(),
                     },
                     enable_secret: None,
                 },
@@ -369,6 +374,90 @@ fn a_host_that_fails_makes_the_exit_status_1_and_the_others_still_run() {
         .hosts
         .iter()
         .any(|host| matches!(host.state, HostState::Failed { .. })));
+}
+
+/// A site of three hosts, all of them `device`, and the saved job `Greet`.
+fn three_hosts(device: &Device) -> Setup {
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(device, "")),
+        ("Site/r2.yaml", host(device, "")),
+        ("Site/r3.yaml", host(device, "")),
+        ("_snippets.yaml", "Hello: echo hello\n".into()),
+        (
+            "_jobs.yaml",
+            "Greet:\n  snippet: Hello\n  folder: Site\n".into(),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    setup
+}
+
+/// How many hosts of the summary are in the state `kind`.
+fn count(summary: &Value, kind: &str) -> usize {
+    let hosts = summary["hosts"].as_array().unwrap();
+    hosts
+        .iter()
+        .filter(|host| host["state"]["kind"] == kind)
+        .count()
+}
+
+/// #488: a password one host refuses is not sent to the others, which are
+/// shown as not tried; `--go-on-anyway` tries them all.
+#[test]
+fn a_password_one_host_refuses_is_not_sent_to_the_others() {
+    let device = Device::start("r1");
+    let setup = three_hosts(&device);
+    let _app = setup.serve_password("last month's");
+
+    let output = setup.run("run", &["Greet", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(device.refused(), 1);
+    let summary = json(&output);
+    assert_eq!(count(&summary, "failed"), 1, "{summary:#}");
+    assert_eq!(count(&summary, "notTried"), 2, "{summary:#}");
+    let hosts = summary["hosts"].as_array().unwrap();
+    let name = |kind: &str| {
+        let host = hosts.iter().find(|host| host["state"]["kind"] == kind);
+        host.unwrap()
+    };
+    assert_eq!(
+        name("notTried")["state"]["reason"],
+        format!(
+            "{} refused the password",
+            name("failed")["name"].as_str().unwrap()
+        )
+    );
+
+    let output = setup.run("run", &["Greet"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(device.refused(), 2);
+    let text = stdout(&output);
+    assert!(text.contains("not tried"), "{text}");
+    assert!(text.contains("--go-on-anyway logs in to every"), "{text}");
+
+    let output = setup.run("run", &["Greet", "--go-on-anyway", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(count(&json(&output), "failed"), 3);
+    assert_eq!(device.refused(), 5);
+
+    // Not for a schedule, which nobody watches.
+    let refused = setup.run(
+        "run",
+        &[
+            "Greet",
+            "--go-on-anyway",
+            "--scheduled",
+            "Nightly",
+            "--expect-digest",
+            "0",
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        stderr(&refused).contains("--go-on-anyway is for a run somebody watches"),
+        "{}",
+        stderr(&refused)
+    );
 }
 
 #[test]
@@ -1492,6 +1581,11 @@ impl TestKeychain {
 
     /// Keeps the profile `lab` (the device's login).
     fn with_lab(self) -> Self {
+        self.with_password("s3cret")
+    }
+
+    /// The same, with `password`.
+    fn with_password(self, password: &str) -> Self {
         self.store
             .put(
                 SCOPE,
@@ -1499,7 +1593,7 @@ impl TestKeychain {
                     name: "lab".into(),
                     username: "admin".into(),
                     auth: ProfileAuth::Password {
-                        password: "s3cret".into(),
+                        password: password.into(),
                     },
                     enable_secret: None,
                 },
@@ -1525,6 +1619,72 @@ impl Drop for TestKeychain {
     fn drop(&mut self) {
         let _ = self.store.remove_all();
     }
+}
+
+/// #488: once a host refused the password, the schedule's next runs log in
+/// to no host with it, until the profile is changed.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_schedule_does_not_send_a_refused_password_again() {
+    use enodix_core::credentials::{AuthDraft, LoginPlaces, ProfileDraft, Profiles};
+
+    let Some(keychain) = TestKeychain::new() else {
+        return;
+    };
+    let keychain = keychain.with_password("last month's");
+    let device = Device::start("r1");
+    let setup = three_hosts(&device);
+    let ws = setup.ws();
+    let plan = keychain.run(&setup, &["run", ws, "Greet", "--plan", "--json"]);
+    assert!(plan.status.success(), "{}", stderr(&plan));
+    let digest = json(&plan)["digest"].as_str().unwrap().to_string();
+    let night = || {
+        let args = ["--scheduled", "Nightly", "--expect-digest", &digest];
+        let output = keychain.run(
+            &setup,
+            &[&["run", ws, "Greet", "--json"][..], &args[..]].concat(),
+        );
+        (output.status.code(), json(&output))
+    };
+
+    let (status, first) = night();
+    assert_eq!(status, Some(1), "{first:#}");
+    assert_eq!(count(&first, "notTried"), 2, "{first:#}");
+    assert_eq!(device.refused(), 1);
+
+    let (status, second) = night();
+    assert_eq!(status, Some(1), "{second:#}");
+    assert_eq!(count(&second, "notTried"), 3, "{second:#}");
+    let reason = &entry(&second, "hosts", "Site/r1.yaml")["state"]["reason"];
+    assert!(
+        reason
+            .as_str()
+            .unwrap()
+            .contains("the profile lab was not changed since"),
+        "{second:#}"
+    );
+    assert_eq!(device.refused(), 1, "nothing was sent");
+    assert_eq!(setup.runs().len(), 2);
+
+    // The profile is changed, as in the app.
+    let workspace = enodix_core::workspace::Workspace::open(&setup.workspace).unwrap();
+    Profiles::new(&keychain.store, &workspace)
+        .with_places(LoginPlaces::in_data_folder(&setup.data))
+        .save(
+            Some("lab"),
+            &ProfileDraft {
+                name: "lab".into(),
+                username: "admin".into(),
+                auth: AuthDraft::Password {
+                    password: Some("s3cret".into()),
+                },
+                enable_secret: None,
+            },
+        )
+        .unwrap();
+    let (status, third) = night();
+    assert_eq!(count(&third, "done"), 3, "{third:#}");
+    assert_eq!(status, Some(0));
 }
 
 /// A scheduled run whose start is refused (#329) is kept as not run,
@@ -1812,6 +1972,8 @@ fn the_help_lists_the_commands() {
     assert!(help.contains("--production"), "{help}");
     // The exit statuses scripts and schedulers tell apart (#362).
     assert!(help.contains("--allow-skipped"), "{help}");
+    // #488: what a refused password holds, and the way past it.
+    assert!(help.contains("--go-on-anyway"), "{help}");
     assert!(help.contains("unregister-schedules --yes"), "{help}");
     for status in [
         "0  every host",
@@ -1875,10 +2037,12 @@ struct Device {
     _runtime: tokio::runtime::Runtime,
 }
 
-/// What the device saw: the logins and every line typed.
+/// What the device saw: the logins, the passwords it refused and every line
+/// typed.
 #[derive(Clone, Default)]
 struct Seen {
     logins: Arc<Mutex<usize>>,
+    refused: Arc<Mutex<usize>>,
     lines: Arc<Mutex<Vec<String>>>,
 }
 
@@ -1947,6 +2111,10 @@ impl Device {
         *self.seen.logins.lock().unwrap()
     }
 
+    fn refused(&self) -> usize {
+        *self.seen.refused.lock().unwrap()
+    }
+
     /// How many times `line` was typed.
     fn received(&self, line: &str) -> usize {
         self.seen
@@ -2012,6 +2180,7 @@ impl russh::server::Handler for Shell {
             *self.seen.logins.lock().unwrap() += 1;
             russh::server::Auth::Accept
         } else {
+            *self.seen.refused.lock().unwrap() += 1;
             russh::server::Auth::reject()
         })
     }

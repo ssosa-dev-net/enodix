@@ -262,10 +262,9 @@ pub(super) fn spawn(
     }
     let room = Arc::new(Semaphore::new(parallel));
     let transfers = Transfers::new();
-    let tasks: Vec<_> = plan
-        .hosts
+    let mut tasks: Vec<_> = logins
+        .likeliest_first(plan.hosts)
         .into_iter()
-        .enumerate()
         .map(|(index, host)| {
             let named = (host.id.clone(), host.name.clone());
             let login = (logins.clone(), index);
@@ -274,19 +273,21 @@ pub(super) fn spawn(
                 events: events.clone(),
                 transfers: transfers.clone(),
                 known_hosts: known_hosts.clone(),
-                jumps: JumpUse::of_job(jumps),
+                jumps: JumpUse::of_job(jumps).for_host(&host.name, host.work.profile.as_deref()),
                 overwrite,
                 output: String::new(),
             };
             (
+                index,
                 named,
                 tokio::spawn(fetcher.run(host, login, room.clone(), cancel.clone())),
             )
         })
         .collect();
+    tasks.sort_by_key(|(index, ..)| *index);
     tokio::spawn(async move {
         let mut hosts = Vec::with_capacity(tasks.len());
-        for ((id, name), task) in tasks {
+        for (_, (id, name), task) in tasks {
             let result = task.await.unwrap_or_else(|error| {
                 let state = failed(format!("the job stopped on this host: {error}"));
                 let _ = events.send(JobEvent::State {
@@ -307,7 +308,11 @@ pub(super) fn spawn(
             });
             hosts.push(result);
         }
-        let _ = events.send(JobEvent::Finished(JobReport { hosts, file: None }));
+        let _ = events.send(JobEvent::Finished(JobReport {
+            hosts,
+            file: None,
+            logins: logins.outcomes(),
+        }));
     });
 }
 

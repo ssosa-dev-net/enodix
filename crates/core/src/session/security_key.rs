@@ -598,6 +598,8 @@ mod tests {
             ids: QuestionIds,
             password_refused: Arc::default(),
             trying: None,
+            pass: None,
+            again: None,
             automatic: false,
             jumps: JumpAccess::for_plan(),
             attended: true,

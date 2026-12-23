@@ -51,6 +51,12 @@
 //!   refusal) ends it too.
 //! - Once the password went, anything typed ends the watch, Enter too.
 //!
+//! A job's console, or one of many opened at once, asks the login gate
+//! before it answers (#488, [`super::login_gate`]): one host sends the
+//! password first and the others wait at their question. Such a watch goes
+//! on after the password until it sees whether the device took it: its
+//! prompt, or a login question again.
+//!
 //! The password and the enable secret are written to the device only:
 //! never echoed by the session (a telnet device that leaves the echo to
 //! the client), never passed on as output, so never in the session log.
@@ -65,6 +71,8 @@ use regex_syntax::ast::{self, AssertionKind, Ast, Span};
 use serde::Serialize;
 use zeroize::Zeroize;
 
+use super::login_gate::{LoginPass, Look, NotTried};
+use super::login_methods::LoginMethod;
 use crate::approvals::PlatformApproval;
 use crate::credentials::{ManagedSecret, SecretFailure};
 use crate::logging::PlainText;
@@ -85,6 +93,10 @@ pub const MAX_OUTPUT: usize = 32 * 1024;
 /// program that has the file open lets go of it soon.
 const UNREADABLE_WAIT: Duration = Duration::from_secs(3);
 const UNREADABLE_PAUSE: Duration = Duration::from_millis(100);
+
+/// How often a question that waits for another host's login looks whether
+/// it may be answered (#488).
+const TURN_PAUSE: Duration = Duration::from_millis(100);
 
 /// How often at least, for what is typed to be hidden ([`settled`]), which
 /// goes on for as long as they cannot be read.
@@ -443,6 +455,8 @@ enum Question {
     /// patterns ([`LoginWatch::stands_in`]): what it is cannot be told
     /// before the approval is known, and nothing answers it as it is.
     Unsure,
+    /// The device's prompt after the password went: it was taken (#488).
+    LoggedIn,
 }
 
 /// Where the watch is.
@@ -452,6 +466,9 @@ enum Stage {
     Login,
     /// The privilege command went: only its password question is answered.
     EnableSent,
+    /// The password went and nothing more is answered: only whether the
+    /// device took it is looked for (#488).
+    Answered,
 }
 
 /// An answer to write to the device: the text and Enter, in UTF-8 (the
@@ -492,6 +509,11 @@ pub(super) struct LoginWatch {
     /// line is then taken for what the patterns say, and the approval is
     /// looked up for any ([`Question::Unsure`]).
     stands_in: bool,
+    /// The password's way through the gate (#488), if something may hold
+    /// it.
+    pass: Option<LoginPass>,
+    /// Why the login is not answered, once the gate said so.
+    held: Option<NotTried>,
 }
 
 /// A pattern that must match a whole line, blanks around it aside.
@@ -675,6 +697,34 @@ impl LoginWatch {
             done: false,
             limited,
             stands_in,
+            pass: None,
+            held: None,
+        }
+    }
+
+    /// This watch, whose password goes through the gate as `pass` (#488).
+    pub(super) fn through(mut self, pass: Option<LoginPass>) -> Self {
+        self.pass = pass;
+        self
+    }
+
+    /// Why the device's question was left as it is, once: another host did
+    /// not take the password (#488).
+    pub(super) fn held(&mut self) -> Option<NotTried> {
+        self.held.take()
+    }
+
+    /// The device took the password.
+    fn logged_in(&mut self) {
+        if let Some(pass) = self.pass.as_mut().filter(|_| self.answered.password) {
+            pass.accepted(LoginMethod::Console);
+        }
+    }
+
+    /// The device asked again after the password.
+    fn login_refused(&mut self) {
+        if let Some(pass) = self.pass.as_mut().filter(|_| self.answered.password) {
+            pass.refused();
         }
     }
 
@@ -685,6 +735,7 @@ impl LoginWatch {
         watch.text = std::mem::take(&mut self.text);
         watch.started = self.started;
         watch.seen = self.seen;
+        watch.pass = self.pass.take();
         watch.look(now);
         *self = watch;
     }
@@ -698,6 +749,8 @@ impl LoginWatch {
         self.done = true;
         self.pending = None;
         self.text = PlainText::new();
+        // The others learn what became of the password (#488).
+        self.pass = None;
     }
 
     /// The session wrote something of its own to the device (the
@@ -746,6 +799,7 @@ impl LoginWatch {
                     if self.enable_due(&line) {
                         self.pending = Some((Question::UserPrompt, now + SETTLE));
                     } else {
+                        self.logged_in();
                         self.stop();
                     }
                 } else if self.password.matches(&line) {
@@ -761,6 +815,18 @@ impl LoginWatch {
                 } else if self.privilege.matches(&line) {
                     self.pending = Some((Question::EnableSecret, now + SETTLE));
                 }
+            }
+            Stage::Answered => {
+                let question = if self.prompt.matches(&line) {
+                    Question::LoggedIn
+                } else if self.password.matches(&line) {
+                    Question::Password
+                } else if self.username.matches(&line) {
+                    Question::Username
+                } else {
+                    return;
+                };
+                self.pending = Some((question, now + SETTLE));
             }
         }
     }
@@ -802,6 +868,10 @@ impl LoginWatch {
             self.pending = None;
             self.text.clear_line();
             return;
+        }
+        // The job's first line, at the prompt it found as well (#488).
+        if matches!(self.pending, Some((Question::LoggedIn, _))) {
+            self.logged_in();
         }
         let strict = self.pending.is_some() || self.answered.password || self.stage != Stage::Login;
         if bytes
@@ -851,11 +921,41 @@ impl LoginWatch {
             self.stop();
             return None;
         }
+        // Whether the password may go is asked at the first question (#488):
+        // the device waits there, with nothing sent to it.
+        let turn = match question {
+            Question::Username if !self.answered.username => Some(false),
+            Question::Password if self.answered.username && !self.answered.password => Some(true),
+            _ => None,
+        };
+        if let (Some(take), Some(pass)) = (turn, &mut self.pass) {
+            match pass.look(take) {
+                Look::Go => {}
+                Look::Wait(_) => {
+                    self.pending = Some((question, now + TURN_PAUSE));
+                    // It is not the device that takes its time.
+                    self.started = Some(now);
+                    return None;
+                }
+                Look::Held(why) => {
+                    self.held = Some(why);
+                    self.stop();
+                    return None;
+                }
+            }
+        }
         let answer = match question {
             // Known by now, one way or the other ([`Self::found`]).
             Question::Unsure => None,
+            Question::LoggedIn => {
+                self.logged_in();
+                None
+            }
             // Asked again: the login failed. The user takes over.
-            Question::Username if self.answered.username => None,
+            Question::Username if self.answered.username => {
+                self.login_refused();
+                None
+            }
             Question::Username => {
                 self.answered.username = true;
                 Some(Answer {
@@ -868,7 +968,10 @@ impl LoginWatch {
             // third host). Never answered.
             Question::Password if !self.answered.username => None,
             // Asked again: the login failed.
-            Question::Password if self.answered.password => None,
+            Question::Password if self.answered.password => {
+                self.login_refused();
+                None
+            }
             // Whatever comes after the password is the user's, but the
             // privilege command when the host enters enable mode.
             Question::Password => {
@@ -877,19 +980,29 @@ impl LoginWatch {
                     secret: true,
                 });
                 self.answered.password = password.is_some();
-                if password.is_none() || !self.answers.enable {
-                    self.stop();
+                match &mut self.pass {
+                    Some(pass) if password.is_some() => {
+                        pass.sending();
+                        if !self.answers.enable {
+                            self.stage = Stage::Answered;
+                        }
+                    }
+                    _ if password.is_none() || !self.answers.enable => self.stop(),
+                    _ => {}
                 }
                 password
             }
-            Question::UserPrompt => self.answers.privilege_command().map(|command| {
-                let answer = Answer {
-                    text: line(command),
-                    secret: false,
-                };
-                self.stage = Stage::EnableSent;
-                answer
-            }),
+            Question::UserPrompt => {
+                self.logged_in();
+                self.answers.privilege_command().map(|command| {
+                    let answer = Answer {
+                        text: line(command),
+                        secret: false,
+                    };
+                    self.stage = Stage::EnableSent;
+                    answer
+                })
+            }
             // Answered once at most; whatever comes after it is the user's.
             Question::EnableSecret => {
                 let secret = self.answers.enable_secret.as_deref().map(|secret| Answer {

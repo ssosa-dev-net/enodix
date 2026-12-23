@@ -263,6 +263,7 @@ impl Runner {
                 fetched: None,
             }],
             file: None,
+            logins: Vec::new(),
         };
         let _ = self.events.send(JobEvent::Finished(report));
     }

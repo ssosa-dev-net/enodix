@@ -26,6 +26,8 @@ use super::anti_idle::AntiIdleTimer;
 use super::connection::Lost;
 use super::forward;
 use super::hop_channel::{self, HopCut, HopStream};
+use super::login_gate::{LoginPass, StoredLogin};
+use super::login_methods::LoginMethod;
 use super::modem;
 use super::recording::{FirstBytes, Recording};
 use super::shared_jumps::{
@@ -1586,12 +1588,17 @@ async fn authenticate(
     let mut ask_after_refusal = false;
     // Whether the password method was tried.
     let mut password_tried = false;
+    // The device took the password at its own question the last time, not by
+    // the password method (#488).
+    let asks_itself = offered.contains(&MethodKind::KeyboardInteractive)
+        && prompter.pass.as_ref().is_some_and(LoginPass::asks_itself);
     let result = match login {
-        Login::Password(password) if offered.contains(&MethodKind::Password) => {
+        Login::Password(password) if offered.contains(&MethodKind::Password) && !asks_itself => {
             // Refused, keyboard-interactive may still take it (#123).
             password_for_prompt = Some(password);
             ask_after_refusal = true;
             password_tried = true;
+            password_goes(connection, prompter).await?;
             connection
                 .authenticate_password(username, password)
                 .await
@@ -1674,7 +1681,12 @@ async fn authenticate(
         }
     };
     let (remaining, partial_success) = match result {
-        AuthResult::Success => return Ok(OwnPassword::Stands),
+        AuthResult::Success => {
+            if password_tried {
+                prompter.password_accepted(LoginMethod::Password);
+            }
+            return Ok(OwnPassword::Stands);
+        }
         AuthResult::Failure {
             remaining_methods,
             partial_success,
@@ -1686,7 +1698,20 @@ async fn authenticate(
     if remaining.is_empty() && connection.is_closed() {
         return Err(ended_during_login(ended));
     }
-    if (partial_success || ask_after_refusal)
+    // Refused by the password method: the other one costs another failed
+    // login, if the password is wrong (#488).
+    let mut other_way = true;
+    if password_tried {
+        if partial_success {
+            prompter.password_accepted(LoginMethod::Password);
+        } else {
+            if let Some(pass) = &mut prompter.pass {
+                pass.refused();
+            }
+            other_way = prompter.may_try_the_other_way();
+        }
+    }
+    if (partial_success || (ask_after_refusal && other_way))
         && remaining.contains(&MethodKind::KeyboardInteractive)
     {
         if password_tried && !partial_success {
@@ -1721,6 +1746,24 @@ async fn authenticate(
             // Refused without a question: the first refusal is the news.
             Interactive::Refused { asked_user: false } => {}
         }
+        // No longer at its own question: the password method, once another
+        // host has accepted the password (#488).
+        if let Some(password) = password_for_prompt
+            .filter(|_| asks_itself && remaining.contains(&MethodKind::Password))
+            .filter(|_| prompter.may_try_the_other_way())
+        {
+            password_goes(connection, prompter).await?;
+            let tried = connection
+                .authenticate_password(username, password)
+                .await
+                .map_err(protocol)?;
+            if !refused_outright(&tried) {
+                prompter.password_accepted(LoginMethod::Password);
+            }
+            if tried.success() {
+                return Ok(OwnPassword::Stands);
+            }
+        }
     }
     // The key was accepted and the server wants a password too
     // (`AuthenticationMethods publickey,password`): the user is asked.
@@ -1748,6 +1791,22 @@ async fn authenticate(
         };
     }
     Err(agent_error.map_or(OpenError::AuthenticationFailed, OpenError::Agent))
+}
+
+/// Waits until the login's stored password may go to the server (#488); it
+/// goes right after this.
+async fn password_goes(
+    connection: &Handle<Client>,
+    prompter: &mut Prompter,
+) -> Result<(), OpenError> {
+    // Many devices hang up on a login that says nothing for a minute.
+    if prompter.password_turn(true).await? && connection.is_closed() {
+        return Err(prompter.hung_up_waiting());
+    }
+    if let Some(pass) = &mut prompter.pass {
+        pass.sending();
+    }
+    Ok(())
 }
 
 /// Asks the user for the password a server wants after a key.
@@ -1986,9 +2045,17 @@ async fn keyboard_interactive(
             _ => None,
         };
         let answers = match reply {
-            KeyboardInteractiveAuthResponse::Success => return Ok(Interactive::LoggedIn(own)),
+            KeyboardInteractiveAuthResponse::Success => {
+                if matches!(password, PasswordSoFar::Sent) && own == OwnPassword::Stands {
+                    prompter.password_accepted(LoginMethod::KeyboardInteractive);
+                }
+                return Ok(Interactive::LoggedIn(own));
+            }
             KeyboardInteractiveAuthResponse::Failure { .. } => {
-                return Ok(Interactive::Refused { asked_user })
+                if let (PasswordSoFar::Sent, Some(pass)) = (password, &mut prompter.pass) {
+                    pass.refused();
+                }
+                return Ok(Interactive::Refused { asked_user });
             }
             // Servers may send a round without questions; it needs no one.
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } if prompts.is_empty() => {
@@ -1997,6 +2064,7 @@ async fn keyboard_interactive(
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. }
                 if to_send.is_some() && asks_only_for_password(&prompts, username) =>
             {
+                password_goes(connection, prompter).await?;
                 password = PasswordSoFar::Sent;
                 vec![to_send.unwrap_or_default().to_owned()]
             }
@@ -2299,6 +2367,8 @@ struct Hop<'a> {
     port: u16,
     username: &'a str,
     auth: &'a SshAuth,
+    /// The credential profile of a jump host's login (#488).
+    profile: Option<&'a str>,
     /// What the workspace says; the policy has the last word (`log_in_with`).
     legacy_crypto: bool,
     connect_timeout: Duration,
@@ -2368,7 +2438,7 @@ async fn connect_device(
             remote_forwards.clone(),
         )
         .await;
-        if connected.is_ok() || !prompter.jumps.try_again() {
+        if connected.is_ok() || !(prompter.jumps.try_again() || prompter.connect_again()) {
             return connected;
         }
     }
@@ -2383,6 +2453,21 @@ async fn connect_device_once(
     followed: Option<Followed>,
     remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
 ) -> Result<Device, OpenError> {
+    // Not even its jump hosts are logged in to for a password that is not to
+    // go (#488).
+    if let (SshAuth::Password(password), Some(run)) = (&target.auth, prompter.jumps.logins()) {
+        let held = run.holds(&StoredLogin {
+            console: false,
+            host: &target.host,
+            port: target.port,
+            username: &target.username,
+            password,
+            jump_host: None,
+        });
+        if let Some(why) = held.filter(|_| !target.username.is_empty()) {
+            return Err(OpenError::NotTried(why));
+        }
+    }
     let jumps = connect_jumps(
         &target.jump_hosts,
         target.proxy.as_ref(),
@@ -2397,6 +2482,7 @@ async fn connect_device_once(
         port: target.port,
         username: &target.username,
         auth: &target.auth,
+        profile: None,
         legacy_crypto: target.legacy_crypto,
         connect_timeout: target.connect_timeout,
         keepalive: target.keepalive,
@@ -2604,7 +2690,7 @@ async fn connect_jumps(
 ) -> Result<Jumps, OpenError> {
     loop {
         let connected = connect_jumps_once(jump_hosts, proxy, known_hosts, asker, prompter).await;
-        if connected.is_ok() || !prompter.jumps.try_again() {
+        if connected.is_ok() || !(prompter.jumps.try_again() || prompter.connect_again()) {
             return connected;
         }
     }
@@ -2657,7 +2743,7 @@ async fn connect_jumps_once(
             }
             match turn {
                 Turn::Again => continue,
-                Turn::Login(lead) => leading = Some(lead),
+                Turn::Login(lead) => leading = Some(*lead),
             }
         }
         let hop = Hop {
@@ -2666,6 +2752,10 @@ async fn connect_jumps_once(
             port: jump.port,
             username: &jump.username,
             auth: &jump.auth,
+            profile: jump
+                .owner
+                .as_ref()
+                .and_then(|owner| owner.profile.as_deref()),
             legacy_crypto: jump.legacy_crypto,
             connect_timeout: jump.connect_timeout,
             keepalive: Keepalive::PerConnectTimeout,
@@ -3044,13 +3134,16 @@ async fn connect(
     let user = prompter.user_wait();
     prompter.host = hop.host.to_owned();
     let progress = Progress::new(first_step(&hop, via.as_ref()));
-    within(
+    let reached = within(
         hop.connect_timeout,
         user,
         &progress,
         connect_and_log_in(hop, via, known_hosts, asker, prompter, &progress),
     )
-    .await
+    .await;
+    // However it ended, the others learn what became of its password.
+    prompter.pass = None;
+    reached
 }
 
 /// What connecting to `hop` waits for first.
@@ -3271,6 +3364,25 @@ async fn log_in_with(
     prompter: &mut Prompter,
     progress: &Progress,
 ) -> Result<Reached, OpenError> {
+    // A stored password goes only once its turn has come (#488): looked at
+    // before connecting too, so that nothing is asked of a device that would
+    // only wait, or not be logged in to at all.
+    prompter.pass = match auth {
+        SshAuth::Password(password) if !hop.username.is_empty() => {
+            prompter.jumps.logins().map(|run| {
+                run.pass(&StoredLogin {
+                    console: false,
+                    host: hop.host,
+                    port: hop.port,
+                    username: hop.username,
+                    password,
+                    jump_host: hop.jump_host.map(|name| (name, hop.profile)),
+                })
+            })
+        }
+        _ => None,
+    };
+    prompter.password_turn(false).await?;
     let login = login(auth).await?;
     // Asked here, where every connection to every SSH server passes.
     let legacy_crypto = policy::in_force().legacy_crypto(hop.legacy_crypto);

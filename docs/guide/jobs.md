@@ -185,8 +185,9 @@ time and the longest command are saved with the job (see
 A job never stops to ask you anything. A host whose key is not trusted, or
 whose login asks a question (a one-time code, say), fails with a reason that
 says so, and the other hosts carry on. One device failing never stops the
-rest. **Cancel job** ends the run; devices already finished keep their
-results.
+rest, except one: a device that refuses the password (see
+[A wrong password](#a-wrong-password)). **Cancel job** ends the run; devices
+already finished keep their results.
 
 Each device gets its own headless session, opened the way a terminal opens
 one: its credential profile, its jump hosts, its legacy-crypto setting. Your
@@ -200,6 +201,43 @@ On each device a job:
 3. turns paging off, if the platform needs it;
 4. sends the snippet one line at a time, waiting for the prompt after each
    (or runs its steps, see [Snippets with steps](#snippets-with-steps)).
+
+### A wrong password
+
+Many networks check every login against one account on a server (TACACS+,
+RADIUS, Active Directory), which locks it after a few wrong passwords. A job
+that sent a wrong password to every device would lock it for everybody, so
+it does not:
+
+- **One device first.** Until a device has accepted a credential profile's
+  password, one device at a time is sent it and the others wait. Devices
+  that let you in before go first. Once one accepts it, the rest run in
+  parallel, as many at once as you set.
+- **The others are not tried.** When that device refuses the password, the
+  others with the same username and password show as **Not tried**, with the
+  reason: "r1 refused the password". Nothing was sent to them. The same goes
+  when two devices in a row take the password and hang up or say nothing.
+- **Go on anyway.** Some networks have an account on each device, and one
+  that differs says nothing about the rest. **Go on anyway…**, in the job's
+  results and in the run's tab, plans the job again for the devices that were
+  not tried, and then logs in to every one of them. In the pre-flight, tick
+  **Go on anyway if a host refuses the password** to do so from the start.
+  A device that refuses a password after another one accepted it in the same
+  run fails alone, without any of this.
+
+What a wrong password costs the account: one failure, or two when the device
+offers both of SSH's ways to send a password (the password method and
+keyboard-interactive) and was never logged in to from this computer. For a
+device that let you in before, the job uses the way that worked then, once.
+With **Go on anyway** it costs that much for each device.
+
+A jump host counts as well: when it refuses the password, no device behind
+it is tried. The other profiles of a job are not held up by this, and
+neither are logins with a key, an agent or a certificate.
+
+A Python script logs in by itself, with a library such as Netmiko or
+scrapli: nothing of this holds a script job, so try a new password on one
+device before you run a script on many.
 
 ### Pagers
 
@@ -301,7 +339,9 @@ the line the device printed.
 Every run is kept on this computer, outside the workspace, until you delete
 it. Open a running job's **Open run**, or choose a past run under **Past
 runs** in the **Jobs** view. Each device shows as done, failed (with the
-reason) or cancelled, and clicking it shows its output.
+reason), not tried (after another one refused the password, see
+[A wrong password](#a-wrong-password)) or cancelled, and clicking it shows its
+output.
 
 From a run you can:
 
@@ -313,6 +353,8 @@ From a run you can:
   The second is the quick way to see what a change did.
 - **Save to…**: copy the whole run (its description and one text file per
   device) into a folder you choose. **Browse…** picks the folder.
+- **Go on anyway…** (when devices were not tried): plan the job again for
+  those devices, to log in to every one of them.
 - **Run again…**: plan the same job again on the same target, as the
   workspace is now. Hosts added to the folder since are included, and hosts
   that are gone are skipped. A run does not keep your answers to variables
@@ -409,6 +451,14 @@ How the app runs it:
   vault on, each run is kept as **not run** (the Schedules list says so
   when you set one). Keep the logins a schedule needs in the system
   keychain.
+- A schedule does not send a refused password again. When a device refused
+  a credential profile's password in the last run, the next runs log in to no
+  device with that profile: those devices show as **Not tried**, with which
+  device refused the password and when, and the Schedules list counts them.
+  It goes on once you change the profile in the Credentials view, or once you
+  run the same job yourself and a device accepts the password. Do that too
+  when you changed a password in a secret manager and not in the app, which
+  cannot see that change.
 - Schedules are kept on this computer, in the app's data folder, by the
   workspace's id: never in the workspace, so a colleague's copy of it
   never runs anything on their computer.
@@ -586,8 +636,10 @@ then the lines or the show-config command, each waiting for the prompt.
   with a key or the agent, which has no password to answer with.
 - A device that echoes the password shows `********` in its place in the
   job's output.
-- A wrong password is sent once: the device asks again, nothing answers, and
-  the host fails after its quiet time saying where it stopped.
+- A wrong password is sent once, to one device: it asks again, nothing
+  answers, and the host fails after its quiet time saying where it stopped.
+  The other hosts with that password are not tried (see
+  [A wrong password](#a-wrong-password)).
 - The host's **Enter enable mode** setting does not matter to a job: it
   always enters privileged mode itself when its platform has a privilege
   command, and never twice.

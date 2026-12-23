@@ -753,6 +753,10 @@ export type SessionSource =
       /** A restored layout's tab (#104): a jump host's login that was just
        * refused for another of them is not tried again (#125). */
       restored?: boolean;
+      /** One of many tabs the user opened in one go, and when that was
+       * (`performance.now()`): one of them finds out whether a stored
+       * password is right before the others send it (#488). */
+      together?: number;
     }
   /** A second connection like the open session with this id. */
   | { kind: "duplicate"; of: number }
@@ -1064,6 +1068,10 @@ export async function openSession(
             size,
             ticket,
             restored: source.restored ?? false,
+            together:
+              source.together === undefined
+                ? null
+                : Math.max(0, Math.round(performance.now() - source.together)),
             ...eventsOf(current),
           })
         : await invoke<Opened>("session_duplicate", {

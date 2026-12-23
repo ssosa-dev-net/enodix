@@ -48,10 +48,10 @@ Usage:
                 [--update [--rename]] [--expect-digest <digest>]
   {NAME} run <workspace folder> <saved job> [--folder <path> | --filter <name> | --host <id>...]
                 [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]]
-                [--allow-skipped] [--scheduled <name>] [--json]
+                [--allow-skipped] [--go-on-anyway | --scheduled <name>] [--json]
   {NAME} backup <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
                 [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]]
-                [--allow-skipped] [--scheduled <name>] [--json]
+                [--allow-skipped] [--go-on-anyway | --scheduled <name>] [--json]
   {NAME} logins list <workspace folder> [--profile <name>...] [--proxy-login <secret>...]
                 [--json]
   {NAME} logins accept <workspace folder> [--profile <name>...] [--proxy-login <secret>...]
@@ -139,15 +139,20 @@ backup      backs up the configuration of the hosts in the limit (all of
             is asked anything: production hosts are left out unless
             --production is given, and hosts the command guard would ask about
             unless --confirm-guarded is, which is only taken with
-            --expect-digest; a host whose key {PRODUCT} has not trusted, or
+            --expect-digest. One host is sent a profile's password first: if
+            it refuses it, the others with that profile are not tried, as a
+            wrong password sent to all of them can lock a shared account;
+            --go-on-anyway tries every host (for devices that each have an
+            account of their own). A host whose key {PRODUCT} has not trusted, or
             whose key changed, fails with the reason. --plan only shows what
             would run (each host's lines) and the plan's digest, connecting to
             nothing; --expect-digest <digest> refuses a run whose plan has
             another (a snippet, the job, the hosts or how any of them is
             reached changed): give it to every scheduled run. Exit status:
               0  every host ran and finished
-              1  a host failed or was cancelled, nothing could run, the git
-                 store failed, the digest differs, or the run was refused
+              1  a host failed, was not tried or was cancelled, nothing could
+                 run, the git store failed, the digest differs, or the run
+                 was refused
               2  the command line is not understood
               3  every host that ran finished, but hosts were left out
                  (skipped, as the summary says why); --allow-skipped makes
@@ -165,7 +170,10 @@ backup      backs up the configuration of the hosts in the limit (all of
             --scheduled <name> is for a run a schedule starts: it needs
             --expect-digest, names the schedule in the kept run, and never
             asks anyone: logins come from the keychain only, never from the
-            running {PRODUCT} or the vault.
+            running {PRODUCT} or the vault. When a host refused a profile's
+            password in the job's last run, no host is logged in to with it
+            until the profile is changed, or until the job is started by hand
+            and lets it in.
 logins      the stored logins that wait for a yes before they go anywhere
             (as {PRODUCT}'s card of them shows them): a host file this
             computer has not seen, a changed address, port, proxy, way
