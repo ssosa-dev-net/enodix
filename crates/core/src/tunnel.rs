@@ -710,8 +710,8 @@ async fn connected(
     }
 }
 
-/// Carries `socket` to `device_port` of the request's host until either
-/// side ends.
+/// Carries `socket` to `device_port` of the request's host until it is
+/// over ([`pump`]).
 async fn carry(
     socket: TcpStream,
     request: &TunnelRequest,
@@ -792,6 +792,10 @@ where
 /// What a message of the device costs while it waits, besides its bytes: a
 /// device that sends them one by one counts as what it takes.
 const MESSAGE_COST: usize = 128;
+
+/// How long what a program sent has to go out once the program has gone: a
+/// device that reads nothing must not keep the connection.
+const LAST_SENT: Duration = Duration::from_secs(5);
 
 /// Moves bytes both ways between `socket` and `channel` until both sides
 /// have sent all they had (each may end first, as `ssh -L` lets it), or
@@ -879,7 +883,7 @@ async fn move_bytes(
         drop(closed);
         true
     };
-    // Until the program has all the device sent, or takes no more.
+    // Until the program has all the device sent; `false` if it has gone.
     let writing = async move {
         while let Some(mut data) = queued.recv().await {
             while !data.is_empty() {
@@ -894,13 +898,14 @@ async fn move_bytes(
                         while let Ok(data) = queued.try_recv() {
                             unread.take(data.len() + MESSAGE_COST);
                         }
-                        return;
+                        return false;
                     }
                 }
             }
             unread.take(MESSAGE_COST);
         }
         let _ = to_client.shutdown().await;
+        true
     };
     // Until the program has sent all it had; `false` if it broke off.
     let sending = async {
@@ -930,6 +935,7 @@ async fn move_bytes(
     };
     tokio::pin!(arriving, writing, sending);
     let (mut closed, mut written, mut sent) = (false, false, false);
+    let mut last_sent = None;
     while !(written && (sent || closed)) {
         tokio::select! {
             within = &mut arriving, if !closed => {
@@ -938,7 +944,12 @@ async fn move_bytes(
                 }
                 closed = true;
             }
-            () = &mut writing, if !written => written = true,
+            there = &mut writing, if !written => {
+                written = true;
+                if !there {
+                    last_sent = Some(Box::pin(tokio::time::sleep(LAST_SENT)));
+                }
+            }
             ended = &mut sending, if !sent => {
                 if !ended {
                     return false;
@@ -946,6 +957,7 @@ async fn move_bytes(
                 sent = true;
             }
             () = unread.stalled() => return true,
+            () = async { last_sent.as_mut().expect("checked").await }, if last_sent.is_some() => return false,
             _ = &mut dropped => return false,
         }
     }

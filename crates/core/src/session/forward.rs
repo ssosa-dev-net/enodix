@@ -451,9 +451,19 @@ struct Requested {
 
 /// The most connections one remote forward carries at once (#349): each is
 /// a task, a socket to its service and the device's bytes that wait for it
-/// ([`UnreadLimits`]), and the device decides how many it opens. Further
+/// ([`remote_unread`]), and the device decides how many it opens. Further
 /// channels are refused until one ends.
 pub const REMOTE_CONNECTIONS_MAX: usize = 16;
+
+/// How much of a remote forward's connection may wait unread: less than of
+/// the others before one that is not read ends, as the device decides how
+/// many there are and what they carry.
+fn remote_unread() -> UnreadLimits {
+    UnreadLimits {
+        limit: 8 * 1024 * 1024,
+        ..UnreadLimits::default()
+    }
+}
 
 /// A `forwarded-tcpip` channel the device opened, not yet answered.
 pub(super) struct Forwarded {
@@ -1013,7 +1023,7 @@ async fn serve_remote(
                 // Its place goes with the connection, freed when it ends.
                 let Some((forwarded, place)) = next else { return };
                 let (name, target, forwards) = (name.clone(), target.clone(), forwards.clone());
-                let unread = Unread::new(UnreadLimits::default(), unread.clone());
+                let unread = Unread::new(remote_unread(), unread.clone());
                 carried.spawn(async move {
                     let _place = place;
                     if let Err(reason) = carry_back(forwarded, &target, timeout, unread).await {
