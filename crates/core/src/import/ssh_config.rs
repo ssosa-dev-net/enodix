@@ -5,7 +5,8 @@
 //! becomes a host file in the target folder, named after it. It takes its
 //! values as `ssh` does: the global lines before the first `Host`, then
 //! every `Host` block whose patterns match the name, in file order, the
-//! first value of each keyword winning. `Include` lines are followed when
+//! first value of each keyword winning. A `#` that starts a word outside
+//! quotes ends its line, as in `ssh`. `Include` lines are followed when
 //! the config is read from a file ([`SshConfig::read`]): relative to
 //! `~/.ssh`, with globs, up to [`MAX_INCLUDE_DEPTH`] levels, a file that
 //! includes itself again is not read twice. An `Include` inside a `Host`
@@ -560,8 +561,8 @@ fn read_text(path: &Path) -> Result<String, String> {
 }
 
 /// One line as keyword and values: `Keyword value`, `Keyword=value`,
-/// double quotes around a value with spaces; `None` for a blank line or a
-/// comment.
+/// quotes around a value with spaces, a comment at the end left out;
+/// `None` for a blank line or a comment.
 fn parse_line(raw: &str, line: usize) -> Option<Line> {
     let text = raw.trim();
     if text.is_empty() || text.starts_with('#') {
@@ -575,27 +576,43 @@ fn parse_line(raw: &str, line: usize) -> Option<Line> {
     if let Some(after) = rest.strip_prefix('=') {
         rest = after.trim_start();
     }
+    // Two keywords read the rest of their line in their own way: any `#`
+    // ends a `ProxyJump`, and none ends a `ProxyCommand`, whose comment is
+    // the shell's.
+    if keyword.eq_ignore_ascii_case("ProxyJump") {
+        rest = rest.split('#').next().unwrap_or_default();
+    }
+    let comments = !keyword.eq_ignore_ascii_case("ProxyCommand");
     Some(Line {
         file: 0,
         line,
         keyword,
-        args: split_args(rest),
+        args: split_args(rest, comments),
     })
 }
 
-/// Values separated by spaces, a double-quoted one taken whole.
-fn split_args(text: &str) -> Vec<String> {
+/// Values separated by spaces, a quoted one (`"` or `'`) taken whole. With
+/// `comments`, a `#` that starts a value outside quotes ends the line; one
+/// inside a value (`sw#1`) is part of it. A `'` that no other one closes is
+/// a plain character (`C:\Users\O'Brien`).
+fn split_args(text: &str, comments: bool) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
-    let mut quoted = false;
+    let mut quote: Option<char> = None;
     let mut any = false;
-    for c in text.chars() {
+    for (at, c) in text.char_indices() {
         match c {
-            '"' => {
-                quoted = !quoted;
+            c if quote == Some(c) => quote = None,
+            '"' if quote.is_none() => {
+                quote = Some(c);
                 any = true;
             }
-            c if c.is_whitespace() && !quoted => {
+            '\'' if quote.is_none() && text[at + 1..].contains('\'') => {
+                quote = Some(c);
+                any = true;
+            }
+            '#' if comments && quote.is_none() && !any => break,
+            c if c.is_whitespace() && quote.is_none() => {
                 if any {
                     args.push(std::mem::take(&mut current));
                     any = false;
@@ -611,6 +628,34 @@ fn split_args(text: &str) -> Vec<String> {
         args.push(current);
     }
     args
+}
+
+/// A time as `ssh` reads it, in seconds: numbers with a unit (`s`, `m`, `h`,
+/// `d`, `w`, any case; seconds without one), added up (`2h30m`, `1m30`).
+fn seconds(written: &str) -> Option<u32> {
+    let mut rest = written;
+    let mut total: u32 = 0;
+    loop {
+        rest = rest.strip_prefix('+').unwrap_or(rest);
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let number: u32 = rest[..end].parse().ok()?;
+        let mut after = rest[end..].chars();
+        let unit = match after.next().map(|unit| unit.to_ascii_lowercase()) {
+            None | Some('s') => 1,
+            Some('m') => 60,
+            Some('h') => 60 * 60,
+            Some('d') => 24 * 60 * 60,
+            Some('w') => 7 * 24 * 60 * 60,
+            Some(_) => return None,
+        };
+        total = total.checked_add(number.checked_mul(unit)?)?;
+        rest = after.as_str();
+        if rest.is_empty() {
+            return Some(total);
+        }
+    }
 }
 
 /// Whether the lines of `block` apply to `name`: its own `Host` patterns
@@ -1444,19 +1489,21 @@ impl SshConfigImport {
             }
         }
 
-        // Keepalives.
-        if let Some(line) = values.get(SERVER_ALIVE_INTERVAL) {
+        // Keepalives. `none` leaves the interval to a later line, as in `ssh`.
+        if let Some(line) = lines.iter().find(|line| {
+            line.is(SERVER_ALIVE_INTERVAL) && line.args.first().is_none_or(|value| value != "none")
+        }) {
             let written = line.args.first().map_or("", String::as_str);
-            match written.parse::<u32>() {
-                Ok(0) => settings.keepalive = Some(Interval::Off),
-                Ok(seconds) if seconds <= MAX_INTERVAL_SECONDS => {
+            match seconds(written) {
+                Some(0) => settings.keepalive = Some(Interval::Off),
+                Some(seconds) if seconds <= MAX_INTERVAL_SECONDS => {
                     settings.keepalive = Some(Interval::Seconds(seconds));
                 }
                 _ => left_out(
                     line,
                     &line.keyword,
                     format!(
-                        "{written} is not a number of seconds from 0 to {MAX_INTERVAL_SECONDS}"
+                        "{written} is not a time from 0 to {MAX_INTERVAL_SECONDS} seconds (30, 1m, 2h30m)"
                     ),
                 ),
             }
@@ -1568,19 +1615,15 @@ fn login_for(username: Option<&str>, identity: &Identity) -> Option<ProfileLogin
 /// from taking effect"). The `ProxyJump` line when it is the one, else the
 /// `ProxyCommand`
 /// line when it is and is not `none` (with `none` the host is reached
-/// directly, and a later `ProxyJump` is not used either).
+/// directly, and a later `ProxyJump` is not used either). `none # direct`
+/// is a command, as `ssh` takes a comment there as part of it.
 fn route<'a>(lines: &[&'a Line]) -> (Option<&'a Line>, Option<&'a Line>) {
     match lines
         .iter()
         .find(|line| line.is("ProxyJump") || line.is("ProxyCommand"))
     {
         Some(line) if line.is("ProxyJump") => (Some(line), None),
-        Some(line)
-            if !line
-                .args
-                .first()
-                .is_some_and(|value| value.eq_ignore_ascii_case("none")) =>
-        {
+        Some(line) if !matches!(line.args.as_slice(), [value] if value.eq_ignore_ascii_case("none")) => {
             (None, Some(line))
         }
         _ => (None, None),
@@ -1744,7 +1787,35 @@ mod tests {
             ("Port", &["2222".to_string()][..])
         );
         assert!(parse_line("   # a comment", 1).is_none());
+        let line = parse_line("IdentityFile C:\\Users\\O'Brien\\id # his", 1).unwrap();
+        assert_eq!(line.args, ["C:\\Users\\O'Brien\\id"]);
         assert!(parse_line("", 1).is_none());
+    }
+
+    /// Each as `ssh -G` of OpenSSH 9.6p1 has it.
+    #[test]
+    fn times_are_read_as_ssh_reads_them() {
+        for (written, expected) in [
+            ("90", Some(90)),
+            ("0", Some(0)),
+            ("+5", Some(5)),
+            ("1m", Some(60)),
+            ("2h30m", Some(9000)),
+            ("1M30", Some(90)),
+            ("1m0", Some(60)),
+            ("1m1m", Some(120)),
+            ("1d", Some(86_400)),
+            ("1w", Some(604_800)),
+            ("", None),
+            ("m", None),
+            ("5x", None),
+            ("-5", None),
+            ("1.5m", None),
+            ("99999999999", None),
+            ("4294967295w", None),
+        ] {
+            assert_eq!(seconds(written), expected, "{written}");
+        }
     }
 
     #[test]
