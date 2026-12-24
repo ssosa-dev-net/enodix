@@ -21,6 +21,7 @@
 //!   app shows them too; in a run's folder none is followed.
 //! - What the record has no hash of is never called unchanged.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
@@ -32,6 +33,7 @@ use serde::Serialize;
 use super::check::{LogFinding, LogFindingKind};
 use super::integrity::{hash_file, By, Entry, KeptFile, Line, WhyDeleted};
 use super::ledger::fold;
+use crate::job::results::deleting::is_deleted;
 use crate::job::results::{RunFolders, RunStore, RUN_FILE};
 
 /// What a finding about a run begins its file with: the folder for job
@@ -423,7 +425,8 @@ impl Kept {
     fn find(&self, runs: &Runs, run: &Run) -> Result<Option<PathBuf>, ()> {
         let there = self.folders.runs.get(&run.run).cloned();
         // One that began since the folders were looked at.
-        let folder = there.or_else(|| self.store.folder_now(&run.run));
+        let folder = there.filter(|folder| !is_deleted(folder));
+        let folder = folder.or_else(|| self.store.folder_now(&run.run));
         let its_own = || {
             let id = crate::job::results::record_id(folder.as_deref()?)?;
             Some(id == run.id)
@@ -483,6 +486,7 @@ pub(super) fn compare(
     let mut told = BTreeSet::new();
     let mut unreadable = BTreeMap::new();
     let mut gone = false;
+    let to_be_told = LazyCell::new(|| kept.map(|kept| kept.store.to_be_told()).unwrap_or_default());
     for run in &runs.all {
         let found = match kept {
             Some(kept) => kept.find(runs, run),
@@ -517,9 +521,8 @@ pub(super) fn compare(
                     unreadable.insert(name.to_owned(), why.to_owned());
                     continue;
                 }
-                let to_be_told = kept.is_some_and(|kept| kept.store.is_to_be_told(&run.run));
-                let why = if to_be_told {
-                    "the app deleted it, but could not tell the record yet: it does as it is started next, once this folder can be written"
+                let why = if to_be_told.contains(&run.run) {
+                    "the app deleted it, but could not tell the record yet: it tries again as you open a workspace, run a job or check the logs in the app"
                 } else {
                     "not in the job results"
                 };

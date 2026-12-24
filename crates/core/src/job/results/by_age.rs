@@ -70,22 +70,31 @@ impl RunStore {
     /// an earlier deletion could not finish is finished whatever `days` is.
     pub fn delete_older_than(&self, days: u32, open: Option<&KnownJobs>) -> DeletedRuns {
         let mut done = DeletedRuns::default();
+        for aside in self.set_aside_before() {
+            if let Err(error) = self.finish(&aside) {
+                done.failed.push(error.to_string());
+            }
+        }
         for workspace in self.workspaces() {
             for run in self.older_than(&workspace, days, open) {
                 match self.set_aside(&workspace, &run, Deletion::Age(days)) {
-                    Ok(_) => done.deleted += 1,
+                    Ok(aside) => {
+                        done.deleted += 1;
+                        if let Err(error) = self.finish(&aside) {
+                            done.failed.push(error.to_string());
+                        }
+                    }
                     // Deleted or started meanwhile.
                     Err(ResultsError::NoSuchRun(_) | ResultsError::Running(_)) => {}
                     Err(error) => done.failed.push(error.to_string()),
                 }
             }
-            self.finish_deleting(&workspace, &mut done.failed);
         }
         done
     }
 
     /// The ids of the workspaces that have runs here.
-    pub(super) fn workspaces(&self) -> Vec<String> {
+    fn workspaces(&self) -> Vec<String> {
         fs::read_dir(&self.root)
             .into_iter()
             .flatten()

@@ -34,6 +34,7 @@ use super::integrity::{self, By, Entry, Event, Outside};
 use super::root::{choose, Suggested};
 use super::LogFolder;
 use crate::approvals::{ApprovalKind, Approvals};
+use crate::job::results::deleting::NoteFile;
 use crate::job::results::Operator;
 use crate::workspace::Workspace;
 
@@ -185,7 +186,16 @@ impl Chain {
 
     /// Hands in `entry`, which happened `at` and is written down in `note` too
     /// until it is in the record. In a log folder of before, no record is begun.
-    pub(crate) fn keep_noted(&self, at: DateTime<Local>, entry: Entry, note: PathBuf) {
+    pub(crate) fn keep_noted(&self, at: DateTime<Local>, entry: Entry, note: NoteFile) {
+        self.keep_if_there(at, entry, Some(note));
+    }
+
+    /// [`Self::keep_noted`] of what happened now and could not be written down.
+    pub(crate) fn keep_unnoted(&self, entry: Entry) {
+        self.keep_if_there(Local::now(), entry, None);
+    }
+
+    fn keep_if_there(&self, at: DateTime<Local>, entry: Entry, note: Option<NoteFile>) {
         let event = Event::Noted {
             entry,
             note,

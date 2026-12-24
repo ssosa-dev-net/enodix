@@ -1116,12 +1116,14 @@ wrong as `jobs/<workspace id>/<run>`:
   is not what was written.
 - A run the app **deleted** is listed, and is nothing wrong. But its age is what
   its `run.yaml` says: one that was changed before the app deleted the run by
-  its age, or that was not that old by the record, is **changed**.
+  its age, or that was not that old by the record, is **changed**. Who can write
+  the folder with the job results can make the app say that it deleted a run, as
+  they can delete one in the app: look at the runs the check lists.
 - If the log folder is away when a run is deleted, the app keeps a note in the
-  folder with the job results (`.deleted-<run>`) and writes the line once the
-  folder can be written again, at its next start at the latest; so does the next
-  `enodix-cli run` or `backup`. Until then the run is **missing**, and the check
-  says why.
+  folder with the job results (mostly in `.deleted-<run>`). It writes the line
+  once that folder can be written again: when you open a workspace, after a job
+  and before **Check the logs**. So does the next `enodix-cli run` or `backup`.
+  Until then the run is **missing**, and the check says why. A note waits a year.
 - A run **without an end** is still going, or the app was ended in it. The
   hosts that ended are checked, the others are not.
 - If a file of a run could not be written when it ended (a full disk), the record
@@ -1135,7 +1137,9 @@ wrong as `jobs/<workspace id>/<run>`:
 - Runs kept here that **the record does not tell of** are counted too: those
   from before this version, and those recorded in another log folder. A run is
   recorded in the folder logs go to when it starts, whatever you choose later,
-  and so is its end and that it was deleted.
+  and so is its end. That it was deleted is told there and in the folder logs go
+  to now: you may have moved or copied the first one there. So a record can name
+  a deleted run that it does not know.
 
 What it proves is what it proves of a log. The record can be written anew by
 whoever can write the log folder, so keep the last hash somewhere else, or send

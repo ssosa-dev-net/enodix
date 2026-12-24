@@ -8,11 +8,11 @@ use std::path::Path;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// Makes the ended run in `folder` one of the year 2001, as if it had been
-/// then: its description, and what the record in the log folder `logs` says of
+/// Makes the ended run in `folder` one of 2004 (a leap year, for a 29 February),
+/// as if it had been then: its description, and what the record in the log folder `logs` says of
 /// it, with every hash right.
 pub fn make_old(folder: &Path, logs: &Path) {
-    let old = |time: &str| format!("2001{}", &time[4..]);
+    let old = |time: &str| format!("2004{}", &time[4..]);
     let run = folder.file_name().unwrap().to_str().unwrap();
     let name = folder.parent().unwrap().file_name().unwrap();
     let name = format!("{}/{run}", name.to_str().unwrap());
@@ -24,7 +24,7 @@ pub fn make_old(folder: &Path, logs: &Path) {
     for line in text.lines() {
         let field = line.trim_start().split(':').next().unwrap();
         let line = match field {
-            "started" | "ended" => line.replacen(year, "2001", 1),
+            "started" | "ended" => line.replacen(year, "2004", 1),
             _ => line.to_owned(),
         };
         lines.push_str(&line);

@@ -467,7 +467,7 @@ fn a_run_made_older_than_it_is_is_named_though_the_app_deleted_it() {
     for run in [&ended, &cut_short] {
         let description = place.folder(run).join(RUN_FILE);
         let text = fs::read_to_string(&description).unwrap();
-        fs::write(&description, text.replace(&run[..5], "2001-")).unwrap();
+        fs::write(&description, text.replace(&run[..5], "2004-")).unwrap();
     }
     assert_eq!(place.runs.delete_older_than(30, None).deleted, 2);
     let check = place.check();
@@ -504,11 +504,179 @@ fn a_run_with_an_open_file_is_deleted_and_recorded() {
     let run = place.run("version 1\n");
     let reading = fs::File::open(place.folder(&run).join(RUN_FILE)).unwrap();
     place.runs.delete(place.id(), &run).unwrap();
-    assert!(!place.folder(&run).exists());
+    let listed = place.runs.list(place.id()).unwrap();
+    assert_eq!((listed.runs.len(), listed.damaged.len()), (0, 0));
     let check = place.check();
     assert!(check.passed, "{check:?}");
     assert_eq!(check.runs.deleted.len(), 1);
     drop(reading);
+    let left = fs::read_dir(place.runs.root().join(place.id())).unwrap();
+    assert_eq!(left.count(), 0);
+}
+
+/// Windows keeps a folder that is a program's current one, under its name.
+#[cfg(windows)]
+#[test]
+fn a_run_whose_folder_a_program_is_in_is_deleted_and_recorded() {
+    let place = site();
+    let run = place.run("version 1\n");
+    let mut program = std::process::Command::new("ping")
+        .args(["-n", "120", "127.0.0.1"])
+        .current_dir(place.folder(&run))
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deleted = place.runs.delete(place.id(), &run);
+    let listed = place.runs.list(place.id()).unwrap();
+    let check = place.check();
+    program.kill().unwrap();
+    program.wait().unwrap();
+    deleted.unwrap();
+    assert_eq!((listed.runs.len(), listed.damaged.len()), (0, 0));
+    assert!(check.passed, "{check:?}");
+    assert_eq!(check.runs.deleted.len(), 1);
+    // The empty folder goes once it can.
+    assert_eq!(place.runs.delete_older_than(0, None).failed.len(), 0);
+    place.settle();
+    assert!(!place.folder(&run).exists());
+    assert_eq!(place.lines("runDeleted").len(), 1);
+}
+
+/// A run that could not be renamed is deleted where it is. If the app is
+/// killed meanwhile, or the record is away, what is left is no damaged run,
+/// and goes later.
+#[test]
+fn what_is_left_of_a_run_deleted_where_it_is_is_no_run() {
+    let place = site();
+    let run = place.run("version 1\n");
+    let away = place.temp.path().join("away");
+    let other = place.temp.path().join("other logs");
+    place.record.set_preference(&other.to_string_lossy());
+    fs::rename(&place.logs, &away).unwrap();
+    place.runs.delete(place.id(), &run).unwrap();
+    place.settle();
+    assert!(wait_until_recorded(&other, LONG));
+    fs::rename(&away, &place.logs).unwrap();
+    // As Windows leaves it.
+    let folder = place.folder(&run);
+    let renamed = folder.with_file_name(format!(".deleted-{run}"));
+    fs::rename(&renamed, &folder).unwrap();
+    fs::create_dir(folder.join(OUTPUT_FOLDER)).unwrap();
+    fs::write(folder.join(OUTPUT_FOLDER).join("r1.txt"), "version 1\n").unwrap();
+
+    let listed = place.runs.list(place.id()).unwrap();
+    assert_eq!((listed.runs.len(), listed.damaged.len()), (0, 0));
+    let again = place.runs.delete(place.id(), &run);
+    assert!(matches!(again, Err(ResultsError::NoSuchRun(_))));
+    let missing = (
+        LogFindingKind::Missing,
+        format!("jobs/{}/{run}", place.id()),
+    );
+    assert_eq!(found(&place.check()), [missing]);
+
+    assert_eq!(place.runs.delete_older_than(0, None).failed.len(), 0);
+    let check = place.check();
+    assert!(check.passed, "{check:?}");
+    assert_eq!(check.runs.deleted.len(), 1);
+    assert!(!folder.exists());
+}
+
+/// The user moved the log folder, or copied it to a new one: the record of now
+/// knows the runs, though they say that another folder has their record.
+#[test]
+fn a_run_deleted_after_the_log_folder_was_moved_is_no_finding() {
+    let place = site();
+    let (one, two) = (place.run("version 1\n"), place.run("version 1\n"));
+    make_old(&place.folder(&one), &place.logs);
+    place.run("version 1\n");
+    let moved = place.temp.path().join("moved");
+    fs::rename(&place.logs, &moved).unwrap();
+    place.record.set_preference(&moved.to_string_lossy());
+    place.runs.delete(place.id(), &two).unwrap();
+    assert_eq!(place.runs.delete_older_than(30, None).deleted, 1);
+    // The old folder may be back one day: until then nothing is told twice.
+    for _ in 0..3 {
+        place.runs.tell_deleted();
+        assert!(wait_until_recorded(&moved, LONG));
+    }
+    assert_eq!(lines_of(&moved, "runDeleted").len(), 2);
+    let check = check_logs_and_runs(&moved, None, false, &place.runs).unwrap();
+    assert!(check.passed, "{check:?}");
+    assert_eq!((check.runs.unchanged, check.runs.deleted.len()), (1, 2));
+    place.settle();
+    assert!(!place.logs.exists(), "a record was begun");
+}
+
+/// A run can be a link to a folder on another disk. Deleting it takes the link
+/// away and leaves what is there, as it was before the run was one of the app.
+#[cfg(unix)]
+#[test]
+fn deleting_a_run_that_is_a_link_takes_the_link_away() {
+    let place = site();
+    let run = place.run("version 1\n");
+    let disk = place.temp.path().join("another disk");
+    fs::rename(place.folder(&run), &disk).unwrap();
+    std::os::unix::fs::symlink(&disk, place.folder(&run)).unwrap();
+    place.runs.delete(place.id(), &run).unwrap();
+    let check = place.check();
+    assert!(check.passed, "{check:?}");
+    assert_eq!(check.runs.deleted.len(), 1);
+    let left = fs::read_dir(place.runs.root().join(place.id())).unwrap();
+    assert_eq!(left.count(), 0);
+    let mut kept: Vec<_> = fs::read_dir(&disk)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, [OUTPUT_FOLDER, RUN_FILE]);
+}
+
+/// Who writes a note into the folder for job results can have the app say that
+/// a run was deleted, but not by somebody else or in a time to come.
+#[test]
+fn a_note_someone_wrote_says_nothing_of_who_and_when() {
+    let place = site();
+    let run = place.run("version 1\n");
+    let id = place.lines("jobStarted")[0]["id"].clone();
+    let folder = place.folder(&run);
+    fs::remove_dir_all(&folder).unwrap();
+    fs::create_dir(&folder).unwrap();
+    let by = json!({"user": "somebody", "computer": "else", "appVersion": "9.9.9"});
+    let name = format!("{}/{run}", place.id());
+    let entry = json!({"kind": "runDeleted", "id": id, "run": name, "by": by, "why": "user"});
+    let note = json!({
+        "log_folder": &place.logs, "at": "2999-01-01T00:00:00+00:00", "entry": entry,
+    });
+    fs::write(folder.join("deleted.json"), note.to_string()).unwrap();
+    place.runs.tell_deleted();
+    let line = place.lines("runDeleted").remove(0);
+    assert_eq!(line["by"]["appVersion"], "1.2.3", "{line}");
+    assert_ne!(line["by"]["user"], "somebody", "{line}");
+    assert!(!line["at"].as_str().unwrap().starts_with("2999"), "{line}");
+}
+
+/// Schedules that end in the same minute delete old runs at the same time.
+#[test]
+fn runs_that_several_delete_at_once_are_all_recorded() {
+    let place = site();
+    let runs: Vec<String> = (0..20).map(|_| place.run("version 1\n")).collect();
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let store = RunStore::new(place.runs.root()).with_record(place.record.clone());
+                for run in &runs {
+                    start.wait();
+                    let _ = store.delete(place.id(), run);
+                }
+            });
+        }
+    });
+    let check = place.check();
+    assert!(check.passed, "{check:?}");
+    assert_eq!(check.runs.deleted.len(), runs.len());
+    // One can have put its note into what another was emptying.
+    assert_eq!(place.runs.delete_older_than(0, None).failed.len(), 0);
     let left = fs::read_dir(place.runs.root().join(place.id())).unwrap();
     assert_eq!(left.count(), 0);
 }
@@ -581,7 +749,7 @@ fn a_run_with_the_name_of_a_deleted_one_is_another() {
 #[test]
 fn runs_behind_a_link_are_checked_and_a_link_to_nowhere_is_unreadable() {
     let place = site();
-    place.run("version 1\n");
+    let one = place.run("version 1\n");
     place.run("version 1\n");
     let runs = place.runs.root().join(place.id());
     let disk = place.temp.path().join("another disk");
@@ -590,6 +758,19 @@ fn runs_behind_a_link_are_checked_and_a_link_to_nowhere_is_unreadable() {
     let check = place.check();
     assert!(check.passed, "{check:?}");
     assert_eq!(check.runs.unchanged, 2);
+
+    // So are those the app deletes, if only later.
+    let away = place.temp.path().join("away");
+    let other = place.temp.path().join("other logs");
+    place.record.set_preference(&other.to_string_lossy());
+    fs::rename(&place.logs, &away).unwrap();
+    place.runs.delete(place.id(), &one).unwrap();
+    place.settle();
+    fs::rename(&away, &place.logs).unwrap();
+    place.runs.delete_older_than(0, None);
+    let check = place.check();
+    assert!(check.passed, "{check:?}");
+    assert_eq!(check.runs.deleted.len(), 1);
 
     fs::rename(&disk, place.temp.path().join("gone")).unwrap();
     let check = place.check();
@@ -630,6 +811,7 @@ fn a_host_that_was_sent_nothing_has_no_digest_of_it() {
         ("Site/r1.yaml", host(1)),
         ("Site/r2.yaml", host(2)),
         ("Site/r3.yaml", host(3)),
+        ("Site/r4.yaml", host(4)),
         ("_snippets.yaml", "show: show version\n".into()),
     ]);
     let plan = place.plan();
@@ -642,12 +824,18 @@ fn a_host_that_was_sent_nothing_has_no_digest_of_it() {
     is(&mut recorder, &ids[2], HostState::Connecting);
     said(&mut recorder, &ids[2], "version 1\n");
     is(&mut recorder, &ids[2], HostState::Cancelled);
+    // A console that asks for a login nobody has.
+    is(&mut recorder, &ids[3], HostState::Connecting);
+    is(&mut recorder, &ids[3], HostState::Running);
+    let reason = "it asks for a password".to_owned();
+    is(&mut recorder, &ids[3], HostState::NotTried { reason });
     let told: Vec<_> = place
         .lines("jobHost")
         .iter()
         .map(|line| (line["started"].is_string(), line["sentDigest"].is_string()))
         .collect();
-    assert_eq!(told, [(false, false), (true, false), (true, true)]);
+    let expected = [(false, false), (true, false), (true, true), (true, false)];
+    assert_eq!(told, expected);
 }
 
 /// The copy the user chose is of the log folder of now. One of before is
@@ -664,8 +852,12 @@ fn telling_a_log_folder_of_before_begins_no_copy_of_it() {
     place.copies.set(Some(share.clone()), None);
     place.runs.delete(place.id(), &run).unwrap();
     assert_eq!(place.lines("runDeleted").len(), 1);
+    assert!(wait_until_recorded(&other, LONG));
     assert!(place.copies.wait(LONG));
-    assert_eq!(fs::read_dir(&share).unwrap().count(), 0);
+    let copies = fs::read_dir(&share).unwrap();
+    let copies: Vec<_> = copies.map(|copy| copy.unwrap().path()).collect();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(text_of(&copies[0]), text_of(&other));
 }
 
 /// Logs go somewhere else since a run was recorded: that it was deleted is

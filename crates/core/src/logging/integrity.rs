@@ -57,6 +57,7 @@ use super::copies::LogCopies;
 use super::ledger::fold;
 use crate::activity::ActivityLog;
 use crate::approvals::ApprovalKind;
+use crate::job::results::deleting::NoteFile;
 
 /// The folder below the log folder that holds the record.
 pub const RECORD_FOLDER: &str = "integrity";
@@ -351,12 +352,12 @@ pub(crate) struct Line {
 pub(super) enum Event {
     Entry(Entry),
     /// An entry that is written down in the file `note` too, until it is in
-    /// the record: the note is removed then, and who finds one hands the
+    /// the record: the note is told so then, and who finds one hands the
     /// entry in again. If the note is gone, another copy of the app was
-    /// first.
+    /// first. Without one, the entry could not be written down.
     Noted {
         entry: Entry,
-        note: PathBuf,
+        note: Option<NoteFile>,
         /// The log folder is not the one of now: a record that is not there
         /// is not begun, and nothing waits for it. The note stays.
         elsewhere: bool,
@@ -384,9 +385,9 @@ impl Event {
         )
     }
 
-    fn note(&self) -> Option<&Path> {
+    fn note(&self) -> Option<&NoteFile> {
         match self {
-            Self::Noted { note, .. } => Some(note),
+            Self::Noted { note, .. } => note.as_ref(),
             _ => None,
         }
     }
@@ -631,6 +632,9 @@ impl Write for HashWriter<'_> {
     }
 }
 
+/// An event, and when it happened.
+type Dated = (chrono::DateTime<chrono::Local>, Event);
+
 /// The recorders of this process, one per log folder.
 static RECORDERS: Mutex<BTreeMap<PathBuf, Arc<Recorder>>> = Mutex::new(BTreeMap::new());
 
@@ -643,7 +647,7 @@ struct Recorder {
 
 #[derive(Default)]
 struct Waiting {
-    events: VecDeque<(chrono::DateTime<chrono::Local>, Event)>,
+    events: VecDeque<Dated>,
     /// Entries that did not fit.
     lost: usize,
     /// The thread is there; it ends when nothing waits.
@@ -665,11 +669,7 @@ pub(super) struct Outside {
 /// Queues `events`, each with when it happened, for the record of the log
 /// folder `root`; never waits for the disk. The activity in `to` is told,
 /// once, if they cannot be written, and the copies there of what was.
-pub(super) fn record(
-    root: &Path,
-    events: Vec<(chrono::DateTime<chrono::Local>, Event)>,
-    to: Outside,
-) {
+pub(super) fn record(root: &Path, events: Vec<Dated>, to: Outside) {
     if events.is_empty() {
         return;
     }
@@ -678,8 +678,9 @@ pub(super) fn record(
     waiting.to = to;
     let mut lost = false;
     for (at, event) in events {
-        let note = event.note();
-        if note.is_some() && waiting.events.iter().any(|(_, other)| other.note() == note) {
+        let note = event.note().map(|note| &note.file);
+        let is_same = |other: &Event| other.note().map(|note| &note.file) == note;
+        if note.is_some() && waiting.events.iter().any(|(_, other)| is_same(other)) {
             continue;
         }
         if waiting.events.len() >= WAITING_LIMIT {
@@ -791,33 +792,35 @@ impl Recorder {
         true
     }
 
-    /// Lets go of the events for a log folder of before if its record is not
-    /// there: the notes hold them. This looks at the disk, so only the
-    /// record's own thread does it.
-    fn leave_elsewhere(&self, unsure: &mut Option<Unsure>) {
-        let elsewhere = {
+    /// Lets go of what waits for a log folder of before if its record is not
+    /// there: the notes hold it. Whether so, if any of `events` is such a one.
+    /// This looks at the disk, so only the record's own thread does it.
+    fn leave_elsewhere(&self, events: &[Dated], unsure: &mut Option<Unsure>) -> bool {
+        if !events.iter().any(|(_, event)| event.is_elsewhere()) {
+            return false;
+        }
+        let only = {
             let waiting = self.lock();
-            let all = waiting.lost == 0 && waiting.events.iter().all(|(_, e)| e.is_elsewhere());
-            let any = waiting.events.iter().any(|(_, e)| e.is_elsewhere());
-            // The lines of a failed write are counted by their place among the
-            // events.
-            any && (all || unsure.is_none())
+            waiting.lost == 0 && waiting.events.iter().all(|(_, e)| e.is_elsewhere())
         };
-        if !elsewhere || self.root.join(RECORD_FOLDER).is_dir() {
-            return;
+        // The lines of a failed write are counted by their place among the
+        // events.
+        let can = only || unsure.is_none();
+        if !can || self.root.join(RECORD_FOLDER).is_dir() {
+            return false;
         }
         let mut waiting = self.lock();
         waiting.events.retain(|(_, event)| !event.is_elsewhere());
         *unsure = None;
         drop(waiting);
         self.changed.notify_all();
+        true
     }
 
     fn run(&self) {
         let mut pause = Duration::from_secs(1);
         let mut unsure = None;
         loop {
-            self.leave_elsewhere(&mut unsure);
             let (events, lost) = {
                 let mut waiting = self.lock();
                 if waiting.events.is_empty() && waiting.lost == 0 {
@@ -827,6 +830,9 @@ impl Recorder {
                 let events: Vec<_> = waiting.events.iter().take(BATCH).cloned().collect();
                 (events, waiting.lost)
             };
+            if self.leave_elsewhere(&events, &mut unsure) {
+                continue;
+            }
             let mut progress = Progress::default();
             let appended = self.append(&events, lost, &mut unsure, &mut progress);
             if !progress.written.is_empty() {
@@ -838,7 +844,7 @@ impl Recorder {
             }
             for (_, event) in events.iter().take(progress.done.events) {
                 if let Some(note) = event.note() {
-                    crate::job::results::deleting::recorded(note);
+                    note.recorded(&self.root);
                 }
             }
             {
@@ -871,7 +877,7 @@ impl Recorder {
     /// the lines of a write that failed and may be there all the same.
     fn append(
         &self,
-        events: &[(chrono::DateTime<chrono::Local>, Event)],
+        events: &[Dated],
         lost: usize,
         unsure: &mut Option<Unsure>,
         progress: &mut Progress,
@@ -886,7 +892,8 @@ impl Recorder {
             match event {
                 Event::Entry(entry) => entries.push((*at, entry.clone(), when_in)),
                 Event::Noted { entry, note, .. } => {
-                    if fs::symlink_metadata(note).is_ok() {
+                    let is_there = |note: &NoteFile| fs::symlink_metadata(&note.file).is_ok();
+                    if note.as_ref().is_none_or(is_there) {
                         entries.push((*at, entry.clone(), when_in));
                     }
                 }

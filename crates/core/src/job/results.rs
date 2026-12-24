@@ -541,7 +541,8 @@ impl RunStore {
     pub(crate) fn folder_now(&self, name: &str) -> Option<PathBuf> {
         let (workspace, run) = name.split_once('/')?;
         let folder = self.root.join(workspace).join(run);
-        (is_plain_name(workspace) && is_plain_name(run) && folder.is_dir()).then_some(folder)
+        let is_plain = is_plain_name(workspace) && is_plain_name(run);
+        (is_plain && folder.is_dir() && !deleting::is_deleted(&folder)).then_some(folder)
     }
 
     /// Keeps a run that did not run at all (#329), for `reason`: a
@@ -809,6 +810,7 @@ impl RunStore {
                     list.runs.push(run.clone());
                     seen.insert(file, (stamp, run));
                 }
+                Err(_) if file.parent().is_some_and(deleting::is_deleted) => {}
                 Err(error) => list.damaged.push(DamagedRun {
                     reason: match error {
                         ResultsError::Damaged { reason, .. } => reason,
@@ -1526,7 +1528,9 @@ fn tell_ended(
         result,
         started: host.started.clone().filter(|_| reached.is_some()),
         ended: host.ended.clone(),
-        sent_digest: (host.sent_digest.clone()).filter(|_| reached == Some(Reached::Sending)),
+        // A console's login can still ask for what nobody has.
+        sent_digest: (host.sent_digest.clone())
+            .filter(|_| reached == Some(Reached::Sending) && result != JobResult::NotTried),
         exit_status: host.exit_status,
         output,
     }]);
