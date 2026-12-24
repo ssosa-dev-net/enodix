@@ -611,9 +611,18 @@ fn is_free_text(line: &str) -> bool {
             // A secret may come before it on the line: the rules look.
             found.name("before").is_none_or(|before| {
                 let lower = before.as_str().to_ascii_lowercase();
-                !["passw", "passphrase", "secret", "key", "community", "psk"]
-                    .iter()
-                    .any(|word| lower.contains(word))
+                ![
+                    "passw",
+                    "passphrase",
+                    "secret",
+                    "key",
+                    "community",
+                    "psk",
+                    "cak",
+                    "pwd",
+                ]
+                .iter()
+                .any(|word| lower.contains(word))
             })
         })
 }
