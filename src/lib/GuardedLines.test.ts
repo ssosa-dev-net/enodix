@@ -79,6 +79,15 @@ test("a line whose command does not say what it does is shown with it (#541)", (
   expect(notes[0].closest("[data-guarded-line='1']")).not.toBeNull();
 });
 
+test("a line keeps what it does when only a later session's guard says it (#541)", () => {
+  const [line] = guardedLines([
+    { name: "r1", guarded: [ERASE] },
+    { name: "r2", guarded: [{ ...ERASE, note: "Erases it." }] },
+  ]);
+  expect(line.sessions).toEqual(["r1", "r2"]);
+  expect(line.note).toBe("Erases it.");
+});
+
 test("steps with no such line name none and focus Run", () => {
   const target = document.body.appendChild(document.createElement("div"));
   component = mount(StepsConfirm, {

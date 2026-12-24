@@ -35,8 +35,10 @@
 //! `write erase` and `wri era`. A word without brackets must be given in
 //! full, except one in angle brackets (`<asn>`), which stands for any one
 //! word, and `<number>`, which stands for a word that begins with a digit
-//! (`10`, `10,20-30`; #541). Matching ignores case. A line matches when its first words match
-//! the command's words, whatever follows (`reload in 5` is `reload`).
+//! (`10`, `10,20-30`; #541), or for a value a snippet's step fills in later
+//! (`{{vlan}}`), so that the question comes before the steps run. Matching
+//! ignores case. A line matches when its first words match the command's
+//! words, whatever follows (`reload in 5` is `reload`).
 //!
 //! Before matching, a line is cut at `;`, `&` and `|` (each part is checked:
 //! `show clock; reload`) and loses the words that run another command
@@ -231,7 +233,8 @@ struct Word {
     least: String,
     /// The whole word; empty as `least` is.
     full: String,
-    /// `<number>`: only a word that begins with a digit (#541).
+    /// `<number>`: only a word that begins with a digit, or a value still
+    /// to be filled in (#541).
     number: bool,
 }
 
@@ -276,7 +279,8 @@ impl Word {
     /// as long as the shortest.
     fn takes(&self, given: &str) -> bool {
         if self.number {
-            return given.starts_with(|c: char| c.is_ascii_digit());
+            // `{{vlan}}`: a kept value not known yet, in a preview.
+            return given.starts_with(|c: char| c.is_ascii_digit()) || given.starts_with("{{");
         }
         self.full.is_empty() || (given.len() >= self.least.len() && self.full.starts_with(given))
     }

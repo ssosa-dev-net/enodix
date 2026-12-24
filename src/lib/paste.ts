@@ -134,8 +134,8 @@ export interface GuardedLine extends GuardHit {
 }
 
 /** The guarded lines of a paste to several sessions (each with its own
- * plan's hits), each line once with the sessions it goes to, in line
- * order. */
+ * plan's hits), each line once with the sessions it goes to and what it
+ * does if any of them says so, in line order. */
 export function guardedLines(
   members: { name: string; guarded: GuardHit[] }[],
 ): GuardedLine[] {
@@ -145,8 +145,10 @@ export function guardedLines(
       const same = lines.find(
         (line) => line.number === hit.number && line.line === hit.line,
       );
-      if (same) same.sessions.push(member.name);
-      else lines.push({ ...hit, sessions: [member.name] });
+      if (same) {
+        same.sessions.push(member.name);
+        same.note ??= hit.note;
+      } else lines.push({ ...hit, sessions: [member.name] });
     }
   }
   return lines.sort((a, b) => a.number - b.number);
