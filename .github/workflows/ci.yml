@@ -105,7 +105,7 @@ jobs:
         if: runner.os == 'Linux'
         run: npm run test:release-gate
 
-      - name: Release files tests (latest.json, the architectures)
+      - name: Release files tests (latest.json, the architectures, the lab's result file)
         run: npm run test:release-files
 
       - name: Lint (clippy, svelte-check)

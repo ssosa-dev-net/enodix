@@ -1775,3 +1775,235 @@ fn a_letter_range_needs_two_letters_of_one_case_and_fqcn_transports_are_read() {
         Some("ssh")
     );
 }
+
+// --- Values without quotes ---------------------------------------------------
+
+#[test]
+fn values_without_quotes_are_imported_as_they_are_written() {
+    let (_temp, root, mut ws) = workspace();
+    let written = [
+        "65000.10",
+        "17.10",
+        "30E102",
+        "+34911234567",
+        "0x1A2B",
+        "1e3",
+        "-0",
+        "123456789012345678.10",
+        "True",
+    ];
+    let mut hosts = String::from("r1:\n  hostname: 10.0.0.1\n  data:\n");
+    for (index, value) in written.iter().enumerate() {
+        hosts.push_str(&format!("    v{index}: {value}\n"));
+    }
+    import(&hosts, None, None, "Empty")
+        .run(&mut ws, &[])
+        .unwrap();
+
+    let expected: Vec<(String, String)> = written
+        .iter()
+        .enumerate()
+        .map(|(index, value)| (format!("v{index}"), value.to_string()))
+        .collect();
+    assert_eq!(custom(&ws, "Empty/r1.yaml"), expected);
+    // And so they stay once the file is read again.
+    let ws = Workspace::open(&root).unwrap();
+    assert_eq!(custom(&ws, "Empty/r1.yaml"), expected);
+}
+
+#[test]
+fn values_as_written_come_through_groups_lists_keys_and_yaml_merges() {
+    let (_temp, _root, mut ws) = workspace();
+    let hosts = "\
+1.10:
+  hostname: 10.0.0.1
+  port: 0x16
+  platform: 7.10
+  groups: [65000.10]
+  data:
+    peers: [65000.10, 65000.20]
+    nested:
+      3.10: 4.20
+    routes:
+      - asn: 65000.10
+        metric: 20
+        active: True
+    tagged: !asn 65000.30
+";
+    let groups = "\
+common: &common
+  data:
+    version: 17.10
+65000.10:
+  <<: *common
+";
+    let defaults = "data:\n  phone: +34911234567\n";
+    let report = import(hosts, Some(groups), Some(defaults), "Empty")
+        .run(&mut ws, &[])
+        .unwrap();
+
+    assert_eq!(created(&report), ["Empty/1.10.yaml"]);
+    assert_eq!(entries(&report.created)[0].0, Some(1));
+    // The group is found by its name, so nothing says that it is missing.
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    assert_eq!(tags(&ws, "Empty/1.10.yaml"), ["65000.10"]);
+    let resolved = ws.resolve_host(&id("Empty/1.10.yaml")).unwrap();
+    assert_eq!(resolved.settings.port.unwrap().value, 22);
+    assert_eq!(
+        ws.host(&id("Empty/1.10.yaml"))
+            .unwrap()
+            .settings
+            .platform
+            .as_deref(),
+        Some("7.10")
+    );
+    let field = |key: &str, value: &str| (key.to_string(), value.to_string());
+    assert_eq!(
+        custom(&ws, "Empty/1.10.yaml"),
+        [
+            field("peers", "65000.10, 65000.20"),
+            field("nested.3.10", "4.20"),
+            // JSON has no way to write `True`, and whoever reads a JSON
+            // number shortens it again.
+            field(
+                "routes",
+                r#"[{"asn":"65000.10","metric":20,"active":true}]"#
+            ),
+            field("tagged", "65000.30"),
+            field("version", "17.10"),
+            field("phone", "+34911234567"),
+        ]
+    );
+}
+
+#[test]
+fn an_ansible_yaml_inventory_keeps_values_as_written() {
+    let (_temp, _root, mut ws) = workspace();
+    let inventory = "\
+all:
+  vars:
+    version: 17.10
+  children:
+    2.10:
+      vars:
+        asn: 65000.10
+      hosts:
+        r1:
+          ansible_host: 10.0.0.1
+          ansible_port: 0x16
+          contact: +34911234567
+";
+    let import = NornirImport {
+        inventory: NornirInventory::parse_ansible(inventory).unwrap(),
+        target: "Empty".into(),
+        group_folders: None,
+    };
+    let report = import.run(&mut ws, &[]).unwrap();
+
+    assert_eq!(created(&report), ["Empty/r1.yaml"]);
+    assert_eq!(tags(&ws, "Empty/r1.yaml"), ["2.10"]);
+    let resolved = ws.resolve_host(&id("Empty/r1.yaml")).unwrap();
+    assert_eq!(resolved.settings.port.unwrap().value, 22);
+    let field = |key: &str, value: &str| (key.to_string(), value.to_string());
+    assert_eq!(
+        custom(&ws, "Empty/r1.yaml"),
+        [
+            field("contact", "+34911234567"),
+            field("asn", "65000.10"),
+            field("version", "17.10"),
+        ]
+    );
+}
+
+#[test]
+fn a_reason_shows_the_value_as_it_is_written() {
+    let (_temp, _root, ws) = workspace();
+    let hosts = "\
+r1:
+  hostname: 10.0.0.1
+  port: 22.10
+r2:
+  hostname: [65000.10]
+";
+    let preview = import(hosts, None, None, "Empty").preview(&ws).unwrap();
+    let reasons: Vec<String> = preview
+        .hosts
+        .iter()
+        .map(|host| format!("{:?}", host.outcome))
+        .collect();
+    assert!(reasons[0].contains("port 22.10 is not"), "{reasons:?}");
+    assert!(reasons[1].contains("65000.10"), "{reasons:?}");
+    assert!(!reasons[1].contains("as written"), "{reasons:?}");
+}
+
+#[test]
+fn a_group_named_like_a_number_makes_the_folder_it_is_written_as() {
+    let (_temp, _root, mut ws) = workspace();
+    let hosts = "r1:\n  hostname: 10.0.0.1\n  groups: [2.10]\n";
+    let report = with_folders(
+        hosts,
+        "2.10:\n  port: 0x16\n",
+        "Empty",
+        Some(GroupFolder::First),
+    )
+    .run(&mut ws, &[])
+    .unwrap();
+    assert_eq!(created(&report), ["Empty/2.10/r1.yaml"]);
+    let resolved = ws.resolve_host(&id("Empty/2.10/r1.yaml")).unwrap();
+    assert_eq!(resolved.settings.port.unwrap().value, 22);
+}
+
+#[test]
+fn secrets_beside_values_as_written_are_still_removed() {
+    let (_temp, root, mut ws) = workspace();
+    let inventory = "\
+all:
+  hosts:
+    r1:
+      ansible_host: 10.0.0.1
+      asn: 65000.10
+      password: 7000.10
+      motd: !vault |
+        $ANSIBLE_VAULT;1.1;AES256
+        6162636465
+      peers:
+        - asn: 65000.20
+          secret: 8000.10
+";
+    let import = NornirImport {
+        inventory: NornirInventory::parse_ansible(inventory).unwrap(),
+        target: "Empty".into(),
+        group_folders: None,
+    };
+    let report = import.run(&mut ws, &[]).unwrap();
+    assert_eq!(report.skipped.len(), 3, "{:?}", report.skipped);
+    assert_eq!(
+        custom(&ws, "Empty/r1.yaml"),
+        [
+            ("asn".to_string(), "65000.10".to_string()),
+            ("peers".to_string(), r#"[{"asn":"65000.20"}]"#.to_string()),
+        ]
+    );
+    let text = all_text(&root);
+    for secret in ["7000.1", "8000.1", "ANSIBLE_VAULT"] {
+        assert!(!text.contains(secret), "{secret} was written");
+    }
+}
+
+#[test]
+fn importing_again_and_replacing_corrects_a_shortened_value() {
+    let (_temp, _root, mut ws) = workspace();
+    let run = |ws: &mut Workspace, asn: &str, replace: &[HostId]| {
+        let hosts = format!("r1:\n  hostname: 10.0.0.1\n  data:\n    asn: {asn}\n");
+        import(&hosts, None, None, "Empty")
+            .run(ws, replace)
+            .unwrap()
+    };
+    run(&mut ws, "'65000.1'", &[]);
+    let report = run(&mut ws, "65000.10", &[id("Empty/r1.yaml")]);
+    assert_eq!(names(&report.updated), ["r1"]);
+    assert_eq!(
+        custom(&ws, "Empty/r1.yaml"),
+        [("asn".to_string(), "65000.10".to_string())]
+    );
+}
