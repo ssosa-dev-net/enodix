@@ -21,7 +21,7 @@ use serde_norway::{Mapping, Value};
 use super::jobs::{self, JOBS_FILE};
 use super::settings::JUMP_HOST;
 use super::{
-    join, read_mapping, scalar_text, write_text, Folder, HostId, Problem, Workspace,
+    join, read_mapping, scalar_text, write_text, written, Folder, HostId, Problem, Workspace,
     FOLDER_SETTINGS_FILE,
 };
 
@@ -233,7 +233,7 @@ fn rewrite_text(text: &str, original: &Mapping, expected: &Mapping) -> Option<St
     for line in text.split_inclusive('\n') {
         result.push_str(&replace_value(line, &changes).unwrap_or_else(|| line.to_string()));
     }
-    let parsed: Value = serde_norway::from_str(&result).ok()?;
+    let parsed = written::parse(&result).ok()?;
     (parsed == Value::Mapping(expected.clone())).then_some(result)
 }
 
@@ -289,7 +289,7 @@ fn replace_value(line: &str, changes: &[Change]) -> Option<String> {
     let value = if value_text.is_empty() {
         String::new()
     } else {
-        match serde_norway::from_str::<Value>(value_text).ok()? {
+        match written::parse(value_text).ok()? {
             Value::Null => String::new(),
             value => scalar_text(&value)?,
         }

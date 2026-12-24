@@ -216,7 +216,7 @@ impl Host {
 
     /// A hash of the host file as loaded: any edit changes it.
     pub(crate) fn content_hash(&self) -> String {
-        value_hash(&serde_norway::to_string(&self.document).unwrap_or_default())
+        value_hash(&super::written::to_text(&self.document).unwrap_or_default())
     }
 
     /// The value of the built-in text field `key` (`serial_number`).
