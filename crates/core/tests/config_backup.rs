@@ -1435,26 +1435,84 @@ fn keeping_n_versions_deletes_the_older_ones_and_never_the_newest() {
 fn keeping_n_days_deletes_the_older_ones_but_the_newest_stays_however_old() {
     let temp = TempDir::new().unwrap();
     let (configs, host, ids) = four_days(&temp);
-    // Now is 2026-06-04 12:00Z: one day keeps 06-04 and 06-03 (exactly a
-    // day old stays).
+    // Now is 2026-06-04 12:00Z: one day deletes 06-01 (replaced on 06-02)
+    // and keeps 06-02 (replaced exactly a day ago).
     let pruned = configs
         .prune("ws", &host, Retention::from_settings(0, 1))
         .unwrap();
-    assert_eq!(pruned.removed, [ids[2].clone(), ids[3].clone()]);
+    assert_eq!(pruned.removed, [ids[3].clone()]);
     assert_eq!(pruned.held, None);
-    // Again: the newest (06-04) and 06-03 stay; one more day on, 06-03
-    // goes, but never the newest, however old.
+    // One more day on, 06-02 goes. 06-03 was replaced over a day ago too,
+    // but the one before the newest stays, like the newest.
     let later = ConfigStore::new(temp.path())
         .with_clock(|| Utc.with_ymd_and_hms(2026, 6, 5, 13, 0, 0).unwrap());
     let pruned = later
         .prune("ws", &host, Retention::from_settings(0, 1))
         .unwrap();
-    assert_eq!(pruned.removed, [ids[1].clone()]);
-    assert_eq!(kept_ids(&later, &host), ids[..1]);
+    assert_eq!(pruned.removed, [ids[2].clone()]);
+    assert_eq!(kept_ids(&later, &host), ids[..2]);
+}
+
+/// A device that rarely changes (#530): the configuration in force until the
+/// change is there to compare with, though it was saved long before.
+#[test]
+fn the_version_a_change_replaced_is_kept_and_its_days_count_from_the_change() {
+    let temp = TempDir::new().unwrap();
+    let start = Utc.with_ymd_and_hms(2026, 1, 1, 2, 0, 0).unwrap();
+    let at = std::sync::Arc::new(std::sync::Mutex::new(start));
+    let configs = clocked(temp.path(), &at);
+    let host = HostId::new("r1.yaml");
+    // A backup every night, each pruning as a backup does. The device
+    // changes on day 140 and again on day 150.
+    let mut kept = Vec::new();
+    for day in 0..=240 {
+        *at.lock().unwrap() = start + chrono::Duration::days(day);
+        let text = match day {
+            0..=139 => "hostname first\n",
+            140..=149 => "hostname second\n",
+            _ => "hostname third\n",
+        };
+        configs.save("ws", &host, text, None).unwrap();
+        let pruned = configs
+            .prune("ws", &host, Retention::from_settings(0, 90))
+            .unwrap();
+        assert_eq!(pruned.held, None, "day {day}");
+        let texts: Vec<String> = kept_ids(&configs, &host)
+            .iter()
+            .map(|id| configs.read("ws", &host, id).unwrap())
+            .collect();
+        if kept.last().map(|(_, last)| last) != Some(&texts) {
+            kept.push((day, texts));
+        }
+    }
+    let texts = |names: &[&str]| -> Vec<String> {
+        names.iter().map(|n| format!("hostname {n}\n")).collect()
+    };
+    assert_eq!(
+        kept,
+        [
+            (0, texts(&["first"])),
+            (140, texts(&["second", "first"])),
+            (150, texts(&["third", "second", "first"])),
+            // Replaced on day 140, kept 90 days from then.
+            (231, texts(&["third", "second"])),
+        ]
+    );
+    // The one before the newest never goes for its age, only when the
+    // number of versions says so.
+    *at.lock().unwrap() = start + chrono::Duration::days(1000);
+    let preview = |versions, days| {
+        configs
+            .prune_preview("ws", &host, Retention::from_settings(versions, days))
+            .unwrap()
+            .len()
+    };
+    assert_eq!(preview(0, 90), 0);
+    assert_eq!(preview(1, 90), 1);
 }
 
 /// Deleting by age is held (#357) when the clock reads far past the newest
-/// version: all the others would go at once. It says why; nothing goes.
+/// version: all but the newest two would go at once. It says why; nothing goes.
 #[test]
 fn deleting_by_age_is_held_when_the_newest_version_is_older_than_the_days_kept() {
     let temp = TempDir::new().unwrap();
@@ -1472,7 +1530,7 @@ fn deleting_by_age_is_held_when_the_newest_version_is_older_than_the_days_kept()
         PruneHeld::NewestTooOld {
             newest_days: 365,
             keep_days: 7,
-            would_remove: 3
+            would_remove: 2
         }
     );
     assert!(
@@ -1483,9 +1541,9 @@ fn deleting_by_age_is_held_when_the_newest_version_is_older_than_the_days_kept()
     assert_eq!(kept_ids(&later, &host), ids);
     // The number of versions kept still applies.
     let pruned = later
-        .prune("ws", &host, Retention::from_settings(2, 7))
+        .prune("ws", &host, Retention::from_settings(3, 7))
         .unwrap();
-    assert_eq!(pruned.removed, ids[2..]);
+    assert_eq!(pruned.removed, ids[3..]);
     assert!(pruned.held.is_some());
     // The preview counts what the days would remove (the one left), hold
     // or not.
@@ -1493,7 +1551,7 @@ fn deleting_by_age_is_held_when_the_newest_version_is_older_than_the_days_kept()
         later
             .prune_preview("ws", &host, Retention::from_settings(0, 7))
             .unwrap(),
-        ids[1..2]
+        ids[2..3]
     );
 }
 
@@ -1503,10 +1561,10 @@ fn deleting_by_age_is_held_when_the_newest_version_is_older_than_the_days_kept()
 fn deleting_by_age_is_held_when_it_would_remove_more_than_half_at_once() {
     let temp = TempDir::new().unwrap();
     let (configs, host, ids) = four_days(&temp);
-    // A fifth version on 06-05 11:00Z: keeping 1 day would remove the
-    // three before 06-04 11:00Z, 3 of 5.
+    // A fifth version on 06-05 13:00Z: keeping 1 day would remove the
+    // three replaced before 06-04 13:00Z, 3 of 5.
     let at = std::sync::Arc::new(std::sync::Mutex::new(
-        Utc.with_ymd_and_hms(2026, 6, 5, 11, 0, 0).unwrap(),
+        Utc.with_ymd_and_hms(2026, 6, 5, 13, 0, 0).unwrap(),
     ));
     let clocked = clocked(temp.path(), &at);
     clocked.save("ws", &host, "hostname r5\n", None).unwrap();
@@ -1533,7 +1591,10 @@ fn both_limits_apply_and_what_is_not_a_version_is_left_alone() {
     let folder = configs.host_folder("ws", &host).unwrap();
     fs::write(folder.join("notes.txt"), "mine\n").unwrap();
     fs::write(folder.join(".unchanged"), "x").unwrap();
-    // 3 versions and 1 day: whichever removes more wins (the day: 2 stay).
+    // 3 versions remove 06-01, and 1 day on 06-05 13:00Z removes 06-02 as
+    // well: 2 stay.
+    let configs = ConfigStore::new(temp.path())
+        .with_clock(|| Utc.with_ymd_and_hms(2026, 6, 5, 13, 0, 0).unwrap());
     configs
         .prune("ws", &host, Retention::from_settings(3, 1))
         .unwrap();
@@ -1752,7 +1813,7 @@ fn a_host_lists_the_retentions_it_asks_for_until_they_are_approved() {
         listed,
         [
             ("backup_keep_versions", 2, 2),
-            ("backup_keep_days", 30, 2),
+            ("backup_keep_days", 30, 1),
             ("log_keep_days", 7, 0)
         ]
     );
@@ -1762,6 +1823,13 @@ fn a_host_lists_the_retentions_it_asks_for_until_they_are_approved() {
             .contains("keep only 2 versions of this host's configuration; 2 versions"),
         "{}",
         asks[0].question
+    );
+    assert!(
+        asks[1]
+            .question
+            .contains("only 30 days after a newer one replaces them; 1 version kept"),
+        "{}",
+        asks[1].question
     );
 
     retention::approve(
@@ -1900,24 +1968,24 @@ fn a_held_deleting_by_age_is_asked_once_more_and_goes_after_the_yes() {
     assert!(ask.held);
     assert_eq!(
         (ask.kind, ask.value, ask.would_delete),
-        (RetentionKind::BackupDays, 2, 37)
+        (RetentionKind::BackupDays, 2, 36)
     );
     assert!(
-        ask.question.contains("would delete 37 versions"),
+        ask.question.contains("would delete 36 versions"),
         "{}",
         ask.question
     );
 
     // A yes to another count, or another value, deletes nothing.
-    assert!(retention::delete_held(&workspace, &r1, 2, 36, &approvals, &configs).is_err());
-    assert!(retention::delete_held(&workspace, &r1, 3, 37, &approvals, &configs).is_err());
+    assert!(retention::delete_held(&workspace, &r1, 2, 35, &approvals, &configs).is_err());
+    assert!(retention::delete_held(&workspace, &r1, 3, 36, &approvals, &configs).is_err());
     assert_eq!(configs.versions(&ws, &r1).unwrap().len(), 40);
     // The yes to what was shown deletes them; the next pass holds nothing.
     assert_eq!(
-        retention::delete_held(&workspace, &r1, 2, 37, &approvals, &configs),
-        Ok(37)
+        retention::delete_held(&workspace, &r1, 2, 36, &approvals, &configs),
+        Ok(36)
     );
-    assert_eq!(configs.versions(&ws, &r1).unwrap().len(), 3);
+    assert_eq!(configs.versions(&ws, &r1).unwrap().len(), 4);
     assert_eq!(configs.prune(&ws, &r1, allowed).unwrap().held, None);
     assert!(retention::asks(&workspace, &r1, &approvals, &configs, &logs).is_empty());
 }

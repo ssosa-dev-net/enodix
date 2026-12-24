@@ -683,8 +683,8 @@
       set: (s, v) => ({ ...s, backup_keep_days: toNumber(v) }),
       effective: (e) => e.backup_keep_days,
       note:
-        "Versions saved longer ago than this are deleted after each backup, " +
-        "never the newest. 0 keeps all (the default). With both settings, a " +
+        "Versions replaced by a newer one longer ago than this are deleted " +
+        "after each backup, never the newest or the one before it. 0 keeps all (the default). With both settings, a " +
         "version goes when either says so. Deleting by age stops, and says " +
         "why, when it would delete more than half the versions at once or the " +
         "newest is older than the days kept. " +

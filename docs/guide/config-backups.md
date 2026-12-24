@@ -210,16 +210,19 @@ folder or the workspace root like the others, limit a history:
 
 - **Keep backup versions** (`backup_keep_versions`): at most this many
   versions, the newest ones.
-- **Keep backup versions (days)** (`backup_keep_days`): versions saved
-  longer ago than this many days are deleted.
+- **Keep backup versions (days)** (`backup_keep_days`): versions replaced by
+  a newer one longer ago than this many days are deleted. The days count from
+  when the next version was saved, not from when the version itself was, and
+  the version just before the newest is never deleted for its age: right after
+  a change you can always compare with what was there before.
 
 0, or nothing, keeps everything. With both set, a version is deleted when
-either says so. Older versions are deleted right after a backup (including
-one that found nothing changed), and the newest version is never deleted,
-however old. A host can set 0 to keep everything under a folder that limits.
-Only the version files are touched: other files in a history folder stay.
-If a version cannot be deleted, the backup still succeeds and the version
-stays.
+either says so, so **Keep backup versions** at 1 leaves nothing to compare
+with. Older versions are deleted right after a backup (including one that found
+nothing changed), and the newest version is never deleted, however old. A host
+can set 0 to keep everything under a folder that limits. Only the version files
+are touched: other files in a history folder stay. If a version cannot be
+deleted, the backup still succeeds and the version stays.
 
 These settings live in the workspace, so whoever can change its files (a
 colleague, a `git pull`) could set them. A value deletes nothing on your
@@ -236,8 +239,8 @@ deleted. Preferences lists what you allowed and
 Deleting by days also stops by itself, and the job tab says why, when one pass
 would delete more than half of a host's versions (and more than one), or when
 the newest version is older than the days kept: a computer clock set ahead
-would otherwise delete every version but one. The number of versions kept
-still applies. The host's settings then ask once more, with the exact number
+would otherwise delete every version but the newest two. The number of versions
+kept still applies. The host's settings then ask once more, with the exact number
 ("Keeping 30 days now would delete 37 versions ..."), and **Delete these 37**
 deletes exactly those. If the history changed in the meantime, nothing is
 deleted and the question shows the new number. Until you answer, nothing is
