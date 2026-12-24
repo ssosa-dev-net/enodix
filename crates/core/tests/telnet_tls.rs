@@ -228,6 +228,31 @@ async fn a_certificate_for_another_name_is_refused_without_a_question() {
     assert_eq!(server.handshakes(), 0);
 }
 
+/// The names in a certificate no device is reached by are left out, not
+/// shown as the library writes them (#498).
+#[tokio::test]
+async fn an_email_address_in_a_certificate_for_another_name_is_left_out() {
+    let root = Authority::new("enodix test root");
+    let temp = TempDir::new().unwrap();
+    let ca_file = temp.path().join("root.pem");
+    root.write_to(&ca_file);
+    let (manager, _, _) = manager_approving(&[&ca_file]);
+    for (names, shown) in [
+        (&["device.example"][..], "device.example"),
+        (&[][..], "no name or address"),
+    ] {
+        let device = root.device_with_email(names, "admin@device.example");
+        let server = TestTelnetServer::start_tls(device.acceptor()).await;
+        assert_eq!(
+            refused(&manager, tls_target(&server, Some(&ca_file))).await,
+            OpenError::Tls(format!(
+                "the device's certificate is not valid (it is for {shown}, not 127.0.0.1), checked against the CA file {}",
+                ca_file.display()
+            ))
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_self_signed_certificate_is_asked_about_and_cancel_refuses_it() {
     let device = self_signed(&DEVICE_NAMES);
@@ -538,8 +563,8 @@ async fn a_device_with_only_old_tls_settings_is_refused_with_what_to_do() {
         refused(&manager, target).await,
         OpenError::Tls(
             "the device and the app have no TLS settings in common. The device may offer only \
-             old ones (RSA key exchange, TLS 1.0 or 1.1). Update the device or its TLS settings, \
-             or use its SSH port if it has one"
+             old ones (RSA key exchange, TLS 1.0 or 1.1), or have a kind of certificate key the \
+             app cannot use. Update the device or its TLS settings, or use its SSH port if it has one"
                 .into()
         )
     );

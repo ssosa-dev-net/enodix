@@ -562,7 +562,7 @@ pub(super) async fn handshake(
 ) -> Result<TlsStream, Failure> {
     let name = ServerName::try_from(host.trim().to_owned()).map_err(|_| {
         OpenError::Tls(format!(
-            "{host:?} is not a host name or address a certificate can be checked against"
+            "\"{host}\" is not a host name or address a certificate can be checked against"
         ))
     })?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -727,15 +727,16 @@ fn certificate_problem(error: &rustls::Error) -> String {
             expected,
             presented,
         } => {
-            let names = if presented.is_empty() {
+            let names: Vec<String> = presented
+                .iter()
+                .filter_map(|name| plain_name(name))
+                // The device's words, shown in the app's sentence (#345).
+                .map(|name| super::device_text(name, super::MAX_DEVICE_NAME, false))
+                .collect();
+            let names = if names.is_empty() {
                 "no name or address".to_owned()
             } else {
-                presented
-                    .iter()
-                    // The device's words, shown in the app's sentence (#345).
-                    .map(|name| super::device_text(plain_name(name), super::MAX_DEVICE_NAME, false))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                names.join(", ")
             };
             format!("it is for {names}, not {}", expected.to_str())
         }
@@ -762,7 +763,9 @@ fn certificate_problem(error: &rustls::Error) -> String {
                 "it is marked as a certificate authority's own certificate".into()
             }
             Some(webpki::Error::UnsupportedCertVersion) => {
-                "it is not an X.509 version 3 certificate, the only kind the app can check".into()
+                "it is not an X.509 version 3 certificate, the only kind the app can check: give \
+                 the device a new certificate, or use its SSH port if it has one"
+                    .into()
             }
             _ => UNKNOWN_PROBLEM.into(),
         },
@@ -772,11 +775,13 @@ fn certificate_problem(error: &rustls::Error) -> String {
 
 /// A name a certificate is for, as webpki writes it (`DnsName("r1.lab")`,
 /// `IpAddress(192.0.2.1)`), the way the user would: `r1.lab`, `192.0.2.1`.
-fn plain_name(written: &str) -> &str {
+/// `None` for the kinds no device is reached by, which webpki writes as
+/// `Unsupported(0x01)` (an email address) or `DirectoryName`.
+fn plain_name(written: &str) -> Option<&str> {
     ["DnsName(", "IpAddress(", "UniformResourceIdentifier("]
         .iter()
         .find_map(|kind| written.strip_prefix(kind)?.strip_suffix(')'))
-        .map_or(written, |inner| inner.trim_matches('"'))
+        .map(|inner| inner.trim_matches('"'))
 }
 
 /// A day as the user reads it, in UTC.
@@ -816,7 +821,9 @@ fn handshake_failure(error: &std::io::Error, passed: bool) -> String {
                 .into()
         }
         Error::AlertReceived(
-            AlertDescription::HandshakeFailure | AlertDescription::CertificateRequired,
+            AlertDescription::HandshakeFailure
+            | AlertDescription::CertificateRequired
+            | AlertDescription::BadCertificate,
         ) if passed => "the device refused the connection after its certificate was accepted. \
             It may ask for a certificate from this computer, which the app cannot give"
             .into(),
@@ -825,8 +832,8 @@ fn handshake_failure(error: &std::io::Error, passed: bool) -> String {
         )
         | Error::PeerIncompatible(_) => {
             "the device and the app have no TLS settings in common. The device may offer only \
-             old ones (RSA key exchange, TLS 1.0 or 1.1). Update the device or its TLS settings, \
-             or use its SSH port if it has one"
+             old ones (RSA key exchange, TLS 1.0 or 1.1), or have a kind of certificate key the \
+             app cannot use. Update the device or its TLS settings, or use its SSH port if it has one"
                 .into()
         }
         Error::AlertReceived(alert) => format!(
@@ -837,7 +844,8 @@ fn handshake_failure(error: &std::io::Error, passed: bool) -> String {
             "the device does not answer in TLS (a plain telnet port?)".into()
         }
         Error::InvalidCertificate(_) => "the device's signature in the TLS handshake could not \
-            be checked against the certificate it showed"
+            be checked against the certificate it showed. Give the device a new certificate, or \
+            use its SSH port if it has one"
             .into(),
         Error::PeerMisbehaved(_)
         | Error::InappropriateMessage { .. }

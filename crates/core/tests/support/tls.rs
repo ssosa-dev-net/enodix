@@ -73,6 +73,24 @@ impl Authority {
         self.device_until(names, &[], true)
     }
 
+    /// As [`Self::device`], a certificate that also names an email address,
+    /// as some private authorities add.
+    pub fn device_with_email(&self, names: &[&str], email: &str) -> Identity {
+        let key = key();
+        let mut params = CertificateParams::new(owned(names)).expect("the device's names");
+        params.subject_alt_names.insert(
+            0,
+            rcgen::SanType::Rfc822Name(email.try_into().expect("an email address")),
+        );
+        let certificate = params
+            .signed_by(&key, &self.issuer)
+            .expect("the device's certificate");
+        Identity {
+            certificates: vec![certificate.der().clone()],
+            key,
+        }
+    }
+
     fn device_until(&self, names: &[&str], chain: &[&Authority], expired: bool) -> Identity {
         let key = key();
         let mut params = CertificateParams::new(owned(names)).expect("the device's names");
