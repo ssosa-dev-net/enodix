@@ -360,7 +360,7 @@ The exit status:
 | 0 | Every host ran and finished |
 | 1 | A host failed, was not tried or was cancelled (the others still run), the git store could not take the backup, nothing could run, the digest differs, or the job could not start |
 | 2 | The command line is not understood |
-| 3 | Every host that ran finished, but hosts were left out (production hosts, guarded lines, no stored login, a platform not approved...). `--allow-skipped` makes this 0 |
+| 3 | Every host that ran finished, but hosts were left out (production hosts, guarded lines, no stored login...). `--allow-skipped` makes this 0 |
 | 4 | Every host that ran finished, but the run could not be kept whole with the app's runs. `--allow-skipped` does not change it |
 | 5 | With `--scheduled` only: nothing ran, because the logins are in the vault (or none can be read here), the digest differs, the job could not be planned or started, or no host can run. The app's runs list it as a run that did not run, saying why |
 
