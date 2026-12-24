@@ -31,6 +31,7 @@
     allLinesText,
     guardAsks,
     hostLinesText,
+    hostsBelowText,
     jobGuardedLines,
     lineLabel,
     stateText,
@@ -860,6 +861,16 @@
         >
       {/if}
     </p>
+    {#each plan.folderProblems ?? [] as problem, index (index)}
+      <p class="folder-problem" data-job-folder-problem={problem.file}>
+        <strong>{visible(problem.file)}</strong>: {visible(problem.message)}.
+        <span data-job-folder-problem-hosts
+          >Hosts of this job below it: {visible(
+            hostsBelowText(problem.hosts),
+          )}.</span
+        >
+      </p>
+    {/each}
     <JobRoutes
       plan={plan.id}
       routes={plan.routes ?? []}
@@ -1562,6 +1573,12 @@
   .host-key-warning {
     display: block;
     color: var(--warning);
+  }
+
+  .folder-problem {
+    margin: 0;
+    color: var(--warning);
+    overflow-wrap: anywhere;
   }
 
   .untrusted {

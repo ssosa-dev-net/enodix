@@ -820,3 +820,37 @@ test("a snippet with steps shows its steps and how each host runs them, and pre-
     inventory.workspace = null;
   }
 });
+
+test("pre-flight names the hosts whose folder's settings have a problem (#514)", async () => {
+  const names = Array.from({ length: 12 }, (_, i) => `r${i + 1}`);
+  const plan = planned(1, SNIPPET, true);
+  plan.folderProblems = [
+    {
+      file: "Site/_folder.yaml",
+      message: "`keepalive` must be a number; it is left out",
+      hosts: ["r1", "r2"],
+    },
+    { file: "_folder.yml", message: "it is not read", hosts: names },
+  ];
+  const subject = addDraft({
+    kind: "snippet",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: plan,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+
+  const said = [...document.querySelectorAll("[data-job-folder-problem]")].map(
+    (each) => each.textContent?.replace(/\s+/g, " ").trim(),
+  );
+  expect(said).toEqual([
+    "Site/_folder.yaml: `keepalive` must be a number; it is left out. Hosts of this job below it: r1, r2.",
+    `_folder.yml: it is not read. Hosts of this job below it: ${names.slice(0, 10).join(", ")} and 2 more.`,
+  ]);
+  // Advice only: the job can start.
+  expect(start().disabled).toBe(false);
+});

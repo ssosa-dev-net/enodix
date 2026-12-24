@@ -8,6 +8,7 @@
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, expect, test } from "vitest";
 import SettingsPanel from "./SettingsPanel.svelte";
+import type { Item } from "./inventory.svelte";
 import { profiles } from "./profiles.svelte";
 import {
   addressChangeText,
@@ -62,7 +63,11 @@ const effective = (fields: Partial<EffectiveSettings>) =>
 /** What `onchange` was asked to save, latest last. */
 let saved: Settings[] = [];
 
-async function start(settings: Settings, applied: EffectiveSettings) {
+async function start(
+  settings: Settings,
+  applied: EffectiveSettings,
+  item: Item = { kind: "host", id: "Site/r1.yaml" },
+) {
   document.body.innerHTML = "";
   saved = [];
   const shell = fakeShell();
@@ -72,7 +77,7 @@ async function start(settings: Settings, applied: EffectiveSettings) {
   component = mount(SettingsPanel, {
     target,
     props: {
-      item: { kind: "host", id: "Site/r1.yaml" },
+      item,
       settings,
       effective: applied,
       hostIds: [],
@@ -431,4 +436,32 @@ test("a held deleting by age asks to delete the versions it counted", async () =
     count: 37,
   });
   expect(document.querySelector("[data-retention-ask]")).toBeNull();
+});
+
+test("a folder's environment the app cannot read is said to be assumed, and can be set to production (#514)", async () => {
+  // `environment: Production` in the file: production applies, from the
+  // folder itself, whose own value is empty.
+  await start(
+    own({}),
+    effective({
+      environment: {
+        value: "production",
+        origin: { kind: "folder", path: "Site" },
+      },
+    }),
+    { kind: "folder", path: "Site" },
+  );
+  const chip = text("[data-inherited=environment]");
+  expect(chip).toContain("production");
+  expect(chip).toContain("Assumed: the file's value cannot be read");
+  expect(chip).not.toContain("Inherited");
+
+  document
+    .querySelector<HTMLButtonElement>("[data-override=environment]")!
+    .click();
+  await settle();
+  // Not production already: choosing it is then a change, and is saved.
+  expect(field("environment").value).toBe("");
+  await type("environment", "production");
+  expect(saved.at(-1)?.environment).toBe("production");
 });
