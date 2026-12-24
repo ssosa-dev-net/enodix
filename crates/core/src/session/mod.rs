@@ -4236,6 +4236,11 @@ impl RequiredLog {
         self.tells.send_replace(LogStart::Making(until));
     }
 
+    /// Whether its file is there.
+    fn is_there(&self) -> bool {
+        *self.hears.borrow() == LogStart::There
+    }
+
     /// What the log's own thread tells how that went with; only the first
     /// answer counts.
     fn teller(&self) -> impl Fn(Result<(), &LogFailure>) + Send + Sync + 'static {
@@ -4502,9 +4507,14 @@ impl Link {
     /// The anti-idle string to send the device now, as input in the
     /// device's encoding and counted against no queue; `None` while the
     /// session is in the multi-send group or snippet steps run on it
-    /// (#111). Asked right before the bytes are written.
+    /// (#111), or waits for its log (#176). Asked right before the bytes are
+    /// written.
     fn anti_idle_input(&self, bytes: &[u8]) -> Option<Input> {
-        if self.multi_send.contains(self.id) || self.step_runs.contains(self.id) {
+        let not_logged = |log: &RequiredLog| !log.is_there();
+        if self.multi_send.contains(self.id)
+            || self.step_runs.contains(self.id)
+            || self.required_log.as_ref().is_some_and(not_logged)
+        {
             return None;
         }
         let bytes = if self.encoding == Encoding::Utf8 {
@@ -4513,6 +4523,20 @@ impl Link {
             self.encoding.encode(bytes)
         };
         Some(Input::free(bytes))
+    }
+
+    /// Resolves once the log is there that the policy requires (#176), at once
+    /// if it requires none: a stored login waits for it as what the user types
+    /// does ([`Self::command`], which ends the session if there is no log).
+    fn once_logged(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let hears = self.required_log.as_ref().map(|log| log.hears.clone());
+        async move {
+            let Some(mut hears) = hears else { return };
+            let there = hears.wait_for(|start| *start == LogStart::There);
+            if there.await.is_err() {
+                std::future::pending().await
+            }
+        }
     }
 
     /// The next command. Losing the session's owner counts as `Close`, and

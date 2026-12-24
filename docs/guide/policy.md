@@ -107,7 +107,7 @@ character. A path with a `#` or a `:` in it can stand in single quotes.
 | --------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `legacy_crypto` | `forbidden`, `allowed`             | Every SSH connection of enodix, to a device or to a jump host, uses modern algorithms only, whatever a workspace says: sessions, files, jobs, tunnels and forwards. The tab with [the system's ssh](legacy-crypto.md#reaching-a-device-the-switch-cannot) is closed too. | RSA login keys (below). Telnet and raw TCP, which are not encrypted at all. A script that connects by itself.                                                                                            |
 | `update_check`  | `forbidden`, `required`, `allowed` | `forbidden`: enodix does not look for a newer version, not even with **Check now**, and installs none. `required`: it looks for one each time it starts, and nobody can turn that off. It installs nothing by itself.                                              | A version that a user, the system's package manager or your software distribution installs.                                                                                                             |
-| `session_logs`  | `required`, `allowed`              | Every session to a device is logged, over SSH, telnet, raw TCP or a serial port, whatever a workspace says. A session whose log cannot be written does not start, and neither does a job that cannot be recorded ([Session logs](#session-logs)). | Local shells, the Files tab, tunnels, a script that connects by itself. What a user does with a log afterwards: the logs belong to the user who made them. |
+| `session_logs`  | `required`, `allowed`              | Every session to a device is logged, over SSH, telnet, raw TCP or a serial port, whatever a workspace says. A session whose log cannot be written does not start, and neither does a job that cannot be recorded ([Session logs](#session-logs)). | Local shells, the Files tab, tunnels, a script that connects by itself. The commands of a [back up on login](config-backups.md#back-up-on-login), which run beside the session and are in no log. What a user does with a log afterwards: the logs belong to the user who made them. |
 | `log_folder`    | A full path, such as `/srv/session-logs` or `D:\Session logs`; `allowed` | Session logs and [their record](sessions.md#checking-that-the-logs-were-not-changed) go to this folder, whatever the user or a workspace chose. Each user has a folder of their own in it. | Logs written before: they stay where they are. **Copy logs to**, which stays the user's choice. |
 | `log_syslog`    | A server, such as `tls://logs.example.com:6514`; `allowed` | The logs and their record are sent to this [syslog server](sessions.md#copies-of-the-logs-elsewhere) too, as they are written. Nobody can turn that off or choose another server. | A server that does not answer: sessions go on without it, and the window says so. |
 
@@ -137,9 +137,15 @@ The logs hold what devices print, so users should not read each other's:
   sudo install -d -m 1733 /srv/session-logs
   ```
 
+  A folder with a user's name that another user made there first is not used:
+  that user's sessions are not logged, and are refused where logs are required.
+  The message says who it belongs to. Make the users' folders yourself to rule
+  that out.
+
 - **Windows:** a user's folder gets the rights that the one above it passes on.
   Let users create folders there, and pass rights on to CREATOR OWNER and to
-  those who read the logs, not to Users.
+  those who read the logs, not to Users. enodix does not check who made a user's
+  folder; make them yourself if one user might make another's.
 
 A folder on a file server works too. When it is away, `session_logs: required`
 keeps users from opening sessions, so choose one that is always there, or a
@@ -157,7 +163,9 @@ the computer must trust the server's certificate.
 - A session, before anything is sent to the device, when its log folder cannot
   be written. The tab says so. When the log's file cannot be made once the
   session is connected, or not within 10 seconds, the session ends. What the
-  user types before the file is there waits for it.
+  user types before the file is there waits for it, and so does a stored login
+  that enodix types on a telnet or serial session. An SSH login comes before the
+  log, as the log starts once the session is connected.
 - A job, a config backup among them, when
   [the record](sessions.md#job-runs-pastes-and-approvals-in-the-record) beside
   the logs cannot be written. Every host fails with that reason, and nothing is
@@ -210,7 +218,9 @@ no policy.
 
 A rule holds from the next connection. Sessions, transfers and jobs that are
 already connected go on, and a session that is open keeps the log it has. A new
-syslog server gets the logs from then on, those of open sessions too.
+syslog server gets the logs from then on, those of open sessions too. When a
+rule about the log folder goes, a tab that logs in the policy's folder goes on
+there, also when it reconnects; one that is opened anew uses the user's folder.
 
 To end the policy, remove its folder and not only the file. While the folder is
 there without a file, enodix looks twice each time it starts, and every

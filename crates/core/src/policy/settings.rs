@@ -329,10 +329,12 @@ impl Policy {
         ] {
             if let Some(Rule::Set(value)) = self.rule(setting) {
                 let chosen = chosen.trim();
+                // A server is the same with and without its usual port.
+                let same = setting.rule_of(chosen) == Ok(Some(Rule::Set(value.clone())));
                 held.push(Held {
                     field,
                     setting,
-                    overrides: !chosen.is_empty() && chosen != value,
+                    overrides: !chosen.is_empty() && !same,
                     value: HeldValue::Text(value),
                     note: SET_BY_ORGANISATION.into(),
                 });

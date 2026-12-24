@@ -25,14 +25,15 @@ use enodix_core::files::FileConnection;
 use enodix_core::job::results::{RunRecorder, RunStore};
 use enodix_core::job::{self, HostState, JobEvent, JobOptions, JobPlan, StartError};
 use enodix_core::logging::{
-    choose_root, wait_until_recorded, ActionRecord, LogCopies, LogFolder, LogRootSource, SessionLog,
+    choose_root, read_copy_settings, wait_until_recorded, ActionRecord, LogCopies, LogFolder,
+    LogRootSource, SessionLog,
 };
 use enodix_core::policy::{self, Policy, Reading};
 use enodix_core::preferences::Preferences;
 use enodix_core::session::{
-    system_ssh_target_asking, AlgorithmKind, CloseReason, LocalTarget, NegotiationFailure,
+    system_ssh_target_asking, AlgorithmKind, CloseReason, HostWay, LocalTarget, NegotiationFailure,
     OpenError, OpenOptions, SessionEvent, SessionEvents, SessionManager, SessionState,
-    SessionTarget, SshAuth, SshTarget, TerminalSize, LEGACY_ALGORITHMS,
+    SessionTarget, SshAuth, SshTarget, TerminalSize, LEGACY_ALGORITHMS, LOGIN_ANSWER_SETTLE,
 };
 use enodix_core::tunnel::{self, TunnelOptions, TunnelState, Tunnels};
 use enodix_core::update::{InstallKind, InstallRefused, UpdateChecker, UpdateSource, UpdateStatus};
@@ -44,7 +45,7 @@ use serde_json::Value;
 use support::algorithms::{old_device, FakeDevice, Offer};
 use support::http::TestHttpServer;
 use support::jobs::{approved, folder, follow, run, snippet, Lab};
-use support::telnet::TestTelnetServer;
+use support::telnet::{TestTelnetServer, USERNAME_PROMPT};
 use support::{
     known_hosts, manager, output_ending_with, output_until_closed, TestSshServer, PROMPT, WAIT,
 };
@@ -814,6 +815,45 @@ async fn session_logs_required_holds_what_is_typed_until_the_log_is_there() {
     );
 }
 
+/// A stored login that the session types is sent once the log is there too.
+#[tokio::test]
+async fn session_logs_required_sends_no_stored_login_before_the_log_is_there() {
+    let _in_force = policy(LOGS);
+    let server = TestTelnetServer::start().await;
+    let file = format!(
+        "address: 127.0.0.1\nport: {}\nprotocol: telnet\nanswer_login: true\ncredential_profile: lab\n",
+        server.port()
+    );
+    let lab = Lab::new(&[("r1.yaml", file)]);
+    let (id, disk) = (HostId::new("r1.yaml"), Held::default());
+    let logs = LogFolder::new(lab.temp.path().join("logs"));
+    let log = logs.host_log(&lab.workspace, &id).unwrap();
+    let session = Profiles::new(&lab.store, &lab.workspace).host_session(&id, HostWay::Telnet);
+    let options = OpenOptions {
+        log: Some(disk.holds(log)),
+        ..OpenOptions::default()
+    };
+    let manager = manager();
+    let (_id, mut events) = manager.open_host(session.unwrap(), SIZE, options);
+    settled(&mut events).await.unwrap();
+    output_ending_with(&mut events, USERNAME_PROMPT).await;
+    let meanwhile = tokio::time::timeout(3 * LOGIN_ANSWER_SETTLE, events.next()).await;
+    assert!(meanwhile.is_err(), "{meanwhile:?}");
+
+    disk.let_go();
+    tokio::time::timeout(SOON, async {
+        while server.logins().is_empty() {
+            match events.next().await.expect("it goes on") {
+                SessionEvent::Output(bytes) => events.acknowledge(bytes.len()),
+                SessionEvent::LoginAnswered(_) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 /// The log stops while the session is open (a full disk): the session stays
 /// open, with the usual warning.
 #[tokio::test]
@@ -908,6 +948,37 @@ impl Jobs {
     fn state(ran: &support::jobs::Ran) -> &HostState {
         ran.state("Site/r1.yaml")
     }
+}
+
+/// A job waits for its own line, and not until nobody records anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_logs_required_starts_a_job_while_others_record() {
+    let _in_force = policy(LOGS);
+    let jobs = Jobs::new().await;
+    let record = ActionRecord::default();
+    record.start(LogFolder::new(&jobs.logs), "1.2.3", Approvals::in_memory());
+    let runs = RunStore::new(jobs.lab.temp.path().join("other"));
+    let activity = ActivityLog::new(runs).with_record(record);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    activity.steps_started("busy", 1, "r1").unwrap();
+                }
+            });
+        }
+        let (plan, _recorder, options) = jobs.begin();
+        let ran = tokio::runtime::Handle::current();
+        let ran = tokio::task::block_in_place(|| {
+            ran.block_on(async {
+                let job = job::start(&manager(), plan, options).unwrap();
+                follow(job, SOON, |_, _| {}).await
+            })
+        });
+        stop.store(true, Ordering::Release);
+        assert_eq!(*Jobs::state(&ran), HostState::Done);
+    });
 }
 
 /// A job has no log of its own: it starts once the record beside the logs
@@ -1067,6 +1138,38 @@ async fn log_folder_set_is_where_logs_go_whatever_else_was_chosen() {
     assert!(!Path::new(&suggested).exists());
 }
 
+/// Everybody may make folders in the policy's: another account that makes the
+/// one of this user first could take their logs away.
+#[cfg(unix)]
+#[tokio::test]
+async fn log_folder_set_holds_no_folder_that_somebody_else_made() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let shared = temp.path().join("logs");
+    let _in_force = policy(&format!("{LOGS}{}", log_folder(&shared)));
+    let server = TestSshServer::start().await;
+    let manager = manager();
+    let opens = || async {
+        let logs = LogFolder::new("/own").with_chosen_root("", None, &Approvals::in_memory());
+        let target = SessionTarget::Ssh(server.target());
+        let (_id, mut events) = manager.open_logged(target, SIZE, Some(logs.quick_log("r1")));
+        settled(&mut events).await
+    };
+    // The administrator, or this user, may have made it before.
+    let mine = choose_root(Path::new("/own"), "", None, &Approvals::in_memory()).folder;
+    fs::create_dir_all(&mine).unwrap();
+    opens().await.unwrap();
+    // Only root can give a folder to somebody else.
+    if std::os::unix::fs::chown(&mine, Some(65534), None).is_err() {
+        return;
+    }
+    let reason = opens().await.unwrap_err();
+    assert!(is_not_logged(&reason), "{reason}");
+    let said = reason.to_string();
+    assert!(said.contains("belongs to another account"), "{said}");
+    std::os::unix::fs::chown(&shared, Some(65534), None).unwrap();
+    opens().await.unwrap();
+}
+
 /// Both together, on a folder that is not there: that is what an
 /// administrator must know of.
 #[tokio::test]
@@ -1136,6 +1239,26 @@ async fn log_syslog_set_is_sent_to_whatever_the_user_chose() {
     in_force.becomes("log_syslog: allowed\n");
     does("fifth");
     assert!(got(&mine).unwrap().contains("fifth"), "nothing in between");
+}
+
+/// The user's settings are read while the policy names a server, as when the
+/// program starts: theirs is used once the policy is gone. Until then nothing
+/// wrong with it is in the way.
+#[tokio::test]
+async fn log_syslog_set_leaves_what_the_user_chose_for_later() {
+    let in_force = policy("log_syslog: tls://logs.example.com\n");
+    let logs = Path::new(if cfg!(windows) { r"C:\logs" } else { "/logs" });
+    let copies = LogCopies::default();
+    let target = || copies.status().syslog.map(|syslog| syslog.target);
+    let (folder, server) = read_copy_settings(logs, "", "udp://192.0.2.1:5514").unwrap();
+    copies.set(folder, server);
+    assert_eq!(target().unwrap(), "tls://logs.example.com:6514");
+    let broken = "no server";
+    assert_eq!(read_copy_settings(logs, "", broken), Ok((None, None)));
+
+    in_force.becomes("");
+    assert_eq!(target().unwrap(), "udp://192.0.2.1:5514");
+    read_copy_settings(logs, "", broken).unwrap_err();
 }
 
 /// A server that does not answer costs no session: its logs are here.

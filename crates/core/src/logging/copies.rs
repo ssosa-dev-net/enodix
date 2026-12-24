@@ -136,8 +136,9 @@ pub struct LogCopyStatus {
 }
 
 /// Reads the two settings: the folder and the syslog server, each `None`
-/// when empty; or why one cannot be used with logs in `logs`. The server is
-/// not looked at while the policy names one (#176), which is used instead.
+/// when empty; or why one cannot be used with logs in `logs`. What is wrong
+/// with the server is no matter while the policy names one (#176), which is
+/// used instead.
 pub fn read_copy_settings(
     logs: &Path,
     folder: &str,
@@ -162,8 +163,11 @@ pub fn read_copy_settings(
     };
     let syslog = match syslog.trim() {
         "" => None,
-        _ if crate::policy::in_force().log_syslog().is_some() => None,
-        address => Some(address.parse()?),
+        address => match address.parse() {
+            Ok(address) => Some(address),
+            Err(_) if crate::policy::in_force().log_syslog().is_some() => None,
+            Err(reason) => return Err(reason),
+        },
     };
     Ok((folder, syslog))
 }

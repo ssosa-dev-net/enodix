@@ -81,6 +81,34 @@ pub fn make_folders(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)
 }
 
+/// [`make_folders`] for a folder of this user's in one where everybody may
+/// make folders (#176). One that somebody else made there first is refused:
+/// they could take away what is written in it, or keep this user out. The
+/// administrator, and whom the folder above it belongs to, may have made it.
+/// Nothing but making it on Windows.
+pub(crate) fn make_own_folder(path: &Path) -> io::Result<()> {
+    make_folders(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let mut trusted = vec![0, unsafe { libc::geteuid() }];
+        if let Some(above) = path.parent() {
+            trusted.push(fs::metadata(above)?.uid());
+        }
+        // The link too, if it is one.
+        for owner in [fs::symlink_metadata(path)?.uid(), fs::metadata(path)?.uid()] {
+            if !trusted.contains(&owner) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("the folder is there already and belongs to another account, with the number {owner}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// [`fs::create_dir`], the folder 0700 on Unix.
 pub fn make_folder(path: &Path) -> io::Result<()> {
     #[cfg(unix)]

@@ -8,6 +8,7 @@
 //! ([`crate::approvals::LogFolderKey`], kept on this computer). The user's
 //! own choice (a preference, per computer) always wins over a suggestion.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::approvals::{Approvals, LogFolderKey};
@@ -69,6 +70,15 @@ impl Suggested {
             workspace: workspace.id().map(ToOwned::to_owned),
         })
     }
+}
+
+/// Makes `folder`, which is in the log folder `root`. This user's folder in
+/// the policy's (#176) must not be one that somebody else made there.
+pub(super) fn make_folders_in(root: &Path, folder: &Path) -> io::Result<()> {
+    if crate::policy::in_force().log_root().as_deref() == Some(root) {
+        crate::private::make_own_folder(root)?;
+    }
+    crate::private::make_folders(folder)
 }
 
 /// Works out the folder logs go to: the one the policy says, else the user's

@@ -55,6 +55,7 @@ use sha2::{Digest, Sha256};
 
 use super::copies::LogCopies;
 use super::ledger::fold;
+use super::root::make_folders_in;
 use crate::activity::ActivityLog;
 use crate::approvals::ApprovalKind;
 use crate::job::results::deleting::NoteFile;
@@ -654,6 +655,8 @@ struct Waiting {
     events: VecDeque<Dated>,
     /// Entries that did not fit.
     lost: usize,
+    /// How much was handed in for this log folder and is in the record.
+    recorded: Recorded,
     /// The thread is there; it ends when nothing waits.
     running: bool,
     /// The day's activity was told that the record cannot be written.
@@ -665,6 +668,39 @@ struct Waiting {
     /// Someone waits ([`record_now`]): it is tried again without a pause.
     hurry: bool,
     to: Outside,
+}
+
+/// A count of what was handed in, but for what a note holds for another log
+/// folder.
+#[derive(Debug, Clone, Copy, Default)]
+struct Recorded {
+    events: u64,
+    /// The entries that did not fit, once the record says so.
+    lost: u64,
+}
+
+impl Waiting {
+    /// What [`Self::recorded`] is once all that waits now is in the record.
+    fn all_of_now(&self) -> Recorded {
+        let ours = |(_, event): &&Dated| !event.is_elsewhere();
+        Recorded {
+            events: self.recorded.events + self.events.iter().filter(ours).count() as u64,
+            lost: self.recorded.lost + self.lost as u64,
+        }
+    }
+
+    fn has_recorded(&self, until: Recorded) -> bool {
+        self.recorded.events >= until.events && self.recorded.lost >= until.lost
+    }
+
+    /// Takes away what is in the record.
+    fn take(&mut self, done: &Done) {
+        let taken = self.events.drain(..done.events);
+        let ours = taken.filter(|(_, event)| !event.is_elsewhere()).count();
+        self.recorded.events += ours as u64;
+        self.lost -= done.lost;
+        self.recorded.lost += done.lost as u64;
+    }
 }
 
 /// Who hears of the record: the day's activity when it cannot be written,
@@ -730,9 +766,9 @@ pub fn wait_until_recorded(root: &Path, limit: Duration) -> bool {
     recorder(root).wait(Instant::now() + limit, |_| true)
 }
 
-/// Waits at most `limit` until everything handed in for the log folder `root`
-/// is in its record. If it is not there now, it is tried at once, and the error
-/// is why that try failed.
+/// Waits at most `limit` until everything handed in so far for the log folder
+/// `root` is in its record, whatever is handed in meanwhile. If it is not there
+/// now, it is tried at once, and the error is why that try failed.
 pub(super) fn record_now(root: &Path, limit: Duration) -> Result<(), String> {
     recorder(root).write_now(Instant::now() + limit)
 }
@@ -741,7 +777,7 @@ pub(super) fn record_now(root: &Path, limit: Duration) -> Result<(), String> {
 /// folder can be made, and the file every writer locks be opened to be written.
 pub(super) fn try_out(root: &Path) -> io::Result<()> {
     let folder = root.join(RECORD_FOLDER);
-    crate::private::make_folders(&folder)?;
+    make_folders_in(root, &folder)?;
     open_no_link(&folder.join(LOCK_FILE), Access::Create).map(drop)
 }
 
@@ -817,14 +853,16 @@ impl Recorder {
         true
     }
 
-    /// Waits until nothing waits any more, for as long as `deadline` says; the
-    /// error is why the first try to write from now on failed.
+    /// Waits until nothing of what waits now does any more, for as long as
+    /// `deadline` says; the error is why the first try to write from now on
+    /// failed.
     fn write_now(&self, deadline: Instant) -> Result<(), String> {
         let mut waiting = self.lock();
         // The try that is under way may have begun before what is waited for
         // was handed in; its failure tells of the folder all the same.
         let failures = waiting.failures;
-        while waiting.lost > 0 || !waiting.events.is_empty() {
+        let all = waiting.all_of_now();
+        while !waiting.has_recorded(all) {
             if waiting.failures > failures {
                 break;
             }
@@ -843,7 +881,7 @@ impl Recorder {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        if waiting.lost == 0 && waiting.events.is_empty() {
+        if waiting.has_recorded(all) {
             return Ok(());
         }
         Err(waiting.problem.clone().unwrap_or_default())
@@ -925,9 +963,7 @@ impl Recorder {
             {
                 // What is in the record is never written again, whatever
                 // happened after it.
-                let mut waiting = self.lock();
-                waiting.events.drain(..progress.done.events);
-                waiting.lost -= progress.done.lost;
+                self.lock().take(&progress.done);
             }
             match appended {
                 Ok(()) => {
@@ -1033,7 +1069,7 @@ impl Recorder {
             return Ok(());
         }
         let folder = self.root.join(RECORD_FOLDER);
-        crate::private::make_folders(&folder)?;
+        make_folders_in(&self.root, &folder)?;
         let _lock = lock(&folder)?;
         if let Some(tried) = unsure {
             let there = tried.there(&folder)?;

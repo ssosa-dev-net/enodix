@@ -76,6 +76,7 @@ use integrity::{Event, Identity, Outside};
 pub(crate) use machine::system_user;
 pub use machine::{start_operator_lookup, wait_for_operator_lookup};
 pub(crate) use machine::{this_machine, user_folder};
+use root::make_folders_in;
 use sha2::{Digest, Sha256};
 use template::numbered;
 
@@ -309,7 +310,7 @@ impl LogFolder {
                 format!("{id} is not in the workspace"),
             )
         })?;
-        crate::private::make_folders(&folder)?;
+        make_folders_in(&self.root, &folder)?;
         Ok(folder)
     }
 
@@ -1407,7 +1408,7 @@ fn open_part(
     part: u32,
 ) -> Result<Opened, LogFailure> {
     let folder = log.folder();
-    crate::private::make_folders(&folder).map_err(|error| LogFailure::new(&folder, &error))?;
+    make_folders_in(log.root(), &folder).map_err(|error| LogFailure::new(&folder, &error))?;
     let wanted = log.template.render(&NameValues {
         host: &log.label,
         address: &details.bare_address,

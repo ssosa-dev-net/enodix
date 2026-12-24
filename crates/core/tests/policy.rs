@@ -1619,7 +1619,11 @@ fn the_controls_for_logs_are_locked() {
         shown.collect::<Vec<_>>()
     };
     let server = "tcp://192.0.2.7:514";
-    for (mine, overrides) in [(["", ""], false), (["/mine", "tls://mine"], true)] {
+    for (mine, overrides) in [
+        (["", ""], false),
+        ([folder, "tcp://192.0.2.7"], false),
+        (["/mine", "tls://mine"], true),
+    ] {
         assert_eq!(
             held(mine[0], mine[1]),
             [
