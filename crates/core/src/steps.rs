@@ -2244,8 +2244,8 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
     fn take(&mut self, bytes: &[u8]) {
         let lines = self.screen.push(bytes);
         let at = self.at.as_deref();
-        self.past.completed(&lines, |line| {
-            at == Some(line.trim()) || whole_prompt(&self.plan.prompt_end, line)
+        self.past.completed(&lines, at, |line| {
+            whole_prompt(&self.plan.prompt_end, line)
         });
     }
 

@@ -24,7 +24,7 @@ use crate::configs::{ConfigStore, GitOutcome, MaskRules, SaveOutcome};
 use crate::enrich::CollectedFacts;
 use crate::files::Hashes;
 use crate::logging::PlainText;
-use crate::past_prompt::{PastPrompt, PAST_PROMPT_SETTLE};
+use crate::past_prompt::{log_message, PastPrompt, PAST_PROMPT_SETTLE};
 use crate::session::{
     AgentForwardingDecision, CloseReason, HeldLogin, HostKeyDecision, HostKeyQuestion, HostSession,
     JumpUse, LoginPrompt, OpenError, OpenOptions, RemoteForwardDecision, SessionEvent,
@@ -1198,7 +1198,9 @@ impl HostRunner {
         let Some(port) = console.serial_port() else {
             return;
         };
-        if self.at.is_none() {
+        // A first prompt it wrote past says too that the login is over.
+        let past = self.past.prompt(&self.text.current_line()).is_some();
+        if self.at.is_none() && !past {
             return;
         }
         let Some(command) = &console.logout else {
@@ -1216,8 +1218,13 @@ impl HostRunner {
             return;
         };
         // Behind a log message: the prompt is asked for once more (#513).
-        if self.past.prompt(&self.text.current_line()).is_some() && !self.in_steps {
-            let shown = self.wait_for(events, &patterns, false, Expect::Change);
+        if past && !self.in_steps {
+            let expect = if self.at.is_none() {
+                Expect::First
+            } else {
+                Expect::Change
+            };
+            let shown = self.wait_for(events, &patterns, false, expect);
             let _ = tokio::time::timeout(PAST_PROMPT_SETTLE + LOGOUT_WAIT, shown).await;
         }
         let line = self.text.current_line();
@@ -2233,16 +2240,15 @@ impl HostRunner {
             let prompt = self.at.as_deref().unwrap_or("");
             watch.lines(&lines, prompt);
         }
-        // The prompt last come back to, or (with a pattern that matches
-        // whole prompt lines) any other.
+        // Another prompt than the last is told by a pattern that matches
+        // whole prompt lines only.
         let at = self.at.as_deref();
         let pattern = self
             .driven_by
             .as_ref()
             .filter(|_| at.is_none() || self.whole_lines);
-        self.past.completed(&lines, |line| {
-            at == Some(line.trim())
-                || pattern.is_some_and(|patterns| patterns.prompt_line.is_match(line))
+        self.past.completed(&lines, at, |line| {
+            pattern.is_some_and(|patterns| patterns.prompt_line.is_match(line))
         });
         self.add_output(lines);
     }
@@ -2607,18 +2613,6 @@ impl<'a> Answer<'a> {
 /// Whether `line` is the `^` marker that points at a refused word.
 fn is_marker(line: &str) -> bool {
     line.chars().all(|c| c == '^')
-}
-
-/// Whether `line` is a log message as Cisco's and Arista's devices show it
-/// (`*Dec 23 10:00:00.123: %LINK-3-UPDOWN: Interface ...`).
-fn log_message(line: &str) -> bool {
-    static MESSAGE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    MESSAGE
-        .get_or_init(|| {
-            Regex::new(r"(^|\s)%[A-Z][A-Z0-9_]*(-[A-Z0-9_]+)*-[0-7]-[A-Z0-9_]+:")
-                .expect("a valid pattern")
-        })
-        .is_match(line)
 }
 
 /// Why a host stopped at the line `found`, which the device printed after

@@ -46,6 +46,12 @@ Slow with steps:
   steps:
     - send: pause 4500
     - send: write memory
+Install: install
+Install with steps:
+  answer:
+    "[Y/n]": "n"
+  steps:
+    - send: install
 "#;
 
 /// A device reached over telnet.
@@ -164,13 +170,13 @@ async fn a_change_is_saved_on_a_serial_line_though_a_log_line_follows_the_prompt
 async fn a_log_line_right_after_the_login_does_not_stop_a_job() {
     let message = "%SEC_LOGIN-5-LOGIN_SUCCESS: Login Success [user: lab]";
     let (device, lab) = telnet_lab().await;
-    device.log_after(AFTER_LOGIN, message);
+    device.log_with(AFTER_LOGIN, message);
     let ran = run_snippet(&support::manager(), &lab, "Save").await;
     assert_done(&ran);
     assert_eq!(device.lines()[..2], ["", "terminal length 0"]);
 
     let (console, manager, lab) = serial_lab(&[]);
-    console.log_after(AFTER_LOGIN, message);
+    console.log_with(AFTER_LOGIN, message);
     let ran = run_snippet(&manager, &lab, "Save").await;
     assert_done(&ran);
     assert_eq!(console.enters(), 1);
@@ -200,13 +206,29 @@ async fn a_slow_device_gets_no_enter() {
     assert_eq!(console.enters(), 0);
 }
 
+/// Output that only looks like a prompt (`----->`), then a pause: Enter would
+/// answer the question the device asks next.
+#[tokio::test]
+async fn a_question_after_a_line_like_a_prompt_is_not_answered_with_enter() {
+    let (device, lab) = telnet_lab().await;
+    let ran = run_snippet(&support::manager(), &lab, "Install").await;
+    let reason = ran.failure("r1.yaml");
+    assert!(reason.contains("no prompt after"), "{reason}");
+    assert_eq!(device.lines(), ["terminal length 0", "install"]);
+
+    let (device, lab) = telnet_lab().await;
+    let ran = run_snippet(&support::manager(), &lab, "Install with steps").await;
+    assert_done(&ran);
+    assert_eq!(device.lines(), ["terminal length 0", "install", "n"]);
+}
+
 /// Neither the log line nor either prompt becomes part of a backup.
 #[tokio::test]
 async fn a_backup_holds_the_configuration_alone() {
     let (device, telnet) = telnet_lab().await;
-    device.log_after("show running-config", CONFIGURED);
+    device.log_with("show running-config", CONFIGURED);
     let (console, manager, serial) = serial_lab(&[]);
-    console.log_after("show running-config", CONFIGURED);
+    console.log_with("show running-config", CONFIGURED);
     for (manager, lab, config) in [
         (support::manager(), telnet, TELNET_CONFIG),
         (manager, serial, CONSOLE_CONFIG),
@@ -235,7 +257,7 @@ async fn a_backup_holds_the_configuration_alone() {
 #[tokio::test]
 async fn a_backup_with_more_after_the_prompt_keeps_nothing() {
     let (device, lab) = telnet_lab().await;
-    device.log_after("show running-config", "interface Loopback0\r\nend");
+    device.log_with("show running-config", "interface Loopback0\r\nend");
     let plan = lab.plan(&folder(""), &JobStep::ConfigBackup);
     let options = JobOptions {
         configs: Some(ConfigStore::new(lab.folder("configs"))),
@@ -275,6 +297,24 @@ async fn a_console_with_a_log_line_after_its_prompt_is_logged_out() {
     assert_eq!(console.logouts(), 1, "{}", ended.hosts[0].output);
 }
 
+/// Every prompt is hidden by a message, the first one already: the job
+/// fails, and says that the console may still be logged in.
+#[tokio::test]
+async fn a_console_whose_first_prompt_never_stays_is_said_to_be_logged_in() {
+    let (console, manager, lab) = serial_lab(&[]);
+    console.log_with(AFTER_LOGIN, CONFIGURED);
+    console.log_with("", CONFIGURED);
+    let ran = run_snippet(&manager, &lab, "Save").await;
+    let reason = ran.failure("r1.yaml");
+    assert!(reason.contains("no prompt after logging in"), "{reason}");
+    let output = &ran.result("r1.yaml").output;
+    let note = console_may_be_logged_in(
+        "COM3",
+        "the console was not at its prompt (it showed nothing on its last line), so \"exit\" was not sent",
+    );
+    assert!(output.ends_with(&note), "{output}");
+}
+
 /// `exit` that only leaves the configuration mode, with the log line that
 /// follows: the job does not take the console for logged out.
 #[tokio::test]
@@ -297,7 +337,7 @@ async fn a_log_line_after_enable_is_no_refusal() {
     let (console, manager, lab) = serial_lab(&[keep_logged_in]);
     assert_done(&run_snippet(&manager, &lab, "Save").await);
     assert!(console.logged_in());
-    console.log_after("enable", CONFIGURED);
+    console.log_with("enable", CONFIGURED);
     assert_done(&run_snippet(&manager, &lab, "Save").await);
     assert_eq!(console.enters(), 2, "the job's own at the start, then one");
 }

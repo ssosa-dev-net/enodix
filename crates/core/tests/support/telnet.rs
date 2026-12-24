@@ -21,6 +21,7 @@
 //! | `pause <ms>` | prints nothing for `<ms>` milliseconds, then the prompt |
 //! | `terminal length 0` | prints nothing (paging off, for jobs, #134)      |
 //! | `configure terminal` | once privileged, enters configuration mode, which `end` leaves (#513) |
+//! | `install` | prints [`INSTALLING`], is busy for 4 s, then asks [`RELOAD_QUESTION`]; any line answers it (#513) |
 //! | `write memory` | prints [`SAVED`] (#513)                               |
 //! | `show running-config` | prints [`TELNET_CONFIG`] (for config backups, #134) |
 //! | `rx`, `sx <n>`, `rb`, `sb <n>`, `rz`, `sz ...` | a file transfer program ([`super::transfer_programs`]) |
@@ -78,6 +79,11 @@ pub const TELNET_PRIVILEGED_PROMPT: &[u8] = b"test-telnet# ";
 pub const TELNET_CONFIG_PROMPT: &[u8] = b"test-telnet(config)# ";
 /// What `write memory` prints (#513).
 pub const SAVED: &str = "Building configuration...\r\n[OK]\r\n";
+/// What `install` prints before it is busy (#513): its first line looks
+/// like a prompt.
+pub const INSTALLING: &str = "----->\r\nInstalling the image\r\n";
+/// What `install` then asks (#513).
+pub const RELOAD_QUESTION: &str = "Reload now? [Y/n] ";
 /// The secret the device's `enable` asks for (#131).
 pub const ENABLE_SECRET: &str = "staple battery";
 /// What the device says to a wrong enable secret, before its prompt.
@@ -480,6 +486,8 @@ struct Device {
     console: Arc<Console>,
     /// In configuration mode.
     configuring: bool,
+    /// [`RELOAD_QUESTION`] waits for its answer.
+    asked: bool,
 }
 
 /// How long after its prompt the device shows a log message (#513).
@@ -565,6 +573,7 @@ async fn serve(
         given: 0,
         console,
         configuring: false,
+        asked: false,
     };
     let mut greeting = if asks {
         vec![IAC, DO, TTYPE, IAC, DO, NAWS]
@@ -962,6 +971,7 @@ impl Device {
                 if accepted {
                     reply.extend_from_slice(b"\r\n");
                     reply.extend_from_slice(TELNET_PROMPT);
+                    reply.extend_from_slice(&self.logged_at_once(AFTER_LOGIN));
                     self.stage = Stage::Shell;
                 } else {
                     reply.extend_from_slice(LOGIN_INCORRECT);
@@ -1032,6 +1042,15 @@ impl Device {
         Ok(())
     }
 
+    /// The log messages that come with the prompt after `line`.
+    fn logged_at_once(&self, line: &str) -> Vec<u8> {
+        let logs = self.console.logs_at_once.lock().unwrap();
+        logs.iter()
+            .filter(|(after, _)| after == line)
+            .flat_map(|(_, message)| format!("\r\n{message}\r\n").into_bytes())
+            .collect()
+    }
+
     /// Runs a shell command; `false` closes the connection.
     async fn run(&mut self, line: &[u8]) -> Result<bool, ()> {
         let taken = String::from_utf8_lossy(line).into_owned();
@@ -1041,6 +1060,14 @@ impl Device {
             return Ok(true);
         }
         let mut reply = match line {
+            _ if std::mem::take(&mut self.asked) => Vec::new(),
+            b"install" => {
+                self.send(INSTALLING.into()).await?;
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                self.asked = true;
+                self.send(RELOAD_QUESTION.into()).await?;
+                return Ok(true);
+            }
             b"size" => format!("{}x{}\r\n", self.cols, self.rows).into_bytes(),
             b"term" => format!("{}\r\n", self.terminal_type).into_bytes(),
             b"latin1" => b"caf\xe9\r\n".to_vec(),
@@ -1084,11 +1111,7 @@ impl Device {
             other => escape(&[UNKNOWN_COMMAND, other, b"\r\n"].concat()),
         };
         reply.extend_from_slice(self.prompt());
-        for (after, message) in self.console.logs_at_once.lock().unwrap().iter() {
-            if *after == taken {
-                reply.extend_from_slice(format!("\r\n{message}\r\n").as_bytes());
-            }
-        }
+        reply.extend_from_slice(&self.logged_at_once(&taken));
         self.send(reply).await?;
         self.log(&taken).await?;
         Ok(true)

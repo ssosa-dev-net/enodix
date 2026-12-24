@@ -78,6 +78,8 @@ struct Seen {
     enters: usize,
     /// The log messages, each with the line it comes after.
     logs: Vec<(String, String)>,
+    /// The same for those that come in one piece with the prompt.
+    logs_at_once: Vec<(String, String)>,
 }
 
 /// A console on a virtual serial port, served on a thread of its own.
@@ -101,6 +103,7 @@ impl TestConsole {
             lines: Vec::new(),
             enters: 0,
             logs: Vec::new(),
+            logs_at_once: Vec::new(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -148,6 +151,11 @@ impl TestConsole {
     /// synchronous`.
     pub fn log_after(&self, line: &str, message: &str) {
         self.seen().logs.push((line.into(), message.into()));
+    }
+
+    /// The same, but `message` comes in one piece with the prompt.
+    pub fn log_with(&self, line: &str, message: &str) {
+        self.seen().logs_at_once.push((line.into(), message.into()));
     }
 
     /// How often Enter alone was pressed while it was logged in.
@@ -210,13 +218,11 @@ fn serve_open(mut stream: TcpStream, open: usize, seen: &Mutex<Seen>, stop: &Ato
                         let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
                         let login = seen.stage == Stage::Password;
                         let after = if login { AFTER_LOGIN } else { text.trim() };
-                        let logged: Vec<String> = seen
-                            .logs
-                            .iter()
-                            .filter(|(line, _)| line == after)
-                            .map(|(_, message)| format!("\r\n{message}\r\n"))
-                            .collect();
-                        (answer(&mut seen, open, &text), logged)
+                        let logged = messages(&seen.logs, after);
+                        let at_once = messages(&seen.logs_at_once, after).concat();
+                        let mut reply = answer(&mut seen, open, &text);
+                        reply.push_str(&at_once);
+                        (reply, logged)
                     };
                     // The echo at once, the prompt after the pause.
                     if text.trim().starts_with("pause ") {
@@ -247,6 +253,14 @@ fn serve_open(mut stream: TcpStream, open: usize, seen: &Mutex<Seen>, stop: &Ato
             }
         }
     }
+}
+
+/// The messages of `logs` that come after `line`, as the console shows them.
+fn messages(logs: &[(String, String)], line: &str) -> Vec<String> {
+    logs.iter()
+        .filter(|(after, _)| after == line)
+        .map(|(_, message)| format!("\r\n{message}\r\n"))
+        .collect()
 }
 
 /// What the console says to `line` (Enter ended it), and how it moves on.

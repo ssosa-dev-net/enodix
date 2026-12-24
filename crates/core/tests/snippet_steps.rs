@@ -818,6 +818,41 @@ async fn the_session_ending_ends_the_run() {
     assert_eq!(refused.unwrap_err(), StartError::NotConnected);
 }
 
+/// A log message after the prompt (#513): Enter, once, shows the prompt
+/// again. On a host with no platform any word that ends in `>` may be a
+/// prompt, so output that only looks like one (`----->`) never gets Enter: it
+/// would answer the question the device asks next.
+#[tokio::test]
+async fn enter_shows_a_prompt_behind_a_log_message_and_answers_no_question() {
+    let server = TestTelnetServer::start().await;
+    let manager = SessionManager::new(known_hosts());
+    let (id, mut events) = manager.open(SessionTarget::Telnet(server.target()), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, USERNAME_PROMPT).await;
+    let shown = consume(events);
+    server.log_with(
+        "write memory",
+        "*Dec 23 10:00:00.123: %SYS-5-CONFIG_I: Configured from console by lab",
+    );
+    let steps = Steps::new(vec![
+        Step::send(USERNAME).waiting(Wait::For("Password:".into())),
+        Step::send(PASSWORD),
+        Step::send("install"),
+        Step::send("write memory"),
+        Step::send("size"),
+    ])
+    .answering("[Y/n]", "n");
+    let runs = StepRuns::new();
+    let mut run = start(&runs, &manager, id, plan(steps));
+    let end = ended(&mut run).await.1;
+    assert_eq!(end, RunEnd::Finished, "{}", shown.text());
+    assert_eq!(
+        server.lines(),
+        ["install", "n", "write memory", "", "size"]
+    );
+}
+
 #[tokio::test]
 async fn steps_run_on_a_telnet_session() {
     let server = TestTelnetServer::start().await;
