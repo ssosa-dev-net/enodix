@@ -20374,6 +20374,9 @@ async function agentAndKeyboardInteractive({
     (await screen()).includes("asking 1Password for the password"),
   );
   await screenshot("secret-manager-asked");
+  // The window says so before the client runs. Stopped sooner, the client
+  // ends without having written down its call.
+  await until("the client run", () => standIn.calls().length === 1);
   await mouseClick(evaluate, `${lookupCard} [data-secret-lookup-stop]`);
   await until("the session closed, saying why", async () =>
     (await status()).includes("1Password did not give the password"),
