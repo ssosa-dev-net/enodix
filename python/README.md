@@ -433,8 +433,10 @@ of a script job names them. To reach such a device today:
 ([policy](../docs/guide/policy.md)), the Nornir plugin and **Fill in from
 devices** have Paramiko, Netmiko and the NAPALM drivers that go through
 Netmiko (`ios`, `nxos_ssh`, `iosxr`) leave them out too, with the libraries'
-`disabled_algorithms` option. A script that connects without Nornir, or sets
-connection options of its own on Nornir's groups or defaults, adds it itself;
+`disabled_algorithms` option. NAPALM gets it only for the hosts whose login the
+plugin gives NAPALM. A script that connects without Nornir, gives NAPALM a login
+of its own, or sets connection options on Nornir's groups or defaults, adds it
+itself;
 `None` is the libraries' default:
 
 ```python

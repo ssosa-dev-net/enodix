@@ -370,7 +370,10 @@ def build_inventory(
         # For the hosts given no options of their own below. On the defaults,
         # not the host: Nornir takes a host's extras instead of a group's or
         # the defaults', so there they would undo a script's own (its
-        # ssh_strict, say).
+        # ssh_strict, say). Not for napalm: nornir_napalm writes each host's
+        # port into the optional_args it is given, which would be shared. A
+        # fortinet host here offers every modern key exchange (see
+        # _for_netmiko): only its own options could hold its list.
         for plugin in ("netmiko", "paramiko"):
             defaults.connection_options[plugin] = ConnectionOptions(
                 extras={"disabled_algorithms": dict(disabled)}
