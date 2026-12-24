@@ -1,18 +1,153 @@
-//! `logs check` (#154): checks a folder of session logs against the record
-//! beside them (`enodix_core::logging::check_logs`), and says which logs are
-//! missing, changed or were added. It only reads.
+//! `logs check` (#154): checks a folder of session logs, and the job runs its
+//! record tells of (#495), against that record
+//! (`enodix_core::logging::check_logs_and_runs`), and says which are missing,
+//! changed or were added. It only reads.
+//!
+//! And where a job this program runs is recorded: with the app's logs
+//! ([`Recording`]).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
+use enodix_core::activity::ActivityLog;
+use enodix_core::approvals::Approvals;
+use enodix_core::data_folders;
 use enodix_core::import::netbox::visible;
-use enodix_core::logging::{check_copy, check_logs, LogCheck, LogFindingKind};
+use enodix_core::job::results::RunStore;
+use enodix_core::logging::{
+    check_logs_and_runs, finish_with_the_app, read_copy_settings, ActionRecord, LogCheck,
+    LogCopies, LogFindingKind, LogFolder, WhyDeleted,
+};
 use enodix_core::preferences::Preferences;
+use enodix_core::workspace::Workspace;
 use serde_json::json;
 
 use crate::credentials::{data_folder, local_folder, PRODUCT};
-use crate::{option_and_value, option_value, print, unknown_option, Failure, END_OF_OPTIONS};
+use crate::{option_and_value, option_value, print, unknown_option, Failure, END_OF_OPTIONS, NAME};
 
 const EXPECT: &str = "--expect";
+
+/// How long the end of this program waits until what it did is in the record.
+const RECORD_WAIT: Duration = Duration::from_secs(5);
+
+/// How long it then waits for the copies and the syslog server.
+const COPIES_WAIT: Duration = Duration::from_secs(10);
+
+/// Where the jobs this program runs are recorded (#495): in the record of the
+/// app's logs, with the user's copies. Its end waits a bounded time until all
+/// is there, and says on stderr what is not.
+pub(crate) struct Recording {
+    pub(crate) record: ActionRecord,
+    copies: LogCopies,
+}
+
+impl Recording {
+    /// With the app's `preferences`, for jobs of `workspace` whose runs are
+    /// kept in `jobs`; `settings` is the app's settings folder.
+    pub(crate) fn start(
+        settings: &Path,
+        jobs: &Path,
+        preferences: &Preferences,
+        workspace: &Workspace,
+    ) -> Result<Self, Failure> {
+        let version = env!("CARGO_PKG_VERSION");
+        let runs = RunStore::new(jobs).with_app_version(version);
+        let activity = ActivityLog::new(runs).with_app_version(version);
+        let copies = LogCopies::default();
+        copies.tell(activity.clone());
+        let own = LogFolder::new(local_folder()?.join("logs"))
+            .with_app(PRODUCT, version)
+            .with_activity(activity)
+            .with_copies(copies.clone());
+        let record = ActionRecord::default();
+        record.start(own, version, Approvals::in_data_folder(settings));
+        record.set_preference(&preferences.log_folder);
+        record.set_workspace(Some(workspace));
+        let folder = record.folder().unwrap_or_default();
+        let (copy, syslog) = (&preferences.log_copy_folder, &preferences.log_syslog);
+        match read_copy_settings(&folder, copy, syslog) {
+            Ok((copy, syslog)) => copies.set(copy, syslog),
+            Err(error) => eprintln!("{NAME}: warning: the record is not copied: {error}"),
+        }
+        Ok(Self { record, copies })
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        let interrupted = Interrupted::watch();
+        if !interrupted.or(RECORD_WAIT, finish_with_the_app) {
+            let folder = self.record.folder().unwrap_or_default();
+            eprintln!(
+                "{NAME}: warning: what was done could not be written to the record of the logs in {} in time",
+                folder.display()
+            );
+        }
+        if interrupted.or(COPIES_WAIT, |limit| self.copies.wait(limit)) {
+            return;
+        }
+        let status = self.copies.status();
+        for (copy, what) in [
+            (
+                status.folder,
+                "may not be copied whole yet; the next copying goes on with it",
+            ),
+            (
+                status.syslog,
+                "may not have arrived whole, and is not sent again",
+            ),
+        ] {
+            if let Some(copy) = copy {
+                let why = copy.problem.map(|problem| format!(" ({problem})"));
+                eprintln!(
+                    "{NAME}: warning: the record of the logs, for {}, {what}{}",
+                    copy.target,
+                    why.unwrap_or_default()
+                );
+            }
+        }
+    }
+}
+
+/// Whether Ctrl+C was pressed: it ends a wait. A job that ran has taken over
+/// what it does (it cancels the job), so nothing else would.
+struct Interrupted(Arc<AtomicBool>);
+
+impl Interrupted {
+    fn watch() -> Self {
+        let pressed = Arc::new(AtomicBool::new(false));
+        let theirs = pressed.clone();
+        thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            if let Ok(runtime) = runtime {
+                if runtime.block_on(tokio::signal::ctrl_c()).is_ok() {
+                    theirs.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+        Self(pressed)
+    }
+
+    /// Waits with `done`, which is told for how long, at most `limit` in all;
+    /// whether it was done.
+    fn or(&self, limit: Duration, done: impl Fn(Duration) -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if done(left.min(Duration::from_millis(100))) {
+                return true;
+            }
+            if left.is_zero() || self.0.load(Ordering::Relaxed) {
+                return false;
+            }
+        }
+    }
+}
 
 pub fn run(args: &[String]) -> Result<(), Failure> {
     match args.first().map(String::as_str) {
@@ -67,11 +202,8 @@ fn check(args: &[String]) -> Result<(), Failure> {
         }
         None => own_folder()?,
     };
-    let checked = if copy {
-        check_copy(&folder, expect)
-    } else {
-        check_logs(&folder, expect)
-    };
+    let jobs = data_folders::located(&data_folder()?, &local_folder()?).jobs;
+    let checked = check_logs_and_runs(&folder, expect, copy, &RunStore::new(jobs));
     let checked = checked.map_err(|error| {
         Failure::Error(format!(
             "the logs in {} cannot be checked: {error}",
@@ -191,6 +323,12 @@ fn told(check: &LogCheck) -> String {
             visible(name)
         ));
     }
+    for name in &since.finished_runs {
+        text.push_str(&format!(
+            "finished   job run {}: after the entry with the hash given, which does not say what all of it held\n",
+            visible(name)
+        ));
+    }
     for name in &since.restored {
         text.push_str(&format!(
             "restored   {}: there again after the entry with the hash given, which does not have it there\n",
@@ -203,6 +341,7 @@ fn told(check: &LogCheck) -> String {
         check.findings.len(),
         check.unfinished.len()
     ));
+    text.push_str(&told_of_runs(check));
     if !check.deleted.is_empty() {
         text.push_str(&format!(
             "{} deleted by {PRODUCT} by age (Keep logs), as the record says{}\n",
@@ -243,6 +382,12 @@ fn told(check: &LogCheck) -> String {
             count(since.started.len(), "log")
         ));
     }
+    if !since.started_runs.is_empty() {
+        text.push_str(&format!(
+            "{} started after the entry with the hash given; --json names them\n",
+            count(since.started_runs.len(), "job run")
+        ));
+    }
     let nothing_listed = check.deleted.is_empty()
         && check.earlier.is_empty()
         && check.unfinished.is_empty()
@@ -250,20 +395,37 @@ fn told(check: &LogCheck) -> String {
         && since.deleted.is_empty()
         && since.moved.is_empty()
         && since.finished.is_empty()
-        && since.restored.is_empty();
+        && since.restored.is_empty()
+        && check.runs.deleted.is_empty()
+        && check.runs.unfinished.is_empty()
+        && check.runs.not_whole.is_empty()
+        && check.runs.elsewhere.is_empty()
+        && since.finished_runs.is_empty();
     match check.kept_found {
         Some(true) if !check.passed => text.push_str(
             "The hash given is still in the record, but that does not say that nothing was changed: see what is listed above\n",
         ),
-        Some(true) if nothing_listed => text.push_str(
-            "The hash given is in the record: no log finished before that entry was changed or taken away\n",
-        ),
+        Some(true) if nothing_listed => {
+            text.push_str(
+                "The hash given is in the record: no log finished before that entry was changed or taken away",
+            );
+            if check.runs.unchanged > 0 {
+                text.push_str(", and no job run");
+            }
+            text.push('\n');
+        }
         Some(true) => {
             text.push_str(
                 "The hash given is in the record: no log finished before that entry was changed",
             );
-            if !check.deleted.is_empty() {
-                text.push_str(", and none is gone but the deleted logs listed above");
+            match (check.deleted.is_empty(), check.runs.deleted.is_empty()) {
+                (true, true) => {}
+                (false, true) => {
+                    text.push_str(", and none is gone but the deleted logs listed above");
+                }
+                (_, false) => text.push_str(
+                    ", nor a job run, and none is gone but the deleted ones listed above",
+                ),
             }
             text.push_str(
                 "; it does not vouch for what is listed above, so see that it is what you expect\n",
@@ -273,6 +435,98 @@ fn told(check: &LogCheck) -> String {
             "The hash given is not in the record: the record was changed or cut, or it is another folder's\n",
         ),
         None => {}
+    }
+    text
+}
+
+/// What was found of the job runs, and of what else was sent to devices. The
+/// runs that were deleted by age are named with a hash kept elsewhere, those
+/// deleted by the user always.
+fn told_of_runs(check: &LogCheck) -> String {
+    let runs = &check.runs;
+    let named = check.kept_found.is_some();
+    let since = check.since_kept.as_ref();
+    let is_since =
+        |run: &str| since.is_some_and(|since| since.deleted_runs.iter().any(|name| name == run));
+    let mut text = String::new();
+    for run in &runs.unfinished {
+        text.push_str(&format!(
+            "unfinished job run {}: still going, or {PRODUCT} stopped before its end; only its hosts that ended are checked\n",
+            visible(run)
+        ));
+    }
+    for run in &runs.not_whole {
+        text.push_str(&format!(
+            "not whole  job run {}: a file of it could not be written as it ended, so the record has no hash of that; the others are unchanged\n",
+            visible(run)
+        ));
+    }
+    let by_age = runs.deleted.iter().filter(|run| run.why == WhyDeleted::Age);
+    let by_age = by_age.count();
+    for run in &runs.deleted {
+        if run.why == WhyDeleted::Age && !named {
+            continue;
+        }
+        text.push_str(&format!(
+            "deleted    job run {} ({}): {}, {}, as the record says{}{}\n",
+            visible(&run.run),
+            run.what
+                .as_deref()
+                .map_or("the record does not say what it was".into(), visible),
+            visible(&run.at),
+            match run.why {
+                WhyDeleted::User => "by hand",
+                WhyDeleted::Age => "by age (Delete job runs after)",
+            },
+            if is_since(&run.run) {
+                " after the entry with the hash given"
+            } else {
+                ""
+            },
+            if run.changed {
+                "; its description had been changed by then"
+            } else {
+                ""
+            }
+        ));
+    }
+    if runs.unchanged > 0 {
+        text.push_str(&format!(
+            "{} unchanged since they ended\n",
+            count(runs.unchanged, "job run")
+        ));
+    }
+    if by_age > 0 && !named {
+        text.push_str(&format!(
+            "{} deleted by {PRODUCT} by age (Delete job runs after), as the record says; --json names them\n",
+            count(by_age, "job run")
+        ));
+    }
+    for place in &runs.elsewhere {
+        let kept = count(place.runs, "job run");
+        text.push_str(&match (&place.computer, &place.folder) {
+            (Some(computer), Some(folder)) => format!(
+                "{kept} not checked: kept on {}, in {}\n",
+                visible(computer),
+                visible(folder)
+            ),
+            _ => format!("{kept} not checked: the record does not say where they are kept\n"),
+        });
+    }
+    if runs.not_recorded > 0 {
+        text.push_str(&format!(
+            "{} here that this record does not tell of: from before it did, or recorded in another log folder\n",
+            count(runs.not_recorded, "job run")
+        ));
+    }
+    if runs.actions > 0 {
+        text.push_str(&format!(
+            "{} of snippet steps, pastes, scripts in sessions and approvals\n",
+            match runs.actions {
+                1 => "1 entry".to_owned(),
+                n => format!("{n} entries"),
+            }
+        ));
     }
     text
 }
