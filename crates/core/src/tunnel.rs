@@ -37,7 +37,10 @@
 //! while one channel's messages are not taken, so one slow reader would
 //! stall every tunnel of the chain). A program that reads slowly gets all of
 //! it; one that lets too much wait unread ([`TunnelOptions::unread`]) has
-//! its connection reset, with a [`TunnelEvent::Failed`] saying so.
+//! its connection reset, with a [`TunnelEvent::Failed`] saying so. Whatever
+//! else ends a connection before the device has ended it (the jump host's
+//! connection lost, the tunnels closed) resets it too, so that a program
+//! never takes what it got for all there was.
 //!
 //! The tunnels the app opens for its script jobs (#125) use connections it
 //! shares, so each new connection looks again at the chain it goes over
@@ -765,14 +768,41 @@ async fn carry(
     carried
 }
 
+/// From now on `socket` is reset when it is dropped, however that comes
+/// about (its task aborted, say): an ordinary end would pass for the end of
+/// what the device sent (#517, #592). Until [`ended_whole`].
+fn reset_if_cut_off(socket: &TcpStream) {
+    let _ = socket2::SockRef::from(socket).set_linger(Some(Duration::ZERO));
+}
+
+/// `socket` has all the device sent, and its end: dropped, it ends in the
+/// ordinary way, as a reset could take back what is not read yet.
+fn ended_whole(socket: &TcpStream) {
+    let _ = socket2::SockRef::from(socket).set_linger(None);
+}
+
 /// Moves bytes both ways between `socket` and the device's connection
 /// `device` (through a proxy, or a proxy command's) until both sides end.
-async fn pump_socket<D>(mut socket: TcpStream, mut device: D) -> Result<(), String>
+/// If that is cut off before the device ended its side, `socket` is reset.
+async fn pump_socket<D>(mut socket: TcpStream, device: D) -> Result<(), String>
 where
     D: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let _ = socket.set_nodelay(true);
-    match tokio::io::copy_bidirectional(&mut socket, &mut device).await {
+    reset_if_cut_off(&socket);
+    let (mut from_client, mut to_client) = socket.split();
+    let (mut from_device, mut to_device) = tokio::io::split(device);
+    let writing = async {
+        tokio::io::copy(&mut from_device, &mut to_client).await?;
+        to_client.shutdown().await?;
+        ended_whole(to_client.as_ref());
+        Ok(())
+    };
+    let sending = async {
+        tokio::io::copy(&mut from_client, &mut to_device).await?;
+        to_device.shutdown().await
+    };
+    match tokio::try_join!(writing, sending) {
         Ok(_) => Ok(()),
         // The program going away is nothing to report.
         Err(error)
@@ -802,7 +832,9 @@ const LAST_SENT: Duration = Duration::from_secs(5);
 /// either breaks. The device's output is taken from the channel at once,
 /// whatever the socket's reader does, and waits here, counted in `unread`:
 /// past its limits the program's connection is reset, so that the program
-/// does not take what it got for all there was (#517).
+/// does not take what it got for all there was (#517). So it is when the
+/// channel's connection is lost, or this is dropped, before the device has
+/// ended its side (#592).
 pub(crate) async fn pump(
     socket: TcpStream,
     channel: russh::Channel<russh::client::Msg>,
@@ -821,43 +853,55 @@ pub(crate) async fn pump_until(
     dropped: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), String> {
     let _ = socket.set_nodelay(true);
+    reset_if_cut_off(&socket);
     let (from_device, to_device) = channel.split();
-    let not_read = move_bytes(&mut socket, from_device, &to_device, &unread, dropped).await;
-    if not_read {
-        // Reset, not ended: an ordinary end would pass for the end of what
-        // the device sent.
-        let _ = socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO));
-    }
+    let over = move_bytes(&mut socket, from_device, &to_device, &unread, dropped).await;
     drop(socket);
     let _ = to_device.close().await;
-    if not_read {
-        return Err(format!(
+    match over {
+        Over::Done => Ok(()),
+        Over::NotRead => Err(format!(
             "the program did not read its output in time: more than {} KiB waited, so its \
              connection was reset",
             unread.passed() / 1024
-        ));
+        )),
+        Over::Lost => Err(
+            "the SSH connection that carried it was lost before the device had sent everything, so \
+             the program's connection was reset"
+                .into(),
+        ),
     }
-    Ok(())
 }
 
-/// Moves the bytes of [`pump_until`] until it is over: `true` if that is
-/// because the program did not read them. The channel's read half goes with
-/// it: held on to, its queue would fill, and stop all else its connection
-/// carries.
+/// Why [`move_bytes`] is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Over {
+    /// Both sides are done, the program has gone, or this was dropped.
+    Done,
+    /// The program did not read what the device sent.
+    NotRead,
+    /// The SSH connection was lost, and the device had not ended its side.
+    Lost,
+}
+
+/// Moves the bytes of [`pump_until`] until it is over, and why it is. The
+/// channel's read half goes with it: held on to, its queue would fill, and
+/// stop all else its connection carries.
 async fn move_bytes(
     socket: &mut TcpStream,
     mut from_device: russh::ChannelReadHalf,
     to_device: &russh::ChannelWriteHalf<russh::client::Msg>,
     unread: &Unread,
     mut dropped: tokio::sync::oneshot::Receiver<()>,
-) -> bool {
+) -> Over {
     let (mut from_client, mut to_client) = socket.split();
     let (queue, mut queued) = mpsc::unbounded_channel::<bytes::Bytes>();
     let (closed, mut is_closed) = watch::channel(());
 
-    // Until the channel closes; `false` once too much waits.
+    // Until the channel closes; or why it is over before that.
     let arriving = async move {
         let mut queue = Some(queue);
+        let mut ended = false;
         loop {
             match from_device.wait().await {
                 Some(ChannelMsg::Data { data }) => {
@@ -865,7 +909,7 @@ async fn move_bytes(
                     let cost = data.len() + MESSAGE_COST;
                     unread.add(cost);
                     if unread.is_too_much() {
-                        return false;
+                        return Err(Over::NotRead);
                     }
                     if to.send(data).is_err() {
                         // The program takes no more.
@@ -874,14 +918,20 @@ async fn move_bytes(
                     }
                 }
                 // It may still read what the program sends.
-                Some(ChannelMsg::Eof) => queue = None,
-                Some(ChannelMsg::Close) | None => break,
+                Some(ChannelMsg::Eof) => {
+                    queue = None;
+                    ended = true;
+                }
+                Some(ChannelMsg::Close) => break,
+                None if ended => break,
+                // Neither ended nor closed: its connection is gone.
+                None => return Err(Over::Lost),
                 Some(_) => {}
             }
         }
         drop(queue);
         drop(closed);
-        true
+        Ok(())
     };
     // Until the program has all the device sent; `false` if it has gone.
     let writing = async move {
@@ -905,6 +955,7 @@ async fn move_bytes(
             unread.take(MESSAGE_COST);
         }
         let _ = to_client.shutdown().await;
+        ended_whole(to_client.as_ref());
         true
     };
     // Until the program has sent all it had; `false` if it broke off.
@@ -938,9 +989,9 @@ async fn move_bytes(
     let mut last_sent = None;
     while !(written && (sent || closed)) {
         tokio::select! {
-            within = &mut arriving, if !closed => {
-                if !within {
-                    return true;
+            arrived = &mut arriving, if !closed => {
+                if let Err(over) = arrived {
+                    return over;
                 }
                 closed = true;
             }
@@ -952,14 +1003,14 @@ async fn move_bytes(
             }
             ended = &mut sending, if !sent => {
                 if !ended {
-                    return false;
+                    return Over::Done;
                 }
                 sent = true;
             }
-            () = unread.stalled() => return true,
-            () = async { last_sent.as_mut().expect("checked").await }, if last_sent.is_some() => return false,
-            _ = &mut dropped => return false,
+            () = unread.stalled() => return Over::NotRead,
+            () = async { last_sent.as_mut().expect("checked").await }, if last_sent.is_some() => return Over::Done,
+            _ = &mut dropped => return Over::Done,
         }
     }
-    false
+    Over::Done
 }
