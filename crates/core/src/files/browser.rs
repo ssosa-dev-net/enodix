@@ -31,7 +31,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-mod edit;
+pub(super) mod edit;
 mod folder;
 mod permissions;
 mod sync;

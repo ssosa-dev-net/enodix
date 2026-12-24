@@ -58,8 +58,10 @@
   let note = $state<string | null>(null);
   let question = $state<
     | { kind: "production" }
-    | { kind: "changed"; reason: string }
-    | { kind: "direct"; reason: string }
+    // `agreed` is what this save was told already: each answer adds to it
+    // (#525), so neither question comes back for want of the other.
+    | { kind: "changed"; reason: string; agreed: SaveOptions }
+    | { kind: "direct"; reason: string; agreed: SaveOptions }
     | { kind: "discard" }
     | null
   >(null);
@@ -137,9 +139,17 @@
         note = outcome.note;
         wrote = true;
       } else if (outcome.kind === "changed") {
-        await ask({ kind: "changed", reason: outcome.reason });
+        await ask({
+          kind: "changed",
+          reason: outcome.reason,
+          agreed: options,
+        });
       } else {
-        await ask({ kind: "direct", reason: outcome.reason });
+        await ask({
+          kind: "direct",
+          reason: outcome.reason,
+          agreed: options,
+        });
       }
     } catch (reason) {
       error = String(reason);
@@ -287,19 +297,21 @@
             >Save</button
           >
         {:else if question.kind === "changed"}
+          {@const agreed = question.agreed}
           <button
             type="button"
             class="danger"
             data-files-editor-confirm="confirm"
-            onclick={() => void write({ overwrite: true, direct: false })}
+            onclick={() => void write({ ...agreed, overwrite: true })}
             >Overwrite</button
           >
         {:else if question.kind === "direct"}
+          {@const agreed = question.agreed}
           <button
             type="button"
             class="danger"
             data-files-editor-confirm="confirm"
-            onclick={() => void write({ overwrite: false, direct: true })}
+            onclick={() => void write({ ...agreed, direct: true })}
             >Write directly</button
           >
         {:else}
