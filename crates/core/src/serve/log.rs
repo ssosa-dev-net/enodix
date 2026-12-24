@@ -38,8 +38,8 @@ pub enum ServerOutcome {
         bytes: u64,
     },
     LoggedIn,
-    /// The file was sent whole (over SFTP: `bytes` were read, its size at
-    /// least).
+    /// The file was sent (over SFTP: read to its end, `bytes` of it this
+    /// time).
     #[serde(rename_all = "camelCase")]
     Sent {
         bytes: u64,

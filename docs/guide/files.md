@@ -702,9 +702,11 @@ a file, nor make a folder.
 While it listens, the status line shows **SFTP address:port · n min** with
 **Stop**, in every window. The panel's log shows every connection refused,
 login, fetch, upload, listing and refused request, with the address it
-came from and what came of it. **Sent** means the device read the whole
-file; one it gave up on, or that could not be read, shows as failed, with
-how many of its bytes were read. Stop closes every connection at once.
+came from and what came of it. **Sent** means the device read the file to
+its end, from its start or, resuming, from where it had stopped before (the
+size shown is what it read this time). A file it gave up on, or that could
+not be read, shows as failed, with how many of its bytes were read. Stop
+closes every connection at once.
 
 OpenSSH's `sftp` and its `scp` from version 9 on (which copies over SFTP)
 work both ways. With `scp -p` an upload is taken, but not its times and

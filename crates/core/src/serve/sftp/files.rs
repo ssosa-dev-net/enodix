@@ -75,12 +75,7 @@ impl Limits {
 enum Open {
     Read {
         file: Arc<Mutex<File>>,
-        size: u64,
-        /// What was read from it.
-        sent: u64,
-        /// Why a read of it failed, the first time.
-        error: Option<String>,
-        log: u64,
+        fetch: Fetch,
     },
     Write {
         /// `None` only while a write is under way.
@@ -96,28 +91,66 @@ enum Open {
     },
 }
 
-/// A file logged as sent when the device closed it, though some answers
-/// still waited.
-struct SentAhead {
+/// Pieces of one file kept apart ([`Fetch::ranges`]); what a device reads
+/// past them, in no order, does not count as read.
+const MAX_RANGES: usize = 1024;
+
+/// What a data packet holds beside the data: its length, type and request,
+/// and the data's length.
+const DATA_HEADER: u64 = 13;
+
+/// How far a device got with a file it reads.
+struct Fetch {
     size: u64,
-    sent: u64,
-    log: u64,
-    /// What the session had answered by then ([`Line::answered`]).
+    /// What was read of it: the pieces, first and past the last byte of
+    /// each, in order and apart. One, for a device that reads on.
+    ranges: Vec<(u64, u64)>,
+    /// Where its last piece ends among the answers of the session.
     answered: u64,
+    /// Why a read of it failed, the first time.
+    error: Option<String>,
+    log: u64,
 }
 
-/// What came of a file fetched, of which `sent` of `size` bytes went.
-fn fetched(sent: u64, size: u64, error: Option<String>, ended: &str) -> SftpOutcome {
-    if sent >= size {
-        return SftpOutcome::Sent { bytes: sent };
+impl Fetch {
+    /// Counts `len` bytes read at `offset`, about to be answered.
+    fn add(&mut self, offset: u64, len: u64, line: &Line) {
+        self.answered = line.answered() + DATA_HEADER + len;
+        let (mut start, mut end) = (offset, offset.saturating_add(len));
+        let first = self.ranges.partition_point(|range| range.1 < start);
+        let past = self.ranges.partition_point(|range| range.0 <= end);
+        if first < past {
+            start = start.min(self.ranges[first].0);
+            end = end.max(self.ranges[past - 1].1);
+        } else if self.ranges.len() >= MAX_RANGES {
+            return;
+        }
+        self.ranges.splice(first..past, [(start, end)]);
     }
-    let mut reason = format!("{ended} with {sent} of {size} bytes read");
-    if let Some(error) = error {
-        reason = format!("{error}; {reason}");
+
+    fn bytes(&self) -> u64 {
+        self.ranges.iter().map(|(start, end)| end - start).sum()
     }
-    SftpOutcome::Failed {
-        reason,
-        bytes: sent,
+
+    /// What came of it, once `went` bytes of the session's answers have
+    /// gone. Read on to its end, it was sent: from its start, or from where
+    /// the device resumed an earlier fetch.
+    fn outcome(&self, went: u64, ended: &str) -> SftpOutcome {
+        let missing = self.answered.saturating_sub(went);
+        let bytes = self.bytes().saturating_sub(missing);
+        let to_the_end = match self.ranges[..] {
+            [] => self.size == 0,
+            [(_, end)] => end >= self.size,
+            _ => false,
+        };
+        if to_the_end && missing == 0 {
+            return SftpOutcome::Sent { bytes };
+        }
+        let mut reason = format!("{ended} with {bytes} of {} bytes read", self.size);
+        if let Some(error) = &self.error {
+            reason = format!("{error}; {reason}");
+        }
+        SftpOutcome::Failed { reason, bytes }
     }
 }
 
@@ -132,8 +165,9 @@ pub(super) struct Files {
     open: HashMap<String, Open>,
     next: u64,
     refusals_logged: u32,
-    /// Files closed before all their answers went.
-    sent_ahead: Vec<SentAhead>,
+    /// Files logged as sent when their device closed them, though their
+    /// last answers had not gone yet.
+    closed_early: Vec<Fetch>,
     /// Where its requests and answers wait.
     line: Arc<Line>,
     /// Held while the task russh-sftp runs this session in does: the
@@ -158,7 +192,7 @@ impl Files {
             open: HashMap::new(),
             next: 1,
             refusals_logged: 0,
-            sent_ahead: Vec::new(),
+            closed_early: Vec::new(),
         }
     }
 
@@ -251,10 +285,13 @@ impl Files {
         );
         let handle = self.keep(Open::Read {
             file: Arc::new(Mutex::new(file)),
-            size,
-            sent: 0,
-            error: None,
-            log,
+            fetch: Fetch {
+                size,
+                ranges: Vec::new(),
+                answered: 0,
+                error: None,
+                log,
+            },
         });
         Ok(Handle { id, handle })
     }
@@ -359,27 +396,18 @@ impl Files {
     }
 
     /// Logs what came of a file the device closed. A device may ask for all
-    /// of it and close it before it takes the answers (Paramiko can): what
-    /// then does not go is found when the session ends (`drop`).
-    fn close_fetched(&mut self, size: u64, sent: u64, error: Option<String>, log: u64) {
-        let line = &self.line;
-        let went = if line.gone() {
-            sent.saturating_sub(line.not_sent())
-        } else {
-            sent
-        };
-        let outcome = fetched(went, size, error, DEVICE_CLOSED);
-        let whole = matches!(outcome, SftpOutcome::Sent { .. });
-        self.shared.log.update(log, outcome);
-        let gone_out = line.answered().saturating_sub(line.not_sent());
-        self.sent_ahead.retain(|file| file.answered > gone_out);
-        if whole && line.not_sent() > 0 {
-            self.sent_ahead.push(SentAhead {
-                size,
-                sent,
-                log,
-                answered: line.answered(),
-            });
+    /// of it and close it before it takes the answers: those are taken to
+    /// go, until the session's end tells (`drop`).
+    fn close_fetched(&mut self, fetch: Fetch) {
+        let went = self.line.went();
+        self.closed_early.retain(|closed| closed.answered > went);
+        let waits = !self.line.gone() && fetch.answered > went;
+        let counted = if waits { fetch.answered } else { went };
+        let outcome = fetch.outcome(counted, DEVICE_CLOSED);
+        let sent = matches!(outcome, SftpOutcome::Sent { .. });
+        self.shared.log.update(fetch.log, outcome);
+        if waits && sent {
+            self.closed_early.push(fetch);
         }
     }
 
@@ -408,33 +436,11 @@ impl Drop for Files {
         // The connection ended: what was open is closed; an upload not
         // closed is removed (by its drop). What was read of a file and
         // never went was not sent.
-        let not_sent = self.line.not_sent();
-        if self.line.gone() {
-            let gone_out = self.line.answered().saturating_sub(not_sent);
-            for file in self.sent_ahead.drain(..) {
-                let missing = file.answered.saturating_sub(gone_out);
-                if missing > 0 {
-                    let went = file.sent.saturating_sub(missing);
-                    let outcome = fetched(went, file.size, None, CONNECTION_ENDED);
-                    self.shared.log.update(file.log, outcome);
-                }
-            }
-        }
+        let mut fetches = std::mem::take(&mut self.closed_early);
         for (_, open) in self.open.drain() {
             Limits::give_back(&self.limits.handles);
             match open {
-                Open::Read {
-                    size,
-                    sent,
-                    error,
-                    log,
-                    ..
-                } => {
-                    let went = sent.saturating_sub(not_sent);
-                    self.shared
-                        .log
-                        .update(log, fetched(went, size, error, CONNECTION_ENDED));
-                }
+                Open::Read { fetch, .. } => fetches.push(fetch),
                 Open::Write { end, log, .. } => self.shared.log.update(
                     log,
                     SftpOutcome::Failed {
@@ -445,6 +451,19 @@ impl Drop for Files {
                 Open::Folder { .. } => Limits::give_back(&self.limits.listings),
             }
         }
+        if fetches.is_empty() {
+            return;
+        }
+        // The device may still take its last answers; the server's end
+        // waits for this too.
+        let (shared, task) = (self.shared.clone(), self._task.clone());
+        self.line.once_sent(Box::new(move |went| {
+            for fetch in fetches {
+                let outcome = fetch.outcome(went, CONNECTION_ENDED);
+                shared.log.update(fetch.log, outcome);
+            }
+            drop(task);
+        }));
     }
 }
 
@@ -477,15 +496,9 @@ impl russh_sftp::server::Handler for Files {
             return Err(StatusCode::Failure.with_message("no such handle"));
         };
         match open {
-            Open::Read {
-                size,
-                sent,
-                error,
-                log,
-                ..
-            } => {
+            Open::Read { fetch, .. } => {
                 Limits::give_back(&self.limits.handles);
-                self.close_fetched(size, sent, error, log);
+                self.close_fetched(fetch);
             }
             Open::Folder { .. } => {
                 Limits::give_back(&self.limits.handles);
@@ -560,8 +573,8 @@ impl russh_sftp::server::Handler for Files {
             Ok(data) => data,
             Err(cause) => {
                 let reason = format!("the file could not be read: {cause}");
-                if let Some(Open::Read { error, .. }) = self.open.get_mut(&handle) {
-                    error.get_or_insert_with(|| reason.clone());
+                if let Some(Open::Read { fetch, .. }) = self.open.get_mut(&handle) {
+                    fetch.error.get_or_insert_with(|| reason.clone());
                 }
                 return Err(StatusCode::Failure.with_message(reason));
             }
@@ -569,12 +582,12 @@ impl russh_sftp::server::Handler for Files {
         if data.is_empty() {
             return Err(StatusCode::Eof.into());
         }
-        if let Some(Open::Read { sent, log, .. }) = self.open.get_mut(&handle) {
-            *sent = sent.saturating_add(data.len() as u64);
-            let (sent, log) = (*sent, *log);
+        if let Some(Open::Read { fetch, .. }) = self.open.get_mut(&handle) {
+            fetch.add(offset, data.len() as u64, &self.line);
+            let bytes = fetch.bytes();
             self.shared
                 .log
-                .update(log, SftpOutcome::InProgress { bytes: sent });
+                .update(fetch.log, SftpOutcome::InProgress { bytes });
         }
         Ok(Data { id, data })
     }

@@ -1595,7 +1595,8 @@ has open, and its connection is then closed, within a few seconds. Then:
 - **Only SFTP.** The `sftp` subsystem is the only thing served: a shell,
   a command (so `scp` too, unless it copies over SFTP, as OpenSSH's does
   since version 9), a terminal, an environment variable, X11, agent
-  forwarding and every port forward, either way, are refused and logged. A connection may have 2 SFTP channels open at once.
+  forwarding and every port forward, either way, are refused and logged.
+  A connection may have 2 SFTP channels open at once.
 - **Read only** unless you tick **Let devices send new files**. Then a
   device may only create a file, never replace, rename, remove or change
   one (setting the size an open upload has already changes nothing, and is
