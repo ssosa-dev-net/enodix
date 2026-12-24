@@ -98,7 +98,10 @@ Save the configuration:
   without one (and quick connections) any word ending in `>`, `#`, `$` or
   `%` at the end of the line, except a copy's progress: a figure such as
   `50%` and a bar of `#` are not taken for it. The prompt counts once the device has
-  answered and stays quiet at it for a moment. `wait:` can name a pattern
+  answered and stays quiet at it for a moment. When a log message hides the
+  prompt, the step presses Enter once, after 3 quiet seconds, to see it again
+  (see [Jobs](jobs.md#log-messages-on-a-console)); a step with a **timeout** of
+  3 seconds or less ends before that. `wait:` can name a pattern
   of its own instead, or `none`; a step with only `wait:` sends nothing
   and waits for output that comes after the last line sent.
 - **answer** maps a question to the line that answers it. Whenever one shows

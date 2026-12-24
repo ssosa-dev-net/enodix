@@ -117,6 +117,7 @@ use crate::workspace::{
     ScriptError, Workspace,
 };
 
+pub use crate::past_prompt::PAST_PROMPT_SETTLE;
 pub use fetch::folder_name as fetch_folder_name;
 pub use gated::{ProfileLogin, RefusedLogin};
 pub use held::HOST_VAULT_LOCKED;
