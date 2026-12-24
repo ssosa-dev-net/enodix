@@ -79,7 +79,6 @@
   import {
     hostRole,
     hostSafety,
-    reconnectsByItself,
     inventory,
     setWorkspace,
     workspaceHere,
@@ -1271,9 +1270,6 @@
             workspace={record.workspace}
             role={record.role}
             safety={record.safety ?? NO_SAFETY}
-            autoReconnect={record.host !== null &&
-              record.workspace === inventory.workspace?.root &&
-              reconnectsByItself(record.host)}
             name={record.name}
             {shown}
             {focused}

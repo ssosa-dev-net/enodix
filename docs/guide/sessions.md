@@ -372,7 +372,8 @@ one the session had. A quick connection reconnects as it was made.
 A host with `auto_reconnect: true` (see [the inventory](inventory.md))
 reconnects by itself when its session drops. The closed bar counts down the
 wait, which grows from 2 s to 60 s over 8 tries; then it gives up. Any key
-stops it, and Enter reconnects at once.
+stops it, and Enter reconnects at once. A session in a window of its own
+does the same, and one moved during the wait goes on waiting there.
 
 It tries again only when the connection was lost, or the device (or a jump
 host) could not be reached or hung up before the login began. Once a login

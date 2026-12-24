@@ -319,6 +319,9 @@ struct Shell {
     secret_lookups: SecretLookups,
     /// The connections to jump hosts its sessions share (#125).
     jumps: SharedJumps,
+    /// Which sessions reconnect by themselves, and their tries (#24).
+    reconnects: AutoReconnects,
+    /// What the interface shows of it is made with [`Shell::view`].
     workspace: Mutex<Option<Workspace>>,
     /// What the user answered for the next edit ([`comments_let_go`]).
     comments_let_go: Mutex<Option<CommentsLetGo>>,
@@ -518,7 +521,7 @@ impl Shell {
         if let Err(error) = workspace.refresh() {
             eprintln!("cannot reload the workspace: {error}");
         }
-        let mut view = WorkspaceView::from(&*workspace);
+        let mut view = self.view(workspace);
         if let Some(error) = unprepared {
             view.problems.push(Problem {
                 file: WORKSPACE_FILE.into(),
@@ -637,7 +640,7 @@ impl Shell {
             }
         }
         answer_for(app, workspace, &self.places);
-        let view = (workspace.revision() != revision).then(|| WorkspaceView::from(&*workspace));
+        let view = (workspace.revision() != revision).then(|| self.view(workspace));
         let unreachable = matches!(
             workspace.unavailable(),
             Some(Unavailable::Unreachable { .. })
@@ -809,8 +812,6 @@ struct WorkspaceView {
     roles: Vec<Role>,
     /// The role each host that has one shows, by host id.
     host_roles: BTreeMap<HostId, Role>,
-    /// The hosts that reconnect by themselves when a session drops.
-    reconnecting_hosts: BTreeSet<HostId>,
     /// Every host's environment and paste line delay, by host id.
     host_safety: BTreeMap<HostId, PasteSafety>,
     /// The saved filters, in file order.
@@ -854,16 +855,20 @@ struct ListedSavedJob {
     problem: Option<String>,
 }
 
-impl From<&Workspace> for WorkspaceView {
-    fn from(workspace: &Workspace) -> Self {
-        Self {
+impl Shell {
+    /// The open workspace `workspace` as the interface shows it. Every
+    /// command that opens or changes it answers with this, so this is also
+    /// where the sessions learn which hosts reconnect by themselves now
+    /// (#537): the only way to make a view.
+    fn view(&self, workspace: &Workspace) -> WorkspaceView {
+        self.reconnects.follow(workspace);
+        WorkspaceView {
             revision: workspace.revision(),
             root: workspace.root().display().to_string(),
             id: workspace.id().map(str::to_string),
             tree: workspace.tree().clone(),
             roles: workspace.roles().to_vec(),
             host_roles: workspace.host_roles(),
-            reconnecting_hosts: workspace.hosts_reconnecting_by_themselves(),
             host_safety: workspace.host_paste_safety(),
             filters: workspace.filters().to_vec(),
             highlight_rules: workspace.highlight_rules().to_vec(),
@@ -950,6 +955,17 @@ struct RetryMessage {
     of: usize,
 }
 
+impl From<enodix_core::session::Retry> for RetryMessage {
+    fn from(next: enodix_core::session::Retry) -> Self {
+        Self {
+            // Rounded up: what is left of a wait is seldom whole.
+            seconds: next.after.as_secs_f64().ceil() as u64,
+            attempt: next.attempt,
+            of: next.of,
+        }
+    }
+}
+
 /// A failed algorithm negotiation as the interface shows it.
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -1017,23 +1033,16 @@ fn product_name(app: &AppHandle) -> String {
         .unwrap_or_else(|| app.package_info().name.clone())
 }
 
-/// Whether `session`'s host reconnects by itself (its `auto_reconnect`
-/// setting, #24); the interface tells it when the session shows.
-#[tauri::command]
-fn session_auto_reconnect_enable(auto: State<'_, AutoReconnects>, id: u64, enabled: bool) {
-    auto.enable(SessionId(id), enabled);
-}
-
 /// The user pressed a key in a closed session: no more automatic tries.
 #[tauri::command]
-fn session_auto_reconnect_stop(auto: State<'_, AutoReconnects>, id: u64) {
-    auto.stop(SessionId(id));
+fn session_auto_reconnect_stop(shell: State<'_, Shell>, id: u64) {
+    shell.reconnects.stop(SessionId(id));
 }
 
 /// The user reconnects a session by hand: the automatic tries start afresh.
 #[tauri::command]
-fn session_auto_reconnect_restart(auto: State<'_, AutoReconnects>, id: u64) {
-    auto.restart(SessionId(id));
+fn session_auto_reconnect_restart(shell: State<'_, Shell>, id: u64) {
+    shell.reconnects.restart(SessionId(id));
 }
 
 #[tauri::command]
@@ -1254,6 +1263,9 @@ fn relocate<T>(
             records: &records,
         }),
     );
+    // At once: until then a dropped session of a moved host would not be
+    // found among those that reconnect (#537).
+    shell.reconnects.follow(workspace);
     // The Port forwards and Files tabs go on under the new ids too, with
     // what the latter transfer (#126, #453, #463). An id taken over from a
     // host that is gone is closed first, on the runtime: its cancelled
@@ -1268,7 +1280,7 @@ fn relocate<T>(
         .move_hosts(workspace.root(), &moved.hosts);
     let sessions_moved = !carried.sessions.is_empty();
     let relocated = Relocated {
-        workspace: WorkspaceView::from(&*workspace),
+        workspace: shell.view(workspace),
         result: moved.to,
         moved: moved.hosts,
         not_rewritten: moved.not_rewritten,
@@ -1449,7 +1461,7 @@ fn edit<T>(
         change(workspace).map_err(|error| refused(workspace, error))
     })?;
     Ok(Edited {
-        workspace: WorkspaceView::from(&*workspace),
+        workspace: shell.view(workspace),
         result,
     })
 }
@@ -1488,7 +1500,7 @@ fn edit_choosing_profiles<T>(
     })?;
     let Some(chosen) = chosen else {
         return Ok(Edited {
-            workspace: WorkspaceView::from(&*workspace),
+            workspace: shell.view(workspace),
             result,
         });
     };
@@ -1514,7 +1526,7 @@ fn edit_choosing_profiles<T>(
         }
     }
     Ok(Edited {
-        workspace: WorkspaceView::from(&*workspace),
+        workspace: shell.view(workspace),
         result,
     })
 }
@@ -2806,7 +2818,7 @@ fn edit_adding_host(
         eprintln!("cannot keep the new host as seen: {error}");
     }
     Ok(Edited {
-        workspace: WorkspaceView::from(&*workspace),
+        workspace: shell.view(workspace),
         result: id,
     })
 }
@@ -3146,7 +3158,7 @@ fn csv_import_run_now(
         .map_err(|error| error.to_string())?;
     see_imported(&shell, workspace, &report);
     Ok(Edited {
-        workspace: WorkspaceView::from(&*workspace),
+        workspace: shell.view(workspace),
         result: report,
     })
 }
@@ -3264,7 +3276,7 @@ fn ssh_config_import_run_now(
     report.create_profiles(&shell.profiles(workspace));
     see_imported(&shell, workspace, &report);
     Ok(Edited {
-        workspace: WorkspaceView::from(&*workspace),
+        workspace: shell.view(workspace),
         result: report,
     })
 }
@@ -3412,7 +3424,7 @@ fn session_import_run_now(
         .map_err(|error| error.to_string())?;
     see_imported(&shell, workspace, &report);
     Ok(Edited {
-        workspace: WorkspaceView::from(&*workspace),
+        workspace: shell.view(workspace),
         result: report,
     })
 }
@@ -3500,7 +3512,7 @@ fn nornir_import_run(
         .map_err(|error| error.to_string())?;
     see_imported(&shell, workspace, &report);
     Ok(Edited {
-        workspace: WorkspaceView::from(&*workspace),
+        workspace: shell.view(workspace),
         result: report,
     })
 }
@@ -4180,7 +4192,7 @@ fn enrich_apply(
     };
     let report = enrich::apply(workspace, &preview, &replace);
     Ok(Edited {
-        workspace: WorkspaceView::from(&*workspace),
+        workspace: shell.view(workspace),
         result: report,
     })
 }
@@ -5373,7 +5385,7 @@ impl Consumer for Channels {
         let delivered = match event {
             SessionEvent::Output(bytes) => self.output.send(InvokeResponseBody::Raw(bytes)),
             SessionEvent::State(state) => {
-                let auto = self.app.state::<AutoReconnects>();
+                let auto = &self.app.state::<Shell>().reconnects;
                 let mut message = StateMessage::from(state.clone());
                 match (&state, &mut message) {
                     (SessionState::Connected, StateMessage::Connected { agent_forwarded }) => {
@@ -5385,13 +5397,11 @@ impl Consumer for Channels {
                             .unwrap_or(false);
                     }
                     (SessionState::Closed(reason), StateMessage::Closed { retry, gave_up, .. }) => {
+                        let record = self.app.state::<SessionRecords>().get(self.session);
+                        let now = std::time::Instant::now();
                         *retry = auto
-                            .after_close(self.session, reason, std::time::Instant::now())
-                            .map(|next| RetryMessage {
-                                seconds: next.after.as_secs(),
-                                attempt: next.attempt,
-                                of: next.of,
-                            });
+                            .after_close(self.session, record.as_ref(), reason, now)
+                            .map(RetryMessage::from);
                         *gave_up = auto.gave_up(self.session);
                     }
                     _ => {}
@@ -5574,6 +5584,7 @@ async fn session_reconnect(
     // The new connection is not being closed: a stop for the old one,
     // handled after its close, ends here (#353 follow-up).
     stops.done(id);
+    shell.reconnects.trying(session);
     let failed = |error: enodix_core::session::SessionError| error.to_string();
     let automatic = automatic.unwrap_or(false);
     // Read before the login is: a lock meanwhile refuses to keep it (#96).
@@ -6288,7 +6299,7 @@ fn session_discard(
     manager: State<'_, SessionManager>,
     relays: State<'_, SessionRelays>,
     records: State<'_, SessionRecords>,
-    auto: State<'_, AutoReconnects>,
+    shell: State<'_, Shell>,
     stops: State<'_, PasteStops>,
     recordings: State<'_, Recordings>,
     id: u64,
@@ -6297,7 +6308,7 @@ fn session_discard(
     relays.forget(SessionId(id));
     manager.discard(SessionId(id));
     records.forget(SessionId(id));
-    auto.forget(SessionId(id));
+    shell.reconnects.forget(SessionId(id));
     stops.done(id);
 }
 
@@ -7500,7 +7511,10 @@ fn session_close(
 /// window's first look); `None` with none open.
 #[tauri::command]
 fn workspace_current(shell: State<'_, Shell>) -> Option<WorkspaceView> {
-    shell.workspace().as_ref().map(WorkspaceView::from)
+    shell
+        .workspace()
+        .as_ref()
+        .map(|workspace| shell.view(workspace))
 }
 
 /// Shows the run `run` in a window of its own (#77): the existing one if
@@ -8127,7 +8141,6 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(group::GroupWaiting::default());
             app.manage(SessionRelays::new());
             app.manage(SessionRecords::new());
-            app.manage(AutoReconnects::new());
             app.manage(enodix_core::paste::PasteWaits::new());
             app.manage(Recordings::new());
             app.manage(CsvFile(Mutex::new(None)));
@@ -8282,6 +8295,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 credentials,
                 secret_lookups,
                 jumps: shared_jumps,
+                reconnects: AutoReconnects::new(),
                 workspace: Mutex::new(None),
                 comments_let_go: Mutex::new(None),
                 watcher: Mutex::new(None),
@@ -8443,7 +8457,6 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             enrich_apply,
             app_name,
             smoke_run,
-            session_auto_reconnect_enable,
             session_auto_reconnect_stop,
             session_auto_reconnect_restart,
             app_quit,
