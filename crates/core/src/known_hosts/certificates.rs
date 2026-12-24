@@ -68,21 +68,23 @@ impl std::fmt::Display for CertificateFingerprint {
     }
 }
 
-/// Where the trusted certificates are kept.
+/// Where a file of lines beside the known hosts is kept: the trusted
+/// certificates, and the uploads that failed their check
+/// ([`super::failed_uploads`]).
 pub(super) enum Store {
     File { file: PathBuf, lock_wait: Duration },
     Memory(Vec<String>),
 }
 
 impl Store {
-    pub(super) fn in_folder(data_folder: &Path, lock_wait: Duration) -> Self {
+    pub(super) fn in_folder(data_folder: &Path, name: &str, lock_wait: Duration) -> Self {
         Self::File {
-            file: data_folder.join(FILE_NAME),
+            file: data_folder.join(name),
             lock_wait,
         }
     }
 
-    fn lines(&self, reader: Reader) -> Result<Vec<String>, KnownHostsError> {
+    pub(super) fn lines(&self, reader: Reader) -> Result<Vec<String>, KnownHostsError> {
         match self {
             Self::Memory(lines) => Ok(lines.clone()),
             Self::File { file, lock_wait } => {
@@ -97,6 +99,33 @@ impl Store {
                             .collect()
                     })
                     .unwrap_or_default())
+            }
+        }
+    }
+
+    /// Changes the lines as `edit` says and keeps them, under the save lock
+    /// from reading them to putting the new ones in place.
+    pub(super) fn change(
+        &mut self,
+        edit: impl FnOnce(&mut Vec<String>),
+    ) -> Result<(), KnownHostsError> {
+        let _saving = match self {
+            Self::Memory(_) => None,
+            Self::File { file, lock_wait } => Some(
+                SaveLock::take(file, *lock_wait)
+                    .map_err(|error| self.write_error(format!("cannot lock the file: {error}")))?,
+            ),
+        };
+        let mut lines = self.lines(Reader::Saving)?;
+        edit(&mut lines);
+        match self {
+            Self::Memory(stored) => {
+                *stored = lines;
+                Ok(())
+            }
+            Self::File { file, .. } => {
+                let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+                write_atomically(file, &text).map_err(|error| self.write_error(error))
             }
         }
     }
@@ -175,30 +204,13 @@ impl KnownHosts {
         if let Some(reason) = super::not_rememberable(host) {
             return Err(store.write_error(reason));
         }
-        let _saving = match &*store {
-            Store::Memory(_) => None,
-            Store::File { file, lock_wait } => Some(
-                SaveLock::take(file, *lock_wait)
-                    .map_err(|error| store.write_error(format!("cannot lock the file: {error}")))?,
-            ),
-        };
         let wanted = entry_name(host, port);
-        let mut lines = store.lines(Reader::Saving)?;
-        lines.retain(|line| {
-            !entry(line).is_some_and(|(name, _)| name.eq_ignore_ascii_case(&wanted))
-        });
-        lines.push(format!("{wanted} {fingerprint}"));
-        match &mut *store {
-            Store::Memory(stored) => {
-                *stored = lines;
-                Ok(())
-            }
-            Store::File { file, .. } => {
-                let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
-                let file = file.clone();
-                write_atomically(&file, &text).map_err(|error| store.write_error(error))
-            }
-        }
+        store.change(|lines| {
+            lines.retain(|line| {
+                !entry(line).is_some_and(|(name, _)| name.eq_ignore_ascii_case(&wanted))
+            });
+            lines.push(format!("{wanted} {fingerprint}"));
+        })
     }
 
     /// The file the trusted certificates are kept in; `None` for those
