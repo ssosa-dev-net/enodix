@@ -9,7 +9,6 @@
 //! each host that failed and why, and what was done is read back once.
 
 use std::collections::BTreeSet;
-use std::fs;
 
 use serde::{Deserialize, Serialize};
 use serde_norway::Mapping;
@@ -17,9 +16,7 @@ use serde_norway::Mapping;
 use super::import::{overlay, settings_from_text};
 use super::moves::Moved;
 use super::settings::apply_settings;
-use super::{
-    io_error, set_key, write_mapping, EditError, Entry, Folder, HostId, Settings, Workspace,
-};
+use super::{set_key, write_mapping, EditError, Entry, Folder, HostId, Settings, Workspace};
 use crate::import::csv::{path_of, ImportSetting};
 
 /// How many sessions a selection may open without asking first: more than
@@ -372,8 +369,10 @@ impl Workspace {
         }
         let mut deleted = Vec::new();
         let mut failed = Vec::new();
-        for id in hosts {
-            match fs::remove_file(self.root.join(id.as_str())).map_err(io_error(id.as_str())) {
+        let paths: Vec<&str> = hosts.iter().map(HostId::as_str).collect();
+        let answers = self.discard(&paths);
+        for (id, answer) in hosts.into_iter().zip(answers) {
+            match answer {
                 Ok(()) => deleted.push(id),
                 Err(error) => failed.push(HostFailure {
                     host: id,

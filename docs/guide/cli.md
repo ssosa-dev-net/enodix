@@ -213,6 +213,14 @@ so two NetBox (or Nautobot) instances synced into one folder still share one
 id namespace for them: give each its own `--folder`. `--status` takes what the system's API takes: the name for
 Nautobot (`Active`), the lowercase value for NetBox (`active`).
 
+A host file copied by hand keeps the `netbox_id` of the original. While two
+or more hosts carry the id of one device, the sync cannot tell which is the
+device's, so it updates none of them: the device is a `fail` that names the
+files, in the preview and in the report of `apply`, with or without
+`--update`. Remove `netbox_id` (and the `netbox_sync` record) from the copy.
+The **Hosts** view lists such files as a [problem](inventory.md#problems-in-files)
+as soon as the workspace is opened, when their records name the same system.
+
 The filters `--site`, `--role`, `--tag` and `--status` (each can be repeated:
 any of them matches) narrow the devices, with the slugs NetBox shows; for
 Nautobot `--site` is its location. `--folder <path>` is the workspace folder
@@ -229,7 +237,9 @@ in all is an error: narrow it with a filter.
 
 **Known limits.** Both sides follow the documented APIs (Nautobot 2.x:
 `location`, `role`, `tags`, nested objects) and were tested with made-up
-answers, not a real NetBox or Nautobot. A device that is not in the result of
+answers, not a real NetBox or Nautobot. A copied host file is only noticed
+while the original can be read and is among the hosts the sync looks at: if
+the original's YAML is broken, the copy is taken for the device's host. A device that is not in the result of
 one run is never told apart from one that was deleted.
 
 ## Run saved jobs and config backups without the window
@@ -291,17 +301,22 @@ decided up front:
 ### Look first: `--plan` and `--expect-digest`
 
 `--plan` is a dry run: it prints each host that would run with every line
-it would be sent (guarded ones marked), the hosts left out and why, and the
-plan's **digest**, and connects to nothing (it reads the logins, to know who
-can run). The digest names exactly what would be done: the step, the hosts
-with their addresses, and how each is reached and logged in to (SSH,
-telnet or serial; the port; telnet over TLS or in the clear and the
-certificate authorities it trusts; the serial line's speed, bits, parity
-and flow control; every jump host with its address, port, login name and
-kind of login; the proxy or proxy command; the credential profile and
-login name; legacy algorithms and agent forwarding; the connect,
-keepalive, quiet and longest-command times), and every line. It is the
-same from one run to the next until something changes.
+it would be sent (guarded ones marked), the hosts left out and why, and
+the plan's **digest**, and connects to nothing (it reads the logins, to
+know who can run). The digest names exactly what would be done: the step,
+how many hosts run at once (a saved job's `parallel`), the hosts with
+their addresses, and how each is reached and logged in to (SSH, telnet or
+serial; the port; telnet over TLS or in the clear and the certificate
+authorities it trusts; the serial line's speed, bits, parity and flow
+control; every jump host with its address, port, login name and kind of
+login; the proxy or proxy command; the credential profile and login name;
+legacy algorithms and agent forwarding; the connect, keepalive, quiet and
+longest-command times; the terminal type), what the run waits for (the
+platform's prompt, privilege question, error and pager patterns, the pause
+between a snippet's steps), the secret patterns (for a backup) and guarded
+commands (for a snippet with steps) the workspace adds to the platform,
+and every line. It is the same from one run to the next until something
+changes.
 
 ```powershell
 enodix-cli run C:\Work\inventory "Reset BGP" --plan --confirm-guarded
@@ -311,18 +326,20 @@ enodix-cli run C:\Work\inventory "Reset BGP" --confirm-guarded --expect-digest 3
 With `--expect-digest <digest>` the run is refused (exit 1, nothing sent,
 both digests printed) when its plan has another digest: a teammate changed
 the snippet or the saved job in the shared workspace, a host was added to
-the folder, a host's platform changed, a host's port, TLS, jump host or
-proxy changed. Look at it again with `--plan` and
-take the new digest if it is what you want. Give `--expect-digest` to every
-scheduled run, so that a change made in the workspace is never sent unseen
-at night; the price is that a host added to a backed-up folder stops the
-backup until you take the new digest.
+the folder, the number of hosts at once changed, a host's platform
+changed, a host's port, TLS, jump host or proxy changed. Look at it again
+with `--plan` and take the new digest if it is what you want. Give
+`--expect-digest` to every scheduled run, so that a change made in the
+workspace is never sent unseen at night; the price is that a host added to
+a backed-up folder stops the backup until you take the new digest.
 
 A new version can change what the digest covers: then every digest taken
 before no longer matches, and each scheduled run is refused (exit 1, both
 digests printed) until you run `--plan` again and give the scheduler the
-new digest. Version 0.9.0 does so: its digest also covers how
-each host is reached.
+new digest. Version 0.9.0 did so: its digest also covers how each host is
+reached. The version after it does so again, for the number of hosts at
+once, what the run waits for, what a backup masks and what the workspace
+guards.
 
 ### What it prints
 

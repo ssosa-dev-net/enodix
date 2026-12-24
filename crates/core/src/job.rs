@@ -900,8 +900,29 @@ impl JobPlan {
             hash.update(&(text.len() as u64).to_le_bytes());
             hash.update(text.as_bytes());
         };
-        let missing = !self.missing_variables.is_empty();
-        for host in &self.hosts {
+        // Every field of the plan by name, without `..`: one added later
+        // does not compile until somebody decided whether it goes in (#504).
+        // What a host is sent is [`PlannedHost::sent`]'s to say. This
+        // digest is of what is sent; what is only shown, or decides who runs
+        // and how, stays out.
+        let Self {
+            hosts,
+            missing_variables,
+            step: _,
+            skipped: _,
+            production: _,
+            workspace: _,
+            script: _,
+            file: _,
+            unapproved_platforms: _,
+            default_parallel: _,
+            settings: _,
+            routes: _,
+            folder_problems: _,
+            jumps: _,
+        } = self;
+        let missing = !missing_variables.is_empty();
+        for host in hosts {
             field("\0host");
             field(&host.id.to_string());
             for (kind, _, text) in host.sent(missing) {

@@ -448,7 +448,7 @@ The same menu acts on the hosts themselves:
 - **Connect** opens each selected host in a tab of its own, as clicking **Connect** on each would. On a folder, **Connect to all hosts** does the same for every host in it and below it. More than 5 sessions ask first; production hosts among them ask once more, naming them. Nothing joins multi-send by itself.
 - **Edit setting…** writes one setting (protocol, port, credential profile, jump host, environment, legacy crypto, terminal type, logging or a serial line setting) to every selected host. A second window lists the files that will change before anything is written; hosts that already have the value are left alone. A blank value removes the setting from each host, which then inherits it again. A value no host file could hold, or a file changed outside the app since it was loaded, stops the whole edit with nothing written.
 - **Move to…** moves the hosts into a folder; the references to them (jump hosts, saved jobs) follow, as with one host. If a name is taken in that folder, nothing is moved.
-- **Delete…** asks, naming the number of hosts and listing their files, then deletes them. Deleting cannot be undone.
+- **Delete…** asks, naming the number of hosts and listing their files, then deletes them (see [Deleting](#deleting)).
 
 If the file system refuses one host after the checks, the others are still done and the Hosts view names the host and the reason.
 
@@ -459,6 +459,17 @@ Everything in a host file can be changed in the app, and the app writes the YAML
 - **New host…** and **New folder…** are in the **+** menu at the top of the view and in the tree's context menu. They create in the selected folder.
 - Select a host to see its details sheet; **Edit host** (**Ctrl+Shift+E**) opens an editor in a tab with room for every field: Device, Location, Connection, Tags, Custom fields and Description.
 - Right-click a host or folder for **Rename…**, **Move to…** and **Delete…**, or drag it onto another folder. Names cannot start with `.` or `_`, contain characters that file names cannot hold, or be longer than 245 bytes (245 plain letters, fewer with accents or in other scripts); every import checks its host and folder names the same way.
+
+### Deleting
+
+A host always asks before it is deleted. A folder asks when there is any file in it or below it, and says what it holds: "12 files, 8 of them hosts that could not be read". The tree does not show every file: a host file with a merge conflict in it, or a script, only shows up in that count. A folder that holds nothing but folders, their `_folder.yaml` files and empty `.gitkeep` files goes at once.
+
+What you delete goes to the system's recycle bin (the trash on Linux), and you can restore it from there. Where that is not possible it is deleted for good:
+
+- On Windows: on a network share or a memory stick, for a path of 260 characters or more (inside the folder too), for what is too large for the recycle bin, and when you turned the recycle bin off.
+- On Linux: on another drive than your home folder's, when you may not create files at the top of that drive.
+
+If the recycle bin is there but does not take a file, for example because another program has it open or the disk is full, nothing is deleted for good instead: the file stays and the app says why.
 
 ## Edit files by hand, and keep them in git
 
@@ -481,6 +492,8 @@ A file enodix cannot use (invalid YAML, a missing `address`, a bad `port`) never
 - **An `environment` that cannot be read** in a `_folder.yaml` (`environment: Production`, with a capital), or a `_folder.yaml` that cannot be read at all (invalid YAML, the marks a git merge leaves behind), makes the hosts below count as **production** until it is put right: jobs, pastes and the [command guard](sessions.md#commands-that-take-a-device-down) ask as they do for production. A host or a nearer folder that sets its own `environment` keeps it. When the whole file cannot be read, its jump host, credential profile and other settings do not apply either.
 - **A `telnet_tls` that cannot be read** in a `_folder.yaml` (`telnet_tls: yes`) counts as `true`, so that a slip in this key never sends a login in clear.
 - **A folder's settings under another name**, such as `_folder.yml`, are not read, and the file is listed as a problem. The name must be `_folder.yaml`.
+
+One problem is about files that load whole: **two hosts with the `netbox_id` (or `nautobot_id`) of one device**, usually because a host file was copied by hand. They are listed when the sync's record in both files (`netbox_sync`) names the same system. Both hosts are in the tree and work, but the [NetBox sync](cli.md#keep-the-inventory-in-step-with-netbox-or-nautobot) updates neither until you remove the id from one of them.
 
 The [pre-flight list](jobs.md#the-pre-flight-list) of a job names each folder file with a problem and the job's hosts below it.
 

@@ -388,6 +388,26 @@ fn the_review_digest_names_what_would_be_sent() {
     assert_eq!(digest(&lab.workspace, &hello), first);
     assert_ne!(digest(&lab.workspace, &JobStep::ConfigBackup), first);
 
+    // How many hosts run at once, as the saved job sets it (#504): one at a
+    // time may be what keeps the site up.
+    let saved = |parallel: &str| {
+        let jobs = format!("Greet:\n  snippet: Hello\n  folder: Site\n{parallel}");
+        fs::write(lab.workspace.root().join("_jobs.yaml"), jobs).unwrap();
+        let workspace = Workspace::open(lab.workspace.root()).unwrap();
+        let profiles = Profiles::new(&lab.store, &workspace);
+        let (_, plan) =
+            job::plan_saved_within(&workspace, &profiles, "Greet", &Limit::All, &all).unwrap();
+        (plan.default_parallel, plan.review_digest())
+    };
+    let one = saved("  parallel: 1\n");
+    let many = saved("  parallel: 50\n");
+    assert_eq!((one.0, many.0), (1, 50));
+    assert_ne!(one.1, many.1);
+    // Not set, the run uses the app's number: the same as that number set.
+    let unset = saved("");
+    assert_eq!(unset.1, first);
+    assert_eq!(saved(&format!("  parallel: {}\n", unset.0)).1, first);
+
     // A teammate changes the snippet.
     fs::write(
         lab.workspace.root().join("_snippets.yaml"),
@@ -478,6 +498,109 @@ fn a_host_variable_that_moves_a_file_changes_the_digest() {
     fs::write(&r1, format!("{HOST}site: bilbao\n")).unwrap();
     assert_ne!(digest(&send), sent);
     assert_ne!(digest(&fetch), fetched);
+}
+
+/// What a run waits for before it sends the next line is in the review
+/// digest (#504): the platform's prompt, the question it answers with the
+/// enable secret, and the pause between a snippet's steps.
+#[test]
+fn what_a_run_waits_for_changes_the_digest() {
+    let lab = Lab::new();
+    let root = lab.workspace.root();
+    fs::write(
+        root.join("_snippets.yaml"),
+        "Hello: echo hello\nSteps:\n  steps:\n    - send: echo one\n      wait: none\n    - send: echo two\n",
+    )
+    .unwrap();
+    let digest = |platform: &str, host: &str, name: &str| {
+        fs::write(root.join("_platforms.yaml"), format!("mine:\n{platform}")).unwrap();
+        let host = format!("{}{host}", HOST.replace("frr", "mine"));
+        fs::write(root.join("Site/r1.yaml"), host).unwrap();
+        let workspace = Workspace::open(root).unwrap();
+        assert!(
+            workspace.problems().is_empty(),
+            "{:?}",
+            workspace.problems()
+        );
+        let plan = job::plan_unattended(
+            &workspace,
+            &Profiles::new(&lab.store, &workspace),
+            &JobTarget::Hosts {
+                ids: vec![HostId::new("Site/r1.yaml")],
+            },
+            &JobStep::Snippet {
+                name: name.into(),
+                answers: Default::default(),
+                carry_on: false,
+            },
+            None,
+            &Unattended::default(),
+        )
+        .unwrap();
+        assert_eq!(ids(&plan), ["Site/r1.yaml"], "{:?}", plan.skipped);
+        plan.review_digest()
+    };
+    let mine = "  prompt: '[>#]'\n  privilege_command: enable\n  privilege_prompt: 'word:'\n";
+    let first = digest(mine, "", "Hello");
+    assert_eq!(digest(mine, "", "Hello"), first);
+    assert_ne!(digest(&mine.replace("[>#]", "[>#$]"), "", "Hello"), first);
+    assert_ne!(digest(&mine.replace("word:", "code:"), "", "Hello"), first);
+    assert_ne!(digest(mine, "terminal_type: vt100\n", "Hello"), first);
+    let telnet = "protocol: telnet\nanswer_login: true\n";
+    assert_ne!(
+        digest(mine, &format!("{telnet}terminal_type: vt100\n"), "Hello"),
+        digest(mine, telnet, "Hello")
+    );
+    let steps = digest(mine, "", "Steps");
+    assert_ne!(digest(mine, "paste_line_delay: 500\n", "Steps"), steps);
+}
+
+/// A workspace that takes back what it added to a built-in platform leaves
+/// one that needs no approval, so the review digest must tell (#504): the
+/// secrets a backup masks, and the commands guarded as steps run.
+#[test]
+fn an_addition_to_a_built_in_platform_taken_back_changes_the_digest() {
+    let lab = Lab::new();
+    let root = lab.workspace.root();
+    fs::write(
+        root.join("_snippets.yaml"),
+        "Steps:\n  steps:\n    - send: echo one\n    - send: echo two\n",
+    )
+    .unwrap();
+    let digest = |platforms: &str, step: &JobStep| {
+        fs::write(root.join("_platforms.yaml"), platforms).unwrap();
+        let workspace = Workspace::open(root).unwrap();
+        assert!(
+            workspace.problems().is_empty(),
+            "{:?}",
+            workspace.problems()
+        );
+        let plan = job::plan_unattended(
+            &workspace,
+            &Profiles::new(&lab.store, &workspace),
+            &JobTarget::Hosts {
+                ids: vec![HostId::new("Site/r1.yaml")],
+            },
+            step,
+            None,
+            &Unattended::default(),
+        )
+        .unwrap();
+        assert_eq!(ids(&plan), ["Site/r1.yaml"], "{:?}", plan.skipped);
+        plan.review_digest()
+    };
+    let steps = JobStep::Snippet {
+        name: "Steps".into(),
+        answers: Default::default(),
+        carry_on: false,
+    };
+    let masks = "frr:\n  secret_patterns: 'site-key (\\S+)'\n";
+    let guards = "frr:\n  guarded_commands: site-wipe\n";
+    assert_ne!(
+        digest(masks, &JobStep::ConfigBackup),
+        digest("", &JobStep::ConfigBackup)
+    );
+    assert_ne!(digest(guards, &steps), digest("", &steps));
 }
 
 /// The review digest covers everything that decides where and how a host

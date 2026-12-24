@@ -23,6 +23,11 @@
 //! The id is looked for in the whole workspace, so a synced host moved out
 //! of the target folder is still found (and written where it is).
 //!
+//! When several hosts carry one id (a host file copied by hand keeps it),
+//! which one is the device's cannot be known: the device fails, naming them,
+//! and none is written (#534). Opening the workspace lists them too
+//! ([`shared_ids`]).
+//!
 //! Each host the sync writes also records what it wrote (`netbox_sync`,
 //! `nautobot_sync`: the text fields, tags and custom fields, by name). An
 //! update clears what the last sync wrote and the system no longer gives
@@ -55,7 +60,7 @@ use serde_json::Value;
 use thiserror::Error;
 use url::Url;
 
-use super::sessions::{Session, SessionImport, SessionImportError, SessionPreviewHost};
+use super::sessions::{Ambiguous, Session, SessionImport, SessionImportError, SessionPreviewHost};
 use super::{
     cap_reason, is_secret_name, FieldValue, ImportReport, PreviewOutcome, ReportEntry, SyncClears,
     SyncMark,
@@ -63,7 +68,7 @@ use super::{
 use crate::credentials::SecretValue;
 use crate::names;
 use crate::platform::PlatformSource;
-use crate::workspace::{CustomField, Folder, HostId, Workspace};
+use crate::workspace::{CustomField, Folder, Host, HostId, Problem, Workspace};
 
 use super::csv::HostField;
 
@@ -89,6 +94,8 @@ pub enum Flavor {
 }
 
 impl Flavor {
+    const ALL: [Self; 2] = [Self::NetBox, Self::Nautobot];
+
     /// The custom field holding the device's id.
     pub fn marker(self) -> &'static str {
         match self {
@@ -804,6 +811,84 @@ fn session_of(flavor: Flavor, device: &Value, index: usize) -> Session {
     session
 }
 
+// --- One id in several hosts --------------------------------------------------
+
+/// The most hosts [`shared_id`] names: a site copied over and over must not
+/// make a reason of any length.
+const SHARED_NAMED: usize = 5;
+
+/// The device id a host carries, if any.
+fn marker_of<'a>(host: &'a Host, marker: &str) -> Option<&'a str> {
+    host.custom
+        .iter()
+        .find(|field| field.key == marker)
+        .map(|field| field.value.as_str())
+}
+
+/// Says that `hosts` (two or more, in the order to name them) carry the id
+/// `device`, and what to do.
+fn shared_id(flavor: Flavor, device: &str, hosts: &[HostId]) -> String {
+    let mut named: Vec<String> = hosts
+        .iter()
+        .take(SHARED_NAMED)
+        .map(|id| format!("`{id}`"))
+        .collect();
+    if hosts.len() > SHARED_NAMED {
+        named.push(format!("{} more", hosts.len() - SHARED_NAMED));
+    }
+    let last = named.pop().unwrap_or_default();
+    format!(
+        "`{}` {device} is in {} and {last}: remove it from {}",
+        flavor.marker(),
+        named.join(", "),
+        if hosts.len() == 2 {
+            "one of them"
+        } else {
+            "all but one of them"
+        }
+    )
+}
+
+/// The hosts below `tree` that carry the id of one device of one system, a
+/// problem for each such device: a sync writes none of them. Only hosts
+/// whose record names the same system count: without one, equal ids can be
+/// two systems' synced into two folders.
+pub(crate) fn shared_ids(tree: &Folder) -> Vec<Problem> {
+    fn walk<'a>(folder: &'a Folder, marker: &str, found: &mut HashMap<&'a str, Vec<&'a Host>>) {
+        for host in &folder.hosts {
+            if let Some(device) = marker_of(host, marker) {
+                found.entry(device).or_default().push(host);
+            }
+        }
+        for child in &folder.folders {
+            walk(child, marker, found);
+        }
+    }
+    let mut problems = Vec::new();
+    for flavor in Flavor::ALL {
+        let mut found = HashMap::new();
+        walk(tree, flavor.marker(), &mut found);
+        for (device, hosts) in found.into_iter().filter(|(_, hosts)| hosts.len() > 1) {
+            let mut by_source: HashMap<String, Vec<HostId>> = HashMap::new();
+            for host in hosts {
+                if let Some(source) = host.synced_from(flavor.record()) {
+                    by_source.entry(source).or_default().push(host.id.clone());
+                }
+            }
+            for mut ids in by_source.into_values().filter(|ids| ids.len() > 1) {
+                ids.sort();
+                problems.push(Problem {
+                    file: ids[0].to_string(),
+                    message: shared_id(flavor, device, &ids),
+                });
+            }
+        }
+    }
+    // The maps have no order, and a refresh compares the problems.
+    problems.sort_by(|a, b| (&a.file, &a.message).cmp(&(&b.file, &b.message)));
+    problems
+}
+
 // --- The sync ---------------------------------------------------------------
 
 /// A host of the workspace that carries the id of a device the system no
@@ -980,7 +1065,7 @@ impl NetBoxSync {
             let source = self.source.as_deref();
             // In the target, a host of another system (by its record) is
             // not this one's; elsewhere, only this system's hosts are.
-            let ours = |host: &crate::workspace::Host| match (source, host.synced_from(record)) {
+            let ours = |host: &Host| match (source, host.synced_from(record)) {
                 (Some(source), Some(recorded)) => recorded == source,
                 (None, _) | (_, None) => in_target,
             };
@@ -990,7 +1075,7 @@ impl NetBoxSync {
             folder: &Folder,
             marker: &str,
             in_target: bool,
-            ours: &dyn Fn(&crate::workspace::Host) -> bool,
+            ours: &dyn Fn(&Host) -> bool,
             seen: &mut HashSet<HostId>,
             found: &mut Vec<Marked>,
         ) {
@@ -998,10 +1083,10 @@ impl NetBoxSync {
                 if !ours(host) || seen.contains(&host.id) {
                     continue;
                 }
-                if let Some(field) = host.custom.iter().find(|field| field.key == marker) {
+                if let Some(device) = marker_of(host, marker) {
                     seen.insert(host.id.clone());
                     found.push(Marked {
-                        device: field.value.clone(),
+                        device: device.to_string(),
                         id: host.id.clone(),
                         name: host.name.clone(),
                         in_target,
@@ -1023,11 +1108,15 @@ impl NetBoxSync {
 
     fn import(&self, workspace: &Workspace, rename: bool) -> (SessionImport, Vec<MissingHost>) {
         let marked = self.marked(workspace);
-        let mut by_device: HashMap<&str, &HostId> = HashMap::new();
+        let mut by_device: HashMap<&str, Vec<HostId>> = HashMap::new();
         for marked in &marked {
             by_device
                 .entry(marked.device.as_str())
-                .or_insert(&marked.id);
+                .or_default()
+                .push(marked.id.clone());
+        }
+        for hosts in by_device.values_mut() {
+            hosts.sort();
         }
         let marker = self.flavor.marker();
         let device_of = |session: &Session| {
@@ -1052,7 +1141,16 @@ impl NetBoxSync {
                     }
                 }
                 if let Some(device) = device_of(&session) {
-                    session.existing = by_device.get(device.as_str()).map(|id| (*id).clone());
+                    match by_device.get(device.as_str()).map(Vec::as_slice) {
+                        None | Some([]) => {}
+                        Some([id]) => session.existing = Some(id.clone()),
+                        Some(hosts) => {
+                            session.ambiguous = Some(Ambiguous {
+                                hosts: hosts.to_vec(),
+                                reason: shared_id(self.flavor, &device, hosts),
+                            });
+                        }
+                    }
                     present.insert(device);
                 }
                 session.rename = rename
@@ -1298,7 +1396,7 @@ fn digest_of(
             clears_on_update: host.clears_on_update.as_ref(),
             content: match &host.outcome {
                 PreviewOutcome::Exists { id } if host.synced => {
-                    workspace.host(id).map(crate::workspace::Host::content_hash)
+                    workspace.host(id).map(Host::content_hash)
                 }
                 _ => None,
             },

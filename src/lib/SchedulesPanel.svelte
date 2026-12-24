@@ -450,8 +450,8 @@
             <div class="plan" data-schedule-plan={plan.plan.hosts.length}>
               <p>
                 Runs on {plan.plan.hosts.length}
-                {plan.plan.hosts.length === 1 ? "host" : "hosts"}
-                ({lines}
+                {plan.plan.hosts.length === 1 ? "host" : "hosts"},
+                {plan.plan.defaultParallel} at a time ({lines}
                 {lines === 1 ? "line" : "lines"} in all). Each run checks that the
                 plan is still this one; once the job or its hosts change, it runs
                 nothing until you review it again.
