@@ -49,6 +49,7 @@ pub(crate) use tls::system_client_config as system_tls_config;
 mod tcp;
 mod telnet;
 mod tls;
+mod unread;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -158,7 +159,7 @@ pub(crate) use shared_jumps::{
 };
 pub use shared_jumps::{
     HopOwner, JumpSharing, JumpUse, SharedJump, SharedJumpUse, SharedJumps, SharedJumpsInUse,
-    UnreadLimits, DEFAULT_JUMP_GRACE_MINUTES, LONGEST_JUMP_LOGIN, MAX_JUMP_GRACE_MINUTES,
+    DEFAULT_JUMP_GRACE_MINUTES, LONGEST_JUMP_LOGIN, MAX_JUMP_GRACE_MINUTES,
 };
 pub(crate) use ssh::JumpConnections;
 pub use system_ssh::{
@@ -170,6 +171,8 @@ pub use system_ssh::{
     PRIVATE_FOLDER_PREFIX, QUERY_LIMIT, SCANNED_FILE, SYSTEM_SSH_PROGRAM, SYSTEM_SSH_WARNING,
     TYPED_WHILE_ASKING, WAITING_FOR_CLIENT,
 };
+pub(crate) use unread::Unread;
+pub use unread::UnreadLimits;
 
 /// Identifies one session within its [`SessionManager`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

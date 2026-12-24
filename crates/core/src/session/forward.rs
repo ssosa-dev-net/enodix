@@ -31,6 +31,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Serialize;
@@ -40,7 +41,8 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::ssh::DeviceConnection;
-use crate::tunnel::{pump, DEFAULT_BUFFER_LIMIT};
+use super::unread::{Unread, UnreadLimits};
+use crate::tunnel::pump;
 
 /// A port forward, as a host's settings define it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -397,6 +399,9 @@ pub(super) struct Forwards {
     /// each forward is reported as it opens (a tab follows them, #126),
     /// not all of them once the last one has.
     counting: bool,
+    /// What waits unread over all the connections its forwards carry
+    /// ([`UnreadLimits::total`]).
+    unread: Arc<AtomicUsize>,
 }
 
 /// What starting a connection's forwards needs besides the connection.
@@ -445,10 +450,20 @@ struct Requested {
 }
 
 /// The most connections one remote forward carries at once (#349): each is
-/// a task, a socket to its service and up to [`DEFAULT_BUFFER_LIMIT`] of
-/// the device's bytes, and the device decides how many it opens. Further
+/// a task, a socket to its service and the device's bytes that wait for it
+/// ([`remote_unread`]), and the device decides how many it opens. Further
 /// channels are refused until one ends.
 pub const REMOTE_CONNECTIONS_MAX: usize = 16;
+
+/// How much of a remote forward's connection may wait unread: less than of
+/// the others before one that is not read ends, as the device decides how
+/// many there are and what they carry.
+fn remote_unread() -> UnreadLimits {
+    UnreadLimits {
+        limit: 8 * 1024 * 1024,
+        ..UnreadLimits::default()
+    }
+}
 
 /// A `forwarded-tcpip` channel the device opened, not yet answered.
 pub(super) struct Forwarded {
@@ -463,6 +478,7 @@ impl Forwards {
         Self {
             inner: Mutex::default(),
             counting: true,
+            unread: Arc::default(),
         }
     }
 
@@ -584,6 +600,7 @@ impl Forwards {
                         forward.clone(),
                         device,
                         Arc::downgrade(self),
+                        self.unread.clone(),
                         self.counting,
                     ));
                     (state, self.counting.then_some(0), Some(task))
@@ -677,6 +694,7 @@ impl Forwards {
             target,
             device.timeout(),
             Arc::downgrade(self),
+            self.unread.clone(),
         ));
         Ok((state, task))
     }
@@ -883,6 +901,7 @@ async fn serve(
     forward: PortForward,
     device: DeviceConnection,
     forwards: std::sync::Weak<Forwards>,
+    unread: Arc<AtomicUsize>,
     counting: bool,
 ) {
     let forward = Arc::new(forward);
@@ -897,8 +916,9 @@ async fn serve(
                     let forward = forward.clone();
                     let device = device.clone();
                     let forwards = forwards.clone();
+                    let unread = Unread::new(UnreadLimits::default(), unread.clone());
                     carried.spawn(async move {
-                        if let Err(reason) = carry(socket, from, &forward, &device).await {
+                        if let Err(reason) = carry(socket, from, &forward, &device, unread).await {
                             if let Some(forwards) = forwards.upgrade() {
                                 forwards.failed(&forward.name, reason);
                             }
@@ -938,6 +958,7 @@ async fn carry(
     from: SocketAddr,
     forward: &PortForward,
     device: &DeviceConnection,
+    unread: Unread,
 ) -> Result<(), String> {
     let channel = match &forward.kind {
         ForwardKind::Local { host, port } => device
@@ -980,7 +1001,7 @@ async fn carry(
             }
         }
     };
-    pump(socket, channel, DEFAULT_BUFFER_LIMIT).await
+    pump(socket, channel, unread).await
 }
 
 /// Carries the connections a remote forward's device takes, each to
@@ -992,6 +1013,7 @@ async fn serve_remote(
     target: Vec<SocketAddr>,
     timeout: std::time::Duration,
     forwards: std::sync::Weak<Forwards>,
+    unread: Arc<AtomicUsize>,
 ) {
     let mut carried = JoinSet::new();
     let mut count = CountDue::default();
@@ -1001,9 +1023,10 @@ async fn serve_remote(
                 // Its place goes with the connection, freed when it ends.
                 let Some((forwarded, place)) = next else { return };
                 let (name, target, forwards) = (name.clone(), target.clone(), forwards.clone());
+                let unread = Unread::new(remote_unread(), unread.clone());
                 carried.spawn(async move {
                     let _place = place;
-                    if let Err(reason) = carry_back(forwarded, &target, timeout).await {
+                    if let Err(reason) = carry_back(forwarded, &target, timeout, unread).await {
                         if let Some(forwards) = forwards.upgrade() {
                             forwards.failed(&name, reason);
                         }
@@ -1056,6 +1079,7 @@ async fn carry_back(
     forwarded: Forwarded,
     target: &[SocketAddr],
     timeout: std::time::Duration,
+    unread: Unread,
 ) -> Result<(), String> {
     let Forwarded { channel, reply } = forwarded;
     let failed = |reason: String| {
@@ -1080,7 +1104,7 @@ async fn carry_back(
         }
     };
     reply.accept().await;
-    pump(socket, channel, DEFAULT_BUFFER_LIMIT).await
+    pump(socket, channel, unread).await
 }
 
 /// The words for a connection to this computer's side that failed.

@@ -6,7 +6,7 @@
 //! channel's queue of messages is full. On a connection of the session's own
 //! that is what slows a device down; on a shared one, a tab whose output
 //! waits would stop every other tab. So a [`HopStream`] takes what arrives at
-//! once, into a queue of its own that is counted ([`UnreadLimits`]).
+//! once, into a queue of its own that is counted ([`super::UnreadLimits`]).
 //!
 //! It also closes its channel when it is dropped, or the jump host would keep
 //! the connection to the device (its vty line) for as long as others use the
@@ -15,17 +15,18 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use russh::client::Msg;
 use russh::{Channel, ChannelMsg};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::shared_jumps::{Lease, UnreadLimits};
+use super::shared_jumps::Lease;
+use super::unread::Unread;
 
 /// How long the last of what was written to a device has to go out once
 /// its owner is done with the connection.
@@ -54,57 +55,15 @@ pub(super) async fn open(
     answered.await.unwrap_or(Err(russh::Error::Disconnect))
 }
 
-/// What waits to be read, shared by the stream and the task that fills it.
-struct Unread {
-    bytes: AtomicUsize,
-    /// Over all connections of the pool.
-    total: Arc<AtomicUsize>,
-    limits: UnreadLimits,
-    /// When something was last read.
-    read_at: Mutex<Instant>,
-    /// Set once it was too much: the connection is over.
-    too_much: AtomicBool,
-}
-
-impl Unread {
-    fn add(&self, bytes: usize) {
-        self.bytes.fetch_add(bytes, Ordering::SeqCst);
-        self.total.fetch_add(bytes, Ordering::SeqCst);
-    }
-
-    fn take(&self, bytes: usize) {
-        self.bytes.fetch_sub(bytes, Ordering::SeqCst);
-        self.total.fetch_sub(bytes, Ordering::SeqCst);
-        *self.read_at.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
-    }
-
-    /// Slowly read is not unread: only what nobody reads ends at the first
-    /// limit.
-    fn is_too_much(&self) -> bool {
-        let waiting = self.bytes.load(Ordering::SeqCst);
-        if waiting <= self.limits.limit {
-            return false;
-        }
-        let read_at = *self.read_at.lock().unwrap_or_else(PoisonError::into_inner);
-        waiting > self.limits.most
-            || self.total.load(Ordering::SeqCst) > self.limits.total
-            || read_at.elapsed() >= self.limits.stalled
-    }
-}
-
-impl Drop for Unread {
-    fn drop(&mut self) {
-        self.total
-            .fetch_sub(*self.bytes.get_mut(), Ordering::SeqCst);
-    }
-}
-
 /// The bytes of a channel of a shared connection (see the module).
 pub(super) struct HopStream {
     queued: mpsc::UnboundedReceiver<bytes::Bytes>,
     /// What was taken from the queue and not read yet.
     current: bytes::Bytes,
+    /// What waits to be read, shared with the task that fills the queue.
     unread: Arc<Unread>,
+    /// Set once it was too much: the connection is over.
+    ended_unread: Arc<AtomicBool>,
     writer: Pin<Box<dyn AsyncWrite + Send + Sync>>,
     /// Dropped with the stream: the task closes the channel.
     _open: oneshot::Sender<()>,
@@ -136,19 +95,15 @@ impl HopStream {
         too_much: watch::Sender<bool>,
     ) -> (Self, HopCut) {
         let (limits, total) = lease.unread();
-        let unread = Arc::new(Unread {
-            bytes: AtomicUsize::new(0),
-            total,
-            limits,
-            read_at: Mutex::new(Instant::now()),
-            too_much: AtomicBool::new(false),
-        });
+        let unread = Arc::new(Unread::new(limits, total));
+        let ended_unread = Arc::new(AtomicBool::new(false));
         let (mut incoming, outgoing) = channel.split();
         let writer = Box::pin(outgoing.make_writer());
         let (open, mut dropped) = oneshot::channel::<()>();
         let (cut, mut cut_off) = oneshot::channel::<()>();
         let (queue, queued) = mpsc::unbounded_channel();
         let counted = unread.clone();
+        let ended = ended_unread.clone();
         let cut = HopCut {
             _cut: cut,
             too_much: too_much.subscribe(),
@@ -162,7 +117,7 @@ impl HopStream {
                             let Some(to) = &queue else { continue };
                             counted.add(data.len());
                             if counted.is_too_much() {
-                                counted.too_much.store(true, Ordering::SeqCst);
+                                ended.store(true, Ordering::SeqCst);
                                 too_much.send_replace(true);
                                 return;
                             }
@@ -205,6 +160,7 @@ impl HopStream {
             queued,
             current: bytes::Bytes::new(),
             unread,
+            ended_unread,
             writer,
             _open: open,
             _cut: None,
@@ -234,7 +190,7 @@ impl AsyncRead for HopStream {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         while this.current.is_empty() {
-            if this.unread.too_much.load(Ordering::SeqCst) {
+            if this.ended_unread.load(Ordering::SeqCst) {
                 return Poll::Ready(Err(io::Error::other("its output was not read in time")));
             }
             match this.queued.poll_recv(cx) {

@@ -22,7 +22,7 @@ Each release has these files:
 | `enodix_<version>_aarch64.AppImage`   | The AppImage for ARM64.                                                     |
 | `SHA256SUMS.txt`                      | The SHA-256 checksum of every file, to check a download.                    |
 | `latest.json`, `*.sig`                | Used by the app's update check; you do not need them.                       |
-| `enodix_<version>_sbom-*.cdx.json`    | The bills of materials: every component a build is made of (below).         |
+| `enodix_<version>_sbom-*.cdx.json`    | The bills of materials: the Rust and npm components of a build (below).     |
 
 On Linux, see [enodix on Linux](linux.md) for what is different there.
 
@@ -74,7 +74,8 @@ that commit.
 the app and of `enodix-cli` for each platform (`x86_64-pc-windows-msvc` is
 Windows, `x86_64-unknown-linux-gnu` the Linux packages, and the
 `aarch64-` ones the ARM64 builds), with the version and checksum of each; `enodix_<version>_sbom-npm.cdx.json` lists the npm
-packages the interface is built from. Check a bill of materials like any
+packages the interface is built from. The one Python library in the
+packages, pyeapi, is only in `THIRD-PARTY-NOTICES.txt`. Check a bill of materials like any
 other file (both checks above), then give it to a tool that reads
 CycloneDX, for example a vulnerability scanner such as Grype
 (`grype sbom:enodix_<version>_sbom-rust-app_x86_64-pc-windows-msvc.cdx.json`)
@@ -101,10 +102,10 @@ installer puts the program in `%LOCALAPPDATA%\enodix` and adds Start menu
 and desktop shortcuts.
 
 On Windows on ARM, the Python environment the app sets up (Preferences →
-Python) needs **Python 3.11 or newer** when that Python is an ARM64 one:
-Netmiko and NAPALM need `cryptography`, whose Windows ARM64 builds start
-at Python 3.11, and the setup installs only ready-made builds. With an
-ARM64 Python 3.10 the setup says so before it installs anything. An x64
+Python) needs **Python 3.12 or newer** when that Python is an ARM64 one:
+Netmiko and NAPALM need PyYAML, whose Windows ARM64 builds start at
+Python 3.12, and the setup installs only ready-made builds. With an older
+ARM64 Python the setup says so before it installs anything. An x64
 Python 3.10 still works (it runs under emulation, with x64 builds), and so
 does an interpreter of your own, into which the app installs nothing.
 Everywhere else, Python 3.10 or newer is enough.

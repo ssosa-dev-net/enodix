@@ -19,7 +19,7 @@
     "measure:hidden": "py scripts/run-on-desktop.py enodix-measure target/measure-hidden.log node scripts/measure.mjs",
     "test:lab": "cargo build -p enodix-cli && cargo test -p enodix-core --test containerlab -- --ignored --nocapture --test-threads=1",
     "test:python": "node scripts/test-python.mjs",
-    "python:pins": "uv pip compile python/constraints.in --universal --python-version 3.10 --only-binary :all: --no-binary pyeapi --no-annotate --quiet -o python/constraints.txt",
+    "python:pins": "node scripts/python-pins.mjs",
     "test:release-gate": "bash scripts/test-release-gate.sh",
     "test:release-files": "node --test scripts/release-files.test.mjs",
     "test:linux": "node scripts/test-linux.mjs",
@@ -46,7 +46,8 @@
     "@xterm/addon-search": "0.16.0",
     "@xterm/addon-serialize": "0.14.0",
     "@xterm/addon-webgl": "0.19.0",
-    "@xterm/xterm": "6.0.0"
+    "@xterm/xterm": "6.0.0",
+    "svelte": "^5.57.3"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.1",
@@ -54,7 +55,6 @@
     "jsdom": "^31.0.1",
     "prettier": "^3.10.1",
     "prettier-plugin-svelte": "^4.1.1",
-    "svelte": "^5.57.3",
     "svelte-check": "^4.7.8",
     "typescript": "~6.0.3",
     "vite": "^8.3.8",

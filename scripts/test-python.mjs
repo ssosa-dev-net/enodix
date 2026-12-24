@@ -8,31 +8,37 @@
 // succeeds. It builds `enodix-cli`, the `test_ssh_server` example and the
 // `script_sessions_app` example (the stand-in app of `test_sessions.py`),
 // in debug, builds the wheel (scripts/build-wheel.mjs), installs it into a
-// virtual environment in `target/python-test/venv-<version>` together with Nornir and
-// nornir_netmiko, ncclient and scrapli (from the package index the first time, so that needs the
-// network), and runs the tests with that environment's Python.
+// virtual environment in `target/python-test/venv-<version>` together with
+// every library of python/constraints.txt (from the package index the first
+// time, so that needs the network), and runs the tests with that
+// environment's Python. The libraries are installed as the app's own Python
+// setup does: only files whose hash is listed, and pyeapi from the wheel the
+// app ships (scripts/pyeapi-wheel.mjs).
 
 import { spawnSync } from "node:child_process";
-import { existsSync, rmSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { buildWheel, cliName } from "./build-wheel.mjs";
+import {
+  buildPyeapiWheel,
+  CONSTRAINTS,
+  PACKAGE,
+  VERSION,
+  WHEEL,
+} from "./pyeapi-wheel.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const WORK = join(ROOT, "target", "python-test");
 const WINDOWS = process.platform === "win32";
 const EXE = WINDOWS ? ".exe" : "";
-/** What the tests need beside the package, from the package index. */
-const LIBRARIES = [
-  "nornir>=3.3,<4",
-  "nornir-netmiko>=1,<2",
-  "ncclient>=0.6,<1",
-  "scrapli>=2023,<2026.2.21",
-];
-// Their exact versions, and those of everything they need (#98): the
-// file the app's own Python setup installs with (`npm run python:pins`).
-const CONSTRAINTS = join(ROOT, "python", "constraints.txt");
 
 function fail(message) {
   console.error(`test:python: ${message}`);
@@ -112,16 +118,29 @@ const pip = [venvPython, "-m", "pip", "--disable-pip-version-check"];
 // Always, so that an environment kept from an earlier run gets the pinned
 // versions too (nothing is fetched when it has them). Wheels only: a
 // release without wheels for this Python fails here at once, instead of
-// being compiled.
-run(pip[0], [
-  ...pip.slice(1),
-  "install",
-  "--quiet",
-  "--constraint",
-  CONSTRAINTS,
-  "--only-binary=:all:",
-  ...LIBRARIES,
-]);
+// being compiled. pip runs in `dist`, where the list finds pyeapi's wheel.
+// It is built in WORK, where it stays (the network is needed once).
+copyFileSync(await buildPyeapiWheel(WORK), join(dist, WHEEL));
+writeFileSync(
+  join(dist, "requirements.txt"),
+  readFileSync(CONSTRAINTS, "utf8").replace(
+    `\n${PACKAGE}==${VERSION} `,
+    `\n./${WHEEL} `,
+  ),
+);
+run(
+  pip[0],
+  [
+    ...pip.slice(1),
+    "install",
+    "--quiet",
+    "--require-hashes",
+    "--only-binary=:all:",
+    "--requirement",
+    "requirements.txt",
+  ],
+  { cwd: dist },
+);
 run(pip[0], [
   ...pip.slice(1),
   "install",

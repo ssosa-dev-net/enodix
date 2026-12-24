@@ -6631,8 +6631,8 @@ async function pythonSetup({ evaluate, fillForm, screenshot, step }) {
     window.smokeLooking.disconnect();
     return window.smokeLookingFor;
   })()`);
-  // The oldest Python the core takes: 3.11 in the app for Windows on ARM.
-  if (!/^Looking for Python 3\.1[01] or newer…$/.test(lookedFor ?? ""))
+  // The oldest Python the core takes: 3.12 in the app for Windows on ARM.
+  if (!/^Looking for Python 3\.1[02] or newer…$/.test(lookedFor ?? ""))
     fail(`what the setup says it looks for: ${json(lookedFor)}`);
   // A tab (#73): Preferences stays open beside it, and asking again shows
   // the same tab where it was.
