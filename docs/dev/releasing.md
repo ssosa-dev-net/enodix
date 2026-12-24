@@ -472,7 +472,8 @@ comment on the pull request.
   fix, and says what happened.
 - **Mechanical checks from a clean clone**, with the Rust of
   `rust-toolchain.toml` (rustup installs it on the first `cargo` there):
-  `npm run format:check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `npm run format:check`, `npm run docs:check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo nextest run --workspace`, `npm run lint`, and `npm run test:python` when
   `python/` or `crates/cli/` changed. CI must be green on Ubuntu and Windows.
 - **For a bug**, revert the fix and see the new test fail; then restore it.

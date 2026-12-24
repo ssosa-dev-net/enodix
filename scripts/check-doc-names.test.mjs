@@ -43,6 +43,20 @@ test("a name without a folder counts in comments and documents only", () => {
   assert.deepEqual(problems({ ...DOCS, "a.rs": "// see linux.md" }), []);
 });
 
+test("comments over several lines and docstrings are read", () => {
+  const block = "/* one\n   see gone.md\n*/\nwrite('notes.md');";
+  assert.equal(problems({ ...DOCS, "a.ts": block }).length, 1);
+  assert.equal(
+    problems({ ...DOCS, "a.svelte": "<!--\ngone.md\n-->" }).length,
+    1,
+  );
+  assert.equal(problems({ ...DOCS, "a.py": '"""See gone.md."""' }).length, 1);
+});
+
+test("a link that cannot be decoded is reported, not a crash", () => {
+  assert.equal(problems({ ...DOCS, "b.md": "[a](100%.md)" }).length, 1);
+});
+
 test("a relative link is looked up from the document's own folder", () => {
   const link = (target) =>
     problems({ ...DOCS, "docs/guide/a.md": `[Trust](${target})` });

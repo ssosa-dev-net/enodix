@@ -1,5 +1,5 @@
 # Runs the checks a change must pass before it is merged (CONTRIBUTING.md):
-# `npm run check` (format check, clippy, svelte-check, the interface tests,
+# `npm run check` (format check, document checks, clippy, svelte-check, the interface tests,
 # every Rust test) and
 # `npm run test:python` (the Python bridge against the headless binary), on
 # Linux and on Windows, each on x64 and on ARM64 (#172). The containerlab suite and the installer checks

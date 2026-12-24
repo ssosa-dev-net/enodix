@@ -17,11 +17,12 @@ How to build, test and send a change is in
 - **The arguments and JSON output of `enodix-cli` are a contract**
   (`"format": 1`) that the Python package and people's scripts build on. If a
   breaking change cannot be avoided, `python/` changes with it.
-- **The app's name is written once**, as `productName` in
-  `src-tauri/tauri.conf.json`. The interface asks the shell for it.
+- **The app's name is set in one place**, `productName` in
+  `src-tauri/tauri.conf.json`. New code asks for it (the shell's `app_name`)
+  and does not write it out.
 - **Styles use the design tokens** of `src/app.css`: no raw colours or
   spacing made up for one component.
-- **The interface reaches the shell through helpers** in `src/lib/*.ts`, not
+- **New calls from the interface to the shell go in helpers** in `src/lib/*.ts`, not
   from a component directly.
 
 ## Sessions and logins
@@ -31,7 +32,8 @@ How to build, test and send a change is in
   goes to the interface over a Tauri `Channel`, never as events.
 - **An SSH connection to a saved host starts from `Profiles::profile_target` or
   `Profiles::prompted_target`**, never from the host's address alone: they add
-  its jump hosts and its proxy.
+  its jump hosts and its proxy. A tab that runs the system's `ssh` client is
+  the exception (`crates/core/src/session/system_ssh.rs`).
 - **What an administrator can forbid asks the policy first**
   (`policy::in_force()`, `crates/core/src/policy.rs`): outdated algorithms and
   the update check, today.
@@ -48,7 +50,8 @@ How to build, test and send a change is in
 ## What is sent to a device
 
 - **Every paste, and every snippet with text, goes through `pasteText`** in
-  `src/lib/TerminalSession.svelte`, one sent by a key too. That is where the
+  `src/lib/TerminalSession.svelte`, one sent by a key too. One for several
+  sessions at once goes through `src/lib/groupPaste.ts`. That is where the
   questions about production hosts, several lines and guarded commands are
   asked.
 - **A snippet with steps is run by the core** (`crates/core/src/steps.rs`),

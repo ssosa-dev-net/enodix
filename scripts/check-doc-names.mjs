@@ -48,9 +48,35 @@ const OWN_PAGES = /https:\/\/github\.com\/ssosa-dev-net\/enodix\/blob\/main\//g;
 const URL = /\bhttps?:\/\/[^\s)>"'`]+/g;
 const DOCS_PATH = /(?<![\w-]|[\w.*}-]\/)(?:\.\.?\/)*(docs\/[\w./-]*)([<{*$]?)/g;
 const MD_NAME = /(?<![\w./>}*$-])((?:[\w.-]+\/)*[\w-][\w.-]*\.md)\b/g;
-const MD_LINK = /\]\(<?([^)\s<>]+)>?[^)]*\)|\b(?:href|src)="([^"]+)"/g;
+const MD_LINK =
+  /\]\(<?([^()\s<>]+)>?(?:\s+"[^"]*")?\)|\b(?:href|src)="([^"]+)"/g;
 // Where a comment starts, in any language used here.
 const COMMENT = /\/\/|\/\*|<!--|(?:^|\s)#|^\s*\*/;
+// A comment over several lines, and what ends it.
+const BLOCKS = [
+  ["/*", "*/"],
+  ["<!--", "-->"],
+  ["<#", "#>"],
+];
+
+/** What ends the comment that `line` leaves open, or null. */
+function openAfter(line, end) {
+  if (end) return line.includes(end) ? null : end;
+  for (const [start, close] of BLOCKS) {
+    const at = line.lastIndexOf(start);
+    if (at >= 0 && !line.includes(close, at + start.length)) return close;
+  }
+  return null;
+}
+
+/** A link's target as a path; one that cannot be decoded stays as it is. */
+function decoded(target) {
+  try {
+    return decodeURI(target);
+  } catch {
+    return target;
+  }
+}
 
 /** The names in one file: `{ line, name, places }`, where one of the
  * `places` (paths from the top) must exist, or any file called `name` when
@@ -58,15 +84,20 @@ const COMMENT = /\/\/|\/\*|<!--|(?:^|\s)#|^\s*\*/;
 export function namesIn(file, text) {
   const markdown = file.endsWith(".md");
   const here = posix.dirname(file);
+  // Python's docstrings are comments too: all of a `.py` file is read.
+  const python = file.endsWith(".py");
+  // No comments over several lines there, but globs like `docs/**`.
+  const blocks = !/\.(?:ya?ml|sh|toml)$/.test(file);
+  let open = null;
   const found = [];
   text.split(/\r?\n/).forEach((raw, index) => {
     const add = (name, places, anywhere = false) =>
       found.push({ line: index + 1, name, places, anywhere });
     const line = raw.replace(OWN_PAGES, "").replace(URL, "");
 
-    for (const [, path, open] of line.matchAll(DOCS_PATH)) {
+    for (const [, path, more] of line.matchAll(DOCS_PATH)) {
       // `docs/{page}`, `docs/<name>`: the folder is all that is named.
-      const name = open
+      const name = more
         ? path.slice(0, path.lastIndexOf("/"))
         : path.replace(/[./-]+$/, "");
       add(name, [name]);
@@ -77,12 +108,13 @@ export function namesIn(file, text) {
       for (const [, link, attribute] of line.matchAll(MD_LINK)) {
         const target = (link ?? attribute).replace(/[#?].*$/, "");
         if (target === "" || /^[a-z][a-z+.-]*:/i.test(target)) continue;
-        add(target, [posix.join(here, decodeURI(target))]);
+        add(target, [posix.join(here, decoded(target))]);
       }
       // A link's target is checked above, more strictly.
       prose = line.replace(MD_LINK, "]");
     } else {
-      const start = line.search(COMMENT);
+      const start = open || python ? 0 : line.search(COMMENT);
+      if (blocks) open = openAfter(line, open);
       prose = start < 0 ? "" : line.slice(start);
     }
     for (const [, name] of prose.matchAll(MD_NAME)) {
@@ -108,7 +140,8 @@ export function check(files, read, exceptions = EXCEPTIONS) {
     (anywhere && bare.has(name)) ||
     places.some((place) => known.has(place.replace(/\/$/, "")));
 
-  const problems = [];
+  // A set: a link's text and its target often name the same document.
+  const problems = new Set();
   const used = new Set();
   for (const file of files) {
     if (SKIPPED.some((skipped) => skipped.test(file))) continue;
@@ -120,7 +153,7 @@ export function check(files, read, exceptions = EXCEPTIONS) {
         used.add(`${file} ${found.name}`);
         continue;
       }
-      problems.push(
+      problems.add(
         `${file}:${found.line}: names ${found.name}, which is not in the repository`,
       );
     }
@@ -128,13 +161,13 @@ export function check(files, read, exceptions = EXCEPTIONS) {
   for (const [file, names] of Object.entries(exceptions)) {
     for (const name of names) {
       if (!used.has(`${file} ${name}`)) {
-        problems.push(
+        problems.add(
           `scripts/check-doc-names.mjs: the exception for ${name} in ${file} is no longer needed`,
         );
       }
     }
   }
-  return problems;
+  return [...problems];
 }
 
 function main() {
