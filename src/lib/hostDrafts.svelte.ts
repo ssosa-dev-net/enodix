@@ -281,7 +281,7 @@ export async function save(id: string): Promise<boolean> {
     return { ...written, name: saved.name, id: saved.id };
   });
   if (error) {
-    if (drafts[id]) drafts[id].error = error;
+    if (drafts[id]) Object.assign(drafts[id], { error, waits: false });
     return false;
   }
   if (drafts[id]?.waits) return false;

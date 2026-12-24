@@ -63,7 +63,8 @@
           </div>
           {#if noneMarked(value.mine, value.theirs)}
             <span class="label" data-changed-unmarked
-              >Only the line breaks or the order of the lines differ.</span
+              >Both have the same lines: their order, how often they repeat or
+              the line breaks differ.</span
             >
           {/if}
         {/each}

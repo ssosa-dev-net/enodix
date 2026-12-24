@@ -2144,12 +2144,10 @@ impl Workspace {
     /// ([`EditError::ChangedOutside`], #521).
     pub fn save_host(&mut self, shown: &Host, host: &Host) -> Result<(), EditError> {
         let current = self.existing_host(&host.id)?;
-        // What a file holds beyond its fields never leaves the core.
-        let shown = Host {
-            document: current.document.clone(),
-            ..shown.clone()
-        };
-        if shown != *current {
+        // By what is told of a host: it holds more that never leaves the core
+        // (its whole file, the forwards that cannot be used).
+        let told = |host: &Host| serde_json::to_value(host).ok();
+        if told(shown) != told(current) {
             return Err(EditError::ChangedOutside {
                 file: host.id.to_string(),
                 how: "was changed",

@@ -142,3 +142,22 @@ fn a_host_made_from_another_than_the_one_loaded_is_not_saved() {
         "{saved}"
     );
 }
+
+/// A forward that cannot be used (#126) is not told with the host, and does
+/// not make the host another than the one shown.
+#[test]
+fn a_host_with_a_forward_that_cannot_be_used_is_saved_as_any_other() {
+    let temp = TempDir::new().unwrap();
+    let file = temp.path().join("r1.yaml");
+    let forwards = "forwards:\n  odd: L 8443:a/b:443\n  proxy: D 1080\n";
+    fs::write(&file, format!("address: 10.0.0.1\n{forwards}")).unwrap();
+    let app = TestApp::start();
+    let shown = app.open_workspace(temp.path())["tree"]["hosts"][0].clone();
+    let mut host = shown.clone();
+    host["site"] = json!("Madrid");
+    app.call("host_save", json!({ "shown": shown, "host": host }));
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        format!("address: 10.0.0.1\n{forwards}site: Madrid\n")
+    );
+}
