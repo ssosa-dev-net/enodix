@@ -113,9 +113,12 @@ struct Fetch {
 }
 
 impl Fetch {
-    /// Counts `len` bytes read at `offset`, about to be answered.
+    /// Counts `len` bytes read at `offset`, about to be answered. None, at
+    /// the end: a device that resumes and has it all already.
     fn add(&mut self, offset: u64, len: u64, line: &Line) {
-        self.answered = line.answered() + DATA_HEADER + len;
+        if len > 0 {
+            self.answered = line.answered() + DATA_HEADER + len;
+        }
         let (mut start, mut end) = (offset, offset.saturating_add(len));
         let first = self.ranges.partition_point(|range| range.1 < start);
         let past = self.ranges.partition_point(|range| range.0 <= end);
@@ -580,6 +583,11 @@ impl russh_sftp::server::Handler for Files {
             }
         };
         if data.is_empty() {
+            if let Some(Open::Read { fetch, .. }) = self.open.get_mut(&handle) {
+                if offset == fetch.size {
+                    fetch.add(offset, 0, &self.line);
+                }
+            }
             return Err(StatusCode::Eof.into());
         }
         if let Some(Open::Read { fetch, .. }) = self.open.get_mut(&handle) {

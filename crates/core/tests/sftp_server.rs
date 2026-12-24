@@ -1035,17 +1035,19 @@ async fn a_resumed_fetch_is_sent_and_a_part_read_twice_is_not() {
     let folder = folder();
     image_of(&folder, 100_000);
     let server = start(options(&folder, Peers::Any)).await;
-    let device = device(&server).await;
     for (offsets, outcome) in [
-        ([80_000, 90_000], SftpOutcome::Sent { bytes: 20_000 }),
+        (vec![80_000, 90_000], SftpOutcome::Sent { bytes: 20_000 }),
+        // It has all of it already.
+        (vec![100_000], SftpOutcome::Sent { bytes: 0 }),
         (
-            [0, 0],
+            vec![0, 0],
             SftpOutcome::Failed {
                 reason: "the device closed the file with 50000 of 100000 bytes read".into(),
                 bytes: 50_000,
             },
         ),
     ] {
+        let device = device(&server).await;
         let mut sftp = device.raw_sftp().await;
         let handle = opened(&mut sftp, "/image.bin", OpenFlags::READ).await;
         for offset in offsets {
@@ -1056,7 +1058,13 @@ async fn a_resumed_fetch_is_sent_and_a_part_read_twice_is_not() {
                 len: 50_000,
             })])
             .await;
-            assert!(matches!(sftp.answer().await, Packet::Data(_)));
+            match sftp.answer().await {
+                Packet::Data(_) => {}
+                Packet::Status(end) if offset == 100_000 => {
+                    assert_eq!(end.status_code, StatusCode::Eof)
+                }
+                other => panic!("{other:?}"),
+            }
         }
         sftp.send(vec![close(handle)]).await;
         assert_eq!(status(&mut sftp).await, StatusCode::Ok);
@@ -1064,7 +1072,6 @@ async fn a_resumed_fetch_is_sent_and_a_part_read_twice_is_not() {
             settled(&server, SftpOperation::Fetch, "/image.bin").await,
             outcome
         );
-        sftp.exit_status().await;
     }
 }
 
