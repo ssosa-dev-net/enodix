@@ -52,7 +52,7 @@ const KINDS: [Kind; 4] = [Kind::Serial, Kind::Ssh, Kind::Telnet, Kind::Raw];
 /// The device's end of a session.
 enum Device {
     Serial(VirtualDevice),
-    Ssh(TestSshServer),
+    Ssh(Box<TestSshServer>),
     Telnet(TestTelnetServer),
     Raw(TcpStream),
 }
@@ -99,7 +99,7 @@ impl Lab {
                 let server = TestSshServer::start().await;
                 let target = SessionTarget::Ssh(server.target());
                 let session = connected(support::manager(), target).await;
-                (Device::Ssh(server), session, PROMPT)
+                (Device::Ssh(Box::new(server)), session, PROMPT)
             }
             Kind::Telnet => {
                 let server = TestTelnetServer::start().await;
