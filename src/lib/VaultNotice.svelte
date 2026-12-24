@@ -1,12 +1,16 @@
 <script lang="ts">
   // What the vault's record found (#98): its file gone while the vault is
-  // on, or the file in use older than the one last saved on this computer.
+  // on, or the file in use older than the one last saved on this computer;
+  // and the logins it has with other values than the keychain (#520).
   // A card in the corner that never takes focus and never blocks the
   // window: the app goes on, and saved logins wait for the answer.
   import { onMount } from "svelte";
+  import { followUndecided, undecided } from "./undecided.svelte";
+  import UndecidedLogins from "./UndecidedLogins.svelte";
   import {
     acceptVaultFile,
     forgetMissingVault,
+    onVaultChanged,
     vaultFailure,
     vaultOlderFile,
     vaultStatus,
@@ -14,11 +18,8 @@
   } from "./vault";
 
   let {
-    unlocks,
     onlocked,
   }: {
-    /** Counts the vault's unlocks: each is a moment to compare its file. */
-    unlocks: number;
     /** The file is back: the vault is locked and asks for its password. */
     onlocked: () => void;
   } = $props();
@@ -26,22 +27,35 @@
   let missing = $state(false);
   let older = $state<OlderVaultFile | null>(null);
   let message = $state("");
+  /** The logins to choose are put off, until the next unlock. */
+  let later = $state(false);
+
+  $effect(followUndecided);
 
   onMount(() => {
     vaultStatus().then(
-      (status) => (missing = status === "missing"),
+      (status) => {
+        missing = status === "missing";
+        if (status === "unlocked") compare();
+      },
       () => {},
     );
+    // Each unlock is a moment to compare the file.
+    const stop = onVaultChanged((status) => {
+      older = null;
+      message = "";
+      later = false;
+      if (status === "unlocked") compare();
+    });
+    return () => void stop.then((unlisten) => unlisten());
   });
 
-  $effect(() => {
-    if (unlocks > 0) {
-      vaultOlderFile().then(
-        (found) => (older = found),
-        () => {},
-      );
-    }
-  });
+  function compare() {
+    vaultOlderFile().then(
+      (found) => (older = found),
+      () => {},
+    );
+  }
 
   async function lookAgain() {
     const status = await vaultStatus().catch(() => "missing" as const);
@@ -124,6 +138,25 @@
         onclick={accept}>Use this file as it is</button
       >
     </div>
+  </aside>
+{:else if (undecided.logins.length > 0 || undecided.error) && !later}
+  <aside class="notice" aria-live="polite" data-vault-notice="undecided">
+    <p class="title">
+      {undecided.logins.length > 0
+        ? "Choose which logins to keep"
+        : "The vault has the logins you chose"}
+    </p>
+    <UndecidedLogins onlater={() => (later = true)} />
+    {#if undecided.logins.length === 0}
+      <div class="actions">
+        <button
+          type="button"
+          data-vault-notice="close"
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => (later = true)}>Close</button
+        >
+      </div>
+    {/if}
   </aside>
 {/if}
 

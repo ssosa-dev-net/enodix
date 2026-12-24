@@ -11,8 +11,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
-    CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, SecretValue, StoreContents,
-    StoreError,
+    CredentialProfile, CredentialStore, MemoryStore, OneChange, ProfileAuth, SecretValue,
+    StoreContents, StoreError,
 };
 
 /// How a [`FailingStore`] fails.
@@ -171,6 +171,19 @@ impl FailingStore {
             saved_after: Some(Arc::new((listing, scope.into(), profile))),
             ..self
         }
+    }
+
+    /// The same entries in a store that fails like this from now on.
+    pub fn failing(&self, failures: Failures) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            ..Self::new(failures)
+        }
+    }
+
+    /// The same entries in a store that works.
+    pub fn mended(&self) -> Self {
+        self.failing(Failures::default())
     }
 
     /// What it holds, read past the failures.
@@ -335,6 +348,10 @@ impl CredentialStore for FailingStore {
             }
         }
         listed
+    }
+
+    fn as_one_change(&self, work: OneChange<'_>) -> Result<(), StoreError> {
+        work(self)
     }
 
     fn check_fits(&self, contents: &StoreContents) -> Result<(), StoreError> {

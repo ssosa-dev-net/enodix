@@ -226,3 +226,117 @@ fn a_store_no_other_copy_uses_has_no_logins_of_others() {
     assert_eq!(app.call("vault_other_logins", json!({})), none);
     assert_eq!(app.call("vault_take_in_others", json!({})), none);
 }
+
+/// A vault file that comes back (a restored backup) beside a newer login in
+/// the keychain (#520): the window can ask which one to keep, with the
+/// workspace's name, no login goes out before the answer, and the one kept
+/// logs in.
+#[test]
+fn a_vault_that_came_back_asks_which_login_to_keep() {
+    let server = block_on(TestSshServer::start());
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("branch-offices");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("r1.yaml"),
+        format!(
+            "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n",
+            server.port()
+        ),
+    )
+    .unwrap();
+    let (app, _saver) = TestApp::owning_saver();
+    app.open_workspace(&root);
+    let save = |previous: Value, password: &str| {
+        app.call(
+            "profile_save",
+            json!({
+                "previous": previous,
+                "draft": {
+                    "name": "lab",
+                    "username": USERNAME,
+                    "auth": { "kind": "password", "password": password },
+                },
+            }),
+        )
+    };
+    save(Value::Null, "an old password");
+    app.call(
+        "vault_turn_on",
+        json!({ "password": MASTER, "repeated": MASTER }),
+    );
+    let vault = app.data_folder().join("credentials.vault");
+    let backup = fs::read(&vault).unwrap();
+    app.call("vault_turn_off", json!({ "password": MASTER }));
+    save(json!("lab"), PASSWORD);
+    fs::write(&vault, backup).unwrap();
+
+    let refused = app.invoke("profiles_list", json!({})).unwrap_err();
+    assert!(refused.to_string().contains("locked"), "{refused}");
+    app.call("vault_unlock", json!({ "password": MASTER }));
+    let undecided = app.call("vault_undecided", json!({}));
+    let login = &undecided.as_array().expect("a list")[0];
+    assert_eq!(
+        (&login["name"], &login["kind"], &login["workspace"]),
+        (&json!("lab"), &json!("profile"), &json!("branch-offices")),
+        "{undecided}"
+    );
+    assert_eq!(login["differs"], json!(["password"]));
+    let text = undecided.to_string();
+    assert!(
+        !text.contains(PASSWORD) && !text.contains("an old password"),
+        "{text}"
+    );
+    let refused = app
+        .try_open_session_in(json!({ "kind": "host", "id": "r1.yaml" }), app.open_tab())
+        .unwrap_err();
+    assert!(refused.to_string().contains("choose"), "{refused}");
+
+    let changed = app.hears("profiles-changed");
+    let left = app.call(
+        "vault_keep_logins",
+        json!({ "choices": [{
+            "scope": login["scope"],
+            "name": "lab",
+            "kind": "profile",
+            "keep": "keychain",
+        }] }),
+    );
+    assert_eq!(left, json!([]));
+    changed
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the windows are told");
+    let mut session = app.open_session(json!({ "kind": "host", "id": "r1.yaml" }));
+    let question = session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "question": question["id"], "decision": "trustOnce" }),
+    );
+    session.connected();
+    session.output_showing(&String::from_utf8_lossy(PROMPT));
+    session.close();
+}
+
+/// Another copy of the app changed the master password (#520): this one
+/// locks as soon as it finds out, and every window is told.
+#[test]
+fn a_master_password_changed_by_another_copy_locks_the_vault_and_the_windows_are_told() {
+    let (app, _saver) = app_with_the_vault_on();
+    let other = enodix_core::credentials::ActiveStore::new(
+        Box::new(enodix_core::credentials::MemoryStore::new()),
+        app.data_folder().join("credentials.vault"),
+    );
+    other.unlock(MASTER).unwrap();
+    other
+        .change_password(MASTER, "another master", "another master")
+        .unwrap();
+    let changed = app.hears_saying("vault-changed");
+    assert_eq!(app.call("vault_undecided", json!({})), json!([]));
+    assert_eq!(
+        changed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the windows are told"),
+        "\"locked\""
+    );
+    assert_eq!(app.call("vault_status", json!({})), "locked");
+}

@@ -5384,19 +5384,84 @@ async function vaultUpkeep({ current, vaultFile, hostRow, step }) {
   }
   step("an older vault file put back was used, said so, and accepted");
 
+  // The vault's file coming back (a restored backup) beside a login changed
+  // in the keychain since (#520): both stay until one is chosen.
+  const turnOff = async () => {
+    await openSecurity("unlocked");
+    await clickOn("[data-vault=turn-off]");
+    await until("the turn-off form", () => shown("[data-vault-off-form]"));
+    await fillForm(
+      { "vault-off-password": NEW_MASTER_PASSWORD },
+      "[data-vault-off-form]",
+    );
+    await until("the keychain in use again", () =>
+      shown("[data-vault-status=off]"),
+    );
+    if (existsSync(vaultFile)) fail("turning the vault off left its file");
+    await closeDialog();
+  };
+  const workspace = await openRoot(ev);
+  const saveCameBack = (previous, username) =>
+    invokeShell(ev, "profile_save", {
+      workspace,
+      previous,
+      draft: {
+        name: "came-back",
+        username,
+        auth: { kind: "password", password: PASSWORD },
+      },
+    });
+  await saveCameBack(null, "in-the-vault");
+  const cameBack = readFileSync(vaultFile);
+  await turnOff();
+  await saveCameBack("came-back", "in-the-keychain");
+  writeFileSync(vaultFile, cameBack);
+  // Whatever asks for the store next finds the file there.
+  await invokeShell(ev, "vault_status");
+  await until("the vault found locked", () =>
+    shown("[data-status-line] [data-status-vault=locked]"),
+  );
+  await clickOn("[data-status-line] [data-vault-unlock]");
+  await until("the master password asked over the window", () =>
+    shown("[data-vault-unlock-card] [name=vault-unlock-card-password]"),
+  );
+  await ev(`(() => {
+    const input = document.querySelector("[name=vault-unlock-card-password]");
+    input.value = ${JSON.stringify(NEW_MASTER_PASSWORD)};
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.form.requestSubmit();
+  })()`);
+  const cameBackRow =
+    "[data-vault-notice=undecided] [data-undecided-login=came-back]";
+  await until("the login to choose", () => shown(cameBackRow));
+  const both = await textOf(cameBackRow);
+  if (!both.includes("in-the-vault") || !both.includes("in-the-keychain")) {
+    fail(`the login to choose: ${both}`);
+  }
+  await checkContrast(ev, "logins to choose");
+  await bottomNoticesClear(
+    ev,
+    "the logins to choose",
+    ["[data-vault-notice=undecided]"],
+    [600, 1400],
+  );
+  await clickOn(`${cameBackRow} input[value=keychain]`);
+  await clickOn("button[data-undecided=keep]");
+  await until(
+    "nothing left to choose",
+    async () => !(await shown("[data-vault-notice]")),
+  );
+  const { profiles: stored } = await invokeShell(ev, "profiles_list");
+  const chosen = stored.find((profile) => profile.name === "came-back");
+  if (chosen?.username !== "in-the-keychain") {
+    fail(`the login kept: ${JSON.stringify(chosen)}`);
+  }
+  step(
+    "a vault file that came back asked which of two logins to keep, and kept the one chosen",
+  );
+
   // Turning the vault off asks for the password, then removes the file.
-  await openSecurity("unlocked");
-  await clickOn("[data-vault=turn-off]");
-  await until("the turn-off form", () => shown("[data-vault-off-form]"));
-  await fillForm(
-    { "vault-off-password": NEW_MASTER_PASSWORD },
-    "[data-vault-off-form]",
-  );
-  await until("the keychain in use again", () =>
-    shown("[data-vault-status=off]"),
-  );
-  if (existsSync(vaultFile)) fail("turning the vault off left its file");
-  await closeDialog();
+  await turnOff();
   await restart();
   await until("the workspace without unlocking", () => shown(hostRow));
   if (await shown("[data-unlock-screen]")) {

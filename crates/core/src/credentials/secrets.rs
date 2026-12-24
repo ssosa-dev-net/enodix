@@ -138,11 +138,12 @@ impl<'a> Secrets<'a> {
         let name = name.trim();
         validate_name(name)?;
         validate_value(value)?;
-        if self.store.get_secret(&self.scope, name)?.is_some() {
-            return Err(SecretError::AlreadyExists(name.into()));
-        }
-        self.store
-            .put_secret(&self.scope, name, &SecretValue::new(value))?;
+        super::one_change(self.store, |store| {
+            if store.get_secret(&self.scope, name)?.is_some() {
+                return Err(SecretError::AlreadyExists(name.into()));
+            }
+            Ok(store.put_secret(&self.scope, name, &SecretValue::new(value))?)
+        })?;
         // A mark left by a secret of that name deleted elsewhere is not
         // this one's (#344).
         self.unmark(name)?;

@@ -678,13 +678,13 @@ fn copies_a_crash_left_in_the_keychain_are_removed_when_the_vault_is_next_unlock
 }
 
 #[test]
-fn a_keychain_entry_the_vault_lacks_is_moved_into_it_and_the_vaults_own_kept() {
+fn a_keychain_entry_the_vault_lacks_is_moved_into_it() {
     let data = DataFolder::new();
     let keychain = FailingStore::new(Failures::default());
     let vault = StoreContents {
         profiles: vec![ScopedProfile {
             scope: SCOPE_A.into(),
-            profile: password_profile("core", "changed in the vault"),
+            profile: password_profile("Core", "pw"),
         }],
         secrets: Vec::new(),
     };
@@ -692,7 +692,7 @@ fn a_keychain_entry_the_vault_lacks_is_moved_into_it_and_the_vaults_own_kept() {
         profiles: vec![
             ScopedProfile {
                 scope: SCOPE_A.into(),
-                profile: password_profile("core", "the old copy"),
+                profile: password_profile("core", "pw"),
             },
             ScopedProfile {
                 scope: SCOPE_B.into(),
@@ -713,7 +713,7 @@ fn a_keychain_entry_the_vault_lacks_is_moved_into_it_and_the_vaults_own_kept() {
     let reopened = unlocked(&data.vault());
     assert_eq!(
         reopened.get(SCOPE_A, "core").unwrap(),
-        Some(password_profile("core", "changed in the vault"))
+        Some(password_profile("Core", "pw"))
     );
     assert!(reopened.get(SCOPE_B, "only-here").unwrap().is_some());
     assert_eq!(value(&reopened, SCOPE_B, "token").as_deref(), Some("t"));
@@ -1510,10 +1510,10 @@ fn a_keychain_failing_while_turning_off_keeps_the_vault_and_the_keychain_as_they
                 ..Failures::default()
             },
         );
-        // A profile the keychain has of its own, under a name the vault
-        // also has: it is put back as it was.
+        // A profile the keychain has of its own, the same as the vault's
+        // but for the spelling of its name: it is put back as it was.
         keychain
-            .put(SCOPE_A, &password_profile("Core", "the keychain's own"))
+            .put(SCOPE_A, &password_profile("Core", "pw-a"))
             .unwrap();
         let before = keychain.held();
 
@@ -1542,7 +1542,7 @@ fn a_keychain_that_cannot_take_back_its_own_entries_still_keeps_the_vault() {
             ..Failures::default()
         },
     );
-    keychain.put(SCOPE_A, &key_profile("automation")).unwrap();
+    keychain.put(SCOPE_A, &key_profile("Automation")).unwrap();
 
     let error = store.turn_off(MASTER).unwrap_err();
     assert!(

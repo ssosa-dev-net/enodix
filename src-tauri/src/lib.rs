@@ -18,9 +18,9 @@ use enodix_core::configs::{
 use enodix_core::credentials::{
     prepare_workspace, vault_file, vault_record_file, ActiveStore, AddressChange, AddressChanges,
     AgentAccess, AgentDecision, AgentQuestion, AgentRequest, AgentServer, FolderAccess,
-    FolderKeychain, HostLogin, KeychainStore, LoginPlaces, ManagedDraft, MemoryStore, Moment,
-    OlderVaultFile, OtherLogins, ProfileDraft, ProfileError, ProfileSummary, Profiles,
-    SecretLookups, SecretPrograms, Secrets, VaultError, VaultLocker, VaultStatus,
+    FolderKeychain, HostLogin, KeychainStore, LoginChoice, LoginPlaces, ManagedDraft, MemoryStore,
+    Moment, OlderVaultFile, OtherLogins, ProfileDraft, ProfileError, ProfileSummary, Profiles,
+    SecretLookups, SecretPrograms, Secrets, UndecidedLogin, VaultError, VaultLocker, VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -85,12 +85,12 @@ use enodix_core::steps::{Recordings, StepRuns};
 use enodix_core::template::Variables;
 use enodix_core::update::{InstallKind, UpdateChecker, UpdateSource, UpdateStatus};
 use enodix_core::workspace::{
-    checked_forwards, folder_kind, ConnectPlan, EditError, EffectiveSettings, ExpandError,
-    FilterView, Folder, FolderDeletion, FolderKind, ForwardSetting, Host, HostButton, HostFailure,
-    HostId, HostMove, HostSelection, HostWebLink, HostsDeleted, LostComments, MadeFor, Moved,
-    NotItsWorkspace, Problem, Protocol, ResolvedHost, Role, SavedFilter, SavedJob, SearchResults,
-    SettingEdit, SettingPlan, SettingWritten, Settings, Snippet, Unavailable, WatchOptions,
-    Workspace, WorkspaceWatcher, WORKSPACE_FILE,
+    checked_forwards, folder_kind, workspace_id_at, ConnectPlan, EditError, EffectiveSettings,
+    ExpandError, FilterView, Folder, FolderDeletion, FolderKind, ForwardSetting, Host, HostButton,
+    HostFailure, HostId, HostMove, HostSelection, HostWebLink, HostsDeleted, LostComments, MadeFor,
+    Moved, NotItsWorkspace, Problem, Protocol, ResolvedHost, Role, SavedFilter, SavedJob,
+    SearchResults, SettingEdit, SettingPlan, SettingWritten, Settings, Snippet, Unavailable,
+    WatchOptions, Workspace, WorkspaceWatcher, WORKSPACE_FILE,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -204,8 +204,8 @@ const FORWARDS_CHANGED_EVENT: &str = "forwards-changed";
 /// session saving a key's passphrase in it (#121): the Credentials view
 /// asks for the profiles again.
 const PROFILES_CHANGED_EVENT: &str = "profiles-changed";
-/// The vault was locked or unlocked (#96), sent to every window with its
-/// status now.
+/// The vault was locked or unlocked (#96), or another copy of the app turned
+/// it on or off (#520), sent to every window with its status now.
 const VAULT_CHANGED_EVENT: &str = "vault-changed";
 /// How often the idle lock (#96) looks whether it is time.
 const IDLE_LOCK_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
@@ -2000,6 +2000,84 @@ fn vault_older_file(shell: State<'_, Shell>) -> Option<OlderVaultFile> {
 #[tauri::command]
 fn vault_accept_file(shell: State<'_, Shell>) -> Result<(), VaultFailure> {
     Ok(shell.credentials.accept_vault_file()?)
+}
+
+/// A login that the vault and the keychain both have, with different values
+/// (#520), as the interface asks about it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UndecidedView {
+    #[serde(flatten)]
+    login: UndecidedLogin,
+    /// The name of its workspace, if this computer knows it.
+    workspace: Option<String>,
+}
+
+/// `logins` with the names of their workspaces. Reads the known workspaces'
+/// folders, which may be slow: never on the main thread.
+fn undecided_view(shell: &Shell, logins: Vec<UndecidedLogin>) -> Vec<UndecidedView> {
+    if logins.is_empty() {
+        return Vec::new();
+    }
+    let known: Vec<(Option<String>, KnownWorkspace)> = shell
+        .known_workspaces()
+        .into_iter()
+        .map(|known| (workspace_id_at(&known.path), known))
+        .collect();
+    let name_of = |scope: &str| {
+        known
+            .iter()
+            .find(|(id, known)| {
+                id.as_deref() == Some(scope) || known.path.display().to_string() == scope
+            })
+            .map(|(_, known)| known.name.clone())
+    };
+    logins
+        .into_iter()
+        .map(|login| UndecidedView {
+            workspace: name_of(&login.scope),
+            login,
+        })
+        .collect()
+}
+
+/// The logins the user has yet to choose between the vault's and the
+/// keychain's (#520), of every workspace.
+#[tauri::command]
+async fn vault_undecided(app: AppHandle) -> Result<Vec<UndecidedView>, String> {
+    off_main(app, |shell| {
+        undecided_view(shell, shell.credentials.undecided())
+    })
+    .await
+}
+
+/// Keeps the logins the user chose, in the vault, and removes the others.
+/// What is still to be chosen.
+#[tauri::command]
+async fn vault_keep_logins(
+    app: AppHandle,
+    choices: Vec<LoginChoice>,
+) -> Result<Vec<UndecidedView>, VaultFailure> {
+    off_app(app, move |app| {
+        let shell = app.state::<Shell>();
+        let left = shell.credentials.keep_logins(&choices);
+        // On a failure too: some may be settled.
+        let _ = app.emit(PROFILES_CHANGED_EVENT, ());
+        Ok(undecided_view(&shell, left?))
+    })
+    .await?
+}
+
+/// Another copy of the app turned the vault on or off, or changed its master
+/// password: this one found out (#520). A vault locked that way is locked as
+/// by [`vault_lock`]: what was read from it goes everywhere.
+fn vault_noticed(app: &AppHandle, now: VaultStatus) {
+    if now == VaultStatus::Locked {
+        if let Some(lock) = app.try_state::<VaultLock>() {
+            let _ = lock.0.lock();
+        }
+    }
+    let _ = app.emit(VAULT_CHANGED_EVENT, now);
 }
 
 /// Turns the vault off while its file is missing (#98): logins are saved
@@ -7838,6 +7916,13 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 // which roams (#98).
                 .with_record(vault_record_file(&local_folder)),
             );
+            // Found by whichever call uses the store first: told from a
+            // thread of its own, as locking waits for that call to end.
+            let noticing = app.handle().clone();
+            credentials.on_noticed(move |now| {
+                let app = noticing.clone();
+                std::thread::spawn(move || vault_noticed(&app, now));
+            });
             // Scripts get credentials from the running app over a pipe only
             // this user can open (the headless binary asks there first).
             // Without it (another instance serves already) they read the
@@ -8314,6 +8399,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             vault_start_over,
             vault_older_file,
             vault_accept_file,
+            vault_undecided,
+            vault_keep_logins,
             vault_forget_missing,
             vault_lock,
             vault_user_input,

@@ -107,6 +107,43 @@ export function acceptVaultFile() {
   return invoke<void>("vault_accept_file");
 }
 
+/** A profile or secret that the unlocked vault and the keychain both have,
+ * with different values (#520): nobody gets it until the user chose. Never
+ * says a secret. */
+export interface UndecidedLogin {
+  /** What its workspace's logins are kept under. */
+  scope: string;
+  /** Its workspace's name, if this computer knows it. */
+  workspace: string | null;
+  name: string;
+  kind: "profile" | "secret";
+  /** The username each has, for a profile. */
+  vaultUsername: string | null;
+  keychainUsername: string | null;
+  /** In what the two differ, in words. */
+  differs: string[];
+}
+
+/** Which of the two stays. */
+export type KeptLogin = "vault" | "keychain";
+
+export interface LoginChoice {
+  scope: string;
+  name: string;
+  kind: "profile" | "secret";
+  keep: KeptLogin;
+}
+
+export function undecidedLogins() {
+  return invoke<UndecidedLogin[]>("vault_undecided");
+}
+
+/** Keeps the logins chosen, in the vault, and deletes the others. Resolves
+ * to what is still to be chosen. */
+export function keepLogins(choices: LoginChoice[]) {
+  return invoke<UndecidedLogin[]>("vault_keep_logins", { choices });
+}
+
 /** Turns the vault off while its file is missing (#98). */
 export function forgetMissingVault() {
   return invoke<VaultStatus>("vault_forget_missing");
@@ -120,7 +157,8 @@ export function lockVault() {
 }
 
 /** Calls `handle` with the vault's status each time it is locked or
- * unlocked, in any window (#96). Resolves to what stops it. */
+ * unlocked, in any window (#96), or another copy of the app turned it on or
+ * off (#520). Resolves to what stops it. */
 export function onVaultChanged(handle: (status: VaultStatus) => void) {
   return listen<VaultStatus>("vault-changed", (event) => handle(event.payload));
 }

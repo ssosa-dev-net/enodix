@@ -2058,8 +2058,6 @@
 
   /** With a vault, it is unlocked before the workspace opens. */
   let vaultLocked = $state(false);
-  /** How many times the vault was unlocked (its file is compared then). */
-  let vaultUnlocks = $state(0);
   /** Whether unlocking reopens the last workspace: not when the vault
    * locks while the app runs (its missing file put back, #98). */
   let reopenAfterUnlock = true;
@@ -3708,7 +3706,6 @@
     revision={inventory.workspace?.revision ?? null}
   />
   <VaultNotice
-    unlocks={vaultUnlocks}
     onlocked={() => {
       reopenAfterUnlock = false;
       vaultLocked = true;
@@ -3824,7 +3821,6 @@
     {name}
     onunlocked={() => {
       vaultLocked = false;
-      vaultUnlocks += 1;
       if (reopenAfterUnlock) reopenWorkspace();
     }}
     onstartedover={() => {

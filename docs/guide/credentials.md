@@ -486,6 +486,32 @@ installed app no longer finds them: turning this vault off later puts them
 back for this copy only. One that has the same name in both with another
 value stays in both places. Unlocking the vault later never takes any.
 
+### When a login is in two places
+
+An older vault file can come back: you restore a backup, or a synced folder
+brings one from another computer. If you had turned the vault off meanwhile
+and changed a password, the vault and Credential Manager now have different
+values for the same login. The app cannot tell which is right, so after you
+unlock the vault a card at the bottom right asks: **Choose which logins to
+keep**. For each it names the workspace, both usernames and in what the two
+differ. It never shows a password.
+
+Pick **The vault's** or **The keychain's** for each, or **All from the
+vault** or **All from the keychain**, then **Keep the chosen**. The one you
+keep stays in the vault, and the other is deleted.
+
+Until you choose, the app uses neither: a host with that login does not
+connect with it, and says why. Both stay where they are. **Later** puts the
+card away until the next unlock; the same question is in Preferences,
+Security all the while. The vault cannot be turned off before you chose.
+
+### Two copies of the app
+
+Two copies of the app can have the same vault unlocked. A password saved in one
+is used by the other at its next login, and a profile you edit keeps what the
+other copy changed in it. If one changes the master password, the vault locks in
+the other.
+
 ### Locking and unlocking
 
 With the vault on, the app asks for the master password when it starts, on an
@@ -596,6 +622,9 @@ system keychain itself.
   outside the app) gets no stored password before your yes, see
   [When a host's address changes](#when-a-hosts-address-changes).
 - A forgotten master password cannot be recovered.
+- The app compares the vault with the system's keychain when you unlock it. If
+  the keychain cannot be read at that moment, a login that is different there
+  is found at the next unlock.
 - A vault that is not unlocked in the running app cannot be used by an
   unattended script run with no terminal; it is refused with a message
   saying so.
