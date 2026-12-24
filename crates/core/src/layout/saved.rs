@@ -33,7 +33,7 @@ fn tidy_saved_label(tab: &SavedTab) -> SavedTab {
 use super::{
     empty_pane, Layout, LayoutError, Node, Pane, PaneId, Split, SplitNode, TabId, TabKind, View,
 };
-use crate::workspace::HostId;
+use crate::workspace::{HostId, MadeFor};
 
 /// The views whose tab opens again from its name and subject alone. The
 /// others show a run, a job or an import that is gone with the page.
@@ -195,6 +195,45 @@ impl Layout {
             }
         }
         Ok(())
+    }
+
+    /// Says that what `tab` names (its host, its snippet) is in `workspace`,
+    /// for [`Self::kept_for`]. Not a change to what the window shows.
+    pub fn tab_made_for(&mut self, tab: TabId, workspace: &MadeFor) -> Result<(), LayoutError> {
+        self.find_tab(tab)?;
+        self.made_for.insert(tab, workspace.clone());
+        Ok(())
+    }
+
+    /// [`Self::tab_made_for`] for every tab: a layout restored in `workspace`.
+    pub fn made_for(&mut self, workspace: &MadeFor) {
+        let tabs = self.kinds.keys();
+        self.made_for = tabs.map(|&tab| (tab, workspace.clone())).collect();
+    }
+
+    /// This layout as it is kept for `workspace`: without the tabs that name
+    /// a host or a snippet of another one. Sessions stay open over a switch
+    /// of workspace, and tabs close one by one after it; kept for the new
+    /// workspace, `core-sw1` of the old one would come back as its own (#518).
+    pub fn kept_for(&self, workspace: &MadeFor) -> Layout {
+        let mut kept = self.clone();
+        for (&tab, made_for) in &self.made_for {
+            if made_for != workspace && self.names_something(tab) {
+                kept.close_tab(tab).expect("the tab is in this layout");
+            }
+        }
+        kept
+    }
+
+    /// Whether `tab` names something of a workspace.
+    fn names_something(&self, tab: TabId) -> bool {
+        match self.kinds.get(&tab) {
+            Some(TabKind::View(view)) => view.subject.is_some(),
+            Some(TabKind::Session) => {
+                matches!(self.descriptions.get(&tab), Some(SavedTab::Host { .. }))
+            }
+            None => false,
+        }
     }
 
     /// What the layout keeps: its panes and sizes, with the tabs that were

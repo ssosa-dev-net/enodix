@@ -18,6 +18,7 @@ import {
   type SchedulesView,
 } from "./schedules";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { rootAt } from "../test/workspace";
 
 let component: ReturnType<typeof mount> | null = null;
 let shell: FakeShell;
@@ -47,7 +48,7 @@ afterEach(() => {
 const nightly = (over: Partial<Schedule> = {}): Schedule => ({
   id: "0123456789abcdef",
   name: "Nightly",
-  workspace: "C:/ws",
+  workspace: rootAt("C:/ws"),
   work: { kind: "savedJob", name: "Greet" },
   limit: { kind: "all" },
   when: { kind: "daily", at: "02:00" },
@@ -196,6 +197,7 @@ test("a schedule is set only after its plan is shown, with that plan's digest", 
   await settle();
   flushSync();
   expect(shell.called("schedule_plan")[0].args).toEqual({
+    workspace: "C:/ws",
     work: { kind: "savedJob", name: "Greet" },
     limit: { kind: "all" },
     production: false,
@@ -333,6 +335,7 @@ test("removing a schedule asks first", async () => {
   await settle();
   flushSync();
   expect(shell.called("schedule_remove")[0].args).toEqual({
+    workspace: "C:/ws",
     id: "0123456789abcdef",
   });
   expect(document.querySelector("[data-schedules-empty]")).not.toBeNull();
@@ -342,12 +345,12 @@ test("a schedule of another copy of the workspace is listed as such, and one who
   await show(
     listed({
       schedules: [
-        nightly({ folder: "other", workspace: "D:/their-copy" }),
+        nightly({ folder: "other", workspace: rootAt("D:/their-copy") }),
         nightly({
           id: "fedcba9876543210",
           name: "Weekly",
           folder: "left",
-          workspace: "C:/old-place",
+          workspace: rootAt("C:/old-place"),
         }),
       ],
     }),
@@ -376,7 +379,7 @@ test("a schedule of another copy of the workspace is listed as such, and one who
   shell.answer("schedules_list", () =>
     listed({
       schedules: [
-        nightly({ folder: "other", workspace: "D:/their-copy" }),
+        nightly({ folder: "other", workspace: rootAt("D:/their-copy") }),
         nightly({ id: "fedcba9876543210", name: "Weekly" }),
       ],
     }),
@@ -385,6 +388,7 @@ test("a schedule of another copy of the workspace is listed as such, and one who
   await settle();
   flushSync();
   expect(shell.called("schedule_move_here")[0].args).toEqual({
+    workspace: "C:/ws",
     id: "fedcba9876543210",
   });
   const moved = document.querySelector("[data-schedule='fedcba9876543210']")!;

@@ -14,6 +14,7 @@
     inventory,
     isOwn,
     type Item,
+    workspaceHere,
   } from "./inventory.svelte";
   import {
     addOwnForward,
@@ -40,6 +41,8 @@
   }
 
   let { item, settings, effective, onchange }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const hostId = $derived(item.kind === "host" ? item.id : null);
   const OFF = "off";
@@ -91,7 +94,7 @@
     shownFor = id;
     if (id === null) return;
     let current = true;
-    ownForwards(id)
+    ownForwards(workspace, id)
       .then((kept) => {
         if (current) show(kept);
       })
@@ -179,7 +182,7 @@
     } catch (reason) {
       mineError = String(reason);
       try {
-        if (hostId === id) show(await ownForwards(id));
+        if (hostId === id) show(await ownForwards(workspace, id));
       } catch {
         // The refusal says enough.
       }
@@ -192,7 +195,9 @@
     const shown = now;
     if (shown === null) return;
     const forward = { name: newMineName.trim(), forward: newMine.trim() };
-    const kept = await keepMine((id) => addOwnForward(id, forward, shown));
+    const kept = await keepMine((id) =>
+      addOwnForward(workspace, id, forward, shown),
+    );
     if (kept) {
       newMineName = "";
       newMine = "";
@@ -201,7 +206,13 @@
 
   async function changeMine(forward: OwnForward, input: HTMLInputElement) {
     const kept = await keepMine((id) =>
-      changeOwnForward(id, forward.name, input.value, forward.target),
+      changeOwnForward(
+        workspace,
+        id,
+        forward.name,
+        input.value,
+        forward.target,
+      ),
     );
     if (!kept) input.setAttribute("aria-invalid", "true");
     else input.removeAttribute("aria-invalid");
@@ -210,7 +221,7 @@
   function keepHere(name: string) {
     const shown = now;
     if (shown === null) return;
-    return keepMine((id) => keepOwnForwardHere(id, name, shown));
+    return keepMine((id) => keepOwnForwardHere(workspace, id, name, shown));
   }
 </script>
 
@@ -337,7 +348,8 @@
             size="compact"
             label="Remove your forward {forward.name}"
             data-own-forward-remove={forward.name}
-            onclick={() => keepMine((id) => removeOwnForward(id, forward.name))}
+            onclick={() =>
+              keepMine((id) => removeOwnForward(workspace, id, forward.name))}
           />
         </span>
         {#if forward.here}

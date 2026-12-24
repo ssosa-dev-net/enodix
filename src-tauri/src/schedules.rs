@@ -16,10 +16,11 @@ use enodix_core::schedule::{
     ScheduledWork, Scheduling,
 };
 use enodix_core::session::SessionManager;
+use enodix_core::workspace::{MadeFor, Workspace};
 use serde::Serialize;
 use tauri::{Manager, State};
 
-use crate::{no_workspace_id, off_app, AppHandle, Shell, UserPreferences};
+use crate::{no_workspace_id, off_app, read, read_of, AppHandle, Shell, UserPreferences};
 
 /// This computer's schedules, and what the start's check found.
 pub(crate) struct Schedules {
@@ -91,10 +92,15 @@ pub(crate) struct SchedulesView {
     checked: Option<Reconciled>,
 }
 
-/// The open workspace's id and folder.
-pub(crate) fn open_workspace(shell: &Shell) -> Result<(String, PathBuf), String> {
-    let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+/// The id and folder of the workspace `made_for`, if it is the open one.
+pub(crate) fn open_workspace(
+    shell: &Shell,
+    made_for: &MadeFor,
+) -> Result<(String, PathBuf), String> {
+    read_of(shell, made_for, id_and_folder)?
+}
+
+fn id_and_folder(workspace: &Workspace) -> Result<(String, PathBuf), String> {
     let id = workspace.id().ok_or_else(no_workspace_id)?.to_string();
     Ok((id, workspace.root().to_path_buf()))
 }
@@ -119,7 +125,7 @@ fn schedules_list_now(shell: &Shell, schedules: &Schedules) -> Result<SchedulesV
     let checked = schedules.checked().clone();
     let refused = schedules.scheduling.refused().map(str::to_string);
     let vault = vault_on(shell);
-    let Ok((id, root)) = open_workspace(shell) else {
+    let Ok(Ok((id, root))) = read(shell, id_and_folder) else {
         return Ok(SchedulesView {
             refused,
             vault,
@@ -148,10 +154,11 @@ fn schedules_list_now(shell: &Shell, schedules: &Schedules) -> Result<SchedulesV
 #[tauri::command]
 pub(crate) async fn schedule_move_here(
     app: AppHandle,
+    workspace: MadeFor,
     id: String,
 ) -> Result<ShownSchedule, String> {
     off_app(app, move |app| {
-        let (workspace, root) = open_workspace(&app.state::<Shell>())?;
+        let (workspace, root) = open_workspace(&app.state::<Shell>(), &workspace)?;
         app.state::<Schedules>()
             .scheduling
             .move_here(&workspace, &id, &root)
@@ -180,11 +187,13 @@ pub(crate) struct SchedulePlan {
 
 /// Plans `work` on `limit` as its scheduled run will, with production
 /// hosts and the lines the guard asks about left out unless the user said
-/// yes to them, in the open workspace.
+/// yes to them, in the workspace `made_for`, if it is the open one.
+#[allow(clippy::too_many_arguments)]
 fn plan_now(
     shell: &Shell,
     preferences: &UserPreferences,
     manager: &SessionManager,
+    made_for: &MadeFor,
     work: &ScheduledWork,
     limit: &Limit,
     production: bool,
@@ -197,7 +206,7 @@ fn plan_now(
     };
     let (target, mut plan) = {
         let guard = shell.workspace();
-        let workspace = guard.as_ref().ok_or("no workspace is open")?;
+        let workspace = made_for.among(guard.as_ref())?;
         // Its run is another process's, which goes over none of the app's
         // connections (#125).
         let profiles = shell.profiles_apart(workspace);
@@ -211,6 +220,7 @@ fn plan_now(
 #[tauri::command]
 pub(crate) async fn schedule_plan(
     app: AppHandle,
+    workspace: MadeFor,
     work: ScheduledWork,
     limit: Limit,
     production: bool,
@@ -222,6 +232,7 @@ pub(crate) async fn schedule_plan(
             &shell,
             &app.state::<UserPreferences>(),
             &app.state::<SessionManager>(),
+            &workspace,
             &work,
             &limit,
             production,
@@ -243,6 +254,7 @@ pub(crate) async fn schedule_plan(
 #[tauri::command]
 pub(crate) async fn schedule_set(
     app: AppHandle,
+    workspace: MadeFor,
     schedule: NewSchedule,
 ) -> Result<ShownSchedule, String> {
     off_app(app, move |app| {
@@ -251,11 +263,12 @@ pub(crate) async fn schedule_set(
         if let Some(reason) = schedules.scheduling.refused() {
             return Err(reason.to_string());
         }
-        let (id, root) = open_workspace(&shell)?;
+        let (id, root) = open_workspace(&shell, &workspace)?;
         let (_, plan) = plan_now(
             &shell,
             &app.state::<UserPreferences>(),
             &app.state::<SessionManager>(),
+            &workspace,
             &schedule.work,
             &schedule.limit,
             schedule.production,
@@ -285,9 +298,13 @@ pub(crate) async fn schedule_set(
 
 /// Removes the schedule `id` of the open workspace, and its task.
 #[tauri::command]
-pub(crate) async fn schedule_remove(app: AppHandle, id: String) -> Result<(), String> {
+pub(crate) async fn schedule_remove(
+    app: AppHandle,
+    workspace: MadeFor,
+    id: String,
+) -> Result<(), String> {
     off_app(app, move |app| {
-        let (workspace, _) = open_workspace(&app.state::<Shell>())?;
+        let (workspace, _) = open_workspace(&app.state::<Shell>(), &workspace)?;
         app.state::<Schedules>()
             .scheduling
             .remove(&workspace, &id)

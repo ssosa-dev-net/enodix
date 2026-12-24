@@ -8,7 +8,9 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import ButtonBar from "./ButtonBar.svelte";
 import type { HostButton } from "./workspace";
+import { inventory } from "./inventory.svelte";
 import { fakeShell, type FakeShell } from "../test/shell";
+import { workspaceView } from "../test/workspace";
 import { askForKeys } from "./keys";
 
 let component: ReturnType<typeof mount> | null = null;
@@ -37,11 +39,13 @@ const BUTTONS: HostButton[] = [
 
 beforeEach(() => {
   shell = fakeShell();
+  inventory.workspace = workspaceView("/ws");
   shell.answer("snippet_buttons", () => BUTTONS);
   shell.answer("session_buttons", () => BUTTONS);
 });
 
 afterEach(() => {
+  inventory.workspace = null;
   if (component) unmount(component);
   component = null;
   document.body.innerHTML = "";
@@ -89,6 +93,7 @@ describe("the bar", () => {
   test("shows a button for each pin, in order, named as the snippet is", async () => {
     await show({ host: "Europe/r1.yaml" });
     expect(shell.called("snippet_buttons")[0]?.args).toEqual({
+      workspace: "/ws",
       host: "Europe/r1.yaml",
     });
     const names = [...document.querySelectorAll("[data-button]")].map((b) =>

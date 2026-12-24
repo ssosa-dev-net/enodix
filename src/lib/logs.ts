@@ -2,6 +2,7 @@
 // wrappers around the shell's commands. The core decides everything here.
 
 import { invoke } from "@tauri-apps/api/core";
+import type { WorkspaceRoot } from "./madeFor";
 
 /** A log folder the open workspace suggests. */
 export interface LogFolderSuggestion {
@@ -110,8 +111,11 @@ export function logSettings(): Promise<LogSettings> {
 }
 
 /** Approves the log folder the open workspace suggests, as shown. */
-export function approveLogFolder(path: string): Promise<void> {
-  return invoke("log_folder_approve", { path });
+export function approveLogFolder(
+  workspace: WorkspaceRoot,
+  path: string,
+): Promise<void> {
+  return invoke("log_folder_approve", { workspace, path });
 }
 
 export function previewLogFileName(template: string): Promise<LogNamePreview> {

@@ -3,7 +3,12 @@
   // one previewed inventory): files, preview, report. The tree stays in
   // view beside it and updates when the import writes.
   import { untrack } from "svelte";
-  import { inventory, reveal, runNornirImport } from "./inventory.svelte";
+  import {
+    inventory,
+    reveal,
+    runNornirImport,
+    workspaceHere,
+  } from "./inventory.svelte";
   import {
     allFolders,
     pickNornirFile,
@@ -23,6 +28,8 @@
   }
 
   let { folder, onclose }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   type Step = "files" | "preview" | "report";
   type InventoryFile = "hosts" | "groups" | "defaults";
@@ -111,6 +118,7 @@
   function showPreview() {
     return attempt(async () => {
       preview = await previewNornir(
+        workspace,
         paths.hosts.trim(),
         optional(paths.groups),
         optional(paths.defaults),
@@ -124,7 +132,7 @@
 
   function run() {
     return attempt(async () => {
-      report = await runNornirImport(confirmed);
+      report = await runNornirImport(workspace, confirmed);
       if (target) reveal(target, true);
       step = "report";
     });
