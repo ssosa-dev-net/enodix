@@ -921,8 +921,8 @@
         >
           <TriangleAlert size={14} aria-hidden="true" />
           {workspace.problems.length === 1
-            ? "1 file could not be loaded"
-            : `${workspace.problems.length} files could not be loaded`}
+            ? "1 problem in the workspace's files"
+            : `${workspace.problems.length} problems in the workspace's files`}
         </button>
       </footer>
     {/if}

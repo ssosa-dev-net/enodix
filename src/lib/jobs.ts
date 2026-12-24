@@ -316,6 +316,28 @@ export interface SkippedHost {
   message: string;
 }
 
+/** What is wrong with the settings file of a folder a job's hosts are in
+ * (#514). */
+export interface FolderProblem {
+  /** The file, relative to the workspace folder. */
+  file: string;
+  /** What is wrong, for the user. */
+  message: string;
+  /** The names of the job's hosts below that folder, skipped ones too. */
+  hosts: string[];
+}
+
+/** The most hosts named under one folder's problem. */
+const NAMED_HOSTS = 10;
+
+/** The hosts below a folder with a problem, by name. */
+export function hostsBelowText(hosts: string[]): string {
+  const more = hosts.length - NAMED_HOSTS;
+  return more > 0
+    ? `${hosts.slice(0, NAMED_HOSTS).join(", ")} and ${more} more`
+    : hosts.join(", ");
+}
+
 /** The pre-flight list. */
 export interface JobPlan {
   step: JobStep;
@@ -340,6 +362,8 @@ export interface JobPlan {
   /** The ways through jump hosts its hosts take, those that run and those
    * left out for a login nobody would answer (#125). */
   routes?: JobRoute[];
+  /** What is wrong with the settings files of its hosts' folders (#514). */
+  folderProblems?: FolderProblem[];
 }
 
 export type HostState =

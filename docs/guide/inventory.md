@@ -472,7 +472,15 @@ Because the files are the only source of truth, a workspace fits git well:
 
 ### Problems in files
 
-A file enodix cannot use (invalid YAML, a missing `address`, a bad `port`) never stops the rest of the workspace from loading. The **Hosts** view shows a line at the foot with the number of problems; open it to see each file with what is wrong.
+A file enodix cannot use (invalid YAML, a missing `address`, a bad `port`) never stops the rest of the workspace from loading. The **Hosts** view shows a line at the foot with the number of problems; open it to see each file with what is wrong. What is lost meanwhile depends on the file:
+
+- **A host file** with a value that cannot be used is left out whole: the host is not in the tree until the file is put right. Only a forward is left out alone.
+- **A `_folder.yaml`** loses only the keys that cannot be used (`keepalive: 30s`, `port: ssh`), and the problem names each one. The rest of the file still counts for the hosts below: its environment, jump host, credential profile, tags. A key left out is as if it were not written, so a folder further up, or the default, decides it.
+- **An `environment` that cannot be read** in a `_folder.yaml` (`environment: Production`, with a capital), or a `_folder.yaml` that cannot be read at all (invalid YAML, the marks a git merge leaves behind), makes the hosts below count as **production** until it is put right: jobs, pastes and the [command guard](sessions.md#commands-that-take-a-device-down) ask as they do for production. A host or a nearer folder that sets its own `environment` keeps it. When the whole file cannot be read, its jump host, credential profile and other settings do not apply either.
+- **A `telnet_tls` that cannot be read** in a `_folder.yaml` (`telnet_tls: yes`) counts as `true`, so that a slip in this key never sends a login in clear.
+- **A folder's settings under another name**, such as `_folder.yml`, are not read, and the file is listed as a problem. The name must be `_folder.yaml`.
+
+The [pre-flight list](jobs.md#the-pre-flight-list) of a job names each folder file with a problem and the job's hosts below it.
 
 ## Import hosts
 
