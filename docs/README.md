@@ -32,8 +32,11 @@ and look around. The screenshots in these pages come from it.
 ## Working on enodix
 
 [CONTRIBUTING.md](../CONTRIBUTING.md) says how to build and test enodix and
-how pull requests are reviewed. These pages are for maintainers:
+how pull requests are reviewed. The first page below is for everyone
+who changes the code, the others are for maintainers:
 
+- [Rules every change keeps](dev/rules.md): what must stay true in the code,
+  whatever a pull request changes.
 - [The containerlab device suite](dev/containerlab.md): the real-device tests
   behind the tested platforms list.
 - [Linux checks](dev/linux.md): how the Linux packages are built and checked.

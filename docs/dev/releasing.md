@@ -465,13 +465,15 @@ Each pull request gets this before a squash merge. The verdict goes in a
 comment on the pull request.
 
 - **A fresh reviewer**, given the issue and the diff and not the author's
-  reasoning. The reviewer reads the area notes for the files touched and
-  checks the standing rules of `CLAUDE.md`. Blocking findings go back to the
-  implementer and are reviewed again after the fix. For a `security` issue the reviewer also writes a test of their
-  own that tries to break the fix, and says what happened.
+  reasoning. The reviewer checks the [rules every change keeps](rules.md) and
+  the rules for pull requests in `CONTRIBUTING.md`. Blocking findings go back
+  to the implementer and are reviewed again after the fix. For a `security`
+  issue the reviewer also writes a test of their own that tries to break the
+  fix, and says what happened.
 - **Mechanical checks from a clean clone**, with the Rust of
   `rust-toolchain.toml` (rustup installs it on the first `cargo` there):
-  `npm run format:check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `npm run format:check`, `npm run docs:check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo nextest run --workspace`, `npm run lint`, and `npm run test:python` when
   `python/` or `crates/cli/` changed. CI must be green on Ubuntu and Windows.
 - **For a bug**, revert the fix and see the new test fail; then restore it.
@@ -480,9 +482,9 @@ comment on the pull request.
   `src-tauri/`; the lab suite (`npm run test:lab`) for changes to
   `session/`, `job/`, `files/` or the platform definitions; the lrzsz test
   for modem code.
-- **Docs in step with the change**: the area note in `docs/agents/areas/`,
-  the user guide, `docs/guide/interface.md` when a feature moves, and a
-  changelog fragment (`changelog.d/`, see its README).
+- **Docs in step with the change**: the user guide,
+  `docs/guide/interface.md` when a feature moves, and a changelog fragment
+  (`changelog.d/`, see its README).
 - **Approval and green CI** before the squash merge.
 - **A flaky test** is re-run on its own and the failure recorded in the
   pull request. It is never skipped, ignored or quarantined to get a merge.

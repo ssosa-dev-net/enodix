@@ -50,7 +50,7 @@ pub fn keychain_here() -> bool {
                 "{REQUIRE_VARIABLE} is set, and there is no keychain: {reason}"
             );
             eprintln!(
-                "skipped: no keychain to test against ({reason}); start a Secret Service (docs/linux.md) to run it"
+                "skipped: no keychain to test against ({reason}); start a Secret Service (docs/dev/linux.md) to run it"
             );
             false
         }
