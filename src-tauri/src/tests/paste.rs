@@ -641,6 +641,162 @@ fn a_stopped_paste_gives_up_the_line_waiting_and_sends_nothing_more() {
     session.close();
 }
 
+// --- A key typed while a group paste runs (#536) ---
+
+/// Opens two sessions in the multi-send group (the second one in a window
+/// of its own with `apart`) and hands both a two-line group paste. The
+/// first gets it whole, the second its first line.
+fn a_group_paste_half_way(
+    app: &TestApp,
+    root: &Path,
+    apart: bool,
+    check: impl FnOnce(&mut TestSession<'_>, &mut TestSession<'_>, Value),
+) {
+    let mut done = connect(app, root);
+    let mut behind = app.open_session(json!({ "kind": "host", "id": "r1.yaml" }));
+    let question = behind.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": behind.id, "question": question["id"], "decision": "trustOnce" }),
+    );
+    behind.connected();
+    behind.output_showing(&String::from_utf8_lossy(PROMPT));
+    let tabs = [app.tab_of(done.id), app.tab_of(behind.id)];
+    for tab in &tabs {
+        app.call(
+            "layout_edit",
+            json!({ "edit": { "kind": "joinGroup", "tab": tab, "confirmed": true } }),
+        );
+    }
+    if apart {
+        app.session_to_a_window(behind.id);
+    }
+
+    let members = app.call("group_members", json!({ "tab": tabs[0] }));
+    assert_eq!(members["members"].as_array().unwrap().len(), 2, "{members}");
+    let text = "first-line\nsecond-line\n";
+    let planned = app.call(
+        "paste_plan_group",
+        json!({ "tab": tabs[0], "members": [
+            { "session": done.id, "text": text },
+            { "session": behind.id, "text": text },
+        ] }),
+    );
+    let token = planned["token"].clone();
+    app.call("paste_approve", json!({ "token": token }));
+    let lines = json!(["first-line\n", "second-line\n"]);
+    app.call(
+        "group_paste_send",
+        json!({ "tab": tabs[0], "revision": members["revision"], "token": token, "members": [
+            { "session": done.id, "lines": lines, "lineDelayMs": 0 },
+            { "session": behind.id, "lines": lines, "lineDelayMs": 0 },
+        ] }),
+    );
+    for (session, line) in [
+        (&done, "first-line\r"),
+        (&done, "second-line\r"),
+        (&behind, "first-line\r"),
+    ] {
+        assert_eq!(
+            input(app, session.id, line, "group-paste", &token)["kind"],
+            "sent"
+        );
+    }
+    check(&mut done, &mut behind, token);
+    done.close();
+    behind.close();
+}
+
+/// Input as the window sends it, and how the shell says it went.
+fn input(app: &TestApp, id: u64, data: &str, origin: &str, token: &Value) -> Value {
+    app.call(
+        "session_input",
+        json!({ "id": id, "data": data.as_bytes(), "origin": origin, "paste": null, "token": token }),
+    )
+}
+
+/// The member that has all its lines is the one the user looks at: a key
+/// typed there stops the other's part, tells every window, and is sent to
+/// neither. The key after it is typing again.
+fn a_key_in_the_member_that_is_done_stops_the_other(apart: bool) {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    a_group_paste_half_way(&app, &root, apart, |done, behind, token| {
+        let told = app.hears_saying("paste-stopped");
+        assert_eq!(
+            input(&app, done.id, "stopkey", "typed", &Value::Null),
+            json!({ "kind": "stopped" })
+        );
+        let said = told.recv_timeout(Duration::from_secs(5)).expect("told");
+        assert_eq!(
+            serde_json::from_str::<Value>(&said).unwrap(),
+            json!({ "token": token })
+        );
+        assert_eq!(
+            input(&app, behind.id, "second-line\r", "group-paste", &token),
+            json!({ "kind": "stopped" })
+        );
+        // Typed in the first, this one reaches both.
+        done.type_text("marker\r");
+        let shown = done.output_showing("marker");
+        assert!(shown.contains("second-line"), "{shown}");
+        assert!(!shown.contains("stopkey"), "{shown}");
+        let shown = behind.output_showing("marker");
+        assert!(shown.contains("first-line"), "{shown}");
+        assert!(!shown.contains("second-line"), "{shown}");
+        assert!(!shown.contains("stopkey"), "{shown}");
+    });
+}
+
+#[test]
+fn a_key_typed_in_a_member_that_is_done_stops_the_group_paste() {
+    a_key_in_the_member_that_is_done_stops_the_other(false);
+}
+
+#[test]
+fn a_key_typed_in_a_member_that_is_done_stops_the_group_paste_in_another_window() {
+    a_key_in_the_member_that_is_done_stops_the_other(true);
+}
+
+/// A key in a terminal whose bar shows another paste stops that one, by its
+/// token, and the group paste others are still being sent.
+#[test]
+fn a_key_that_stops_a_paste_by_its_token_stops_the_group_paste_too() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    a_group_paste_half_way(&app, &root, false, |done, behind, token| {
+        let other = plan(&app, done.id, "x\ny\n", Value::Null)["token"].clone();
+        app.call("paste_stop", json!({ "token": other, "typedIn": done.id }));
+        assert_eq!(
+            input(&app, behind.id, "second-line\r", "group-paste", &token),
+            json!({ "kind": "stopped" })
+        );
+    });
+}
+
+/// A part the window could not finish (its terminal is gone, the device
+/// takes no more) is over: a key is typing again, never lost to it.
+#[test]
+fn a_group_paste_whose_last_part_was_cut_short_takes_no_key() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    a_group_paste_half_way(&app, &root, false, |done, behind, token| {
+        app.call(
+            "paste_part_over",
+            json!({ "token": token, "session": behind.id }),
+        );
+        assert_eq!(
+            input(&app, done.id, "typed-on", "typed", &Value::Null),
+            json!({ "kind": "sent" })
+        );
+        done.output_showing("typed-on");
+        behind.output_showing("typed-on");
+    });
+}
+
 // --- Waiting for the prompt between lines (#115) ---
 
 /// A host that makes pastes wait for the prompt: the plan says so, a line
