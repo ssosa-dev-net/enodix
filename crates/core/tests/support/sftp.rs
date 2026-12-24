@@ -111,6 +111,8 @@ pub struct SftpQuirks {
     /// `stat` gives a mode with no file type in it (#524): a device that
     /// does not say what is a folder.
     stat_without_type: AtomicBool,
+    /// `realpath` only tidies the path up and follows no link (#594).
+    realpath_keeps_links: AtomicBool,
 }
 
 impl Default for SftpQuirks {
@@ -136,6 +138,7 @@ impl Default for SftpQuirks {
             listing_without_times: AtomicBool::new(false),
             change_after_stat: Mutex::new(None),
             stat_without_type: AtomicBool::new(false),
+            realpath_keeps_links: AtomicBool::new(false),
         }
     }
 }
@@ -175,6 +178,11 @@ impl SftpQuirks {
     /// From now on `stat` does not say what kind of entry it answers about.
     pub fn stat_without_type(&self) {
         self.stat_without_type.store(true, Ordering::SeqCst);
+    }
+
+    /// From now on `realpath` does not say where a link leads.
+    pub fn realpath_keeps_links(&self) {
+        self.realpath_keeps_links.store(true, Ordering::SeqCst);
     }
 
     /// The file called `name` is changed to hold `contents` right after its
@@ -530,10 +538,19 @@ impl russh_sftp::server::Handler for FolderServer {
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-        // Through links, as OpenSSH answers; what is not there as it is asked.
+        // Through links, as OpenSSH answers, to a file that is gone too;
+        // what is not there as it is asked.
+        let keeps_links = self.quirks.realpath_keeps_links.load(Ordering::SeqCst);
         let inside = self.local(&path).ok().and_then(|local| {
+            if keeps_links {
+                return None;
+            }
             let root = fs::canonicalize(&self.root).ok()?;
-            let real = fs::canonicalize(local).ok()?;
+            let real = fs::canonicalize(&local).ok().or_else(|| {
+                let gone = local.parent()?.join(fs::read_link(&local).ok()?);
+                let folder = fs::canonicalize(gone.parent()?).ok()?;
+                Some(folder.join(gone.file_name()?))
+            })?;
             real.strip_prefix(root).map(Path::to_owned).ok()
         });
         let path = match inside {

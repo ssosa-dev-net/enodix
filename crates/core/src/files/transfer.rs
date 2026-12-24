@@ -624,6 +624,11 @@ pub enum TransferError {
         "the file changed on the device since it was opened: {reason}. It was not overwritten"
     )]
     ChangedSinceOpened { reason: String },
+    /// Over SCP, the device refused to give back the file the editor opened,
+    /// so whether it changed is not known (#594): the device's words.
+    /// Nothing was sent.
+    #[error("the file on the device could not be read again to see whether it changed: {reason}. It was not overwritten")]
+    NotReadAgain { reason: String },
     /// Connecting for an SCP transfer failed.
     #[error("could not connect for the transfer: {0}")]
     Connect(String),
@@ -911,6 +916,49 @@ impl Link {
         }
     }
 
+    /// Whether `path` is a link on the device, and where it leads (#594).
+    /// Over SCP always [`Behind::NoLink`]: it cannot say, and writes through
+    /// a link anyway.
+    pub(crate) async fn behind_link(&self, path: &str) -> Result<Behind, FileError> {
+        let LinkInner::Sftp { sftp, .. } = &self.inner else {
+            return Ok(Behind::NoLink);
+        };
+        // An answer of `None` is the device's no, not a fault on the way.
+        fn answered<T>(answer: Result<T, FileError>) -> Result<Option<T>, FileError> {
+            match answer {
+                Ok(answer) => Ok(Some(answer)),
+                Err(
+                    FileError::NotFound { .. }
+                    | FileError::PermissionDenied { .. }
+                    | FileError::Refused { .. },
+                ) => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+        let is_link = |entry: &RemoteEntry| entry.kind == super::EntryKind::Link;
+        if !answered(sftp.lstat(path).await)?.is_some_and(|entry| is_link(&entry)) {
+            return Ok(Behind::NoLink);
+        }
+        let there = answered(sftp.stat(path).await)?.is_some();
+        // Some devices only tidy the path up, and answer with the link's.
+        if let Some(target) = answered(sftp.canonical(path).await)? {
+            let led_to = match sftp.lstat(&target).await {
+                Ok(entry) => !is_link(&entry),
+                // The end of a link that leads nowhere yet, as OpenSSH says it.
+                Err(FileError::NotFound { .. }) => !there,
+                error => answered(error)?.is_some(),
+            };
+            if led_to {
+                return Ok(Behind::File(target));
+            }
+        }
+        Ok(if there {
+            Behind::Unsaid
+        } else {
+            Behind::Nothing
+        })
+    }
+
     /// The free and total space of the file system holding `folder`
     /// ([`Sftp::space`]); over SCP, and where the device does not say,
     /// `None`: unknown, never a guess (#167).
@@ -981,6 +1029,20 @@ impl std::fmt::Debug for Link {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Link").field(&self.protocol()).finish()
     }
+}
+
+/// What is behind a name on the device ([`Link::behind_link`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Behind {
+    /// It is no link.
+    NoLink,
+    /// It is a link to the file of this path (which may be gone).
+    File(String),
+    /// It is a link to something, and the device does not say to what.
+    Unsaid,
+    /// It is a link to something that is not there, and the device does not
+    /// say to what.
+    Nothing,
 }
 
 /// Follows one transfer: its latest [`Status`], ending with
@@ -4061,10 +4123,36 @@ async fn scp_as_opened(
         (Some(Ok(_)), _) => Some(Err(TransferError::ChangedSinceOpened {
             reason: "its contents on the device are not the ones you opened".into(),
         })),
-        (Some(Err(error)), _) => Some(Err(scp_error(&connection, error).await)),
+        (Some(Err(error)), _) => Some(Err(match scp_error(&connection, error).await {
+            // A file that is gone is a refusal in the device's own words, as
+            // SCP has no code for it (#594). One the app has a hint for is of
+            // SCP as a whole, and the upload would meet it too.
+            TransferError::Scp(ScpError::Refused {
+                message,
+                hint: None,
+            }) => {
+                if says_it_is_gone(&message) {
+                    TransferError::ChangedSinceOpened {
+                        reason: NO_LONGER_THERE.into(),
+                    }
+                } else {
+                    TransferError::NotReadAgain { reason: message }
+                }
+            }
+            error => error,
+        })),
     };
     connection.close().await;
     read
+}
+
+/// Whether a device's refusal to send a file says that there is none. Only
+/// words known to mean that: `sh: scp: not found` is of the program.
+fn says_it_is_gone(message: &str) -> bool {
+    let message = message.to_lowercase();
+    ["no such file", "file not found"]
+        .iter()
+        .any(|words| message.contains(words))
 }
 
 async fn scp_upload(

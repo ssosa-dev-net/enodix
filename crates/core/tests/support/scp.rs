@@ -36,6 +36,8 @@ pub enum ScpQuirk {
     /// no longer sent, and the channel stays open (a device that stopped
     /// answering).
     StallMidway,
+    /// A fetch is refused in these words, while a send goes through.
+    FetchRefused(&'static str),
 }
 
 /// What the server's SCP does.
@@ -425,6 +427,14 @@ async fn send(link: &mut Link, asked: &str, source: &Path, mode: &ScpMode) -> bo
     let preserve = mode.preserve;
     let preamble = mode.fetch_preamble.as_deref();
     if link.byte().await != Some(0) {
+        return false;
+    }
+    let refused = mode.quirks.iter().find_map(|quirk| match quirk {
+        ScpQuirk::FetchRefused(words) => Some(*words),
+        _ => None,
+    });
+    if let Some(words) = refused {
+        link.refuse(words).await;
         return false;
     }
     // Read a piece at a time, so that a large file is never in memory.

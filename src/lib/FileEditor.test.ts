@@ -233,6 +233,32 @@ test("a file that changed on the device asks before it is overwritten, Cancel fi
   expect(question()).toBeNull();
 });
 
+test("a file the device would not give back asks in its words, and is not said to have changed", async () => {
+  shell.answer("files_edit_save", (args) =>
+    (args.options as { overwrite: boolean }).overwrite
+      ? SAVED
+      : { kind: "unread", reason: "%Error 5 on flash:" },
+  );
+  await openEditor();
+  await type("mine\n");
+  await click("[data-files-editor-action=save]");
+  expect(question()).toBe("unread");
+  const said = target.querySelector(
+    "[data-files-editor-question]",
+  )!.textContent;
+  expect(said).toContain("%Error 5 on flash:");
+  expect(said).not.toContain("changed on the device");
+  expect(
+    document.activeElement?.getAttribute("data-files-editor-confirm"),
+  ).toBe("cancel");
+  await click("[data-files-editor-confirm=confirm]");
+  expect(shell.called("files_edit_save")[1]!.args.options).toEqual({
+    overwrite: true,
+    direct: false,
+  });
+  expect(question()).toBeNull();
+});
+
 test("a device that cannot rename asks before a direct write", async () => {
   shell.answer("files_edit_save", (args) =>
     (args.options as { direct: boolean }).direct
