@@ -1198,7 +1198,8 @@ impl FileBrowsers {
 
     /// As [`Self::add_keeping`]; `times` says whether the browser's
     /// [`Self::keep_times`] choice applies (the editor's scratch files
-    /// have no time worth keeping).
+    /// have no time worth keeping). A transfer that asks for its source's
+    /// time itself (a synchronisation's) keeps it either way.
     fn add_with(
         &self,
         id: BrowserId,
@@ -1213,7 +1214,7 @@ impl FileBrowsers {
             (slot.check.clone(), slot.owner.unwrap_or(u64::MAX))
         };
         let scp = link.protocol() == Protocol::Scp;
-        // SFTP sets the time after the transfer; SCP only sends it, with
+        // SFTP sets the time as part of the transfer; SCP only sends it, with
         // `-p`, which is its own choice (a device may refuse it).
         let times = times
             && match scp {
@@ -1231,6 +1232,7 @@ impl FileBrowsers {
             .into_iter()
             .map(|(name, transfer)| {
                 // The tab keeps a partial file to go on from (#164).
+                let times = times || transfer.keep_time;
                 let transfer = transfer.keep_part(keep).keeping_time(times);
                 // An upload is checked on the device once sent; a download
                 // only when it went on from a part (#359).

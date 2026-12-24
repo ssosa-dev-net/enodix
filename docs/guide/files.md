@@ -102,7 +102,8 @@ hidden files included, each with its size, time and permissions.
   that refuses leaves the file with the time of the transfer, and the
   transfer's row says so. The choice is the tab's: it holds while the tab is
   open and across a reconnect, and starts on again with the next tab. It
-  applies to the files of a folder upload or download as well, and not to the
+  applies to the files of a folder upload or download as well; **Synchronise**
+  keeps times whatever is chosen here. It does not apply to the
   editor's saves (which write a scratch file). It does not touch a file's
   mode: an upload keeps the mode of the file it replaces, as before, and a
   new file gets the device's default. Over SCP nothing is asked of the device
@@ -225,7 +226,10 @@ hidden files included, each with its size, time and permissions.
   Deleted files are gone: there is no bin. Files copied keep the time of the
   file they came from, so comparing again right after finds nothing to do (a
   device that refuses to set times makes the next run copy those files
-  again). The run is one row, like a folder's, with Cancel folder and a
+  again). That time is the one the file had when its copy began, set before
+  the copy gets its name (on a device that cannot rename, right after the last
+  byte): a file edited on either side during or after its
+  copy shows in the next comparison. The run is one row, like a folder's, with Cancel folder and a
   summary that counts the deletions. Cancel stops the copies and deletes
   nothing.
 - Above the listing the tab shows the **free space** of the folder shown

@@ -181,20 +181,6 @@ impl Link {
         }
     }
 
-    /// The app gave the file at `path` the time `modified`: its note, if it
-    /// has one, says so too.
-    pub(super) async fn time_set(&self, path: &str, modified: SystemTime) {
-        if let Ok(Some(note)) = self.upload_note(path).await {
-            let sent = Sent {
-                path: note.path,
-                size: note.size,
-                modified: seconds(modified),
-                checking: note.checking,
-            };
-            let _ = self.note_upload(Some(sent)).await;
-        }
-    }
-
     async fn note_upload(&self, sent: Option<Sent>) -> Result<(), String> {
         let (Some(device), Some(sent)) = (self.device(), sent) else {
             return Ok(());
