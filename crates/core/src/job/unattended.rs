@@ -414,6 +414,7 @@ impl JobPlan {
                 // Advice, and how the lines are shown.
                 platform_warning: _,
                 host_keys: _,
+                legacy_crypto: _,
                 differs: _,
             } = host;
             let HostWork {

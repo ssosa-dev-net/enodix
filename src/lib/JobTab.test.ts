@@ -12,6 +12,7 @@ import { apply, liveJobs } from "./jobs.svelte";
 import { stateText, type JobStep, type ShownPlan } from "./jobs";
 import type { PlatformInUse, WorkspaceView } from "./workspace";
 import { inventory } from "./inventory.svelte";
+import { policy, type PolicyView } from "./policy.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
 
 const MINE: PlatformInUse = {
@@ -948,4 +949,65 @@ test("pre-flight names the hosts whose folder's settings have a problem (#514)",
   ]);
   // Advice only: the job can start.
   expect(start().disabled).toBe(false);
+});
+
+describe("the hosts with Legacy crypto on, for a script's libraries (#496)", () => {
+  const SCRIPT: JobStep = { kind: "script", path: "show.py" };
+  const notice = () => document.querySelector("[data-job-legacy-crypto]");
+  const text = () => notice()?.textContent?.replace(/\s+/g, " ").trim();
+
+  afterEach(() => {
+    policy.view = null;
+  });
+
+  async function preflight(kind: JobKind, step: JobStep, legacy: boolean[]) {
+    const plan = planned(1, step, true);
+    plan.hosts = legacy.map((legacyCrypto, index) => ({
+      ...plan.hosts[0],
+      id: `r${index}.yaml`,
+      name: `r${index}`,
+      legacyCrypto: legacyCrypto || undefined,
+    }));
+    const subject = addDraft({
+      kind,
+      target: { kind: "folder", path: "" },
+      label: "lab",
+      planned: plan,
+    });
+    component = mount(JobTab, {
+      target: document.body.appendChild(document.createElement("div")),
+      props: { subject, onclose: () => {} },
+    });
+    await settle();
+  }
+
+  test("pre-flight names them and what reaches them", async () => {
+    await preflight("script", SCRIPT, [true, false, true]);
+    expect(text()).toContain("2 hosts have Legacy crypto on: r0, r2.");
+    expect(text()).toContain("cannot reach a device that has only SHA-1");
+    expect(text()).toContain("A snippet job reaches it");
+  });
+
+  test("filling in says such a device reports nothing", async () => {
+    await preflight("enrich", { kind: "enrich" }, [true]);
+    expect(text()).toContain("1 host has Legacy crypto on: r0.");
+    expect(text()).toContain("reports nothing here");
+  });
+
+  test("no other job is named where the organisation forbids it", async () => {
+    policy.view = {
+      report: { settings: [{ setting: "legacy_crypto", rule: "forbidden" }] },
+      preferences: [],
+      settings: [],
+    } as unknown as PolicyView;
+    await preflight("script", SCRIPT, [true]);
+    expect(text()).toContain("Your organisation does not allow");
+    expect(text()).not.toContain("snippet job");
+  });
+
+  test("nothing is said without such a host", async () => {
+    await preflight("script", SCRIPT, [false]);
+    expect(document.querySelector("[data-job-summary]")).not.toBe(null);
+    expect(notice()).toBe(null);
+  });
 });

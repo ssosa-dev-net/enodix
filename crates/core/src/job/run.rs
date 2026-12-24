@@ -1070,6 +1070,10 @@ impl HostRunner {
             .and_then(Console::serial_port)
             .map(str::to_string);
         let state = tokio::select! {
+            // The cancel first: it also breaks off the login that other
+            // hosts wait for, and they would end as not tried.
+            biased;
+            () = cancelled => HostState::Cancelled,
             state = async {
                 if let Some(port) = &port {
                     self.state(HostState::WaitingForPort { port: port.clone() });
@@ -1107,7 +1111,6 @@ impl HostRunner {
                 }
                 self.drive(&host, &mut session, Open::Connect).await
             } => state,
-            () = cancelled => HostState::Cancelled,
         };
         let result = self.finish(host, session, state).await;
         drop(permit);

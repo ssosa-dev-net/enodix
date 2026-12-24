@@ -577,6 +577,12 @@ pub struct PlannedHost {
     /// in or file job (the script picks its own way; files go over SSH).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<Protocol>,
+    /// For a script or fill in job, whose Python libraries make their own
+    /// SSH connection: the host is reached over SSH and has legacy crypto on
+    /// (#496). Pre-flight names it, since those libraries no longer have the
+    /// algorithms the switch is for.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_crypto: bool,
     /// Telnet runs over TLS for it (#133): encrypted, so pre-flight does
     /// not mark it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1933,6 +1939,9 @@ fn plan_hosts(
                     address: host.host.address.clone(),
                     protocol: matches!(step, JobStep::Snippet { .. } | JobStep::ConfigBackup)
                         .then_some(host.settings.protocol.value),
+                    legacy_crypto: step.runs_script()
+                        && host.settings.protocol.value == Protocol::Ssh
+                        && host.settings.legacy_crypto.value,
                     tls: host.settings.protocol.value == Protocol::Telnet
                         && host.settings.telnet_tls.value,
                     serial_port: work
