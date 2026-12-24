@@ -107,7 +107,8 @@ pub(super) fn to_text(document: &Mapping) -> Result<String, Error> {
         text.push_str(written);
         text.push_str(part.strip_prefix(&format!("{index}n")).unwrap_or(part));
     }
-    // Refused rather than written changed. No known document gets here.
+    // Refused rather than written changed. Only a tag that imitates a mark is
+    // known to get here.
     match parse(&text)? {
         Value::Mapping(read) if read == *document => Ok(text),
         _ => Err(Error::custom("its values cannot be kept as written")),
