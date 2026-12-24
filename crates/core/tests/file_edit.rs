@@ -7,13 +7,13 @@
 mod support;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use enodix_core::files::{
     sweep_edit_scratch, BrowserEvent, BrowserId, EditError, EditOpened, FileBrowsers, LineEnding,
-    Outcome, SaveOptions, SaveOutcome, Status, TextEncoding, EDIT_MAX_BYTES, PARALLEL_DEFAULT,
-    SCRATCH_KEPT,
+    Outcome, SaveOptions, SaveOutcome, Status, TextEncoding, TransferId, TransferWatch,
+    EDIT_MAX_BYTES, PARALLEL_DEFAULT, SCRATCH_KEPT,
 };
 use support::scp::ScpQuirk;
 use support::{known_hosts, TestSshServer, WAIT};
@@ -755,11 +755,41 @@ async fn over_scp_a_changed_file_is_found_by_reading_it_again() {
     ));
 }
 
-/// #525: over SCP one transfer runs at a time, and the file is read again
-/// when the save's turn comes, not before it waits.
+/// Waits until `upload` left the queue and moved bytes (or ended).
+async fn under_way(upload: &TransferWatch) {
+    tokio::time::timeout(WAIT, async {
+        while !matches!(
+            upload.status(),
+            Status::Running { done: 1.., .. } | Status::Finished(_)
+        ) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the upload runs");
+}
+
+/// An upload that stops half way and holds the only turn SCP has; later
+/// transfers go through once it is cancelled.
+async fn stalled_over_scp(
+    server: &TestSshServer,
+    browsers: &FileBrowsers,
+    id: BrowserId,
+    remote: &Path,
+    file: PathBuf,
+) -> TransferId {
+    server.scp_quirk(ScpQuirk::StallMidway);
+    let (added, upload) = browsers.upload(id, "/", vec![file]).unwrap().remove(0);
+    under_way(&upload).await;
+    server.serve_scp(remote);
+    added.id
+}
+
+/// #525: over SCP one transfer runs at a time, and a save that waits reads
+/// the file when its turn comes.
 #[tokio::test]
 async fn over_scp_a_change_made_while_the_save_waits_is_not_overwritten() {
-    for (theirs, reason_says) in [("a colleague's\n", "14 bytes"), ("b\n", "contents")] {
+    for (theirs, reason_says) in [("a colleague's\n", "bytes"), ("b\n", "contents")] {
         let remote = TempDir::new().unwrap();
         let path = remote.path().join("run.cfg");
         fs::write(&path, "a\n").unwrap();
@@ -769,24 +799,14 @@ async fn over_scp_a_change_made_while_the_save_waits_is_not_overwritten() {
         let (server, browsers, id, _events) = scp_only(remote.path()).await;
         let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
 
-        // An upload that stops half way holds the only turn.
-        server.scp_quirk(ScpQuirk::StallMidway);
-        let (added, mut upload) = browsers.upload(id, "/", vec![image]).unwrap().remove(0);
-        tokio::time::timeout(WAIT, async {
-            while !matches!(upload.status(), Status::Running { done, .. } if done > 0) {
-                upload.changed().await;
-            }
-        })
-        .await
-        .expect("the upload runs");
-        server.serve_scp(remote.path());
+        let stalled = stalled_over_scp(&server, &browsers, id, remote.path(), image).await;
         let options = SaveOptions::default();
         let saving = save(&browsers, id, "/run.cfg", &opened, "mine\n", options);
         tokio::pin!(saving);
         let waited = tokio::time::timeout(Duration::from_millis(300), &mut saving).await;
         assert!(waited.is_err(), "it waits for its turn: {waited:?}");
         fs::write(&path, theirs).unwrap();
-        assert!(browsers.cancel_transfer(added.id));
+        assert!(browsers.cancel_transfer(stalled));
 
         match saving.await.unwrap() {
             SaveOutcome::Changed { reason } => assert!(reason.contains(reason_says), "{reason}"),
@@ -794,6 +814,42 @@ async fn over_scp_a_change_made_while_the_save_waits_is_not_overwritten() {
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), theirs);
     }
+}
+
+/// #525: over SCP no other transfer runs between the look at the file and
+/// the write. An upload added after the save used to, and a change made
+/// during it was overwritten.
+#[tokio::test]
+async fn over_scp_a_change_made_during_the_next_upload_is_not_overwritten() {
+    let remote = TempDir::new().unwrap();
+    let path = remote.path().join("run.cfg");
+    fs::write(&path, "a\n").unwrap();
+    let local = TempDir::new().unwrap();
+    let images = ["first.bin", "next.bin"].map(|name| local.path().join(name));
+    for image in &images {
+        fs::write(image, vec![7u8; 8 * 1024 * 1024]).unwrap();
+    }
+    let [first, next] = images;
+    let (server, browsers, id, _events) = scp_only(remote.path()).await;
+    let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
+
+    let stalled = stalled_over_scp(&server, &browsers, id, remote.path(), first).await;
+    let options = SaveOptions::default();
+    let saving = save(&browsers, id, "/run.cfg", &opened, "mine\n", options);
+    tokio::pin!(saving);
+    let waited = tokio::time::timeout(Duration::from_millis(300), &mut saving).await;
+    assert!(waited.is_err(), "it waits for its turn: {waited:?}");
+    let (_, next) = browsers.upload(id, "/", vec![next]).unwrap().remove(0);
+    assert!(browsers.cancel_transfer(stalled));
+
+    let change = async {
+        under_way(&next).await;
+        fs::write(&path, "a colleague's\n").unwrap();
+    };
+    let (saved, ()) = tokio::join!(saving, change);
+    // It was written before the change, which is there now.
+    assert!(matches!(saved, Ok(SaveOutcome::Saved { .. })), "{saved:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a colleague's\n");
 }
 
 #[tokio::test]
