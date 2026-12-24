@@ -40,7 +40,7 @@
 //! its connection reset, with a [`TunnelEvent::Failed`] saying so. Whatever
 //! else ends a connection before the device has ended it (the jump host's
 //! connection lost, the tunnels closed) resets it too, so that a program
-//! never takes what it got for all there was.
+//! does not take what it got for all there was.
 //!
 //! The tunnels the app opens for its script jobs (#125) use connections it
 //! shares, so each new connection looks again at the chain it goes over
@@ -775,15 +775,18 @@ fn reset_if_cut_off(socket: &TcpStream) {
     let _ = socket2::SockRef::from(socket).set_linger(Some(Duration::ZERO));
 }
 
-/// `socket` has all the device sent, and its end: dropped, it ends in the
-/// ordinary way, as a reset could take back what is not read yet.
+/// `socket` has all the device sent, and is about to be told its end:
+/// dropped, it ends in the ordinary way, as a reset could take back what is
+/// not read yet. Before the end, as macOS takes no option of a socket that
+/// both sides have shut down.
 fn ended_whole(socket: &TcpStream) {
     let _ = socket2::SockRef::from(socket).set_linger(None);
 }
 
 /// Moves bytes both ways between `socket` and the device's connection
 /// `device` (through a proxy, or a proxy command's) until both sides end.
-/// If that is cut off before the device ended its side, `socket` is reset.
+/// If that is cut off before the device ended its side, `socket` is reset;
+/// but a proxy command that dies looks like a device that ended.
 async fn pump_socket<D>(mut socket: TcpStream, device: D) -> Result<(), String>
 where
     D: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -794,8 +797,8 @@ where
     let (mut from_device, mut to_device) = tokio::io::split(device);
     let writing = async {
         tokio::io::copy(&mut from_device, &mut to_client).await?;
-        to_client.shutdown().await?;
         ended_whole(to_client.as_ref());
+        to_client.shutdown().await?;
         Ok(())
     };
     let sending = async {
@@ -954,8 +957,8 @@ async fn move_bytes(
             }
             unread.take(MESSAGE_COST);
         }
-        let _ = to_client.shutdown().await;
         ended_whole(to_client.as_ref());
+        let _ = to_client.shutdown().await;
         true
     };
     // Until the program has sent all it had; `false` if it broke off.

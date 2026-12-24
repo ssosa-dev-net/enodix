@@ -340,8 +340,17 @@ async fn a_complete_download_ends_in_the_ordinary_way_though_the_connection_is_l
     ];
     let (id, _events) = open(&manager, server.target(), forwards).await;
     let ports: Vec<u16> = statuses(&manager, id).iter().map(listening).collect();
+    // Its program has nothing more to say, and is told of the end last.
+    let mut asked = TcpStream::connect(("127.0.0.1", ports[0])).await.unwrap();
+    asked.shutdown().await.unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(WAIT, asked.read_to_end(&mut answer))
+        .await
+        .expect("the answer did not end")
+        .unwrap();
+    assert_eq!(answer.len(), SENT);
+    // These programs have not ended their own half when it is lost.
     let mut whole = TcpStream::connect(("127.0.0.1", ports[0])).await.unwrap();
-    // This one's program has not ended its own half when it is lost.
     let mut half = TcpStream::connect(("127.0.0.1", ports[1])).await.unwrap();
     how_it_ends(&mut half).await.unwrap();
     // The last of the file, and its end, are there to be read.
