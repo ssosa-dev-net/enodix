@@ -39,17 +39,17 @@ the versions you have stay as they are. That is when:
   Lines the platform ignores (below) do not count, and a line further in,
   such as one of a banner, is part of the configuration.
 - **It is not whole.** `ios`, `eos` and `frr` end every configuration with a
-  line `end`: one that ends with another line was cut off. `nxos` has no such
-  line, so there a configuration has at least 6 lines, without blank and
-  ignored ones. `junos` and `srlinux` have neither check.
+  line `end`: one that ends with another line was cut off (log messages the
+  device showed after it do not count). `nxos` has no such line, so there a
+  configuration has at least 6 lines, without blank and ignored ones. `junos` and `srlinux` have neither check.
 - **It cannot be told where it ended**: the device showed nothing, never came
   back to its prompt, or showed more than the app keeps of a host's output.
 
-If your devices end their configurations otherwise, or your show-config
-command prints something else (`show running-config | json`), say so under
-**Platform definitions** in the Hosts view (**End of a configuration** and
-**Least configuration lines**), or in `_platforms.yaml`. An empty value turns
-a built-in check off:
+If your devices end their configurations otherwise (an ASA that uses the `ios`
+platform ends with `: end`), or your show-config command prints something else
+(`show running-config | json`), say so under **Platform definitions** in the
+Hosts view (**End of a configuration** and **Least configuration lines**), or
+in `_platforms.yaml`. An empty value turns a built-in check off:
 
 ```yaml
 huawei:

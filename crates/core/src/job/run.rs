@@ -1612,7 +1612,7 @@ impl HostRunner {
         if config.is_empty() {
             return Err(format!("{command:?} showed nothing to back up"));
         }
-        let answer = Answer::of(&config, ignored.as_ref());
+        let answer = Answer::of(&config, ignored.as_ref(), &prompt);
         if let Some(error) = answer.refusal(patterns.errors.as_ref()) {
             return Err(format!(
                 "{command:?} showed only an error, not a configuration: {error:?}"
@@ -2400,23 +2400,31 @@ fn said_after(shown: &str, command: &str) -> String {
 
 /// The lines of what the show-config command showed that count when asking
 /// whether it is a configuration (#512): trimmed, without blank and ignored
-/// ones (the time and load some devices put above every answer).
+/// ones (the time and load some devices put above every answer), and without
+/// the log messages a device showed after it (a console logs to itself, and
+/// holds a message back until the output ends) with the prompt drawn again.
 struct Answer<'a>(Vec<&'a str>);
 
 impl<'a> Answer<'a> {
-    /// An answer of at most this many lines is quoted in the reason it is
-    /// refused for: any longer, it may be a configuration, with secrets.
-    const QUOTED: usize = 3;
+    /// An answer of at most this many lines and bytes is quoted in the
+    /// reason it is refused for, the secrets the app knows masked: any
+    /// longer, it is likelier a configuration than a message.
+    const QUOTED: (usize, usize) = (3, 200);
 
-    fn of(config: &'a str, ignored: Option<&Regex>) -> Self {
-        Self(
-            config
-                .lines()
-                .filter(|line| !ignored.is_some_and(|ignored| ignored.is_match(line)))
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .collect(),
-        )
+    fn of(config: &'a str, ignored: Option<&Regex>, prompt: &str) -> Self {
+        let mut lines: Vec<&str> = config
+            .lines()
+            .filter(|line| !ignored.is_some_and(|ignored| ignored.is_match(line)))
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        while lines
+            .last()
+            .is_some_and(|line| *line == prompt.trim() || log_message(line))
+        {
+            lines.pop();
+        }
+        Self(lines)
     }
 
     /// The device's error, when the answer is one: every line a `%`
@@ -2451,10 +2459,17 @@ impl<'a> Answer<'a> {
         least: Option<usize>,
     ) -> Option<String> {
         let count = self.0.len();
+        let text = self.0.join("\n");
         let showed = match count {
             0 => "showed no line of a configuration".to_string(),
-            1..=Self::QUOTED => format!("showed only {:?}", self.0.join(" ")),
+            1 => "showed 1 line".to_string(),
             _ => format!("showed {count} lines"),
+        };
+        let showed = if count > 0 && count <= Self::QUOTED.0 && text.len() <= Self::QUOTED.1 {
+            let masked = crate::configs::mask_secrets(&text);
+            format!("showed only {:?}", masked.trim().replace('\n', " "))
+        } else {
+            showed
         };
         if let Some(end) = end {
             if !self.0.last().is_some_and(|last| end.is_match(last)) {
@@ -2471,6 +2486,18 @@ impl<'a> Answer<'a> {
         }
         None
     }
+}
+
+/// Whether `line` is a log message as Cisco's and Arista's devices show it
+/// (`*Dec 23 10:00:00.123: %LINK-3-UPDOWN: Interface ...`).
+fn log_message(line: &str) -> bool {
+    static MESSAGE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    MESSAGE
+        .get_or_init(|| {
+            Regex::new(r"(^|\s)%[A-Z][A-Z0-9_]*(-[A-Z0-9_]+)*-[0-7]-[A-Z0-9_]+:")
+                .expect("a valid pattern")
+        })
+        .is_match(line)
 }
 
 /// Why a host stopped at the line `found`, which the device printed after

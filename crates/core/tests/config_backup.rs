@@ -643,7 +643,7 @@ async fn a_banner_like_an_error_is_part_of_the_configuration() {
 }
 
 /// A configuration that stops before its last line is not kept (#512), nor
-/// is any other answer without it; what may hold a secret is not quoted.
+/// is any other answer without it; no secret is in the reason.
 #[tokio::test]
 async fn a_configuration_that_stops_before_its_end_keeps_nothing() {
     let end = "stopped before the end of the configuration: the last line of one matches \"^end$\"";
@@ -663,6 +663,20 @@ async fn a_configuration_that_stops_before_its_end_keeps_nothing() {
         assert!(reason.contains(&format!("(config_end of the platform {platform})")));
         assert!(!reason.contains("hunter2"), "{reason}");
 
+        // A few lines are quoted, secrets masked; a long one is not.
+        server.set_answer(
+            "show running-config",
+            "username admin privilege 15 secret 5 $1$abcd$hunter2hunter2hunter2x\n",
+        );
+        let reason = refused_backup(&workspace, &store, &configs).await;
+        assert!(reason.contains("showed only \"username admin"), "{reason}");
+        assert!(!reason.contains("hunter2"), "{reason}");
+        let long = format!("{{\"cmds\": \"{}\"}}\n", "hunter2".repeat(60));
+        server.set_answer("show running-config", &long);
+        let reason = refused_backup(&workspace, &store, &configs).await;
+        assert!(reason.contains("showed 1 line and"), "{reason}");
+        assert!(!reason.contains("hunter2"), "{reason}");
+
         // An error no pattern knows.
         server.set_answer("show running-config", "The disk is full.\n");
         let reason = refused_backup(&workspace, &store, &configs).await;
@@ -676,6 +690,28 @@ async fn a_configuration_that_stops_before_its_end_keeps_nothing() {
         let report = back_up(plan(&workspace, &store, &site()), &configs).await;
         outcome(&report, "Site/r1.yaml");
     }
+}
+
+/// A log message that a console shows once the output has ended, and the
+/// prompt it draws again, do not hide the end of a whole configuration; one
+/// cut short stays so.
+#[tokio::test]
+async fn a_log_message_after_the_configuration_does_not_hide_its_end() {
+    let logged = "r1#\n*Dec 23 10:00:00.123: %LINK-3-UPDOWN: Interface GigabitEthernet1, changed state to up\n\
+                  Dec 23 10:00:01 r1 Ebra: %LINEPROTO-5-UPDOWN: Line protocol on Interface Ethernet1, changed state to up\n";
+    let server = TestSshServer::start_device("r1").await;
+    let temp = TempDir::new().unwrap();
+    let (workspace, store) = one_device_on(&temp, &server, "ios", "");
+    let configs = ConfigStore::new(temp.path().join("configs"));
+
+    let cut = WHOLE.strip_suffix("end\n").unwrap();
+    server.set_answer("show running-config", &format!("{cut}{logged}"));
+    let reason = refused_backup(&workspace, &store, &configs).await;
+    assert!(reason.contains("before the end"), "{reason}");
+
+    server.set_answer("show running-config", &format!("{WHOLE}{logged}"));
+    let report = back_up(plan(&workspace, &store, &site()), &configs).await;
+    outcome(&report, "Site/r1.yaml");
 }
 
 /// NX-OS ends its configurations with no line of their own: only too few

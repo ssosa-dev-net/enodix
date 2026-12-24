@@ -10,9 +10,11 @@ Fixed
 - A config backup that stops before the end of the configuration fails
   instead of being kept: `ios`, `eos` and `frr` configurations must end with
   `end`, and `nxos` ones have at least 6 lines. A platform definition can say
-  so for your own platforms with `config_end` and `config_min_lines`. If your
-  workspace changes the show-config command of `ios`, `eos`, `frr` or `nxos`
-  to one that prints something else, clear them there [512].
+  so for your own platforms with `config_end` and `config_min_lines`. Hosts
+  that use one of these platforms and end their configuration otherwise now
+  fail: another kind of device (an ASA on `ios` ends with `: end`), or a
+  show-config command your workspace changed to one that prints something
+  else. Set or clear `config_end` for them [512].
 - A snippet job stops at the first line when the login may not run it
   (`Command authorization failed.`, `% Authorization failed.`,
   `% Permission denied for the role`, `Error: AAA authorization failed`).
@@ -23,6 +25,7 @@ Changed
 - A config backup that keeps a version with less than half the lines of the
   one before says so in the job, in the run and in `enodix-cli` [512].
 - A workspace that changes the built-in `ios`, `eos`, `frr` or `nxos`
-  definition is asked to approve it once more, and a scheduled snippet on
-  `ios`, `eos` or `nxos` hosts to have its new digest reviewed, because these
-  definitions gained patterns [512].
+  definition is asked to approve it once more, because these definitions
+  gained patterns: until you do, jobs, backups on login and scheduled runs
+  leave its hosts out. A scheduled snippet on `ios`, `eos` or `nxos` hosts
+  asks to have its new digest reviewed too [512].
