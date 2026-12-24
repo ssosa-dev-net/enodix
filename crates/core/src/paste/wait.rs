@@ -134,7 +134,7 @@ impl PasteWaits {
             };
             tokio::select! {
                 output = waiter.watch.next() => match output {
-                    Some(bytes) => waiter.screen.push(&bytes),
+                    Some(bytes) => drop(waiter.screen.push(&bytes)),
                     None => return LineWait::SessionEnded,
                 },
                 () = tokio::time::sleep_until(until) => {
