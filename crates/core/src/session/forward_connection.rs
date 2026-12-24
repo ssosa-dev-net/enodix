@@ -99,8 +99,9 @@ pub enum ForwardConnectionEvent {
     /// Every forward as it is now, those not open included.
     Forwards { forwards: Vec<ForwardStatus> },
     /// Logged in, and each forward to open was started: its state says how
-    /// that went, or that the device has yet to answer (a remote one). `kept`: the login the user typed got in, and is kept to
-    /// connect again ([`ForwardConnections::again`]).
+    /// that went, or that the device has yet to answer (a remote one).
+    /// `kept`: the login the user typed got in, and is kept to connect
+    /// again ([`ForwardConnections::again`]).
     Connected { kept: bool },
     /// It could not be opened (given up included): why. `kept`: the login
     /// the user typed is kept to connect again, as nothing of it was sent;

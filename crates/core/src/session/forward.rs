@@ -30,6 +30,7 @@
 //! lists them.
 
 use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -545,8 +546,9 @@ impl Forwards {
     /// reported failed.
     ///
     /// The local and dynamic ones come first and listen once this returns.
-    /// The remote ones are only asked for by then, all at the same time:
-    /// each is [`ForwardState::Waiting`] until the device answers, which may
+    /// The remote ones are only asked for by then, in the order listed (of
+    /// two for one port of the device, the first gets it) and without
+    /// waiting for an answer in between: each is [`ForwardState::Waiting`] until the device answers, which may
     /// take it a connect timeout and holds up nothing else (#528).
     ///
     /// Dropped halfway, what listens already is still this one's to end
@@ -673,13 +675,15 @@ impl Forwards {
             channels,
             places: Arc::new(Semaphore::new(REMOTE_CONNECTIONS_MAX)),
         });
-        // Started with the lock held: it says how it went after this has
-        // said that it waits.
-        let task = tokio::spawn(request_and_serve(
+        // Its task is started with the lock held: it says how it went after
+        // this has said that it waits.
+        let answer = device.tcpip_forward(forward.remote_bind_address(), forward.port.into());
+        let task = tokio::spawn(answered_and_serve(
             forward,
-            device,
+            answer,
             carried,
             target,
+            device.timeout(),
             Arc::downgrade(self),
             self.unread.clone(),
         ));
@@ -1037,21 +1041,20 @@ async fn carry(
     pump(socket, channel, unread).await
 }
 
-/// Asks `device` to listen for the remote forward `forward`, says how that
-/// went, and carries the connections it takes there ([`serve_remote`]). If
-/// the connection to the device is lost first, says nothing: every forward
-/// ends with it.
-async fn request_and_serve(
+/// Waits for the device's `answer` about the remote forward `forward`, says
+/// what it was, and carries the connections the device takes there
+/// ([`serve_remote`]). If the connection to the device is lost first, says
+/// nothing: every forward ends with it.
+async fn answered_and_serve(
     forward: PortForward,
-    device: DeviceConnection,
+    answer: impl Future<Output = Result<u32, NotGranted>>,
     channels: mpsc::UnboundedReceiver<(Forwarded, OwnedSemaphorePermit)>,
     target: Vec<SocketAddr>,
+    timeout: std::time::Duration,
     forwards: std::sync::Weak<Forwards>,
     unread: Arc<AtomicUsize>,
 ) {
-    let answer = device
-        .tcpip_forward(&forward.remote_bind_address(), u32::from(forward.port))
-        .await;
+    let answer = answer.await;
     {
         let Some(forwards) = forwards.upgrade() else {
             return;
@@ -1063,7 +1066,6 @@ async fn request_and_serve(
             Err(NotGranted::Because(reason)) => return forwards.not_granted(&forward, &reason),
         }
     }
-    let timeout = device.timeout();
     serve_remote(channels, forward.name, target, timeout, forwards, unread).await;
 }
 

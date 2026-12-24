@@ -875,7 +875,8 @@ pub enum SessionEvent {
     /// The session's port forwards ([`OpenOptions::forwards`]) as they are
     /// now: sent once they listen (a remote one may wait for the device's
     /// answer still), after each change (one stopped, a connection through
-    /// one that failed), and empty when the connection ends. [`SessionManager::forwards`] gives the same list.
+    /// one that failed), and empty when the connection ends.
+    /// [`SessionManager::forwards`] gives the same list.
     Forwards(Vec<ForwardStatus>),
     /// How the XMODEM, YMODEM or ZMODEM transfer started with
     /// [`SessionManager::start_transfer`] stands: sent as it starts, as

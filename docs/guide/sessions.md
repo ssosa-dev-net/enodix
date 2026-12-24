@@ -1450,10 +1450,10 @@ that forward alone, and says so.
 The forwards hold up neither the prompt nor each other. Local and dynamic
 ones listen as soon as the session connects. A remote one needs the device's
 answer, and is listed as **Waiting for the device to answer** until it comes;
-while nothing else is open the header shows **Forwards waiting**. When the
-device has not answered within the host's connect timeout, the list says that
-the forward is not open and why. It is asked for again when the session
-reconnects.
+while none is open the header shows **Forwards waiting**, or **Forwards not
+open** once one has failed. When the device has not answered within the
+host's connect timeout, the list says that the forward is not open and why.
+It is asked for again when the session reconnects.
 
 Local and dynamic forwards listen on `127.0.0.1` (or `::1`) only, never on
 the network. While one is open, **any program on this computer can use its

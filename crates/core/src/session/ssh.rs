@@ -6,6 +6,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -743,51 +744,70 @@ impl DeviceConnection {
 
     /// Asks the device to listen on `address` port `port` and send back
     /// what it takes there (`tcpip-forward`): the port it listens on (the
-    /// one it picked, for 0), or why it does not.
+    /// one it picked, for 0), or why it does not. It is asked by the time
+    /// this returns, so several requests reach it in the order they were
+    /// made; the future is its answer.
     /// A device that answers once nobody waits for it, after the connect
-    /// timeout or because this was dropped, is told to listen no more (the
+    /// timeout or because the future was dropped, is told to listen no more (the
     /// request runs on in its own task): it is never left listening for a
     /// forward nobody carries.
-    pub(super) async fn tcpip_forward(
+    pub(super) fn tcpip_forward(
         &self,
-        address: &str,
+        address: String,
         port: u32,
-    ) -> Result<u32, forward::NotGranted> {
+    ) -> impl Future<Output = Result<u32, forward::NotGranted>> + Send + 'static {
         let connection = self.connection.clone();
-        let address = address.to_owned();
+        let asked = address.clone();
+        // Not held back by tokio's budget: its first poll always queues it.
+        let mut asking = Box::pin(tokio::task::unconstrained(async move {
+            connection.tcpip_forward(asked, port).await
+        }));
+        // russh queues the request when this is first polled, before it
+        // waits for the answer: done here, not when the task below first
+        // runs. That task polls it again, so nobody needs to be woken yet.
+        let first = asking
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
         let (answer, mut answered) = oneshot::channel();
+        let connection = self.connection.clone();
         tokio::spawn(async move {
-            let given = connection.tcpip_forward(address.clone(), port).await;
+            let given = match first {
+                Poll::Ready(given) => given,
+                Poll::Pending => asking.await,
+            };
             if let Err(Ok(given)) = answer.send(given) {
                 let cancelled = if port == 0 { given } else { port };
                 let _ = connection.cancel_tcpip_forward(address, cancelled).await;
             }
         });
-        let answer = match tokio::time::timeout(self.timeout, &mut answered).await {
-            Ok(answer) => answer.ok(),
-            Err(_) => {
-                // Closed first, so that an answer coming right now is either
-                // taken here or cancelled there.
-                answered.close();
-                match answered.try_recv() {
-                    Ok(answer) => Some(answer),
-                    Err(_) => {
-                        return Err(forward::NotGranted::Because(format!(
-                            "no answer within {} s",
-                            self.timeout.as_secs_f64()
-                        )))
+        let timeout = self.timeout;
+        async move {
+            let answer = match tokio::time::timeout(timeout, &mut answered).await {
+                Ok(answer) => answer.ok(),
+                Err(_) => {
+                    // Closed first, so that an answer coming right now is
+                    // either taken here or cancelled there.
+                    answered.close();
+                    match answered.try_recv() {
+                        Ok(answer) => Some(answer),
+                        Err(_) => {
+                            return Err(forward::NotGranted::Because(format!(
+                                "no answer within {} s",
+                                timeout.as_secs_f64()
+                            )))
+                        }
                     }
                 }
+            };
+            match answer {
+                Some(Ok(port)) => Ok(port),
+                Some(Err(russh::Error::RequestDenied)) => Err(forward::NotGranted::Because(
+                    "it does not allow it, or the port is taken there".into(),
+                )),
+                // russh has no other error for it than that the connection
+                // has ended.
+                Some(Err(_)) | None => Err(forward::NotGranted::ConnectionLost),
             }
-        };
-        match answer {
-            Some(Ok(port)) => Ok(port),
-            Some(Err(russh::Error::RequestDenied)) => Err(forward::NotGranted::Because(
-                "it does not allow it, or the port is taken there".into(),
-            )),
-            // russh has no other error for it than that the connection has
-            // ended.
-            Some(Err(_)) | None => Err(forward::NotGranted::ConnectionLost),
         }
     }
 
