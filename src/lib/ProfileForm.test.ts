@@ -6,7 +6,7 @@ import { mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import ProfileForm from "./ProfileForm.svelte";
 import type { AgentKey, ProfileSummary } from "./credentials";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
 import { rootAt } from "../test/workspace";
 
 const KEY_A = "SHA256:aaaa";
@@ -403,5 +403,54 @@ test("a passphrase is asked about too, and somebody who chose is not", async () 
   await submit();
   expect(shell.called("vault_offered")).toHaveLength(1);
   expect(offer()).toBeUndefined();
+  expect(shell.called("profile_save")).toHaveLength(1);
+});
+
+test("turning the vault on cannot be cancelled half way", async () => {
+  const turning = pending<string>();
+  shell.answer("vault_offered", () => true);
+  shell.answer("vault_turn_on", () => turning.promise);
+  shell.answer("vault_other_logins", () => ({ profiles: 0, secrets: 0 }));
+  await open(LAB);
+  await type("profile-password", "typed");
+  await submit();
+  await answerOffer("vault");
+  await type("vault-password", "master password");
+  await type("vault-repeat", "master password");
+  await submit();
+  const cancel = target.querySelector<HTMLButtonElement>(
+    "[data-vault=cancel]",
+  )!;
+  expect(cancel.disabled).toBe(true);
+  target
+    .querySelector("[data-vault-form]")!
+    .dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+  await settle();
+  expect(offer()).toBe("turn-on");
+
+  // Failed: said there, and the question can be answered again.
+  turning.reject({ kind: "failed", message: "no room on the disk" });
+  await settle();
+  expect(target.textContent).toContain("no room on the disk");
+  expect(shell.called("profile_save")).toHaveLength(0);
+  target.querySelector<HTMLButtonElement>("[data-vault=cancel]")!.click();
+  await settle();
+  await answerOffer("keychain");
+  expect(password()).toEqual({ kind: "password", password: "typed" });
+});
+
+test("a vault turned on elsewhere meanwhile is said, not taken for the keychain", async () => {
+  shell.answer("vault_offered", () => true);
+  shell.answer("vault_status", () => "unlocked");
+  await open(LAB);
+  await type("profile-password", "typed");
+  await submit();
+  await answerOffer("keychain");
+  expect(offer()).toBe("note");
+  expect(target.textContent).toContain("The vault was turned on meanwhile");
+  expect(shell.called("profile_save")).toHaveLength(0);
+  await answerOffer("save");
   expect(shell.called("profile_save")).toHaveLength(1);
 });

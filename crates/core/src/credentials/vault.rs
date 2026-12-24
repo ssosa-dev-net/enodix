@@ -3175,6 +3175,7 @@ impl ActiveStore {
                 );
                 if let Err(still) = self.remove_vault() {
                     *state = State::Unlocked(vault);
+                    self.decline_vault();
                     return Err(VaultError::Store(StoreError(format!(
                         "{refused}; {still}, so the vault, which holds them too, is kept and in use"
                     ))));
@@ -3183,6 +3184,7 @@ impl ActiveStore {
             }
             Emptied::NotRestored(error) => {
                 *state = State::Unlocked(vault);
+                self.decline_vault();
                 return Err(VaultError::Store(StoreError(format!(
                     "cannot remove every profile and secret from the keychain ({error}), nor make sure that those removed are back; the vault, which holds them all, is kept and in use, and some may still be in the keychain too"
                 ))));

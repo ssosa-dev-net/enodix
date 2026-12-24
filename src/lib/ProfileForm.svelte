@@ -12,7 +12,12 @@
   import SecretPlace from "./SecretPlace.svelte";
   import { placeDraft, placeReference } from "./secretManagers";
   import TurnOnVaultForm from "./TurnOnVaultForm.svelte";
-  import { declineVault, vaultOffered, type VaultStatus } from "./vault";
+  import {
+    declineVault,
+    vaultOffered,
+    vaultStatus,
+    type VaultStatus,
+  } from "./vault";
 
   interface Props {
     /** The workspace the profile is of, by its root: the one open when the
@@ -255,6 +260,15 @@
     if (busy) return;
     busy = true;
     try {
+      if ((await vaultStatus()) === "unlocked") {
+        // Turned on since the question came up, in another window or by a
+        // turn on that went wrong half way: the keychain is not used now.
+        offerNote =
+          "The vault was turned on meanwhile, so your logins are kept there. Preferences can turn it off.";
+        offer = "note";
+        busy = false;
+        return;
+      }
       await declineVault();
     } catch {
       // Asked again another time; the profile is saved all the same.
@@ -294,6 +308,7 @@
     if (event.key !== "Escape") return;
     if (needsVault === "explain" || offer === "ask" || offer === "note") {
       event.stopPropagation();
+      if (busy) return;
       needsVault = null;
       offer = null;
     }

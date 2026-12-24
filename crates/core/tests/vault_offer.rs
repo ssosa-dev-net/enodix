@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use enodix_core::credentials::{
@@ -18,41 +19,51 @@ const SCOPE: &str = "workspace-a";
 
 /// The computer's keychain, which stays while the app starts again.
 #[derive(Clone, Default)]
-struct Keychain(Arc<MemoryStore>);
+struct Keychain(Arc<MemoryStore>, Arc<AtomicBool>);
+
+impl Keychain {
+    /// Refuses while the keyring is locked, as the second field says.
+    fn open(&self) -> Result<&MemoryStore, StoreError> {
+        if self.1.load(Ordering::SeqCst) {
+            return Err(StoreError("the keyring is locked".into()));
+        }
+        Ok(&self.0)
+    }
+}
 
 impl CredentialStore for Keychain {
     fn list(&self, scope: &str) -> Result<Vec<CredentialProfile>, StoreError> {
-        self.0.list(scope)
+        self.open()?.list(scope)
     }
     fn get(&self, scope: &str, name: &str) -> Result<Option<CredentialProfile>, StoreError> {
-        self.0.get(scope, name)
+        self.open()?.get(scope, name)
     }
     fn summaries(&self, scope: &str) -> Result<Vec<ProfileSummary>, StoreError> {
-        self.0.summaries(scope)
+        self.open()?.summaries(scope)
     }
     fn put(&self, scope: &str, profile: &CredentialProfile) -> Result<(), StoreError> {
-        self.0.put(scope, profile)
+        self.open()?.put(scope, profile)
     }
     fn delete(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
-        self.0.delete(scope, name)
+        self.open()?.delete(scope, name)
     }
     fn secret_names(&self, scope: &str) -> Result<Vec<String>, StoreError> {
-        self.0.secret_names(scope)
+        self.open()?.secret_names(scope)
     }
     fn get_secret(&self, scope: &str, name: &str) -> Result<Option<SecretValue>, StoreError> {
-        self.0.get_secret(scope, name)
+        self.open()?.get_secret(scope, name)
     }
     fn put_secret(&self, scope: &str, name: &str, value: &SecretValue) -> Result<(), StoreError> {
-        self.0.put_secret(scope, name, value)
+        self.open()?.put_secret(scope, name, value)
     }
     fn delete_secret(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
-        self.0.delete_secret(scope, name)
+        self.open()?.delete_secret(scope, name)
     }
     fn contents(&self) -> Result<StoreContents, StoreError> {
-        self.0.contents()
+        self.open()?.contents()
     }
     fn as_one_change(&self, work: OneChange<'_>) -> Result<(), StoreError> {
-        self.0.as_one_change(work)
+        self.open()?.as_one_change(work)
     }
 }
 
@@ -215,4 +226,27 @@ fn a_damaged_file_is_as_none() {
 
     computer.keychain.put(SCOPE, &password("core")).unwrap();
     assert!(!computer.start().offers_vault());
+}
+
+#[test]
+fn copies_of_the_app_share_the_answer() {
+    let computer = Computer::new();
+    let (one, other) = (computer.start(), computer.start());
+    assert!(one.offers_vault() && other.offers_vault());
+    one.decline_vault();
+    assert!(!other.offers_vault());
+}
+
+#[test]
+fn a_keychain_that_cannot_be_read_refuses_the_save_and_asks_nothing() {
+    let computer = Computer::new();
+    computer.keychain.1.store(true, Ordering::SeqCst);
+    let store = computer.start();
+    assert!(!store.offers_vault());
+    let error = store.put(SCOPE, &password("core")).unwrap_err();
+    assert!(error.to_string().contains("the keyring is locked"));
+
+    // Unlocked, it is found that the question is still to be asked.
+    computer.keychain.1.store(false, Ordering::SeqCst);
+    assert!(store.offers_vault());
 }

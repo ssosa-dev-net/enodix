@@ -3,8 +3,10 @@
 //! read, and a new user hardly hears of the vault. So the app asks once where
 //! logins should be kept, before the first password is stored
 //! ([`ActiveStore::offers_vault`](super::ActiveStore::offers_vault)), and
-//! keeps that it did in a small file of the local data folder: the keychain
-//! is this computer's too.
+//! keeps that it did in a small file of the local data folder, which does not
+//! roam with the settings: the keychain is a computer's own. (A data folder
+//! given with `ENODIX_DATA_DIR` has logins of its own, and its own answer,
+//! which goes where the folder goes.)
 //!
 //! Somebody who had profiles before the question existed is not asked. Which
 //! of the two a user is, is decided and kept before their first change to the
