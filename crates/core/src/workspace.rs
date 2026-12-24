@@ -863,6 +863,7 @@ impl Workspace {
         let mut problems = Vec::new();
         let id = identity::load_id(&root, &mut problems);
         let tree = load_folder(&root, name, String::new(), &mut problems);
+        problems.extend(crate::import::netbox::shared_ids(&tree));
         let roles = load_roles(&root, &mut problems);
         let filters = load_filters(&root, &mut problems);
         let highlights = load_highlights(&root, &mut problems);
@@ -1607,7 +1608,8 @@ impl Workspace {
         Err(ExpandError::Missing(MissingVariables { names }))
     }
 
-    /// Files that could not be loaded, or not whole, ordered by path.
+    /// Files that could not be loaded, or not whole, and hosts that carry the
+    /// device id of another (#534), ordered by path.
     pub fn problems(&self) -> &[Problem] {
         &self.problems
     }

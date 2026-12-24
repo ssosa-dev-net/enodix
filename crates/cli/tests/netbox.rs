@@ -673,3 +673,32 @@ fn names_and_server_texts_are_printed_with_controls_escaped() {
     assert!(text.contains("\\u{1b}"), "{text}");
     assert!(text.contains("1 skipped"), "{text}");
 }
+
+#[test]
+fn a_copied_host_file_is_named_and_neither_host_is_updated() {
+    let setup = Setup::new();
+    let _app = setup.app();
+    let netbox = FakeNetBox::start(vec![device(1, "r1", "Site B", "10.0.0.1")]);
+    json_of(&setup.netbox("apply", &netbox, &[]));
+    let original = fs::read_to_string(setup.workspace.join("Site B/r1.yaml")).unwrap();
+    fs::create_dir_all(setup.workspace.join("Branch")).unwrap();
+    fs::write(
+        setup.workspace.join("Branch/b1.yaml"),
+        original.replace("10.0.0.1", "10.9.9.9"),
+    )
+    .unwrap();
+    let before = files_under(&setup.workspace);
+    let expected =
+        "`netbox_id` 1 is in `Branch/b1.yaml` and `Site B/r1.yaml`: remove it from one of them";
+
+    let preview = setup.netbox("preview", &netbox, &[]);
+    let answer = json_of(&preview);
+    assert_eq!(answer["preview"]["hosts"][0]["outcome"]["kind"], "fail");
+    assert_eq!(answer["preview"]["hosts"][0]["outcome"]["reason"], expected);
+    assert!(stderr(&preview).contains(expected), "{}", stderr(&preview));
+
+    let apply = setup.netbox("apply", &netbox, &["--update"]);
+    assert_eq!(json_of(&apply)["report"]["failed"][0]["reason"], expected);
+    assert!(stderr(&apply).contains(expected), "{}", stderr(&apply));
+    assert_eq!(files_under(&setup.workspace), before);
+}
