@@ -266,3 +266,142 @@ test("a key's passphrase can be kept there, and an agent has none", async () => 
   await save();
   expect(saved().managed).toEqual({ secret: null, enable_secret: null });
 });
+
+// --- Where logins are kept, asked before the first password (#509) ---
+
+const LAB: ProfileSummary = {
+  name: "lab",
+  username: "eng",
+  auth: { kind: "password" },
+  has_enable_secret: false,
+};
+
+const offer = () =>
+  target.querySelector<HTMLElement>("[data-vault-offer]")?.dataset.vaultOffer;
+
+async function submit() {
+  target
+    .querySelector<HTMLFormElement>("form")!
+    .dispatchEvent(new SubmitEvent("submit", { cancelable: true }));
+  await settle();
+}
+
+async function answerOffer(action: string) {
+  target
+    .querySelector<HTMLButtonElement>(`[data-vault-offer-action=${action}]`)!
+    .click();
+  await settle();
+}
+
+const password = () => (saved().draft as { auth: unknown }).auth;
+
+test("the first password waits for where to keep it: in the keychain", async () => {
+  shell.answer("vault_offered", () => true);
+  await open(LAB);
+  await type("profile-password", "typed");
+  await submit();
+  expect(offer()).toBe("ask");
+  expect(shell.called("profile_save")).toHaveLength(0);
+  // The Enter that saved must not choose an answer.
+  expect(document.activeElement?.tagName).toBe("P");
+
+  await answerOffer("keychain");
+  expect(shell.called("vault_decline")).toHaveLength(1);
+  expect(shell.called("vault_turn_on")).toHaveLength(0);
+  expect(shell.called("profile_save")).toHaveLength(1);
+  expect(password()).toEqual({ kind: "password", password: "typed" });
+});
+
+test("the first password waits for where to keep it: in the vault", async () => {
+  shell.answer("vault_offered", () => true);
+  shell.answer("vault_turn_on", () => "unlocked");
+  shell.answer("vault_other_logins", () => ({ profiles: 0, secrets: 0 }));
+  await open(LAB);
+  await type("profile-password", "typed");
+  await submit();
+  await answerOffer("vault");
+  await type("vault-password", "master password");
+  await type("vault-repeat", "master password");
+  expect(shell.called("profile_save")).toHaveLength(0);
+  await submit();
+
+  const order = shell.calls
+    .map((call) => call.command)
+    .filter((name) => ["vault_turn_on", "profile_save"].includes(name));
+  expect(order).toEqual(["vault_turn_on", "profile_save"]);
+  expect(shell.called("vault_decline")).toHaveLength(0);
+  expect(password()).toEqual({ kind: "password", password: "typed" });
+});
+
+test("what became of the keychain's other logins is read before the save", async () => {
+  shell.answer("vault_offered", () => true);
+  shell.answer("vault_turn_on", () => "unlocked");
+  shell.answer("vault_other_logins", () => ({ profiles: 2, secrets: 0 }));
+  shell.answer("vault_take_in_others", () => {
+    throw { kind: "failed", message: "it is locked" };
+  });
+  await open(LAB);
+  await type("profile-password", "typed");
+  await submit();
+  await answerOffer("vault");
+  target
+    .querySelector<HTMLInputElement>("[name=vault-others][value=move]")!
+    .click();
+  await type("vault-password", "master password");
+  await type("vault-repeat", "master password");
+  await submit();
+  expect(offer()).toBe("note");
+  expect(target.textContent).toContain("it is locked");
+  expect(shell.called("profile_save")).toHaveLength(0);
+  await answerOffer("save");
+  expect(password()).toEqual({ kind: "password", password: "typed" });
+});
+
+test("going back from the question keeps what was typed and chooses nothing", async () => {
+  shell.answer("vault_offered", () => true);
+  await open(LAB);
+  await type("profile-password", "typed");
+  await submit();
+  await answerOffer("vault");
+  target.querySelector<HTMLButtonElement>("[data-vault=cancel]")!.click();
+  await settle();
+  expect(offer()).toBe("ask");
+  target
+    .querySelector("[data-vault-offer]")!
+    .dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+  await settle();
+  expect(offer()).toBeUndefined();
+  expect(field("profile-password")!.value).toBe("typed");
+  expect(shell.called("vault_decline")).toHaveLength(0);
+  expect(shell.called("profile_save")).toHaveLength(0);
+});
+
+test("a profile that stores no secret here asks nothing", async () => {
+  shell.answer("vault_offered", () => true);
+  await open(stored(null, false));
+  await submit();
+  expect(shell.called("vault_offered")).toHaveLength(0);
+  expect(shell.called("profile_save")).toHaveLength(1);
+
+  // An enable secret is one, whatever the login.
+  await type("profile-enable", "en4ble");
+  await submit();
+  expect(offer()).toBe("ask");
+});
+
+test("a passphrase is asked about too, and somebody who chose is not", async () => {
+  shell.answer("vault_offered", () => false);
+  await open({
+    name: "lab",
+    username: "eng",
+    auth: { kind: "private_key", key_file: "C:\\k", has_passphrase: false },
+    has_enable_secret: false,
+  });
+  await type("profile-passphrase", "typed");
+  await submit();
+  expect(shell.called("vault_offered")).toHaveLength(1);
+  expect(offer()).toBeUndefined();
+  expect(shell.called("profile_save")).toHaveLength(1);
+});

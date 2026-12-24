@@ -81,6 +81,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use super::vault_offer::VaultOffer;
 use super::{
     key, CredentialProfile, CredentialStore, MemoryStore, OneChange, ProfileAuth, ProfileSummary,
     ScopedProfile, ScopedSecret, SecretValue, StoreContents, StoreError,
@@ -1334,7 +1335,7 @@ impl Vault {
 /// A copy of store contents taken while moving them: its secrets are wiped
 /// when it is dropped, whichever way the move ends.
 #[derive(Default)]
-struct Wiping(StoreContents);
+pub(super) struct Wiping(pub(super) StoreContents);
 
 impl Drop for Wiping {
     fn drop(&mut self) {
@@ -2327,6 +2328,9 @@ pub struct ActiveStore {
     state: RwLock<State>,
     /// The vault's record ([`ActiveStore::with_record`]), if it keeps one.
     record: Option<PathBuf>,
+    /// Whether the user was offered the vault, if this store offers it
+    /// ([`ActiveStore::offering_vault`]).
+    offer: Option<VaultOffer>,
     /// How many times [`ActiveStore::lock`] was called: an unlock that a
     /// lock came in the middle of does not stand (#355).
     locks: AtomicU64,
@@ -2365,6 +2369,7 @@ impl ActiveStore {
             vault_file,
             state: RwLock::new(state),
             record: None,
+            offer: None,
             locks: AtomicU64::new(0),
             noticed: OnceLock::new(),
         }
@@ -2383,6 +2388,44 @@ impl ActiveStore {
         }
         self.record = Some(record);
         self
+    }
+
+    /// This store, which offers the vault once to somebody who has no
+    /// profiles yet (#509), keeping whether it did at `file`
+    /// ([`vault_offer_file`](super::vault_offer_file) of the local data
+    /// folder). To be called last: a vault that is on already was chosen.
+    pub fn offering_vault(mut self, file: impl Into<PathBuf>) -> Self {
+        let offer = VaultOffer::at(file);
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(state, State::Off) {
+            offer.settle();
+        }
+        self.offer = Some(offer);
+        self
+    }
+
+    /// Whether to ask the user where logins should be kept, before a
+    /// password is stored (#509): there is a keychain and no vault, and
+    /// neither was chosen yet. Somebody whose profiles were there before the
+    /// question existed is not asked. Without a keychain there is nothing to
+    /// choose ([`needs_vault`](Self::needs_vault)); one that cannot be read
+    /// refuses the save itself, saying why.
+    ///
+    /// A policy that requires the vault (#176) is to answer here, once there
+    /// is one.
+    pub fn offers_vault(&self) -> bool {
+        let Some(offer) = &self.offer else {
+            return false;
+        };
+        let (keychain, real) = self.keychain();
+        real && self.status() == VaultStatus::Off && offer.is_open(keychain)
+    }
+
+    /// The user chose the keychain: they are not asked again.
+    pub fn decline_vault(&self) {
+        if let Some(offer) = &self.offer {
+            offer.settle();
+        }
     }
 
     /// Calls `tell` with what the vault is now, whenever it is found that
@@ -3147,6 +3190,8 @@ impl ActiveStore {
         }
         vault.note(|record| record.turning_on = false);
         *state = State::Unlocked(vault);
+        // Turned off again later, it is not offered.
+        self.decline_vault();
         Ok(())
     }
 
@@ -3499,6 +3544,11 @@ impl ActiveStore {
                 let _lock = WriteLock::take(&self.vault_file).ok();
                 if present(&self.vault_file) {
                     return Err(StoreError(TURNED_ON.into()));
+                }
+                // Before the first change: later the profiles found could be
+                // ones saved since.
+                if let Some(offer) = &self.offer {
+                    offer.decide(keychain);
                 }
                 return change(keychain);
             }

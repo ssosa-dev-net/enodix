@@ -12,6 +12,7 @@
   import SecretPlace from "./SecretPlace.svelte";
   import { placeDraft, placeReference } from "./secretManagers";
   import TurnOnVaultForm from "./TurnOnVaultForm.svelte";
+  import { declineVault, vaultOffered, type VaultStatus } from "./vault";
 
   interface Props {
     /** The workspace the profile is of, by its root: the one open when the
@@ -64,6 +65,12 @@
   /** Saving where only the vault can keep a profile (no keychain, vault
    * off): why it must be turned on, then the form that does it. */
   let needsVault = $state<"explain" | "turn-on" | null>(null);
+  /** Saving the first password of somebody new (#509): where it should be
+   * kept, then the form that turns the vault on, then what that had to say
+   * of the keychain's other logins. */
+  let offer = $state<"ask" | "turn-on" | "note" | null>(null);
+  let offerNote = $state("");
+  let question = $state<HTMLElement>();
 
   // Secrets left blank keep what is stored, if anything is: a secret a
   // manager keeps is not stored here.
@@ -209,10 +216,64 @@
     if (file !== null) keyFile = file;
   }
 
+  /** A password, passphrase or enable secret was typed, to be kept here. */
+  const typedSecret = $derived(
+    (!secretElsewhere &&
+      ((kind === "password" && password !== "") ||
+        (kind === "private_key" && !removePassphrase && passphrase !== ""))) ||
+      (!enableElsewhere && !removeEnableSecret && enableSecret !== ""),
+  );
+
   async function submit(event: SubmitEvent) {
     event.preventDefault();
+    if (busy) return;
     if (profiles.view.needs_vault) needsVault = "explain";
+    else if (typedSecret && (await offered())) offer = "ask";
     else await save();
+  }
+
+  /** Whether to ask where logins should be kept. If that cannot be told,
+   * the save goes ahead and says what is wrong. */
+  async function offered(): Promise<boolean> {
+    busy = true;
+    try {
+      return (await vaultOffered()) === true;
+    } catch {
+      return false;
+    } finally {
+      busy = false;
+    }
+  }
+
+  // The question itself has the focus, not an answer: the Enter that saved
+  // the form must not choose one.
+  $effect(() => {
+    if (offer === "ask" || offer === "note") question?.focus();
+  });
+
+  async function keepInKeychain() {
+    if (busy) return;
+    busy = true;
+    try {
+      await declineVault();
+    } catch {
+      // Asked again another time; the profile is saved all the same.
+    }
+    offer = null;
+    await save();
+  }
+
+  async function vaultChosen(_status: VaultStatus, note?: string) {
+    await refreshProfiles();
+    if (note) {
+      offerNote = note;
+      offer = "note";
+    } else await saveIntoVault();
+  }
+
+  async function saveIntoVault() {
+    offer = null;
+    await save();
   }
 
   async function save() {
@@ -230,9 +291,11 @@
   // Escape goes back to the form (TurnOnVaultForm's own Escape goes back
   // to the explanation) rather than closing the dialog and what was typed.
   function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape" && needsVault === "explain") {
+    if (event.key !== "Escape") return;
+    if (needsVault === "explain" || offer === "ask" || offer === "note") {
       event.stopPropagation();
       needsVault = null;
+      offer = null;
     }
   }
 
@@ -274,6 +337,66 @@
           autofocus
           data-needs-vault-action="turn-on"
           onclick={() => (needsVault = "turn-on")}>Turn on the vault…</button
+        >
+      </div>
+    {/if}
+  </div>
+{:else if offer}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="needs-vault" data-vault-offer={offer} {onkeydown}>
+    {#if offer === "turn-on"}
+      <TurnOnVaultForm
+        keychain
+        onturnedon={vaultChosen}
+        oncancel={() => (offer = "ask")}
+      />
+    {:else if offer === "note"}
+      <p bind:this={question} tabindex="-1" role="status">{offerNote}</p>
+      <div class="actions">
+        <button
+          type="button"
+          class="primary"
+          data-vault-offer-action="save"
+          disabled={busy}
+          onclick={saveIntoVault}>{confirm}</button
+        >
+      </div>
+    {:else}
+      <p bind:this={question} tabindex="-1">
+        Where should your logins be kept? This is asked once; Preferences can
+        change it later. What you typed is kept meanwhile.
+      </p>
+      <div class="place">
+        <button
+          type="button"
+          data-vault-offer-action="keychain"
+          aria-describedby="offer-keychain"
+          disabled={busy}
+          onclick={keepInKeychain}>This computer's keychain</button
+        >
+        <p class="note" id="offer-keychain">
+          Nothing to type at the start. Programs that run as you can read it.
+        </p>
+      </div>
+      <div class="place">
+        <button
+          type="button"
+          data-vault-offer-action="vault"
+          aria-describedby="offer-vault"
+          disabled={busy}
+          onclick={() => (offer = "turn-on")}>The vault…</button
+        >
+        <p class="note" id="offer-vault">
+          One encrypted file. You type a master password when the app starts and
+          after it locks.
+        </p>
+      </div>
+      <div class="actions">
+        <button
+          type="button"
+          data-vault-offer-action="back"
+          disabled={busy}
+          onclick={() => (offer = null)}>Back</button
         >
       </div>
     {/if}
@@ -511,6 +634,16 @@
   .needs-vault p {
     margin: 0;
     line-height: 1.5;
+  }
+
+  .needs-vault p:focus {
+    outline: none;
+  }
+
+  .place {
+    display: grid;
+    justify-items: start;
+    gap: var(--space-1);
   }
 
   .actions {
