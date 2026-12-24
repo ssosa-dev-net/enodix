@@ -10,7 +10,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use enodix_core::configs::{ConfigStore, GitOutcome, SaveOutcome};
+use enodix_core::configs::{ConfigStore, GitOutcome, GitRepositories, SaveOutcome};
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
 };
@@ -53,7 +53,11 @@ fn git(folder: &Path, args: &[&str]) -> String {
 /// A fresh repository that can commit (identity and no signing, in its own
 /// configuration).
 fn repository(temp: &TempDir) -> std::path::PathBuf {
-    let folder = temp.path().join("repo");
+    repository_named(temp, "repo")
+}
+
+fn repository_named(temp: &TempDir, name: &str) -> std::path::PathBuf {
+    let folder = temp.path().join(name);
     fs::create_dir_all(&folder).unwrap();
     git(&folder, &["init", "-q"]);
     git(&folder, &["config", "user.name", "Tester"]);
@@ -99,7 +103,7 @@ fn nothing_is_written_while_no_repository_is_named() {
     let store = ConfigStore::new(temp.path().join("configs"));
     kept(&store, "r1", "hostname r1\n");
 
-    assert_eq!(store.git_repository(), None);
+    assert_eq!(store.git_repository("ws"), None);
     assert_eq!(store.commit_run("ws", &[host("r1")], "Config backup"), None);
 }
 
@@ -584,7 +588,11 @@ async fn a_backup_job_commits_its_run_and_never_fails_for_the_store() {
 
 /// Installs `script` (a shell script) as the repository's pre-commit hook.
 fn pre_commit_hook(repo: &Path, script: &str) {
-    let hook = repo.join(".git").join("hooks").join("pre-commit");
+    hook(repo, "pre-commit", script);
+}
+
+fn hook(repo: &Path, name: &str, script: &str) {
+    let hook = repo.join(".git").join("hooks").join(name);
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
     #[cfg(unix)]
@@ -641,27 +649,217 @@ fn a_thousand_hosts_do_not_ride_on_the_command_line() {
 }
 
 #[test]
-fn a_hook_that_never_ends_is_killed_and_reported() {
+fn a_hook_that_hangs_once_is_stopped_and_the_next_backup_commits() {
     if !git_installed() {
         return;
     }
     let temp = TempDir::new().unwrap();
     let repo = repository(&temp);
-    pre_commit_hook(&repo, "sleep 30");
+    pre_commit_hook(&repo, HANGS_ONCE);
     let store = ConfigStore::new(temp.path().join("configs"));
     store.set_git_repository(Some(repo.clone()));
     store.set_git_timeout(std::time::Duration::from_secs(2));
     kept(&store, "r1", "hostname r1\n");
 
     let started = std::time::Instant::now();
-    match store.commit_run("ws", &[host("r1")], "Config backup") {
-        Some(GitOutcome::Failed { reason }) => {
-            assert!(reason.contains("did not finish within 2 s"), "{reason}");
-        }
-        other => panic!("{other:?}"),
-    }
+    let reason = failed(store.commit_run("ws", &[host("r1")], "Config backup"));
+    assert!(reason.contains("did not finish within 2 s"), "{reason}");
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
     assert_eq!(commits(&repo), 0);
+
+    the_repository_is_free(&repo);
+    store.set_git_timeout(std::time::Duration::from_secs(60));
+    let (_, files) = committed(store.commit_run("ws", &[host("r1")], "Config backup"));
+    assert_eq!(files, ["Site/r1.cfg"]);
+    assert_eq!(commits(&repo), 1);
+}
+
+/// A hook's script that hangs at its first call and is well after it.
+const HANGS_ONCE: &str = "[ -e .git/hung ] && exit 0\ntouch .git/hung\nsleep 30";
+
+/// #531: git's own locks are gone, nothing of a run that failed is staged,
+/// and the user can go on.
+fn the_repository_is_free(repo: &Path) {
+    let mut folders = vec![repo.join(".git")];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(path.extension().is_none_or(|e| e != "lock"), "{path:?}");
+            if path.is_dir() {
+                folders.push(path);
+            }
+        }
+    }
+    let staged = git(repo, &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged, "");
+    fs::write(repo.join("notes.txt"), "mine\n").unwrap();
+    git(repo, &["add", "notes.txt"]);
+    git(repo, &["rm", "-q", "--cached", "notes.txt"]);
+}
+
+/// #531: a git that does not stop when it is asked is killed, as every one
+/// is on Windows, and what it held is let go for it, whichever hook it waits
+/// for: before the commit, while it moves the branch, or once it has written
+/// an index.
+#[cfg(unix)]
+#[test]
+fn the_locks_of_a_git_that_had_to_be_killed_are_removed() {
+    if !git_installed() {
+        return;
+    }
+    // A stopped process does not act on being asked; it can be killed.
+    let hangs = "[ -e .git/hung ] && exit 0\ntouch .git/hung\nkill -STOP $PPID\nsleep 30";
+    // `git add` writes the index first: only the commit after it hangs.
+    let in_the_commit = format!("[ -e .git/added ] || {{ touch .git/added; exit 0; }}\n{hangs}");
+    for (name, script) in [
+        ("pre-commit", hangs),
+        ("reference-transaction", hangs),
+        ("post-index-change", hangs),
+        ("post-index-change", &in_the_commit),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let repo = repository(&temp);
+        hook(&repo, name, script);
+        let store = ConfigStore::new(temp.path().join("configs"));
+        store.set_git_repository(Some(repo.clone()));
+        store.set_git_timeout(std::time::Duration::from_secs(1));
+        kept(&store, "r1", "hostname r1\n");
+
+        let reason = failed(store.commit_run("ws", &[host("r1")], "Config backup"));
+        assert!(reason.contains("did not finish"), "{name}: {reason}");
+        assert!(repo.join(".git").join("hung").exists(), "{name}");
+        assert_eq!(commits(&repo), 0, "{name}");
+
+        the_repository_is_free(&repo);
+        store.set_git_timeout(std::time::Duration::from_secs(60));
+        committed(store.commit_run("ws", &[host("r1")], "Config backup"));
+        assert_eq!(commits(&repo), 1, "{name}");
+    }
+}
+
+/// #531: a lock that is not the app's own stays, whether it was there first
+/// or came once the app's git had let its own go.
+#[test]
+fn the_lock_of_another_git_is_never_removed() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    let lock = repo.join(".git").join("index.lock");
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    store.set_git_timeout(std::time::Duration::from_secs(2));
+    kept(&store, "r1", "hostname r1\n");
+
+    fs::write(&lock, "").unwrap();
+    let reason = failed(store.commit_run("ws", &[host("r1")], "Config backup"));
+    assert!(reason.contains("index.lock"), "{reason}");
+    assert!(lock.exists());
+    fs::remove_file(&lock).unwrap();
+
+    store.set_git_timeout(std::time::Duration::from_secs(6));
+    // The commit is made by the time this hook runs: the user's git, which
+    // it stands for, can lock the index again.
+    let stopped = if cfg!(unix) { "kill -STOP $PPID\n" } else { "" };
+    hook(
+        &repo,
+        "post-commit",
+        &format!("touch .git/index.lock\n{stopped}sleep 30"),
+    );
+    let reason = failed(store.commit_run("ws", &[host("r1")], "Config backup"));
+    assert!(reason.contains("did not finish"), "{reason}");
+    assert_eq!(commits(&repo), 1);
+    assert!(lock.exists());
+}
+
+/// #531: a file system monitor, which git asks before it locks the index,
+/// is left out of it: one that hangs holds up no backup, and the lock the
+/// user's git takes meanwhile cannot be taken for the app's.
+#[test]
+fn a_file_system_monitor_that_hangs_holds_up_no_backup() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    hook(&repo, "monitor", "touch .git/monitor-ran\nsleep 30");
+    git(&repo, &["config", "core.fsmonitor", ".git/hooks/monitor"]);
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    store.set_git_timeout(std::time::Duration::from_secs(20));
+    kept(&store, "r1", "hostname r1\n");
+
+    committed(store.commit_run("ws", &[host("r1")], "Config backup"));
+    assert!(!repo.join(".git").join("monitor-ran").exists());
+}
+
+/// #531: files are named after a host's place in its workspace, so a
+/// repository takes one workspace, and another is told why.
+#[test]
+fn two_workspaces_never_write_into_one_repository() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    for (workspace, text) in [("acme", "hostname acme\n"), ("other", "hostname other\n")] {
+        store.save(workspace, &host("fw1"), text, None).unwrap();
+    }
+    let hosts = [host("fw1")];
+    let file = |repo: &Path| fs::read_to_string(repo.join("Site").join("fw1.cfg")).unwrap();
+
+    committed(store.commit_run("acme", &hosts, "Config backup"));
+    let reason = failed(store.commit_run("other", &hosts, "Config backup"));
+    assert!(reason.contains("another workspace"), "{reason}");
+    assert!(reason.contains("Preferences"), "{reason}");
+    assert_eq!(file(&repo), "hostname acme\n");
+    assert_eq!(commits(&repo), 1);
+    // What says whose it is does not show up in the user's repository.
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+
+    // With one of its own, each goes on.
+    let second = repository_named(&temp, "second");
+    store.set_git_repositories(GitRepositories {
+        others: Some(repo.clone()),
+        own: [("other".to_string(), Some(second.clone()))].into(),
+    });
+    committed(store.commit_run("other", &hosts, "Config backup"));
+    assert_eq!(file(&second), "hostname other\n");
+    store
+        .save("acme", &host("fw1"), "hostname acme2\n", None)
+        .unwrap();
+    committed(store.commit_run("acme", &hosts, "Config backup"));
+    assert_eq!(file(&repo), "hostname acme2\n");
+
+    // One with none is committed nowhere.
+    store.set_git_repositories(GitRepositories {
+        others: Some(repo.clone()),
+        own: [("other".to_string(), None)].into(),
+    });
+    assert_eq!(store.commit_run("other", &hosts, "Config backup"), None);
+}
+
+/// #531: two work trees of one repository are two places for files.
+#[test]
+fn a_work_tree_of_its_own_takes_another_workspace() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let tree = temp.path().join("tree");
+    git(&repo, &["worktree", "add", "-q", &tree.to_string_lossy()]);
+    let store = ConfigStore::new(temp.path().join("configs"));
+    for (workspace, folder) in [("acme", &repo), ("other", &tree)] {
+        store.set_git_repository(Some(folder.clone()));
+        let text = format!("hostname {workspace}\n");
+        store.save(workspace, &host("fw1"), &text, None).unwrap();
+        committed(store.commit_run(workspace, &[host("fw1")], "Config backup"));
+    }
 }
 
 #[test]
