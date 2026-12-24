@@ -587,6 +587,15 @@ impl Ledger {
                 What::Deleted(self.deleted.len() - 1)
             }
             Entry::Begin { .. } | Entry::Repaired { .. } | Entry::Lost { .. } => return Ok(()),
+            // Not of logs: [`super::runs`] reads them.
+            Entry::JobStarted { .. }
+            | Entry::JobHosts { .. }
+            | Entry::JobHost { .. }
+            | Entry::JobEnded { .. }
+            | Entry::JobNotRun { .. }
+            | Entry::RunDeleted { .. }
+            | Entry::Action { .. }
+            | Entry::Approval { .. } => return Ok(()),
         };
         // One that does not say it well happened right after the one before.
         let before = self.events.last().map(|event| event.when);

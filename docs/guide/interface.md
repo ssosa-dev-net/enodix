@@ -152,7 +152,7 @@ it, and the terminals in tabs and split panes.
   theirs**. The host editor does so for each field or entry that both sides
   changed (see [Inventory](inventory.md#edit-files-by-hand-and-keep-them-in-git)).
   **Check the logs**, under Session logs in Preferences, compares the session
-  logs with the record of hashes beside them
+  logs, and the job runs kept here, with the record of hashes beside the logs
   ([Checking that the logs were not changed](sessions.md#checking-that-the-logs-were-not-changed)).
   **Copy logs to** and **Syslog server** there send the logs elsewhere too
   ([Copies of the logs elsewhere](sessions.md#copies-of-the-logs-elsewhere)).
@@ -513,6 +513,8 @@ it, and the terminals in tabs and split panes.
   it takes (a profile of the Credentials view, or a new name set up at
   the first connection), and the Jump host setting that a host is named
   by its id; a jump host named by its host name says which id to use.
+  The first password saved in a profile asks where logins should be kept,
+  in the keychain or the vault ([credentials.md](credentials.md#where-they-are-kept)).
   A login asked at each connection says how to keep it, the
   Credentials view how a host uses a profile, and the CSV and Nornir
   reports, after creating hosts, how to connect and give them a

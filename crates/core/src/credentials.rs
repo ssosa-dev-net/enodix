@@ -46,6 +46,7 @@ mod managers;
 mod places;
 mod secrets;
 mod vault;
+mod vault_offer;
 
 pub(crate) use access::Members;
 pub use access::{
@@ -80,6 +81,7 @@ pub use vault::{
     LoginKind, OlderVaultFile, OtherLogins, UndecidedLogin, Vault, VaultError, VaultStatus,
     VAULT_FILE, VAULT_LOCK_FILE, VAULT_RECORD_FILE,
 };
+pub use vault_offer::{vault_offer_file, VAULT_OFFER_FILE};
 
 /// The longest profile name accepted, in characters.
 pub const MAX_PROFILE_NAME: usize = 100;

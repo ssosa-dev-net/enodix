@@ -26,7 +26,10 @@
 //!
 //! The same facts also go, when the host's `log_actions` setting is on,
 //! into each session's log as a line of its own
-//! ([`crate::session::SessionManager::log_note`]).
+//! ([`crate::session::SessionManager::log_note`]), and, whatever that says,
+//! into the record of the log folder ([`crate::logging::ActionRecord`],
+//! #495), where a change to them shows. The files here have no such record:
+//! they are the list to read, not the evidence.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -37,6 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::job::results::{Operator, RunStore, StoredRun};
 use crate::job::{HostState, JobStep, JobTarget};
+use crate::logging::{ActionKind, ActionRecord, Entry};
 
 /// The folder below the jobs folder that holds the day files.
 pub const ACTIVITY_FOLDER: &str = ".activity";
@@ -111,6 +115,8 @@ pub struct ActivityLog {
     folder: PathBuf,
     runs: RunStore,
     app_version: String,
+    /// Where what is kept here is recorded too (#495).
+    record: ActionRecord,
     /// One writer at a time, so that two lines never mix.
     writing: Arc<Mutex<()>>,
 }
@@ -122,8 +128,17 @@ impl ActivityLog {
             folder: runs.root().join(ACTIVITY_FOLDER),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             runs,
+            record: ActionRecord::default(),
             writing: Arc::default(),
         }
+    }
+
+    /// The same, telling `record` too of the steps, pastes and scripts it
+    /// keeps (#495).
+    #[must_use]
+    pub fn with_record(mut self, record: ActionRecord) -> Self {
+        self.record = record;
+        self
     }
 
     /// The same, recording the app version `version` with what it keeps
@@ -149,17 +164,20 @@ impl ActivityLog {
         steps: usize,
         session: &str,
     ) -> Result<(), ActivityError> {
-        self.keep(&ActivityEntry {
-            at: now(),
-            kind: ActivityKind::Steps,
-            operator: Some(Operator::here(&self.app_version)),
-            what: steps_text(snippet, steps),
-            hosts: vec![session.to_string()],
-            outcome: None,
-            digest: None,
-            workspace: None,
-            run: None,
-        })
+        self.keep_recorded(
+            ActionKind::Steps,
+            ActivityEntry {
+                at: now(),
+                kind: ActivityKind::Steps,
+                operator: Some(Operator::here(&self.app_version)),
+                what: steps_text(snippet, steps),
+                hosts: vec![session.to_string()],
+                outcome: None,
+                digest: None,
+                workspace: None,
+                run: None,
+            },
+        )
     }
 
     /// Keeps that the paste of `lines` the user confirmed went to the
@@ -178,36 +196,42 @@ impl ActivityLog {
     ) -> Result<(), ActivityError> {
         let digest = self.keyed_digest(lines);
         let lines = lines.len();
-        self.keep(&ActivityEntry {
-            at: now(),
-            kind: ActivityKind::Paste,
-            operator: Some(Operator::here(&self.app_version)),
-            what: match sessions.len() {
-                0 | 1 => paste_text(lines),
-                n => format!("{} to {n} sessions", paste_text(lines)),
+        self.keep_recorded(
+            ActionKind::Paste,
+            ActivityEntry {
+                at: now(),
+                kind: ActivityKind::Paste,
+                operator: Some(Operator::here(&self.app_version)),
+                what: match sessions.len() {
+                    0 | 1 => paste_text(lines),
+                    n => format!("{} to {n} sessions", paste_text(lines)),
+                },
+                hosts: sessions.to_vec(),
+                outcome: None,
+                digest,
+                workspace: None,
+                run: None,
             },
-            hosts: sessions.to_vec(),
-            outcome: None,
-            digest,
-            workspace: None,
-            run: None,
-        })
+        )
     }
 
     /// Keeps that the user let the script `job` drive the sessions named
     /// `sessions` (#161).
     pub fn script_granted(&self, job: &str, sessions: &[String]) -> Result<(), ActivityError> {
-        self.keep(&ActivityEntry {
-            at: now(),
-            kind: ActivityKind::Script,
-            operator: Some(Operator::here(&self.app_version)),
-            what: format!("script {job} may drive {}", sessions_text(sessions.len())),
-            hosts: sessions.to_vec(),
-            outcome: None,
-            digest: None,
-            workspace: None,
-            run: None,
-        })
+        self.keep_recorded(
+            ActionKind::ScriptAllowed,
+            ActivityEntry {
+                at: now(),
+                kind: ActivityKind::Script,
+                operator: Some(Operator::here(&self.app_version)),
+                what: format!("script {job} may drive {}", sessions_text(sessions.len())),
+                hosts: sessions.to_vec(),
+                outcome: None,
+                digest: None,
+                workspace: None,
+                run: None,
+            },
+        )
     }
 
     /// Keeps that the script `job` sent `lines` into the session named
@@ -220,23 +244,26 @@ impl ActivityLog {
         session: &str,
     ) -> Result<(), ActivityError> {
         let digest = self.keyed_digest(lines);
-        self.keep(&ActivityEntry {
-            at: now(),
-            kind: ActivityKind::Script,
-            operator: Some(Operator::here(&self.app_version)),
-            what: format!(
-                "script {job} sent {}",
-                match lines.len() {
-                    1 => "1 line".to_string(),
-                    n => format!("{n} lines"),
-                }
-            ),
-            hosts: vec![session.to_string()],
-            outcome: None,
-            digest,
-            workspace: None,
-            run: None,
-        })
+        self.keep_recorded(
+            ActionKind::ScriptSent,
+            ActivityEntry {
+                at: now(),
+                kind: ActivityKind::Script,
+                operator: Some(Operator::here(&self.app_version)),
+                what: format!(
+                    "script {job} sent {}",
+                    match lines.len() {
+                        1 => "1 line".to_string(),
+                        n => format!("{n} lines"),
+                    }
+                ),
+                hosts: vec![session.to_string()],
+                outcome: None,
+                digest,
+                workspace: None,
+                run: None,
+            },
+        )
     }
 
     /// Keeps that the session log `file` of the session named `session`
@@ -321,6 +348,19 @@ impl ActivityLog {
             return Err(ActivityError::BadDay(day.to_string()));
         }
         Ok(self.folder.join(format!("{day}.jsonl")))
+    }
+
+    /// Keeps `entry`, and tells the record of it as an `action`, whether or
+    /// not it can be kept here.
+    fn keep_recorded(&self, action: ActionKind, entry: ActivityEntry) -> Result<(), ActivityError> {
+        self.record.keep(|by| Entry::Action {
+            action,
+            by,
+            what: entry.what.clone(),
+            sessions: entry.hosts.clone(),
+            digest: entry.digest.clone(),
+        });
+        self.keep(&entry)
     }
 
     fn keep(&self, entry: &ActivityEntry) -> Result<(), ActivityError> {
@@ -462,8 +502,10 @@ pub fn paste_text(lines: usize) -> String {
     }
 }
 
-fn run_entry(run: &StoredRun) -> ActivityEntry {
-    let what = match &run.step {
+/// "config backup on folder Site": what a job run is, in the list and in the
+/// record.
+pub(crate) fn run_text(step: &JobStep, target: &JobTarget) -> String {
+    let what = match step {
         JobStep::Snippet { name, .. } => format!("snippet {name}"),
         JobStep::ConfigBackup => "config backup".to_string(),
         JobStep::Script { path } => format!("script {path}"),
@@ -472,7 +514,7 @@ fn run_entry(run: &StoredRun) -> ActivityEntry {
         JobStep::FetchFile { path, .. } => format!("fetch file {path}"),
         JobStep::GoneJob { name } => format!("saved job {name}"),
     };
-    let target = match &run.target {
+    let target = match target {
         JobTarget::Folder { path } if path.is_empty() => "all hosts".to_string(),
         JobTarget::Folder { path } => format!("folder {path}"),
         JobTarget::Filter { name } => format!("filter {name}"),
@@ -483,6 +525,10 @@ fn run_entry(run: &StoredRun) -> ActivityEntry {
             many => format!("{} hosts", many.len()),
         },
     };
+    format!("{what} on {target}")
+}
+
+fn run_entry(run: &StoredRun) -> ActivityEntry {
     let count =
         |wanted: fn(&HostState) -> bool| run.hosts.iter().filter(|h| wanted(&h.state)).count();
     let mut outcome = Vec::new();
@@ -506,7 +552,7 @@ fn run_entry(run: &StoredRun) -> ActivityEntry {
         at: run.started.clone(),
         kind: ActivityKind::Run,
         operator: run.operator.clone(),
-        what: format!("{what} on {target}"),
+        what: run_text(&run.step, &run.target),
         hosts: run.hosts.iter().map(|host| host.name.clone()).collect(),
         outcome: Some(if !run.ended() {
             "not finished".to_string()

@@ -12145,6 +12145,45 @@ async function jobs({
     if (runFolder(refusedRun)) fail("the deleted run is still on disk");
     step("delete removed the run from the list and from disk");
 
+    // The record beside the logs tells of the runs too (#495): the deleted
+    // one is no fault, a changed output is named.
+    const keptOutput = join(
+      runFolder(doneRun),
+      "output",
+      "Jobs",
+      "jobs-r1.txt",
+    );
+    const asKept = readFileSync(keptOutput);
+    const checkRuns = async () => {
+      await openPreferences(evaluate);
+      await mouseClick(evaluate, `${PREFERENCES} [data-log-check-run]`);
+      await until(
+        "the check of the logs and the job runs",
+        () => exists(`${PREFERENCES} [data-log-check]`),
+        60_000,
+      );
+      const said = await text(`${PREFERENCES} [data-log-check]`);
+      await closePreferences(evaluate);
+      return said;
+    };
+    const asRecorded = await checkRuns();
+    if (
+      !/and \d+ job runs? unchanged/.test(asRecorded) ||
+      !/\d+ job runs? deleted by hand or by age/.test(asRecorded) ||
+      asRecorded.includes("jobs/")
+    ) {
+      fail(`the check of the job runs says: ${asRecorded}`);
+    }
+    writeFileSync(keptOutput, "site other-site\n");
+    const notAsRecorded = await checkRuns();
+    writeFileSync(keptOutput, asKept);
+    if (!notAsRecorded.includes(`${doneRun}/output/Jobs/jobs-r1.txt`)) {
+      fail(`the check does not name a changed output: ${notAsRecorded}`);
+    }
+    step(
+      "the check of the logs counts the job runs as recorded, takes the deleted one for no fault, and names an output that was changed",
+    );
+
     // Run again: the same snippet and answers on the same host, planned
     // anew, at pre-flight.
     await clickOn(runRow(doneRun));
@@ -19785,6 +19824,16 @@ async function credentialProfiles({
     },
     `${profilesDialog} form`,
   );
+  // The first password: where it should be kept is asked, once (#509). The
+  // profiles saved after this one are listed without the question.
+  const whereKept = await until("where logins should be kept", () =>
+    text(`${profilesDialog} [data-vault-offer=ask]`),
+  );
+  if (!/keychain/.test(whereKept) || !/master password/.test(whereKept))
+    fail(`the question where logins are kept: ${whereKept}`);
+  await checkContrast(evaluate, "where logins should be kept");
+  await screenshot("where-logins-are-kept");
+  await clickOn(`${profilesDialog} [data-vault-offer-action=keychain]`);
   await until("the new profile listed", async () =>
     (await text(profileRow("lab-login"))).includes(
       `${USERNAME}, password, enable secret`,

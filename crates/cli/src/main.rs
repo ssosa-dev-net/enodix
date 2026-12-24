@@ -221,11 +221,12 @@ session     drives the sessions open in {PRODUCT} that the user lets a
             output was lost unread). Exit status 6: expect timed out.
 logs        check reads a folder of session logs (without one, the folder
             {PRODUCT} logs to on this computer, but for one a workspace
-            suggests) and compares each log with the record of hashes
-            {PRODUCT} keeps in its \"integrity\" folder. It names every log
-            that is missing, changed or added and every place where the
-            record itself does not hold together, lists the logs that were
-            never finished (they cannot be checked), and prints the hash of
+            suggests) and compares each log, and each job run kept on this
+            computer, with the record of hashes {PRODUCT} keeps in its
+            \"integrity\" folder. It names every log that is missing, changed
+            or added, every job run that is missing or changed and every
+            place where the record itself does not hold together, lists the
+            logs and runs that were never finished, and prints the hash of
             the record's last entry. The record is not signed: who can write
             the folder can change a log and write a record that fits. Keep
             that hash somewhere they cannot reach, and give it later with

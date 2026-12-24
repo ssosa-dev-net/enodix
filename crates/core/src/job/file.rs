@@ -128,14 +128,16 @@ pub(super) fn spawn(
             hosts.push(result);
         }
         // A cancelled run ends now: hashing a large file is not waited for
-        // (it goes on in the background and is dropped).
-        let hashes = if *cancel.borrow() {
-            None
+        // (it goes on in the background and is dropped). A host that got the
+        // file had waited for that, so then it is known.
+        let known = if *cancel.borrow() {
+            reference.borrow().clone()
         } else {
-            match planned_reference(reference).await.as_deref() {
-                Some(Ok(hashes)) => Some(hashes.clone()),
-                _ => None,
-            }
+            planned_reference(reference).await
+        };
+        let hashes = match known.as_deref() {
+            Some(Ok(hashes)) => Some(hashes.clone()),
+            _ => None,
         };
         let file = SentFile {
             name: file.name,

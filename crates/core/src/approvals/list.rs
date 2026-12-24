@@ -47,12 +47,14 @@ use chrono::SecondsFormat;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use super::recorded::Recorded;
 use super::store::{ApprovalFile, Document, Entry};
 use super::{
     Approvals, ApprovedAntiIdleText, ApprovedBreakSequence, ApprovedPlatform, CaFileKey,
     LogFolderKey, LoginBackupKey, ProxyCommandKey, RetentionKey, RetentionKind,
 };
 use crate::app_state::KnownWorkspace;
+use crate::logging::ActionRecord;
 use crate::session::{
     AgentApprovals, AgentForwardingKey, AntiIdleText, ForwardKind, PortForward,
     RemoteForwardApprovals, RemoteForwardKey, KEPT_KEYS,
@@ -116,8 +118,15 @@ impl ApprovalKind {
         }
     }
 
+    /// The kinds kept in the file of [`Approvals`], in the order they are
+    /// listed: all but those a session's own files keep.
+    pub(super) fn in_approvals_file() -> Vec<Self> {
+        let others = |kind: &Self| !matches!(kind, Self::AgentForwarding | Self::PortForward);
+        Self::ALL.into_iter().filter(others).collect()
+    }
+
     /// The list of its file it is kept in.
-    fn list(self) -> &'static str {
+    pub(super) fn list(self) -> &'static str {
         match self {
             Self::Platform => super::PLATFORMS,
             Self::LoginBackup => super::LOGIN_BACKUPS,
@@ -341,6 +350,20 @@ impl KeptApprovals {
         )
     }
 
+    /// The same approvals, each one taken back here told to `record` (#495).
+    #[must_use]
+    pub fn with_record(self, record: &ActionRecord) -> Self {
+        let recorded = |kinds| Recorded::new(record.clone(), kinds);
+        let one = |kind| recorded(vec![kind]);
+        Self {
+            approvals: self
+                .approvals
+                .with_record(recorded(ApprovalKind::in_approvals_file())),
+            agents: self.agents.with_record(one(ApprovalKind::AgentForwarding)),
+            forwards: self.forwards.with_record(one(ApprovalKind::PortForward)),
+        }
+    }
+
     fn file_of(&self, kind: ApprovalKind) -> &ApprovalFile {
         match kind {
             ApprovalKind::AgentForwarding => &self.agents,
@@ -351,17 +374,8 @@ impl KeptApprovals {
 
     /// Each file with the kinds it keeps.
     fn files(&self) -> [(&ApprovalFile, Vec<ApprovalKind>); 3] {
-        let others = ApprovalKind::ALL
-            .into_iter()
-            .filter(|kind| {
-                !matches!(
-                    kind,
-                    ApprovalKind::AgentForwarding | ApprovalKind::PortForward
-                )
-            })
-            .collect();
         [
-            (&self.approvals, others),
+            (&self.approvals, ApprovalKind::in_approvals_file()),
             (&self.agents, vec![ApprovalKind::AgentForwarding]),
             (&self.forwards, vec![ApprovalKind::PortForward]),
         ]

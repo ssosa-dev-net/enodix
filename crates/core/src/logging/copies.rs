@@ -219,9 +219,9 @@ impl LogCopies {
             let copiers = guard(&self.0.copiers).clone();
             for ((root, _), copier) in copiers {
                 // One that copies to the folder before ends.
-                drop(guard(&copier.state));
+                let begins = guard(&copier.state).begins;
                 copier.changed.notify_all();
-                self.catch_up(&root);
+                self.wake(&root, begins);
             }
         }
         self.0.syslog.set(syslog);
@@ -275,6 +275,11 @@ impl LogCopies {
     /// Copies what the record of the log folder `root` has and the copy has
     /// not, on a thread of its own.
     pub fn catch_up(&self, root: &Path) {
+        self.wake(root, true);
+    }
+
+    /// [`Self::catch_up`]; unless it `begins` one, only if there is a copy.
+    fn wake(&self, root: &Path, begins: bool) {
         let Some(folder) = guard(&self.0.folder).clone() else {
             return;
         };
@@ -284,6 +289,7 @@ impl LogCopies {
             .clone();
         let mut state = guard(&copier.state);
         state.wanted = true;
+        state.begins |= begins;
         copier.changed.notify_all();
         if state.running {
             return;
@@ -348,15 +354,17 @@ impl LogCopies {
         );
     }
 
-    /// The lines `written` are in the record of `root` now.
-    pub(super) fn recorded(&self, root: &Path, app: &str, written: &[Written]) {
+    /// The lines `written` are in the record of `root` now. A log folder that
+    /// is not the one `of_now` is copied on where it was copied before, and
+    /// nowhere else.
+    pub(super) fn recorded(&self, root: &Path, app: &str, written: &[Written], of_now: bool) {
         if self.wants_lines() {
             for line in written {
                 let before = format!("{} {} ", line.record, line.hash);
                 self.send(About::Record, app, &before, std::iter::once(&*line.text));
             }
         }
-        self.catch_up(root);
+        self.wake(root, of_now);
     }
 
     fn send<'a>(
@@ -397,9 +405,11 @@ impl LogCopies {
         let mut found = Found::default();
         let on = || self.copies_to(base);
         let step = || guard(&copier.state).goes_on();
+        let begins = || guard(&copier.state).begins;
         let job = Job {
             root,
             base,
+            begins: &begins,
             on: &on,
             step: &step,
             patience: self.0.patience.unwrap_or(PATIENCE),
@@ -514,6 +524,8 @@ struct Copier {
 struct CopierState {
     /// There may be something new to copy.
     wanted: bool,
+    /// The log folder is copied even if no copy of it is there yet.
+    begins: bool,
     running: bool,
     /// Why the last copying to the folder did not work.
     problem: Option<String>,
@@ -634,6 +646,8 @@ struct Job<'a> {
     root: &'a Path,
     /// The folder the user chose.
     base: &'a Path,
+    /// Whether a copy is begun if none is there.
+    begins: &'a dyn Fn() -> bool,
     /// Whether that is still so.
     on: &'a dyn Fn() -> bool,
     /// Called whenever something got done.
@@ -683,6 +697,9 @@ fn copy_new(job: &Job, found: &mut Found, tries: &mut BTreeMap<Place, Tried>) ->
     }
     if overlap_on_disk(job.root, job.base) {
         return Err(io::Error::other(format!("it {OVERLAP}")));
+    }
+    if !(job.begins)() && !job.base.join(&name).join(RECORD_FOLDER).is_dir() {
+        return Ok(Rest::default());
     }
     for n in 1.. {
         let name = match n {

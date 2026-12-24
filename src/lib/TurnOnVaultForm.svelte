@@ -85,11 +85,12 @@
     }
   }
 
-  // Escape would close the whole dialog; it cancels this form instead.
+  // Escape would close the whole dialog; it cancels this form instead. Not
+  // once the vault is being turned on: that cannot be taken back (#509).
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Escape") {
       event.stopPropagation();
-      oncancel();
+      if (!busy) oncancel();
     }
   }
 </script>
@@ -165,7 +166,9 @@
     <p class="error" role="alert" data-vault-error>{error}</p>
   {/if}
   <div class="actions">
-    <button type="button" data-vault="cancel" onclick={oncancel}>Cancel</button>
+    <button type="button" data-vault="cancel" disabled={busy} onclick={oncancel}
+      >Cancel</button
+    >
     <button
       type="submit"
       class="primary"
