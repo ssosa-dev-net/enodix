@@ -13,8 +13,11 @@
 //! [`plain`] (the `as_*` methods of [`Value`] see through the mark by
 //! themselves), and [`to_text`] writes the value as it was.
 //!
-//! Marks never leave the workspace files' documents: write a document with
-//! [`to_text`], never with `serde_norway::to_string`.
+//! The Nornir and Ansible imports read their inventories the same way (#593).
+//!
+//! Marks never leave the documents read here: write a workspace file's with
+//! [`to_text`], never with `serde_norway::to_string`, and pass a value on to
+//! anything else that writes it through [`without_marks`].
 
 use std::fmt;
 
@@ -31,7 +34,7 @@ use serde_norway::{Error, Mapping, Value};
 const MARK: &str = "!as written ";
 
 /// Reads YAML text, keeping how its numbers and booleans are written.
-pub(super) fn parse(text: &str) -> Result<Value, Error> {
+pub(crate) fn parse(text: &str) -> Result<Value, Error> {
     let value: Value = serde_norway::from_str(text)?;
     if !holds_number_or_boolean(&value) {
         return Ok(value);
@@ -54,7 +57,7 @@ fn holds_number_or_boolean(value: &Value) -> bool {
 }
 
 /// The text of a scalar value, a number or a boolean as it was written.
-pub(super) fn scalar_text(value: &Value) -> Option<String> {
+pub(crate) fn scalar_text(value: &Value) -> Option<String> {
     match value {
         Value::String(text) => Some(text.clone()),
         Value::Number(number) => Some(number.to_string()),
@@ -65,8 +68,18 @@ pub(super) fn scalar_text(value: &Value) -> Option<String> {
 }
 
 /// `value` itself, or the number or boolean a mark holds.
-pub(super) fn plain(value: &Value) -> &Value {
+pub(crate) fn plain(value: &Value) -> &Value {
     marked(value).map_or(value, |(_, plain)| plain)
+}
+
+/// `value` for a writer that knows no marks (JSON, a message): a marked
+/// number becomes the text that was written, since any number would lose it
+/// again, and a marked boolean the boolean.
+pub(crate) fn without_marks(value: &Value) -> Value {
+    value_with(value, &mut |written, plain| match plain {
+        Value::Bool(flag) => Value::Bool(*flag),
+        _ => Value::String(written.to_owned()),
+    })
 }
 
 /// What a mark says was written, and the value it holds.
@@ -81,7 +94,7 @@ fn marked(value: &Value) -> Option<(String, &Value)> {
 /// `document` as YAML text, each marked value as it was written.
 pub(super) fn to_text(document: &Mapping) -> Result<String, Error> {
     let mut written = Vec::new();
-    let quoted = with_marks(document, &mut |text| {
+    let quoted = with_marks(document, &mut |text, _| {
         written.push(text.to_owned());
         Value::String(text.to_owned())
     });
@@ -96,7 +109,7 @@ pub(super) fn to_text(document: &Mapping) -> Result<String, Error> {
         .find(|word| !quoted.contains(word.as_str()))
         .expect("a text holds finitely many words");
     let mut index = 0;
-    let held = with_marks(document, &mut |_| {
+    let held = with_marks(document, &mut |_, _| {
         index += 1;
         Value::String(format!("{word}{}n", index - 1))
     });
@@ -115,28 +128,33 @@ pub(super) fn to_text(document: &Mapping) -> Result<String, Error> {
     }
 }
 
-/// `document` with each mark replaced by what `replace` gives for its text.
-fn with_marks(document: &Mapping, replace: &mut dyn FnMut(&str) -> Value) -> Mapping {
-    fn value_with(value: &Value, replace: &mut dyn FnMut(&str) -> Value) -> Value {
-        match value {
-            Value::Sequence(items) => {
-                Value::Sequence(items.iter().map(|item| value_with(item, replace)).collect())
-            }
-            Value::Mapping(entries) => Value::Mapping(with_marks(entries, replace)),
-            Value::Tagged(tagged) => match marked(value) {
-                Some((written, _)) => replace(&written),
-                None => Value::Tagged(Box::new(TaggedValue {
-                    tag: tagged.tag.clone(),
-                    value: value_with(&tagged.value, replace),
-                })),
-            },
-            value => value.clone(),
-        }
-    }
+/// What a mark becomes, from the text written and the value it holds.
+type Replace<'a> = dyn FnMut(&str, &Value) -> Value + 'a;
+
+/// `document` with each mark replaced by what `replace` gives for it.
+fn with_marks(document: &Mapping, replace: &mut Replace<'_>) -> Mapping {
     document
         .iter()
         .map(|(key, value)| (value_with(key, replace), value_with(value, replace)))
         .collect()
+}
+
+/// `value` with each mark in it replaced by what `replace` gives for it.
+fn value_with(value: &Value, replace: &mut Replace<'_>) -> Value {
+    match value {
+        Value::Sequence(items) => {
+            Value::Sequence(items.iter().map(|item| value_with(item, replace)).collect())
+        }
+        Value::Mapping(entries) => Value::Mapping(with_marks(entries, replace)),
+        Value::Tagged(tagged) => match marked(value) {
+            Some((written, plain)) => replace(&written, plain),
+            None => Value::Tagged(Box::new(TaggedValue {
+                tag: tagged.tag.clone(),
+                value: value_with(&tagged.value, replace),
+            })),
+        },
+        value => value.clone(),
+    }
 }
 
 /// Reads the text a value came from again, and gives the value with its

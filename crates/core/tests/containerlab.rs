@@ -5,12 +5,15 @@
 //! Opt-in. The `lab_*` tests are `#[ignore]`d, so `cargo test` and
 //! `npm run check` never run them; `npm run test:lab` does. They read the lab
 //! from the file `ENODIX_LAB_CONFIG` names, or `lab/lab.yaml` (ignored by
-//! git); with neither, each prints [`lab::SKIP_MESSAGE`] and passes. A lab
-//! file that is present but unusable (a missing password, a typo) fails.
+//! git); with neither, or with a lab file that cannot be used (a missing
+//! password, a typo), each fails. So does a check that ran on no device,
+//! unless the lab file names it in `left_out` (#491): a run that passes has
+//! reached a device in every check it does not name as left out. What each
+//! check found goes into the run's record ([`lab::record`]).
 //! See `docs/dev/containerlab.md`.
 //!
 //! The other tests here run on every `cargo test`: they check the lab file
-//! parsing and the skip rule, and run the same checks against the
+//! parsing and those rules, and run the same checks against the
 //! in-process SSH and telnet servers on the loopback address, so the
 //! suite's own logic is tested even where no lab exists.
 
@@ -22,6 +25,7 @@ use std::time::Duration;
 
 use enodix_core::credentials::ProfileAuth;
 use lab::logins::LoginKind;
+use lab::record::{self, Finding, Record};
 use lab::Platform;
 use lab::{Check, Lab, LabRun, Outcome, ALL_CHECKS};
 use russh::keys::Algorithm;
@@ -31,38 +35,42 @@ use support::scp::ScpQuirk;
 use support::telnet::TestTelnetServer;
 use support::TestSshServer;
 
-/// The lab, or `None` after printing why the suite is skipped.
-fn configured_lab() -> Option<LabRun> {
-    match lab::from_environment() {
-        Ok(Some(lab)) => Some(LabRun::new(lab).expect("the suite's workspace")),
-        Ok(None) => {
-            eprintln!("{}", lab::SKIP_MESSAGE);
-            None
-        }
+/// The lab `check` is to be made on, and the run's record with the check
+/// begun in it; `None` when the lab file leaves the check out. No lab at all
+/// is a failure: nothing was checked.
+fn lab_for(check: &'static str) -> Option<(Lab, Record)> {
+    let lab = match lab::from_environment() {
+        Ok(Some(lab)) => lab,
+        Ok(None) => panic!("{}", lab::NO_LAB_MESSAGE),
         Err(error) => panic!("{error}"),
+    };
+    let record = Record::from_environment(check, &lab);
+    if let Some(why) = lab.left_out.get(check) {
+        eprintln!("[lab] {check}: LEFT OUT by the lab file: {why}");
+        record.left_out(why);
+        return None;
+    }
+    Some((lab, record))
+}
+
+/// Records what a check found, and fails unless it passed on a device.
+fn finish(check: &str, record: &Record, findings: &[Finding]) {
+    record.findings(findings);
+    if let Err(why) = record::verdict(check, findings) {
+        panic!("{why}");
     }
 }
 
 async fn lab_check(check: Check) {
-    let Some(run) = configured_lab() else {
+    let Some((lab, record)) = lab_for(check.name()) else {
         return;
     };
-    let outcomes = lab::run_checks(&run, &[check]).await;
-    let checked = outcomes.checked;
-    let failures = outcomes.failures;
-    if checked == 0 {
-        eprintln!(
-            "[lab] {}: NOT CHECKED on any device (see the reasons above)",
-            check.name()
-        );
+    let run = LabRun::new(lab).expect("the suite's workspace");
+    let results = lab::run_checks(&run, &[check]).await;
+    for (device, version) in run.versions() {
+        record.version(&device, &version);
     }
-    assert!(
-        failures.is_empty(),
-        "{} failed on {} device(s):\n{}",
-        check.name(),
-        failures.len(),
-        failures.join("\n")
-    );
+    finish(check.name(), &record, &results.findings);
 }
 
 #[tokio::test]
@@ -198,24 +206,20 @@ async fn lab_upload_checksum() {
 #[tokio::test]
 #[ignore = "containerlab suite: needs a lab (npm run test:lab, docs/dev/containerlab.md)"]
 async fn lab_enrichment() {
-    let Ok(Some(lab)) = lab::from_environment().map_err(|error| panic!("{error}")) else {
-        eprintln!("{}", lab::SKIP_MESSAGE);
+    let Some((lab, record)) = lab_for(record::ENRICHMENT) else {
         return;
     };
-    match lab::enrichment::check(&lab).await {
-        Err(reason) => eprintln!("[lab] enrichment: NOT CHECKED: {reason}"),
+    let findings = match lab::enrichment::check(&lab).await {
+        Err(outcome) => vec![Finding::whole(outcome)],
         Ok(checked) => {
             for note in &checked.notes {
                 eprintln!("[lab] enrichment: {note}");
             }
-            assert!(
-                checked.failures.is_empty(),
-                "enrichment failed:\n{}",
-                checked.failures.join("\n")
-            );
             eprintln!("[lab] enrichment: {} device(s) filled in", checked.filled);
+            checked.findings()
         }
-    }
+    };
+    finish(record::ENRICHMENT, &record, &findings);
 }
 
 /// Tunnel ports: a script reaches NETCONF on the Junos device's port 830
@@ -224,14 +228,12 @@ async fn lab_enrichment() {
 #[tokio::test]
 #[ignore = "containerlab suite: needs a lab (npm run test:lab, docs/dev/containerlab.md)"]
 async fn lab_tunnel_ports() {
-    let Ok(Some(lab)) = lab::from_environment().map_err(|error| panic!("{error}")) else {
-        eprintln!("{}", lab::SKIP_MESSAGE);
+    let Some((lab, record)) = lab_for(record::TUNNEL_PORTS) else {
         return;
     };
-    match lab::tunnel_ports::check(&lab).await {
-        Err(reason) => eprintln!("[lab] tunnel ports: NOT CHECKED: {reason}"),
+    let findings = match lab::tunnel_ports::check(&lab).await {
+        Err(outcome) => vec![Finding::whole(outcome)],
         Ok(reported) => {
-            let mut failures = Vec::new();
             for r in &reported {
                 eprintln!(
                     "[lab] tunnel ports: {} {}: {}: {}",
@@ -240,93 +242,82 @@ async fn lab_tunnel_ports() {
                     r.result.to_uppercase(),
                     r.detail
                 );
-                if r.result == "failed" {
-                    failures.push(format!("{} {}: {}", r.check, r.host, r.detail));
-                }
             }
-            assert!(
-                failures.is_empty(),
-                "tunnel ports failed:\n{}",
-                failures.join("\n")
-            );
+            reported.iter().map(|r| r.finding()).collect()
         }
-    }
+    };
+    finish(record::TUNNEL_PORTS, &record, &findings);
 }
 
 /// The legacy SSH nodes (#82, `lab/legacy/`): each refused with legacy
 /// crypto off (the failure says the switch would help) and connected with
 /// it on, the MD5-only node refused either way with the system ssh client
-/// offered. Skips cleanly when the lab file lists no `legacy_nodes`.
+/// offered. A lab file with no `legacy_nodes` names the check in `left_out`.
 #[tokio::test]
 #[ignore = "containerlab suite: needs a lab (npm run test:lab, docs/dev/containerlab.md)"]
 async fn lab_legacy_ssh() {
-    let Some(run) = configured_lab() else {
+    let Some((lab, record)) = lab_for(record::LEGACY_SSH) else {
         return;
     };
-    let failures = check_legacy_nodes(&run).await;
-    assert!(
-        failures.is_empty(),
-        "legacy ssh failed:\n{}",
-        failures.join("\n")
-    );
+    let run = LabRun::new(lab).expect("the suite's workspace");
+    let findings = check_legacy_nodes(&run).await;
+    finish(record::LEGACY_SSH, &record, &findings);
 }
 
-/// Checks every legacy node of the lab, printing each result; the
-/// failures.
-async fn check_legacy_nodes(run: &LabRun) -> Vec<String> {
+/// Checks every legacy node of the lab, printing each result.
+async fn check_legacy_nodes(run: &LabRun) -> Vec<Finding> {
     if run.lab.legacy.is_empty() {
-        eprintln!(
-            "[lab] legacy ssh: NOT CHECKED: the lab file lists no `legacy_nodes` \
+        return vec![Finding::whole(Outcome::NotApplicable(
+            "the lab file lists no `legacy_nodes` \
              (lab/lab.example.yaml, docs/dev/containerlab.md)"
-        );
-        return Vec::new();
+                .into(),
+        ))];
     }
-    let mut failures = Vec::new();
+    let mut findings = Vec::new();
     for node in &run.lab.legacy {
-        match lab::legacy::check(run, node).await {
+        let outcome = lab::legacy::check(run, node).await;
+        match &outcome {
             Outcome::Passed(note) => eprintln!("[lab] {} / legacy ssh: ok ({note})", node.name),
             Outcome::NotApplicable(why) => {
                 eprintln!("[lab] {} / legacy ssh: not checked ({why})", node.name)
             }
             Outcome::Failed(why) => {
-                eprintln!("[lab] {} / legacy ssh: FAILED: {why}", node.name);
-                failures.push(format!("{}: {why}", node.name));
+                eprintln!("[lab] {} / legacy ssh: FAILED: {why}", node.name)
             }
         }
+        findings.push(Finding::on(&node.name, outcome));
     }
-    failures
+    findings
 }
 
 /// The logins that ask a question (#85, `lab/logins/`): a terminal login
 /// shows each question, a wrong code fails once without a second attempt,
 /// a job names the question, an expired password is shown and not answered.
-/// Skips cleanly when the lab file lists no `login_nodes`.
+/// A lab file with no `login_nodes` names the check in `left_out`.
 #[tokio::test]
 #[ignore = "containerlab suite: needs a lab (npm run test:lab, docs/dev/containerlab.md)"]
 async fn lab_login_questions() {
-    let Some(run) = configured_lab() else {
+    let Some((lab, record)) = lab_for(record::LOGIN_QUESTIONS) else {
         return;
     };
-    let failures = check_login_nodes(&run).await;
-    assert!(
-        failures.is_empty(),
-        "login questions failed:\n{}",
-        failures.join("\n")
-    );
+    let run = LabRun::new(lab).expect("the suite's workspace");
+    let findings = check_login_nodes(&run).await;
+    finish(record::LOGIN_QUESTIONS, &record, &findings);
 }
 
-/// Checks every login node of the lab, printing each result; the failures.
-async fn check_login_nodes(run: &LabRun) -> Vec<String> {
+/// Checks every login node of the lab, printing each result.
+async fn check_login_nodes(run: &LabRun) -> Vec<Finding> {
     if run.lab.logins.is_empty() {
-        eprintln!(
-            "[lab] login questions: NOT CHECKED: the lab file lists no `login_nodes` \
+        return vec![Finding::whole(Outcome::NotApplicable(
+            "the lab file lists no `login_nodes` \
              (lab/lab.example.yaml, docs/dev/containerlab.md)"
-        );
-        return Vec::new();
+                .into(),
+        ))];
     }
-    let mut failures = Vec::new();
+    let mut findings = Vec::new();
     for node in &run.lab.logins {
-        match lab::logins::check(run, node).await {
+        let outcome = lab::logins::check(run, node).await;
+        match &outcome {
             Outcome::Passed(note) => {
                 eprintln!("[lab] {} / login questions: ok ({note})", node.name)
             }
@@ -334,12 +325,12 @@ async fn check_login_nodes(run: &LabRun) -> Vec<String> {
                 eprintln!("[lab] {} / login questions: not checked ({why})", node.name)
             }
             Outcome::Failed(why) => {
-                eprintln!("[lab] {} / login questions: FAILED: {why}", node.name);
-                failures.push(format!("{}: {why}", node.name));
+                eprintln!("[lab] {} / login questions: FAILED: {why}", node.name)
             }
         }
+        findings.push(Finding::on(&node.name, outcome));
     }
-    failures
+    findings
 }
 
 // The suite's own tests (no lab needed).
@@ -354,7 +345,7 @@ fn env_with(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> 
 }
 
 #[test]
-fn without_a_lab_file_the_suite_is_skipped() {
+fn without_a_lab_file_there_is_no_lab() {
     let missing = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/no-such-lab.yaml");
     assert_eq!(lab::locate(None, &missing), Ok(None));
     assert_eq!(lab::locate(Some("  "), &missing), Ok(None));
@@ -365,6 +356,295 @@ fn a_lab_file_named_in_the_environment_must_exist() {
     let missing = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/no-such-lab.yaml");
     let error = lab::locate(Some(missing.to_str().unwrap()), &missing).unwrap_err();
     assert!(error.contains(lab::CONFIG_ENV), "{error}");
+}
+
+/// One of the suite's own opt-in tests, run as `npm run test:lab` runs it,
+/// with the lab file `lab` and a record: whether it passed, what it printed,
+/// and the record's lines.
+async fn run_lab_test(name: &'static str, lab: String) -> (bool, String, Vec<serde_json::Value>) {
+    run_lab_test_with(name, lab, None).await
+}
+
+/// The same with `python` as the lab's Python.
+async fn run_lab_test_with(
+    name: &'static str,
+    lab: String,
+    python: Option<&Path>,
+) -> (bool, String, Vec<serde_json::Value>) {
+    let temp = tempfile::TempDir::new().unwrap();
+    let file = temp.path().join("lab.yaml");
+    std::fs::write(&file, lab).unwrap();
+    let written = temp.path().join("record");
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([name, "--exact", "--ignored", "--nocapture"])
+        .env(lab::CONFIG_ENV, &file)
+        .env(record::RECORD_ENV, &written)
+        // Any file will do: the script checks only ask that there is one.
+        .env("ENODIX_CLI", std::env::current_exe().unwrap())
+        .env_remove(lab::scripts::PYTHON_ENV);
+    if let Some(python) = python {
+        command.env(lab::scripts::PYTHON_ENV, python);
+    }
+    let output = tokio::task::spawn_blocking(move || command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines = std::fs::read_to_string(&written)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (output.status.success(), printed, lines)
+}
+
+/// A lab file of one device, the in-process SSH server.
+fn one_device(port: u16) -> String {
+    format!(
+        "devices:
+  - name: test-device
+    platform: other
+    address: 127.0.0.1
+    port: {port}
+    username: {}
+    password: '{}'
+    prompt: 'test-ssh\\$'
+    command: size
+    expect: '(?m)^\\d+x\\d+$'
+    version: '(?m)^(\\d+)x\\d+$'
+    exit: exit
+",
+        support::USERNAME,
+        support::PASSWORD
+    )
+}
+
+/// `npm run test:lab` with no lab must not pass (#491).
+#[tokio::test]
+async fn a_lab_test_without_a_lab_fails() {
+    // On a computer with a lab this would run it.
+    if lab::default_config_path().is_file() {
+        return;
+    }
+    let temp = tempfile::TempDir::new().unwrap();
+    let written = temp.path().join("record");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["lab_host_keys", "--exact", "--ignored", "--nocapture"])
+        .env_remove(lab::CONFIG_ENV)
+        .env(record::RECORD_ENV, &written)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let printed = String::from_utf8_lossy(&output.stderr);
+    assert!(printed.contains("no lab configured"), "{printed}");
+    assert!(!written.exists());
+}
+
+#[tokio::test]
+async fn a_lab_test_records_what_passed_and_the_version_the_device_gave() {
+    let ssh = TestSshServer::start().await;
+    let (passed, printed, lines) =
+        run_lab_test("lab_ssh_login_and_command", one_device(ssh.port())).await;
+    assert!(passed, "{printed}");
+    let name = Check::LoginAndCommand.name();
+    assert_eq!(lines[0]["started"], name);
+    assert_eq!(lines[0]["checks"], serde_json::json!(record::all_checks()));
+    assert_eq!(lines[0]["devices"][0]["name"], "test-device");
+    assert_eq!(
+        lines[1..],
+        [
+            serde_json::json!({ "device": "test-device", "version": "120" }),
+            serde_json::json!({
+                "check": name,
+                "findings": [{ "on": "test-device", "result": "passed", "why": null }],
+            }),
+        ]
+    );
+}
+
+/// The device has no telnet: the check ran on no device, and fails, unless
+/// the lab file leaves it out (#491).
+#[tokio::test]
+async fn a_check_that_ran_on_no_device_fails_unless_it_is_left_out() {
+    let ssh = TestSshServer::start().await;
+    let (passed, printed, lines) = run_lab_test("lab_telnet", one_device(ssh.port())).await;
+    assert!(!passed, "{printed}");
+    assert!(
+        printed.contains("telnet: NOT CHECKED on any device"),
+        "{printed}"
+    );
+    assert!(printed.contains("left_out"), "{printed}");
+    assert_eq!(lines[1]["findings"][0]["result"], "not checked");
+
+    let left_out = one_device(ssh.port()) + "left_out:\n  telnet: this lab has none\n";
+    let (passed, printed, lines) = run_lab_test("lab_telnet", left_out).await;
+    assert!(passed, "{printed}");
+    assert_eq!(
+        lines[1..],
+        [serde_json::json!({ "left_out": "telnet", "why": "this lab has none" })]
+    );
+}
+
+/// The checks that are not made per device follow the same rule.
+#[tokio::test]
+async fn a_lab_file_without_nodes_fails_their_checks() {
+    let ssh = TestSshServer::start().await;
+    for (test, check) in [
+        ("lab_legacy_ssh", record::LEGACY_SSH),
+        ("lab_login_questions", record::LOGIN_QUESTIONS),
+    ] {
+        let (passed, printed, _) = run_lab_test(test, one_device(ssh.port())).await;
+        assert!(!passed, "{printed}");
+        assert!(
+            printed.contains(&format!("{check}: NOT CHECKED")),
+            "{printed}"
+        );
+        let left_out = one_device(ssh.port()) + &format!("left_out:\n  {check}: no nodes\n");
+        let (passed, printed, _) = run_lab_test(test, left_out).await;
+        assert!(passed, "{printed}");
+    }
+}
+
+/// A script check that broke off has failed, and what was said on the way is
+/// not in the record: only a check never made is "not checked".
+#[tokio::test]
+async fn a_script_check_that_breaks_off_is_a_failure_and_quotes_nothing() {
+    let ssh = TestSshServer::start().await;
+    let lab =
+        || one_device(ssh.port()).replace("platform: other", "platform: ceos\n    definition: eos");
+    // A program that is no Python: it cannot run the script.
+    let not_python = std::env::current_exe().unwrap();
+    for (test, python, result) in [
+        ("lab_tunnel_ports", Some(not_python.as_path()), "failed"),
+        ("lab_enrichment", Some(not_python.as_path()), "failed"),
+        ("lab_tunnel_ports", None, "not checked"),
+        ("lab_enrichment", None, "not checked"),
+    ] {
+        let (passed, printed, lines) = run_lab_test_with(test, lab(), python).await;
+        assert!(!passed, "{printed}");
+        let finding = &lines[1]["findings"][0];
+        assert_eq!(finding["result"], result, "{test}: {printed}");
+        assert_eq!(finding["why"].is_null(), python.is_some(), "{finding}");
+    }
+}
+
+#[test]
+fn left_out_names_a_check_and_gives_a_reason() {
+    let device = one_device(22);
+    let parse = |left_out: &str| Lab::parse(&format!("{device}{left_out}"), &env_with(&[]));
+    for check in record::all_checks() {
+        let lab = parse(&format!("left_out:\n  {check}: why\n")).unwrap();
+        assert_eq!(lab.left_out[check], "why");
+    }
+    let error = parse("left_out:\n  tunnel port: typo\n").unwrap_err();
+    assert!(error.contains("tunnel ports"), "{error}");
+    let error = parse("left_out:\n  tunnel ports: ''\n").unwrap_err();
+    assert!(error.contains("no reason"), "{error}");
+}
+
+/// One failure fails the check whatever passed beside it, and one device
+/// checked is enough for a check the others have nothing for.
+#[test]
+fn a_check_passes_when_a_device_passed_and_none_failed() {
+    let passed = || Finding::on("r1", Outcome::Passed(String::new()));
+    let not_checked = || Finding::on("r2", Outcome::NotApplicable("no telnet".into()));
+    let failed = || Finding::on("r3", Outcome::Failed("timed out".into()));
+    assert_eq!(
+        record::verdict("telnet", &[passed(), not_checked()]),
+        Ok(())
+    );
+    let error = record::verdict("telnet", &[passed(), failed()]).unwrap_err();
+    assert!(error.contains("r3: timed out"), "{error}");
+    let error = record::verdict("telnet", &[not_checked()]).unwrap_err();
+    assert!(error.contains("r2: no telnet"), "{error}");
+    assert!(record::verdict("telnet", &[]).is_err());
+}
+
+/// The result file goes on a public ticket: no address and no password of
+/// the lab, and nothing of a failure, whose reason can quote the device.
+#[test]
+fn the_record_holds_nothing_private_of_the_lab() {
+    let mut lab = loopback_lab(22, None, Some(22));
+    lab.jump_host.as_mut().unwrap().address = "lab.example.net".into();
+    let temp = tempfile::TempDir::new().unwrap();
+    let written = temp.path().join("record");
+    let record = Record::at(Some(written.clone()), "files", &lab);
+    record.findings(&[
+        Finding::on(
+            "r1",
+            Outcome::NotApplicable(format!(
+                "lab.example.net refused {} at 127.0.0.1\nsecond line",
+                support::PASSWORD
+            )),
+        ),
+        Finding::on("r2", Outcome::Failed("snmp-server community s3cret".into())),
+    ]);
+    let text = std::fs::read_to_string(written).unwrap();
+    assert!(
+        text.contains("[private] refused [private] at [private]"),
+        "{text}"
+    );
+    for private in [
+        "lab.example.net",
+        "127.0.0.1",
+        support::PASSWORD,
+        "s3cret",
+        "second line",
+    ] {
+        assert!(!text.contains(private), "{private}: {text}");
+    }
+}
+
+/// The version in what each platform's `show version` prints.
+#[test]
+fn the_version_is_read_from_show_version() {
+    for (platform, output, version) in [
+        (
+            "srlinux",
+            "Hostname             : srl1\nSoftware Version     : v24.10.1\nBuild Number         : 492-gf8858c5836\n",
+            "24.10.1",
+        ),
+        (
+            "ceos",
+            "Arista cEOSLab\nHardware version: \nSoftware image version: 4.36.0.1F-1234.43601F (engineering build)\nKernel version: 5.15\n",
+            "4.36.0.1F-1234.43601F",
+        ),
+        (
+            "frr",
+            "FRRouting 10.2.1_git (frr1) on Linux(6.8.12).\n",
+            "10.2.1_git",
+        ),
+        (
+            "ios",
+            "Cisco IOS XE Software, Version 17.03.08\nCisco IOS Software [Amsterdam], Virtual XE Software, Version 17.3.8, RELEASE SOFTWARE (fc3)\n",
+            "17.03.08",
+        ),
+        (
+            "nxos",
+            "Cisco Nexus Operating System (NX-OS) Software\nSoftware\n  BIOS: version\n  NXOS: version 10.3(1) [Feature Release]\n",
+            "10.3(1)",
+        ),
+        (
+            "junos",
+            "Hostname: cjunos1\nModel: ptx10002-36qdd\nJunos: 25.4R1.13-EVO\n",
+            "25.4R1.13-EVO",
+        ),
+    ] {
+        let text =
+            format!("devices:\n  - name: r1\n    platform: {platform}\n    address: 192.0.2.1\n");
+        let lab = Lab::parse(&text, &env_with(&[("ENODIX_LAB_PASSWORD", "x")])).unwrap();
+        let device = &lab.devices[0];
+        assert_eq!(device.version_in(output).as_deref(), Some(version));
+        // The line ends as a terminal sends them.
+        let output = output.replace('\n', "\r\n");
+        assert_eq!(device.version_in(&output).as_deref(), Some(version));
+        assert_eq!(device.version_in("% Invalid input"), None);
+    }
 }
 
 #[test]
@@ -459,18 +739,19 @@ fn the_example_lab_file_parses_with_the_passwords_in_the_environment() {
     for device in &lab.devices[6..] {
         assert_eq!(device.username, "labuser");
         assert_eq!(device.enable_secret.as_deref(), Some("enodix-enable"));
-        assert_eq!(
-            device.only.as_deref(),
-            Some(
-                &[
-                    Check::Privilege,
-                    Check::Paging,
-                    Check::ConfigBackup,
-                    Check::SecondChannel
-                ][..]
-            )
-        );
     }
+    let job_checks = [
+        Check::Privilege,
+        Check::Paging,
+        Check::ConfigBackup,
+        Check::SecondChannel,
+    ];
+    assert_eq!(lab.devices[7].only.as_deref(), Some(&job_checks[..]));
+    // Enable mode over telnet needs an entry with both: cEOS's.
+    let with_telnet = [&job_checks[..], &[Check::TelnetEnableAnswered]].concat();
+    assert_eq!(lab.devices[6].only, Some(with_telnet));
+    assert!(lab.devices[6].telnet_port.is_some() && lab.devices[6].telnet_address.is_some());
+    assert!(lab.left_out.is_empty());
     assert!(lab.devices[..6]
         .iter()
         .all(|d| d.only.is_none() && d.enable_secret.is_none()));
@@ -910,6 +1191,9 @@ async fn a_device_with_scp_turned_off_is_not_checked_and_names_what_to_paste() {
     ] {
         assert!(why.contains(said), "{why}");
     }
+    // The first line goes into the public result file: not the device's words.
+    let public = why.lines().next().unwrap();
+    assert!(!public.contains("Administratively disabled"), "{public}");
 }
 
 #[tokio::test]

@@ -16,8 +16,9 @@ use enodix_core::session::SessionManager;
 use enodix_core::workspace::{HostId, Workspace};
 use tempfile::TempDir;
 
+use super::record::Finding;
 use super::scripts::{self, ScriptWorkspace};
-use super::{Device, Lab};
+use super::{Device, Lab, Outcome};
 
 /// What the check found: lines to print, and failures.
 #[derive(Debug, Default)]
@@ -26,11 +27,54 @@ pub struct Checked {
     pub failures: Vec<String>,
     /// How many devices had their facts filled in.
     pub filled: usize,
+    /// The devices whose facts were asked for.
+    pub devices: Vec<String>,
 }
 
-/// Runs the check. `Err`: not checked, and why.
-pub async fn check(lab: &Lab) -> Result<Checked, String> {
-    let python = scripts::python("NAPALM")?;
+impl Checked {
+    /// What was found, per device; a failure that names none of them is on
+    /// no one device.
+    pub fn findings(&self) -> Vec<Finding> {
+        let of = |device: &str, failure: &str| {
+            failure
+                .strip_prefix(device)
+                .is_some_and(|rest| rest.starts_with(':') || rest.starts_with(".yaml:"))
+        };
+        let mut findings: Vec<Finding> = self
+            .devices
+            .iter()
+            .map(|device| {
+                let failures: Vec<&str> = self
+                    .failures
+                    .iter()
+                    .filter(|failure| of(device, failure))
+                    .map(String::as_str)
+                    .collect();
+                let outcome = if failures.is_empty() {
+                    Outcome::Passed(String::new())
+                } else {
+                    Outcome::Failed(failures.join("; "))
+                };
+                Finding::on(device, outcome)
+            })
+            .collect();
+        findings.extend(
+            self.failures
+                .iter()
+                .filter(|failure| !self.devices.iter().any(|device| of(device, failure)))
+                .map(|failure| Finding {
+                    on: None,
+                    outcome: Outcome::Failed(failure.clone()),
+                }),
+        );
+        findings
+    }
+}
+
+/// Runs the check. `Err`: it was not made (no Python, no device for it), or it
+/// broke off, which is a failure.
+pub async fn check(lab: &Lab) -> Result<Checked, Outcome> {
+    let python = scripts::python("NAPALM").map_err(Outcome::NotApplicable)?;
     let cli = scripts::cli()?;
     let probe = TempDir::new().map_err(|e| e.to_string())?;
     let built_in = Workspace::open(probe.path()).map_err(|e| e.to_string())?;
@@ -60,13 +104,19 @@ pub async fn check(lab: &Lab) -> Result<Checked, String> {
         }
     }
     if supported.is_empty() {
-        return Err("no device of the lab has a platform NAPALM has a driver for".into());
+        return Err(Outcome::NotApplicable(
+            "no device of the lab has a platform NAPALM has a driver for".into(),
+        ));
     }
     for (device, driver) in &supported {
         checked
             .notes
             .push(format!("{}: NAPALM driver {driver}", device.name));
     }
+    checked.devices = supported
+        .iter()
+        .map(|(device, _)| device.name.clone())
+        .collect();
     let devices: Vec<&Device> = supported.iter().map(|(device, _)| *device).collect();
     let mut prepared = ScriptWorkspace::prepare(lab, &devices, "enrichment").await?;
     let store = prepared.store.clone();
@@ -107,7 +157,7 @@ pub async fn check(lab: &Lab) -> Result<Checked, String> {
         let event = tokio::time::timeout(Duration::from_secs(300), running.next())
             .await
             .map_err(|_| "the script did not end within 5 minutes".to_string())?
-            .ok_or("the job ended without a report")?;
+            .ok_or_else(|| "the job ended without a report".to_string())?;
         if let JobEvent::Finished(report) = event {
             break report;
         }
@@ -116,7 +166,10 @@ pub async fn check(lab: &Lab) -> Result<Checked, String> {
     for line in result.output.lines() {
         checked.notes.push(format!("script: {line}"));
     }
-    let facts = result.facts.clone().ok_or("the job kept no facts")?;
+    let facts = result
+        .facts
+        .clone()
+        .ok_or_else(|| "the job kept no facts".to_string())?;
     for host in &facts.hosts {
         match (&host.facts, &host.error) {
             (Some(facts), _) => {
@@ -153,7 +206,9 @@ pub async fn check(lab: &Lab) -> Result<Checked, String> {
     checked.filled = applied.filled.len();
     for (device, _) in &supported {
         let id = HostId::new(format!("{}.yaml", device.name));
-        let host = workspace.host(&id).ok_or("a lab host is gone")?;
+        let host = workspace
+            .host(&id)
+            .ok_or_else(|| "a lab host is gone".to_string())?;
         let line = format!(
             "{}: vendor {:?}, model {:?}, serial number {:?}, os_version {:?}",
             device.name,

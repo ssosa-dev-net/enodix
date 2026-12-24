@@ -75,7 +75,7 @@ mod settings;
 mod snippets;
 mod watch;
 mod web_links;
-mod written;
+pub(crate) mod written;
 
 use crate::paste::PasteSafety;
 pub use bulk::{
