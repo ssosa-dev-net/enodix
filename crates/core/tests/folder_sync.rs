@@ -1118,7 +1118,7 @@ async fn a_source_edited_while_it_is_copied_shows_in_the_next_comparison() {
             .unwrap();
         // The copy has begun once its partial file is there.
         tokio::time::timeout(WAIT, async {
-            while tree(to).is_empty() {
+            while fs::read_dir(to).unwrap().next().is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
