@@ -57,7 +57,7 @@ impl Computer {
     /// The keychain of the data folder `folder`, looking only.
     fn looking(&self, folder: PathBuf) -> FolderKeychain {
         FolderKeychain::new(&self.prefix, folder, &[self.installed_folder()])
-            .on_computer(&self.prefix)
+            .taken_for(&self.prefix)
     }
 
     /// The keychain of the installed app, given no data folder.
@@ -538,7 +538,7 @@ fn a_stick_used_on_two_computers_finds_its_logins_on_each() {
         computer
             .looking(office.folder("stick"))
             .with_own_names()
-            .on_computer(&computer.prefix)
+            .taken_for(&computer.prefix)
     };
     for (computer, password) in [(&office, "office"), (&home, "home")] {
         computer
@@ -571,7 +571,7 @@ fn a_stick_used_on_two_computers_finds_its_logins_on_each() {
 }
 
 /// A copy is one also while the app is busy in the folder it was copied
-/// from, and has no logins of its own before the app starts with it.
+/// from.
 #[test]
 fn a_copied_data_folder_is_told_while_the_first_is_in_use() {
     if !ready() {
@@ -590,20 +590,69 @@ fn a_copied_data_folder_is_told_while_the_first_is_in_use() {
     })
     .unwrap();
 
-    let refused = FolderKeychain::own_names(&computer.prefix, &computer.folder("second"));
-    let refused = refused.unwrap_err().to_string();
-    assert!(refused.contains("is a copy of"), "{refused}");
-    assert_eq!(
-        fs::read_dir(computer.folder("second")).unwrap().count(),
-        1,
-        "nothing is left there by looking"
-    );
-
     let second = computer.copy("second");
     second.put(SCOPE, &login("core", "second")).unwrap();
     assert_eq!(logins(&first), [format!("{SCOPE}/core=first")]);
     assert_eq!(logins(&second), [format!("{SCOPE}/core=second")]);
     assert!(computer.own_names("second").is_some());
+    let mut left: Vec<_> = fs::read_dir(computer.folder("second"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, [KEYCHAIN_NAMES_FILE, "keychain-names.json.lock"]);
+}
+
+/// Whose logins a folder names is only known once the app has started with
+/// it where it is now: until then nobody may remove them. A backup of a
+/// stick that is not plugged in names the stick's.
+#[test]
+fn a_folder_that_is_not_where_it_got_its_names_gives_none_to_remove() {
+    if !ready() {
+        return;
+    }
+    let computer = Computer::new();
+    let stick = computer.copy("stick");
+    stick.put(SCOPE, &login("core", "stick")).unwrap();
+    computer.folder("backup");
+    fs::copy(computer.names_file("stick"), computer.names_file("backup")).unwrap();
+    let unplugged = computer.temp.path().join("unplugged");
+    for there in [true, false] {
+        if !there {
+            fs::rename(computer.folder("stick"), &unplugged).unwrap();
+        }
+        let refused = FolderKeychain::own_names(&computer.prefix, &computer.folder("backup"));
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("was moved or copied from"), "{refused}");
+    }
+    // Moved for good: one start settles it.
+    let moved = FolderKeychain::own_names(&computer.prefix, &unplugged);
+    assert!(moved.is_err());
+    assert_eq!(
+        logins(&computer.copy("unplugged")),
+        [format!("{SCOPE}/core=stick")]
+    );
+    assert!(computer.own_names("unplugged").is_some());
+}
+
+/// A copy has the logins of the first folder as they were, on whichever
+/// computer it is used later.
+#[test]
+fn a_copied_data_folder_takes_the_logins_of_the_first_once() {
+    if !ready() {
+        return;
+    }
+    let computer = Computer::new();
+    let first = computer.copy("first");
+    first.put(SCOPE, &login("core", "first")).unwrap();
+    computer.folder("second");
+    fs::copy(computer.names_file("first"), computer.names_file("second")).unwrap();
+    let second = [format!("{SCOPE}/core=first")];
+    assert_eq!(logins(&computer.copy("second")), second);
+    first.put(SCOPE, &login("since", "first")).unwrap();
+    assert_eq!(logins(&computer.copy("second")), second);
+    let elsewhere = computer.copy("second").taken_for("another keychain");
+    assert_eq!(logins(&elsewhere), second);
 }
 
 /// A names file that cannot be read is said, and left as it is: new names

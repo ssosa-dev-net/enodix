@@ -46,12 +46,6 @@ pub(crate) fn this_machine() -> Machine {
     resolve(None, None, env_var, read_file)
 }
 
-/// The computer's name alone: the system's answer, which no server is asked
-/// for, so it takes no time.
-pub(crate) fn this_computer() -> String {
-    resolve(None, system_computer(), env_var, read_file).computer
-}
-
 /// Starts asking the system who the user is and what the computer is
 /// called, on a thread of its own, once per process. The app and the
 /// headless binary call it as they start, so the answer is there by the

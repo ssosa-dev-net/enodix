@@ -9,8 +9,9 @@ Changed
   what copies on one computer share [519].
 - `enodix-cli clear-keychain`, and uninstalling with your data deleted, leave
   the logins of such copies. Run with `ENODIX_DATA_DIR` set to a data folder it
-  removes that folder's own, and only those; for a folder that has none it now
-  removes nothing and fails, where it removed the installed app's before [519].
+  removes that folder's own, and only those; for a folder that has none, or was
+  moved or copied and not started with since, it now removes nothing and fails,
+  where it removed the installed app's before [519].
 
 Fixed
 

@@ -61,8 +61,8 @@ pub use template::{LogNameTemplate, NameValues, DEFAULT_TEMPLATE, FIELDS};
 use integrity::{Entry, Event, Identity, Outside};
 #[cfg(windows)]
 pub(crate) use machine::system_user;
+pub(crate) use machine::this_machine;
 pub use machine::{start_operator_lookup, wait_for_operator_lookup};
-pub(crate) use machine::{this_computer, this_machine};
 use sha2::{Digest, Sha256};
 use template::numbered;
 

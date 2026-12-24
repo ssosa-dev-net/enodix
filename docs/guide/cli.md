@@ -707,10 +707,11 @@ own](install.md#a-data-folder-of-your-own-portable-installs-separate-profiles)
 are under names of its own, and stay. To remove those, run the command with
 `ENODIX_DATA_DIR` set to that folder: it then removes only them, none of the
 installed app's, and says which folder's they are. It removes nothing and
-ends with status 1 when that folder has no logins of its own: a folder that
-is not there, one the app was never started with in a version after 0.9.0, or
-a copy of another data folder that the app was not started with yet (the
-logins are the other's then).
+ends with status 1 when that folder has no logins of its own (it is not there,
+or the app was never started with it in a version after 0.9.0), and when the
+folder was moved or copied since the app was last started with it: the logins
+it names may be those of the folder it was copied from. Start the app with it
+once, then run the command again.
 
 ## Remove the scheduled tasks
 

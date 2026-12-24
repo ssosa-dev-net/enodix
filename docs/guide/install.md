@@ -170,8 +170,9 @@ for the workspaces you open in both:
 
 - **A new data folder starts with no logins.** Set up in it those it needs.
 - **The logins stay on the computer** when the data folder is on a USB
-  stick: on another computer, set them up again, or turn the vault on, which
-  is a file in the data folder and travels with it.
+  stick: on another computer, set them up again (but see "After an update"
+  below), or turn the vault on, which is a file in the data folder and travels
+  with it.
 - **A copy of a data folder** gets names of its own when you start the app
   with it, and starts with the logins the first one has then. The first one
   has to be where it was at that start, or the app takes the copy for the
@@ -180,20 +181,22 @@ for the workspaces you open in both:
 - **To remove the logins of one data folder**, before you delete it, run
   `enodix-cli clear-keychain --yes` with `ENODIX_DATA_DIR` set to it ([The
   headless binary](cli.md#remove-every-saved-login)). Uninstalling enodix
-  leaves them.
+  leaves them. A backup of a data folder that the app was never started with
+  has none of its own: just delete it.
 - The names follow from the file `keychain-names.json` in the data folder.
   It holds no login. Without it a data folder is a new one, and its logins in
   the keychain are out of its sight. Do not copy it into another data folder
   by itself.
 
 **After an update from 0.9.0 or earlier.** Up to then the installed app and
-every such copy shared one set of logins, and turning on the vault in one
-took the logins of all into it. The first time a later version starts with a
-data folder that was in use before, it copies the logins of the workspaces
-used there to the folder's own names, once on each computer you use the
-folder on. The installed app keeps its own too, so from then on a password
-changed in one is not changed in the other. When you turn the vault on in
-such a copy, it asks whether to leave the installed app's logins in the
+every such copy shared one set of logins, and turning on the vault in one took
+the logins of all into it. The first time a later version starts with a data
+folder that was in use before, it copies the logins of the workspaces used
+there to the folder's own names. It does so once on each computer you use the
+folder on, as each has its own keychain, also on one where you had not used
+that folder yet. The installed app keeps its own too, so from then on a
+password changed in one is not changed in the other. When you turn the vault
+on in such a copy, it asks whether to leave the installed app's logins in the
 keychain, or to move them into this vault too.
 
 An earlier version does not know the folder's own names. Used on the same

@@ -749,7 +749,7 @@ fn a_data_folder_with_names_of_its_own_in_the_keychain_is_apart_from_the_install
         command.output().expect("the binary starts")
     };
     refused(&clear_in(&copy), "nothing was removed");
-    refused(&clear_in(&copy), "is a copy of the data folder");
+    refused(&clear_in(&copy), "was moved or copied from");
     // Nor has one the app never gave any, a folder that is not there say:
     // the installed app's are not removed in their place.
     refused(

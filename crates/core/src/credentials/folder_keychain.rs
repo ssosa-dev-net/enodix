@@ -19,7 +19,7 @@
 //! **Logins from before.** Until this version every copy saved its logins
 //! under the installed app's names. When a folder gets names of its own, the
 //! logins of the workspaces used in it until then are copied to them, once
-//! on each computer (a stick is used on several, each with a keychain of its
+//! in each keychain (a stick is used on several computers, each with its
 //! own), and the installed app's stay as they are. A folder whose vault is on
 //! has its logins there: nothing is copied. Which workspaces those are is
 //! written down with the id, before any other is opened there, and the copy
@@ -50,7 +50,6 @@ use super::{
     SecretValue, StoreContents, StoreError,
 };
 use crate::app_state::{resolved_path, same_folder, AppState};
-use crate::logging::this_computer;
 use crate::workspace::workspace_id_at;
 
 /// The file in a data folder that holds its id in the keychain.
@@ -71,10 +70,10 @@ struct Names {
     /// nothing was used in before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     start_with: Option<StartWith>,
-    /// The computers ([`Names::mark`]) whose keychain has got those: on
-    /// another the names are not used yet.
+    /// The keychains ([`Names::mark`]) that have got those: with another the
+    /// names are not used yet.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    copied_on: BTreeSet<String>,
+    copied_into: BTreeSet<String>,
 }
 
 /// Which logins a folder's new names start with.
@@ -88,7 +87,7 @@ enum StartWith {
         workspaces: Vec<String>,
     },
     /// All those of the data folder with this id, which this one is a copy
-    /// of.
+    /// of: as they were when the copy was first used, so once in all.
     Folder { id: String },
 }
 
@@ -98,25 +97,30 @@ impl Names {
             id: uuid::Uuid::new_v4().simple().to_string(),
             folder: written(folder),
             start_with,
-            copied_on: BTreeSet::new(),
+            copied_into: BTreeSet::new(),
         }
     }
 
-    /// What stands for `computer` in [`copied_on`](Self::copied_on): not its
-    /// name, which whoever finds a stick has no need of.
-    fn mark(&self, computer: &str) -> String {
+    /// What stands for `keychain` ([`this_keychain`]) in
+    /// [`copied_into`](Self::copied_into): not what the system calls it,
+    /// which whoever finds a stick has no need of.
+    fn mark(&self, keychain: &str) -> String {
         let mut hash = Sha256::new();
         hash.update(self.id.as_bytes());
-        hash.update(computer.as_bytes());
+        hash.update(keychain.as_bytes());
         hash.finalize()[..8]
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
     }
 
-    /// Whether `computer`'s keychain has the logins these names start with.
-    fn ready_on(&self, computer: &str) -> bool {
-        self.start_with.is_none() || self.copied_on.contains(&self.mark(computer))
+    /// Whether `keychain` has got the logins these names start with.
+    fn ready_in(&self, keychain: &str) -> bool {
+        match &self.start_with {
+            None => true,
+            Some(StartWith::Folder { .. }) => !self.copied_into.is_empty(),
+            Some(StartWith::Shared { .. }) => self.copied_into.contains(&self.mark(keychain)),
+        }
     }
 
     /// The names `folder` has; `None` if it has none. A file that cannot be
@@ -217,6 +221,68 @@ fn is_copy_of(folder: &Path, other: &Path, id: &str) -> io::Result<bool> {
     Ok(!there)
 }
 
+/// Which keychain this is: the user's on this computer, by what the system
+/// identifies the two with. Not by their names: a renamed computer has the
+/// same keychain, and two can have one name. Where the system does not say,
+/// always the same answer: better to copy no logins to a second computer
+/// than to copy them again to the first.
+fn this_keychain() -> String {
+    let (computer, user) = (computer_id(), user_id());
+    format!(
+        "{} {}",
+        computer.unwrap_or_default().trim(),
+        user.unwrap_or_default()
+    )
+}
+
+/// What the system made up for this computer when it was installed.
+#[cfg(unix)]
+fn computer_id() -> Option<String> {
+    ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+        .iter()
+        .find_map(|file| fs::read_to_string(file).ok())
+}
+
+#[cfg(unix)]
+fn user_id() -> Option<String> {
+    // SAFETY: always succeeds.
+    Some(unsafe { libc::geteuid() }.to_string())
+}
+
+/// What the system made up for this computer when it was installed.
+#[cfg(windows)]
+fn computer_id() -> Option<String> {
+    use windows_sys::core::w;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+
+    let mut value = [0u16; 128];
+    let mut bytes = std::mem::size_of_val(&value) as u32;
+    // SAFETY: the names are null-terminated constants, `value` holds
+    // `bytes` bytes, and the type written to is optional (null).
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Cryptography"),
+            w!("MachineGuid"),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if code != ERROR_SUCCESS {
+        return None;
+    }
+    let end = value.iter().position(|unit| *unit == 0)?;
+    Some(String::from_utf16_lossy(&value[..end]))
+}
+
+#[cfg(windows)]
+fn user_id() -> Option<String> {
+    super::agent::current_user_sid().ok()
+}
+
 /// The keychain of the copy of the app whose data is in one folder (module
 /// documentation).
 #[derive(Debug, Clone)]
@@ -224,8 +290,8 @@ pub struct FolderKeychain {
     /// The installed app's names, and what those of a folder start with.
     shared: KeychainStore,
     folder: PathBuf,
-    /// The name of this computer, whose keychain it is.
-    computer: String,
+    /// Which keychain it is ([`this_keychain`]).
+    keychain: String,
     /// Whether a folder without names of its own is given some.
     gives: bool,
     /// The names in use, once settled: they stay for the run.
@@ -252,17 +318,18 @@ impl FolderKeychain {
         Self {
             shared,
             folder,
-            computer: this_computer(),
+            keychain: this_keychain(),
             gives: false,
             settled,
         }
     }
 
-    /// The same on the computer named `computer`, for tests: each has a
-    /// keychain of its own, and a stick goes from one to the other.
-    pub fn on_computer(self, computer: &str) -> Self {
+    /// The same, taking the keychain for the one `keychain` names, for
+    /// tests: each computer has its own, and a stick goes from one to the
+    /// other.
+    pub fn taken_for(self, keychain: &str) -> Self {
         Self {
-            computer: computer.into(),
+            keychain: keychain.into(),
             ..self
         }
     }
@@ -289,22 +356,19 @@ impl FolderKeychain {
 
     /// The names `folder` has of its own (one the app has begun to give
     /// some counts too): what `enodix-cli clear-keychain` empties there. An
-    /// error for a copy of another data folder the app was not started with
-    /// yet: the names it has are the other's.
+    /// error where the names were given in another folder, there now or not:
+    /// only the app tells whether this one was moved or is a copy, whose
+    /// names are the other's until the app starts with it.
     pub fn own_names(prefix: &str, folder: &Path) -> Result<Option<KeychainStore>, StoreError> {
         let Some(names) = Names::read(folder)? else {
             return Ok(None);
         };
         if names.folder != written(folder) {
-            let copy = is_copy_of(folder, Path::new(&names.folder), &names.id)
-                .map_err(|error| cannot_keep(folder, &error))?;
-            if copy {
-                return Err(StoreError(format!(
-                    "{} is a copy of the data folder {} and has no logins of its own in the keychain: those its names stand for are the other's. It gets its own when the app starts with it",
-                    folder.display(),
-                    names.folder
-                )));
-            }
+            return Err(StoreError(format!(
+                "the data folder {} was moved or copied from {}, and the app was not started with it since: if it is a copy, the logins it names in the keychain are the other's. Start the app with it once, then try again",
+                folder.display(),
+                names.folder
+            )));
         }
         Ok(Some(own(prefix, &names.id)))
     }
@@ -364,7 +428,7 @@ impl FolderKeychain {
             self.settle()?
         } else {
             match Names::read(&self.folder)? {
-                Some(names) if names.ready_on(&self.computer) => self.own(&names.id),
+                Some(names) if names.ready_in(&self.keychain) => self.own(&names.id),
                 _ => self.shared.clone(),
             }
         };
@@ -383,7 +447,7 @@ impl FolderKeychain {
         // Settled by an earlier start, as nearly always: nothing to write,
         // and no one to wait for.
         if let Some(names) = Names::read(&self.folder)? {
-            if names.folder == here && names.ready_on(&self.computer) {
+            if names.folder == here && names.ready_in(&self.keychain) {
                 return Ok(self.own(&names.id));
             }
         }
@@ -395,7 +459,7 @@ impl FolderKeychain {
             if is_copy_of(&self.folder, other, &names.id).map_err(|error| cannot_keep(&error))? {
                 // If the other's own were not copied here yet, the same ones
                 // are wanted.
-                let start_with = if names.ready_on(&self.computer) {
+                let start_with = if names.ready_in(&self.keychain) {
                     Some(StartWith::Folder { id: names.id })
                 } else {
                     names.start_with
@@ -407,13 +471,13 @@ impl FolderKeychain {
             names.write(&self.folder)?;
         }
         let own = self.own(&names.id);
-        if !names.ready_on(&self.computer) {
+        if !names.ready_in(&self.keychain) {
             let copied = if self.vault_is_on() {
                 Default::default()
             } else {
                 self.copy_to(&own, &mut names)?
             };
-            names.copied_on.insert(names.mark(&self.computer));
+            names.copied_into.insert(names.mark(&self.keychain));
             names.write(&self.folder)?;
             if copied.copied > 0 {
                 eprintln!(
