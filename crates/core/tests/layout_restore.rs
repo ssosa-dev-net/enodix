@@ -5,11 +5,11 @@
 
 use enodix_core::layout::{
     Layout, LayoutError, LayoutStore, Node, Restored, SavedLayout, SavedNode, SavedPane,
-    SavedProtocol, SavedTab, Split, View, WindowId, Windows,
+    SavedProtocol, SavedTab, SavedWindow, Split, View, WindowId, WindowPlace, Windows,
 };
 use enodix_core::paste::PasteSafety;
 use enodix_core::session::SessionId;
-use enodix_core::workspace::{Environment, HostId, MadeFor, Workspace};
+use enodix_core::workspace::{Environment, HostId, HostMove, MadeFor, Workspace};
 use tempfile::TempDir;
 
 fn host_tab(path: &str) -> SavedTab {
@@ -611,7 +611,7 @@ fn a_layout_is_saved_under_a_name_and_opened_again() {
     assert_eq!(store.names("ws-2"), vec!["Other"]);
     assert_eq!(
         store.named("ws-1", "Core routers"),
-        Some(layout.save()),
+        Some(layout.save().into()),
         "the name is kept trimmed"
     );
     assert!(store.named("ws-2", "Core routers").is_none());
@@ -916,4 +916,419 @@ fn a_layout_restored_for_a_workspace_is_not_kept_for_the_next_one() {
     // One closed since does not matter.
     restored.close_tab(tabs[0].tab).unwrap();
     assert_eq!(hosts_kept(&restored.kept_for(&old)).len(), 2);
+}
+
+// Session windows (#233).
+
+const PLACE: WindowPlace = WindowPlace {
+    x: -1800,
+    y: 240,
+    width: 900.0,
+    height: 600.0,
+    maximized: false,
+};
+
+/// Opens a described tab for `host` of `workspace` in `window`.
+fn open_host(windows: &mut Windows, window: WindowId, host: &str, workspace: &MadeFor) {
+    let mut layout = windows.layout_mut(window).unwrap();
+    let tab = layout.open_tab();
+    layout.describe_tab(tab, Some(host_tab(host))).unwrap();
+    layout.tab_made_for(tab, workspace).unwrap();
+}
+
+/// The main window with one host, a session window with two side by side,
+/// at `PLACE`, and one with a quick connection only.
+fn with_session_windows(workspace: &MadeFor) -> Windows {
+    let mut windows = Windows::new();
+    open_host(&mut windows, WindowId::MAIN, "core/r1", workspace);
+    let second = windows.open_session_window();
+    open_host(&mut windows, second, "core/r2", workspace);
+    let mut layout = windows.layout_mut(second).unwrap();
+    let left = layout.active_pane();
+    layout.split(left, Split::Right).unwrap();
+    drop(layout);
+    open_host(&mut windows, second, "edge/sw1", workspace);
+    let mut layout = windows.layout_mut(second).unwrap();
+    layout.set_divider(left, Split::Right, Some(0.3)).unwrap();
+    drop(layout);
+    assert_eq!(windows.set_place(second, PLACE), Ok(true));
+    assert_eq!(windows.set_place(second, PLACE), Ok(false));
+    let quick = windows.open_session_window();
+    windows.layout_mut(quick).unwrap().open_tab();
+    windows
+}
+
+#[test]
+fn the_session_windows_are_offered_with_their_tabs_sizes_and_places() {
+    let (_temp, workspace, _) = two_workspaces();
+    let folder = TempDir::new().unwrap();
+    let kept = with_session_windows(&workspace).kept_for(&workspace);
+    LayoutStore::new(folder.path())
+        .remember("ws-1", kept.clone())
+        .unwrap();
+
+    let next = LayoutStore::new(folder.path());
+    let offered = next.offer("ws-1").unwrap();
+    assert_eq!((offered.tabs, offered.panes, offered.windows), (3, 3, 1));
+    assert_eq!(offered.names, vec!["r1", "r2", "sw1"]);
+    let taken = next.take_offer("ws-1").unwrap();
+    assert_eq!(taken, kept, "read back as it was kept");
+    assert_eq!(taken.windows[0].place, Some(PLACE));
+    let restored = Layout::restore(&taken.windows[0].layout, false, &known);
+    let sizes = shares(&restored.layout);
+    assert!((sizes[0] - 0.3).abs() < 1e-9 && (sizes[1] - 0.7).abs() < 1e-9);
+}
+
+#[test]
+fn tabs_in_a_session_window_alone_are_worth_keeping() {
+    let (_temp, workspace, _) = two_workspaces();
+    let folder = TempDir::new().unwrap();
+    let mut windows = Windows::new();
+    let second = windows.open_session_window();
+    open_host(&mut windows, second, "core/r2", &workspace);
+
+    let store = LayoutStore::new(folder.path());
+    store
+        .remember("ws-1", windows.kept_for(&workspace))
+        .unwrap();
+    store
+        .save_named("ws-1", "Second screen", windows.kept_for(&workspace))
+        .unwrap();
+
+    let next = LayoutStore::new(folder.path());
+    let offered = next.offer("ws-1").unwrap();
+    assert_eq!((offered.tabs, offered.panes, offered.windows), (1, 1, 1));
+    let named = next.named("ws-1", "Second screen").unwrap();
+    assert_eq!(named.windows.len(), 1, "a named layout keeps them too");
+}
+
+#[test]
+fn a_restored_session_window_has_closed_tabs_held_back_by_the_same_rule() {
+    let (_temp, workspace, _) = two_workspaces();
+    let kept = with_session_windows(&workspace).kept_for(&workspace);
+    let production = |host: &HostId| host.as_str() == "core/r2";
+    let mut windows = Windows::new();
+
+    let (window, dropped) =
+        windows.open_restored_window(&kept.windows[0], &workspace, &|host: &HostId| {
+            Some(production(host))
+        });
+
+    let window = window.unwrap();
+    assert_eq!(dropped, 0);
+    assert_eq!(windows.place(window), Some(PLACE));
+    let tabs = windows.layout(window).unwrap().closed_tabs(&production);
+    let hosts: Vec<_> = tabs.iter().map(|tab| tab.saved.clone()).collect();
+    assert_eq!(hosts, vec![host_tab("core/r2"), host_tab("edge/sw1")]);
+    assert!(tabs[0].production && !tabs[1].production);
+    let every: Vec<_> = tabs.iter().map(|tab| tab.tab).collect();
+    for &tab in &every {
+        assert_eq!(
+            windows.check_open(window, tab),
+            Err(LayoutError::NotReleased(tab))
+        );
+    }
+
+    // Connect all, or the preference that connects at once.
+    let released = windows
+        .release_restored(window, &every, None, &production)
+        .unwrap();
+    assert_eq!(released.released, vec![every[1]]);
+    assert_eq!(released.left_production, 1);
+    let left = windows.layout(window).unwrap().closed_tabs(&production);
+    assert_eq!(left, vec![tabs[0].clone()]);
+    // Its own button.
+    windows
+        .release_restored(window, &every[..1], Some(every[0]), &production)
+        .unwrap();
+    assert_eq!(windows.check_open(window, every[0]), Ok(()));
+    // Kept again, it is the same window.
+    assert_eq!(windows.kept_for(&workspace).windows, kept.windows);
+}
+
+#[test]
+fn a_session_window_whose_hosts_are_all_gone_is_not_opened() {
+    let (_temp, workspace, _) = two_workspaces();
+    let kept = with_session_windows(&workspace).kept_for(&workspace);
+    let mut windows = Windows::new();
+
+    let opened = windows.open_restored_window(&kept.windows[0], &workspace, &|_| None);
+
+    assert_eq!(opened, (None, 2));
+    assert_eq!(windows.windows(), vec![WindowId::MAIN]);
+}
+
+#[test]
+fn opening_a_layout_again_replaces_only_the_session_windows_nobody_connected() {
+    let (_temp, workspace, _) = two_workspaces();
+    let kept = with_session_windows(&workspace).kept_for(&workspace);
+    let mut windows = Windows::new();
+    let open = |windows: &mut Windows| {
+        let (window, _) = windows.open_restored_window(&kept.windows[0], &workspace, &known);
+        window.unwrap()
+    };
+    let untouched = open(&mut windows);
+    let connected = open(&mut windows);
+    let tab = windows.layout(connected).unwrap().active_tab().unwrap();
+    windows
+        .release_restored(connected, &[tab], Some(tab), &|_| false)
+        .unwrap();
+    let own = windows.open_session_window();
+    open_host(&mut windows, own, "core/r1", &workspace);
+
+    assert_eq!(windows.close_unconnected_windows(), vec![untouched]);
+    assert_eq!(windows.windows(), vec![WindowId::MAIN, connected, own]);
+}
+
+#[test]
+fn session_windows_are_kept_only_for_the_workspace_of_their_tabs() {
+    let (_temp, old, new) = two_workspaces();
+    let mut windows = with_session_windows(&old);
+    let mixed = windows.open_session_window();
+    open_host(&mut windows, mixed, "core/r1", &old);
+    open_host(&mut windows, mixed, "lab/x", &new);
+
+    let kept = windows.kept_for(&new);
+
+    assert_eq!(kept.main.tab_count(), 0);
+    assert_eq!(kept.windows.len(), 1);
+    assert_eq!(kept.names(), vec!["x"]);
+    assert_eq!(windows.kept_for(&old).names(), ["r1", "r2", "sw1", "r1"]);
+}
+
+#[test]
+fn leaving_a_workspace_closes_its_closed_tabs_in_the_session_windows() {
+    let (_temp, workspace, _) = two_workspaces();
+    let kept = with_session_windows(&workspace).kept_for(&workspace);
+    let mut windows = Windows::new();
+    let open = |windows: &mut Windows| {
+        let (window, _) = windows.open_restored_window(&kept.windows[0], &workspace, &known);
+        window.unwrap()
+    };
+    let only_closed = open(&mut windows);
+    let mixed = open(&mut windows);
+    let tab = windows.layout(mixed).unwrap().active_tab().unwrap();
+    windows
+        .release_restored(mixed, &[tab], Some(tab), &|_| false)
+        .unwrap();
+    windows.attach_session(mixed, tab, SessionId(4)).unwrap();
+
+    let left = windows.session_windows_leave_workspace();
+
+    assert_eq!(left, (vec![only_closed], vec![mixed]));
+    assert_eq!(windows.session_tabs(mixed), vec![(tab, SessionId(4))]);
+}
+
+#[test]
+fn a_tab_moved_to_a_session_window_is_kept_there() {
+    let (_temp, workspace, _) = two_workspaces();
+    let mut windows = Windows::new();
+    open_host(&mut windows, WindowId::MAIN, "core/r1", &workspace);
+    let tab = windows.layout(WindowId::MAIN).unwrap().active_tab();
+    let window = windows.open_session_window();
+
+    let moved = windows
+        .move_session(WindowId::MAIN, tab.unwrap(), window)
+        .unwrap();
+
+    let kept = windows.kept_for(&workspace);
+    assert_eq!(kept.main.tab_count(), 0);
+    assert_eq!(kept.windows[0].layout.names(), vec!["r1"]);
+    // And docked back, in the main window again.
+    windows.move_session(window, moved, WindowId::MAIN).unwrap();
+    let kept = windows.kept_for(&workspace);
+    assert_eq!(kept.main.names(), vec!["r1"]);
+    assert!(kept.windows.is_empty());
+}
+
+#[test]
+fn a_restored_tab_moved_to_another_window_is_still_held_back() {
+    let (mut windows, tabs) = restored_window(&[]);
+    let window = windows.open_session_window();
+
+    let moved = windows
+        .move_session(WindowId::MAIN, tabs[0].tab, window)
+        .unwrap();
+
+    assert_eq!(
+        windows.check_open(window, moved),
+        Err(LayoutError::NotReleased(moved))
+    );
+}
+
+#[test]
+fn a_closed_tab_follows_its_host_when_that_is_renamed() {
+    let (_temp, workspace, other) = two_workspaces();
+    let kept = with_session_windows(&workspace).kept_for(&workspace);
+    let mut windows = Windows::new();
+    let (window, _) = windows.open_restored_window(&kept.windows[0], &workspace, &known);
+    let window = window.unwrap();
+    let moves = [HostMove {
+        from: HostId::new("core/r2"),
+        to: HostId::new("core/new"),
+    }];
+    // Production under its new id, as the workspace now has it.
+    let production = |host: &HostId| host.as_str() == "core/new";
+    let is_production = |windows: &Windows| {
+        let tabs = windows.layout(window).unwrap().closed_tabs(&production);
+        tabs[0].production
+    };
+
+    windows.follow_hosts(&other, &moves);
+    assert!(!is_production(&windows), "another workspace's host");
+    windows.follow_hosts(&workspace, &moves);
+    assert!(is_production(&windows));
+    let tabs = windows.layout(window).unwrap().closed_tabs(&production);
+    assert_eq!(tabs[0].saved, host_tab("core/new"), "its name too");
+}
+
+#[test]
+fn a_window_of_closed_tabs_goes_by_the_name_of_the_tab_it_shows() {
+    let (_temp, workspace, _) = two_workspaces();
+    let kept = with_session_windows(&workspace).kept_for(&workspace);
+    let mut windows = Windows::new();
+    let (window, _) = windows.open_restored_window(&kept.windows[0], &workspace, &known);
+    let window = window.unwrap();
+    assert_eq!(windows.closed_tab_name(window).as_deref(), Some("sw1"));
+    let tab = windows.layout(window).unwrap().active_tab().unwrap();
+    windows
+        .layout_mut(window)
+        .unwrap()
+        .rename_tab(tab, Some("uplink"))
+        .unwrap();
+    assert_eq!(windows.closed_tab_name(window).as_deref(), Some("uplink"));
+    windows
+        .release_restored(window, &[tab], Some(tab), &|_| false)
+        .unwrap();
+    assert_eq!(windows.closed_tab_name(window), None, "it is connecting");
+}
+
+#[test]
+fn a_session_window_the_file_has_wrong_costs_nothing_else() {
+    let folder = TempDir::new().unwrap();
+    let good = serde_json::to_value(three_panes().save()).unwrap();
+    let mut layout = good.clone();
+    let mut wrong_place = good.clone();
+    wrong_place["place"] = serde_json::json!({ "x": "left" });
+    let mut placed = good.clone();
+    placed["place"] = serde_json::to_value(PLACE).unwrap();
+    let empty = serde_json::to_value(Layout::new().save()).unwrap();
+    let unknown = serde_json::json!({ "root": { "kind": "tabbed" }, "active_pane": 0 });
+    layout["windows"] = serde_json::json!([unknown, wrong_place, 7, empty, placed]);
+    let mut no_list = good.clone();
+    no_list["windows"] = serde_json::json!("none");
+    let file = serde_json::json!({
+        "version": 1,
+        "last": { "ws-1": layout, "ws-2": no_list, "before": good },
+    });
+    std::fs::write(folder.path().join("layouts.json"), file.to_string()).unwrap();
+    let store = LayoutStore::new(folder.path());
+
+    let read = store.take_offer("ws-1").unwrap();
+    assert_eq!(read.main, three_panes().save());
+    let places: Vec<_> = read.windows.iter().map(|window| window.place).collect();
+    assert_eq!(places, vec![None, Some(PLACE)]);
+    assert!(store.take_offer("ws-2").unwrap().windows.is_empty());
+    // What a version without session windows wrote.
+    assert_eq!(
+        store.take_offer("before"),
+        Some(three_panes().save().into())
+    );
+}
+
+#[test]
+fn a_layout_without_session_windows_is_written_as_before() {
+    let written =
+        |windows: enodix_core::layout::SavedWindows| serde_json::to_value(windows).unwrap();
+    let main = three_panes().save();
+    assert_eq!(
+        written(main.clone().into()),
+        serde_json::to_value(&main).unwrap()
+    );
+    // With them, an older version still reads the main window's.
+    let mut both: enodix_core::layout::SavedWindows = main.clone().into();
+    both.windows.push(SavedWindow {
+        layout: main.clone(),
+        place: None,
+    });
+    let read: SavedLayout = serde_json::from_value(written(both)).unwrap();
+    assert_eq!(read, main);
+}
+
+/// A workspace of `core/r2` (production) and `edge/sw1`, and a window of
+/// closed tabs for both restored in it.
+fn restored_session_window() -> (TempDir, Workspace, Windows, WindowId) {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("workspace");
+    for folder in ["core", "edge"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    std::fs::write(
+        root.join("core/r2.yaml"),
+        "address: 10.0.0.2\nenvironment: production\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("edge/sw1.yaml"), "address: 10.0.0.3\n").unwrap();
+    let workspace = Workspace::open(&root).unwrap();
+    let made_for = MadeFor::new(&workspace);
+    let mut from = Windows::new();
+    let window = from.open_session_window();
+    open_host(&mut from, window, "core/r2.yaml", &made_for);
+    open_host(&mut from, window, "edge/sw1.yaml", &made_for);
+    let kept = from.kept_for(&made_for);
+    let mut windows = Windows::new();
+    let (window, _) = windows.open_restored_window(&kept.windows[0], &made_for, &known);
+    (temp, workspace, windows, window.unwrap())
+}
+
+#[test]
+fn a_session_windows_page_is_given_its_closed_tabs_and_releases_none_by_itself() {
+    let (_temp, workspace, mut windows, window) = restored_session_window();
+
+    let closed = windows.take_closed(window, Some(&workspace)).unwrap();
+
+    assert_eq!(closed.workspace, MadeFor::new(&workspace));
+    let production: Vec<_> = closed.tabs.iter().map(|tab| tab.production).collect();
+    assert_eq!(production, vec![true, false]);
+    assert!(closed.released.is_empty());
+    assert_eq!(closed.together, None);
+    // A page that loads again is given them again.
+    assert_eq!(
+        windows.take_closed(window, Some(&workspace)),
+        Some(closed.clone())
+    );
+    assert_eq!(windows.take_closed(WindowId::MAIN, Some(&workspace)), None);
+    for tab in &closed.tabs {
+        assert!(windows.check_open(window, tab.tab).is_err());
+    }
+}
+
+#[test]
+fn a_session_window_that_connects_at_once_leaves_its_production_hosts_closed() {
+    let (_temp, workspace, mut windows, window) = restored_session_window();
+    windows.connect_at_once(window, 1234);
+
+    let closed = windows.take_closed(window, Some(&workspace)).unwrap();
+
+    assert_eq!(closed.together, Some(1234));
+    assert_eq!(closed.released, vec![closed.tabs[1].tab]);
+    assert!(windows.check_open(window, closed.tabs[0].tab).is_err());
+    assert!(windows.check_open(window, closed.tabs[1].tab).is_ok());
+    // Once: a page that loads again connects nothing more.
+    let again = windows.take_closed(window, Some(&workspace)).unwrap();
+    assert_eq!((again.tabs.len(), again.together), (1, None));
+}
+
+#[test]
+fn a_session_window_connects_nothing_at_once_in_another_workspace() {
+    let (_temp, _workspace, mut windows, window) = restored_session_window();
+    let other = TempDir::new().unwrap();
+    let other = Workspace::open(other.path()).unwrap();
+    windows.connect_at_once(window, 1234);
+
+    let closed = windows.take_closed(window, Some(&other)).unwrap();
+
+    assert_eq!(closed.tabs.len(), 2);
+    assert!(closed.released.is_empty());
+    assert!(windows.check_open(window, closed.tabs[1].tab).is_err());
 }

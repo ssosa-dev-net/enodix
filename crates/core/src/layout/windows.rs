@@ -29,10 +29,14 @@ use std::ops::{Deref, DerefMut};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Layout, LayoutError, PaneId, TabId, TabKind, FILES_VIEW};
+use super::placement::WindowPlace;
+use super::{
+    Layout, LayoutError, PaneId, RestoredTab, SavedTab, SavedWindow, SavedWindows, TabId, TabKind,
+    FILES_VIEW,
+};
 use crate::paste::PasteSafety;
 use crate::session::{MultiSendSessions, SessionId, Transport};
-use crate::workspace::HostMove;
+use crate::workspace::{HostId, HostMove, MadeFor, Workspace};
 
 /// Where input in a terminal came from (#34), which decides which sessions
 /// it reaches (#123); as the interface names it.
@@ -123,6 +127,25 @@ pub struct Windows {
     /// What each Files tab has that closing it would lose, as its page
     /// told (#167).
     files: HashMap<Member, (usize, bool)>,
+    /// Where each session window is on screen, as the shell told (#233).
+    places: HashMap<WindowId, WindowPlace>,
+    /// Restored session windows whose tabs connect as soon as their page
+    /// loads, and since when they were asked for together (#233).
+    at_once: HashMap<WindowId, u64>,
+}
+
+/// The restored tabs a session window's page shows as it loads (#233).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosedTabs {
+    /// The workspace whose layout they are of.
+    pub workspace: MadeFor,
+    pub tabs: Vec<RestoredTab>,
+    /// Those that connect at once ([`Windows::connect_at_once`]).
+    pub released: Vec<TabId>,
+    /// When those were asked for, in milliseconds since 1970: the same in
+    /// every window, so that they log in as one lot (#488).
+    pub together: Option<u64>,
 }
 
 /// What Files tabs have that closing them would lose (#167): transfers
@@ -272,6 +295,8 @@ impl Windows {
             snapshots: HashMap::new(),
             last_used: None,
             files: HashMap::new(),
+            places: HashMap::new(),
+            at_once: HashMap::new(),
         }
     }
 
@@ -318,6 +343,8 @@ impl Windows {
             .remove(&window)
             .ok_or(LayoutError::NoSuchWindow(window))?;
         self.forget_window(window);
+        self.places.remove(&window);
+        self.at_once.remove(&window);
         Ok(())
     }
 
@@ -359,7 +386,7 @@ impl Windows {
         &mut self,
         window: WindowId,
         saved: &super::SavedLayout,
-        host: &dyn Fn(&crate::workspace::HostId) -> Option<bool>,
+        host: &dyn Fn(&HostId) -> Option<bool>,
     ) -> Result<super::Restored, LayoutError> {
         let current = self
             .layouts
@@ -377,6 +404,160 @@ impl Windows {
         Ok(restored)
     }
 
+    /// A session window for `saved` (#233), as [`Windows::restore`] makes the
+    /// main window's layout: its tabs are closed, held back by the same
+    /// rule, and made for `workspace`. `None` when no tab of it is left
+    /// (its hosts are gone): there is no window to show. With it, how many
+    /// tabs were left out.
+    pub fn open_restored_window(
+        &mut self,
+        saved: &SavedWindow,
+        workspace: &MadeFor,
+        host: &dyn Fn(&HostId) -> Option<bool>,
+    ) -> (Option<WindowId>, usize) {
+        let super::Restored {
+            mut layout,
+            tabs,
+            dropped,
+        } = Layout::restore(&saved.layout, false, host);
+        if tabs.is_empty() {
+            return (None, dropped);
+        }
+        layout.made_for(workspace);
+        let window = self.open_session_window();
+        self.layouts.insert(window, layout);
+        if let Some(place) = saved.place {
+            self.places.insert(window, place);
+        }
+        (Some(window), dropped)
+    }
+
+    /// The tabs of the restored session window `window` connect as soon as
+    /// its page loads, as the user chose for every start; `asked` is when, in
+    /// milliseconds since 1970. Which may is decided then
+    /// ([`Windows::take_closed`]), never a production host's.
+    pub fn connect_at_once(&mut self, window: WindowId, asked: u64) {
+        if window != WindowId::MAIN && self.layouts.contains_key(&window) {
+            self.at_once.insert(window, asked);
+        }
+    }
+
+    /// The restored tabs of `window` still closed, for its page to show as
+    /// it loads; `None` if it has none. The ones that connect at once are
+    /// released with this, by the rule of [`Windows::release_restored`],
+    /// from `open`, the workspace open now: none if that is no longer the
+    /// one the tabs were made for.
+    pub fn take_closed(
+        &mut self,
+        window: WindowId,
+        open: Option<&Workspace>,
+    ) -> Option<ClosedTabs> {
+        let layout = self.layouts.get(&window)?;
+        let first = layout.pending.first()?;
+        let workspace = layout.made_for.get(first)?.clone();
+        let open = workspace.among(open).ok();
+        let hosts = open.map(Workspace::production_hosts).unwrap_or_default();
+        let production = |host: &HostId| hosts.contains(host);
+        let tabs = layout.closed_tabs(&production);
+        let mut released = Vec::new();
+        let together = self.at_once.remove(&window).filter(|_| open.is_some());
+        if together.is_some() {
+            let every: Vec<TabId> = tabs.iter().map(|tab| tab.tab).collect();
+            released = self
+                .release_restored(window, &every, None, &production)
+                .ok()?
+                .released;
+        }
+        Some(ClosedTabs {
+            workspace,
+            tabs,
+            released,
+            together,
+        })
+    }
+
+    /// Closes the session windows that hold nothing but restored tabs still
+    /// closed, and returns them: another layout is opened in their place, as
+    /// it replaces the main window's own closed tabs. One with a session (or
+    /// a Files tab) stays.
+    pub fn close_unconnected_windows(&mut self) -> Vec<WindowId> {
+        let closing: Vec<WindowId> = self
+            .layouts
+            .iter()
+            .filter(|(&window, layout)| {
+                window != WindowId::MAIN
+                    && !layout.pending.is_empty()
+                    && layout.kinds.keys().all(|tab| layout.pending.contains(tab))
+            })
+            .map(|(&window, _)| window)
+            .collect();
+        closing
+            .into_iter()
+            .filter(|&window| self.close_window(window).is_ok())
+            .collect()
+    }
+
+    /// The app's windows as they are kept for `workspace` (#233,
+    /// [`Layout::kept_for`]): the main window's layout, and each session
+    /// window that has a tab to keep, with its place.
+    pub fn kept_for(&self, workspace: &MadeFor) -> SavedWindows {
+        let mut kept = self
+            .layouts
+            .iter()
+            .map(|(window, layout)| (window, layout.kept_for(workspace).save()));
+        let (_, main) = kept.next().expect("the main window is always there");
+        let windows = kept
+            .filter(|(_, layout)| layout.tab_count() > 0)
+            .map(|(window, layout)| SavedWindow {
+                layout,
+                place: self.places.get(window).copied(),
+            })
+            .collect();
+        SavedWindows { main, windows }
+    }
+
+    /// Records where the session window `window` is on screen (#233);
+    /// whether that differs from what was known.
+    pub fn set_place(&mut self, window: WindowId, place: WindowPlace) -> Result<bool, LayoutError> {
+        if window == WindowId::MAIN {
+            return Err(LayoutError::MainWindow);
+        }
+        self.existing(window)?;
+        Ok(self.places.insert(window, place) != Some(place))
+    }
+
+    /// Where the session window `window` is, or is to open again.
+    pub fn place(&self, window: WindowId) -> Option<WindowPlace> {
+        self.places.get(&window).copied()
+    }
+
+    /// What the tab shown in `window` is called while it is a restored one
+    /// not connected yet (#233): the name the user gave it, else its host's.
+    /// `None` for any other tab, or a shell without a name.
+    pub fn closed_tab_name(&self, window: WindowId) -> Option<String> {
+        let layout = self.layout(window)?;
+        let tab = layout.active_tab()?;
+        if !layout.pending.contains(&tab) {
+            return None;
+        }
+        if let Some(label) = layout.label_of(tab) {
+            return Some(label.to_owned());
+        }
+        match layout.descriptions.get(&tab)? {
+            SavedTab::Host { name, .. } => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    /// The hosts of `moves`, of `workspace`, were renamed or moved: what
+    /// every window's tabs were described as follows them (#233). A closed
+    /// tab judged by the old id would no longer be known as production.
+    pub fn follow_hosts(&mut self, workspace: &MadeFor, moves: &[HostMove]) {
+        for layout in self.layouts.values_mut() {
+            layout.follow_hosts(workspace, moves);
+        }
+    }
+
     /// Lets the restored tabs `tabs` of `window` open sessions (#104), as far
     /// as the rule allows, and says which did. `production` says whether a
     /// host is production **now**: the caller reads the workspace as it is,
@@ -391,7 +572,7 @@ impl Windows {
         window: WindowId,
         tabs: &[TabId],
         named: Option<TabId>,
-        production: &dyn Fn(&crate::workspace::HostId) -> bool,
+        production: &dyn Fn(&HostId) -> bool,
     ) -> Result<Released, LayoutError> {
         let layout = self
             .layouts
@@ -404,7 +585,7 @@ impl Windows {
                 continue;
             }
             let is_production = match layout.descriptions.get(&tab) {
-                Some(super::SavedTab::Host { host, .. }) => production(host),
+                Some(SavedTab::Host { host, .. }) => production(host),
                 _ => false,
             };
             let own_button = named == Some(tab) && tabs == [tab];
@@ -834,19 +1015,27 @@ impl Windows {
             .sessions
             .get(&Member { window: from, tab })
             .copied();
-        let label = self
-            .layouts
-            .get(&from)
-            .and_then(|layout| layout.label_of(tab))
-            .map(str::to_owned);
-        let moved = self.layouts.get_mut(&to).expect("checked above").open_tab();
-        // The name the user gave the tab goes with its session (#106).
+        // The name the user gave the tab goes with its session (#106), and so
+        // does what a kept layout holds of it (#233) and the hold on a
+        // restored tab.
+        let source = &self.layouts[&from];
+        let label = source.labels.get(&tab).cloned();
+        let description = source.descriptions.get(&tab).cloned();
+        let made_for = source.made_for.get(&tab).cloned();
+        let pending = source.pending.contains(&tab);
+        let target = self.layouts.get_mut(&to).expect("checked above");
+        let moved = target.open_tab();
         if let Some(label) = label {
-            let _ = self
-                .layouts
-                .get_mut(&to)
-                .expect("checked above")
-                .rename_tab(moved, Some(&label));
+            target.labels.insert(moved, label);
+        }
+        if let Some(description) = description {
+            target.descriptions.insert(moved, description);
+        }
+        if let Some(made_for) = made_for {
+            target.made_for.insert(moved, made_for);
+        }
+        if pending {
+            target.pending.insert(moved);
         }
         if let Some(session) = session {
             self.group.sessions.insert(
@@ -969,11 +1158,12 @@ impl Windows {
         )
     }
 
-    /// Closes every Files tab of the session windows (#167: their
-    /// workspace was switched away from; a host id means nothing in
-    /// another). A session window left without a tab closes: those are
+    /// The workspace is switched away from: in the session windows, every
+    /// Files tab closes (#167: a host id means nothing in another), and so
+    /// does every restored tab still closed (#233), as the main page closes
+    /// its own. A session window left without a tab closes: those are
     /// returned first, then the windows that lost a tab and stay.
-    pub fn close_session_window_files(&mut self) -> (Vec<WindowId>, Vec<WindowId>) {
+    pub fn session_windows_leave_workspace(&mut self) -> (Vec<WindowId>, Vec<WindowId>) {
         let tabs: Vec<Member> = self
             .layouts
             .iter()
@@ -982,9 +1172,10 @@ impl Windows {
                 layout
                     .kinds
                     .iter()
-                    .filter(
-                        |(_, kind)| matches!(kind, TabKind::View(view) if view.view == FILES_VIEW),
-                    )
+                    .filter(|(tab, kind)| {
+                        matches!(kind, TabKind::View(view) if view.view == FILES_VIEW)
+                            || layout.pending.contains(tab)
+                    })
                     .map(move |(&tab, _)| Member { window, tab })
             })
             .collect();
@@ -1004,6 +1195,8 @@ impl Windows {
                 changed.push(member.window);
             }
         }
+        // One that lost several tabs, the last of them too.
+        changed.retain(|window| !closed.contains(window));
         (closed, changed)
     }
 

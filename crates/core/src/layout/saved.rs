@@ -16,6 +16,10 @@
 //! released only for the one press of its own button. "Connect all" and the
 //! preference that connects at a start go through the same decision, so
 //! they leave production tabs closed.
+//!
+//! What is kept is the whole app's ([`SavedWindows`], #233): the main
+//! window's layout, and each session window's with its place on screen.
+//! The same rule holds for a tab in any of them.
 
 use serde::{Deserialize, Serialize};
 
@@ -30,10 +34,11 @@ fn tidy_saved_label(tab: &SavedTab) -> SavedTab {
     tab
 }
 
+use super::placement::WindowPlace;
 use super::{
     empty_pane, Layout, LayoutError, Node, Pane, PaneId, Split, SplitNode, TabId, TabKind, View,
 };
-use crate::workspace::{HostId, MadeFor};
+use crate::workspace::{HostId, HostMove, MadeFor};
 
 /// The views whose tab opens again from its name and subject alone. The
 /// others show a run, a job or an import that is gone with the page.
@@ -159,6 +164,71 @@ impl SavedLayout {
     }
 }
 
+/// A session window, as kept (#233): its layout and where it was, if that
+/// was known.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SavedWindow {
+    #[serde(flatten)]
+    pub layout: SavedLayout,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub place: Option<WindowPlace>,
+}
+
+/// The app's windows, as kept (#233): written as the main window's layout,
+/// which is all an older version wrote or reads, with the session windows
+/// beside it. Read back by the library ([`super::LayoutStore`]), which
+/// leaves out a window it cannot read.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SavedWindows {
+    #[serde(flatten)]
+    pub main: SavedLayout,
+    /// The session windows, in the order they opened.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<SavedWindow>,
+}
+
+impl From<SavedLayout> for SavedWindows {
+    /// The main window alone.
+    fn from(main: SavedLayout) -> Self {
+        Self {
+            main,
+            windows: Vec::new(),
+        }
+    }
+}
+
+impl From<&Layout> for SavedWindows {
+    /// The main window alone.
+    fn from(main: &Layout) -> Self {
+        main.save().into()
+    }
+}
+
+impl SavedWindows {
+    fn layouts(&self) -> impl Iterator<Item = &SavedLayout> {
+        std::iter::once(&self.main).chain(self.windows.iter().map(|window| &window.layout))
+    }
+
+    /// How many tabs the windows hold together.
+    pub fn tab_count(&self) -> usize {
+        self.layouts().map(SavedLayout::tab_count).sum()
+    }
+
+    /// How many panes the windows that hold a tab have together.
+    pub fn pane_count(&self) -> usize {
+        self.layouts()
+            .filter(|layout| layout.tab_count() > 0)
+            .map(SavedLayout::pane_count)
+            .sum()
+    }
+
+    /// The labels of the host tabs, the main window's first, in reading
+    /// order.
+    pub fn names(&self) -> Vec<String> {
+        self.layouts().flat_map(SavedLayout::names).collect()
+    }
+}
+
 /// A tab made by [`Layout::restore`]: what it was, and whether its host was
 /// production when the layout came back (what the closed tab shows; the
 /// decision to connect is made again then, [`Windows::release_restored`]).
@@ -233,6 +303,48 @@ impl Layout {
                 matches!(self.descriptions.get(&tab), Some(SavedTab::Host { .. }))
             }
             None => false,
+        }
+    }
+
+    /// The restored tabs that still wait for their release, in reading
+    /// order: `production` says whether a host is production now. What a
+    /// session window's page shows of them when it loads (#233).
+    pub fn closed_tabs(&self, production: &dyn Fn(&HostId) -> bool) -> Vec<RestoredTab> {
+        self.panes()
+            .into_iter()
+            .filter_map(|pane| self.pane(pane))
+            .flat_map(|pane| pane.tabs.iter().copied())
+            .filter(|tab| self.pending.contains(tab))
+            .filter_map(|tab| {
+                let saved = self.descriptions.get(&tab)?.clone();
+                let production = matches!(&saved, SavedTab::Host { host, .. } if production(host));
+                Some(RestoredTab {
+                    tab,
+                    saved,
+                    production,
+                })
+            })
+            .collect()
+    }
+
+    /// The hosts of `moves`, of `workspace`, were renamed or moved (#233):
+    /// the tabs that name them go by their new ids, in what is kept and in
+    /// whether a closed tab's host is production. Not a change to what the
+    /// window shows.
+    pub(super) fn follow_hosts(&mut self, workspace: &MadeFor, moves: &[HostMove]) {
+        for (tab, saved) in &mut self.descriptions {
+            if self.made_for.get(tab) != Some(workspace) {
+                continue;
+            }
+            if let SavedTab::Host { host, name, .. } = saved {
+                if let Some(moved) = moves.iter().find(|moved| moved.from == *host) {
+                    // One without a name of its own goes by its file's.
+                    if name == file_stem(&moved.from) {
+                        *name = file_stem(&moved.to).to_owned();
+                    }
+                    *host = moved.to.clone();
+                }
+            }
         }
     }
 
@@ -446,6 +558,12 @@ impl Layout {
             }
         }
     }
+}
+
+/// The file name of `host` without its extension.
+fn file_stem(host: &HostId) -> &str {
+    let file = host.as_str().rsplit('/').next().unwrap_or_default();
+    file.rsplit_once('.').map_or(file, |(stem, _)| stem)
 }
 
 /// `shares` if they fit `count` children (each above zero), else equal

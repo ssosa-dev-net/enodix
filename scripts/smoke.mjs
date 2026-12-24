@@ -4579,12 +4579,14 @@ async function main() {
     step,
   });
 
-  const last = await vault({
+  const withWindows = await keptSessionWindows({
     app: restartedApp,
     devtools: restarted,
     evaluate: evaluateAgain,
     step,
   });
+
+  const last = await vault({ ...withWindows, step });
   last.close();
 
   await noConnectionOfItsOwn(step);
@@ -4644,6 +4646,127 @@ async function restartApp(app, devtools, env = {}) {
   const next = startApp(env);
   const page = await connectDevTools();
   return { app: next, devtools: page, evaluate: evaluateIn(page) };
+}
+
+/**
+ * A session window kept over a restart (#233), with nothing open: two
+ * telnet hosts, one of them production, go to a session window, which is
+ * maximized. The restarted app offers the last layout with that window, and
+ * restoring it opens the window maximized with both tabs closed and nothing
+ * connected; Connect all there leaves the production host to its own
+ * button. Resolves to the last page, its window open no longer.
+ */
+async function keptSessionWindows({ app, devtools, evaluate, step }) {
+  const CTRL = 2;
+  const layoutsFile = join(appData, "layouts.json");
+  const hosts = ["again-r1", "again-prod"];
+  const file = (host) => join(workspace, `${host}.yaml`);
+  const has = (page, selector) =>
+    page(`!!document.querySelector(${JSON.stringify(selector)})`);
+  const states = async (page) =>
+    Object.fromEntries(
+      (await tabsIn(page)).map((each) => [each.name, each.state]),
+    );
+  const telnet = `address: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\n`;
+  writeFileSync(file("again-r1"), telnet);
+  writeFileSync(file("again-prod"), `${telnet}environment: production\n`);
+
+  const paletteConnect = async (client, page, host) => {
+    await pressIn(client, "k", "KeyK", 75, CTRL);
+    await until("the palette", () => has(page, "input[name=palette-query]"));
+    await paletteChoose(page, host, `[data-hit="${host}.yaml"]`);
+    await until(
+      `${host} connected`,
+      async () => (await states(page))[host] === "connected",
+    );
+  };
+  await paletteConnect(devtools, evaluate, "again-r1");
+  const window = await moveToNewWindow(evaluate, "again-r1");
+  await paletteConnect(window.devtools, window.evaluate, "again-prod");
+  await windowCommand(window.evaluate, "toggle_maximize");
+  await until("the session window maximized", () =>
+    windowCommand(window.evaluate, "is_maximized"),
+  );
+  await until("the session window kept, maximized", () => {
+    if (!existsSync(layoutsFile)) return false;
+    const kept = readFileSync(layoutsFile, "utf8");
+    return (
+      hosts.every((host) => kept.includes(host)) &&
+      /"maximized":\s*true/.test(kept)
+    );
+  });
+  window.devtools.close();
+
+  const next = await restartApp(app, devtools);
+  const main = next.evaluate;
+  await until("the last layout offered", () =>
+    has(main, "[data-layout-offer]"),
+  );
+  const offer = await main(
+    `document.querySelector("[data-layout-offer]").textContent.replace(/\\s+/g, " ")`,
+  );
+  if (!/1 session window/.test(offer))
+    fail(`the offer does not name the session window: ${offer}`);
+  if ((await sessionWindowLabels()).length > 0)
+    fail("a session window opened before the layout was restored");
+  await mouseClick(main, "[data-layout-restore]");
+  const label = await until(
+    "the session window back",
+    async () => (await sessionWindowLabels())[0],
+  );
+  const back = await connectWindow(label);
+  const there = back.evaluate;
+  await until("its tabs back", async () => (await tabsIn(there)).length === 2);
+  // Nothing connects by itself: give a connection time to show.
+  await sleep(1500);
+  const closed = await states(there);
+  if (hosts.some((host) => closed[host] !== "disconnected"))
+    fail(`the restored session window shows ${JSON.stringify(closed)}`);
+  if (!(await windowCommand(there, "is_maximized")))
+    fail("the session window did not come back maximized");
+  step(
+    "after a restart the last layout brought its session window back, maximized, every tab closed",
+  );
+
+  await mouseClick(there, "[data-connect-all]");
+  await until(
+    "again-r1 connected by Connect all",
+    async () => (await states(there))["again-r1"] === "connected",
+  );
+  await sleep(1500);
+  if ((await states(there))["again-prod"] !== "disconnected")
+    fail("Connect all in a session window connected a production host");
+  const production = (await tabsIn(there)).find(
+    (each) => each.name === "again-prod",
+  );
+  await mouseClick(there, `[data-tab-bar] [data-tab="${production.id}"]`);
+  const connect = `.slot[data-tab="${production.id}"][data-active] [data-closed-connect]`;
+  await until("the production host's closed bar", () =>
+    there(
+      `!!document.querySelector(${JSON.stringify(connect)})?.textContent.includes("(production)")`,
+    ),
+  );
+  await mouseClick(there, connect);
+  await until(
+    "the production host connected from its button",
+    async () => (await states(there))["again-prod"] === "connected",
+  );
+  step(
+    "Connect all in the restored window left the production host to its own button",
+  );
+
+  await closeWithButton(there);
+  await until("the session window's close question", () =>
+    has(there, "[data-confirm-close-window]"),
+  );
+  await mouseClick(there, "[data-close-window=close]", { mayClose: true });
+  back.devtools.close();
+  await until(
+    "the session window closed",
+    async () => !(await windowOpen(label)),
+  );
+  for (const host of hosts) rmSync(file(host), { force: true });
+  return next;
 }
 
 const MASTER_PASSWORD = "smoke master passw0rd";

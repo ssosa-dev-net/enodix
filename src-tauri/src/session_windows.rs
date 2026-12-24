@@ -14,6 +14,12 @@
 //! told with `session-arrived` (the session, snapshot and all). Every
 //! window is told the open session windows with `session-windows`.
 //!
+//! A kept layout brings its session windows back (#233): the core makes
+//! their layouts, of closed tabs, with the main window's (`layout_restore`),
+//! and `layout_open_windows` opens a real window for each, where it was if
+//! that is on a monitor there is. Its page is given the closed tabs with
+//! `session_window_take`.
+//!
 //! What is decided is the core's (`Windows`: the move, the snapshot kept
 //! for a page, a reloaded page's rule, a dead window's sessions); this only
 //! carries it between the pages and the session relays.
@@ -31,9 +37,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use enodix_core::layout::{
-    close_workspace_sessions, live_in_session_windows, place_session_window, take_over_dead_window,
-    Answered, FilesActivity, Frame, PageAnswers, PhysicalRect, TabId, WindowId, WindowView,
-    Windows, PAGE_ASK_EVERY, SESSION_WINDOW_MIN_SIZE,
+    close_workspace_sessions, live_in_session_windows, place_restored_window, place_session_window,
+    take_over_dead_window, Answered, ClosedTabs, FilesActivity, Frame, PageAnswers, PhysicalRect,
+    Placement, Screen, TabId, WindowId, WindowView, Windows, PAGE_ASK_EVERY,
+    SESSION_WINDOW_MIN_SIZE,
 };
 use enodix_core::session::{
     AgentForwardingQuestion, HostKeyQuestion, LoginAnswered, LoginPrompt, NegotiatedAlgorithms,
@@ -49,9 +56,9 @@ use tauri::{
 
 use super::page_watch::Page;
 use super::{
-    calling_window, focused_main, product_name, read_of, window_theme, window_view, AppHandle,
-    Channels, LoginBackupOutcome, Shell, StateMessage, Tabs, UserPreferences, WebviewWindow,
-    WorkspaceView, MAIN_WINDOW,
+    calling_window, focused_main, kept_layouts, product_name, read_of, window_theme, window_view,
+    AppHandle, Channels, LoginBackupOutcome, Shell, StateMessage, Tabs, UserPreferences,
+    WebviewWindow, WorkspaceView, MAIN_WINDOW,
 };
 
 const SESSION_WINDOW_PREFIX: &str = "session-";
@@ -79,6 +86,8 @@ const ANSWERING_EVENT: &str = "session-window-answering";
 /// The shell's question to a session window's page (#120), which it
 /// answers as soon as it runs (`session_window_answering`).
 const ANSWER_CHECK_EVENT: &str = "answer-check";
+/// The size (logical) of a restored session window whose own is not known.
+const RESTORED_SIZE: (f64, f64) = (900.0, 600.0);
 /// How long a new session window's page waits for its session.
 const TAKE_WAIT: Duration = Duration::from_secs(10);
 
@@ -198,14 +207,18 @@ pub(super) async fn window_open_session(
                 .map(|record| record.name)
                 .unwrap_or_default();
             let theme = window_theme(preferred.lock().theme);
+            let beside = Beside::of(&window);
             let built = build(
                 &app,
-                &window,
                 label_of(target),
                 format!("{name} - {}", product_name(&app)),
                 theme,
-                (width, height),
-            );
+                false,
+                |frame| beside.place((width, height), frame),
+            )
+            .inspect(|built| {
+                let _ = built.set_focus();
+            });
             let mut windows = tabs.lock();
             let moved = built.and_then(|built| {
                 windows.move_session(from, tab, target).map_err(|error| {
@@ -249,19 +262,22 @@ fn leave(
 #[derive(Clone, Serialize)]
 pub(super) struct ListedWindow {
     window: WindowId,
-    /// The name of the session its active tab shows; empty while unknown.
+    /// The name of the session its active tab shows, or of the host its
+    /// closed one does (#233); empty while unknown.
     name: String,
 }
 
 fn listed(tabs: &Tabs, records: &SessionRecords) -> Vec<ListedWindow> {
-    let windows = tabs.lock().session_windows();
+    let windows = tabs.lock();
     windows
+        .session_windows()
         .into_iter()
         .map(|(window, session)| ListedWindow {
             window,
             name: session
                 .and_then(|session| records.get(session))
                 .map(|record| record.name)
+                .or_else(|| windows.closed_tab_name(window))
                 .unwrap_or_default(),
         })
         .collect()
@@ -281,8 +297,10 @@ pub(super) fn session_windows_list(
 /// closed, or its active tab changed), with `session-windows`; and the
 /// main window the terminal used last (`snippet-target`), which may have
 /// moved or gone with it. If the multi-send group changed (a member's
-/// window closed), every window is told its layout (#87).
+/// window closed), every window is told its layout (#87). What the windows
+/// look like is kept (#233), so the workspace must not be held here.
 pub(super) fn announce(app: &AppHandle, tabs: &Tabs, records: &SessionRecords) {
+    kept_layouts::keep(app);
     super::group::tell_windows(app, tabs, records);
     let _ = app.emit(SESSION_WINDOWS_EVENT, listed(tabs, records));
     tell_snippet_target(app, tabs, records);
@@ -515,37 +533,57 @@ pub(super) fn main_window_request(
     .map_err(|error| error.to_string())
 }
 
-/// Builds a session window near `main`, `size` (logical) or as much of it
-/// as the screen allows, with the app's own frame (#80); it has the focus.
+/// Where a window opens beside another (#90): that one's position, and its
+/// monitor.
+struct Beside {
+    from: Option<(i32, i32)>,
+    scale: f64,
+    work_area: Option<PhysicalRect>,
+}
+
+impl Beside {
+    fn of(window: &WebviewWindow) -> Self {
+        let monitor = window.current_monitor().ok().flatten();
+        Self {
+            from: window.outer_position().ok().map(|at| (at.x, at.y)),
+            scale: monitor
+                .as_ref()
+                .map(tauri::Monitor::scale_factor)
+                .or_else(|| window.scale_factor().ok())
+                .unwrap_or(1.0),
+            work_area: monitor.as_ref().map(work_area),
+        }
+    }
+
+    fn place(&self, size: (f64, f64), frame: Frame) -> Placement {
+        place_session_window(self.from, self.scale, self.work_area, size, frame)
+    }
+}
+
+fn work_area(monitor: &tauri::Monitor) -> PhysicalRect {
+    let area = monitor.work_area();
+    PhysicalRect {
+        x: area.position.x,
+        y: area.position.y,
+        width: area.size.width,
+        height: area.size.height,
+    }
+}
+
+/// Builds a session window where `place` says once its frame is known, or
+/// filling that monitor (`maximized`), with the app's own frame (#80).
 ///
 /// Placed by physical position (#90): a logical one does not name one
 /// monitor when monitors have different scaling. The builder only takes a
 /// logical position, so the window is built hidden, placed, and shown.
 fn build(
     app: &AppHandle,
-    main: &WebviewWindow,
     label: String,
     title: String,
     theme: Option<tauri::Theme>,
-    (width, height): (f64, f64),
+    maximized: bool,
+    place: impl Fn(Frame) -> Placement,
 ) -> Result<WebviewWindow, String> {
-    let monitor = main.current_monitor().ok().flatten();
-    let scale = monitor
-        .as_ref()
-        .map(tauri::Monitor::scale_factor)
-        .or_else(|| main.scale_factor().ok())
-        .unwrap_or(1.0);
-    let work_area = monitor.as_ref().map(|monitor| {
-        let area = monitor.work_area();
-        PhysicalRect {
-            x: area.position.x,
-            y: area.position.y,
-            width: area.size.width,
-            height: area.size.height,
-        }
-    });
-    let from = main.outer_position().ok().map(|at| (at.x, at.y));
-    let place = |frame| place_session_window(from, scale, work_area, (width, height), frame);
     let first = place(Frame::default());
     let (min_width, min_height) = SESSION_WINDOW_MIN_SIZE;
     let built = WebviewWindowBuilder::new(app, label, WebviewUrl::default())
@@ -581,13 +619,102 @@ fn build(
             let fitted = place(frame);
             built.set_position(PhysicalPosition::new(fitted.x, fitted.y))
         })
-        .and_then(|()| built.show());
+        .and_then(|()| {
+            if maximized {
+                built.maximize()?;
+            }
+            built.show()
+        });
     if let Err(error) = shown {
         let _ = built.destroy();
         return Err(format!("the window could not be placed: {error}"));
     }
-    let _ = built.set_focus();
     Ok(built)
+}
+
+/// Opens a real window for each of the session windows `windows`, which
+/// `layout_restore` made (#233): where it was, or, when no monitor there is
+/// shows that place, beside the main window (each next one beside the last
+/// such). The main window keeps the focus. One that cannot be opened is
+/// closed in the core, and why is returned once the others are open. Main
+/// only; async, since a window is not built on the app's own thread.
+#[tauri::command]
+pub(super) async fn layout_open_windows(
+    app: AppHandle,
+    window: WebviewWindow,
+    tabs: State<'_, Tabs>,
+    records: State<'_, SessionRecords>,
+    preferred: State<'_, UserPreferences>,
+    windows: Vec<WindowId>,
+) -> Result<(), String> {
+    if calling_window(&window)? != WindowId::MAIN {
+        return Err("a layout opens in the main window".into());
+    }
+    let theme = window_theme(preferred.lock().theme);
+    let screens: Vec<Screen> = window
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|monitor| Screen {
+            area: work_area(monitor),
+            scale: monitor.scale_factor(),
+        })
+        .collect();
+    let mut beside = Beside::of(&window);
+    let mut failure = None;
+    for opening in windows {
+        let label = label_of(opening);
+        let (place, name) = {
+            let windows = tabs.lock();
+            if opening == WindowId::MAIN || windows.layout(opening).is_none() {
+                continue;
+            }
+            (windows.place(opening), windows.closed_tab_name(opening))
+        };
+        if app.get_webview_window(&label).is_some() {
+            continue;
+        }
+        let there = |frame| place_restored_window(place?, &screens, frame);
+        let size = place.map_or(RESTORED_SIZE, |place| (place.width, place.height));
+        let product = product_name(&app);
+        let built = build(
+            &app,
+            label,
+            name.map_or(product.clone(), |name| format!("{name} - {product}")),
+            theme,
+            place.is_some_and(|place| place.maximized),
+            |frame| there(frame).unwrap_or_else(|| beside.place(size, frame)),
+        );
+        match built {
+            // Closed meanwhile: another layout was opened, or the workspace
+            // was left.
+            Ok(built) if tabs.lock().layout(opening).is_none() => {
+                let _ = built.destroy();
+            }
+            Ok(built) => {
+                if there(Frame::default()).is_none() {
+                    beside = Beside::of(&built);
+                }
+            }
+            Err(error) => {
+                let _ = tabs.lock().close_window(opening);
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    let _ = window.set_focus();
+    kept_layouts::note_places(&app);
+    announce(&app, &tabs, &records);
+    failure.map_or(Ok(()), Err)
+}
+
+/// Destroys the windows of `closed`, session windows the core closed.
+pub(super) fn destroy_closed(app: &AppHandle, closed: Vec<WindowId>) {
+    for window in closed {
+        if let Some(webview) = app.get_webview_window(&label_of(window)) {
+            let _ = webview.destroy();
+        }
+    }
 }
 
 /// A session a session window's page takes.
@@ -612,20 +739,23 @@ impl TakenTab {
     }
 }
 
-/// What a session window's page starts from: its sessions and layout.
+/// What a session window's page starts from: its sessions, its restored
+/// tabs still closed (#233), and its layout.
 #[derive(Serialize)]
 pub(super) struct Taken {
     sessions: Vec<TakenTab>,
+    closed: Option<ClosedTabs>,
     layout: WindowView,
 }
 
 /// The calling session window's sessions, once one was moved there (the
 /// page may load first: it waits a little), as `Windows::take_sessions`
-/// gives them. Without a snapshot (the page reloaded), whoever held a
+/// gives them, and its closed tabs, as `Windows::take_closed` does (#233). Without a snapshot (the page reloaded), whoever held a
 /// session (the page before) is let go of.
 #[tauri::command]
 pub(super) async fn session_window_take(
     window: WebviewWindow,
+    shell: State<'_, Shell>,
     tabs: State<'_, Tabs>,
     relays: State<'_, SessionRelays>,
     records: State<'_, SessionRecords>,
@@ -634,9 +764,13 @@ pub(super) async fn session_window_take(
     let started = std::time::Instant::now();
     loop {
         {
+            // The workspace first, then the windows (as everywhere else).
+            let workspace = shell.workspace();
             let mut windows = tabs.lock();
+            let closed = windows.take_closed(window, workspace.as_ref());
+            drop(workspace);
             let taken = windows.take_sessions(window);
-            if !taken.is_empty() {
+            if !taken.is_empty() || closed.is_some() {
                 for each in taken.iter().filter(|each| each.snapshot.is_none()) {
                     relays.let_go(each.session);
                 }
@@ -645,6 +779,7 @@ pub(super) async fn session_window_take(
                         .into_iter()
                         .map(|each| TakenTab::of(each, &records))
                         .collect(),
+                    closed,
                     layout: window_view(&windows, window)?,
                 });
             }
@@ -1034,19 +1169,15 @@ pub(super) fn session_windows_close_workspace(
             view,
         );
     }
-    for window in closed {
-        if let Some(webview) = app.get_webview_window(&label_of(window)) {
-            let _ = webview.destroy();
-        }
-    }
+    destroy_closed(&app, closed);
     announce(&app, &tabs, &records);
     Ok(())
 }
 
 /// The main window switched workspace, whatever was chosen about the
-/// sessions (#167): a Files tab names a host of the workspace left, so
-/// every session window's Files tabs close (the core's
-/// `close_session_window_files`); a window left without a tab is destroyed,
+/// sessions (#167): a Files tab names a host of the workspace left, and so
+/// does a restored tab still closed (#233), so every session window's close
+/// (the core's `session_windows_leave_workspace`); a window left without a tab is destroyed,
 /// the others told their layout. Main only.
 #[tauri::command]
 pub(super) fn session_windows_close_files(
@@ -1060,7 +1191,7 @@ pub(super) fn session_windows_close_files(
     }
     let (closed, views) = {
         let mut windows = tabs.lock();
-        let (closed, changed) = windows.close_session_window_files();
+        let (closed, changed) = windows.session_windows_leave_workspace();
         let views: Vec<_> = changed
             .into_iter()
             .filter_map(|window| Some((window, windows.view(window)?)))
@@ -1074,11 +1205,7 @@ pub(super) fn session_windows_close_files(
             view,
         );
     }
-    for window in closed {
-        if let Some(webview) = app.get_webview_window(&label_of(window)) {
-            let _ = webview.destroy();
-        }
-    }
+    destroy_closed(&app, closed);
     announce(&app, &tabs, &records);
     Ok(())
 }
@@ -1098,11 +1225,13 @@ struct HostsMoved<'a> {
 /// (#463): the Files tabs of every session window follow them (the core's
 /// `move_session_window_files`), and each page is told; a window left
 /// without a tab is destroyed. The main page asked for the move and follows
-/// it by itself. Returns whether a window closed or its tabs changed: the
+/// it by itself. What is kept of every window's tabs, and the restored
+/// ones still closed, go by the new ids too (#233). Returns whether a window closed or its tabs changed: the
 /// windows are then to be told of the session windows (`announce`).
 pub(super) fn hosts_moved(
     app: &AppHandle,
     tabs: &Tabs,
+    made_for: &MadeFor,
     workspace: &WorkspaceView,
     moves: &[HostMove],
 ) -> bool {
@@ -1111,6 +1240,7 @@ pub(super) fn hosts_moved(
     }
     let (closed, changed, views) = {
         let mut windows = tabs.lock();
+        windows.follow_hosts(made_for, moves);
         let (closed, changed) = windows.move_session_window_files(moves);
         let views: Vec<_> = windows
             .windows()
@@ -1129,22 +1259,20 @@ pub(super) fn hosts_moved(
         let _ = app.emit_to(label_of(window).as_str(), HOSTS_MOVED_EVENT, told);
     }
     let differ = !closed.is_empty() || !changed.is_empty();
-    for window in closed {
-        if let Some(webview) = app.get_webview_window(&label_of(window)) {
-            let _ = webview.destroy();
-        }
-    }
+    destroy_closed(app, closed);
     differ
 }
 
 /// The main window closes (#88), its question answered or none needed:
 /// every window goes, and their sessions with them (`close_detached`, on
-/// its `Destroyed`).
+/// its `Destroyed`). A session window moved a moment ago is kept where it
+/// is now.
 #[tauri::command]
-pub(super) fn main_window_close(window: WebviewWindow) -> Result<(), String> {
+pub(super) fn main_window_close(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
     if calling_window(&window)? != WindowId::MAIN {
         return Err("not the main window".into());
     }
+    kept_layouts::note_places(&app);
     window.destroy().map_err(|error| error.to_string())
 }
 
@@ -1435,5 +1563,6 @@ pub(super) fn watch_main(webview: &WebviewWindow) {
 /// (`end_with_the_app`); each session's log has every line it completed.
 fn engine_gone(app: &AppHandle) {
     eprintln!("the web engine ended: the app ends");
+    app.state::<kept_layouts::Keeping>().end();
     app.exit(0);
 }

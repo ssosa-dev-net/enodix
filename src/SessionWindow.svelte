@@ -16,7 +16,9 @@
   // sessions asks: dock them back, close them, or cancel (#88). The
   // window closes itself once its last tab has gone. Its palette (Ctrl+K)
   // connects a host into this window and sends a snippet to its active
-  // terminal (#88).
+  // terminal (#88). A window a kept layout brought back (#233) opens with
+  // closed tabs, as the main window's are: each connects from its own
+  // button, or all but the production hosts at once.
   import { tick, untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { listen } from "@tauri-apps/api/event";
@@ -25,6 +27,10 @@
   import { VIEWS } from "./lib/views";
   import { activeTransfers, unsavedEdit } from "./lib/fileTransfers.svelte";
   import { followProfiles, refreshProfiles } from "./lib/profiles.svelte";
+  import BottomNotices from "./lib/BottomNotices.svelte";
+  import ClosedTab from "./lib/ClosedTab.svelte";
+  import { closedTarget, movedTab, savedOf } from "./lib/closedTabs";
+  import RestoreBar from "./lib/RestoreBar.svelte";
   import CommandPalette from "./lib/CommandPalette.svelte";
   import ConfirmClose from "./lib/ConfirmClose.svelte";
   import ConfirmCloseWindow from "./lib/ConfirmCloseWindow.svelte";
@@ -46,11 +52,14 @@
   import ButtonBar from "./lib/ButtonBar.svelte";
   import TerminalSession from "./lib/TerminalSession.svelte";
   import {
+    connectRestored,
     editLayout,
     panesOf,
     viewOf,
+    type ClosedTabs,
     type Layout,
     type LayoutEdit,
+    type SavedTab,
     type TabId,
   } from "./lib/layout";
   import { askForKeys, givingKeys, keyMark, keysAsked } from "./lib/keys";
@@ -127,6 +136,14 @@
   interface WindowSession {
     source: SessionSource;
     record: SessionRecord;
+    /** A restored tab still closed (#233): what it is kept as, the
+     * workspace whose layout it is of, and whether its host is production,
+     * as the core said last. */
+    restored?: {
+      saved: SavedTab;
+      workspace: WorkspaceRoot;
+      production: boolean;
+    };
   }
 
   /** The tabs and panes, as the core keeps them; null until taken. */
@@ -286,16 +303,114 @@
       const move = moves.find((each) => each.from === record.host);
       if (move && record.workspace === workspace.root) record.host = move.to;
     }
+    for (const { restored } of Object.values(sessions))
+      if (restored?.workspace === workspace.root)
+        restored.saved = movedTab(restored.saved, moves) ?? restored.saved;
+    refreshClosed();
     if (next) adopt(next);
   });
 
   takeSessions().then(
-    (taken) => {
-      for (const each of taken.sessions) receive(each);
-      adopt(taken.layout);
+    async ({ sessions: taken, closed, layout: shown }) => {
+      for (const each of taken) receive(each);
+      if (closed) await receiveClosed(closed);
+      adopt(shown);
+      if (closed) openRestored(closed.released, closed.together);
     },
     (reason) => (error = String(reason)),
   );
+
+  /** What the closed tab for `saved` shows, and what it connects to. */
+  function closedSession(
+    restored: NonNullable<WindowSession["restored"]>,
+  ): WindowSession | null {
+    const closed = closedTarget(restored.saved, restored.workspace);
+    if (!closed) return null;
+    const { target, name, title, address, host, workspace, safety, role } =
+      closed;
+    return {
+      source: { kind: "target", target, name, title },
+      record: {
+        name,
+        title,
+        address,
+        jumpHost: null,
+        host,
+        workspace,
+        safety,
+        role,
+        insecure: null,
+      },
+      restored,
+    };
+  }
+
+  /** Shows the tabs of a kept layout, closed (#233), with what the workspace
+   * the app has open says of their hosts. */
+  async function receiveClosed({ workspace, tabs }: ClosedTabs) {
+    try {
+      const open = await currentWorkspace();
+      if (open?.root === workspace) setWorkspace(open);
+    } catch {
+      // Shown by the names they were kept with.
+    }
+    for (const { tab, saved, production } of tabs) {
+      const session = closedSession({ saved, workspace, production });
+      if (session) sessions[tab] = session;
+    }
+  }
+
+  /** The closed tabs show their hosts as the workspace has them now. */
+  function refreshClosed() {
+    for (const [key, { restored }] of Object.entries(sessions)) {
+      const session = restored && closedSession(restored);
+      if (session) sessions[Number(key)] = session;
+    }
+  }
+
+  /** Restored tabs still closed. */
+  const closedTabs = $derived(
+    Object.keys(sessions)
+      .map(Number)
+      .filter((tab) => sessions[tab].restored),
+  );
+
+  /** Asks the core to connect the closed tabs `tabs` (#104), as the main
+   * window does: `named` is the one whose own button was pressed. A
+   * production host it left closed shows as one from then on. */
+  async function connectClosed(tabs: TabId[], named: TabId | null) {
+    const workspace = sessions[tabs[0]]?.restored?.workspace;
+    if (!workspace) return;
+    let result;
+    try {
+      result = await connectRestored(workspace, tabs, named);
+    } catch (reason) {
+      error = `The tabs could not be connected: ${reason}`;
+      return;
+    }
+    openRestored(result.released, named === null ? Date.now() : null);
+    for (const tab of tabs) {
+      const restored = sessions[tab]?.restored;
+      if (restored && !result.released.includes(tab))
+        restored.production = true;
+    }
+  }
+
+  /** Opens the sessions of the closed tabs `tabs`, which the core released.
+   * `together`: when they were asked for, if no one of them was (#488). */
+  function openRestored(tabs: TabId[], together: number | null) {
+    for (const tab of tabs) {
+      const session = sessions[tab];
+      if (!session?.restored || session.source.kind !== "target") continue;
+      session.source = {
+        ...session.source,
+        restored: true,
+        together: together ?? undefined,
+      };
+      session.restored = undefined;
+    }
+    if (tabs.length > 0) requestKeys();
+  }
 
   /** Layout edits sent and not answered yet (#141, as in App). */
   let pendingEdits = 0;
@@ -357,6 +472,12 @@
   /** The tabs showing sessions, in reading order. */
   const sessionTabs = $derived(
     tabOrder.filter((tab) => !layout || !viewOf(layout, tab)),
+  );
+
+  /** Those with a session of this run: a closed tab (#233) has none to dock
+   * back. */
+  const openTabs = $derived(
+    sessionTabs.filter((tab) => !sessions[tab]?.restored),
   );
 
   /** What closing the window would lose in its Files tabs (#167). */
@@ -447,6 +568,7 @@
   });
 
   function tabState(tab: TabId): TabInfo["state"] {
+    if (sessions[tab]?.restored) return "disconnected";
     const state = states[tab] ?? "connecting";
     return state === "closed" ? "disconnected" : state;
   }
@@ -584,7 +706,7 @@
   /** Why Dock all back cannot happen now (a session that must stay), or
    * null. */
   function dockAllRefusal(): string | null {
-    for (const tab of sessionTabs) {
+    for (const tab of openTabs) {
       const terminal = terminals[tab];
       // (moveRefusal's null means it may move: not `??`.)
       const refusal = terminal ? terminal.moveRefusal() : "Not yet";
@@ -598,11 +720,12 @@
    * Dock all back (#85): every session goes back to the main window, in
    * order, and the window closes. With `partly`, those that cannot move
    * now stay (closing the window then asks about them); otherwise none
-   * moves unless all can. Returns the tabs left here.
+   * moves unless all can. Returns the tabs left here. A tab still closed
+   * (#233) stays, and the window with it.
    */
   async function dockEvery(partly: boolean): Promise<TabId[]> {
-    if (moving) return [...sessionTabs];
-    if (!partly && dockAllRefusal() !== null) return [...sessionTabs];
+    if (moving) return [...openTabs];
+    if (!partly && dockAllRefusal() !== null) return [...openTabs];
     moving = true;
     const given: { tab: TabId; terminal: TerminalSession; docking: Docking }[] =
       [];
@@ -611,7 +734,7 @@
       for (const each of given) await each.terminal.takeBack().catch(() => {});
     };
     try {
-      for (const tab of sessionTabs) {
+      for (const tab of openTabs) {
         const terminal = terminals[tab];
         if (!terminal || terminal.moveRefusal() !== null) continue;
         const handed = await terminal.handOver();
@@ -622,12 +745,12 @@
             docking: { tab, id: handed.id, snapshot: handed.snapshot },
           });
       }
-      const left = sessionTabs.filter(
+      const left = openTabs.filter(
         (tab) => !given.some((each) => each.tab === tab),
       );
       if (given.length === 0 || (!partly && left.length > 0)) {
         await takeBackAll();
-        return [...sessionTabs];
+        return [...openTabs];
       }
       try {
         const shown = await dockAll(given.map((each) => each.docking));
@@ -636,7 +759,7 @@
       } catch (reason) {
         await takeBackAll();
         error = `The sessions could not dock back: ${reason}`;
-        return [...sessionTabs];
+        return [...openTabs];
       }
     } finally {
       moving = false;
@@ -657,7 +780,7 @@
    * session joins once the user agrees, asked over its pane. */
   async function toggleGroup(tab: TabId) {
     const id = terminals[tab]?.sessionId() ?? null;
-    if (!sessions[tab] || joining) return;
+    if (!sessions[tab] || sessions[tab].restored || joining) return;
     if (inGroup(tab)) {
       await edit({ kind: "leaveGroup", tab }, undefined, false);
       return;
@@ -901,7 +1024,7 @@
     closing = null;
     const mark = keyMark();
     await tick();
-    const reasons = sessionTabs
+    const reasons = openTabs
       .map((tab) => {
         const terminal = terminals[tab];
         // (moveRefusal's null means it may move: not `??`.)
@@ -952,8 +1075,10 @@
   // The workspace the palette finds hosts in follows changes on disk, as
   // the main window's does (a host just written is found and connected).
   void onWorkspaceChanged((changed) => {
-    if (inventory.workspace?.root === changed.root)
+    if (inventory.workspace?.root === changed.root) {
       inventory.workspace = changed;
+      refreshClosed();
+    }
   });
 
   /** Opens the palette with the workspace open now (read afresh: this
@@ -1015,7 +1140,11 @@
     };
     askForKeys(mark);
     await edit(
-      { kind: "openTab", workspace },
+      {
+        kind: "openTab",
+        saved: savedOf(target, host.name) ?? undefined,
+        workspace,
+      },
       (tab) => {
         sessions[tab] = {
           source: { kind: "target", target, name: host.name, title },
@@ -1041,7 +1170,7 @@
 
   /** The moves offered for `tab`'s session. */
   function movesOf(tab: TabId): SessionMove[] {
-    const several = sessionTabs.length > 1;
+    const several = openTabs.length > 1;
     return [
       {
         id: "dock",
@@ -1256,54 +1385,65 @@
             void terminalUsed(tab);
           }}
         >
-          <TerminalSession
-            bind:this={terminals[tab]}
-            source={session.source}
-            {tab}
-            groupSize={inGroup(tab) ? layout.groupSize : null}
-            ontogglegroup={() => void toggleGroup(tab)}
-            onendgroup={() => void edit({ kind: "endGroup" }, undefined, false)}
-            ongrouppaste={(text, key) => groupPaste.paste(tab, text, key)}
-            title={record.title}
-            address={record.address}
-            jumpHost={record.jumpHost}
-            workspace={record.workspace}
-            role={record.role}
-            safety={record.safety ?? NO_SAFETY}
-            name={record.name}
-            {shown}
-            {focused}
-            {focusRequest}
-            onsize={(next) => (sizes[tab] = next)}
-            onstate={(next) => {
-              states[tab] = next.state;
-              fetchRecordOnce(tab);
-            }}
-            ondismiss={() => closeTab(tab)}
-            onduplicate={(id) => duplicate(tab, id)}
-            ondetails={record.host === null
-              ? undefined
-              : () => void ask(tab, { kind: "details" })}
-            onfiles={record.host === null
-              ? undefined
-              : () => void openFiles(record)}
-            onpasswordlogin={record.host === null
-              ? undefined
-              : async (reason) => {
-                  // The main window asks for the password; this tab goes.
-                  if (await ask(tab, { kind: "passwordLogin", reason }))
-                    closeNow(tab);
-                }}
-            onsystemssh={record.host === null
-              ? undefined
-              : async () => {
-                  // The main window opens the system ssh tab (#129); this
-                  // failed tab goes.
-                  if (await ask(tab, { kind: "systemSsh" })) closeNow(tab);
-                }}
-            moves={movesOf(tab)}
-            windowQuestion={windowQuestionOf(tab)}
-          />
+          {#if session.restored}
+            <ClosedTab
+              name={record.name}
+              address={record.address}
+              environment={record.safety.environment}
+              {focused}
+              onconnect={() => void connectClosed([tab], tab)}
+            />
+          {:else}
+            <TerminalSession
+              bind:this={terminals[tab]}
+              source={session.source}
+              {tab}
+              groupSize={inGroup(tab) ? layout.groupSize : null}
+              ontogglegroup={() => void toggleGroup(tab)}
+              onendgroup={() =>
+                void edit({ kind: "endGroup" }, undefined, false)}
+              ongrouppaste={(text, key) => groupPaste.paste(tab, text, key)}
+              title={record.title}
+              address={record.address}
+              jumpHost={record.jumpHost}
+              workspace={record.workspace}
+              role={record.role}
+              safety={record.safety ?? NO_SAFETY}
+              name={record.name}
+              {shown}
+              {focused}
+              {focusRequest}
+              onsize={(next) => (sizes[tab] = next)}
+              onstate={(next) => {
+                states[tab] = next.state;
+                fetchRecordOnce(tab);
+              }}
+              ondismiss={() => closeTab(tab)}
+              onduplicate={(id) => duplicate(tab, id)}
+              ondetails={record.host === null
+                ? undefined
+                : () => void ask(tab, { kind: "details" })}
+              onfiles={record.host === null
+                ? undefined
+                : () => void openFiles(record)}
+              onpasswordlogin={record.host === null
+                ? undefined
+                : async (reason) => {
+                    // The main window asks for the password; this tab goes.
+                    if (await ask(tab, { kind: "passwordLogin", reason }))
+                      closeNow(tab);
+                  }}
+              onsystemssh={record.host === null
+                ? undefined
+                : async () => {
+                    // The main window opens the system ssh tab (#129); this
+                    // failed tab goes.
+                    if (await ask(tab, { kind: "systemSsh" })) closeNow(tab);
+                  }}
+              moves={movesOf(tab)}
+              windowQuestion={windowQuestionOf(tab)}
+            />
+          {/if}
           {#if groupPasteQuestion?.tab === tab}
             {@const question = groupPasteQuestion}
             <PasteConfirm
@@ -1504,6 +1644,17 @@
     }}
   />
 {/if}
+
+<BottomNotices>
+  <RestoreBar
+    offer={null}
+    closed={closedTabs.length}
+    reconnectable={closedTabs.filter(
+      (tab) => !sessions[tab]?.restored?.production,
+    ).length}
+    onconnectall={() => void connectClosed(closedTabs, null)}
+  />
+</BottomNotices>
 
 <ConfirmCloseJumps ondone={() => requestKeys()} />
 

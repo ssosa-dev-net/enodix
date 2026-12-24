@@ -40,10 +40,16 @@ const click = (selector: string) =>
 describe("the offer", () => {
   test("says what was open, and asks before restoring", () => {
     const handlers = bar({
-      offer: { tabs: 6, panes: 2, names: ["r1", "r2", "r3", "r4", "r5", "r6"] },
+      offer: {
+        tabs: 6,
+        panes: 2,
+        windows: 0,
+        names: ["r1", "r2", "r3", "r4", "r5", "r6"],
+      },
     });
     expect(text()).toContain("6 tabs in 2 panes");
     expect(text()).toContain("r1, r2, r3, r4 and 2 more");
+    expect(text()).not.toContain("session window");
     expect(text()).toContain("Nothing connects");
     expect(handlers.onrestore).not.toHaveBeenCalled();
 
@@ -52,6 +58,16 @@ describe("the offer", () => {
     click("[data-layout-dismiss]");
     expect(handlers.ondismiss).toHaveBeenCalledTimes(1);
   });
+});
+
+test("the offer says how many session windows come with it", () => {
+  bar({ offer: { tabs: 3, panes: 3, windows: 1, names: ["r1", "r2"] } });
+  expect(text()).toContain(
+    "3 tabs in 3 panes (r1, r2), with 1 session window.",
+  );
+  unmount(component!);
+  bar({ offer: { tabs: 1, panes: 1, windows: 2, names: [] } });
+  expect(text()).toContain("1 tab in 1 pane, with 2 session windows.");
 });
 
 describe("closed tabs", () => {

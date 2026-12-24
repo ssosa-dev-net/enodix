@@ -137,7 +137,8 @@ it, and the terminals in tabs and split panes.
   drags, moves with the arrow keys, and a double click evens the two. A
   restored layout (see Sessions) shows each tab closed, with one button to
   connect it, and a card with **Connect all** that leaves production hosts to
-  their own tabs.
+  their own tabs. Its session windows open again too, where they were, each
+  with its own closed tabs and card.
 - **View tabs**: job (pre-flight, running, result), past run, config
   history (one per host), Preferences, CSV import, Nornir import, SSH config import, SecureCRT import, MobaXterm import, PuTTY import, platform
   definitions, highlight rules, fill-in review, Python setup, Files
@@ -297,7 +298,7 @@ it, and the terminals in tabs and split panes.
   Closing the window while its Files tabs have transfers running or text
   edited and not saved asks too (with only those to ask about, "Close this
   window?" with Cancel and Close). Switching workspace closes the Files tabs
-  of session windows, and "Files" on a session kept from another workspace
+  and the closed tabs of session windows, and "Files" on a session kept from another workspace
   opens nothing: it says which workspace to open in the main window first.
   Its
   title names the session of its active tab. Duplicate there opens the
@@ -312,7 +313,9 @@ it, and the terminals in tabs and split panes.
   login, host-key or paste question open on it) stays, and the window
   says why. With no live session, closing it closes it and its closed
   sessions at once. A window whose last tab moves out, docks back or
-  closes closes itself. Its palette (Ctrl+K) connects a host into that
+  closes closes itself. A session window of a restored layout (see Sessions)
+  shows its tabs closed, each with one button to connect it there; closing
+  such a tab, or a window of nothing else, asks nothing. Its palette (Ctrl+K) connects a host into that
   window (Shift+Enter connects too: there is no tree to show it in); a
   host whose credentials must be typed is connected by the main window,
   which comes forward to ask. A snippet found there with `>` goes to that

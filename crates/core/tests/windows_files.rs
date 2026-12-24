@@ -387,7 +387,7 @@ fn switching_workspace_closes_the_files_tabs_of_the_session_windows() {
     open_files(&mut windows, mixed, "core/r1");
     let main = open_files(&mut windows, MAIN, "core/r1");
 
-    let (closed, changed) = windows.close_session_window_files();
+    let (closed, changed) = windows.session_windows_leave_workspace();
 
     assert_eq!(closed, vec![only_files], "nothing else was in it");
     assert_eq!(changed, vec![mixed]);
