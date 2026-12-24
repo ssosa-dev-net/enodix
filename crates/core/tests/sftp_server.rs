@@ -987,7 +987,8 @@ async fn a_device_that_takes_no_answers_loses_its_place() {
     }
 }
 
-/// A device that reads its answers late, but in time, keeps its place.
+/// Only answers that wait count: a device with none to take keeps its
+/// place.
 #[tokio::test]
 async fn a_device_idle_between_two_files_is_not_closed_for_it() {
     let folder = folder();
@@ -1034,6 +1035,95 @@ async fn a_device_that_asked_ahead_and_went_leaves_its_place() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// A session closed before all its answers were taken (Paramiko's
+/// `prefetch`, given up) is no reason to close the connection.
+#[tokio::test]
+async fn a_session_closed_with_answers_left_does_not_end_the_connection() {
+    let folder = folder();
+    fs::write(folder.served.join("r1.cfg"), vec![b'!'; 100_000]).unwrap();
+    let mut options = options(&folder, Peers::Any);
+    options.answer_wait = Duration::from_secs(1);
+    let server = start(options).await;
+    let device = device_taking(&server, Takes::OneByte).await;
+    let mut sftp = device.raw_sftp().await;
+    sftp.send(vec![open("/r1.cfg", OpenFlags::READ)]).await;
+    sftp.send(reads(FIRST_HANDLE, 10, 10_000)).await;
+    sftp.finish().await;
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let status = server.status();
+    assert_eq!(status.connections, 1, "{:?}", status.log);
+    assert!(!device.closed_within(Duration::ZERO).await);
+}
+
+/// What was read for a device and never went to it was not sent.
+#[tokio::test]
+async fn a_file_whose_answers_did_not_go_is_not_logged_as_sent() {
+    let folder = folder();
+    fs::write(folder.served.join("r1.cfg"), vec![b'!'; 100_000]).unwrap();
+    let server = start(options(&folder, Peers::Any)).await;
+    let device = device_taking(&server, Takes::OneByte).await;
+    let mut sftp = device.raw_sftp().await;
+    sftp.send(vec![open("/r1.cfg", OpenFlags::READ)]).await;
+    sftp.send(reads(FIRST_HANDLE, 10, 10_000)).await;
+    let until = Instant::now() + Duration::from_secs(20);
+    while !server
+        .status()
+        .log
+        .iter()
+        .any(|entry| matches!(entry.outcome, SftpOutcome::InProgress { bytes } if bytes == 100_000))
+    {
+        assert!(Instant::now() < until, "{:?}", server.status().log);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(sftp);
+    drop(device);
+
+    match settled(&server, SftpOperation::Fetch, "/r1.cfg").await {
+        SftpOutcome::Failed { bytes, .. } => assert_eq!(bytes, 0),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A stop does not wait for the requests a device has waiting, and nothing
+/// of them is done after it.
+#[tokio::test]
+async fn a_stop_drops_the_requests_that_wait() {
+    let folder = folder();
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    let server = start(options).await;
+    let device = device_taking(&server, Takes::OneByte).await;
+    let mut sftp = device.raw_sftp().await;
+    let flags = OpenFlags::WRITE | OpenFlags::CREATE;
+    sftp.send(vec![open("/slow.bin", flags)]).await;
+    for first in (0..150_000).step_by(1000) {
+        let writes = (first..first + 1000)
+            .map(|at| {
+                Packet::Write(Write {
+                    id: at,
+                    handle: FIRST_HANDLE.into(),
+                    offset: u64::from(at),
+                    data: vec![1],
+                })
+            })
+            .collect();
+        // Past what the server holds, they wait at the device.
+        let sent = tokio::time::timeout(Duration::from_secs(1), sftp.send(writes));
+        if sent.await.is_err() {
+            break;
+        }
+    }
+
+    server.stop().await;
+    let stopped = last_for(&server.status(), SftpOperation::Upload, "/slow.bin");
+    match stopped {
+        SftpOutcome::Failed { bytes, .. } => assert!(bytes < 150_000, "all of it was done"),
+        other => panic!("still going on after the stop: {other:?}"),
+    }
+    assert!(names_in(&folder.served).is_empty());
 }
 
 #[tokio::test]
@@ -1119,7 +1209,7 @@ async fn messages_on_a_session_not_started_do_not_hold_up_the_connection() {
     fs::write(folder.served.join("r1.cfg"), b"hostname r1\n").unwrap();
     let server = start(options(&folder, Peers::Any)).await;
     let device = device(&server).await;
-    let _session = device.talk_on_a_session(500).await;
+    let _session = device.talk_on_a_session(2000).await;
     let sftp = device.sftp().await.unwrap();
     assert_eq!(sftp.read("r1.cfg").await.unwrap(), b"hostname r1\n");
 }

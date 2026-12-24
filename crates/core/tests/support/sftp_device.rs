@@ -176,12 +176,15 @@ impl SftpDevice {
         raw
     }
 
-    /// Opens a session and sends `count` messages on it, never asking for
-    /// a subsystem.
+    /// Opens a session and sends `count` messages of 4 KB on it, never
+    /// asking for a subsystem.
     pub async fn talk_on_a_session(&self, count: usize) -> russh::Channel<client::Msg> {
         let channel = self.handle.channel_open_session().await.unwrap();
         for _ in 0..count {
-            channel.data_bytes(&b"hello"[..]).await.unwrap();
+            tokio::time::timeout(WAIT, channel.data_bytes(vec![7u8; 4096]))
+                .await
+                .expect("the messages did not go")
+                .unwrap();
         }
         channel
     }
@@ -292,6 +295,14 @@ impl RawSftp {
             .await
             .map_err(|_| "the requests did not go".to_string())?
             .map_err(|error| error.to_string())
+    }
+
+    /// Ends the session in order: says that no more requests come, and
+    /// then closes it, whether or not every answer was taken.
+    pub async fn finish(self) {
+        self.channel.eof().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        self.channel.close().await.unwrap();
     }
 
     /// The next answer.

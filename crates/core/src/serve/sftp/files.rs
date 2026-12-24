@@ -102,7 +102,7 @@ pub(super) struct Files {
     open: HashMap<String, Open>,
     next: u64,
     refusals_logged: u32,
-    /// Where its requests wait.
+    /// Where its requests and answers wait.
     line: Arc<Line>,
     /// Held while the task russh-sftp runs this session in does: the
     /// server's end waits for it (see `serve`).
@@ -159,19 +159,9 @@ impl Files {
             .add(self.peer, operation, path, SftpOutcome::Refused { reason });
     }
 
-    /// Refuses what could only be answered, once no answer can go: a
-    /// device may have asked for a whole file ahead and gone.
-    fn still_there(&self) -> Result<(), StatusReply> {
-        if self.line.gone() {
-            return Err(StatusCode::ConnectionLost.into());
-        }
-        Ok(())
-    }
-
     /// Refuses what a device asks for once its address is no longer
-    /// answered (or it is gone); what it has open it may finish.
+    /// answered; what it has open it may finish.
     fn still_answered(&mut self, operation: SftpOperation, path: &str) -> Result<(), StatusReply> {
-        self.still_there()?;
         if self.shared.door.answers(self.peer.ip()) {
             return Ok(());
         }
@@ -347,7 +337,9 @@ impl Files {
 impl Drop for Files {
     fn drop(&mut self) {
         // The connection ended: what was open is closed; an upload not
-        // closed is removed (by its drop).
+        // closed is removed (by its drop). What was read of a file and
+        // never went was not sent.
+        let lost = self.line.lost();
         for (_, open) in self.open.drain() {
             Limits::give_back(&self.limits.handles);
             match open {
@@ -355,12 +347,12 @@ impl Drop for Files {
                     size, sent, log, ..
                 } => self.shared.log.update(
                     log,
-                    if sent >= size {
+                    if sent >= size && lost == 0 {
                         SftpOutcome::Sent { bytes: sent }
                     } else {
                         SftpOutcome::Failed {
                             reason: "the connection ended before the file was read whole".into(),
-                            bytes: sent,
+                            bytes: sent.saturating_sub(lost),
                         }
                     },
                 ),
@@ -468,7 +460,6 @@ impl russh_sftp::server::Handler for Files {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        self.still_there()?;
         let Some(Open::Read { file, .. }) = self.open.get(&handle) else {
             return Err(StatusCode::Failure.with_message("not a file open for reading"));
         };

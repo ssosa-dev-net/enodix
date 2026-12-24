@@ -267,12 +267,12 @@ pub(super) struct Shared {
 pub(super) struct Task(#[allow(dead_code)] mpsc::Sender<()>);
 
 /// An open connection: what ends it from outside.
-#[derive(Default)]
 struct Connection {
     handle: Option<russh::server::Handle>,
     /// A second handle of its socket, to close it whatever the session
     /// does.
     socket: Option<std::net::TcpStream>,
+    flow: Arc<line::Flow>,
 }
 
 impl SftpServer {
@@ -454,7 +454,11 @@ impl Shared {
     async fn close(&self, number: u64, reason: &str) {
         let (handle, socket) = {
             match self.connections().get_mut(&number) {
-                Some(connection) => (connection.handle.take(), connection.socket.take()),
+                Some(connection) => {
+                    // First: the session may wait for room in them.
+                    connection.flow.end();
+                    (connection.handle.take(), connection.socket.take())
+                }
                 None => (None, None),
             }
         };
@@ -486,13 +490,15 @@ impl Shared {
 /// `connections` set, but russh runs its session in a task it spawns
 /// (`run_stream`), and russh-sftp each SFTP session in another
 /// (`russh_sftp::server::run`); neither is aborted by aborting ours. What
-/// ends them is the connection's socket: `close` tells the device, then
-/// shuts the socket down through the second handle every connection keeps
-/// (one that cannot get it is never served), so the session reads its
-/// end, and its SFTP sessions their channels' end, and they return. Their
-/// handlers hold a [`Task`] each: the server waits (at most [`STOP_WAIT`]
-/// in all) until none is left before it removes the uploads going on and
-/// says it stopped.
+/// ends them is the connection's socket: `close` tells the device, drops
+/// what its channels hold (`line::Flow::end`: megabytes of requests may
+/// wait, and the session for room among them), then shuts the socket down
+/// through the second handle every connection keeps (one that cannot get
+/// it is never served), so the session reads its end, and its SFTP
+/// sessions their channels' end, and they return. Their handlers hold a
+/// [`Task`] each: the server waits (at most [`STOP_WAIT`] in all) until
+/// none is left before it removes the uploads going on and says it
+/// stopped.
 async fn serve(
     listener: TcpListener,
     shared: Arc<Shared>,
@@ -555,12 +561,18 @@ struct OpenConnection<'a> {
 }
 
 impl<'a> OpenConnection<'a> {
-    fn add(shared: &'a Shared, number: u64, severer: std::net::TcpStream) -> Self {
+    fn add(
+        shared: &'a Shared,
+        number: u64,
+        severer: std::net::TcpStream,
+        flow: Arc<line::Flow>,
+    ) -> Self {
         shared.connections().insert(
             number,
             Connection {
                 socket: Some(severer),
                 handle: None,
+                flow,
             },
         );
         Self { shared, number }
@@ -569,7 +581,9 @@ impl<'a> OpenConnection<'a> {
 
 impl Drop for OpenConnection<'_> {
     fn drop(&mut self) {
-        self.shared.connections().remove(&self.number);
+        if let Some(connection) = self.shared.connections().remove(&self.number) {
+            connection.flow.end();
+        }
     }
 }
 
@@ -610,7 +624,8 @@ async fn connection(
         return;
     };
     let number = place.number;
-    let _open = OpenConnection::add(&shared, number, severer);
+    let flow = line::Flow::new();
+    let _open = OpenConnection::add(&shared, number, severer, flow.clone());
     let task = shared.task();
     let Some(task) = task.filter(|_| !shared.life.ending()) else {
         shared.close(number, "the server was stopped").await;
@@ -618,7 +633,6 @@ async fn connection(
     };
     let logged_in = Arc::new(AtomicBool::new(false));
     let limits = Arc::new(files::Limits::default());
-    let flow = line::Flow::new();
     let socket = line::Socket::new(socket, flow.clone());
     let device = Device {
         shared: shared.clone(),
@@ -1053,7 +1067,7 @@ impl russh::server::Handler for Device {
             self.shared.clone(),
             self.peer,
             self.limits.clone(),
-            opened.line(),
+            opened.start(),
             self.task.clone(),
         );
         russh_sftp::server::run(opened, files).await;

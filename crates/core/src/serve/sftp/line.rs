@@ -26,7 +26,7 @@ use std::time::Duration;
 use russh::server::Msg;
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
 /// The most bytes of requests that wait on one channel. A request to read
@@ -49,6 +49,11 @@ const MAX_WAITING_ANSWERS: usize = 256 * 1024;
 /// The most bytes of answers handed to the connection at once.
 const ANSWERS_AT_ONCE: usize = 32 * 1024;
 
+/// The most bytes handed to the socket at once. Windows may take a write
+/// of megabytes whole, and then nothing until most of it has gone: in
+/// small ones the socket is seen to move.
+const SOCKET_AT_ONCE: usize = 16 * 1024;
+
 /// Why a connection has to end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Overdue {
@@ -70,6 +75,8 @@ pub(super) struct Flow {
     state: Mutex<FlowState>,
     /// Told when too many requests wait.
     over: Notify,
+    /// Whether the connection has ended, or is being ended.
+    ended: watch::Sender<bool>,
     channels: AtomicU64,
 }
 
@@ -93,6 +100,7 @@ impl Flow {
                 too_many: false,
             }),
             over: Notify::new(),
+            ended: watch::channel(false).0,
             channels: AtomicU64::new(0),
         })
     }
@@ -126,6 +134,12 @@ impl Flow {
     fn too_many(&self) {
         self.lock().too_many = true;
         self.over.notify_one();
+    }
+
+    /// The connection ends: what its channels hold is dropped, and their
+    /// sessions end once they are done with the request at hand.
+    pub(super) fn end(&self) {
+        self.ended.send_replace(true);
     }
 
     /// Waits until the connection has to end: its device took no answer
@@ -183,6 +197,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Socket<S> {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let bytes = &bytes[..bytes.len().min(SOCKET_AT_ONCE)];
         let written = Pin::new(&mut self.socket).poll_write(cx, bytes);
         match written {
             Poll::Pending => self.flow.socket_waits(),
@@ -218,8 +233,16 @@ struct LineState {
     ended: bool,
     /// Nothing can be answered any more.
     gone: bool,
+    /// A session answers what comes: before that it is dropped.
+    started: bool,
     /// The session ended.
     left: bool,
+    /// [`send_answers`] closed the channel.
+    closed: bool,
+    /// Bytes of answers that [`send_answers`] holds.
+    in_hand: usize,
+    /// Bytes of answers that could not be sent any more.
+    lost: usize,
     /// The session waits for its answers to go.
     session_waits: bool,
     reader: Option<Waker>,
@@ -245,21 +268,20 @@ impl Line {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether the channel or its connection has ended: what still waits
-    /// can no longer be answered.
-    pub(super) fn gone(&self) -> bool {
-        self.lock().gone
+    /// Bytes of answers that never went, as the channel or its connection
+    /// had ended.
+    pub(super) fn lost(&self) -> u64 {
+        self.lock().lost as u64
     }
 
-    /// Keeps `bytes` for the session; whether there was room for them.
+    /// Keeps `bytes` for the session, if there is one; whether there was
+    /// room for them.
     fn put(&self, bytes: &[u8]) -> bool {
         let mut state = self.lock();
-        if state.ended {
+        if state.ended || state.left || !state.started {
             return true;
         }
         if state.requests.len() + bytes.len() > MAX_WAITING_REQUESTS {
-            // Nothing of a device that floods is worth answering.
-            state.requests = VecDeque::new();
             drop(state);
             self.end(true);
             return false;
@@ -272,14 +294,17 @@ impl Line {
     }
 
     /// The device sends no more; it still takes answers unless `gone`.
+    /// Then nothing that waits is worth doing either: it hears of none.
     fn end(&self, gone: bool) {
         let mut state = self.lock();
         state.ended = true;
         if let Some(reader) = state.reader.take() {
             reader.wake();
         }
-        if gone {
+        if gone && !state.gone {
             state.gone = true;
+            state.requests = VecDeque::new();
+            state.lost = state.answers.len() + state.in_hand;
             state.answers = VecDeque::new();
             state.answers_go();
             self.sender.notify_one();
@@ -287,18 +312,21 @@ impl Line {
     }
 }
 
-/// Takes what comes on a channel into its `line`, until the channel or the
-/// session ends.
+/// Takes what comes on a channel into its `line`, until the channel ends.
+/// It goes on when the session has ended: answers may still wait for room,
+/// and only here is it heard that they no longer have to.
 async fn take_requests(mut channel: ChannelReadHalf, line: Arc<Line>, flow: Arc<Flow>) {
+    let mut ended = flow.ended.subscribe();
     loop {
         let room = {
             let state = line.lock();
-            if state.left {
+            if state.closed {
                 return;
             }
             state.has_room()
         };
         let message = tokio::select! {
+            _ = ended.wait_for(|ended| *ended) => return line.end(true),
             () = line.taker.notified() => continue,
             message = channel.wait(), if room => message,
         };
@@ -327,6 +355,7 @@ async fn send_answers(channel: ChannelWriteHalf<Msg>, line: Arc<Line>, flow: Arc
             let mut state = line.lock();
             let count = state.answers.len().min(ANSWERS_AT_ONCE);
             sending.extend(state.answers.drain(..count));
+            state.in_hand = count;
             if state.session_waits && state.answers.len() < MAX_WAITING_ANSWERS {
                 state.answers_go();
             }
@@ -334,7 +363,7 @@ async fn send_answers(channel: ChannelWriteHalf<Msg>, line: Arc<Line>, flow: Arc
                 break;
             }
         }
-        if line.gone() {
+        if line.lock().gone {
             break;
         }
         if sending.is_empty() {
@@ -346,7 +375,10 @@ async fn send_answers(channel: ChannelWriteHalf<Msg>, line: Arc<Line>, flow: Arc
             sent = socket.write(&sending) => {
                 flow.answer_went(number);
                 match sent {
-                    Ok(count) => drop(sending.drain(..count)),
+                    Ok(count) => {
+                        sending.drain(..count);
+                        line.lock().in_hand = sending.len();
+                    }
                     Err(_) => line.end(true),
                 }
             }
@@ -357,6 +389,8 @@ async fn send_answers(channel: ChannelWriteHalf<Msg>, line: Arc<Line>, flow: Arc
     }
     flow.answer_went(number);
     let _ = channel.close().await;
+    line.lock().closed = true;
+    line.taker.notify_one();
 }
 
 /// A channel as the session that serves files reads and writes it.
@@ -379,7 +413,10 @@ impl Requests {
         Self { line }
     }
 
-    pub(super) fn line(&self) -> Arc<Line> {
+    /// Keeps what comes from now on, for the session that is about to
+    /// answer it.
+    pub(super) fn start(&self) -> Arc<Line> {
+        self.line.lock().started = true;
         self.line.clone()
     }
 }
@@ -429,8 +466,9 @@ impl AsyncWrite for Requests {
     ) -> Poll<io::Result<usize>> {
         let mut state = self.line.lock();
         if state.gone {
-            // Dropped, and no error: what the device sent before it went
-            // (the end of an upload) is still done.
+            // No error, which the session would only log: it ends as it
+            // reads on.
+            state.lost += bytes.len();
             return Poll::Ready(Ok(bytes.len()));
         }
         if state.answers.len() >= MAX_WAITING_ANSWERS {
