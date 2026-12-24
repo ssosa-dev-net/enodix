@@ -210,7 +210,7 @@ async fn lab_enrichment() {
         return;
     };
     let findings = match lab::enrichment::check(&lab).await {
-        Err(reason) => vec![Finding::not_made(reason)],
+        Err(outcome) => vec![Finding::whole(outcome)],
         Ok(checked) => {
             for note in &checked.notes {
                 eprintln!("[lab] enrichment: {note}");
@@ -232,7 +232,7 @@ async fn lab_tunnel_ports() {
         return;
     };
     let findings = match lab::tunnel_ports::check(&lab).await {
-        Err(reason) => vec![Finding::not_made(reason)],
+        Err(outcome) => vec![Finding::whole(outcome)],
         Ok(reported) => {
             for r in &reported {
                 eprintln!(
@@ -267,10 +267,11 @@ async fn lab_legacy_ssh() {
 /// Checks every legacy node of the lab, printing each result.
 async fn check_legacy_nodes(run: &LabRun) -> Vec<Finding> {
     if run.lab.legacy.is_empty() {
-        return vec![Finding::not_made(
+        return vec![Finding::whole(Outcome::NotApplicable(
             "the lab file lists no `legacy_nodes` \
-             (lab/lab.example.yaml, docs/dev/containerlab.md)",
-        )];
+             (lab/lab.example.yaml, docs/dev/containerlab.md)"
+                .into(),
+        ))];
     }
     let mut findings = Vec::new();
     for node in &run.lab.legacy {
@@ -307,10 +308,11 @@ async fn lab_login_questions() {
 /// Checks every login node of the lab, printing each result.
 async fn check_login_nodes(run: &LabRun) -> Vec<Finding> {
     if run.lab.logins.is_empty() {
-        return vec![Finding::not_made(
+        return vec![Finding::whole(Outcome::NotApplicable(
             "the lab file lists no `login_nodes` \
-             (lab/lab.example.yaml, docs/dev/containerlab.md)",
-        )];
+             (lab/lab.example.yaml, docs/dev/containerlab.md)"
+                .into(),
+        ))];
     }
     let mut findings = Vec::new();
     for node in &run.lab.logins {
@@ -360,6 +362,15 @@ fn a_lab_file_named_in_the_environment_must_exist() {
 /// with the lab file `lab` and a record: whether it passed, what it printed,
 /// and the record's lines.
 async fn run_lab_test(name: &'static str, lab: String) -> (bool, String, Vec<serde_json::Value>) {
+    run_lab_test_with(name, lab, None).await
+}
+
+/// The same with `python` as the lab's Python.
+async fn run_lab_test_with(
+    name: &'static str,
+    lab: String,
+    python: Option<&Path>,
+) -> (bool, String, Vec<serde_json::Value>) {
     let temp = tempfile::TempDir::new().unwrap();
     let file = temp.path().join("lab.yaml");
     std::fs::write(&file, lab).unwrap();
@@ -368,7 +379,13 @@ async fn run_lab_test(name: &'static str, lab: String) -> (bool, String, Vec<ser
     command
         .args([name, "--exact", "--ignored", "--nocapture"])
         .env(lab::CONFIG_ENV, &file)
-        .env(record::RECORD_ENV, &written);
+        .env(record::RECORD_ENV, &written)
+        // Any file will do: the script checks only ask that there is one.
+        .env("ENODIX_CLI", std::env::current_exe().unwrap())
+        .env_remove(lab::scripts::PYTHON_ENV);
+    if let Some(python) = python {
+        command.env(lab::scripts::PYTHON_ENV, python);
+    }
     let output = tokio::task::spawn_blocking(move || command.output())
         .await
         .unwrap()
@@ -490,6 +507,29 @@ async fn a_lab_file_without_nodes_fails_their_checks() {
         let left_out = one_device(ssh.port()) + &format!("left_out:\n  {check}: no nodes\n");
         let (passed, printed, _) = run_lab_test(test, left_out).await;
         assert!(passed, "{printed}");
+    }
+}
+
+/// A script check that broke off has failed, and what was said on the way is
+/// not in the record: only a check never made is "not checked".
+#[tokio::test]
+async fn a_script_check_that_breaks_off_is_a_failure_and_quotes_nothing() {
+    let ssh = TestSshServer::start().await;
+    let lab =
+        || one_device(ssh.port()).replace("platform: other", "platform: ceos\n    definition: eos");
+    // A program that is no Python: it cannot run the script.
+    let not_python = std::env::current_exe().unwrap();
+    for (test, python, result) in [
+        ("lab_tunnel_ports", Some(not_python.as_path()), "failed"),
+        ("lab_enrichment", Some(not_python.as_path()), "failed"),
+        ("lab_tunnel_ports", None, "not checked"),
+        ("lab_enrichment", None, "not checked"),
+    ] {
+        let (passed, printed, lines) = run_lab_test_with(test, lab(), python).await;
+        assert!(!passed, "{printed}");
+        let finding = &lines[1]["findings"][0];
+        assert_eq!(finding["result"], result, "{test}: {printed}");
+        assert_eq!(finding["why"].is_null(), python.is_some(), "{finding}");
     }
 }
 

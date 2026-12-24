@@ -71,9 +71,10 @@ impl Checked {
     }
 }
 
-/// Runs the check. `Err`: not checked, and why.
-pub async fn check(lab: &Lab) -> Result<Checked, String> {
-    let python = scripts::python("NAPALM")?;
+/// Runs the check. `Err`: it was not made (no Python, no device for it), or it
+/// broke off, which is a failure.
+pub async fn check(lab: &Lab) -> Result<Checked, Outcome> {
+    let python = scripts::python("NAPALM").map_err(Outcome::NotApplicable)?;
     let cli = scripts::cli()?;
     let probe = TempDir::new().map_err(|e| e.to_string())?;
     let built_in = Workspace::open(probe.path()).map_err(|e| e.to_string())?;
@@ -103,7 +104,9 @@ pub async fn check(lab: &Lab) -> Result<Checked, String> {
         }
     }
     if supported.is_empty() {
-        return Err("no device of the lab has a platform NAPALM has a driver for".into());
+        return Err(Outcome::NotApplicable(
+            "no device of the lab has a platform NAPALM has a driver for".into(),
+        ));
     }
     for (device, driver) in &supported {
         checked
@@ -154,7 +157,7 @@ pub async fn check(lab: &Lab) -> Result<Checked, String> {
         let event = tokio::time::timeout(Duration::from_secs(300), running.next())
             .await
             .map_err(|_| "the script did not end within 5 minutes".to_string())?
-            .ok_or("the job ended without a report")?;
+            .ok_or_else(|| "the job ended without a report".to_string())?;
         if let JobEvent::Finished(report) = event {
             break report;
         }
@@ -163,7 +166,10 @@ pub async fn check(lab: &Lab) -> Result<Checked, String> {
     for line in result.output.lines() {
         checked.notes.push(format!("script: {line}"));
     }
-    let facts = result.facts.clone().ok_or("the job kept no facts")?;
+    let facts = result
+        .facts
+        .clone()
+        .ok_or_else(|| "the job kept no facts".to_string())?;
     for host in &facts.hosts {
         match (&host.facts, &host.error) {
             (Some(facts), _) => {
@@ -200,7 +206,9 @@ pub async fn check(lab: &Lab) -> Result<Checked, String> {
     checked.filled = applied.filled.len();
     for (device, _) in &supported {
         let id = HostId::new(format!("{}.yaml", device.name));
-        let host = workspace.host(&id).ok_or("a lab host is gone")?;
+        let host = workspace
+            .host(&id)
+            .ok_or_else(|| "a lab host is gone".to_string())?;
         let line = format!(
             "{}: vendor {:?}, model {:?}, serial number {:?}, os_version {:?}",
             device.name,

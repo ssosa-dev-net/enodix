@@ -8,7 +8,8 @@
 //! The result file goes on a release's public ticket, so nothing of the lab
 //! that is private goes into the record: no address, no password, and of a
 //! failure only that it failed (its reason can quote a device's output, and
-//! is on the terminal).
+//! is on the terminal), and of a check not made the first line of the reason,
+//! which is a text of the suite's own ([`Outcome::NotApplicable`]).
 //!
 //! The rule of the suite is here too ([`Finding`], [`verdict`]): a check
 //! that ran on no device fails, unless the lab file leaves it out on purpose
@@ -58,12 +59,9 @@ impl Finding {
         }
     }
 
-    /// The check could not be made at all.
-    pub fn not_made(why: impl Into<String>) -> Finding {
-        Finding {
-            on: None,
-            outcome: Outcome::NotApplicable(why.into()),
-        }
+    /// The check as a whole ended so, on no one device.
+    pub fn whole(outcome: Outcome) -> Finding {
+        Finding { on: None, outcome }
     }
 }
 

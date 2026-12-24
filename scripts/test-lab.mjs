@@ -14,6 +14,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -211,8 +212,10 @@ function main(names) {
   }
 }
 
+// The real path: import.meta.url has links resolved, and a clone reached
+// through one must not end here having checked nothing.
 if (
   process.argv[1] &&
-  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
 )
   process.exit(main(process.argv.slice(2)));

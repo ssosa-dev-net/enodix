@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { passed, readRecord, report } from "./test-lab.mjs";
 
 const CHECKS = ["host keys", "telnet", "tunnel ports"];
@@ -101,4 +106,19 @@ test("a run of some checks can pass, but says it is no evidence", () => {
     report(recordOf(...GOOD), { ...RUN, changed: true }),
     /changes that are not in this commit/,
   );
+});
+
+test("started through a link it still runs, and fails without a lab", (t) => {
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  if (existsSync(join(root, "lab", "lab.yaml"))) return t.skip("a lab is here");
+  const temp = mkdtempSync(join(tmpdir(), "lab-link-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  // A junction needs no rights of its own on Windows.
+  symlinkSync(root, join(temp, "link"), "junction");
+  const env = { ...process.env };
+  delete env.ENODIX_LAB_CONFIG;
+  const script = join(temp, "link", "scripts", "test-lab.mjs");
+  const done = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
+  assert.equal(done.status, 1);
+  assert.match(done.stderr, /no lab configured/);
 });

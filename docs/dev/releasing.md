@@ -396,18 +396,22 @@ one. Nothing is tagged until all of this holds:
    "Each release" go there too.
 2. **A lab run on that commit**, when what it checks has changed since the
    last one: sessions and logins, jobs, config backups, file transfers, the
-   platform definitions, tunnels, or the SSH library. This lists such changes
-   (`<last>` is the commit in the newest result file):
+   platform definitions, the workspace, tunnels, or the SSH library. This
+   lists such changes, in a bash shell (Git Bash on Windows). `<last>` is the
+   commit of the newest result file of a whole run that passed, without
+   changes in the tree; without such a file a run is needed:
 
    ```sh
-   git diff --stat <last> HEAD -- Cargo.toml python/enodix \
+   git diff --stat <last> HEAD -- Cargo.toml Cargo.lock python/enodix \
+     crates/core/Cargo.toml crates/cli/src/tunnel.rs \
      crates/core/src/{session,job,files,credentials,configs,tunnel,steps} \
      crates/core/src/{job,files,credentials,configs,tunnel,steps}.rs \
+     crates/core/src/{workspace,workspace.rs} \
      crates/core/src/{known_hosts,known_hosts.rs,logging,logging.rs} \
      crates/core/src/{platform,past_prompt,enrich,keys}.rs
    ```
 
-   (The new version number in `Cargo.toml` does not count.) If anything else
+   (The new version number in `Cargo.toml` and `Cargo.lock` does not count.) If anything else
    is listed, run `npm run test:lab` on the commit to be tagged and attach its
    [result file](containerlab.md#the-result-file) to the ticket, or each file
    if the lab was checked in several runs. A failed check stops the tag.

@@ -1388,6 +1388,8 @@ fn note_suffix(note: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Passed(String),
+    /// Not made, and why. The first line goes into the result file, which is
+    /// public: a fixed text, with what a device or a program said below it.
     NotApplicable(String),
     Failed(String),
 }
@@ -1398,6 +1400,13 @@ impl From<Result<String, String>> for Outcome {
             Ok(note) => Outcome::Passed(note),
             Err(why) => Outcome::Failed(why),
         }
+    }
+}
+
+/// A check that stopped at an error has failed.
+impl From<String> for Outcome {
+    fn from(why: String) -> Self {
+        Outcome::Failed(why)
     }
 }
 
