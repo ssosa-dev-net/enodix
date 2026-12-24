@@ -889,7 +889,7 @@ fn retention_note(
     }
     if let (Some(days), None) = (asked.keep_days, allowed.keep_days) {
         notes.push(format!(
-            "The workspace asks to keep versions only {}: not approved on this computer, so none was deleted by age (approve it in the host's settings).",
+            "The workspace asks to keep versions only {} after a newer one replaces them: not approved on this computer, so none was deleted by age (approve it in the host's settings).",
             plural(days, "day", "days")
         ));
     }
