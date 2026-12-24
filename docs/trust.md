@@ -786,6 +786,12 @@ The app, not the script, decides what the agent gives out:
 - A job's process that asks without its token (a script can drop the
   variable) gets the same as with it, never more: the app recognises the
   job's processes by the job object or process group, not by the token.
+- On Linux and macOS a script runs for a moment before the app knows its
+  processes. Any program that asks in that moment waits until the app knows
+  them, for at most 5 seconds, unless it belongs to a job that was running
+  already. If they are still not known then, the request is refused, even
+  with an earlier yes of yours, and you are not asked about it. On Windows
+  the app knows a script's processes before they run.
 - A program that asks without a token from outside every job, such as
   `enodix-cli` or a Nornir script you run from a terminal, gets nothing
   until you say yes. The app asks first, in a card at the top right of
