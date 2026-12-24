@@ -663,6 +663,9 @@ offer it (port 992 unless the host sets one). How the device is checked:
 - TLS 1.2 or 1.3 only, through rustls with the same `ring` provider as the
   update check. A device that offers only TLS 1.1 or older is refused, with
   that reason. There is no setting to allow older versions.
+- A certificate with an RSA key under 2048 bits is refused before you are
+  asked anything, also one you trusted before: its signatures cannot be
+  checked.
 - The device's certificate must lead to a certificate authority this
   computer trusts (the system's store: the Windows certificate store, or on
   Linux the system's CA bundle) and be for the host's address as written in
