@@ -1969,7 +1969,7 @@ The device's certificate is checked before anything is sent:
 
 - It must be signed by a certificate authority this computer trusts and be
   for the host's address as the workspace writes it (a name, or an IP
-  address the certificate lists). Only TLS 1.2 and 1.3 are used.
+  address the certificate lists).
 - **TLS CA file** (`tls_ca_file`) names a PEM file of your own certificate
   authorities, for console servers whose certificates a private authority
   signs: only those authorities are trusted for the host then. A relative
@@ -1993,6 +1993,44 @@ The device's certificate is checked before anything is sent:
 - Anything else wrong with a certificate an authority signed (another name,
   expired) refuses the connection with the reason. There is no switch to
   ignore certificate errors. See [Trust](../trust.md#telnet-over-tls).
+
+Old console servers may not get that far. The app refuses these, says so,
+and has no setting to allow them:
+
+- A certificate with an RSA key under 2048 bits. It is refused without a
+  question, also when you trusted it before.
+- A certificate that is not X.509 version 3, as very old tools made them.
+- A device with only TLS 1.1 or older, or with TLS 1.2 and only RSA key
+  exchange (`AES128-SHA` and the like): TLS 1.2 needs ECDHE.
+
+Give the device a new certificate, or update it. If it has an SSH port, use
+that instead.
+
+If you can do neither, a [proxy command](#proxy-commands) can speak TLS in
+the app's place, with OpenSSL on this computer. Turn **Telnet over TLS** off
+for the host, set its **Port** to the device's TLS port, and set **Proxy
+command** to:
+
+    openssl s_client -quiet -verify_quiet -connect %h:%p
+
+Write `[%h]:%p` for an IPv6 address.
+
+**This does not check the certificate**: anyone on the path to the device
+could stand in for it and read the password you type. To accept only the
+device's own self-signed certificate:
+
+1. Save the certificate to a PEM file and compare its fingerprint with the
+   device's.
+2. Put `-verify 1 -verify_return_error -CAfile` and the file's full path
+   before `-connect`.
+
+This check also refuses a certificate that has expired. If the certificate
+has an RSA key under 2048 bits, or the device stops at TLS 1.0 or 1.1, also
+add `-cipher DEFAULT@SECLEVEL=0`, which lets weak encryption through.
+
+The header says **Unencrypted**, as the app cannot see the TLS. This was
+tried with OpenSSL 3.0 on Linux, against OpenSSL's own test server and not a
+real console server.
 
 ## Old equipment
 
