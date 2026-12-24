@@ -24466,6 +24466,36 @@ async function editInventory({
   );
   step("a folder description was written to its settings file");
 
+  // A git pull changes it while another is typed (#596): the details show
+  // both, and write nothing until told which to keep.
+  const bothDescriptions = ".side [data-changed-on-disk]";
+  for (const [typed, pulled, keep] of [
+    ["Core routers", "Pulled routers", "mine"],
+    ["Other routers", "Edge routers", "theirs"],
+  ]) {
+    const kept = keep === "mine" ? typed : pulled;
+    await evaluate(`(() => {
+      const box = document.querySelector(".side [name=folder-description]");
+      box.value = ${json(typed)};
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    writeFileSync(file("Edge/_folder.yaml"), `description: ${pulled}\n`);
+    await until("both descriptions shown", async () =>
+      ((await text(bothDescriptions)) ?? "").includes(pulled),
+    );
+    await clickOn(`${bothDescriptions} [data-changed-keep=${keep}]`);
+    await until(
+      `the description after "${keep}"`,
+      async () =>
+        !(await exists(bothDescriptions)) &&
+        contents("Edge/_folder.yaml") === `description: ${kept}\n` &&
+        (await evaluate(
+          `document.querySelector(".side [name=folder-description]").value`,
+        )) === kept,
+    );
+  }
+  step("a folder description changed on disk while typed was a choice");
+
   // A setting on a folder is written to its settings file.
   await changeFolderField("[name=setting-environment]", "lab");
   await until(
