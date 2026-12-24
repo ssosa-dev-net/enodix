@@ -400,7 +400,10 @@ impl From<&Status> for TransferState {
                     }),
                     _ => None,
                 },
-                left_out: matches!(error, TransferError::TargetChanged { .. }),
+                left_out: matches!(
+                    error,
+                    TransferError::TargetChanged { .. } | TransferError::UploadUnproven { .. }
+                ),
             },
             Status::Finished(Outcome::Cancelled { partial }) => Self::Cancelled {
                 partial: partial.to_string(),
@@ -1563,7 +1566,10 @@ impl FileBrowsers {
         let path = join_path(folder, name);
         match kind {
             EntryKind::Folder => browser.sftp.delete_folder(&path).await?,
-            _ => browser.sftp.delete_file(&path).await?,
+            _ => {
+                let (_, link) = self.link(id)?;
+                delete_file(&link, &browser.sftp, &path).await?;
+            }
         }
         Ok(listing(&browser.sftp, folder).await?)
     }
@@ -1580,6 +1586,24 @@ impl FileBrowsers {
         browser.sftp.make_folder(&join_path(folder, name)).await?;
         Ok(listing(&browser.sftp, folder).await?)
     }
+}
+
+/// Deletes the file or link at `path` on the device, and the note that the
+/// file's upload failed its check (#522). A note is of the file a link leads
+/// to, which stays when the link goes, and so does its note.
+async fn delete_file(link: &Link, sftp: &Sftp, path: &str) -> Result<(), FileError> {
+    // Read first: a device may not say the path of a file that is gone.
+    let mut note = link.upload_note(path).await.ok().flatten();
+    if note.is_some()
+        && !matches!(sftp.lstat(path).await, Ok(entry) if entry.kind == EntryKind::File)
+    {
+        note = None;
+    }
+    sftp.delete_file(path).await?;
+    if let Some(note) = note {
+        link.forget_upload(&note.path).await;
+    }
+    Ok(())
 }
 
 /// Takes the browser `id` off `slots`, to close it. The login kept to
@@ -1855,6 +1879,10 @@ impl Connect for Asking {
 
     fn no_sftp(&self) -> Option<super::NoSftp> {
         Some(self.scp.no_sftp())
+    }
+
+    fn device(&self) -> Option<super::Device> {
+        Some(self.scp.device())
     }
 }
 

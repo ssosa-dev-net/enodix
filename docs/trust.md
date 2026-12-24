@@ -617,6 +617,7 @@ readable by anyone who can read your files:
 | Trusted host keys                         | `<data folder>\known_hosts`                           | No (public keys)                        |
 | The lock that saves of trusted keys take  | `<data folder>\known_hosts.lock`                      | No (it holds nothing)                   |
 | Trusted TLS certificates (telnet over TLS) | `<data folder>\known_certificates` and its `.lock`   | No (fingerprints)                       |
+| Uploads that failed their checksum, or are being checked, under their own name on a device | `<data folder>\failed_uploads` and its `.lock` | No (addresses, paths, sizes and times) |
 | A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder (on Linux in `$XDG_RUNTIME_DIR`, else `$XDG_CACHE_HOME`, else `~/.cache`), removed when the tab's session ends (one a crash left is removed by the next tab after ten minutes) | No (public keys)          |
 | Where each host's login last went, what each host was when first seen, approved folders, the secrets marked as proxy logins, when each credential profile was last changed | `<data folder>\login-places.json` | No (addresses, folders, secret and profile names) |
 | In which way each device last accepted a stored password (the password method, keyboard-interactive or a console's login) | `<data folder>\login-methods.json` | No (addresses, ports, usernames; never the password) |

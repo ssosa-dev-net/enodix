@@ -5,9 +5,12 @@
 //!
 //! Per host: wait for room, connect (an untrusted host key or a login
 //! question fails the host with the reason, as every job), reach its files,
-//! then, without overwrite, look whether the file is there: the same size
-//! is [`HostState::AlreadyThere`], another size fails, and a device that
-//! cannot tell (SCP) fails asking for overwrite. Then the file is sent,
+//! then, without overwrite, look whether the file is there: another size
+//! fails, and a device that cannot tell (SCP) fails asking for overwrite. One
+//! of the same size is [`HostState::AlreadyThere`] once the platform's
+//! checksum command says it is the file (#522): another checksum fails, and
+//! where it cannot be checked the output says that it was not, unless its
+//! last upload failed its check, which fails the host too. Then the file is sent,
 //! its progress reported as [`JobEvent::Progress`]. Every host gets the
 //! file pre-flight read (#137): its hashes are read once at the start, a
 //! host whose file changed (size or modification time) since pre-flight is
@@ -29,8 +32,9 @@ use super::{
 };
 use crate::approvals::Approvals;
 use crate::files::{
-    hash_file, Done, FileConnection, Files, Hashes, Link, Outcome, Partial, Presence, Status,
-    Transfer, TransferId, TransferWatch, Transfers, Verification,
+    check, hash_file, Done, FileConnection, Files, Hashes, Link, Outcome, Partial, Presence,
+    Status, Transfer, TransferError, TransferId, TransferWatch, Transfers, UploadCheck,
+    Verification,
 };
 use crate::known_hosts::KnownHosts;
 use crate::session::{JobJumps, JumpUse};
@@ -426,7 +430,7 @@ impl Sender {
         }
         self.state(HostState::Connecting);
         let ready = tokio::select! {
-            ready = self.connect(&host, &logins) => ready,
+            ready = self.connect(&host, &logins, cancel.clone()) => ready,
             () = cancelled(&mut cancel) => Err(HostState::Cancelled),
         };
         let (state, bytes) = match ready {
@@ -452,6 +456,7 @@ impl Sender {
         &mut self,
         host: &PlannedHost,
         logins: &JobLogins,
+        cancel: watch::Receiver<bool>,
     ) -> Result<Ready, HostState> {
         let remote = remote(host);
         let (ready, said) =
@@ -469,10 +474,7 @@ impl Sender {
         let ended = match ready.link.presence(remote).await {
             Ok(Presence::Absent) => None,
             Ok(Presence::Exists { size: Some(found) }) if found == size => {
-                self.line(&format!(
-                    "{remote} is already there with the same size ({size} bytes): nothing sent."
-                ));
-                Some(HostState::AlreadyThere)
+                Some(self.already_there(host, &ready.link, cancel).await)
             }
             Ok(Presence::Exists { size: Some(found) }) => Some(failed(format!(
                 "a file of that name exists with another size ({found} bytes on the device, {size} to send); tick overwrite to replace it"
@@ -491,6 +493,81 @@ impl Sender {
                 close_connection(ready.connection).await;
                 Err(state)
             }
+        }
+    }
+
+    /// What becomes of a host that has a file of that name and size: it
+    /// counts as done unless it is known not to be the file (#522).
+    async fn already_there(
+        &mut self,
+        host: &PlannedHost,
+        link: &Link,
+        cancel: watch::Receiver<bool>,
+    ) -> HostState {
+        let remote = remote(host);
+        let size = self.file.size;
+        let how = self
+            .approvals
+            .gate_check(host.work.upload_check.clone(), host.work.listed.as_ref());
+        let reason = match how {
+            UploadCheck::Off => "checking uploads is off for this host".to_string(),
+            UploadCheck::Unavailable(reason) => reason,
+            UploadCheck::Command(command) => {
+                self.line(&format!(
+                    "{remote} is there with the same size ({size} bytes): checking it on the device."
+                ));
+                let reference = planned_reference(self.reference.clone()).await;
+                let hashes = match reference.as_deref() {
+                    Some(Ok(hashes)) => Some(hashes),
+                    Some(Err(Reference::Changed(how))) => return failed(changed_before(how)),
+                    Some(Err(Reference::Unreadable(_))) | None => None,
+                };
+                match check(link, &command, remote, hashes, cancel).await {
+                    Ok(Verification::Verified { algorithm, hash }) => {
+                        if let Ok(Some(note)) = link.upload_note(remote).await {
+                            link.forget_upload(&note.path).await;
+                        }
+                        self.line(&format!(
+                            "{remote} is already there with the same size ({size} bytes): nothing sent."
+                        ));
+                        self.line(&format!(
+                            "Verified on the device: its {algorithm} checksum {hash} is the file's."
+                        ));
+                        return HostState::AlreadyThere;
+                    }
+                    Ok(Verification::NotVerified { reason }) => reason,
+                    Ok(Verification::Off) => "it was not checked".to_string(),
+                    Err(TransferError::ChecksumDiffers {
+                        algorithm,
+                        sent,
+                        device,
+                    }) => {
+                        return failed(format!(
+                            "a file of that name exists with the same size ({size} bytes) but is not the file to send: its {algorithm} checksum on the device is {device}, the file's is {sent}; tick overwrite to replace it"
+                        ))
+                    }
+                    Err(error) => return failed(error.to_string()),
+                }
+            }
+        };
+        match link.upload_note(remote).await {
+            Ok(None) => {
+                self.line(&format!(
+                    "{remote} is already there: same size ({size} bytes), not verified. Nothing sent."
+                ));
+                self.line(&format!("Not verified on the device: {reason}."));
+                HostState::AlreadyThere
+            }
+            Ok(Some(note)) => failed(format!(
+                "the file is there with the same size ({size} bytes), but its last upload {} and it could not be checked now ({reason}); tick overwrite to send it again",
+                match note.checking {
+                    true => "is still being checked, or was never checked to its end",
+                    false => "failed its checksum",
+                }
+            )),
+            Err(error) => failed(format!(
+                "the file is there with the same size ({size} bytes), but it could not be checked ({reason}), and what became of its last upload is not known: {error}"
+            )),
         }
     }
 

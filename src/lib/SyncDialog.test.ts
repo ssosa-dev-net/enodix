@@ -186,6 +186,13 @@ test("files that replace a newer file have their own count and list", async () =
   );
 });
 
+test("a file sent again after a failed checksum says why (#522)", async () => {
+  await show(plan({ up: [{ path: "a.bin", size: 3, reason: "failedCheck" }] }));
+  expect(
+    target.querySelector('[data-files-sync-item="a.bin"]')?.textContent,
+  ).toContain("its last upload failed its checksum");
+});
+
 test("every item of a list is shown, not the first few", async () => {
   const up = Array.from({ length: 30 }, (_, at) => ({
     path: `f${at}.txt`,
