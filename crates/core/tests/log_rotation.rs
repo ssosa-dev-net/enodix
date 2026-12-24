@@ -980,6 +980,15 @@ async fn a_log_retention_taken_back_deletes_nothing_more_in_an_open_tab() {
     let mut session = open(&server, clock.tell(log)).await;
     output_ending_with(&mut session.events, PROMPT).await;
     session.run("lines 1").await;
+    // The log deletes on a thread of its own: were it still at it, it could
+    // take the file written again below.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while deleted.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the approved retention deleted nothing");
     let kept_approvals = KeptApprovals::new(
         &approvals,
         &AgentApprovals::in_memory(),

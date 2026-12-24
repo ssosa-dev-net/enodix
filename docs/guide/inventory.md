@@ -137,7 +137,7 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | `backup_on_login` | `true` or `false`: save the configuration to the config history when an SSH session connects | `false` |
 | `environment` | `production`, `staging` or `lab` | none |
 | `backup_keep_versions` | How many versions of the configuration the config history keeps, 0 to 100000; 0 keeps all | `0` |
-| `backup_keep_days` | Config history versions saved longer ago than this many days are deleted, 0 to 36500; 0 keeps all (the newest version always stays) | `0` |
+| `backup_keep_days` | Config history versions replaced by a newer one longer ago than this many days are deleted, 0 to 36500; 0 keeps all (the newest version and the one before it never go for their age) | `0` |
 | `paste_line_delay` | Milliseconds to wait between pasted lines, 0 to 10000, for devices that drop fast input | 0 |
 | `paste_wait_prompt` | Seconds a paste waits, at most, for the device's prompt after each line before it stops, 0 to 3600; `paste_line_delay` is the least wait. 0 does not wait for the prompt | 0 |
 | `terminal_type` | The terminal type the session announces to the device: `xterm-256color`, `xterm`, `vt100`, `ansi` or `linux`. It also decides what the function keys, Home, End and the keypad send ([Keys of the terminal type](sessions.md#keys-of-the-terminal-type)) | `xterm-256color` |
