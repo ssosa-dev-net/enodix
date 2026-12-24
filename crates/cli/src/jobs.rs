@@ -301,6 +301,9 @@ struct PlanShown {
     /// `JobPlan::review_digest`: give it to `--expect-digest`.
     #[serde(rename = "digest")]
     digest: String,
+    /// How many hosts run at once (#504): part of the digest.
+    #[serde(rename = "parallel")]
+    parallel: usize,
     /// The hosts that would run, with what each would be sent.
     #[serde(rename = "hosts")]
     hosts: Vec<PlannedShown>,
@@ -588,6 +591,7 @@ fn unattended(
             step: planned.step.clone(),
             target,
             digest,
+            parallel: planned.default_parallel,
             hosts: planned
                 .hosts
                 .iter()
@@ -882,9 +886,10 @@ fn report_plan(plan: PlanShown, what: &str, switches: &Switches) -> Result<(), F
         print(&json)?;
     } else {
         let mut out = format!(
-            "Would run {what} on {} host{} (nothing was connected to):\n",
+            "Would run {what} on {} host{}, {} at a time (nothing was connected to):\n",
             plan.hosts.len(),
-            plural(plan.hosts.len())
+            plural(plan.hosts.len()),
+            plan.parallel
         );
         for host in &plan.hosts {
             out.push_str(&line("would run", &host.name, &host.id, &host.address));

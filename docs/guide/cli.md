@@ -287,14 +287,18 @@ decided up front:
 `--plan` is a dry run: it prints each host that would run with every line
 it would be sent (guarded ones marked), the hosts left out and why, and the
 plan's **digest**, and connects to nothing (it reads the logins, to know who
-can run). The digest names exactly what would be done: the step, the hosts
-with their addresses, and how each is reached and logged in to (SSH,
-telnet or serial; the port; telnet over TLS or in the clear and the
+can run). The digest names exactly what would be done: the step, how many
+hosts run at once (a saved job's `parallel`), the hosts with their
+addresses, and how each is reached and logged in to (SSH, telnet or serial; the port; telnet over TLS or in the clear and the
 certificate authorities it trusts; the serial line's speed, bits, parity
 and flow control; every jump host with its address, port, login name and
 kind of login; the proxy or proxy command; the credential profile and
 login name; legacy algorithms and agent forwarding; the connect,
-keepalive, quiet and longest-command times), and every line. It is the
+keepalive, quiet and longest-command times; the terminal type), what the
+run waits for (the platform's prompt, privilege question, error and pager
+patterns, the pause between a snippet's steps), the platform's own secret
+patterns (for a backup) and guarded commands (for a snippet with steps), and
+every line. It is the
 same from one run to the next until something changes.
 
 ```powershell
@@ -305,9 +309,9 @@ enodix-cli run C:\Work\inventory "Reset BGP" --confirm-guarded --expect-digest 3
 With `--expect-digest <digest>` the run is refused (exit 1, nothing sent,
 both digests printed) when its plan has another digest: a teammate changed
 the snippet or the saved job in the shared workspace, a host was added to
-the folder, a host's platform changed, a host's port, TLS, jump host or
-proxy changed. Look at it again with `--plan` and
-take the new digest if it is what you want. Give `--expect-digest` to every
+the folder, the number of hosts at once changed, a host's platform changed,
+a host's port, TLS, jump host or proxy changed. Look at it again with
+`--plan` and take the new digest if it is what you want. Give `--expect-digest` to every
 scheduled run, so that a change made in the workspace is never sent unseen
 at night; the price is that a host added to a backed-up folder stops the
 backup until you take the new digest.
@@ -315,8 +319,9 @@ backup until you take the new digest.
 A new version can change what the digest covers: then every digest taken
 before no longer matches, and each scheduled run is refused (exit 1, both
 digests printed) until you run `--plan` again and give the scheduler the
-new digest. Version 0.9.0 does so: its digest also covers how
-each host is reached.
+new digest. Version 0.9.0 did so: its digest also covers how
+each host is reached. The version after it does so again, for the number of
+hosts at once, what the run waits for and what a backup masks.
 
 ### What it prints
 

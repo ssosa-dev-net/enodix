@@ -482,12 +482,14 @@ fn guarded_lines_are_sent_only_with_their_switch() {
             "format",
             "hosts",
             "job",
+            "parallel",
             "skipped",
             "step",
             "target",
             "workspace"
         ]
     );
+    assert_eq!(plan["parallel"], 10);
     let host = entry(&plan, "hosts", "Site/r1.yaml");
     assert_eq!(fields(host), ["address", "guarded", "id", "lines", "name"]);
     assert_eq!(host["guarded"][0], "clear ip bgp *");
@@ -500,6 +502,7 @@ fn guarded_lines_are_sent_only_with_their_switch() {
     assert!(setup.runs().is_empty());
     let text = stdout(&setup.run("run", &["Reset", "--plan", "--confirm-guarded"]));
     assert!(text.contains("> clear ip bgp *  (guarded)"), "{text}");
+    assert!(text.contains(", 10 at a time (nothing"), "{text}");
     assert!(
         text.contains(&format!("--expect-digest {digest}")),
         "{text}"

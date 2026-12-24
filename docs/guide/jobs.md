@@ -391,8 +391,8 @@ open the run).
 **New…** asks for a name, what it runs (a saved job, or the config backup),
 on which hosts (the job's own or every host, a folder, or a saved filter)
 and when. **Review the plan** then shows what each run will do, as
-`enodix-cli` will plan it: the hosts that run, the ones left out and why,
-and hosts whose key is not trusted yet (a scheduled run never trusts a
+`enodix-cli` will plan it: the hosts that run and how many at a time, the
+ones left out and why, and hosts whose key is not trusted yet (a scheduled run never trusts a
 key: connect once from a terminal first). Production hosts and the lines
 the command guard asks about are left out unless you tick **Run on
 production hosts too** or **Send the lines the command guard asks about**;
