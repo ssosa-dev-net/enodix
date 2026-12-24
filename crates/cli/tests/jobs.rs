@@ -1255,7 +1255,11 @@ fn a_run_deletes_the_runs_older_than_the_preference_keeps() {
     assert_eq!(runs(), 2);
     assert_eq!(setup.run("backup", &nightly).status.code(), Some(5));
     assert_eq!(runs(), 2, "the old one went, the new one came");
-    assert!(setup.runs().iter().all(|run| run.id != old));
+    // Not by its id: the new run may have been given it.
+    assert!(setup
+        .runs()
+        .iter()
+        .all(|run| !run.started.starts_with("2020")));
 }
 
 /// The arguments the app gives the system's scheduler for a schedule
