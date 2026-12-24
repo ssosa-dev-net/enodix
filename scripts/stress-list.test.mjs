@@ -111,6 +111,6 @@ test("the summary is one row a test, whatever it said", () => {
   assert.equal(text.match(/^\| enodix-core/gm).length, 3);
   assert.match(
     markdown([night("2026-12-24", {})], "linux x64"),
-    /None failed: 5 rounds tonight, 5 in 1 runs\./,
+    /None failed \(rounds in this run: 5, in all 1 kept: 5\)\./,
   );
 });

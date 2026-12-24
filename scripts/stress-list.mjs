@@ -112,8 +112,8 @@ export function markdown(nights, system) {
   const rounds = nights.reduce((sum, night) => sum + night.rounds, 0);
   const list = listOf(nights);
   const title = `### Tests under load (${system})`;
-  const of = `${tonight.rounds} rounds tonight, ${rounds} in ${nights.length} runs`;
-  if (list.length === 0) return `${title}\n\nNone failed: ${of}.\n`;
+  const of = `rounds in this run: ${tonight.rounds}, in all ${nights.length} kept: ${rounds}`;
+  if (list.length === 0) return `${title}\n\nNone failed (${of}).\n`;
   const cell = (text) =>
     text.replaceAll("|", "\\|").replaceAll("<", "&lt;").replaceAll("\n", " ");
   const rows = list.map(
@@ -123,9 +123,9 @@ export function markdown(nights, system) {
   return [
     title,
     "",
-    `${of}. The worst first.`,
+    `The worst first (${of}).`,
     "",
-    "| Test | Tonight | In all | Last | What it said |",
+    "| Test | This run | In all | Last | What it said |",
     "| --- | --- | --- | --- | --- |",
     ...rows,
     "",
