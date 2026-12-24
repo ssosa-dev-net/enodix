@@ -628,6 +628,15 @@ impl LoginPass {
         }
     }
 
+    /// Whether the login that tries the password asks its user something.
+    fn waits_for_a_person(&self) -> bool {
+        let state = locked(&self.run.gate.0.state);
+        let credential = state.credentials.get(&self.key);
+        credential
+            .and_then(|credential| credential.trying.as_ref())
+            .is_some_and(|trying| trying.asking)
+    }
+
     /// The password goes to the server now.
     pub(super) fn sending(&mut self) {
         self.sent = true;
@@ -819,6 +828,8 @@ impl Prompter {
             Look::Wait(_) => {}
         }
         let lock = pass.run.lock.clone();
+        // It ends by itself, unless the login it waits for asks its user.
+        let (asked, asking) = watch::channel(pass.waits_for_a_person());
         let turn = async {
             let mut said = None;
             loop {
@@ -837,10 +848,11 @@ impl Prompter {
                     changed.ok()?;
                 }
                 look = pass.look(take);
+                let person = matches!(look, Look::Wait(_)) && pass.waits_for_a_person();
+                asked.send_if_modified(|asked| std::mem::replace(asked, person) != person);
             }
         };
-        // Nobody is asked here: it ends by itself.
-        let turn = self.user.during_anothers(None, async {
+        let turn = self.user.during_anothers(asking, async {
             match &lock {
                 Some(lock) => lock.until_lock(turn).await,
                 None => turn.await,
@@ -868,6 +880,20 @@ pub(super) fn waits_for(host: Option<&str>) -> String {
         "{} to accept the same password",
         host.unwrap_or("another host")
     )
+}
+
+/// A pass of a run of many hosts, for the tests of what uses one.
+#[cfg(test)]
+pub(super) fn a_pass() -> LoginPass {
+    let gate = LoginGate::new(LoginMethods::in_memory());
+    gate.together(SystemTime::now()).pass(&StoredLogin {
+        console: true,
+        host: "r1",
+        port: 23,
+        username: "admin",
+        password: "secret",
+        jump_host: None,
+    })
 }
 
 #[cfg(test)]

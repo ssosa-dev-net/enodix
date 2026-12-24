@@ -5021,13 +5021,10 @@ impl UserWait {
     /// waited for only while `asking` says so of that one.
     async fn during_anothers<T>(
         &self,
-        asking: Option<watch::Receiver<bool>>,
+        mut asking: watch::Receiver<bool>,
         waiting: impl std::future::Future<Output = Option<T>>,
     ) -> Option<T> {
         let follow = async {
-            let Some(mut asking) = asking else {
-                return std::future::pending::<()>().await;
-            };
             let mut raised = None;
             loop {
                 let asked = *asking.borrow_and_update();

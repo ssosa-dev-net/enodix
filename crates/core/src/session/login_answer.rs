@@ -105,10 +105,22 @@ const TURN_PAUSE: Duration = Duration::from_millis(100);
 const ENDS_A_PROMPT: [char; 3] = ['>', '#', '$'];
 const OTHER_PROMPT_SETTLE: Duration = Duration::from_secs(1);
 
-/// What such a line does not say, in lower case: it may ask for the login
+/// Words such a line does not have, in lower case: it may ask for the login
 /// again (`Enter username>`).
-const NOT_IN_A_PROMPT: [&str; 8] = [
-    "user", "name", "login", "log in", "pass", "fail", "denied", "invalid",
+const NOT_IN_A_PROMPT: [&str; 7] = [
+    "user", "username", "name", "login", "logon", "password", "passcode",
+];
+
+/// What a line between the password and such a prompt does not say, in lower
+/// case: the device refused the login.
+const REFUSALS: [&str; 7] = [
+    "denied",
+    "incorrect",
+    "invalid",
+    "wrong",
+    "login failed",
+    "logon failed",
+    "authentication failed",
 ];
 
 /// How often at least, for what is typed to be hidden ([`settled`]), which
@@ -531,6 +543,8 @@ pub(super) struct LoginWatch {
     held: Option<NotTried>,
     /// The question shown waits for another host's login.
     waits: Option<TurnWait>,
+    /// A line after the password says that it was refused ([`REFUSALS`]).
+    said_no: bool,
 }
 
 /// A login question that waits for another host's login (#488).
@@ -725,6 +739,7 @@ impl LoginWatch {
             pass: None,
             held: None,
             waits: None,
+            said_no: false,
         }
     }
 
@@ -813,6 +828,10 @@ impl LoginWatch {
         // Completed lines are no question: only the last one counts.
         let completed = self.text.push(bytes);
         self.pending = None;
+        if self.pass.is_some() && self.answered.password {
+            let said = completed.to_lowercase();
+            self.said_no |= REFUSALS.iter().any(|refusal| said.contains(refusal));
+        }
         if self.stage == Stage::EnableSent && !self.only_the_command(&completed) {
             // The device said something after the privilege command: what
             // follows is no answer to it.
@@ -850,7 +869,7 @@ impl LoginWatch {
                     self.pending = Some((Question::Username, now + SETTLE));
                 } else if self.pass.is_some()
                     && self.answered.password
-                    && looks_like_a_prompt(&line)
+                    && self.shows_another_prompt(&line)
                 {
                     self.pending = Some((Question::OtherPrompt, now + OTHER_PROMPT_SETTLE));
                 }
@@ -870,7 +889,7 @@ impl LoginWatch {
                     Question::Password
                 } else if self.username.matches(&line) {
                     Question::Username
-                } else if looks_like_a_prompt(&line) {
+                } else if self.shows_another_prompt(&line) {
                     self.pending = Some((Question::OtherPrompt, now + OTHER_PROMPT_SETTLE));
                     return;
                 } else {
@@ -879,6 +898,12 @@ impl LoginWatch {
                 self.pending = Some((question, now + SETTLE));
             }
         }
+    }
+
+    /// Whether the device let the login in, by a `line` after the password
+    /// that is no prompt the platform's pattern knows.
+    fn shows_another_prompt(&self, line: &str) -> bool {
+        !self.said_no && looks_like_a_prompt(line, &self.answers.username)
     }
 
     /// Whether the privilege command is due at the prompt `line`: the host
@@ -1351,10 +1376,14 @@ async fn looked_up(approval: &PlatformApproval) -> std::io::Result<bool> {
 }
 
 /// Whether `line`, not ended yet, looks like a prompt that the platform's
-/// pattern does not know ([`ENDS_A_PROMPT`]).
-fn looks_like_a_prompt(line: &str) -> bool {
+/// pattern does not know ([`ENDS_A_PROMPT`]). It may name the `username`,
+/// whatever that is.
+fn looks_like_a_prompt(line: &str, username: &str) -> bool {
     let line = line.trim_end().to_lowercase();
-    line.ends_with(ENDS_A_PROMPT) && !NOT_IN_A_PROMPT.iter().any(|word| line.contains(word))
+    let own = username.to_lowercase();
+    let mut words = line.split(|c: char| !c.is_alphanumeric());
+    line.ends_with(ENDS_A_PROMPT)
+        && !words.any(|word| word != own && NOT_IN_A_PROMPT.contains(&word))
 }
 
 /// `text` and Enter (a bare CR: telnet sends it as CR LF).
@@ -1391,13 +1420,31 @@ mod tests {
             ("[admin@MikroTik] > ", true),
             ("(Cisco Controller) >", true),
             ("[admin@fw ~]$ ", true),
+            ("[user@R1] > ", true),
+            ("[netuser@R1] > ", true),
+            ("<CORE-PASSAU-1>", true),
             ("Select: ", false),
             ("Press any key to continue", false),
             ("Try again? [y/n]", false),
             ("Enter username> ", false),
             ("Login failed, your name >", false),
         ] {
-            assert_eq!(looks_like_a_prompt(line), prompt, "{line:?}");
+            assert_eq!(looks_like_a_prompt(line, "user"), prompt, "{line:?}");
+        }
+        assert!(!looks_like_a_prompt("Enter user> ", "admin"));
+    }
+
+    #[test]
+    fn a_refusal_before_a_line_like_a_prompt_is_no_acceptance() {
+        for (output, prompt) in [
+            ("\r\nWelcome\r\n<HUAWEI>", true),
+            ("\r\nAccess denied\r\n<HUAWEI>", false),
+        ] {
+            let mut watch = watch();
+            watch.answered.password = true;
+            watch.pass = Some(crate::session::login_gate::a_pass());
+            watch.output(output.as_bytes(), Instant::now());
+            assert_eq!(watch.pending.is_some(), prompt, "{output:?}");
         }
     }
 

@@ -352,6 +352,59 @@ async fn a_shared_jump_host_that_waits_does_not_fail_the_hosts_behind_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_job_waits_for_no_card_of_a_tab_that_a_jump_host_waits_for() {
+    let asking = TestSshServer::start_offering(&[MethodKind::KeyboardInteractive]).await;
+    let bastion = TestSshServer::start_offering(&[MethodKind::KeyboardInteractive]).await;
+    let device = TestSshServer::start_device("r1").await;
+    let jump_host = format!(
+        "address: 127.0.0.1\nport: {}\ncredential_profile: lab\nconnect_timeout: 1\n",
+        bastion.port()
+    );
+    let lab = site(
+        &vec![host(&device, "frr", "jump_host: b.yaml\n"); 3],
+        &[("b.yaml", jump_host)],
+    );
+    lab.put(profile("lab", INTERACTIVE_ONLY_USERNAME));
+    let manager = patient_for(Duration::from_secs(1));
+    let shared = manager.shared_jumps();
+    let profiles = Profiles::new(&lab.store, &lab.workspace).with_shared_jumps(&shared);
+
+    // Two tabs opened together: the first asks its user, and the second
+    // waits for it at the jump host.
+    let asked = SystemTime::now();
+    let (_first, mut tab) = open_tab(&manager, &asking, INTERACTIVE_ONLY_USERNAME, asked);
+    assert_eq!(next_state(&mut tab).await, SessionState::Connecting);
+    next_prompt(&mut tab).await;
+    let session = profiles
+        .host_session(&HostId::new("Site/r1.yaml"), HostWay::Ssh { typed: None })
+        .unwrap();
+    let options = OpenOptions {
+        jumps: JumpUse::default().together(asked),
+        ..OpenOptions::default()
+    };
+    let (_second, mut behind) = manager.open_host(session, SIZE, options);
+    assert!(waits(&mut behind).await);
+    keep_reading(behind);
+
+    let plan = job::plan(
+        &lab.workspace,
+        &profiles,
+        &folder("Site"),
+        &snippet("Check"),
+    )
+    .unwrap();
+    let ran = run(&manager, plan, JobOptions::default(), WITHIN).await;
+    let states = states(&ran);
+    assert!(
+        states
+            .iter()
+            .all(|state| matches!(state, HostState::Failed { reason }
+            if reason.contains("its login is being answered in another tab"))),
+        "{states:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_question_left_open_holds_no_job() {
     let device = TestSshServer::start_offering(&[MethodKind::KeyboardInteractive]).await;
     let plain = TestSshServer::start_device("r1").await;

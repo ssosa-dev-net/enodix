@@ -2053,7 +2053,7 @@ impl<'a> Way<'a> {
             }
         };
         // Ends at a lock too, as any wait of a stored login does.
-        let waited = prompter.user.during_anothers(Some(asked), waiting).await;
+        let waited = prompter.user.during_anothers(asked, waiting).await;
         if !unattended {
             prompter.waits_for(None);
         }
