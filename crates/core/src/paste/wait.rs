@@ -8,6 +8,14 @@
 //! prompt is found as the snippet steps find it: the platform's pattern or
 //! [`crate::steps::DEFAULT_PROMPT`], at the end of the current line, after
 //! output came since the line, quiet for [`crate::steps::PROMPT_SETTLE`].
+//!
+//! When the device wrote past its prompt (a console's log message), the wait
+//! presses Enter, once, to see it again, as the steps do (#597). The window
+//! types the lines, so the wait is stricter than they are: only a prompt that
+//! came after the line's own echo counts. One from before it may be followed
+//! by a device busy with the line, and Enter would answer what it asks next.
+//! Enter goes to this session alone, never through the multi-send group (a
+//! group paste does not wait for prompts).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -18,8 +26,9 @@ use serde::Serialize;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::past_prompt::{PastPrompt, PAST_PROMPT_SETTLE};
 use crate::session::{OutputWatch, SessionError, SessionId, SessionManager};
-use crate::steps::{prompt_end, Screen, PROMPT_SETTLE};
+use crate::steps::{prompt_end, whole_prompt, Screen, PROMPT_SETTLE};
 
 /// How a wait for the prompt after a pasted line ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -42,9 +51,72 @@ pub enum LineWait {
 }
 
 struct Waiter {
+    manager: SessionManager,
+    session: SessionId,
     watch: OutputWatch,
     screen: Screen,
     prompt_end: Regex,
+    /// Whether the device wrote past its prompt since the line went (#597).
+    past: PastPrompt,
+    /// The prompt line (trimmed) the line was typed at, if it was seen.
+    at: Option<String>,
+    /// The line sent (trimmed), until the device has shown it: no prompt
+    /// before that is its answer.
+    unseen: Option<String>,
+}
+
+impl Waiter {
+    /// The line `text` went out: what comes is waited on for it.
+    fn sent(&mut self, text: &str) {
+        // The line's own echo can end like a prompt: it is not one.
+        self.screen.echoes(text.trim_end_matches(['\r', '\n']));
+        self.past.sent(&self.screen.current_line());
+        self.unseen = Some(text.trim().to_string()).filter(|text| !text.is_empty());
+    }
+
+    /// Takes output from the session.
+    fn take(&mut self, bytes: &[u8]) {
+        let lines = self.screen.push(bytes);
+        let mut answer = lines.as_str();
+        if let Some(line) = &self.unseen {
+            let mut end = 0;
+            let echo = lines.split_inclusive('\n').find_map(|shown| {
+                end += shown.len();
+                shown.trim_end().ends_with(line.as_str()).then_some(end)
+            });
+            let Some(end) = echo else {
+                return;
+            };
+            self.unseen = None;
+            // The line it was typed on is over.
+            self.past.sent("");
+            answer = &lines[end..];
+        }
+        let prompt_end = &self.prompt_end;
+        self.past.completed(answer, self.at.as_deref(), |line| {
+            whole_prompt(prompt_end, line)
+        });
+    }
+
+    /// Whether the device wrote past the prompt after the line, and Enter
+    /// may be pressed to see it again: not between the steps of a snippet
+    /// started meanwhile, whose question it could answer.
+    fn wrote_past(&self) -> bool {
+        self.unseen.is_none()
+            && self.past.prompt(&self.screen.current_line()).is_some()
+            && !self.manager.step_run_sessions().contains(self.session)
+    }
+
+    /// Quiet at the prompt: what follows is the next line's.
+    fn ready(&mut self) {
+        self.at = Some(self.screen.current_line().trim().to_string());
+        let pending = self.watch.take_now();
+        if !pending.is_empty() {
+            self.screen.push(&pending);
+        }
+        self.screen.consume(self.screen.all().len());
+        self.screen.sent(None);
+    }
 }
 
 struct Entry {
@@ -86,9 +158,14 @@ impl PasteWaits {
         screen.sent(None);
         let entry = Arc::new(Entry {
             waiter: tokio::sync::Mutex::new(Waiter {
+                manager: manager.clone(),
+                session,
                 watch,
                 screen,
                 prompt_end,
+                past: PastPrompt::default(),
+                at: None,
+                unseen: None,
             }),
             ended: watch::channel(false).0,
         });
@@ -115,40 +192,60 @@ impl PasteWaits {
         let mut ended = entry.ended.subscribe();
         let mut waiter = entry.waiter.lock().await;
         let waiter = &mut *waiter;
-        // The line's own echo can end like a prompt: it is not one.
-        waiter.screen.echoes(text.trim_end_matches(['\r', '\n']));
+        waiter.sent(text);
         let started = Instant::now();
         let earliest = started + least;
         let deadline = started + timeout.max(least);
         // What came meanwhile is the answer to the line.
         let pending = waiter.watch.take_now();
         if !pending.is_empty() {
-            waiter.screen.push(&pending);
+            waiter.take(&pending);
         }
+        let mut pressed_enter = false;
         loop {
             let at_prompt = waiter.screen.fresh && waiter.screen.at_prompt(&waiter.prompt_end);
-            let until = if at_prompt {
-                (Instant::now() + PROMPT_SETTLE).max(earliest).min(deadline)
+            let past = !at_prompt && !pressed_enter && waiter.wrote_past();
+            let settle = if at_prompt {
+                PROMPT_SETTLE
+            } else {
+                PAST_PROMPT_SETTLE
+            };
+            let until = if at_prompt || past {
+                (Instant::now() + settle).max(earliest).min(deadline)
             } else {
                 deadline
             };
             tokio::select! {
                 output = waiter.watch.next() => match output {
-                    Some(bytes) => drop(waiter.screen.push(&bytes)),
+                    Some(bytes) => waiter.take(&bytes),
                     None => return LineWait::SessionEnded,
                 },
                 () = tokio::time::sleep_until(until) => {
                     if at_prompt && Instant::now() >= earliest {
-                        // Quiet at the prompt: what follows is the next
-                        // line's.
+                        waiter.ready();
+                        return LineWait::Ready;
+                    }
+                    if past && Instant::now() < deadline {
+                        // Looked at again at the last moment: the paste may
+                        // just have been ended, the device have shown more,
+                        // or steps have begun.
+                        if *entry.ended.borrow() {
+                            return LineWait::Cancelled;
+                        }
                         let pending = waiter.watch.take_now();
                         if !pending.is_empty() {
-                            waiter.screen.push(&pending);
+                            waiter.take(&pending);
+                            continue;
                         }
-                        let all = waiter.screen.all().len();
-                        waiter.screen.consume(all);
-                        waiter.screen.sent(None);
-                        return LineWait::Ready;
+                        if !waiter.wrote_past() {
+                            continue;
+                        }
+                        pressed_enter = true;
+                        waiter.past.sent("");
+                        if waiter.manager.write(session, b"\r".to_vec()).is_err() {
+                            return LineWait::SessionEnded;
+                        }
+                        continue;
                     }
                     let seconds = timeout.max(least).as_secs();
                     return LineWait::TimedOut {

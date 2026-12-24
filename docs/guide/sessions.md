@@ -624,7 +624,12 @@ prompt again (the platform's prompt, else a word ending in `>`, `#`, `$` or
 moment), and the bar says "waiting for the prompt". The
 line delay is the least wait. If the prompt does not come within the number
 of seconds, the paste stops and the bar says after which line. 0 (the
-default) does not wait for the prompt. A line that leaves the device
+default) does not wait for the prompt. When a console's log message hides the
+prompt, the app presses Enter once, after 3 quiet seconds, to see it again, as
+a job does (see [Jobs](jobs.md#log-messages-on-a-console)); a wait of 3
+seconds or less ends before that. It does so only in that terminal, and only
+when the prompt came after the device showed the pasted line, so a device that
+does not echo gets no Enter. A line that leaves the device
 without a prompt (banner `motd` text, a `[confirm]` or `[yes/no]` question,
 `load merge terminal`, a heredoc) times out and stops the paste: a known
 limit, so leave the setting at 0 for such text. A paste to the
