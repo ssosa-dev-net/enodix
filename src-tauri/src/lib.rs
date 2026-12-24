@@ -16,11 +16,12 @@ use enodix_core::configs::{
     MaskRules,
 };
 use enodix_core::credentials::{
-    prepare_workspace, vault_file, vault_record_file, ActiveStore, AddressChange, AddressChanges,
-    AgentAccess, AgentDecision, AgentQuestion, AgentRequest, AgentServer, FolderAccess,
-    FolderKeychain, HostLogin, KeychainStore, LoginChoice, LoginPlaces, ManagedDraft, MemoryStore,
-    Moment, OlderVaultFile, OtherLogins, ProfileDraft, ProfileError, ProfileSummary, Profiles,
-    SecretLookups, SecretPrograms, Secrets, UndecidedLogin, VaultError, VaultLocker, VaultStatus,
+    prepare_workspace, vault_file, vault_offer_file, vault_record_file, ActiveStore, AddressChange,
+    AddressChanges, AgentAccess, AgentDecision, AgentQuestion, AgentRequest, AgentServer,
+    FolderAccess, FolderKeychain, HostLogin, KeychainStore, LoginChoice, LoginPlaces, ManagedDraft,
+    MemoryStore, Moment, OlderVaultFile, OtherLogins, ProfileDraft, ProfileError, ProfileSummary,
+    Profiles, SecretLookups, SecretPrograms, Secrets, UndecidedLogin, VaultError, VaultLocker,
+    VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -1950,6 +1951,19 @@ fn computer_watch_status(
 #[tauri::command]
 fn vault_user_input(lock: State<'_, VaultLock>) {
     lock.0.input();
+}
+
+/// Whether to ask where logins should be kept, before a password is stored
+/// (#509): once, and not somebody who has profiles already.
+#[tauri::command]
+async fn vault_offered(app: AppHandle) -> Result<bool, String> {
+    off_main(app, |shell| shell.credentials.offers_vault()).await
+}
+
+/// The user chose the keychain, and is not asked again.
+#[tauri::command]
+async fn vault_decline(app: AppHandle) -> Result<(), String> {
+    off_main(app, |shell| shell.credentials.decline_vault()).await
 }
 
 /// Turns the vault on, moving every workspace's profiles and secrets out of
@@ -8023,7 +8037,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 }
                 // Its record in the local folder, apart from the vault,
                 // which roams (#98).
-                .with_record(vault_record_file(&local_folder)),
+                .with_record(vault_record_file(&local_folder))
+                // Asked once, before the first password is stored (#509).
+                .offering_vault(vault_offer_file(&local_folder)),
             );
             // Found by whichever call uses the store first: told from a
             // thread of its own, as locking waits for that call to end.
@@ -8514,6 +8530,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             scripts::script_session_revoke,
             vault_keychain,
             vault_unlock,
+            vault_offered,
+            vault_decline,
             vault_turn_on,
             vault_other_logins,
             vault_take_in_others,
