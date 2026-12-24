@@ -99,7 +99,7 @@ commit.
   next backup goes on. A git that does not stop when asked, and on Windows
   every one, is killed; the app then removes the lock files it left (such as
   `.git/index.lock`), never those of another git. On Linux the hook itself may
-  go on. On Windows it ends with git, wherever it is: one that sets your own
+  go on. On Windows the hook is ended too, even halfway: one that sets your own
   changes aside for a while may not have put them back.
 - A lock file from before (an earlier version of the app, or a computer that
   was switched off during a commit) stays: git names it in the reason, and you

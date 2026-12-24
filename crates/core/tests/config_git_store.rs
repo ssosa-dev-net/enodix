@@ -698,8 +698,9 @@ fn the_repository_is_free(repo: &Path) {
 }
 
 /// #531: a git that does not stop when it is asked is killed, as every one
-/// is on Windows, and what it held is let go for it: here while its commit
-/// waits for a hook, and while it moves the branch.
+/// is on Windows, and what it held is let go for it, whichever hook it waits
+/// for: before the commit, while it moves the branch, or once it has written
+/// an index.
 #[cfg(unix)]
 #[test]
 fn the_locks_of_a_git_that_had_to_be_killed_are_removed() {
@@ -707,8 +708,15 @@ fn the_locks_of_a_git_that_had_to_be_killed_are_removed() {
         return;
     }
     // A stopped process does not act on being asked; it can be killed.
-    let script = "[ -e .git/hung ] && exit 0\ntouch .git/hung\nkill -STOP $PPID\nsleep 30";
-    for name in ["pre-commit", "reference-transaction"] {
+    let hangs = "[ -e .git/hung ] && exit 0\ntouch .git/hung\nkill -STOP $PPID\nsleep 30";
+    // `git add` writes the index first: only the commit after it hangs.
+    let in_the_commit = format!("[ -e .git/added ] || {{ touch .git/added; exit 0; }}\n{hangs}");
+    for (name, script) in [
+        ("pre-commit", hangs),
+        ("reference-transaction", hangs),
+        ("post-index-change", hangs),
+        ("post-index-change", &in_the_commit),
+    ] {
         let temp = TempDir::new().unwrap();
         let repo = repository(&temp);
         hook(&repo, name, script);
@@ -765,32 +773,25 @@ fn the_lock_of_another_git_is_never_removed() {
     assert!(lock.exists());
 }
 
-/// #531: nor is one that came before the app's git had its own. A file
-/// system monitor is asked first: here it hangs, and the user's git locks
-/// the index meanwhile.
-#[cfg(unix)]
+/// #531: a file system monitor, which git asks before it locks the index,
+/// is left out of it: one that hangs holds up no backup, and the lock the
+/// user's git takes meanwhile cannot be taken for the app's.
 #[test]
-fn the_lock_of_another_git_that_was_first_is_never_removed() {
+fn a_file_system_monitor_that_hangs_holds_up_no_backup() {
     if !git_installed() {
         return;
     }
     let temp = TempDir::new().unwrap();
     let repo = repository(&temp);
-    let lock = repo.join(".git").join("index.lock");
-    hook(
-        &repo,
-        "monitor",
-        "[ -e .git/index.lock ] && exit 1\ntouch .git/index.lock\nkill -STOP $PPID\nsleep 30",
-    );
+    hook(&repo, "monitor", "touch .git/monitor-ran\nsleep 30");
     git(&repo, &["config", "core.fsmonitor", ".git/hooks/monitor"]);
     let store = ConfigStore::new(temp.path().join("configs"));
     store.set_git_repository(Some(repo.clone()));
-    store.set_git_timeout(std::time::Duration::from_secs(1));
+    store.set_git_timeout(std::time::Duration::from_secs(20));
     kept(&store, "r1", "hostname r1\n");
 
-    let reason = failed(store.commit_run("ws", &[host("r1")], "Config backup"));
-    assert!(reason.contains("did not finish"), "{reason}");
-    assert!(lock.exists());
+    committed(store.commit_run("ws", &[host("r1")], "Config backup"));
+    assert!(!repo.join(".git").join("monitor-ran").exists());
 }
 
 /// #531: files are named after a host's place in its workspace, so a

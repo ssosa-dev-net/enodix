@@ -312,8 +312,8 @@ impl ConfigStore {
             return Ok(GitOutcome::Unchanged { hosts: 0, refused });
         }
         let own = nul_separated(&paths);
-        git.change(&locks, &["add", FROM_STDIN, NUL], &own)?;
-        match self.commit_added(&git, &locks, &paths, hosts, &own, label) {
+        let added = git.change(&locks, &["add", FROM_STDIN, NUL], &own);
+        match added.and_then(|_| self.commit_added(&git, &locks, &paths, hosts, &own, label)) {
             Ok(Some((commit, files))) => {
                 // Only what this commit changed: the rest was reported
                 // when it was committed.
@@ -645,32 +645,21 @@ impl Locks {
 }
 
 impl LocksBefore<'_> {
-    /// Removes the locks that the call, `committing` or not, held when it
-    /// was killed. Somebody else's are left:
-    ///
-    /// - one that was there before the call;
-    /// - one that came after the call let its own go, by when it has
-    ///   written the index;
-    /// - one that came before the call had its own. `git add` and `git
-    ///   reset` lock first of all; a commit may run a file system monitor
-    ///   before, and only one that holds the lock has its second index.
-    fn remove_left(&self, committing: bool) {
+    /// Removes the locks that the call held when it was killed. A lock on
+    /// the index is somebody else's, and is left, when it was there before
+    /// the call, or when it came after the call let its own go, by when it
+    /// has written the index. Nothing the call waits for runs before it
+    /// has its own ([`Git::run_holding`] turns the file system monitor
+    /// off), and a call that finds a lock ends at once.
+    fn remove_left(&self) {
         let locks = self.locks;
-        let commit_indexes: Vec<PathBuf> = locks
-            .commit_indexes()
-            .into_iter()
-            .filter(|index| !self.commit_indexes.contains(index))
-            .collect();
-        if self.index_locked
-            || !is_there(&locks.index_lock)
-            || self.index != locks.index_now()
-            || (committing && commit_indexes.is_empty())
-        {
+        if self.index_locked || !is_there(&locks.index_lock) || self.index != locks.index_now() {
             return;
         }
+        let commit_indexes = locks.commit_indexes();
         // The index's own last: until then no other git can start.
         let left = commit_indexes
-            .iter()
+            .difference(&self.commit_indexes)
             .map(PathBuf::as_path)
             .chain(self.free.iter().copied())
             .chain([&*locks.index_lock]);
@@ -751,6 +740,8 @@ impl Git<'_> {
         self.run_holding(None, args, stdin)
     }
 
+    /// Runs `git` ([`Git::run`]), holding `locks` if it changes something
+    /// ([`Git::change`]).
     fn run_holding(
         &self,
         locks: Option<&Locks>,
@@ -761,6 +752,10 @@ impl Git<'_> {
         command
             .arg("--literal-pathspecs")
             .args(["-c", "core.quotepath=off"])
+            // No file system monitor: git may start and wait for it before
+            // it locks the index. Empty, as an old git would run a program
+            // called `false`.
+            .args(["-c", "core.fsmonitor="])
             .arg("-C")
             .arg(self.repository)
             .args(args)
@@ -807,7 +802,7 @@ impl Git<'_> {
                     // there now is not its own.
                     let cleaned_up = stop(&mut child);
                     if let (false, Some(before)) = (cleaned_up, before) {
-                        before.remove_left(args.first() == Some(&"commit"));
+                        before.remove_left();
                     }
                     return Err(format!(
                         "git did not finish within {} s (a hook or a signing prompt?)",
@@ -839,11 +834,11 @@ impl Git<'_> {
 }
 
 /// Ends a `git` that took too long: asks it to stop, so that it removes its
-/// locks, and kills it if it has not a few seconds later. A hook it waited for
-/// may go on by itself.
-/// Windows has no way to ask, so there it is killed at once, with the
-/// programs it started, a hook too (the `git` on the `PATH` may only be a small one that
-/// started the real one). Returns whether it ended by itself.
+/// locks, and kills it if it has not a few seconds later. A hook it waited
+/// for may go on by itself. Windows has no way to ask, so there it is killed
+/// at once, with the programs it started, a hook too (the `git` on the
+/// `PATH` may only be a small one that started the real one). Returns
+/// whether it ended by itself.
 fn stop(child: &mut Child) -> bool {
     #[cfg(unix)]
     if let Ok(id) = libc::pid_t::try_from(child.id()) {
