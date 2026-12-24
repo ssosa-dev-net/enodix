@@ -388,19 +388,19 @@ some days of the week at a time, or every few hours from a time of day.
 what it runs, when it is next due and how its last run went (click that to
 open the run).
 
-**New…** asks for a name, what it runs (a saved job, or the config backup),
-on which hosts (the job's own or every host, a folder, or a saved filter)
-and when. **Review the plan** then shows what each run will do, as
+**New…** asks for a name, what it runs (a saved job, or the config
+backup), on which hosts (the job's own or every host, a folder, or a saved
+filter) and when. **Review the plan** then shows what each run will do, as
 `enodix-cli` will plan it: the hosts that run and how many at a time, the
-ones left out and why, and hosts whose key is not trusted yet (a scheduled run never trusts a
-key: connect once from a terminal first). Production hosts and the lines
-the command guard asks about are left out unless you tick **Run on
-production hosts too** or **Send the lines the command guard asks about**;
-ticking one shows the plan again. **Set schedule** keeps the plan you saw:
-each run checks that its plan is still that one, and when the job, its
-hosts or how they are reached change, it runs nothing and is listed as
-**not run**, with "The plan changed: review it again" beside the schedule.
-**Review…** shows the plan again and sets it.
+ones left out and why, and hosts whose key is not trusted yet (a scheduled
+run never trusts a key: connect once from a terminal first). Production
+hosts and the lines the command guard asks about are left out unless you
+tick **Run on production hosts too** or **Send the lines the command guard
+asks about**; ticking one shows the plan again. **Set schedule** keeps the
+plan you saw: each run checks that its plan is still that one, and when
+the job, its hosts or how they are reached change, it runs nothing and is
+listed as **not run**, with "The plan changed: review it again" beside the
+schedule. **Review…** shows the plan again and sets it.
 
 How the app runs it:
 

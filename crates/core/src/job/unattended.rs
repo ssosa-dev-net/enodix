@@ -315,7 +315,8 @@ impl JobPlan {
         // The plan, its hosts and how each is reached are taken apart by
         // name, without `..`: a field added later does not compile until
         // somebody decided whether it goes in (#504). One left out says why.
-        // Not so the login answers, whose fields are private to them.
+        // Not so the login answers and the proxy, some of whose fields are
+        // private to them.
         let Self {
             step,
             hosts,
@@ -392,11 +393,11 @@ impl JobPlan {
                 // In the console, below.
                 logout: _,
                 guard,
+                platform,
                 // Decides which hosts run, before this.
                 environment: _,
                 guarded: _,
-                // What the platform makes the run do is below.
-                platform: _,
+                // What it makes the run do is below.
                 platform_in_use: _,
                 // The step and the error patterns say it.
                 on_error: _,
@@ -508,7 +509,8 @@ impl JobPlan {
                     secret_patterns,
                     // In `lines`.
                     command: _,
-                    // Only which backups count as unchanged.
+                    // Which backups count as unchanged, and which lines are
+                    // trimmed from the end.
                     ignored_lines: _,
                     // Deleting versions has its own approval.
                     retention: _,
@@ -531,8 +533,10 @@ impl JobPlan {
                 field(&shown.digest());
                 field(&line_delay.as_millis().to_string());
                 // The run checks a line made with a value kept from the
-                // device against the guard. The workspace's own commands
-                // only: the app's are not a change anybody made to the job.
+                // device against the guard: the platform's commands, by its
+                // name (an update of the app that adds one is no change to
+                // the job), and those the workspace adds.
+                field(platform);
                 for command in guard.commands() {
                     if command.source == GuardSource::Workspace {
                         field("\0guarded");
