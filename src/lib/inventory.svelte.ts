@@ -1194,12 +1194,16 @@ function afterDelete(path: string) {
   }
 }
 
+/** Where what is deleted goes, said in each question before a delete. */
+const WHERE_DELETED_GOES =
+  "It goes to the recycle bin if this drive has one; if not, it cannot be brought back.";
+
 export function remove(item: Item) {
   const name = itemName(item);
   if (item.kind === "host") {
     inventory.dialog = {
       title: "Delete host",
-      message: `Delete ${name}? Its file ${item.id} is deleted.`,
+      message: `Delete ${name} and its file ${item.id}? ${WHERE_DELETED_GOES}`,
       fields: [],
       confirm: "Delete",
       danger: true,
@@ -1211,7 +1215,8 @@ export function remove(item: Item) {
     };
     return;
   }
-  // A folder without hosts goes at once; one with hosts asks first.
+  // An empty folder goes at once; one with files in it asks first, hosts or
+  // not: the tree does not show them all (#516).
   attempt(async () => {
     const answer = await api.deleteFolder(item.path, false);
     if (answer.kind === "deleted") {
@@ -1219,12 +1224,12 @@ export function remove(item: Item) {
       afterDelete(item.path);
       return;
     }
-    const hosts = answer.hosts === 1 ? "1 host" : `${answer.hosts} hosts`;
+    const files = answer.files === 1 ? "1 file" : `${answer.files} files`;
     inventory.dialog = {
       title: "Delete folder",
-      message: `${name} contains ${hosts}. Delete the folder and everything in it?`,
+      message: `${name} holds ${answer.holds}. Delete the folder and everything in it? ${WHERE_DELETED_GOES}`,
       fields: [],
-      confirm: `Delete ${hosts}`,
+      confirm: `Delete ${files}`,
       danger: true,
       onconfirm: () =>
         inDialog(async () => {
@@ -1485,7 +1490,7 @@ export function removeHostsOf(ids: string[]) {
   const count = countOf(ids.length);
   inventory.dialog = {
     title: `Delete ${count}`,
-    message: `Delete ${count}? Their files are deleted:`,
+    message: `Delete ${count}? Each goes to the recycle bin if this drive has one; if not, it cannot be brought back. Their files:`,
     list: ids.map(hostLabel),
     fields: [],
     confirm: `Delete ${count}`,

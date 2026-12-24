@@ -525,3 +525,51 @@ describe("deleting several hosts", () => {
     expect(inventory.editError).toContain("Paris/p1.yaml (in use)");
   });
 });
+
+describe("deleting a folder (#516)", () => {
+  test("asks when the core says there are files in it, and says which", async () => {
+    shell.answer("folder_delete", ({ deletion }) =>
+      deletion === "withContents"
+        ? { kind: "deleted", workspace: view(TREE, 2) }
+        : {
+            kind: "needsConfirmation",
+            files: 12,
+            holds: "12 files, 8 of them hosts that could not be read",
+          },
+    );
+    show();
+    rightClick('[data-item="folder"][data-path="Paris"]');
+    choose("delete");
+    await settle();
+    const request = dialog()!;
+    expect(request.message).toContain(
+      "Paris holds 12 files, 8 of them hosts that could not be read. Delete the folder and everything in it?",
+    );
+    expect(request.message).toContain("recycle bin");
+    expect(request.confirm).toBe("Delete 12 files");
+    expect(request.danger).toBe(true);
+    // Only asked about so far.
+    expect(shell.called("folder_delete").map((call) => call.args)).toEqual([
+      { path: "Paris", deletion: "ifEmpty" },
+    ]);
+
+    expect(await request.onconfirm({})).toBeNull();
+    expect(shell.called("folder_delete")[1].args).toEqual({
+      path: "Paris",
+      deletion: "withContents",
+    });
+  });
+
+  test("an empty one goes without a question", async () => {
+    shell.answer("folder_delete", () => ({
+      kind: "deleted",
+      workspace: view(TREE, 2),
+    }));
+    show();
+    rightClick('[data-item="folder"][data-path="Paris"]');
+    choose("delete");
+    await settle();
+    expect(inventory.dialog).toBeNull();
+    expect(shell.called("folder_delete")).toHaveLength(1);
+  });
+});

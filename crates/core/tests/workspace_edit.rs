@@ -346,32 +346,141 @@ fn deleting_a_folder_with_hosts_needs_confirmation() {
 
     // Hosts in subfolders count too.
     let error = workspace
-        .delete_folder("Access", FolderDeletion::IfNoHosts)
+        .delete_folder("Access", FolderDeletion::IfEmpty)
         .unwrap_err();
     assert!(
-        matches!(error, EditError::FolderHasHosts { hosts: 2, .. }),
+        matches!(&error, EditError::FolderNotEmpty { contents, .. } if contents.hosts == 2),
         "{error}"
     );
-    assert_eq!(error.to_string(), "Access contains 2 hosts");
+    // `notes.txt` counts too.
+    assert_eq!(error.to_string(), "Access holds 3 files, 2 of them hosts");
     assert!(root.join("Access/sw1.yaml").exists());
 
     workspace
-        .delete_folder("Access", FolderDeletion::IncludingHosts)
+        .delete_folder("Access", FolderDeletion::WithContents)
         .unwrap();
     assert!(!root.join("Access").exists());
     assert!(workspace.folder("Access").is_none());
 
-    // A folder without hosts goes without asking.
+    // An empty folder goes without asking.
     workspace
-        .delete_folder("Empty", FolderDeletion::IfNoHosts)
+        .delete_folder("Empty", FolderDeletion::IfEmpty)
         .unwrap();
     assert!(!root.join("Empty").exists());
 
     // The workspace itself cannot be deleted from inside.
     let error = workspace
-        .delete_folder("", FolderDeletion::IncludingHosts)
+        .delete_folder("", FolderDeletion::WithContents)
         .unwrap_err();
     assert!(matches!(error, EditError::Invalid(_)), "{error}");
+    assert!(root.join("Core/core-r1.yaml").exists());
+}
+
+/// What refusing to delete the folder unasked says; it must still be there.
+fn delete_refused(workspace: &mut Workspace, root: &std::path::Path, folder: &str) -> String {
+    let before = files(root);
+    let error = workspace
+        .delete_folder(folder, FolderDeletion::IfEmpty)
+        .unwrap_err();
+    assert!(matches!(error, EditError::FolderNotEmpty { .. }), "{error}");
+    assert_eq!(files(root), before);
+    error.to_string()
+}
+
+#[test]
+fn deleting_a_folder_whose_hosts_could_not_be_read_asks_first() {
+    let (_temp, root, _) = edit_workspace();
+    let conflict = "<<<<<<< HEAD\naddress: 10.0.0.1\n=======\naddress: 10.0.0.2\n>>>>>>> pulled\n";
+    fs::create_dir_all(root.join("Branch/Floor1")).unwrap();
+    fs::write(root.join("Branch/_folder.yaml"), "port: 22\n").unwrap();
+    fs::write(root.join("Branch/r1.yaml"), conflict).unwrap();
+    fs::write(root.join("Branch/Floor1/r2.yml"), conflict).unwrap();
+    let mut workspace = Workspace::open(&root).unwrap();
+    assert_eq!(workspace.folder("Branch").unwrap().host_count(), 0);
+
+    assert_eq!(
+        delete_refused(&mut workspace, &root, "Branch"),
+        "Branch holds 3 files, 2 of them hosts that could not be read"
+    );
+
+    // One of them mended, not yet loaded: a host again.
+    fs::write(root.join("Branch/r1.yaml"), "address: 10.0.0.1\n").unwrap();
+    assert_eq!(
+        delete_refused(&mut workspace, &root, "Branch"),
+        "Branch holds 3 files, 1 of them a host, and 1 more that could not be read as a host"
+    );
+
+    workspace
+        .delete_folder("Branch", FolderDeletion::WithContents)
+        .unwrap();
+    assert!(!root.join("Branch").exists());
+}
+
+#[test]
+fn deleting_a_folder_with_files_that_are_no_hosts_asks_first() {
+    let (_temp, root, _) = edit_workspace();
+    fs::create_dir_all(root.join("docs/old")).unwrap();
+    fs::write(root.join("docs/old/runbook.md"), "Turn it off and on.\n").unwrap();
+    // Hidden files, and other files of the app's kind, are the user's too.
+    for (folder, file) in [
+        ("hidden", "hidden/.env"),
+        ("git", "git/.git/config.yaml"),
+        ("reserved", "reserved/_jobs.yaml"),
+        ("kept", "kept/.gitkeep"),
+    ] {
+        fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        fs::write(root.join(file), "a: b\n").unwrap();
+        let mut workspace = Workspace::open(&root).unwrap();
+        assert_eq!(
+            delete_refused(&mut workspace, &root, folder),
+            format!("{folder} holds 1 file")
+        );
+    }
+
+    let mut workspace = Workspace::open(&root).unwrap();
+    assert_eq!(
+        delete_refused(&mut workspace, &root, "docs"),
+        "docs holds 1 file"
+    );
+    fs::write(root.join("docs/check.py"), "").unwrap();
+    assert_eq!(
+        delete_refused(&mut workspace, &root, "docs"),
+        "docs holds 2 files"
+    );
+}
+
+#[test]
+fn a_folder_of_only_folders_and_their_settings_goes_at_once() {
+    let (_temp, root, mut workspace) = edit_workspace();
+    fs::create_dir_all(root.join("Empty/Floor1/Room2")).unwrap();
+    fs::write(root.join("Empty/_folder.yaml"), "port: 22\n").unwrap();
+    fs::write(root.join("Empty/Floor1/_folder.yaml"), "port: 23\n").unwrap();
+
+    workspace
+        .delete_folder("Empty", FolderDeletion::IfEmpty)
+        .unwrap();
+
+    assert!(!root.join("Empty").exists());
+    assert!(workspace.folder("Empty").is_none());
+}
+
+/// A link is one file: what it leads to is neither counted nor deleted.
+#[cfg(unix)]
+#[test]
+fn a_link_in_a_folder_asks_first_and_what_it_leads_to_stays() {
+    let (_temp, root, _) = edit_workspace();
+    fs::create_dir(root.join("links")).unwrap();
+    std::os::unix::fs::symlink(root.join("Core"), root.join("links/core")).unwrap();
+    let mut workspace = Workspace::open(&root).unwrap();
+
+    assert_eq!(
+        delete_refused(&mut workspace, &root, "links"),
+        "links holds 1 file"
+    );
+    workspace
+        .delete_folder("links", FolderDeletion::WithContents)
+        .unwrap();
+    assert!(!root.join("links").exists());
     assert!(root.join("Core/core-r1.yaml").exists());
 }
 
