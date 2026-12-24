@@ -205,10 +205,11 @@ impl LogFolder {
     }
 
     /// The same folder, logging where [`choose_root`] says: the policy's
-    /// folder, else the user's `preference`, else what `workspace` suggests once approved, else
-    /// here (this folder is then the app's own). A suggestion's approval is
-    /// looked up again when each connection's log starts: once taken back
-    /// (#211), the log goes below this folder instead.
+    /// folder, else the user's `preference`, else what `workspace` suggests
+    /// once approved, else here (this folder is then the app's own). A
+    /// suggestion's approval is looked up again when each connection's log
+    /// starts: once taken back (#211), the log goes below this folder
+    /// instead.
     #[must_use]
     pub fn with_chosen_root(
         self,

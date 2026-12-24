@@ -956,16 +956,16 @@ async fn session_logs_required_sends_nothing_for_a_job_that_cannot_be_recorded()
     let reason = ran.failure("Site/r1.yaml");
     assert!(
         reason.starts_with(&format!(
-            "nothing was sent: your organisation requires a record of every job, and the one in {} cannot be \
-             written (",
+            "nothing was sent: your organisation requires a record of every job, \
+             and the one in {} cannot be written (",
             jobs.logs.display()
         )),
         "{reason}"
     );
     assert_eq!(jobs.device.connections(), 0);
     // The run is kept as any other.
-    for event in ran.events.iter().cloned() {
-        recorder.record(&event).unwrap();
+    for event in &ran.events {
+        recorder.record(event).unwrap();
     }
     recorder
         .record(&JobEvent::Finished(ran.report.clone()))

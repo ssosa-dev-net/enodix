@@ -496,9 +496,9 @@ fn start_once_recorded(
                 }
             }
             Err(state) => {
-                let _ = ended_before_it_began(hosts, &state)
-                    .into_iter()
-                    .try_for_each(|event| events_tx.send(event));
+                for event in ended_before_it_began(hosts, &state) {
+                    let _ = events_tx.send(event);
+                }
             }
         }
     });

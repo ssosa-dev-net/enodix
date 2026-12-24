@@ -72,9 +72,10 @@ impl Suggested {
 }
 
 /// Works out the folder logs go to: the one the policy says, else the user's
-/// `preference` (empty: none), else the folder `workspace` suggests if the user approved it, else
-/// `default`. Only absolute paths are used, so a log never lands relative
-/// to the process's folder or inside a workspace by accident.
+/// `preference` (empty: none), else the folder `workspace` suggests if the
+/// user approved it, else `default`. Only absolute paths are used, so a log
+/// never lands relative to the process's folder or inside a workspace by
+/// accident.
 pub fn choose_root(
     default: &Path,
     preference: &str,
