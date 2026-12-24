@@ -741,6 +741,18 @@ ends with status 1, saying for each name how many are left. If the keychain
 does not answer, it stops there and says which names it did not look at. The
 vault is not touched. The uninstaller runs it when you tick the data box (see [Uninstall](install.md#uninstall)).
 
+The logins of a [data folder of your
+own](install.md#a-data-folder-of-your-own-portable-installs-separate-profiles)
+are under names of its own, and stay. To remove those, run the command with
+`ENODIX_DATA_DIR` set to that folder: it then removes only them, none of the
+installed app's, and says which folder's they are. It removes nothing and
+ends with status 1 when that folder has no logins of its own (it is not there,
+or the app was never started with it in a version after 0.9.0), and when the
+folder was moved or copied since the app was last started with it. A copy or a
+backup you can just delete then: the logins it names are those of the folder it
+was copied from. If you moved the folder, start the app with it once, then run
+the command again.
+
 ## Remove the scheduled tasks
 
 `enodix-cli unregister-schedules --yes` removes every task enodix
@@ -789,8 +801,10 @@ status stay the same.
 ## The environment it reads
 
 - `ENODIX_DATA_DIR`: the data folder, in place of the per-user one, as for
-  the app (a portable install, a separate profile). The app sets it for the
-  local shells and scripts it starts, so that `enodix-cli` finds it.
+  the app (a portable install, a separate profile). Logins are read from the
+  keychain under the names the app gave that folder (or the installed app's,
+  while it has given it none). The app sets it for the local shells and
+  scripts it starts, so that `enodix-cli` finds it.
 - `ENODIX_JOB_TARGETS` and `ENODIX_AGENT_TOKEN`: set by the app for a
   script job. The first limits every command to the job's hosts; the
   second is the job's token, which the app checks (for logins and for the

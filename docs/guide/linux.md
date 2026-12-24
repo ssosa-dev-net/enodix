@@ -124,7 +124,11 @@ Delete the file `~/.local/share/dev.enodix.app` too, if an upgrade from
 0.8 or earlier left it.
 Saved logins in the Secret Service stay too: run `enodix-cli clear-keychain
 --yes` in your desktop session before you remove the package to delete them
-(or delete the `dev.enodix.enodix` items in Seahorse).
+(or delete the `dev.enodix.enodix` items in Seahorse). Those of a [data folder
+of your
+own](install.md#a-data-folder-of-your-own-portable-installs-separate-profiles)
+have names of their own (`dev.enodix.enodix.data-<id>`): run it with
+`ENODIX_DATA_DIR` set to that folder too.
 
 A package cannot reach the systemd timers each user's enodix registered for
 their [schedules](jobs.md#schedules): they live in that user's

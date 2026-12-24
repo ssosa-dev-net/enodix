@@ -185,7 +185,8 @@ function CheckClearKeychain([string]$folder) {
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
     $start.CreateNoWindow = $true
-    $start.EnvironmentVariables["ENODIX_DATA_DIR"] = Join-Path $scratch "data"
+    # As the uninstaller does: a data folder given is another copy's (#519).
+    $start.EnvironmentVariables.Remove("ENODIX_DATA_DIR")
     $start.EnvironmentVariables["ENODIX_KEYCHAIN_PREFIX"] = "enodix-test-installer-check-$PID"
     $process = [System.Diagnostics.Process]::Start($start)
     $said = ($process.StandardOutput.ReadToEnd() + $process.StandardError.ReadToEnd()).Trim()

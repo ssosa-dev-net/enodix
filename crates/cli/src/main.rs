@@ -247,7 +247,11 @@ clear-keychain
             removes every credential profile and named secret {PRODUCT}
             keeps in the system keychain, of every workspace, and says how
             many it removed. Without --yes it only says how many it would
-            remove, and removes nothing. The vault is not touched.
+            remove, and removes nothing. The vault is not touched. The
+            logins of a data folder of its own (ENODIX_DATA_DIR) have
+            names of their own there and stay; run with that folder, it
+            removes those only, or nothing if the folder has none or was
+            moved or copied and {PRODUCT} not started with it since.
             Uninstalling {PRODUCT} with its data deleted runs it.
 unregister-schedules
             removes from the system's scheduler (Task Scheduler on Windows,

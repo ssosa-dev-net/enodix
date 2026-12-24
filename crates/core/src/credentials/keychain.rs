@@ -238,15 +238,48 @@ impl KeychainStore {
     /// former entry that cannot be read as the app's is not copied
     /// ([`CopiedEntries::unreadable`]).
     pub fn copy_entries_from(&self, former: &KeychainStore) -> Result<CopiedEntries, StoreError> {
+        self.copy_pairs(self.pairs_with(former)?, None)
+    }
+
+    /// [`copy_entries_from`](Self::copy_entries_from) for the entries of
+    /// `scopes` only (#519): the values of others are not read.
+    pub fn copy_scopes_from(
+        &self,
+        other: &KeychainStore,
+        scopes: &BTreeSet<String>,
+    ) -> Result<CopiedEntries, StoreError> {
+        let mut pairs = self.pairs_with(other)?;
+        pairs.retain(|pair| {
+            scopes.iter().any(|scope| {
+                pair.rest
+                    .strip_prefix(scope.as_str())
+                    .is_some_and(|rest| rest.starts_with(':'))
+            })
+        });
+        self.copy_pairs(pairs, Some(scopes))
+    }
+
+    /// Copies `pairs`, those whose entry says it is of one of `scopes` if
+    /// given.
+    fn copy_pairs(
+        &self,
+        pairs: Vec<Pair>,
+        scopes: Option<&BTreeSet<String>>,
+    ) -> Result<CopiedEntries, StoreError> {
         let mut copied = CopiedEntries::default();
-        for pair in self.pairs_with(former)? {
+        for pair in pairs {
             let Some(blob) = os::read(&pair.former)? else {
                 continue;
             };
-            let Some(username) = (pair.kind.username)(&blob) else {
+            let Some((scope, username)) = (pair.kind.names)(&blob) else {
                 copied.unreadable.push(pair.former);
                 continue;
             };
+            // A path is a scope too, and holds a colon: the name alone does
+            // not tell where the scope ends.
+            if scopes.is_some_and(|scopes| !scopes.contains(&scope)) {
+                continue;
+            }
             match os::read(&pair.current)? {
                 Some(here) if *here == *blob => copied.already += 1,
                 Some(_) => copied.kept.push(pair.current),
@@ -312,6 +345,7 @@ impl KeychainStore {
                 if let Some(rest) = target.strip_prefix(&start) {
                     pairs.push(Pair {
                         current: format!("{}{separator}{rest}", self.prefix),
+                        rest: rest.to_owned(),
                         former: target.clone(),
                         kind,
                     });
@@ -352,6 +386,8 @@ impl From<Refused> for StoreError {
 struct Pair {
     former: String,
     current: String,
+    /// Both without their prefix: `<scope>:<name>`.
+    rest: String,
     kind: &'static EntryKind,
 }
 
@@ -386,27 +422,27 @@ pub struct RemovedEntries {
 struct EntryKind {
     comment: &'static str,
     noun: &'static str,
-    /// The user name an entry of this kind is written with, from its
-    /// secret; `None` when it is not one.
-    username: fn(&[u8]) -> Option<String>,
+    /// The scope of an entry of this kind and the user name it is written
+    /// with, from its secret; `None` when it is not one.
+    names: fn(&[u8]) -> Option<(String, String)>,
 }
 
 const PROFILE: EntryKind = EntryKind {
     comment: "Credential profile (written by the app; edit it there)",
     noun: "the profile",
-    username: |blob| {
+    names: |blob| {
         serde_json::from_slice::<Entry>(blob)
             .ok()
-            .map(|entry| entry.profile.username.clone())
+            .map(|entry| (entry.scope, entry.profile.username.clone()))
     },
 };
 const SECRET: EntryKind = EntryKind {
     comment: "Named secret (written by the app; edit it there)",
     noun: "the secret",
-    username: |blob| {
+    names: |blob| {
         serde_json::from_slice::<SecretEntry>(blob)
             .ok()
-            .map(|entry| entry.name)
+            .map(|entry| (entry.scope, entry.name))
     },
 };
 

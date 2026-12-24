@@ -203,3 +203,26 @@ fn the_session_s_locked_hint_becoming_true_locks_the_vault() {
     assert!(app.computer_event(event));
     assert_eq!(app.call("vault_status", json!({})), "locked");
 }
+
+/// A copy started with a data folder of its own gives it names of its own in
+/// the keychain, before anything is opened in it (#519). (What they are for
+/// is tested in the core: these tests never open the keychain.)
+#[test]
+fn a_data_folder_the_app_is_given_gets_names_of_its_own_in_the_keychain() {
+    let app = TestApp::start();
+    let names = enodix_core::credentials::KEYCHAIN_NAMES_FILE;
+    let read = || fs::read_to_string(app.data_folder().join(names)).unwrap();
+    let names: Value = serde_json::from_str(&read()).unwrap();
+    assert_eq!(names["id"].as_str().unwrap().len(), 32, "{names}");
+    assert!(names.get("start_with").is_none(), "{names}");
+}
+
+/// The logins of other copies of the app in the keychain (#519): the store
+/// of these tests is this app's alone, so there are none, and none move.
+#[test]
+fn a_store_no_other_copy_uses_has_no_logins_of_others() {
+    let none = json!({ "profiles": 0, "secrets": 0 });
+    let (app, _saver) = app_with_the_vault_on();
+    assert_eq!(app.call("vault_other_logins", json!({})), none);
+    assert_eq!(app.call("vault_take_in_others", json!({})), none);
+}
