@@ -775,6 +775,9 @@ export interface WorkspaceView {
   /** Higher is newer: a view older than the one shown is stale. */
   revision: number;
   root: string;
+  /** The workspace's identifier, the same wherever its folder is; null
+   * while it could not be given one. */
+  id: string | null;
   tree: Folder;
   /** The roles a host can be given. */
   roles: Role[];

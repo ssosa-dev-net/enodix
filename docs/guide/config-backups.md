@@ -71,8 +71,9 @@ When you rename or move a host, or a folder above it, its history follows it.
 If your team keeps device configurations in git, name a repository and every
 backup run is committed there. Open **Preferences**, type the folder of a git
 repository on this computer in **Config git store** (or press **Browse…**) and
-leave it empty to turn it off, which is how it starts. The choice is yours on
-this computer: a shared workspace never picks a folder on someone's disk.
+leave it empty to turn it off, which is how it starts. The choice counts for
+the workspace that is open, and is yours on this computer: a shared workspace
+never picks a folder on someone's disk.
 
 After each config backup job, and after each back up on login, the newest
 version of every host backed up is written to the repository as one file per
@@ -94,12 +95,24 @@ commit.
   (something a collaborator could commit), that host's file is not written
   and the run's result says why; the other hosts are committed as usual.
 - Each git call may take 60 seconds: a hook that hangs or a signing prompt
-  that waits for you is stopped and reported, and the next backup goes on.
+  that waits for you is stopped and reported, and the next backup goes on. A
+  git that does not stop when asked, and on Windows every one, is killed; the
+  app then removes the lock files it left (`.git/index.lock`), never those of
+  another git.
 - If the repository cannot be used (no git, not a repository, a hook that
   refuses, git too slow), the backup itself still succeeds and keeps its version; the job
   tab, or a bar under the terminal for a backup on login, says why the
   repository was not updated.
-- One repository per workspace: file names do not carry the workspace.
+- One repository per workspace: file names do not carry the workspace, so
+  two workspaces with a host `Site/fw1` would overwrite each other's file.
+  The first workspace that is backed up into a repository keeps it, and
+  another one is refused with the reason. The app notes whose it is in the
+  file `enodix-workspace` in git's own folder (`.git`), which is never
+  committed. To use the repository for another workspace, delete that file.
+- Versions up to 0.9 had one repository for every workspace. It still counts
+  for each workspace you have not chosen one for, so if you use several, the
+  first to be backed up keeps it: choose another for the others, or clear the
+  field there.
 - **Secrets are masked in the repository by default** (see
   [Mask secrets](#mask-secrets)). A repository is made to be read, shared and
   kept forever, and a password committed once stays in git's history even

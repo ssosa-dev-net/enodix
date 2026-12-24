@@ -215,6 +215,7 @@ impl Policy {
             share_jump_hosts: _,
             jump_host_grace_minutes: _,
             config_git_repository: _,
+            config_git_repositories: _,
             config_git_mask_secrets: _,
             config_export_mask_secrets: _,
             secret_manager_programs: _,

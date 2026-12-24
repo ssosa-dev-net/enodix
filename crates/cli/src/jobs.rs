@@ -662,8 +662,7 @@ fn unattended(
     };
 
     let configs = ConfigStore::new(folders.configs.clone());
-    let repository = preferences.config_git_repository.trim();
-    configs.set_git_repository((!repository.is_empty()).then(|| repository.into()));
+    configs.set_git_repositories(preferences.git_repositories());
     configs.set_git_masking(preferences.config_git_mask_secrets);
     // A schedule does not send the password again that a host refused in the
     // job's last run: started by hand, it does (#488).
