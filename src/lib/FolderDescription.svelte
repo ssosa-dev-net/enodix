@@ -2,7 +2,7 @@
   // A folder's description, in its details: saved as the box is left. One
   // that changed on disk (a git pull) while the user typed here is shown
   // beside theirs, for them to choose (#596). Mounted per folder.
-  import { onDestroy } from "svelte";
+  import { onDestroy, tick } from "svelte";
   import ChangedOnDisk from "./ChangedOnDisk.svelte";
   import CopyButton from "./CopyButton.svelte";
   import { inventory, setFolderDescription } from "./inventory.svelte";
@@ -61,9 +61,11 @@
     saving = true;
     leftAgain = false;
     const sent = text;
-    const saved = await setFolderDescription(workspace, path, shown.text, sent);
+    let saved = await setFolderDescription(workspace, path, shown.text, sent);
     // Another item may be shown by now, or none: nowhere left to choose.
     if (closed) {
+      if (saved === true && leftAgain)
+        saved = await setFolderDescription(workspace, path, sent.trim(), text);
       if (saved instanceof Changed) inventory.editError = String(saved);
       return;
     }
@@ -78,7 +80,11 @@
     } else {
       // Typed on meanwhile. What came from the disk since is not shown yet.
       if (saved) shown = entry(sent.trim());
-      if (leftAgain) await save();
+      if (leftAgain) {
+        // Until then the version heard of before the save counts as another.
+        await tick();
+        await save();
+      }
     }
   }
 </script>

@@ -204,12 +204,31 @@ test("what is typed on during a save goes once the box is left again", async () 
 test("the box left again during a save is saved after it", async () => {
   const file = { text: "Spain" as string | null };
   description(file);
+  for (const [first, second] of [
+    ["Madrid", "Lisbon"],
+    ["Porto", "Vigo"],
+  ]) {
+    type(first);
+    box().dispatchEvent(new Event("change", { bubbles: true }));
+    type(second);
+    await leave();
+    await settle();
+    expect(file.text).toBe(second);
+  }
+  expect(shell.called("folder_set_description")).toHaveLength(4);
+});
+
+test("the box left again during a save is saved though the details close", async () => {
+  const file = { text: "Spain" as string | null };
+  const { component } = description(file);
   type("Madrid");
   box().dispatchEvent(new Event("change", { bubbles: true }));
   type("Lisbon");
-  await leave();
-  expect(file.text).toBe("Lisbon");
-  expect(shell.called("folder_set_description")).toHaveLength(2);
+  box().dispatchEvent(new Event("change", { bubbles: true }));
+  mounted.splice(0);
+  await unmount(component);
+  await vi.waitFor(() => expect(file.text).toBe("Lisbon"));
+  expect(inventory.editError).toBeNull();
 });
 
 test("leaving the details without choosing says the text was not saved", async () => {
