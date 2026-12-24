@@ -870,6 +870,17 @@ async fn a_tunnel_to_a_host_behind_a_proxy_alone_goes_through_it() {
     assert_eq!(&banner, b"SSH-2.0-");
     let asked: Vec<String> = proxy.asked().into_iter().map(|a| a.target).collect();
     assert_eq!(asked, [format!("{DEVICE}:{}", device.port())]);
+
+    // Cut off before the device ended it: not an ordinary end (#592).
+    drop(tunnels);
+    let mut rest = Vec::new();
+    let end = tokio::time::timeout(WAIT, socket.read_to_end(&mut rest))
+        .await
+        .expect("the carried connection stayed open");
+    assert_eq!(
+        end.expect_err("an ordinary end").kind(),
+        std::io::ErrorKind::ConnectionReset
+    );
 }
 
 /// Rewrites the host file `path` of `workspace` and opens it again.
