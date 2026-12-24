@@ -13801,7 +13801,30 @@ async function keptLayouts({
     for (let open = await tabs(); open.length > 0; open = await tabs()) {
       await closeTab(open[0].id);
     }
-    await runPalette(`layout-open-${name}`, "Open layout");
+    // A snippet editor with unsaved text is asked about first (#538).
+    await runPalette("new-snippet", "New snippet");
+    const editor = ".slot.view:not([hidden]) [data-view=snippet]";
+    await until("the snippet editor", () => exists(`${editor} textarea`));
+    await evaluate(`(() => {
+      const area = document.querySelector(${json(`${editor} textarea`)});
+      area.value = "not saved";
+      area.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await until("the unsaved mark", () => exists(`${editor}[data-unsaved]`));
+    for (const answer of ["cancel", "discard"]) {
+      await runPalette(`layout-open-${name}`, "Open layout");
+      await until("the unsaved-changes question", () =>
+        exists("[data-confirm-unsaved]"),
+      );
+      await clickOn(`[data-confirm-unsaved] [data-unsaved=${answer}]`);
+      await until(
+        "the question answered",
+        async () => !(await exists("[data-confirm-unsaved]")),
+      );
+      if (answer === "cancel" && !(await exists(`${editor}[data-unsaved]`)))
+        fail("Cancel dropped the snippet editor");
+    }
+    step("opening a layout asked about an unsaved snippet first");
     await until("the tabs came back", async () => (await tabs()).length === 2);
     const restored = await tabs();
     if (restored.some((tab) => tab.state !== "disconnected")) {
