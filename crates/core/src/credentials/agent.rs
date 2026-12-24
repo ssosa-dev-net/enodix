@@ -2037,16 +2037,11 @@ mod tests {
             let refused = AgentTunnels::open(&endpoint, &token, &hosts, &[]);
             refused.expect_err("there are none").to_string()
         });
+        // One moment for them all: the wait has an end.
         waits(&tunnels);
-        for answer in &logins {
-            waits(answer);
-        }
-        for answer in &secrets {
-            waits(answer);
-        }
-        for answer in &sessions {
-            waits(answer);
-        }
+        assert!(logins.iter().all(|answer| answer.try_recv().is_err()));
+        assert!(secrets.iter().all(|answer| answer.try_recv().is_err()));
+        assert!(sessions.iter().all(|answer| answer.try_recv().is_err()));
 
         grant.admit(us());
         for answer in logins {
@@ -2119,9 +2114,12 @@ mod tests {
         let folder = app.endpoint.path().parent().unwrap();
         let mut command = crate::python::quiet_command("true".as_ref(), folder);
         let (mut says, mut waits_for) = (started.1, go_on.0);
-        // SAFETY: only reads and writes a pipe between fork and exec.
+        let ours = std::os::fd::AsRawFd::as_raw_fd(&go_on.1);
+        // SAFETY: only system calls on pipes between fork and exec. The end
+        // closed is the child's copy: it ends too if this test fails first.
         unsafe {
             command.pre_exec(move || {
+                libc::close(ours);
                 says.write_all(b"s")?;
                 waits_for.read_exact(&mut [0])
             });
@@ -2133,9 +2131,8 @@ mod tests {
         (&started.0).read_exact(&mut [0]).unwrap();
         // This process is not one of the program's.
         let answers = [app.login(Some(grant.token().clone())), app.login(None)];
-        for answer in &answers {
-            waits(answer);
-        }
+        waits(&answers[0]);
+        assert!(answers[1].try_recv().is_err());
         assert_eq!(app.asked(), 0);
 
         (&go_on.1).write_all(b"g").unwrap();
