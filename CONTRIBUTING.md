@@ -67,6 +67,57 @@ screenshots in the documentation come from.
 6. Agree to the Contributor Licence Agreement below, by ticking its box in
    the pull request (once per pull request).
 
+## Fuzzing
+
+What a device sends is read by parsers that must take any bytes: telnet
+options, XMODEM, YMODEM and ZMODEM, the answers to SCP and SFTP, and the
+terminal output that becomes a log's text. Each has a fuzz target in `fuzz/`,
+which feeds it inputs a fuzzer makes up. What the target runs, and the rules
+that must hold for every input (a bound on what is kept, no file outside the
+folder chosen, no wait without end), is in `crates/core/src/fuzzing.rs` and
+the `fuzzed.rs` beside each parser.
+
+The "Nightly" workflow runs each target for five minutes every night, and the
+property tests (`crates/core/tests/properties.rs`: a planted secret is never
+in a masked configuration, a guarded command is found however it is spaced)
+on many more inputs than a pull request does. To run the targets yourself, on
+Linux, macOS or in WSL:
+
+```sh
+cargo install cargo-fuzz --locked --version 0.13.2
+npm run fuzz                               # every target, a minute each
+npm run fuzz -- zmodem scp --seconds 600   # these two, ten minutes each
+```
+
+The first run installs the nightly Rust that `fuzz/rust-toolchain.toml` names
+and builds the core for it, which takes several minutes.
+
+When a target fails, the input is in `fuzz/artifacts/<target>/` (for a night's
+run, among its artifacts, and in its log in base64). To see it fail again, and
+to cut it down (the limits are those of `scripts/fuzz.mjs`):
+
+```sh
+cd fuzz
+cargo fuzz run --fuzz-dir . --codegen-units 16 <target> artifacts/<target>/<input> \
+  -- -timeout=10 -rss_limit_mb=1024 -malloc_limit_mb=64
+cargo fuzz tmin --fuzz-dir . --codegen-units 16 <target> artifacts/<target>/<input> \
+  -- -timeout=10 -rss_limit_mb=1024 -malloc_limit_mb=64
+```
+
+Then copy it to `fuzz/seeds/<target>/` under a name that says what it does, and
+fix the parser in the same pull request, or open an issue. Every file there is
+run by `cargo test -p enodix-core --lib fuzzing`, a part of `npm test`, so the
+input is an ordinary test from then on. That test has no limit on memory and a
+wide one on time (a minute): an input that failed for being slow or large needs
+a test of its own as well, on what the parser keeps or does. A property test
+that fails prints the shortest input that breaks its rule: add that one to the
+tests of masking or of the command guard.
+
+A new parser of bytes that somebody else sends gets a target of its own: a
+driver beside it, a line in `crates/core/src/fuzzing.rs`, a file in
+`fuzz/fuzz_targets/` with its entry in `fuzz/Cargo.toml`, and seeds from the
+inputs its tests use.
+
 ## Contributor Licence Agreement
 
 enodix is published under the GNU General Public License, version 3. Its
