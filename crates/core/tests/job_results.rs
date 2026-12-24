@@ -123,7 +123,11 @@ fn record_finished(recorder: &mut RunRecorder, plan: &JobPlan, outputs: &[&str])
         });
     }
     recorder
-        .record(&JobEvent::Finished(JobReport { hosts, file: None }))
+        .record(&JobEvent::Finished(JobReport {
+            hosts,
+            file: None,
+            logins: Vec::new(),
+        }))
         .unwrap();
 }
 

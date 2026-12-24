@@ -646,6 +646,7 @@ pub async fn run_unattended(
         report: JobReport {
             hosts: Vec::new(),
             file: None,
+            logins: Vec::new(),
         },
         git,
         unkept: Some(unkept.unwrap_or_else(|| "the job ended without a report".into())),

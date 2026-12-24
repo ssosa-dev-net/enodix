@@ -585,7 +585,9 @@ pub(super) async fn run(
     // A device's `sz` or `rz` starting, offered to the user (#135).
     let mut offers = OfferWatch::default();
     let mut held: Vec<Job> = Vec::new();
-    let mut login = link.login_watch();
+    let mut login = link
+        .login_answers_now()
+        .and_then(|answers| link.login_watch(answers, &port, 0));
     let reason = loop {
         if jobs.idle() {
             if let Some(mut new) = starting.take() {
@@ -625,6 +627,7 @@ pub(super) async fn run(
         if login.as_ref().is_some_and(|watch| !watch.watching()) || link.login_locked() {
             login = None;
         }
+        link.login_waits(login.as_ref().and_then(login_answer::LoginWatch::waits));
         let login_due = login.as_ref().and_then(login_answer::LoginWatch::deadline);
         tokio::select! {
             answerable = login_answer::answerable(login.as_ref()), if login_due.is_some() && transfer.is_none() => {
@@ -650,6 +653,10 @@ pub(super) async fn run(
                     let bytes = std::mem::take(&mut *bytes);
                     let _ = jobs.send(Job::Write(super::Input::free(bytes)));
                     link.report(SessionEvent::LoginAnswered(answered));
+                }
+                let held = login.as_mut().and_then(login_answer::LoginWatch::held);
+                if let Some(reason) = held.and_then(|why| link.login_held(why)) {
+                    break reason;
                 }
             }
             command = link.command() => match command {

@@ -406,6 +406,18 @@ test("the last outcome is the newest run that names the schedule", () => {
   expect(last.run.id).toBe("a");
   expect(last.kind).toBe("failed");
   expect(last.text).toBe("1 done, 1 failed");
+  const held = run({
+    schedule: "Nightly",
+    hosts: [
+      { id: "r1", state: { kind: "notTried", reason: "r1 refused it" } },
+      { id: "r2", state: { kind: "notTried", reason: "r1 refused it" } },
+    ] as unknown as StoredRun["hosts"],
+  });
+  // #488: a password refused last time is not sent again by itself.
+  expect(lastOutcome("Nightly", [held])).toMatchObject({
+    kind: "failed",
+    text: "0 done, 2 not tried",
+  });
   expect(lastOutcome("Weekly", runs)).toBeNull();
   expect(nextDueText(null)).toBe("never");
 });

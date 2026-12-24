@@ -280,6 +280,12 @@ decided up front:
   While the app is running, the app asks you to give the logins out, as
   for any program. A scheduled run suits logins kept in the keychain (the
   vault off) best.
+- **A wrong password**: one host is sent a credential profile's password
+  first. If it refuses it, the other hosts with that password are not tried,
+  as in the app ([Jobs](jobs.md#a-wrong-password)), because a wrong password
+  sent to all of them can lock a shared account. Add `--go-on-anyway` when
+  the devices each have an account of their own: every host is logged in to.
+  It cannot be combined with `--scheduled`.
 - A job whose snippet needs a value nobody filled in is refused.
 
 ### Look first: `--plan` and `--expect-digest`
@@ -321,7 +327,8 @@ each host is reached.
 ### What it prints
 
 It prints a summary: each host done (for a backup, the version saved or
-"unchanged since"), failed with the reason, or skipped with why. `--json`
+"unchanged since"), failed with the reason, not tried because another host
+refused the password (`notTried` in the JSON), or skipped with why. `--json`
 prints the same as one JSON document (`format`, `digest`, `run`, `hosts`
 with their `state` and `backup`, `skipped` with their `reason`, `git`,
 `ok`); a failure before the summary is printed as `{"format": 1, "error":
@@ -331,7 +338,7 @@ why the run could not be kept whole, if it could not. The exit status:
 | Status | When |
 | --- | --- |
 | 0 | Every host ran and finished |
-| 1 | A host failed or was cancelled (the others still run), the git store could not take the backup, nothing could run, the digest differs, or the job could not start |
+| 1 | A host failed, was not tried or was cancelled (the others still run), the git store could not take the backup, nothing could run, the digest differs, or the job could not start |
 | 2 | The command line is not understood |
 | 3 | Every host that ran finished, but hosts were left out (production hosts, guarded lines, no stored login, a platform not approved...). `--allow-skipped` makes this 0 |
 | 4 | Every host that ran finished, but the run could not be kept whole with the app's runs. `--allow-skipped` does not change it |
@@ -388,6 +395,12 @@ skipped night shows where you look for the backups. That is when:
   or the folder, filter or host of `--folder`, `--filter` or `--host`);
 - it cannot start: no host can run (the reason lists the hosts left out and
   why), a variable has no value, or the saved job now runs a Python script.
+
+A run with `--scheduled` does not send a password again that a host refused
+in the last run of the same job: the hosts with that credential profile are
+not tried, and it exits with 1. It goes on once the profile is changed in the
+app, or once you run the job without `--scheduled` (or from the app) and a
+host accepts the password.
 
 A login kept in a secret manager is asked for when the run connects, with
 nobody there to unlock the manager or touch a key: its client has 30

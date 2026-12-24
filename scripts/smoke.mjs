@@ -12556,6 +12556,97 @@ async function jobs({
       "renaming a host kept its session logs and config versions, and its history tab followed it",
     );
     await closeTabOf(evaluate, history);
+
+    // A password one host refuses is not sent to the others (#488): two
+    // hosts, both of them the device, with a profile whose password is
+    // wrong. In a folder of their own, removed after.
+    await newProfile(evaluate);
+    await fillForm(
+      {
+        "profile-name": "jobs-refused",
+        "profile-username": USERNAME,
+        "profile-password": `${PASSWORD}-changed`,
+      },
+      `${profilesDialog} form`,
+    );
+    await until("the profile with the wrong password listed", () =>
+      exists(`${profilesDialog} [data-profile="jobs-refused"]`),
+    );
+    await showSideView(evaluate, "hosts");
+    const refusedFolder = join(workspace, "RefusedJobs");
+    mkdirSync(refusedFolder, { recursive: true });
+    writeFileSync(
+      join(refusedFolder, "_folder.yaml"),
+      `platform: frr\ncredential_profile: jobs-refused\nport: ${DEVICE_PORT}\n`,
+    );
+    for (const name of ["refused-1", "refused-2"])
+      writeFileSync(
+        join(refusedFolder, `${name}.yaml`),
+        "address: 127.0.0.1\n",
+      );
+    const refusedRow = 'nav button[data-item=folder][data-path="RefusedJobs"]';
+    await until("the RefusedJobs folder in the tree", () => exists(refusedRow));
+    await sendWaitingLogins(evaluate, "the RefusedJobs hosts");
+    await clickOn(refusedRow);
+    await showDetails(evaluate);
+    await until("the RefusedJobs folder's side panel", () =>
+      exists(".side [data-folder-run-snippet]"),
+    );
+    await clickOn(".side [data-folder-run-snippet]");
+    await until("the RefusedJobs folder's run-snippet tab", () =>
+      atStep("snippet"),
+    );
+    await pickSnippet("Job hang");
+    await clickOn(`${dialog} [data-job=plan]`);
+    await until("the refused job's pre-flight", () => atStep("preflight"));
+    const goesOnAnyway = () =>
+      evaluate(
+        `document.querySelector("${dialog} [name=job-go-on-anyway]")?.checked ?? null`,
+      );
+    if ((await goesOnAnyway()) !== false)
+      fail(`Go on anyway starts as ${await goesOnAnyway()}`);
+    await clickOn(`${dialog} [data-job=start]`);
+    await until("the refused job finished", () =>
+      exists(`${dialog} [data-job-progress][data-finished]`),
+    );
+    const held = await evaluate(
+      `[...document.querySelectorAll("${dialog} [data-job-result]")].map((r) => ({ id: r.dataset.jobResult, state: r.dataset.hostState, reason: r.querySelector("[data-job-reason]")?.textContent ?? "" }))`,
+    );
+    const tried = held.find(({ state }) => state === "failed");
+    const notTried = held.find(({ state }) => state === "notTried");
+    const triedName = tried?.id.replace(/^RefusedJobs\/|\.yaml$/g, "");
+    if (
+      held.length !== 2 ||
+      !tried ||
+      notTried?.reason !== `${triedName} refused the password`
+    )
+      fail(`a refused password ended the job ${json(held)}`);
+    await screenshot("job-not-tried");
+    step(
+      "a job whose first host refused the password did not try the other, and says which host refused it (#488)",
+    );
+    await clickOn(`${dialog} [data-job=anyway]`);
+    await until("Go on anyway's pre-flight", () => atStep("preflight"));
+    const plannedAgain = await evaluate(
+      `[...document.querySelectorAll("${dialog} [data-job-host]")].map((r) => r.dataset.jobHost)`,
+    );
+    if (json(plannedAgain) !== json([notTried.id]))
+      fail(`Go on anyway would run on ${json(plannedAgain)}`);
+    step("Go on anyway plans the job again for the host that was not tried");
+    await clickOn(`${dialog} [data-job=dismiss]`);
+    await until("the refused job's results again", () =>
+      exists(`${dialog} [data-job-progress][data-finished]`),
+    );
+    await clickOn(`${dialog} [data-job=close]`);
+    await until(
+      "the refused job's tab closed",
+      async () => !(await exists(dialog)),
+    );
+    rmSync(refusedFolder, { recursive: true, force: true });
+    await until(
+      "the RefusedJobs folder gone",
+      async () => !(await exists(refusedRow)),
+    );
   } finally {
     rmSync(backupHostFile, { force: true });
     rmSync(renamedHostFile, { force: true });

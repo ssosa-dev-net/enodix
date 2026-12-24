@@ -28,7 +28,8 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FetchedFile, HostState, JobEvent, JobPlan, JobStep, JobTarget, SentFile, SCRIPT_OUTPUT,
+    FetchedFile, HostState, JobEvent, JobPlan, JobStep, JobTarget, ProfileLogin, SentFile,
+    SCRIPT_OUTPUT,
 };
 use crate::configs::SaveOutcome;
 use crate::diff::{diff_lines, DiffLine};
@@ -99,6 +100,11 @@ pub struct StoredRun {
     /// ([`RunStore::keep_not_run`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_run: Option<String>,
+    /// Once it ended, what its logins with each credential profile came to
+    /// (#488): a schedule whose last run was refused is held by it
+    /// ([`RunStore::held_logins`]). Empty for a run kept before that.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logins: Vec<ProfileLogin>,
 }
 
 /// Who ran something, as the operating system and the app say (#153): what
@@ -150,6 +156,18 @@ impl StoredRun {
     /// Whether the run got to its end.
     pub fn ended(&self) -> bool {
         self.ended.is_some()
+    }
+
+    /// The hosts that were not tried, since another one refused the password
+    /// (#488): what "Go on anyway" runs. `None`: every host was tried.
+    pub fn not_tried(&self) -> Option<JobTarget> {
+        let ids: Vec<HostId> = self
+            .hosts
+            .iter()
+            .filter(|host| matches!(host.state, HostState::NotTried { .. }))
+            .map(|host| host.id.clone())
+            .collect();
+        (!ids.is_empty()).then_some(JobTarget::Hosts { ids })
     }
 
     /// The host `id` of the run.
@@ -425,6 +443,7 @@ impl RunStore {
             operator: Some(Operator::here(&self.app_version)),
             schedule: self.schedule.clone(),
             not_run: Some(reason.to_string()),
+            logins: Vec::new(),
         };
         if let Err(error) = write_description(&folder, &run) {
             let _ = fs::remove_dir_all(&folder);
@@ -563,6 +582,7 @@ impl RunStore {
             operator: Some(Operator::here(&self.app_version)),
             schedule: self.schedule.clone(),
             not_run: None,
+            logins: Vec::new(),
         };
         let mut recorder = RunRecorder {
             folder,
@@ -647,6 +667,35 @@ impl RunStore {
         });
         list.damaged.sort_by(|a, b| b.id.cmp(&a.id));
         Ok(list)
+    }
+
+    /// Shows `look` the runs kept for `workspace`, newest first (by their
+    /// ids, which are their local start times), until it has seen enough
+    /// (`false`) or `most` of them. A run that cannot be read is left out.
+    pub(super) fn newest_first(
+        &self,
+        workspace: &str,
+        most: usize,
+        look: &mut dyn FnMut(&StoredRun) -> bool,
+    ) {
+        let Ok(parent) = self.workspace_folder(workspace) else {
+            return;
+        };
+        let mut ids: Vec<String> = fs::read_dir(&parent)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|id| is_plain_name(id))
+            .collect();
+        ids.sort_by(|a, b| natural(b).cmp(&natural(a)));
+        for id in ids.iter().take(most) {
+            if let Ok(run) = read_run(&parent.join(id), id) {
+                if !look(&run) {
+                    return;
+                }
+            }
+        }
     }
 
     /// The runs of every workspace that started on `day` (`YYYY-MM-DD`,
@@ -1058,6 +1107,7 @@ impl RunRecorder {
                 if report.file.is_some() {
                     self.run.file.clone_from(&report.file);
                 }
+                self.run.logins.clone_from(&report.logins);
                 if report
                     .hosts
                     .iter()

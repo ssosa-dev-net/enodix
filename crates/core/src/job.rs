@@ -79,6 +79,7 @@
 
 mod fetch;
 mod file;
+mod gated;
 mod held;
 mod kept;
 mod live;
@@ -117,6 +118,7 @@ use crate::workspace::{
 };
 
 pub use fetch::folder_name as fetch_folder_name;
+pub use gated::{ProfileLogin, RefusedLogin};
 pub use held::HOST_VAULT_LOCKED;
 pub use kept::{GuardAnswer, KeptPlan, KeptPlans, PlanId, PlanRefused, MAX_KEPT_PLANS};
 pub use live::{LiveJob, LiveJobs, NewLiveJob};

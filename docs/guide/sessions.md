@@ -167,18 +167,34 @@ What happens at connect depends on the host:
   login asks only for the password again and refuses it, the connection
   fails as a wrong password, without a card.
 
-  How many attempts a connection makes, for an account that locks after
-  failures: the app itself sends at most one try of the password method and
-  one keyboard-interactive login. A wrong password, stored or typed, is
+  How many attempts a connection you open makes, for an account that locks
+  after failures: the app itself sends at most one try of the password method
+  and one keyboard-interactive login. A wrong password, stored or typed, is
   therefore seen twice by a device that offers both methods: two failures
   on its count, where it used to be one. A device that offers only one of
   the two sees it once. If you answer a card yourself, that answer is one
   more attempt, of your choosing. So a device that locks an account after
   three failures is locked during your second connection with a wrong
-  password (its third failure), where it used to take the third connection. A job that logs in to
-  many devices with one wrong password costs the account two failures per
-  device, which matters when they all check one RADIUS or TACACS+ account.
+  password (its third failure), where it used to take the third connection.
   The app never reconnects by itself after a refused login.
+
+  Many hosts at once do not multiply that. When you connect to a folder or a
+  selection, or to all the tabs of a restored layout, one host is sent a
+  stored password first and the others wait, their tabs saying for which
+  host. Once it accepts the password, the others log in at the same time. If
+  it refuses it, they are not tried: each tab closes with "not tried: r1
+  refused the password", so that an account that all of them check on one
+  RADIUS or TACACS+ server is not locked. Press Enter in a tab to connect to
+  its host by itself: a host you connect to on its own is always tried.
+  A telnet or serial tab is connected already when it waits: a line in the
+  terminal says for which host, and when the password was refused, that the
+  login was not answered. You can type it yourself then. The device has
+  accepted the password when it shows a prompt: one its platform's pattern
+  matches, or a last line that ends in `>`, `#` or `$`. A menu after the
+  login does not say so. A device that says nothing for 30 seconds after the
+  password is no longer waited for, unless you are being asked something for
+  its login; after two such devices, the others are not tried either. Jobs
+  do the same ([A wrong password](jobs.md#a-wrong-password)).
 - **A password after a key.** A server that wants both (OpenSSH's
   `AuthenticationMethods publickey,password`) accepts the profile's key or
   agent key first; the pane then asks for the password the same way.
