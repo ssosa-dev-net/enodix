@@ -7,5 +7,5 @@ Fixed
   yours to choose [596].
 - A host, folder, snippet, saved job, filter, platform or highlight rule that
   changed on disk since the window showed it is no longer deleted: the app says
-  so and leaves it. The question about a folder comes again if its files changed since
-  [596].
+  so and leaves it. The question about a folder comes again if its files changed
+  since [596].
